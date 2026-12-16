@@ -91,6 +91,13 @@ pub(super) fn visibility_changes(
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TagChange {
+    LinkOnly,
+    Created,
+    Updated,
+}
+
 // Only newly added assertions identify endpoint pairs. Require a single
 // Work and verify the remaining roles at the target version.
 struct TaggedBinding {
@@ -98,15 +105,23 @@ struct TaggedBinding {
     tags: BTreeSet<String>,
     artifact: String,
     file: String,
-    creates_tags: bool,
+    change: TagChange,
 }
 
 impl TaggedBinding {
-    fn from_summary(summary: &ItemChangeSummary, existing: &BTreeSet<String>) -> Option<Self> {
-        let work = &summary.added_edges.first()?.parent;
+    fn from_summary(summary: &ItemChangeSummary, existing: &mut BTreeSet<String>) -> Option<Self> {
+        let first = summary.added_edges.first()?;
+        let work = &first.parent;
         let endpoints = &summary.edge_endpoint_ids;
-        // A reused Tag is still permitted only as a single assertion. New
-        // Tags must account for every added edge and leave exactly one File.
+        // Set aside only the exact Tag endpoint for its own role and display
+        // checks. The remaining touched rows must be the Work and Artifact.
+        let change = if !summary.created_item_ids.is_empty() {
+            TagChange::Created
+        } else if existing.remove(&first.child) {
+            TagChange::Updated
+        } else {
+            TagChange::LinkOnly
+        };
         let tag_count = summary.created_item_ids.len().max(1);
         if tag_count > MAX_CHANGE_SUMMARY_IDS - 3
             || summary.added_edges.len() != tag_count
@@ -132,23 +147,25 @@ impl TaggedBinding {
             }
         }
         let artifact = existing.iter().find(|id| *id != work)?;
-        let creates_tags = !summary.created_item_ids.is_empty();
-        if creates_tags {
-            if !Self::new_tag_summary(summary, &tags, artifact) {
-                return None;
+        let valid = match change {
+            TagChange::Created | TagChange::Updated => {
+                Self::changed_tag_summary(summary, &tags, artifact)
             }
-        } else if !summary.title_item_ids.is_empty()
-            || summary.properties.iter().any(|key| {
-                !matches!(
-                    key.as_str(),
-                    CONFIRMED_PROPERTY
-                        | DATE_FACTS
-                        | PRESENTATION_FACTS
-                        | SOURCE_PROPERTY
-                        | SOURCE_KEY
-                )
-            })
-        {
+            TagChange::LinkOnly => {
+                summary.title_item_ids.is_empty()
+                    && summary.properties.iter().all(|key| {
+                        matches!(
+                            key.as_str(),
+                            CONFIRMED_PROPERTY
+                                | DATE_FACTS
+                                | PRESENTATION_FACTS
+                                | SOURCE_PROPERTY
+                                | SOURCE_KEY
+                        )
+                    })
+            }
+        };
+        if !valid {
             return None;
         }
         Some(Self {
@@ -159,11 +176,11 @@ impl TaggedBinding {
                 .find(|id| !tags.contains(*id))?
                 .clone(),
             tags,
-            creates_tags,
+            change,
         })
     }
 
-    fn new_tag_summary(
+    fn changed_tag_summary(
         summary: &ItemChangeSummary,
         tags: &BTreeSet<String>,
         artifact: &str,
@@ -171,15 +188,40 @@ impl TaggedBinding {
         let exactly = |actual: &BTreeSet<String>, expected: &[&str]| {
             actual.len() == expected.len() && expected.iter().all(|name| actual.contains(*name))
         };
+        if !exactly(
+            &summary.touched_types,
+            &[CATALOG_TYPE, TAG_TYPE, WORK_TYPE, ARTIFACT_TYPE],
+        ) || summary.untyped_membership
+            || summary.removed_membership_types_unknown
+            || !summary.removed_membership_types.is_empty()
+            || summary.untyped_titles
+        {
+            return false;
+        }
+        if summary.created_item_ids.is_empty() {
+            return !summary.lifecycle_membership
+                && summary.membership_item_ids.is_empty()
+                && summary.membership_types.is_empty()
+                && summary.title_item_ids.is_empty()
+                && summary.title_types.is_empty()
+                && summary.file_item_ids.is_empty()
+                && exactly(
+                    &summary.properties,
+                    &[
+                        CONFIRMED_PROPERTY,
+                        DATE_FACTS,
+                        PRESENTATION_FACTS,
+                        PUBLICATION_PROVIDER,
+                        SOURCE_PROPERTY,
+                        SOURCE_KEY,
+                    ],
+                );
+        }
         &summary.created_item_ids == tags
             && tags.is_subset(&summary.touched_item_ids)
             && summary.lifecycle_membership
             && summary.membership_item_ids == summary.created_item_ids
-            && !summary.untyped_membership
-            && !summary.removed_membership_types_unknown
-            && summary.removed_membership_types.is_empty()
             && exactly(&summary.membership_types, &[CATALOG_TYPE, TAG_TYPE])
-            && !summary.untyped_titles
             && ((&summary.title_item_ids == tags
                 && exactly(&summary.title_types, &[CATALOG_TYPE, TAG_TYPE]))
                 || (tags.len() == 1
@@ -190,10 +232,6 @@ impl TaggedBinding {
                         &summary.title_types,
                         &[CATALOG_TYPE, TAG_TYPE, ARTIFACT_TYPE],
                     )))
-            && exactly(
-                &summary.touched_types,
-                &[CATALOG_TYPE, TAG_TYPE, WORK_TYPE, ARTIFACT_TYPE],
-            )
             && exactly(
                 &summary.properties,
                 &[
@@ -209,7 +247,12 @@ impl TaggedBinding {
             )
     }
 
-    async fn verified(&self, tx: &DatabaseTransaction, space: &ItemSpaceKey) -> ItemResult<bool> {
+    async fn verified(
+        &self,
+        tx: &DatabaseTransaction,
+        space: &ItemSpaceKey,
+        edges_read: &mut usize,
+    ) -> ItemResult<bool> {
         for tag in &self.tags {
             if !exclusive_publication_tag(tx, space, tag).await? {
                 return Ok(false);
@@ -221,8 +264,9 @@ impl TaggedBinding {
         if !has_only_role(&file, ItemContentKind::File, FILE_TYPE) {
             return Ok(false);
         }
-        // Parallel assertions collapse to the same endpoint pair in the
-        // summary. Require a single visible witness, including hidden rows.
+        // Only the exact updated-Tag case permits parallel assertions. The
+        // view ignores tagged edges and the Tag must have no display refs.
+        // A full page cannot exclude another, possibly hidden, assertion.
         let tag_edges = self
             .tags
             .iter()
@@ -231,10 +275,18 @@ impl TaggedBinding {
             (&self.work, WORK_ARTIFACT_RELATION, &self.artifact),
             (&self.artifact, ARTIFACT_FILE_RELATION, &self.file),
         ]) {
+            let parallel = self.change == TagChange::Updated && relation == WORK_TAG_RELATION;
+            let limit = if parallel { MAX_ITEM_PAGE } else { 2 };
             let edges =
-                publication_edges_between(tx, space, parent, relation, child, None, 2).await?;
-            if !matches!(edges.as_slice(), [edge] if edge.visible) {
+                publication_edges_between(tx, space, parent, relation, child, None, limit).await?;
+            if edges.is_empty()
+                || edges.len() == limit as usize
+                || edges.iter().any(|edge| !edge.visible)
+            {
                 return Ok(false);
+            }
+            if parallel {
+                *edges_read += edges.len();
             }
         }
         Ok(true)
@@ -268,21 +320,21 @@ impl MemberChanges {
         // Leave unknown owners unmatched so the left join fails closed.
         // Item keys and edge keys share the same numeric range in EAV.
         const EDGE_OWNER_KIND: i64 = 1;
-        let mut new_tags = BTreeSet::new();
+        let mut changed_tags = BTreeSet::new();
         if let Some(binding) = &self.tagged_binding
-            && binding.creates_tags
+            && binding.change != TagChange::LinkOnly
         {
             for tag in &binding.tags {
-                new_tags.insert(validate_uuid_bytes(tag)?);
+                changed_tags.insert(validate_uuid_bytes(tag)?);
             }
         }
         // The member limit already charges these IDs, including the endpoints
         // removed from a tagged binding after role verification.
-        let mut targets = Vec::with_capacity(self.existing_items.len() + new_tags.len());
+        let mut targets = Vec::with_capacity(self.existing_items.len() + changed_tags.len());
         for id in &self.existing_items {
             targets.push(validate_uuid_bytes(id)?);
         }
-        targets.extend(new_tags.iter().cloned());
+        targets.extend(changed_tags.iter().cloned());
         let query = Query::select()
             .column(("e", "parent_id"))
             .column(("r", "target_id"))
@@ -307,10 +359,10 @@ impl MemberChanges {
         }
         let mut referrers = BTreeSet::new();
         for row in rows {
-            // Creation can resolve a previously dangling display reference.
-            // Never treat such a Tag as independent, even on a known sibling.
-            if !new_tags.is_empty()
-                && new_tags.contains(row.try_get::<Vec<u8>>("", "target_id")?.as_slice())
+            // A created Tag can resolve a dangling reference. An edited Tag
+            // can change a display name. Reject both even on known siblings.
+            if !changed_tags.is_empty()
+                && changed_tags.contains(row.try_get::<Vec<u8>>("", "target_id")?.as_slice())
             {
                 return Ok(None);
             }
@@ -352,38 +404,26 @@ pub(super) fn representation_metadata_changes(
     {
         return None;
     }
-    let creates_tag = !summary.created_item_ids.is_empty();
-
-    let existing: BTreeSet<_> = summary
+    let mut existing: BTreeSet<_> = summary
         .touched_item_ids
         .difference(&summary.created_item_ids)
         .cloned()
         .collect();
     // The footprint check above excludes any view that reads the tag relation.
-    let tagged_binding = if !creates_tag && summary.added_edges.is_empty() {
+    let tagged_binding = if summary.created_item_ids.is_empty() && summary.added_edges.is_empty() {
         None
     } else {
-        Some(TaggedBinding::from_summary(summary, &existing)?)
+        Some(TaggedBinding::from_summary(summary, &mut existing)?)
     };
-    if !creates_tag {
-        if summary.lifecycle_membership
-            || !summary.membership_item_ids.is_empty()
-            || summary
-                .touched_types
-                .iter()
-                .any(|kind| !matches!(kind.as_str(), ARTIFACT_TYPE | CATALOG_TYPE | WORK_TYPE))
-            || !summary
-                .properties
-                .is_disjoint(&footprint.structural_properties)
-        {
-            return None;
-        }
-    } else {
+    if let Some(binding) = &tagged_binding
+        && binding.change != TagChange::LinkOnly
+    {
         // The summary cannot attribute provider edits to the Tag. A change
         // on an old Artifact can regroup its whole creator branch, which the
         // retained day and non-video subtree refresh must cover in full.
-        if !summary.membership_types.is_disjoint(&footprint.types)
-            || !summary.created_item_ids.is_disjoint(&footprint.item_ids)
+        if footprint.types.contains(CATALOG_TYPE)
+            || footprint.types.contains(TAG_TYPE)
+            || !binding.tags.is_disjoint(&footprint.item_ids)
             || !plan.import_day_provider_is_local()
             || summary
                 .properties
@@ -392,6 +432,17 @@ pub(super) fn representation_metadata_changes(
         {
             return None;
         }
+    } else if summary.lifecycle_membership
+        || !summary.membership_item_ids.is_empty()
+        || summary
+            .touched_types
+            .iter()
+            .any(|kind| !matches!(kind.as_str(), ARTIFACT_TYPE | CATALOG_TYPE | WORK_TYPE))
+        || !summary
+            .properties
+            .is_disjoint(&footprint.structural_properties)
+    {
+        return None;
     }
     let mut members = summary.edge_endpoint_ids.clone();
     members.extend(existing.iter().cloned());
@@ -568,12 +619,13 @@ async fn read_at(
     }
     let ids = &mut changes.members;
     let mut member_limit = MAX_CHANGE_SUMMARY_IDS;
+    let mut edges_read = 0;
     if let Some(binding) = &changes.tagged_binding {
-        // The two touched rows passed the exclusive Work/Artifact checks above.
+        // Both non-Tag rows passed the exclusive Work/Artifact checks above.
         // A tag may originate on any catalog item, so require this exact owner.
         if !changes.owners.contains(&binding.work)
             || changes.owners.contains(&binding.artifact)
-            || !Box::pin(binding.verified(tx, space)).await?
+            || !Box::pin(binding.verified(tx, space, &mut edges_read)).await?
         {
             return Ok(None);
         }
@@ -584,10 +636,9 @@ async fn read_at(
             member_limit -= 1;
         }
     }
-    if ids.len() > member_limit {
+    if ids.len() > member_limit || edges_read > MAX_CHANGE_SUMMARY_IDS {
         return Ok(None);
     }
-    let mut edges_read = 0;
     for owner in &changes.owners {
         // A Work hidden as its last binding is removed can disappear from all
         // ordinary graph queries. Retained edges prove every potentially
