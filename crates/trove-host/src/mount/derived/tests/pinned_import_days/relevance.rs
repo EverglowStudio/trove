@@ -17,6 +17,7 @@ use weft_file_host::mount::MountHost;
 mod continuous;
 mod scale;
 mod stale;
+mod tagged;
 
 const PROVIDER: &str = "fixture";
 const TAG: &str = "archive-tag";

@@ -2,12 +2,16 @@
 //! retained Work is updated without moving between partitions.
 use super::*;
 use trove_core::library::catalog::{
-    ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, AUTHOR_TYPE, AUTHORED_RELATION, CATALOG_TYPE, FILE_TYPE,
-    IN_COLLECTION_RELATION, LOCATED_AT_RELATION, SOURCE_LOCATION_TYPE, TAG_TYPE,
-    WORK_ARTIFACT_RELATION, WORK_TAG_RELATION, WORK_TYPE,
+    ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, AUTHOR_TYPE, AUTHORED_RELATION, CATALOG_TYPE,
+    CONFIRMED_PROPERTY, FILE_TYPE, IN_COLLECTION_RELATION, LOCATED_AT_RELATION,
+    SOURCE_LOCATION_TYPE, SOURCE_PROPERTY, TAG_TYPE, WORK_ARTIFACT_RELATION, WORK_TAG_RELATION,
+    WORK_TYPE,
+    facts::{DATE_FACTS, PRESENTATION_FACTS, SOURCE_KEY},
 };
 use weft_storage::{
-    items::publication::{publication_edges_from, publication_edges_to, publication_item},
+    items::publication::{
+        publication_edges_between, publication_edges_from, publication_edges_to, publication_item,
+    },
     sea_orm::DatabaseTransaction,
 };
 
@@ -23,6 +27,7 @@ pub(super) struct MemberChanges {
     existing_works: BTreeSet<String>,
     existing_titled: BTreeSet<String>,
     reused_tags: BTreeSet<String>,
+    tagged_binding: Option<TaggedBinding>,
     claimed_files: BTreeSet<String>,
     created_item_ids: BTreeSet<String>,
     allow_existing_artifacts: bool,
@@ -76,12 +81,90 @@ pub(super) fn visibility_changes(
         existing_works: BTreeSet::new(),
         existing_titled: BTreeSet::new(),
         reused_tags: BTreeSet::new(),
+        tagged_binding: None,
         claimed_files: BTreeSet::new(),
         created_item_ids: BTreeSet::new(),
         allow_existing_artifacts: false,
         strict_work_children: false,
         allow_empty_result: false,
     })
+}
+
+// A summary records all endpoints together. Only the new tag assertion
+// identifies a pair explicitly. Verify the other roles at the target version.
+struct TaggedBinding {
+    work: String,
+    tag: String,
+    artifact: String,
+    file: String,
+}
+
+impl TaggedBinding {
+    fn from_summary(summary: &ItemChangeSummary) -> Option<Self> {
+        let edge = summary.added_edges.first()?;
+        let touched = &summary.touched_item_ids;
+        let endpoints = &summary.edge_endpoint_ids;
+        if summary.added_edges.len() != 1
+            || edge.relation != WORK_TAG_RELATION
+            || summary.relations.len() != 2
+            || !summary.relations.contains(WORK_TAG_RELATION)
+            || summary.edge_reparented
+            || !summary.title_item_ids.is_empty()
+            || summary.properties.iter().any(|key| {
+                !matches!(
+                    key.as_str(),
+                    CONFIRMED_PROPERTY
+                        | DATE_FACTS
+                        | PRESENTATION_FACTS
+                        | SOURCE_PROPERTY
+                        | SOURCE_KEY
+                )
+            })
+            || touched.len() != 2
+            || !touched.contains(&edge.parent)
+            || touched.contains(&edge.child)
+            || endpoints.len() != 4
+            || !touched.is_subset(endpoints)
+            || !endpoints.contains(&edge.child)
+        {
+            return None;
+        }
+        Some(Self {
+            work: edge.parent.clone(),
+            tag: edge.child.clone(),
+            artifact: touched.iter().find(|id| **id != edge.parent)?.clone(),
+            file: endpoints
+                .difference(touched)
+                .find(|id| **id != edge.child)?
+                .clone(),
+        })
+    }
+
+    async fn verified(&self, tx: &DatabaseTransaction, space: &ItemSpaceKey) -> ItemResult<bool> {
+        if !exclusive_publication_tag(tx, space, &self.tag).await? {
+            return Ok(false);
+        }
+        let Some(file) = publication_item(tx, space, &self.file).await? else {
+            return Ok(false);
+        };
+        if !has_only_role(&file, ItemContentKind::File, FILE_TYPE) {
+            return Ok(false);
+        }
+        // Parallel assertions collapse to the same endpoint pair in the
+        // summary. Require a single visible witness, including hidden rows.
+        for (parent, relation, child) in [
+            (&self.work, WORK_TAG_RELATION, &self.tag),
+            (&self.work, WORK_ARTIFACT_RELATION, &self.artifact),
+            (&self.artifact, ARTIFACT_FILE_RELATION, &self.file),
+        ] {
+            let edges =
+                publication_edges_between(tx, space, parent, relation, child, None, 2).await?;
+            if !matches!(edges.as_slice(), [edge] if edge.visible) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 /// Localize edits to existing `Work`, `Artifact`, and `trove:representation`
@@ -94,7 +177,6 @@ pub(super) fn representation_metadata_changes(
     summary: &ItemChangeSummary,
 ) -> Option<MemberChanges> {
     if !summary.existing_edges_changed
-        || !summary.added_edges.is_empty()
         || !summary.created_item_ids.is_empty()
         || (footprint.filters_titles && !summary.title_item_ids.is_empty())
         || summary.files_changed
@@ -116,6 +198,12 @@ pub(super) fn representation_metadata_changes(
     {
         return None;
     }
+    // The footprint check above excludes any view that reads the tag relation.
+    let tagged_binding = if summary.added_edges.is_empty() {
+        None
+    } else {
+        Some(TaggedBinding::from_summary(summary)?)
+    };
     let touched = summary.touched_item_ids.clone();
     let mut members = summary.edge_endpoint_ids.clone();
     members.extend(touched.iter().cloned());
@@ -125,6 +213,7 @@ pub(super) fn representation_metadata_changes(
         existing_works: touched,
         existing_titled: BTreeSet::new(),
         reused_tags: BTreeSet::new(),
+        tagged_binding,
         claimed_files: BTreeSet::new(),
         created_item_ids: BTreeSet::new(),
         allow_existing_artifacts: true,
@@ -220,6 +309,7 @@ pub(super) fn publication_changes(
         existing_works,
         existing_titled,
         reused_tags,
+        tagged_binding: None,
         claimed_files,
         created_item_ids: summary.created_item_ids.clone(),
         allow_existing_artifacts: false,
@@ -290,7 +380,24 @@ async fn read_at(
         }
     }
     let mut ids = changes.members;
-    if ids.len() > MAX_CHANGE_SUMMARY_IDS {
+    let mut member_limit = MAX_CHANGE_SUMMARY_IDS;
+    if let Some(binding) = &changes.tagged_binding {
+        // The two touched rows passed the exclusive Work/Artifact checks above.
+        // A tag may originate on any catalog item, so require this exact owner.
+        if !owners.contains(&binding.work)
+            || owners.contains(&binding.artifact)
+            || !Box::pin(binding.verified(tx, space)).await?
+        {
+            return Ok(None);
+        }
+        // Still charge these endpoints to the ID budget. If a retained Work
+        // edge also names one as a child, it must pass the Artifact check.
+        for id in [&binding.work, &binding.file, &binding.tag] {
+            ids.remove(id);
+            member_limit -= 1;
+        }
+    }
+    if ids.len() > member_limit {
         return Ok(None);
     }
     let mut edges_read = 0;
@@ -317,7 +424,7 @@ async fn read_at(
             after = page.last().map(|edge| edge.id.clone());
             let more = page.len() == limit as usize;
             ids.extend(page.into_iter().map(|edge| edge.child));
-            if ids.len() > MAX_CHANGE_SUMMARY_IDS {
+            if ids.len() > member_limit {
                 return Ok(None);
             }
             if !more {
@@ -342,6 +449,11 @@ async fn read_at(
             }
             item
         };
+        if changes.tagged_binding.is_some()
+            && !has_only_role(&item, ItemContentKind::Metadata, ARTIFACT_TYPE)
+        {
+            return Ok(None);
+        }
         if item.summary.types.iter().any(|kind| kind == ARTIFACT_TYPE) {
             members.push(item.properties);
         } else if changes.strict_work_children && item.summary.alive {
@@ -349,6 +461,16 @@ async fn read_at(
         }
     }
     Ok(Some(members))
+}
+
+fn has_only_role(item: &Item, kind: ItemContentKind, role: &str) -> bool {
+    item.summary.kind == kind
+        && item.summary.types.iter().any(|ty| ty == role)
+        && item
+            .summary
+            .types
+            .iter()
+            .all(|ty| ty == role || ty == CATALOG_TYPE)
 }
 
 async fn exclusive_work(
@@ -361,14 +483,7 @@ async fn exclusive_work(
     };
     // A changed unit or File could have moved between old and new positions.
     // An edited Work may only contribute through its outgoing member edges.
-    if item.summary.kind != ItemContentKind::Metadata
-        || !item.summary.types.iter().any(|kind| kind == WORK_TYPE)
-        || item
-            .summary
-            .types
-            .iter()
-            .any(|kind| !matches!(kind.as_str(), CATALOG_TYPE | WORK_TYPE))
-    {
+    if !has_only_role(&item, ItemContentKind::Metadata, WORK_TYPE) {
         return Ok(false);
     }
     for relation in [WORK_ARTIFACT_RELATION, ARTIFACT_FILE_RELATION] {
@@ -399,14 +514,7 @@ async fn exclusive_artifact(
     let Some(item) = publication_item(tx, space, id).await? else {
         return Ok(false);
     };
-    if item.summary.kind != ItemContentKind::Metadata
-        || !item.summary.types.iter().any(|kind| kind == ARTIFACT_TYPE)
-        || item
-            .summary
-            .types
-            .iter()
-            .any(|kind| !matches!(kind.as_str(), CATALOG_TYPE | ARTIFACT_TYPE))
-    {
+    if !has_only_role(&item, ItemContentKind::Metadata, ARTIFACT_TYPE) {
         return Ok(false);
     }
     for relation in [WORK_ARTIFACT_RELATION, AUTHORED_RELATION] {
@@ -435,13 +543,7 @@ async fn exclusive_publication_tag(
         return Ok(false);
     };
     if !item.summary.alive
-        || item.summary.kind != ItemContentKind::Metadata
-        || !item.summary.types.iter().any(|kind| kind == TAG_TYPE)
-        || item
-            .summary
-            .types
-            .iter()
-            .any(|kind| !matches!(kind.as_str(), CATALOG_TYPE | TAG_TYPE))
+        || !has_only_role(&item, ItemContentKind::Metadata, TAG_TYPE)
         || !publication_edges_from(tx, space, id, AUTHORED_RELATION, None, 1)
             .await?
             .is_empty()
