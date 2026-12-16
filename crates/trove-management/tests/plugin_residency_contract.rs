@@ -310,18 +310,21 @@ async fn graceful_timeout_protects_a_retained_build_until_the_child_is_reaped() 
         .unwrap();
     let index = fs::read(root.join("index.json")).unwrap();
     let exiting = UnixListener::bind(root.join("exiting")).unwrap();
-    let sweep = m.reclaim_idle_plugins();
-    tokio::pin!(sweep);
-    let child = tokio::select! {
-        _ = &mut sweep => panic!("unload must wait for the child"),
-        child = entered(&exiting) => child,
+    let child = {
+        let sweep = m.reclaim_idle_plugins();
+        tokio::pin!(sweep);
+        let child = tokio::select! {
+            _ = &mut sweep => panic!("unload must wait for the child"),
+            child = entered(&exiting) => child,
+        };
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(16)).await;
+        assert!(matches!(
+            sweep.await,
+            Err(Error::Plugin(weft_plugin_host::Error::Timeout))
+        ));
+        child
     };
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(16)).await;
-    assert!(matches!(
-        sweep.await,
-        Err(Error::Plugin(weft_plugin_host::Error::Timeout))
-    ));
     tokio::time::resume();
     let report = m.plugin_versions().await.unwrap();
     assert_eq!(report.capacity.exiting, 1);
