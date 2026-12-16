@@ -199,23 +199,25 @@ impl TaggedBinding {
             return false;
         }
         if summary.created_item_ids.is_empty() {
+            let required = [
+                CONFIRMED_PROPERTY,
+                DATE_FACTS,
+                PRESENTATION_FACTS,
+                PUBLICATION_PROVIDER,
+                SOURCE_PROPERTY,
+                SOURCE_KEY,
+            ];
+            // SOURCE_PROVIDER can regroup an entire creator branch. The plan
+            // must also prove provider changes local to the retained days.
+            let provider_changed = summary.properties.contains(SOURCE_PROVIDER);
             return !summary.lifecycle_membership
                 && summary.membership_item_ids.is_empty()
                 && summary.membership_types.is_empty()
                 && summary.title_item_ids.is_empty()
                 && summary.title_types.is_empty()
                 && summary.file_item_ids.is_empty()
-                && exactly(
-                    &summary.properties,
-                    &[
-                        CONFIRMED_PROPERTY,
-                        DATE_FACTS,
-                        PRESENTATION_FACTS,
-                        PUBLICATION_PROVIDER,
-                        SOURCE_PROPERTY,
-                        SOURCE_KEY,
-                    ],
-                );
+                && summary.properties.len() == required.len() + usize::from(provider_changed)
+                && required.iter().all(|key| summary.properties.contains(*key));
         }
         &summary.created_item_ids == tags
             && tags.is_subset(&summary.touched_item_ids)
@@ -264,9 +266,11 @@ impl TaggedBinding {
         if !has_only_role(&file, ItemContentKind::File, FILE_TYPE) {
             return Ok(false);
         }
-        // Only the exact updated-Tag case permits parallel assertions. The
-        // view ignores tagged edges and the Tag must have no display refs.
-        // A full page cannot exclude another, possibly hidden, assertion.
+        // added_edges deduplicates endpoint pairs, so the updated Tag's one
+        // Work/Tag pair can include several assertions added in this batch.
+        // The date view ignores tagged edges, so their count is immaterial.
+        // The Tag must have no placement role or display refs and we refresh
+        // each affected branch. A full page cannot rule out a hidden edge.
         let tag_edges = self
             .tags
             .iter()

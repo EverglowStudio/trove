@@ -48,7 +48,7 @@ pub(super) fn create_tag_and_resync(
     changes
 }
 
-fn set_provider(item: &str, provider: &str) -> ItemMutation {
+pub(super) fn set_provider(item: &str, provider: &str) -> ItemMutation {
     ItemMutation::SetProperty {
         item: ItemRef::Id(item.into()),
         key: SOURCE_PROVIDER.into(),
@@ -149,6 +149,7 @@ enum CalendarEdit {
     TwoTagTitles,
     TagAndArtifactTitle,
     ProviderRegrouping,
+    TouchedTagProviderRegrouping,
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -169,6 +170,11 @@ async fn new_tag_and_artifact_title_refresh_only_the_two_retained_days() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn new_tag_with_provider_regrouping_removes_the_old_split_directory() {
     Box::pin(check_calendar(CalendarEdit::ProviderRegrouping)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn touched_tag_with_provider_regrouping_removes_the_old_split_directory() {
+    Box::pin(check_calendar(CalendarEdit::TouchedTagProviderRegrouping)).await;
 }
 
 async fn creator_fixture() -> DateFixture {
@@ -193,11 +199,14 @@ async fn check_calendar(case: CalendarEdit) {
         case,
         CalendarEdit::TagTitleOnly | CalendarEdit::TwoTagTitles
     );
-    let regroup = matches!(case, CalendarEdit::ProviderRegrouping);
+    let touched_tag = matches!(case, CalendarEdit::TouchedTagProviderRegrouping);
+    let regroup = touched_tag || matches!(case, CalendarEdit::ProviderRegrouping);
     let (days, expected_files, expected_reads): (&[u8], usize, usize) = match case {
         CalendarEdit::TagTitleOnly | CalendarEdit::TwoTagTitles => (&[2], 2, 3),
         CalendarEdit::TagAndArtifactTitle => (&[2, 3], 15, 6),
-        CalendarEdit::ProviderRegrouping => (&[2, 3], 16, 7),
+        CalendarEdit::ProviderRegrouping | CalendarEdit::TouchedTagProviderRegrouping => {
+            (&[2, 3], 16, 7)
+        }
     };
     let floor = now_ns();
     let f = if regroup {
@@ -210,7 +219,11 @@ async fn check_calendar(case: CalendarEdit) {
     let a = f.stage_file("first.jpg", JULY_02).await;
     project_page(&f, &a, JULY_02, "first.jpg", 1, "Album").await;
     let (work, artifact, binding) = f.representation(&a.0).await;
-    let mut changes = create_tag_and_resync(&work, &artifact, &binding);
+    let mut changes = if touched_tag {
+        updated::retag(&work, &artifact, &binding, &f.tag)
+    } else {
+        create_tag_and_resync(&work, &artifact, &binding)
+    };
     let b;
     let mut pages = vec![("2026-07-02/", &a.1)];
     if tag_title_only {
@@ -301,15 +314,21 @@ async fn check_calendar(case: CalendarEdit) {
     let edit = f.library.apply(id(), None, changes).await.unwrap();
     let snapshot = f.pin().await;
     let summary = resync_summary(&f, &previous, &snapshot.input).await;
-    let mut tags = vec![edit.created_items["fresh"].as_str()];
-    if matches!(case, CalendarEdit::TwoTagTitles) {
-        tags.push(&edit.created_items["second"]);
+    if touched_tag {
+        updated::assert_touched_summary(&summary, &work, &artifact, &a.0, &f.tag, true);
+    } else {
+        let mut tags = vec![edit.created_items["fresh"].as_str()];
+        if matches!(case, CalendarEdit::TwoTagTitles) {
+            tags.push(&edit.created_items["second"]);
+        }
+        assert_created_summary(&summary, &work, &artifact, &a.0, &tags, !tag_title_only);
     }
-    assert_created_summary(&summary, &work, &artifact, &a.0, &tags, !tag_title_only);
 
-    // Cross the two accepted title sets without changing any other evidence.
     let mut mismatch = *summary;
-    if tag_title_only {
+    if touched_tag {
+        // A source provider edit cannot replace a required property.
+        assert!(mismatch.properties.remove(PUBLICATION_PROVIDER));
+    } else if tag_title_only {
         assert!(mismatch.title_types.insert(ARTIFACT_TYPE.into()));
     } else {
         assert!(mismatch.title_types.remove(ARTIFACT_TYPE));
@@ -349,7 +368,7 @@ async fn check_calendar(case: CalendarEdit) {
         generation::install_generation(catalog, full.unwrap(), Some(installed.stamp())).await;
     let full_reads = f.namespace.materialization_count() - count;
     eprintln!(
-        "new tag {case:?} partial={} plan={planned:?} refresh={elapsed:?} materializations={reads} full={:?} materializations={full_reads}",
+        "tag {case:?} partial={} plan={planned:?} refresh={elapsed:?} materializations={reads} full={:?} materializations={full_reads}",
         matches!(refresh, DerivedRefresh::Partial { .. }),
         start.elapsed()
     );
