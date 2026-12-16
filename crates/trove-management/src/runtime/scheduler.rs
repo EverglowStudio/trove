@@ -12,7 +12,7 @@ use crate::store::{
 use publications::Publications;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, sea_query::Expr};
 use std::{
-    collections::{BTreeMap, btree_map::Entry},
+    collections::{BTreeMap, BTreeSet, btree_map::Entry},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::task::JoinSet;
@@ -166,6 +166,22 @@ struct PreparedCheck {
     run: runs::Model,
     account_guard: Option<AccountRunGuard>,
     scratch: Option<ScratchReservation>,
+}
+
+struct AdmissionScan<'a> {
+    probes: &'a mut history::Probes,
+    history_providers: BTreeSet<String>,
+    deferred_accounts: BTreeSet<String>,
+}
+
+impl<'a> AdmissionScan<'a> {
+    fn new(probes: &'a mut history::Probes) -> Self {
+        Self {
+            probes,
+            history_providers: BTreeSet::new(),
+            deferred_accounts: BTreeSet::new(),
+        }
+    }
 }
 
 async fn current_subscription(library: &Library, id: &str) -> Result<Option<SubscriptionItem>> {
@@ -420,7 +436,7 @@ impl Management {
                             Err(error) => record_check(error, "history_candidates"),
                         }
                     }
-                    let mut admitted = std::collections::BTreeSet::new();
+                    let mut admissions = AdmissionScan::new(&mut probes);
                     let regular = due_rows.into_iter().map(|r| (r.item_id, None, None));
                     let ready = reserved
                         .and_then(|r| history::retain_candidate(r, &candidates))
@@ -428,7 +444,10 @@ impl Management {
                     let fresh = if scan { candidates.as_slice() } else { &[] };
                     let background = fresh.iter().cloned().map(|(id, p)| (id, Some(p), None));
                     for (id, provider, reservation) in regular.chain(ready).chain(background) {
-                        if provider.as_ref().is_some_and(|p| admitted.contains(p)) {
+                        if provider
+                            .as_ref()
+                            .is_some_and(|p| admissions.history_providers.contains(p))
+                        {
                             continue;
                         }
                         if stop.is_cancelled() {
@@ -447,7 +466,7 @@ impl Management {
                                         &library,
                                         &id,
                                         provider.is_some(),
-                                        &mut probes,
+                                        &mut admissions,
                                         reservation,
                                     )
                                     .await
@@ -458,7 +477,7 @@ impl Management {
                                         let library = library.clone();
                                         let dispatch = manager.dispatch();
                                         if let Some(p) = provider {
-                                            admitted.insert(p);
+                                            admissions.history_providers.insert(p);
                                         }
                                         pending.spawn(
                                             async move {
@@ -649,6 +668,7 @@ impl Management {
         item: &trove_core::library::catalog::SubscriptionItem,
         state: &states::Model,
         now: i64,
+        deferred_accounts: &BTreeSet<String>,
     ) -> Result<(bool, Option<String>, Option<AccountRunGuard>)> {
         let original = match &state.active_command_id {
             Some(command) => runs::Entity::find_by_id(command),
@@ -728,6 +748,9 @@ impl Management {
                     }
                 }
                 if let Some(account_id) = config.account_ref.as_deref() {
+                    if deferred_accounts.contains(account_id) {
+                        return Ok((false, None, None));
+                    }
                     let Some(mut guard) = self.try_acquire_account_slot(account_id, &item.item_id)
                     else {
                         return Ok((false, None, None));
@@ -819,7 +842,7 @@ impl Management {
                     &library,
                     id,
                     history,
-                    &mut probes,
+                    &mut AdmissionScan::new(&mut probes),
                     reservation,
                 )
                 .await?
@@ -844,7 +867,7 @@ impl Management {
         library: &trove_core::library::Library,
         id: &str,
         history: bool,
-        probes: &mut history::Probes,
+        admissions: &mut AdmissionScan<'_>,
         reservation: Option<history::Reserved>,
     ) -> Result<Option<PreparedCheck>> {
         let (reclaim_abandoned, prepared_result) = {
@@ -898,8 +921,9 @@ impl Management {
             let mut left_pause = false;
             let mut account_guard: Option<AccountRunGuard> = None;
             if state.paused_reason.as_deref() == Some("credentials") {
-                let (resumed, abandoned, guard) =
-                    self.check_credential_pause(&item, &state, now).await?;
+                let (resumed, abandoned, guard) = self
+                    .check_credential_pause(&item, &state, now, &admissions.deferred_accounts)
+                    .await?;
                 reclaim_abandoned = abandoned;
                 account_guard = guard;
                 if !resumed {
@@ -1028,14 +1052,14 @@ impl Management {
                             ),
                         };
                         let Some((original, guard)) = reservation else {
-                            if probes.available(&request.provider) {
+                            if admissions.probes.available(&request.provider) {
                                 let mut eligible = false;
                                 self.store.admit_with_scan(
                                     workspace, &item, &request.artifact, plugin.metadata.view.as_ref(),
                                     target_caps, now, storage::Admission::CheckHistory(&mut eligible), None,
                                 ).await?;
                                 if eligible {
-                                    probes.start(request, admission.clone(), self.stop.clone());
+                                    admissions.probes.start(request, admission.clone(), self.stop.clone());
                                 }
                             }
                             return Ok(None);
@@ -1055,7 +1079,15 @@ impl Management {
                 }
                 if let Some(account_id) = item.subscription.config.account_ref.as_deref() {
                     if is_local && account_guard.is_none() {
+                        if admissions.deferred_accounts.contains(account_id) {
+                            return Ok(None);
+                        }
                         let Some(guard) = self.try_acquire_account_slot(account_id, id) else {
+                            // A release can race the next row. Let its wake restart
+                            // at the earliest due peer instead of admitting the tail.
+                            if !history {
+                                admissions.deferred_accounts.insert(account_id.to_owned());
+                            }
                             return Ok(None);
                         };
                         account_guard = Some(guard);

@@ -9,6 +9,9 @@ use weft_plugin_sdk::{
 
 const SOURCE: &str = "creator/history-file";
 const PEER: &str = "creator/peer";
+const TIED_PEER: &str = "creator/peer-tied";
+const LATE_PEER: &str = "creator/peer-late";
+const OTHER_PEER: &str = "creator/peer-other";
 const FILE: &str = "earlier-file";
 const CONTENT: &[u8] = b"history bytes from the synthetic provider";
 const HEAD: &[u8] = b"\0ordinary\xff";
@@ -58,7 +61,7 @@ impl Plugin for HistoryPlugin {
         request: DiscoverRequest,
     ) -> std::result::Result<DiscoveryStream, ConnectError> {
         let entry = match request.target.as_str() {
-            SOURCE | PEER => Target {
+            SOURCE | PEER | TIED_PEER | LATE_PEER | OTHER_PEER => Target {
                 id: request.target.clone(),
                 display_name: "Creator".into(),
                 directory: true,
@@ -946,6 +949,241 @@ async fn joined_history_yields_to_incremental_before_projection_and_recovers() {
     assert_eq!(run.state, "completed");
     assert!(run.finished_at_ms.is_some());
     assert_persisted_file(&host).await;
+    host.close().await;
+}
+
+async fn wait_for_next_interval(
+    store: &ManagementStore,
+    key: &SubscriptionKey,
+) -> crate::store::entities::subscription_runtime::Model {
+    loop {
+        let row = crate::store::subscriptions::state_in(&store.connection, key)
+            .await
+            .unwrap();
+        if row.active_command_id.is_none()
+            && row.next_check_at_ms.is_some_and(|due| due > store.now_ms())
+        {
+            return row;
+        }
+        tokio::task::yield_now().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn history_release_mid_scan_preserves_due_account_order() {
+    use crate::store::{
+        entities::{subscription_run as runs, subscription_runtime as states},
+        subscriptions::state_in,
+    };
+    use futures::FutureExt;
+    use sea_orm::sea_query::Expr;
+
+    let now = utc_ms("2026-12-15T00:00:00Z");
+    let mut host = TestHost::open_with_time(tempfile::tempdir_in("/tmp").unwrap(), Some(now)).await;
+    let (tx, listings) = std::sync::mpsc::channel();
+    let read = Arc::new(tokio::sync::Barrier::new(2));
+    host.attach_plugin(HistoryPlugin {
+        provider: CAPABLE_PROVIDER,
+        listings: tx,
+        read_barrier: Some(read.clone()),
+    })
+    .await;
+    let m = &host.management;
+    let store = &m.store;
+    let account = create_account(store, CAPABLE_PROVIDER, "history")
+        .await
+        .account
+        .id
+        .to_string();
+    let other = create_account(store, CAPABLE_PROVIDER, "other")
+        .await
+        .account
+        .id
+        .to_string();
+    let source = history_subscription(&host, SOURCE, Some(account.clone()), &[]).await;
+    m.check_subscription_for_test(SPACE, &source.item_id)
+        .await
+        .unwrap();
+    assert_eq!(listings.try_recv().unwrap().target, SOURCE);
+
+    let peer =
+        async |target: &str| history_subscription(&host, target, Some(account.clone()), HEAD).await;
+    let late = peer(LATE_PEER).await;
+    let mut tied = [(PEER, peer(PEER).await), (TIED_PEER, peer(TIED_PEER).await)];
+    tied.sort_by(|a, b| a.1.item_id.cmp(&b.1.item_id));
+    let independent = history_subscription(&host, OTHER_PEER, Some(other), HEAD).await;
+    // Publish all four due times atomically so no scan can see a partial queue.
+    let schedule = async |last: i64| {
+        let tx = store.begin().await.unwrap();
+        for (key, due) in [
+            (&tied[0].1, last - 2),
+            (&tied[1].1, last - 2),
+            (&independent, last - 1),
+            (&late, last),
+        ] {
+            states::Entity::update_many()
+                .col_expr(states::Column::NextCheckAtMs, Expr::val(due))
+                .filter(states::Column::SubscriptionItemId.eq(&key.item_id))
+                .exec(&tx)
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+    };
+    schedule(now + 1000).await;
+    m.start_history_scheduler_for_test(SPACE);
+    tokio::time::timeout(Duration::from_secs(15), async {
+        read.wait().await;
+        let request = listings.try_recv().unwrap();
+        assert!(matches!(
+            request.incremental.start,
+            Some(Boundary::Backfill(_))
+        ));
+        let before = state_in(&store.connection, &source).await.unwrap();
+        let command = before.active_command_id.as_ref().unwrap();
+        let mut gate = store.subscription_gate.lock().await;
+        schedule(now).await;
+        m.wake_subscription_scheduler();
+        // Queue our next lock before releasing this one. The FIFO gate then lets
+        // the dispatcher prepare at most one row between observations.
+        while state_in(&store.connection, &independent)
+            .await
+            .unwrap()
+            .active_command_id
+            .is_none()
+        {
+            let next = tokio::task::unconstrained(store.subscription_gate.lock());
+            tokio::pin!(next);
+            assert!(futures::poll!(&mut next).is_pending());
+            drop(gate);
+            gate = next.await;
+        }
+        assert!(m.account_slot_has_waiters_for_test(&account));
+        for key in [&tied[0].1, &tied[1].1, &late] {
+            let row = state_in(&store.connection, key).await.unwrap();
+            assert!(row.active_command_id.is_none() && row.next_check_at_ms.unwrap() <= now);
+        }
+        // Let the owned transfer finish between the second and third checks.
+        // The gate holds settlement but does not prevent the projecting handoff.
+        let _ = store.schedule_changed.notified().now_or_never();
+        read.wait().await;
+        assert_eq!(m.wait(command).await.unwrap().state, "completed");
+        store.schedule_changed.notified().await;
+        let run = runs::Entity::find_by_id(command)
+            .one(&store.connection)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(run.state, "projecting");
+        assert!(run.finished_at_ms.is_none());
+        assert!(!m.account_slot_has_waiters_for_test(&account));
+        drop(gate);
+
+        for key in [&independent, &tied[0].1, &tied[1].1, &late] {
+            let row = wait_for_next_interval(store, key).await;
+            assert_eq!(row.checkpoint_bytes, b"new-head");
+        }
+        let row = wait_for_next_interval(store, &source).await;
+        assert_eq!(row.checkpoint_bytes, HEAD);
+        assert_eq!(row.next_check_at_ms, before.next_check_at_ms);
+        assert_eq!(
+            runtime_wire(&row).unwrap().backfills[0].history.published,
+            1
+        );
+    })
+    .await
+    .unwrap();
+    let mut order = Vec::new();
+    for request in listings.try_iter() {
+        assert!(
+            matches!(&request.incremental.start, Some(Boundary::Checkpoint(bytes)) if bytes == HEAD)
+        );
+        order.push(request.target);
+    }
+    assert_eq!(order.len(), 4);
+    order.retain(|target| target != OTHER_PEER);
+    assert_eq!(order, [tied[0].0, tied[1].0, LATE_PEER]);
+    host.close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn frozen_increment_recovers_first_and_a_missing_route_does_not_block_a_ready_peer() {
+    use crate::store::{entities::subscription_run as runs, subscriptions::state_in};
+
+    let now = utc_ms("2026-12-15T00:00:00Z");
+    let mut host = TestHost::open_with_time(tempfile::tempdir_in("/tmp").unwrap(), Some(now)).await;
+    let (tx, listings) = std::sync::mpsc::channel();
+    let plugin = HistoryPlugin {
+        provider: CAPABLE_PROVIDER,
+        listings: tx,
+        read_barrier: None,
+    };
+    host.attach_plugin(plugin.clone()).await;
+    let store = &host.management.store;
+    let account = create_account(store, CAPABLE_PROVIDER, "recovery")
+        .await
+        .account
+        .id
+        .to_string();
+    let mut draft = base_draft(
+        &store.node_id,
+        CAPABLE_PROVIDER,
+        TIED_PEER,
+        Some(account.clone()),
+    );
+    draft.config.route_policy = SubscriptionRoute::Inherit;
+    let waiting = host
+        .management
+        .ensure_subscription(EnsureSubscriptionRequest {
+            workspace_id: SPACE.into(),
+            command_id: id(),
+            draft_json: serde_json::to_vec(&draft).unwrap(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .key
+        .into_option()
+        .unwrap();
+    let before = state_in(&store.connection, &waiting).await.unwrap();
+    assert_eq!(before.next_check_at_ms, Some(now));
+    let source = history_subscription(&host, SOURCE, Some(account.clone()), HEAD).await;
+    let item = store
+        .library(SPACE)
+        .unwrap()
+        .catalog()
+        .subscription(source.item_id)
+        .await
+        .unwrap();
+    let frozen = store
+        .admit_subscription(SPACE, &item, "v1", None, None, now)
+        .await
+        .unwrap()
+        .unwrap();
+
+    // Reopen with a frozen command, an older unroutable row and a later ready row.
+    let mut host = TestHost::open_with_time(host.close().await, Some(now + 1)).await;
+    host.attach_plugin(plugin).await;
+    let peer = history_subscription(&host, PEER, Some(account), HEAD).await;
+    let store = &host.management.store;
+    host.management.start_scheduler(SPACE);
+    let settled = tokio::time::timeout(
+        Duration::from_secs(10),
+        wait_for_next_interval(store, &peer),
+    )
+    .await
+    .unwrap();
+    assert_eq!(settled.checkpoint_bytes, b"new-head");
+    assert_eq!(state_in(&store.connection, &waiting).await.unwrap(), before);
+    let run = runs::Entity::find_by_id(frozen.command_id)
+        .one(&store.connection)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(run.state, "completed");
+    assert_eq!(listings.try_recv().unwrap().target, SOURCE);
+    assert_eq!(listings.try_recv().unwrap().target, PEER);
+    assert!(listings.try_recv().is_err());
     host.close().await;
 }
 
