@@ -4,6 +4,169 @@ use futures::{StreamExt, future::BoxFuture, stream::FuturesUnordered};
 use std::collections::BTreeSet;
 
 pub(super) const RESERVE_BYTES: u128 = 500 * 1024 * 1024 * 1024;
+pub(super) const SCAN_MS: i64 = 8_000;
+const LOOKAHEAD_MS: i64 = 2 * SCAN_MS;
+
+#[derive(PartialEq, Eq, PartialOrd, Ord)]
+struct Check {
+    at: i64,
+    id: String,
+    revision: u64,
+}
+
+struct Turn {
+    admitted_at: i64,
+    waiting: Option<Check>,
+}
+
+// Only a committed new history occurrence grants another turn. Missing entries
+// cover both cold starts and spent turns, including after a failed probe.
+#[derive(Default)]
+pub(super) struct Turns(BTreeMap<String, Turn>);
+
+impl Turns {
+    pub fn admitted(&mut self, account: &str, now: i64) {
+        if account.is_empty() {
+            return;
+        }
+        // Bound idle entries even if accounts are repeatedly replaced.
+        if self.0.len() >= store::MAX_PAGE as usize
+            && !self.0.contains_key(account)
+            && let Some((oldest, _)) = self
+                .0
+                .iter()
+                .min_by_key(|(_, turn)| (turn.waiting.is_some(), turn.admitted_at))
+        {
+            self.0.remove(&oldest.clone());
+        }
+        self.0.insert(
+            account.to_owned(),
+            Turn {
+                admitted_at: now,
+                waiting: None,
+            },
+        );
+    }
+
+    pub fn lookahead(&mut self, now: i64, history: bool) -> i64 {
+        self.0
+            .retain(|_, turn| turn.waiting.as_ref().is_none_or(|check| check.at > now));
+        if history && !self.0.is_empty() {
+            LOOKAHEAD_MS
+        } else {
+            0
+        }
+    }
+}
+
+impl AdmissionScan<'_> {
+    pub(super) async fn index_upcoming(
+        &mut self,
+        library: &Library,
+        row: (i64, String),
+    ) -> Result<()> {
+        if let Some(item) = current_subscription(library, &row.1).await?
+            && let Some(account) = item.subscription.config.account_ref
+            && let Some(turn) = self.turns.0.get(&account)
+            && turn.waiting.as_ref().is_none_or(|check| check.id == row.1)
+        {
+            self.upcoming.entry(account).or_default().push(row);
+        }
+        Ok(())
+    }
+
+    // Fresh Catalog and runtime checks under the same gate as history admission.
+    // A later check cannot replace or extend an existing deadline.
+    pub(super) async fn yield_history(
+        &mut self,
+        manager: &Management,
+        library: &Library,
+        workspace: &str,
+        current: &SubscriptionItem,
+        account: &str,
+    ) -> Result<bool> {
+        let Some(turn) = self.turns.0.get_mut(account) else {
+            return Ok(false);
+        };
+        let mut rows = self.upcoming.remove(account).unwrap_or_default();
+        rows.sort_unstable();
+        let through = manager.store.now_ms().saturating_add(LOOKAHEAD_MS);
+        let mut first: Option<Check> = None;
+        for (due, id) in rows {
+            // A provider floor can only push a row further back in this order.
+            if first
+                .as_ref()
+                .is_some_and(|check| (due, &id) >= (check.at, &check.id))
+            {
+                break;
+            }
+            let peer;
+            let item = if id == current.item_id {
+                current
+            } else {
+                let Some(item) = current_subscription(library, &id).await? else {
+                    continue;
+                };
+                peer = item;
+                &peer
+            };
+            let draft = &item.subscription;
+            let config = &draft.config;
+            if !config.enabled
+                || config.execution_node_id != manager.store.node_id
+                || config.account_ref.as_deref() != Some(account)
+            {
+                continue;
+            }
+            let supported = manager
+                .plugins
+                .lock()
+                .await
+                .current
+                .get(&draft.source_provider)
+                .is_some_and(|plugin| {
+                    plugin
+                        .metadata
+                        .validate_subscription_config(draft.kind, &draft.external_id.value, config)
+                        .is_ok()
+                });
+            if !supported {
+                continue;
+            }
+            if let Some(at) = manager
+                .store
+                .upcoming_ordinary_at(workspace, item, due, through)
+                .await?
+            {
+                let check = Check {
+                    at,
+                    id,
+                    revision: item.revision,
+                };
+                if first.as_ref().is_none_or(|other| check < *other) {
+                    first = Some(check);
+                }
+            }
+        }
+        if first
+            .as_ref()
+            .is_some_and(|check| check.at <= manager.store.now_ms())
+        {
+            // It became due after the regular scan. Rescan before taking its slot.
+            self.turns.0.remove(account);
+            manager.wake_subscription_scheduler();
+        } else if turn.waiting.is_some() && turn.waiting != first {
+            self.turns.0.remove(account);
+            return Ok(false);
+        } else if first.is_some() {
+            turn.waiting = first;
+        } else {
+            return Ok(false);
+        }
+        self.deferred_accounts.insert(account.to_owned());
+        Ok(true)
+    }
+}
 
 #[derive(Default)]
 struct Candidates {

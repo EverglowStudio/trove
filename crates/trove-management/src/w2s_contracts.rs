@@ -151,12 +151,20 @@ impl TestHost {
         clock: Option<i64>,
         scratch: Option<Arc<crate::scratch::ScratchAdmission>>,
     ) -> Self {
+        let clock = clock.map(|now| Arc::new(move || now) as Arc<dyn Fn() -> i64 + Send + Sync>);
+        Self::open_with_clock(root, clock, scratch).await
+    }
+    async fn open_with_clock(
+        root: tempfile::TempDir,
+        clock: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
+        scratch: Option<Arc<crate::scratch::ScratchAdmission>>,
+    ) -> Self {
         let url = format!("sqlite:{}", root.path().join("management.db").display());
         let owner = Owner::open(&url).await.unwrap();
         let platform = Arc::new(Store::open(&url).await.unwrap());
         let mut store = ManagementStore::open(&platform).await.unwrap();
-        if let Some(now) = clock {
-            store = store.with_clock(Arc::new(move || now));
+        if let Some(clock) = clock {
+            store = store.with_clock(clock);
         }
         store.attach_owner(&owner);
         let logs = root.path().join("logs");

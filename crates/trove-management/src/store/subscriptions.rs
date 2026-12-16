@@ -1688,6 +1688,61 @@ impl ManagementStore {
         Ok(Some(route))
     }
 
+    // Look ahead without going through Scheduled, which may advance the schedule
+    // or merge a pending manual request. A provider hold can outlive the raw due time.
+    pub(crate) async fn upcoming_ordinary_at(
+        &self,
+        workspace: &str,
+        item: &SubscriptionItem,
+        due: i64,
+        through: i64,
+    ) -> Result<Option<i64>> {
+        use sea_orm::TransactionTrait;
+        use states::Column as C;
+        let draft = &item.subscription;
+        let Some(account) = &draft.config.account_ref else {
+            return Ok(None);
+        };
+        let tx = self.connection.begin().await?;
+        let result = async {
+            let Some(bytes) = states::Entity::find_by_id(&item.item_id)
+                .select_only()
+                .column(C::BackfillWindows)
+                .filter(C::WorkspaceId.eq(workspace))
+                .filter(C::ProviderId.eq(&draft.source_provider))
+                .filter(C::NextCheckAtMs.eq(due))
+                .filter(C::ActiveCommandId.is_null())
+                .filter(C::PausedReason.is_null())
+                .into_tuple::<Vec<u8>>()
+                .one(&tx)
+                .await?
+            else {
+                return Ok(None);
+            };
+            if next_window(&unpack::<Vec<_>>(&bytes)?, true).is_some() {
+                return Ok(None);
+            }
+            let at = earliest_check(&tx, &item.item_id, due, None).await?;
+            if at > through
+                || self
+                    .subscription_route_in(&tx, workspace, item)
+                    .await?
+                    .is_none()
+                || !self
+                    .subscription_account_ready(&tx, account, &draft.source_provider)
+                    .await?
+                || !self
+                    .inventory_allows_subscription_in(&tx, workspace, draft, at)
+                    .await?
+            {
+                return Ok(None);
+            }
+            Ok(Some(at))
+        }
+        .await;
+        finish(tx, result).await
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn admit_subscription_in(
         &self,

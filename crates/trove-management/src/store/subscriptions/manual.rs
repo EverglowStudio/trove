@@ -235,7 +235,7 @@ impl ManagementStore {
         Ok(true)
     }
 
-    async fn manual_account_ready(
+    pub(super) async fn subscription_account_ready(
         &self,
         tx: &DatabaseTransaction,
         id: &str,
@@ -456,7 +456,7 @@ impl ManagementStore {
             } else if let Some(account) = &config.account_ref
                 && config.execution_node_id == self.node_id
                 && !self
-                    .manual_account_ready(tx, account, &state.provider_id)
+                    .subscription_account_ready(tx, account, &state.provider_id)
                     .await?
             {
                 order.reject("account_unavailable");
