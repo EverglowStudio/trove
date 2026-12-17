@@ -38,7 +38,8 @@ fn chunks(file: &str) -> u8 {
     match file {
         OLD => 64,
         NEW => 48,
-        RESUME_FILE => 96,
+        // Three full retry segments and a final tail, within the 4 MiB staging limit.
+        RESUME_FILE => 112,
         _ => panic!("unexpected pair file"),
     }
 }
@@ -117,6 +118,30 @@ pub(super) async fn discover(
     Ok(Box::pin(futures::stream::iter([Ok(frame)])))
 }
 
+async fn resume_gate(call: &Call) -> Result<(), ConnectError> {
+    let mut socket =
+        tokio::net::UnixStream::connect(std::env::var_os("TROVE_FIXTURE_EVENTS").unwrap())
+            .await
+            .unwrap();
+    socket.write_u8(b'w').await.unwrap();
+    let reply = tokio::select! {
+        _ = call.cancelled.cancelled() => return Err(ConnectError::canceled("fixture cancelled")),
+        reply = socket.read_u8() => reply.unwrap(),
+    };
+    let mut error = ConnectError::unavailable("fixture upstream unavailable");
+    match reply {
+        b'r' => return Ok(()),
+        b'!' => {}
+        b't' => {
+            error
+                .trailers_mut()
+                .insert("retry-after", "900".parse().unwrap());
+        }
+        _ => panic!("unexpected resume gate reply"),
+    }
+    Err(error)
+}
+
 pub(super) fn read(call: Call, request: ReadRequest) -> Result<PluginStream, ConnectError> {
     let id = request.target.id.clone();
     let bytes = body(&id);
@@ -140,7 +165,7 @@ pub(super) fn read(call: Call, request: ReadRequest) -> Result<PluginStream, Con
                 // The retry has now exceeded the first high water by one frame only.
                 (RESUME_FILE, 2) if start == READ_PREFIX => progress_gate(&call, b'p').await?,
                 // Leave a partial CAS block past the verified prefix on each interrupted Read.
-                (RESUME_FILE, n) if n * CHUNK == READ_PREFIX + CHUNK => progress_gate(&call, b'w').await?,
+                (RESUME_FILE, n) if n * CHUNK == READ_PREFIX + CHUNK => resume_gate(&call).await?,
                 (OLD, FIRST_CHUNKS) => progress_gate(&call, b'a').await?,
                 (OLD, HISTORY_CHUNKS) => progress_gate(&call, b'c').await?,
                 (NEW, FIRST_CHUNKS) => progress_gate(&call, b'b').await?,

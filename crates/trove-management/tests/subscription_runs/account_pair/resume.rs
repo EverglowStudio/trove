@@ -1,22 +1,35 @@
 //! Local automatic history must keep the same command beyond the single file retry.
 use super::*;
 
-enum RetryProgress {
-    FullBlocks,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Scenario {
+    Resume,
     PartialBlock,
+    ThirdFailure,
+    RetryAfter,
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn automatic_history_resumes_verified_blocks_after_two_unavailable_reads() {
-    contract(RetryProgress::FullBlocks).await;
+    contract(Scenario::Resume).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn automatic_history_stops_when_the_retry_only_advances_the_high_water() {
-    contract(RetryProgress::PartialBlock).await;
+    contract(Scenario::PartialBlock).await;
 }
 
-async fn contract(retry: RetryProgress) {
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn automatic_history_stops_after_a_third_failure_even_with_new_blocks() {
+    contract(Scenario::ThirdFailure).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn automatic_history_honors_retry_after_on_the_second_read() {
+    contract(Scenario::RetryAfter).await;
+}
+
+async fn contract(scenario: Scenario) {
     let clock = Arc::new(AtomicI64::new(START));
     let read = clock.clone();
     let h = Harness::database_with_clock(
@@ -27,7 +40,7 @@ async fn contract(retry: RetryProgress) {
         Some(Arc::new(move || read.load(Ordering::SeqCst))),
     )
     .await;
-    let result = AssertUnwindSafe(resume_history(&h, &clock, retry))
+    let result = AssertUnwindSafe(resume_history(&h, &clock, scenario))
         .catch_unwind()
         .await;
     let error = h.finish_with_gate_drain(result.is_err()).await;
@@ -37,7 +50,7 @@ async fn contract(retry: RetryProgress) {
     }
 }
 
-async fn resume_history(h: &Harness, clock: &AtomicI64, retry: RetryProgress) -> Option<String> {
+async fn resume_history(h: &Harness, clock: &AtomicI64, scenario: Scenario) -> Option<String> {
     let (account, _) = fixture_account(h, "ready").await;
     let key = subscribe(h, &account, RESUME_ARCHIVE, 3600).await;
     let mut scans = h.management.start_history_scheduler_for_test(SPACE);
@@ -81,12 +94,9 @@ async fn resume_history(h: &Harness, clock: &AtomicI64, retry: RetryProgress) ->
         assert_eq!(current.checkpoint, ARCHIVE_HEAD);
         assert_eq!(h.management.job(command).await.unwrap().published_files, 0);
         read.release().await;
-        if start == 2 * READ_PREFIX {
-            break;
-        }
 
         // A 64 KiB tail raises the high water by 32 KiB but verifies no new block.
-        let partial = start == READ_PREFIX && matches!(retry, RetryProgress::PartialBlock);
+        let partial = start == READ_PREFIX && scenario == Scenario::PartialBlock;
         if start == READ_PREFIX && !partial {
             gate(h, b'p').await.release().await;
         }
@@ -108,6 +118,18 @@ async fn resume_history(h: &Harness, clock: &AtomicI64, retry: RetryProgress) ->
         })
         .await
         .expect("writer did not receive the partial block");
+        if start == 2 * READ_PREFIX {
+            if scenario == Scenario::Resume {
+                fault.release().await;
+            } else {
+                fault.reply(b'!').await;
+            }
+            break;
+        }
+        if start == READ_PREFIX && scenario == Scenario::RetryAfter {
+            fault.reply(b't').await;
+            break;
+        }
         fault.reply(b'!').await;
         if partial {
             break;
@@ -146,7 +168,7 @@ async fn resume_history(h: &Harness, clock: &AtomicI64, retry: RetryProgress) ->
     assert_eq!(run.previous_checkpoint, ARCHIVE_HEAD);
     assert_eq!(run.committed_checkpoint, ARCHIVE_HEAD);
     let job = h.management.job(command).await.unwrap();
-    if matches!(retry, RetryProgress::PartialBlock) {
+    if scenario != Scenario::Resume {
         assert_eq!(window.through, pending.backfills[0].through);
         assert_eq!(window.history.batches, 0);
         assert_eq!(window.history.scanned, 0);
@@ -158,6 +180,18 @@ async fn resume_history(h: &Harness, clock: &AtomicI64, retry: RetryProgress) ->
             run.error.and_then(|e| e.as_known()),
             Some(TaskErrorCode::Unavailable)
         );
+        if scenario == Scenario::RetryAfter {
+            assert_eq!(
+                window.history.next_at_ms,
+                window.history.last_finished_at_ms + 900_000
+            );
+            assert!(
+                run.diagnostic_label
+                    .as_deref()
+                    .unwrap()
+                    .ends_with("/retry_after_900")
+            );
+        }
         assert_eq!((run.published, run.failed), (0, 1));
         assert_eq!(job.state, "failed");
         assert_eq!((job.published_files, job.published_bytes), (0, 0));
