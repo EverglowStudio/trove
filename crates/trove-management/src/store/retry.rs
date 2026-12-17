@@ -182,8 +182,8 @@ impl Decision {
     }
 }
 
-/// Follow the primary typed error only. Both HTTP dates and delta-seconds
-/// can arrive in Connect response metadata, including on a streaming error.
+/// Honor the longest valid Retry-After across all headers and trailers of
+/// the first Connect error in the primary chain.
 pub(crate) fn server_wait_ms(error: &Error, now: i64) -> i64 {
     let mut source: &(dyn std::error::Error + 'static) = error;
     for _ in 0..weft_host_logging::MAX_ERROR_DEPTH {
@@ -194,8 +194,9 @@ pub(crate) fn server_wait_ms(error: &Error, now: i64) -> i64 {
         }) {
             return [rpc.response_headers(), rpc.trailers()]
                 .into_iter()
-                .filter_map(|headers| headers.get("retry-after")?.to_str().ok())
+                .flat_map(|headers| headers.get_all("retry-after"))
                 .filter_map(|value| {
+                    let value = value.to_str().ok()?;
                     if let Some(seconds) = number(value) {
                         return Some(seconds.min(86_400) as i64 * 1000);
                     }
@@ -303,16 +304,57 @@ mod tests {
     fn schedule_retry_reads_only_typed_retry_after() {
         let mut rpc = ConnectError::unavailable("retry-after: 9999");
         rpc.response_headers_mut()
-            .insert("retry-after", "60".parse().unwrap());
-        rpc.trailers_mut().insert(
-            "retry-after",
-            "Thu, 01 Jan 1970 00:02:00 GMT".parse().unwrap(),
-        );
+            .append("retry-after", b"\xff".as_slice().try_into().unwrap());
+        for value in ["invalid", "60", "10"] {
+            rpc.response_headers_mut()
+                .append("retry-after", value.parse().unwrap());
+        }
+        for value in ["5", "Thu, 01 Jan 1970 00:02:00 GMT", "-1"] {
+            rpc.trailers_mut()
+                .append("retry-after", value.parse().unwrap());
+        }
         let cause = Error::Ingest(weft_ingest::Error::Provider(weft_plugin_host::Error::Rpc(
             Arc::new(rpc),
         )));
         assert_eq!(server_wait_ms(&cause, 500), 119_500);
         assert_eq!(server_wait_ms(&cause, 100_000), 60_000);
+    }
+
+    #[test]
+    fn schedule_retry_ignores_unusable_metadata_and_nested_rpc() {
+        let mut nested = ConnectError::unavailable("fixture");
+        nested
+            .trailers_mut()
+            .insert("retry-after", "900".parse().unwrap());
+        let mut rpc = ConnectError::unavailable("retry-after: 9999").with_source(nested);
+        rpc.response_headers_mut()
+            .append("retry-after", "-1".parse().unwrap());
+        rpc.trailers_mut()
+            .append("retry-after", "invalid".parse().unwrap());
+        assert_eq!(server_wait_ms(&Error::Catalog(Arc::new(rpc)), 500), 0);
+    }
+
+    #[test]
+    fn schedule_retry_bounds_duplicate_retry_after_for_direct_rpc() {
+        use weft_core::{files::FileError, managed_files::ManagedFileError};
+
+        for (value, expected) in [
+            ("60", 60_000),
+            ("86401", 86_400_000),
+            ("Sat, 03 Jan 1970 00:00:00 GMT", 86_400_000),
+        ] {
+            let mut rpc = ConnectError::unavailable("fixture");
+            for header in ["1", value] {
+                rpc.response_headers_mut()
+                    .append("retry-after", header.parse().unwrap());
+            }
+            let file = ManagedFileError::File(FileError::Remote(rpc));
+            let cause = Error::Ingest(weft_ingest::Error::Cas(Arc::new(file)));
+            let wait = server_wait_ms(&cause, 0);
+            assert_eq!(wait, expected);
+            let fault = Fault::classify(ErrorCode::Unavailable, Some("fixture.http_429"));
+            assert_eq!(fault.plan(1, 0, wait).wait_ms, expected.max(300_000));
+        }
     }
 
     #[test]
