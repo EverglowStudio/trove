@@ -3319,6 +3319,237 @@ async fn w3a_auto_cancel_reservation_eligibility_and_charge_time() {
     check_offline_url(&url).await;
 }
 
+#[tokio::test(start_paused = true)]
+async fn w3a_auto_cancel_blocked_retry_keeps_the_admitted_batch_baseline() {
+    use crate::account_inventory::auto_cancel::progress_signature;
+    use weft_ingest::jobs::SkipReason;
+
+    let clock = VirtualClock::new(base_time_ms());
+    let cycle = clock.now_ms() + 2 * AUTO_CANCEL_LEAD_MS;
+    let mut host = VirtualHost::open(clock.clone()).await;
+    let target = "creator/settlement";
+    let peer = "creator/ordinary";
+    let deleted = MockMedia::new(target, "deleted");
+    let checkpoint = b"unchanged".to_vec();
+    let mut provider = MockState::new(PROVIDER, ARTIFACT, true);
+    let membership = active_membership(target, "plan", "Monthly", Some(cycle), None, false);
+    provider.set_review(
+        "remote",
+        target,
+        "plan",
+        Some(make_terms(
+            membership.clone(),
+            p::CancellationEffect::KeepAccessUntilExpiry,
+            vec![],
+            "$12",
+        )),
+    );
+    provider.set_page(
+        "remote",
+        COLLECTION_MEMBERSHIPS,
+        vec![
+            p::InventoryObservation::Membership { membership },
+            p::InventoryObservation::Membership {
+                membership: active_membership(peer, "other", "Monthly", None, None, false),
+            },
+        ],
+        true,
+    );
+    provider.push_discover(
+        target,
+        DiscoverStep::Publish {
+            items: vec![deleted.clone()],
+            checkpoint: checkpoint.clone(),
+        },
+    );
+    provider.push_discover(
+        target,
+        DiscoverStep::FulfillOfferedRetries {
+            checkpoint: checkpoint.clone(),
+            extra_items: Vec::new(),
+            drop_unseen: BTreeSet::new(),
+        },
+    );
+    let state = Arc::new(Mutex::new(provider));
+    host.attach_provider(state.clone(), None).await;
+    let account = host.create_account(PROVIDER, "remote", "Settlement").await;
+    host.save_credential(account, 0, "sid=settlement").await;
+    host.set_rule(
+        account,
+        COLLECTION_MEMBERSHIPS,
+        0,
+        ReconciliationMode::Conservative,
+        Some(AutoCancelPolicy {
+            enabled: true,
+            target_overrides: BTreeMap::new(),
+            route: direct_route(),
+            reason_id: None,
+            anti_renewal_priority: false,
+        }),
+        None,
+    )
+    .await;
+    host.refresh_and_apply(account, COLLECTION_MEMBERSHIPS)
+        .await;
+    host.defer_periodic_checks(account, COLLECTION_MEMBERSHIPS, cycle)
+        .await;
+    let m = &host.management;
+    let store = &m.store;
+    let subscription = async |name: &str| {
+        let association = store
+            .find_valid_auto_cancel_association(
+                SPACE,
+                PROVIDER,
+                &account.to_string(),
+                Some(COLLECTION_MEMBERSHIPS),
+                name,
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        host.library()
+            .catalog()
+            .subscription(association.item_id)
+            .await
+            .unwrap()
+    };
+    let item = subscription(target).await;
+    let other = subscription(peer).await;
+    let key = SubscriptionKey {
+        workspace_id: SPACE.into(),
+        item_id: item.item_id.clone(),
+        ..Default::default()
+    };
+    let retries = vec![deleted.id.clone(), "pending".to_owned()];
+    store
+        .seed_subscription(
+            &key,
+            &item.subscription.config.filters,
+            SeedSubscriptionRuntimeRequest {
+                checkpoint: checkpoint.clone(),
+                retry_keys: retries.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    suppress_expired_member(m, &deleted, clock.now_ms()).await;
+
+    // Drive the scheduler explicitly so the peer owns the account across two billing ticks.
+    let tick = async || m.run_auto_cancel_tick(Some(account)).await.unwrap();
+    let check = async |id: &str| m.check_subscription_for_test(SPACE, id).await.unwrap();
+    let runtime = async || m.get_subscription(key.clone()).await.unwrap().runtime;
+    let reservation = async || host.list_auto_cancels(account).await.remove(0);
+    clock.advance_to(cycle - AUTO_CANCEL_LEAD_MS).await;
+    assert_eq!(tick().await.pulls_triggered, 1);
+    let first = reservation().await;
+    assert_eq!(first.state, AutoCancelState::Pulling);
+    assert_eq!(first.pull_last_progress_at_ms, Some(clock.now_ms()));
+    assert_eq!(
+        first.pull_last_progress_signature,
+        Some(progress_signature(&checkpoint, &retries))
+    );
+    check(&item.item_id).await;
+    let history = store.subscription_history(&key, "", 1, true).await.unwrap();
+    let run = &history.runs[0];
+    assert_eq!(run.command_id, first.pull_command_ids[0]);
+    assert_eq!(run.state, "completed");
+    assert_eq!((run.published, run.skipped), (0, 1));
+    assert_eq!(run.previous_checkpoint, checkpoint);
+    assert_eq!(run.committed_checkpoint, checkpoint);
+    let skips = crate::skips::from_wire(run.skipped, &run.skip_counts).unwrap();
+    assert!(
+        skips
+            .iter()
+            .any(|(_, reason, count)| reason == SkipReason::Suppressed && count == 1)
+    );
+    let remaining = runtime().await.retry_keys.clone();
+    assert_eq!(remaining, ["pending"]);
+
+    store
+        .admit_subscription_with_options(
+            SPACE,
+            &other,
+            ARTIFACT,
+            None,
+            Some(&mock_target_caps()),
+            clock.now_ms(),
+            true,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    for _ in 0..2 {
+        clock.advance_ms(1_000).await;
+        let report = tick().await;
+        assert_eq!(report.checked, 1);
+        assert_eq!((report.pulls_triggered, report.alerted), (0, 0));
+        assert_eq!(reservation().await, first);
+        assert!(state.lock().await.cancel_calls.is_empty());
+    }
+    check(&other.item_id).await;
+    clock.advance_ms(1_000).await;
+    assert_eq!(tick().await.pulls_triggered, 1);
+    let next = reservation().await;
+    assert_eq!(next.pull_command_ids.len(), 2);
+    assert_eq!(next.pull_command_ids[0], first.pull_command_ids[0]);
+    assert_ne!(next.pull_command_ids[0], next.pull_command_ids[1]);
+    assert_eq!(
+        next.pull_last_progress_signature,
+        Some(progress_signature(&checkpoint, &remaining))
+    );
+    assert_eq!(next.pull_last_progress_at_ms, Some(clock.now_ms()));
+    check(&item.item_id).await;
+    assert!(runtime().await.retry_keys.is_empty());
+    assert_eq!(tick().await.cancels_sent, 1);
+    assert_eq!(reservation().await.state, AutoCancelState::Completed);
+    assert_eq!(state.lock().await.cancel_calls.len(), 1);
+    let (_root, url) = host.close().await;
+    check_offline_url(&url).await;
+}
+
+async fn suppress_expired_member(m: &Management, deleted: &MockMedia, expires_at_ms: i64) {
+    use trove_core::library::catalog::projection::PublicationMetadata;
+
+    let metadata = PublicationMetadata::parse(&deleted.to_target().public_metadata).unwrap();
+    let mut export = m
+        .store
+        .export_active_deletion_suppressions(SPACE)
+        .await
+        .unwrap();
+    export.entries.push(crate::ActiveDeletionSuppression {
+        trash_id: id(),
+        workspace_id: SPACE.into(),
+        operator: "library-owner".into(),
+        command_id: id(),
+        deletion_revision: 1,
+        trashed_at_ms: expires_at_ms - crate::recently_deleted::RETENTION_MS,
+        expires_at_ms,
+        state: crate::DeletionSuppressionState::Expired,
+        member_class: crate::ExportedMemberClass::Platform,
+        source_member_key: metadata
+            .member_external_id(PROVIDER)
+            .unwrap()
+            .key()
+            .unwrap(),
+        scope: crate::SuppressionScope::WholeMember,
+        deleted_variant_key: metadata.variant_key().into(),
+        source_work_key: None,
+        member: crate::ExportedTrashMember {
+            work_id: id(),
+            artifact_id: id(),
+            binding_id: id(),
+            file_id: id(),
+            file_hash: blake3::hash(&deleted.body).to_hex().to_string(),
+            file_size: deleted.body.len() as u64,
+            file_media_type: "application/octet-stream".into(),
+        },
+        origin: None,
+    });
+    export.content_digest = export.compute_digest().unwrap();
+    m.replay_deletion_suppressions(&export).await.unwrap();
+}
+
 /// 4. §5.5 Row 2: Settlement gates across BOTH `EndAccessImmediately` and `KeepAccessUntilExpiry`.
 /// Covers: completed with `unseen` retry key, retry queue exceeding single context budget
 /// (batched drain re-verifying identity), pending Catalog projection / invalid projection,

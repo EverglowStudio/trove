@@ -727,10 +727,8 @@ impl Worker {
                                 .advance_auto_cancel_pull_progress(
                                     workspace,
                                     &reservation,
-                                    None,
                                     Some(finished_at_ms),
                                     Vec::new(),
-                                    now_ms,
                                 )
                                 .await?;
                             Box::pin(self.review_fence_and_send(
@@ -770,7 +768,7 @@ impl Worker {
                             .await?;
                         }
                     }
-                    PullEvaluation::NeedsNextRetryBatch { signature, .. } => {
+                    PullEvaluation::NeedsNextRetryBatch => {
                         if timed_out {
                             Box::pin(self.handle_pull_timeout(
                                 workspace,
@@ -783,20 +781,12 @@ impl Worker {
                             ))
                             .await?;
                         } else {
-                            let updated = self
-                                .store
-                                .advance_auto_cancel_pull_progress(
-                                    workspace,
-                                    &reservation,
-                                    Some(signature),
-                                    None,
-                                    Vec::new(),
-                                    now_ms,
-                                )
-                                .await?;
-                            Box::pin(
-                                self.begin_or_continue_pull(workspace, &updated, &session, report),
-                            )
+                            Box::pin(self.begin_or_continue_pull(
+                                workspace,
+                                &reservation,
+                                &session,
+                                report,
+                            ))
                             .await?;
                         }
                     }
@@ -855,17 +845,9 @@ impl Worker {
             .store
             .collect_auto_cancel_incomplete_items(workspace, reservation, extra_note)
             .await?;
-        let now_ms = self.store.now_ms();
         let updated = self
             .store
-            .advance_auto_cancel_pull_progress(
-                workspace,
-                reservation,
-                None,
-                None,
-                incomplete.clone(),
-                now_ms,
-            )
+            .advance_auto_cancel_pull_progress(workspace, reservation, None, incomplete.clone())
             .await?;
         Box::pin(self.review_fence_and_send(
             workspace,

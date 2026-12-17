@@ -74,22 +74,11 @@ pub(crate) struct AutoCancelCandidate {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum PullEvaluation {
     InFlight,
-    Settled {
-        finished_at_ms: i64,
-    },
-    NeedsNextRetryBatch {
-        remaining_retry_keys: Vec<String>,
-        signature: String,
-    },
-    NoProgress {
-        remaining_retry_keys: Vec<String>,
-    },
-    Failed {
-        reason: String,
-    },
-    Invalidated {
-        reason: String,
-    },
+    Settled { finished_at_ms: i64 },
+    NeedsNextRetryBatch,
+    NoProgress { remaining_retry_keys: Vec<String> },
+    Failed { reason: String },
+    Invalidated { reason: String },
 }
 
 #[derive(Clone, Debug)]
@@ -1269,6 +1258,7 @@ impl ManagementStore {
             if !current.pull_command_ids.contains(&cmd) {
                 current.pull_command_ids.push(cmd.clone());
             }
+            // Keep the baseline with its command so a blocked retry can re-evaluate the last batch.
             let sig = progress_signature(&runtime.checkpoint_bytes, &retry_queue(&runtime)?);
             current.pull_last_progress_signature = Some(sig);
             current.pull_last_progress_at_ms = Some(now_ms);
@@ -1437,21 +1427,15 @@ impl ManagementStore {
                 remaining_retry_keys: remaining,
             });
         }
-        Ok(PullEvaluation::NeedsNextRetryBatch {
-            remaining_retry_keys: remaining,
-            signature: after_sig,
-        })
+        Ok(PullEvaluation::NeedsNextRetryBatch)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn advance_auto_cancel_pull_progress(
         &self,
         workspace_id: &str,
         reservation: &InventoryAutoCancelReservation,
-        signature: Option<String>,
         settled_finished_at_ms: Option<i64>,
         incomplete_items: Vec<String>,
-        now_ms: i64,
     ) -> Result<InventoryAutoCancelReservation> {
         let tx = self.begin().await?;
         let result = async {
@@ -1479,10 +1463,6 @@ impl ManagementStore {
                     || !res.anti_renewal_priority)
             {
                 return Ok(res);
-            }
-            if let Some(sig) = signature {
-                res.pull_last_progress_signature = Some(sig);
-                res.pull_last_progress_at_ms = Some(now_ms);
             }
             if !incomplete_items.is_empty() {
                 res.incomplete_items = bound_incomplete_items(incomplete_items);
