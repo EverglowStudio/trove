@@ -53,35 +53,57 @@ async fn config_when(
     .expect("paired catalog config converged")
 }
 
-async fn invalid_envelope_keeps_the_checkpoint(manager: &Management, node: &str) {
+async fn invalid_envelope_is_quarantined_before_checkpoint(
+    manager: &Management,
+    jobs: &JobStore,
+    node: &str,
+) {
     let key = ensure(manager, node, "malformed").await;
-    let run = tokio::time::timeout(WAIT, async {
-        let mut tick = tokio::time::interval(Duration::from_millis(40));
-        loop {
-            tick.tick().await;
-            let history = manager
-                .list_subscription_runs(SubscriptionHistoryRequest {
-                    key: Some(key.clone()).into(),
-                    ..Default::default()
-                })
-                .await
-                .unwrap();
-            if let Some(run) = history.runs.into_iter().next()
-                && run.state == "projecting"
-            {
-                break run;
-            }
-        }
-    })
-    .await
-    .expect("invalid envelope reported for the published file");
+    // Unlike a repairable projection error, an immutable bad envelope must
+    // leave a durable rejection and release the command, even after compaction.
+    let job = compacted(manager, jobs, key.clone()).await;
+    let JobRecord::Compacted(done) = jobs.query(&job).await.unwrap() else {
+        panic!("missing retained completion")
+    };
     assert_eq!(
-        run.error.unwrap().as_known(),
-        Some(trove_management::api::TaskErrorCode::InvalidArgument)
+        (done.targets, done.published_files, done.published_bytes),
+        (2, 1, 8192)
     );
-    assert!(run.finished_at_ms.is_none());
-    let job = manager.job(&run.command_id).await.unwrap();
-    assert_eq!((job.state.as_str(), job.published_files), ("completed", 1));
+    let rejected = manager
+        .store
+        .list_projection_quarantines_for_command(SCOPE, PROVIDER, &job.command_id)
+        .await
+        .unwrap();
+    let [rejection] = rejected.as_slice() else {
+        panic!("expected one durable quarantine")
+    };
+    assert_eq!(rejection.source_id, "malformed/file.bin");
+    assert_eq!(rejection.source_version, "v1");
+    assert_eq!(
+        rejection.error_code,
+        ErrorCode::InvalidArgument.grpc_code() as i32
+    );
+    let history = manager
+        .list_subscription_runs(SubscriptionHistoryRequest {
+            key: Some(key.clone()).into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let [run] = history.runs.as_slice() else {
+        panic!("expected a single settled command")
+    };
+    assert_eq!(run.command_id, job.command_id);
+    assert_eq!(run.state, "completed");
+    assert!(run.error.is_none() && run.finished_at_ms.is_some());
+    assert_eq!(run.committed_checkpoint, b"finished");
+    let ext = manager
+        .store
+        .read_subscription_ext(SCOPE, PROVIDER, &key.item_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(ext.quarantined_targets.contains_key("malformed/file.bin"));
     let runtime = manager
         .get_subscription(key)
         .await
@@ -89,8 +111,9 @@ async fn invalid_envelope_keeps_the_checkpoint(manager: &Management, node: &str)
         .runtime
         .into_option()
         .unwrap();
-    assert_eq!(runtime.active_command_id.as_ref(), Some(&run.command_id));
-    assert!(runtime.checkpoint.is_empty());
+    assert!(runtime.active_command_id.is_none());
+    assert!(runtime.retry_keys.is_empty());
+    assert_eq!(runtime.checkpoint, run.committed_checkpoint);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -318,7 +341,12 @@ async fn paired_updates_and_reassignment_drain_a_file_only_mac_pull() {
         .unwrap();
     let (_, local, _) = config_when(&mac_client, &key, |c| c == &reassigned).await;
     assert!(local.active_command_id.is_none());
-    invalid_envelope_keeps_the_checkpoint(&manager, mac_owner.identity()).await;
+    invalid_envelope_is_quarantined_before_checkpoint(
+        &manager,
+        ingest.jobs(),
+        mac_owner.identity(),
+    )
+    .await;
     drop((mac_client, nas_client, client));
     control_stop.cancel();
     stop.cancel();
