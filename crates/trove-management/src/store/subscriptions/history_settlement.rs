@@ -101,7 +101,9 @@ fn next_page(
     let next_at_ms = match (&checkpoint.cursor, checkpoint.next_at_ms) {
         (None, None) => now.saturating_add(RECHECK_MS),
         (Some(_), None) => now,
-        (Some(_), Some(at)) if at > 0 && at <= now.saturating_add(MAX_PAGE_DELAY_MS) => now.max(at),
+        (Some(_), Some(at)) if at > 0 && at <= now.saturating_add(MAX_PAGE_DELAY_MS) => {
+            std::cmp::max(now, at)
+        }
         _ => return None,
     };
     through.cursor = checkpoint.cursor;
