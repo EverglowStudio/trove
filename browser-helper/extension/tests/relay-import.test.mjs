@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { sessionArea } from "./background-fixture.mjs";
+import { bootBackground, sessionArea } from "./background-fixture.mjs";
 import { createRelayImport, hasPaidPreview, relayPublicationName } from "../relay-import.js";
 
 const select = {
@@ -204,6 +204,55 @@ test("refuse stale, incomplete and mismatched paid terms and stop after a bad co
   assert.equal(name, "🔖".repeat(59) + ".zip");
 });
 
+test("an unchanged selection preserves the quote conflict until the user clicks import again", async () => {
+  let blocked = true;
+  const f = fixture({ override(op) {
+    if (blocked && op.op === "quote") return { type: "error", code: "conflict" };
+  } });
+  const first = await f.run(message);
+  assert.deepEqual(first.result, { type: "error", code: "conflict", operation_id: "new" });
+  assert.deepEqual(f.ops(), ["list", "list", "select", "quote", "get"]);
+  assert.deepEqual(f.calls.at(-1).operation, { op: "get", operation_id: "new" });
+
+  blocked = false;
+  const retry = await f.run(click({ operation_id: "unused" }));
+  assert.equal(retry.result.result.published_file_id, "file");
+  assert.deepEqual(f.ops().slice(5), ["list", "quote", "confirm", "dispatch", "inspect", "publish"]);
+  assert.equal(f.calls[6].operation.expected_revision, 1);
+  assert.ok(f.calls.slice(6).every(({ operation }) => operation.operation_id === "new"));
+});
+
+test("a quote conflict with a newer receipt reports that receipt without confirming or dispatching", async () => {
+  const f = fixture({ override(op, result) {
+    if (op.op !== "quote") return;
+    result();
+    return { type: "error", code: "conflict" };
+  } });
+  const reply = await f.run(message);
+  assert.deepEqual(f.ops(), ["list", "list", "select", "quote", "get"]);
+  assert.equal(reply.result.result.state, "quoted");
+  assert.equal(reply.result.result.revision, 2);
+  assert.equal(reply.result.result.quote.quote_digest, quote.quote_digest);
+});
+
+test("reading the pre-write revision cannot turn a rejection or an uncertain write into success", async () => {
+  for (const failed of ["quote", "confirm", "dispatch", "inspect", "publish"]) {
+    for (const type of ["error", "unconfirmed", "external_operation_uncertain"]) {
+      const code = type === "error" ? "conflict" : "unconfirmed";
+      const f = fixture({ override(op) {
+        if (op.op === failed) return { type, code };
+      } });
+      const { result } = await f.run(message);
+      assert.deepEqual(f.ops().slice(-2), [failed, "get"]);
+      assert.deepEqual(f.calls.at(-1).operation, { op: "get", operation_id: "new" });
+      assert.deepEqual(result, { type, code, operation_id: "new", ...(type !== "error" && {
+        provider: "relay", target_node_id: "node", external_op: failed,
+        command_id: f.calls.at(-2).operation.command_id
+      }) });
+    }
+  }
+});
+
 test("uncertain writes only Get the original operation, with or without a lost job receipt", async () => {
   for (const failed of ["select", "quote", "confirm", "dispatch", "inspect", "publish"]) {
     const f = fixture({ override(op, result) {
@@ -225,6 +274,35 @@ test("uncertain writes only Get the original operation, with or without a lost j
   assert.equal(reply.result.operation_id, "original");
   assert.equal(reply.result.type, "unconfirmed");
   assert.deepEqual(f.ops(), ["list", "get", "confirm", "dispatch", "get"]);
+});
+
+test("the worker keeps an uncertain dispatch fenced after an automatic Get returns the same quote", async (t) => {
+  const operation_id = "01941234-5678-7abc-8def-777777777777";
+  const existing = { ...prior, operation_id, confirmation_id: "confirmed", quote: { ...quote, expires_at_ms: null } };
+  const f = fixture({ existing, override(op) {
+    if (op.op === "dispatch") return { type: "external_operation_uncertain", code: "unconfirmed",
+      provider: action.provider, target_node_id: action.target_node_id, operation_id,
+      command_id: op.command_id, external_op: "dispatch" };
+  } });
+  const { listeners, extId } = await bootBackground(t, {
+    onBridgeRequest: async (request) => (await f.sendBridgeRpc(request)).result,
+    receiptStep: async ({ previous, incoming }, request_id) => {
+      assert.deepEqual(previous, incoming);
+      return { type: "bridge_response", version: 1, request_id,
+        result: { type: "receipt_progress", progress: "unchanged" } };
+    }
+  });
+  const sender = { id: extId, url: "chrome-extension://" + extId + "/popup.html" };
+  const send = (input) => new Promise((resolve) => listeners.onMessage[0](input, sender, resolve));
+  const reply = await send({ ...message, resume: { operation_id, target_node_id: action.target_node_id } });
+  assert.equal(reply.result.type, "external_operation_uncertain");
+  const snapshot = await send({ type: "bridge_snapshot" });
+  assert.equal(snapshot.relay_imports[0].error, "unconfirmed");
+  assert.equal(snapshot.unconfirmed[0].command_id, reply.result.command_id);
+  assert.deepEqual(f.ops(), ["list", "get", "dispatch", "get"]);
+  await send({ type: "bridge_rpc", action: { ...action, operation: { op: "get", operation_id } } });
+  assert.deepEqual((await send({ type: "bridge_snapshot" })).unconfirmed, []);
+  assert.deepEqual(f.ops(), ["list", "get", "dispatch", "get", "get"]);
 });
 
 test("inspection errors survive reconciliation until the accepted receipt advances", async () => {

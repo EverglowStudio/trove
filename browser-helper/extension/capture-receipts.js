@@ -371,7 +371,7 @@ export class RelayReceipts {
         const update = await this.#project(task, relayView(task, result.result));
         if (!update) task.error = "unconfirmed";
       } else if (result) {
-        task.error = errors.has(result.code) ? result.code : "unconfirmed";
+        task.error = result.type === "error" && errors.has(result.code) ? result.code : "unconfirmed";
       }
       task.pending = !finished;
       task.publishing = Boolean(publishing);

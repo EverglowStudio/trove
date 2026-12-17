@@ -3,6 +3,9 @@ import { readFile } from "node:fs/promises";
 import test from "node:test";
 import { initUnifiedUi, evaluateClientSubscriptionEligibility, computeEstimatedSizeBytes, formatBytes } from "../popup-ui.js";
 import { createImportTasks } from "../popup-tasks.js";
+import { RelayReceipts } from "../capture-receipts.js";
+import { uuidv7 } from "../uuidv7.js";
+import { sessionArea } from "./background-fixture.mjs";
 import { registerSiteAdapter, resetSiteAdapters } from "../adapters/registry.js";
 
 class FakeElement {
@@ -202,6 +205,80 @@ test("a late exact lookup cannot undo a newer capture failure or expose another 
   await list.findAll((n) => n.textContent === "查询原命令")[0].emit("click");
   assert.match(text(), /Rejected.*查询未确认/);
   assert.doesNotMatch(text(), /Unrelated job/);
+});
+
+test("a selected relay only shows quoting while pending and restores retry guidance from a read-only reference", async () => {
+  const state = sampleBridgeState();
+  const ref = { target_node_id: state.nodes[0].node_id, provider: "relay", operation_id: uuidv7() };
+  const action = { kind: "external_operation", target_node_id: ref.target_node_id, provider: ref.provider,
+    operation: { op: "get", operation_id: ref.operation_id } };
+  const selected = { type: "external_operation", result: { ...ref, target: "private-target", revision: 1, state: "selected" } };
+  const stored = {};
+  const open = () => new RelayReceipts(sessionArea(stored), () => {}, async ({ kind, previous, incoming }) => {
+    assert.equal(kind, "compare_receipts");
+    assert.deepEqual(previous, incoming);
+    return { result: { type: "receipt_progress", progress: "unchanged" } };
+  });
+  let journal = open();
+  const reads = [];
+  const api = { runtime: { async sendMessage(message) {
+    reads.push(message);
+    const receipt_update = await journal.accept(message.action, selected, { version: message.receipt_version });
+    return { result: selected, receipt_update };
+  } } };
+  async function popup() {
+    const { elements, doc } = await createDomFromPopupHtml();
+    const tasks = createImportTasks({ doc, api, formatBytes });
+    const list = elements.get("tasks-list");
+    const text = () => list.findAll(() => true).map((node) => node.textContent).join(" ");
+    const update = () => tasks.update({ connected: true, state, captures: [], relays: journal.tasks });
+    return { tasks, list, text, update, badge: elements.get("tasks-badge") };
+  }
+
+  const first = await popup();
+  const observe = journal.observe(ref, ref.operation_id);
+  await observe({ result: selected });
+  first.update();
+  assert.match(first.text(), /正在报价/);
+  assert.equal(first.badge.hidden, false);
+  assert.equal(first.list.findAll((n) => n.tagName === "BUTTON").length, 0);
+  await observe({ result: { type: "error", code: "conflict" }, finished: true });
+  first.update();
+  assert.match(first.text(), /报价未完成 · 未派单.*原任务状态冲突.*回到原帖.*中转导入.*重试/);
+  assert.equal(first.badge.hidden, true);
+  assert.deepEqual(reads, []);
+  first.tasks.close();
+  await journal.drain();
+  assert.deepEqual(stored.troveRelayImports, [{ ...ref, clicked_at_ms: journal.tasks[0].clicked_at_ms }]);
+
+  journal = open();
+  await journal.restore();
+  const reopened = await popup();
+  const rendered = Promise.withResolvers();
+  const replace = reopened.list.replaceChildren.bind(reopened.list);
+  reopened.list.replaceChildren = (...cards) => {
+    replace(...cards);
+    if (reads.length) rendered.resolve();
+  };
+  reopened.update();
+  await rendered.promise;
+  assert.match(reopened.text(), /报价未完成 · 未派单.*回到原帖.*中转导入.*重试/);
+  assert.doesNotMatch(reopened.text(), /正在报价|原任务状态冲突|private-target/);
+  assert.equal(reopened.badge.hidden, true);
+  await reopened.list.findAll((n) => n.textContent === "刷新中转状态")[0].emit("click");
+  assert.match(reopened.text(), /报价未完成 · 未派单/);
+  assert.deepEqual(reads.map(({ type, task_read, action }) => [type, task_read, action]),
+    [["bridge_rpc", true, action], ["bridge_rpc", true, action]]);
+  assert.equal(reads[0].receipt_version, null);
+  assert.equal(reads[1].receipt_version.revision, 1);
+
+  const uncertain = journal.observe(ref, ref.operation_id);
+  await uncertain({ result: selected });
+  await uncertain({ result: { type: "external_operation_uncertain", code: "host_unavailable" }, finished: true });
+  reopened.update();
+  assert.match(reopened.text(), /结果待核对/);
+  assert.doesNotMatch(reopened.text(), /未派单|重试/);
+  reopened.tasks.close();
 });
 
 test("manifest declares sidePanel with popup.html, declarativeNetRequestWithHostAccess, and keeps a single UI", async () => {

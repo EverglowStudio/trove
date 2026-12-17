@@ -38,8 +38,9 @@ function acceptJob(row, job) {
 function relayStatus({ relay, receipt, job }) {
   if (receipt?.published) return ["已入库", "positive"];
   if (relay.publishing) return ["正在提交入库", "pending"];
+  if (relay.error === "unconfirmed") return [ERRORS.unconfirmed, "attention"];
   const error = receipt?.error || relay.error;
-  if (error) return [ERRORS[error] ?? "中转失败", "attention"];
+  if (error && receipt?.state !== "selected") return [ERRORS[error] ?? "中转失败", "attention"];
   if (!receipt) return relay.pending ? ["正在核对中转", "pending"] : ["等待核对", "neutral"];
   if (receipt.state === "withdrawn") return ["中转已撤销", "neutral"];
   if (receipt.cancel_requested) return ["已请求撤销", "neutral"];
@@ -53,7 +54,9 @@ function relayStatus({ relay, receipt, job }) {
     case "accepted":
       if (receipt.ready) return ["中转已就绪", relay.pending ? "pending" : "neutral"];
       return [relay.pending ? "中转中" : "上游已受理", "pending"];
-    case "selected": return ["等待报价", relay.pending ? "pending" : "neutral"];
+    case "selected":
+      return relay.pending ? ["正在报价", "pending"] : ["报价未完成 · 未派单", "attention",
+        join(ERRORS[error], "请回到原帖，点击「中转导入（使用流量）」重试。")];
     case "quoted": return [receipt.confirmed ? "已确认报价" : "已报价", relay.pending ? "pending" : "neutral"];
     case "need_confirm": return ["需要重新确认报价", "attention"];
     case "not_sent": return ["中转请求未发出", "attention"];
@@ -209,14 +212,14 @@ export function createImportTasks({ doc, api, formatBytes, refreshBridgeState })
     const list = el("tasks-list");
     if (!list) return;
     const cards = [...rows.values()].map((row) => {
-      let [status, tone] = row.relay ? relayStatus(row) : captureStatus(row);
+      let [status, tone, guidance] = row.relay ? relayStatus(row) : captureStatus(row);
       if (tone === "pending" && (!row.online || row.readError)) {
         status = "进度待核对";
         tone = "attention";
       }
       const ordinal = row.command && "第 " + row.command.ordinals.join("、") + " 项";
       const title = row.relay ? row.receipt?.display_name || "中转导入" : row.title || "浏览器导入 · " + ordinal;
-      return { row, status, tone, ordinal, title };
+      return { row, status, tone, ordinal, title, guidance };
     }).sort((a, b) => Number(b.tone === "pending") - Number(a.tone === "pending") || b.row.at - a.row.at);
 
     const active = cards.filter((c) => c.tone === "pending").length;
@@ -242,7 +245,7 @@ export function createImportTasks({ doc, api, formatBytes, refreshBridgeState })
     list.replaceChildren(...cards.map(card));
   }
 
-  function card({ row, title, ordinal, status, tone }) {
+  function card({ row, title, ordinal, status, tone, guidance }) {
     const { command, entry, job, relay, receipt } = row;
     const item = element("li", "task-card");
     const head = element("div", "task-head");
@@ -260,7 +263,7 @@ export function createImportTasks({ doc, api, formatBytes, refreshBridgeState })
       relay && receipt?.size_bytes && formatBytes(receipt.size_bytes),
       job && jobProgress(job, formatBytes), command?.error && ERRORS[command.error],
       job && command?.cancellation && CANCELLATIONS[command.cancellation],
-      row.online ? row.readError : "目标节点未连接"
+      row.online ? row.readError : "目标节点未连接", guidance
     );
     if (detail) item.append(element("p", "detail", detail));
     if (activeJob(job) && tone === "pending") {

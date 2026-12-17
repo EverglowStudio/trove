@@ -125,9 +125,10 @@ export function createRelayImport({
   async function run({ target_node_id, provider, operation: select }, resumeId, failed, observe) {
     const accountKey = JSON.stringify([target_node_id, provider, select.account_id ?? null]);
     const route = select.route_mode ? { route_mode: select.route_mode } : {};
-    const rpc = async (operation) => {
+    const rpc = async (operation, taskRead = false) => {
       try {
-        return await sendBridgeRpc({ kind: "external_operation", target_node_id, provider, operation });
+        return await sendBridgeRpc({ kind: "external_operation", target_node_id, provider, operation },
+          undefined, undefined, taskRead);
       } catch {
         return errorReply("host_unavailable", operation.operation_id);
       }
@@ -156,8 +157,8 @@ export function createRelayImport({
     if (receipt) observe?.({ result: frame.result, adopted: true });
     const conflict = () => errorReply("conflict", operation_id, frame);
 
-    async function get() {
-      const answer = await rpc({ op: "get", operation_id });
+    async function get(taskRead = false) {
+      const answer = await rpc({ op: "get", operation_id }, taskRead);
       const found = answer?.result?.type === "external_operation" && answer.result.result;
       if (matches(found) && found.operation_id === operation_id && found.revision >= (receipt?.revision ?? 0)) {
         return answer;
@@ -179,14 +180,18 @@ export function createRelayImport({
       const next = result?.type === "external_operation" && result.result;
       if (!matches(next) || next.operation_id !== operation_id || next.command_id !== operation.command_id
           || next.revision <= (receipt?.revision ?? 0)) {
-        if (!result || ["unconfirmed", "external_operation_uncertain"].includes(result.type)
+        const uncertain = ["unconfirmed", "external_operation_uncertain"].includes(result?.type);
+        if (!result || uncertain
             || ["unconfirmed", "host_unavailable", "node_offline", "conflict"].includes(result.code)) {
-          const checked = await get();
+          // A normal Get acknowledges the command before we can check its
+          // revision. Keep uncertain writes fenced until an explicit check.
+          const checked = await get(uncertain);
           const found = checked.result.type === "external_operation" && checked.result.result;
-          // The unchanged dispatch receipt cannot confirm a failed inspection.
-          if (found && (operation.op !== "inspect" || found.revision > receipt.revision
-              || found.ready_digest || stopped(found))) frame = checked;
-          else if (["unconfirmed", "external_operation_uncertain"].includes(result?.type)) {
+          // Reading the pre-write revision cannot resolve a failed command.
+          // Inspection can also expose readiness or a terminal outcome in place.
+          if (found && (found.revision > (receipt?.revision ?? 0)
+              || (operation.op === "inspect" && (found.ready_digest || stopped(found))))) frame = checked;
+          else if (uncertain) {
             frame = { ...frame, result: { ...result, operation_id, target_node_id, provider,
               external_op: operation.op, command_id: operation.command_id } };
           } else frame = errorReply(result?.code ?? "unconfirmed", operation_id, frame);
