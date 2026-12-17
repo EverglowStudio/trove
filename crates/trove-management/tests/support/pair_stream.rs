@@ -11,6 +11,9 @@ pub const FEED_HEAD: &[u8] = b"feed-head";
 pub const NEXT_HEAD: &[u8] = b"feed-next";
 pub const CURSOR: &str = "older-page";
 pub const CHUNK: usize = 32 * 1024;
+pub const FIRST_CHUNKS: usize = 16;
+pub const HISTORY_CHUNKS: usize = 48;
+pub const FEED_CHUNKS: usize = 32;
 
 pub(super) fn metadata(bytes: Vec<u8>) -> Vec<u8> {
     let mut metadata: Value = serde_json::from_slice(&bytes).unwrap();
@@ -28,7 +31,7 @@ pub(super) fn handles(target: &str) -> bool {
 fn chunks(file: &str) -> u8 {
     match file {
         OLD => 64,
-        NEW => 2,
+        NEW => 48,
         _ => panic!("unexpected pair file"),
     }
 }
@@ -110,9 +113,10 @@ pub(super) fn read(call: Call, request: ReadRequest) -> Result<PluginStream, Con
                 ..Default::default()
             };
             match (id.as_str(), index + 1) {
-                (OLD, 16) => progress_gate(&call, b'a').await?,
-                (OLD, 48) => progress_gate(&call, b'c').await?,
-                (NEW, 1) => progress_gate(&call, b'b').await?,
+                (OLD, FIRST_CHUNKS) => progress_gate(&call, b'a').await?,
+                (OLD, HISTORY_CHUNKS) => progress_gate(&call, b'c').await?,
+                (NEW, FIRST_CHUNKS) => progress_gate(&call, b'b').await?,
+                (NEW, FEED_CHUNKS) => progress_gate(&call, b'e').await?,
                 _ => {}
             }
         }

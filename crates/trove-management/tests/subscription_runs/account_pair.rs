@@ -87,7 +87,10 @@ async fn gate(h: &Harness, expected: u8) -> Gate {
     .await
     .unwrap_or_else(|_| {
         if expected == b'd' {
-            panic!("same-account incremental discovery never started during history transfer");
+            panic!("same-account incremental discovery never started");
+        }
+        if expected == b'a' {
+            panic!("same-account history transfer never started");
         }
         panic!("provider gate {} timed out", char::from(expected))
     })
@@ -144,71 +147,141 @@ async fn outputs(h: &Harness, expected: &[&str]) {
     }
 }
 
-async fn overlap(h: &Harness, clock: &AtomicI64) {
+enum First {
+    History,
+    Incremental,
+}
+
+async fn overlap(h: &Harness, clock: &AtomicI64, order: First) {
     let (account, _) = fixture_account(h, "ready").await;
-    let a = subscribe(h, &account, ARCHIVE, 3600).await;
+    let archive = match order {
+        First::History => Some(subscribe(h, &account, ARCHIVE, 3600).await),
+        First::Incremental => None,
+    };
     let b = subscribe(h, &account, FEED, 60).await;
-    assert_ne!(a.item_id, b.item_id);
     let mut scans = h.management.start_history_scheduler_for_test(SPACE);
-    let initial_a = settled(h, &a, ARCHIVE_HEAD).await;
     let initial_b = settled(h, &b, FEED_HEAD).await;
     let due = initial_b.next_check_at_ms.unwrap();
     assert_eq!(due, START + 60_000);
 
-    // The initial heads may settle just before their workers leave the dispatch map.
-    // Advance only to acknowledged scans, always before the feed is due.
-    for at in [START + 10_000, START + 20_000, START + 30_000] {
+    let mut scan = async |at| {
         clock.store(at, Ordering::SeqCst);
         h.management.wake_subscription_scheduler();
         timeout(LIMIT, async {
             while scans.recv().await.unwrap() != (at, false) {}
         })
         .await
-        .unwrap();
-        if state(h, &a).await.active_command_id.is_some() {
-            break;
-        }
-    }
-    let first = gate(h, b'a').await;
-    let a_command = state(h, &a).await.active_command_id.unwrap();
-    let before = received(h, &a_command, 16).await;
-    assert_eq!(state(h, &b).await, initial_b);
-    clock.store(due, Ordering::SeqCst);
-    h.management.wake_subscription_scheduler();
+        .expect("history scan did not finish");
+    };
+    let a = if let Some(archive) = archive {
+        archive
+    } else {
+        // Finish a scan before the archive exists. The feed becomes due inside
+        // the next scan interval, so its transfer can start alone.
+        scan(due - 1_000).await;
+        subscribe(h, &account, ARCHIVE, 3600).await
+    };
+    assert_ne!(a.item_id, b.item_id);
+    let initial_a = settled(h, &a, ARCHIVE_HEAD).await;
 
-    gate(h, b'd').await.release().await;
-    let feed = gate(h, b'b').await;
-    let b_command = state(h, &b).await.active_command_id.unwrap();
-    let fresh = received(h, &b_command, 1).await;
+    let history = async {
+        // An initial head may settle before its worker leaves the dispatch map.
+        let now = clock.load(Ordering::SeqCst);
+        for offset in [10_000, 20_000, 30_000] {
+            scan(now + offset).await;
+            if state(h, &a).await.active_command_id.is_some() {
+                break;
+            }
+        }
+        let first = gate(h, b'a').await;
+        let command = state(h, &a).await.active_command_id.unwrap();
+        let progress = received(h, &command, FIRST_CHUNKS).await;
+        (first, command, progress)
+    };
+    let incremental = async {
+        clock.store(due, Ordering::SeqCst);
+        h.management.wake_subscription_scheduler();
+        gate(h, b'd').await.release().await;
+        let feed = gate(h, b'b').await;
+        let command = state(h, &b).await.active_command_id.unwrap();
+        let progress = received(h, &command, FIRST_CHUNKS).await;
+        (feed, command, progress)
+    };
+    let ((first, a_command, before), (feed, b_command, fresh)) = match order {
+        First::History => {
+            let started = history.await;
+            assert_eq!(state(h, &b).await, initial_b);
+            (started, incremental.await)
+        }
+        First::Incremental => {
+            let started = incremental.await;
+            assert_eq!(state(h, &a).await, initial_a);
+            (history.await, started)
+        }
+    };
     assert_ne!(before.target_key, fresh.target_key);
     first.release().await;
     let last = gate(h, b'c').await;
-    let during = received(h, &a_command, 48).await;
+    let during = received(h, &a_command, HISTORY_CHUNKS).await;
     assert_eq!(before.target_key, during.target_key);
     assert_eq!(before.attempt, during.attempt);
     assert!(during.received_bytes > before.received_bytes);
     assert_eq!(
-        received(h, &b_command, 1).await.target_key,
+        received(h, &b_command, FIRST_CHUNKS).await.target_key,
         fresh.target_key
     );
 
     feed.release().await;
-    let finished_b = settled(h, &b, NEXT_HEAD).await;
-    assert!(finished_b.backfills.is_empty());
-    outputs(h, &[NEW]).await;
+    let feed_last = gate(h, b'e').await;
+    let advanced = received(h, &b_command, FEED_CHUNKS).await;
+    assert_eq!(fresh.target_key, advanced.target_key);
+    assert_eq!(fresh.attempt, advanced.attempt);
+    assert!(advanced.received_bytes > fresh.received_bytes);
     assert_eq!(
-        state(h, &a).await.active_command_id,
-        Some(a_command.clone())
+        received(h, &a_command, HISTORY_CHUNKS).await.target_key,
+        during.target_key
     );
-    assert_eq!(
-        h.management.job(&a_command).await.unwrap().published_files,
-        0
-    );
-    last.release().await;
 
-    let finished_a = settled(h, &a, ARCHIVE_HEAD).await;
+    // Settle the second arrival first. The held stream must keep its command
+    // and publish nothing until released, even after its peer commits.
+    let (finished_a, finished_b) = match order {
+        First::History => {
+            feed_last.release().await;
+            let finished_b = settled(h, &b, NEXT_HEAD).await;
+            outputs(h, &[NEW]).await;
+            assert_eq!(
+                state(h, &a).await.active_command_id,
+                Some(a_command.clone())
+            );
+            assert_eq!(
+                h.management.job(&a_command).await.unwrap().published_files,
+                0
+            );
+            last.release().await;
+            let finished_a = settled(h, &a, ARCHIVE_HEAD).await;
+            assert_eq!(state(h, &b).await, finished_b);
+            (finished_a, finished_b)
+        }
+        First::Incremental => {
+            last.release().await;
+            let finished_a = settled(h, &a, ARCHIVE_HEAD).await;
+            outputs(h, &[OLD]).await;
+            let pending = state(h, &b).await;
+            assert_eq!(pending.active_command_id, Some(b_command.clone()));
+            assert_eq!(pending.checkpoint, FEED_HEAD);
+            assert!(pending.backfills.is_empty());
+            assert_eq!(
+                h.management.job(&b_command).await.unwrap().published_files,
+                0
+            );
+            feed_last.release().await;
+            let finished_b = settled(h, &b, NEXT_HEAD).await;
+            assert_eq!(state(h, &a).await, finished_a);
+            (finished_a, finished_b)
+        }
+    };
+    assert!(finished_b.backfills.is_empty());
     assert_eq!(finished_a.next_check_at_ms, initial_a.next_check_at_ms);
-    assert_eq!(state(h, &b).await, finished_b);
     assert_eq!(finished_a.backfills.len(), 1);
     let window = &finished_a.backfills[0];
     assert_eq!(window.after, b"trove.history.v1");
@@ -218,7 +291,10 @@ async fn overlap(h: &Harness, clock: &AtomicI64) {
         serde_json::from_slice::<serde_json::Value>(&window.through).unwrap(),
         serde_json::json!({"cursor":CURSOR,"since":null})
     );
-    for (key, command) in [(&a, a_command), (&b, b_command)] {
+    for (key, command, previous, committed) in [
+        (&a, a_command, ARCHIVE_HEAD, ARCHIVE_HEAD),
+        (&b, b_command, FEED_HEAD, NEXT_HEAD),
+    ] {
         let history = h
             .management
             .list_subscription_runs(SubscriptionHistoryRequest {
@@ -236,11 +312,13 @@ async fn overlap(h: &Harness, clock: &AtomicI64) {
         assert_eq!(run.state, "completed");
         assert_eq!((run.published, run.failed), (1, 0));
         assert_eq!(run.window_id.is_some(), key == &a);
+        assert_eq!(run.previous_checkpoint, previous);
+        assert_eq!(run.committed_checkpoint, committed);
     }
     outputs(h, &[OLD, NEW]).await;
 }
 
-async fn contract(database: Option<String>) {
+async fn contract(database: Option<String>, order: First) {
     if let Some(url) = &database {
         weft_core::service::Owner::migrate(url).await.unwrap();
     }
@@ -254,7 +332,9 @@ async fn contract(database: Option<String>) {
         Some(Arc::new(move || read.load(Ordering::SeqCst))),
     )
     .await;
-    let result = AssertUnwindSafe(overlap(&h, &clock)).catch_unwind().await;
+    let result = AssertUnwindSafe(overlap(&h, &clock, order))
+        .catch_unwind()
+        .await;
     let error = h.finish_with_gate_drain(result.is_err()).await;
     if let Err(panic) = result {
         std::panic::resume_unwind(panic);
@@ -264,12 +344,26 @@ async fn contract(database: Option<String>) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn account_pair_streams_history_during_incremental_import() {
-    contract(None).await;
+    contract(None, First::History).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn account_pair_starts_history_after_incremental_receives_bytes() {
+    contract(None, First::Incremental).await;
 }
 
 #[cfg(feature = "postgres")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "requires a fresh isolated PostgreSQL database"]
 async fn postgres_account_pair_streams_history_during_incremental_import() {
-    contract(Some(std::env::var("TROVE_TEST_DATABASE_URL").unwrap())).await;
+    let url = std::env::var("TROVE_TEST_DATABASE_URL").unwrap();
+    contract(Some(url), First::History).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "requires a fresh isolated PostgreSQL database"]
+async fn postgres_account_pair_starts_history_after_incremental_receives_bytes() {
+    let url = std::env::var("TROVE_TEST_DATABASE_URL").unwrap();
+    contract(Some(url), First::Incremental).await;
 }
