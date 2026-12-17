@@ -360,8 +360,8 @@ impl Management {
                     }
                     false
                 };
-                let mut history_due = 0;
-                let mut candidates = Vec::new();
+                let mut rounds = history::Rounds::default();
+                let mut alarm = None;
                 let mut probes = history::Probes::default();
                 let mut turns = history::Turns::default();
                 let mut timer = tokio::time::interval(Duration::from_secs(2));
@@ -376,6 +376,7 @@ impl Management {
                             }
                         }
                         Some(ready)=probes.next()=> reserved = Some(ready),
+                        _=async { if let Some(at)=alarm {tokio::time::sleep_until(at).await} }, if alarm.is_some()=>alarm=None,
                         _=timer.tick()=>{},
                         _=store.schedule_changed.notified()=>{},
                     }
@@ -402,7 +403,7 @@ impl Management {
                     let mut due_rows = Vec::new();
                     let mut upcoming = Vec::new();
                     let now = store.now_ms();
-                    let scan = now >= history_due && !stop.is_cancelled();
+                    let scan = now >= rounds.due && !stop.is_cancelled();
                     let ahead = turns.lookahead(now, scan || reserved.is_some());
                     let refreshed = async {
                         let mut after = String::new();
@@ -459,22 +460,40 @@ impl Management {
                     }
                     due_rows.sort_by(|a, b| schedule_order_key(a).cmp(&schedule_order_key(b)));
                     if scan {
-                        history_due = store.now_ms().saturating_add(history::SCAN_MS);
-                        candidates.clear();
-                        match manager.idle_history_candidates(&workspace, reserve).await {
-                            Ok(rows) => candidates = rows,
-                            Err(error) => record_check(error, "history_candidates"),
-                        }
+                        let started = store.now_ms();
+                        let rows = manager
+                            .idle_history_candidates(&workspace, reserve)
+                            .await
+                            .unwrap_or_else(|error| {
+                                record_check(error, "history_candidates");
+                                history::Candidates::default()
+                            });
+                        rounds.update(started, rows);
+                        // Recheck the store clock after waking. No timer owns a slot.
+                        let wait = rounds
+                            .due
+                            .saturating_sub(store.now_ms())
+                            .clamp(0, history::SCAN_MS);
+                        alarm =
+                            Some(tokio::time::Instant::now() + Duration::from_millis(wait as u64));
                     }
                     let mut admissions = AdmissionScan::new(&mut probes, &mut turns);
                     #[cfg(test)]
                     let from_probe = reserved.is_some();
                     let regular = due_rows.into_iter().map(|r| (r.item_id, None, None));
                     let ready = reserved
-                        .and_then(|r| history::retain_candidate(r, &candidates))
+                        .and_then(|r| history::retain_candidate(r, &rounds.candidates))
                         .map(|r| (r.0.id.clone(), Some(r.0.provider.clone()), Some(r)));
-                    let fresh = if scan { candidates.as_slice() } else { &[] };
-                    let background = fresh.iter().cloned().map(|(id, p)| (id, Some(p), None));
+                    let fresh = if scan {
+                        rounds.candidates.as_slice()
+                    } else {
+                        &[]
+                    };
+                    let background = fresh
+                        .iter()
+                        .filter(|(_, p)| rounds.fresh_for(p))
+                        .cloned()
+                        .map(|(id, p)| (id, Some(p), None));
                     for (id, provider, reservation) in regular.chain(ready).chain(background) {
                         if provider
                             .as_ref()

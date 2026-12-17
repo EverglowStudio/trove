@@ -57,18 +57,28 @@ fn unpack<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Result<T> {
 fn windows(state: &states::Model) -> Result<Vec<SubscriptionBackfillWindow>> {
     unpack(&state.backfill_windows)
 }
-pub(crate) fn history_priority(bytes: &[u8], now: i64) -> Result<Option<i64>> {
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum HistoryPriority {
+    Ready(i64),
+    WaitUntil(i64),
+}
+
+pub(crate) fn history_priority(bytes: &[u8], now: i64) -> Result<Option<HistoryPriority>> {
     let queue: Vec<SubscriptionBackfillWindow> = unpack(bytes)?;
     if next_window(&queue, true).is_some() {
         return Ok(None);
     }
     for window in queue {
         if let Some(progress) = window.history.as_option() {
-            return Ok((!window.archived && progress.next_at_ms <= now)
-                .then_some(progress.last_finished_at_ms));
+            return Ok((!window.archived).then_some(if progress.next_at_ms > now {
+                HistoryPriority::WaitUntil(progress.next_at_ms)
+            } else {
+                HistoryPriority::Ready(progress.last_finished_at_ms)
+            }));
         }
     }
-    Ok(Some(0))
+    Ok(Some(HistoryPriority::Ready(0)))
 }
 
 fn next_window(

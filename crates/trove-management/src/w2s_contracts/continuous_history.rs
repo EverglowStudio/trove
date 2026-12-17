@@ -1,7 +1,7 @@
 use super::*;
 mod guard;
 use crate::scratch::{ScratchAdmission, ScratchPolicy, ScratchVolumeProbe, VolumeSpace};
-use crate::store::subscriptions::{Admission, history_priority, runtime_wire};
+use crate::store::subscriptions::{Admission, HistoryPriority, history_priority, runtime_wire};
 use serde_json::{Value, json};
 use weft_core::items::{GetItem, ItemQuery, ItemQueryScope};
 use weft_plugin_sdk::{
@@ -1323,7 +1323,7 @@ async fn continuous_history_keeps_head_due_time_and_cursor_across_restart() {
     assert_eq!(state.next_check_at_ms, Some(due));
     assert_eq!(
         history_priority(&state.backfill_windows, now + 4).unwrap(),
-        Some(now + 3)
+        Some(HistoryPriority::Ready(now + 3))
     );
     let progress = runtime_wire(&state).unwrap();
     let window = &progress.backfills[0];
@@ -1396,7 +1396,7 @@ async fn continuous_history_keeps_head_due_time_and_cursor_across_restart() {
     assert_eq!(state.next_check_at_ms, Some(due + 1 + 3_600_000));
     assert_eq!(
         history_priority(&state.backfill_windows, due + 4).unwrap(),
-        None
+        Some(HistoryPriority::WaitUntil(due + 3 + 604_800_000))
     );
     let window = runtime_wire(&state).unwrap().backfills.pop().unwrap();
     assert!(window.completed);

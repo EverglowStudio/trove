@@ -202,7 +202,8 @@ impl AdmissionScan<'_> {
 }
 
 #[derive(Default)]
-struct Candidates {
+pub(super) struct Candidates {
+    waiting: BTreeMap<String, i64>,
     busy: BTreeSet<String>,
     ready: Vec<(i64, String, String)>,
 }
@@ -220,9 +221,20 @@ impl Candidates {
         if active {
             self.busy.insert(provider);
         } else if due > now
-            && let Some(previous) = storage::history_priority(windows, now)?
+            && let Some(priority) = storage::history_priority(windows, now)?
         {
-            self.ready.push((previous, id, provider));
+            match priority {
+                storage::HistoryPriority::Ready(previous) => {
+                    self.ready.push((previous, id, provider))
+                }
+                storage::HistoryPriority::WaitUntil(at) if at < due => {
+                    self.waiting
+                        .entry(provider)
+                        .and_modify(|t| *t = (*t).min(at))
+                        .or_insert(at);
+                }
+                storage::HistoryPriority::WaitUntil(_) => {}
+            }
         }
         Ok(())
     }
@@ -235,6 +247,48 @@ impl Candidates {
                 (!self.busy.contains(&provider)).then_some((id, provider))
             })
             .collect()
+    }
+}
+
+// An early wake for one idle provider must not grant another provider
+// extra history turns. Keep all ready rows for validation of pending probes.
+#[derive(Default)]
+pub(super) struct Rounds {
+    pub due: i64,
+    pub candidates: Vec<(String, String)>,
+    next_turn: BTreeMap<String, i64>,
+    fresh: BTreeSet<String>,
+}
+
+impl Rounds {
+    pub fn update(&mut self, now: i64, mut rows: Candidates) {
+        self.next_turn.retain(|_, at| *at > now);
+        self.fresh.clear();
+        self.due = now.saturating_add(SCAN_MS);
+        for (_, _, p) in &rows.ready {
+            rows.waiting.remove(p);
+        }
+        let waiting = std::mem::take(&mut rows.waiting);
+        for (provider, at) in waiting {
+            if at > now && !rows.busy.contains(&provider) && !self.next_turn.contains_key(&provider)
+            {
+                self.due = self.due.min(at);
+            }
+        }
+        self.candidates = rows.available();
+        for (_, provider) in &self.candidates {
+            if let Entry::Vacant(slot) = self.next_turn.entry(provider.clone()) {
+                slot.insert(now.saturating_add(SCAN_MS));
+                self.fresh.insert(provider.clone());
+            }
+        }
+        if let Some(earliest) = self.next_turn.values().min() {
+            self.due = self.due.min(*earliest);
+        }
+    }
+
+    pub fn fresh_for(&self, provider: &str) -> bool {
+        self.fresh.contains(provider)
     }
 }
 
@@ -369,9 +423,9 @@ impl Management {
         &self,
         workspace: &str,
         reserve: u128,
-    ) -> Result<Vec<(String, String)>> {
+    ) -> Result<Candidates> {
         let Some(paths) = &self.store.operations else {
-            return Ok(Vec::new());
+            return Ok(Candidates::default());
         };
         let providers: Vec<_> = self
             .plugins
@@ -388,7 +442,7 @@ impl Management {
             .map(|(id, _)| id.clone())
             .collect();
         if providers.is_empty() {
-            return Ok(Vec::new());
+            return Ok(Candidates::default());
         }
         let path = paths.cas.clone();
         let space = tokio::task::spawn_blocking(move || {
@@ -397,7 +451,7 @@ impl Management {
         })
         .await??;
         if space <= reserve {
-            return Ok(Vec::new());
+            return Ok(Candidates::default());
         }
         let mut rows = Candidates::default();
         let mut after = String::new();
@@ -432,7 +486,7 @@ impl Management {
                 break;
             }
         }
-        Ok(rows.available())
+        Ok(rows)
     }
 }
 
@@ -509,5 +563,82 @@ mod tests {
                 ("short".into(), "due".into()),
             ]
         );
+    }
+
+    fn at(next_at_ms: i64) -> Vec<u8> {
+        use crate::api::{SubscriptionBackfillWindow, SubscriptionHistoryProgress};
+        storage::pack(&[SubscriptionBackfillWindow {
+            history: Some(SubscriptionHistoryProgress {
+                next_at_ms,
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        }])
+        .unwrap()
+    }
+
+    #[test]
+    fn waiting_provider_wakes_early_without_giving_a_peer_an_extra_turn() {
+        let mut rounds = Rounds::default();
+        let now = 100_000;
+        for (elapsed, deadline, first, second) in [
+            (0, 1300, true, false),
+            (1300, SCAN_MS, false, true),
+            (SCAN_MS, SCAN_MS + 1300, true, false),
+            (SCAN_MS + 1300, 2 * SCAN_MS, false, true),
+        ] {
+            let mut rows = Candidates::default();
+            let t = now + elapsed;
+            rows.add(t, "a".into(), "active".into(), t + 60_000, false, b"[]")
+                .unwrap();
+            for (id, after) in [("b", 3000), ("c", 1300)] {
+                rows.add(
+                    t,
+                    id.into(),
+                    "waiting".into(),
+                    t + 60_000,
+                    false,
+                    &at(now + after),
+                )
+                .unwrap();
+            }
+            rounds.update(t, rows);
+            assert_eq!(rounds.due, now + deadline);
+            assert_eq!(rounds.fresh_for("active"), first);
+            assert_eq!(rounds.fresh_for("waiting"), second);
+            // A still-valid probe does not lose its reservation on another provider's wake.
+            assert!(rounds.candidates.contains(&("a".into(), "active".into())));
+        }
+    }
+
+    #[test]
+    fn active_or_ordinary_first_rows_cannot_arm_the_history_alarm() {
+        let mut rounds = Rounds::default();
+        let mut rows = Candidates::default();
+        let now = 100_000;
+        for (id, provider, active, due, delay) in [
+            ("a", "busy", false, 9000, 1),
+            ("b", "busy", true, 9000, 2),
+            ("c", "regular", false, 10, 10),
+            ("d", "eligible", false, 9000, 1300),
+            ("e", "eligible", false, 9000, 6500),
+        ] {
+            rows.add(
+                now,
+                id.into(),
+                provider.into(),
+                now + due,
+                active,
+                &at(now + delay),
+            )
+            .unwrap();
+        }
+        rounds.update(now, rows);
+        assert_eq!(rounds.due, now + 1300);
+        assert!(rounds.candidates.is_empty());
+        rounds.update(now + 1300, Candidates::default());
+        assert_eq!(rounds.due, now + 1300 + SCAN_MS);
+        assert!(rounds.candidates.is_empty());
     }
 }
