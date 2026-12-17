@@ -1093,7 +1093,17 @@ impl Management {
                         false
                     };
                     if needs_local_slot {
-                        if let Some(account_id) = storage::selectors(&run)?.account_id
+                        let frozen = storage::selectors(&run)?;
+                        if let Some(account) = frozen.account_id.as_deref()
+                            && store::records::provider_hold_until(&self.store.connection, &state.workspace_id, &state.provider_id, account)
+                                .await?.is_some_and(|until| until > now)
+                        {
+                            if let Some(mut guard) = account_guard.take() {
+                                guard.suppress_wake();
+                            }
+                            return Ok(None);
+                        }
+                        if let Some(account_id) = frozen.account_id
                             && account_guard.is_none()
                         {
                             let kind = if pair_capable {

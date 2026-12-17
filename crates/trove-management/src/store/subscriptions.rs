@@ -191,6 +191,29 @@ struct CheckTime {
     command: Option<String>,
 }
 
+// Only the provider floor is shared. A sibling's local interval, retry
+// count and command identity never participate in a manual request.
+async fn effective_check_time(
+    tx: &DatabaseTransaction,
+    workspace: &str,
+    item: &SubscriptionItem,
+    now: i64,
+    manual: Option<ManualCheck<'_>>,
+) -> Result<CheckTime> {
+    let mut check = check_time(tx, &item.item_id, now, manual).await?;
+    let draft = &item.subscription;
+    if let Some(account) = draft.config.account_ref.as_deref()
+        && let Some(until) =
+            records::provider_hold_until(tx, workspace, &draft.source_provider, account).await?
+        && until > check.at
+    {
+        check.at = until;
+        check.reason = "retry_after";
+        check.basis = "provider";
+    }
+    Ok(check)
+}
+
 async fn check_time(
     tx: &DatabaseTransaction,
     id: &str,
@@ -459,7 +482,11 @@ impl ManagementStore {
                 }
                 let mut model = row.into_active_model();
                 model.next_check_at_ms = Set(if scheduled {
-                    Some(earliest_check(&tx, &item.item_id, now, None).await?)
+                    Some(
+                        effective_check_time(&tx, workspace, item, now, None)
+                            .await?
+                            .at,
+                    )
                 } else {
                     None
                 });
@@ -1787,7 +1814,9 @@ impl ManagementStore {
             {
                 return Ok(None);
             }
-            let at = earliest_check(&tx, &item.item_id, due, None).await?;
+            let at = effective_check_time(&tx, workspace, item, due, None)
+                .await?
+                .at;
             if at > through {
                 return Ok(None);
             }
@@ -1902,7 +1931,9 @@ impl ManagementStore {
         } else {
             None
         };
-        let earliest = earliest_check(tx, &key.item_id, now, manual).await?;
+        let earliest = effective_check_time(tx, workspace, item, now, manual)
+            .await?
+            .at;
         if earliest > now {
             // Avoid rechecking a prematurely woken schedule on every tick.
             if matches!(admission, Admission::Scheduled) {
@@ -2475,6 +2506,12 @@ impl ManagementStore {
                 .await?
                 .ok_or(Error::Schema)?;
             if reuse && let Some(account) = selectors(&current)?.account_id {
+                if records::provider_hold_until(&tx, &row.workspace_id, &row.provider_id, &account)
+                    .await?
+                    .is_some_and(|until| until > now)
+                {
+                    return Ok(false);
+                }
                 let kind = RunKind::stored(&tx, &row, &current, &account).await?;
                 if self
                     .account_blocker(
@@ -2898,6 +2935,34 @@ impl ManagementStore {
             let ordinary = current.window_id.is_none() && current.dry_request.is_none();
             let head_only = offered_head_only(&current)?;
             let run_account_id = selectors(&current)?.account_id;
+            let diagnostic_label = outcome
+                .error
+                .map(|code| {
+                    let label = current
+                        .diagnostic_label
+                        .clone()
+                        .or(outcome.diagnostic_label)
+                        .unwrap_or_else(|| format!("connect/{}", code.as_str()));
+                    retry::history_label(code, label, outcome.retry_after_ms)
+                })
+                .transpose()?;
+            // Use the frozen account even when the subscription was edited or
+            // deleted during transfer. Commit its hold with the run receipt.
+            if let Some(account) = run_account_id.as_deref()
+                && let Some(wait) = diagnostic_label
+                    .as_deref()
+                    .and_then(retry::provider_wait_ms)
+                && wait > 0
+            {
+                records::extend_provider_hold(
+                    &tx,
+                    &workspace_id,
+                    &provider_id,
+                    account,
+                    now.saturating_add(wait),
+                )
+                .await?;
+            }
             let run_succeeded = completed && outcome.error.is_none() && failed == 0;
             let all_expected_published_and_projected =
                 outcome.files.all_expected_published_and_projected;
@@ -3053,7 +3118,6 @@ impl ManagementStore {
                 &outcome.skip_counts,
             )
             .await?;
-            let previous_label = current.diagnostic_label.clone();
             let mut history = current.into_active_model();
             history.state = Set(outcome.state.into());
             history.finished_at_ms = Set((!retry_job).then_some(now));
@@ -3063,15 +3127,7 @@ impl ManagementStore {
             history.skipped = Set(i64::try_from(outcome.skipped).map_err(|_| Error::Capacity)?);
             history.published = Set(i64::try_from(outcome.published).map_err(|_| Error::Capacity)?);
             history.failed = Set(i64::try_from(failed).map_err(|_| Error::Capacity)?);
-            history.diagnostic_label = Set(outcome
-                .error
-                .map(|code| {
-                    let label = previous_label
-                        .or(outcome.diagnostic_label)
-                        .unwrap_or_else(|| format!("connect/{}", code.as_str()));
-                    retry::history_label(code, label, outcome.retry_after_ms)
-                })
-                .transpose()?);
+            history.diagnostic_label = Set(diagnostic_label);
             history.error = Set(outcome.error.map(|e| e.grpc_code() as i32));
             history.committed_checkpoint = Set(checkpoint);
             history.update(&tx).await?;

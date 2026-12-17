@@ -427,9 +427,10 @@ impl ManagementStore {
                 order.defer("conflicting_run", "active_run", Some(command.into()));
             }
         } else if let Some(provider) = provider {
-            let time = check_time(
+            let time = effective_check_time(
                 tx,
-                &key.item_id,
+                &key.workspace_id,
+                item,
                 now,
                 Some(ManualCheck {
                     due: state.next_check_at_ms.unwrap_or(now),

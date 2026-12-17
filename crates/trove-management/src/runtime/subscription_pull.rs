@@ -256,9 +256,17 @@ impl Management {
             _ => return Ok(PullClaim::Idle),
         };
         if let Some(account_id) = assignment.start.account_id.as_deref()
-            && self
-                .has_active_pull_lease_for_account(node, account_id, command)
-                .await?
+            && (store::records::provider_hold_until(
+                &self.store.connection,
+                workspace,
+                &state.provider_id,
+                account_id,
+            )
+            .await?
+            .is_some_and(|until| until > self.store.now_ms())
+                || self
+                    .has_active_pull_lease_for_account(node, account_id, command)
+                    .await?)
         {
             return Ok(PullClaim::Idle);
         }
