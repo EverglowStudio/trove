@@ -361,3 +361,118 @@ async fn remote_and_settlement_pulls_remain_exclusive() {
     drop(store);
     platform.close().await.unwrap();
 }
+
+async fn shared_provider_floor(url: &str) {
+    let db = Store::open(url).await.unwrap();
+    let store = ManagementStore::open(&db).await.unwrap();
+    let account = id();
+    let source = checked_head(&store, &account).await;
+    let checked = checked_head(&store, &account).await;
+    let peer = subscription(&store, &account).await;
+    let blocked = subscription(&store, &account).await;
+    let other = subscription(&store, &id()).await;
+    let history = admit(&store, &source, Admission::History).await.unwrap();
+    let ordinary = admit(&store, &peer, Admission::Scheduled).await.unwrap();
+    // Two requests already admitted before either response arrived. The later
+    // settlement must keep the first, longer deadline for the whole account.
+    let failure = |after| RunOutcome {
+        state: "failed",
+        error: Some(connectrpc::ErrorCode::ResourceExhausted),
+        diagnostic_label: Some("plugin.rpc/resource_exhausted".into()),
+        retry_after_ms: after,
+        files: Default::default(),
+        ..completed()
+    };
+    let deadline = NOW + 1 + 600_000;
+    store
+        .finish_subscription(Some(&source), &history, failure(600_000), NOW + 1)
+        .await
+        .unwrap();
+    store
+        .finish_subscription(Some(&peer), &ordinary, failure(2_000), NOW + 2)
+        .await
+        .unwrap();
+    drop(store);
+    db.close().await.unwrap();
+
+    let db = Store::open(url).await.unwrap();
+    let store = ManagementStore::open(&db).await.unwrap();
+    let caps = serde_json::from_value(serde_json::json!({
+        "kind":checked.subscription.kind,"continuous_history":true
+    }))
+    .unwrap();
+    let at = |now, mode| {
+        store.admit_with_scan("space", &blocked, "v2", None, Some(&caps), now, mode, None)
+    };
+    for mode in [
+        Admission::Manual,
+        Admission::AutoCancelPull,
+        Admission::Scheduled,
+    ] {
+        assert!(at(deadline - 1, mode).await.unwrap().is_none());
+    }
+    let saved = state_in(&store.connection, &key(&blocked)).await.unwrap();
+    assert_eq!(saved.next_check_at_ms, Some(deadline));
+    assert!(saved.active_command_id.is_none());
+    let history_before = state_in(&store.connection, &key(&checked)).await.unwrap();
+    assert!(
+        store
+            .admit_with_scan(
+                "space",
+                &checked,
+                "v2",
+                None,
+                Some(&caps),
+                NOW + 3,
+                Admission::History,
+                None
+            )
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let history_after = state_in(&store.connection, &key(&checked)).await.unwrap();
+    assert_eq!(
+        history_after.next_check_at_ms,
+        history_before.next_check_at_ms
+    );
+    assert!(history_after.backfill_windows == history_before.backfill_windows);
+    let independent = store
+        .admit_with_scan(
+            "space",
+            &other,
+            "v2",
+            None,
+            Some(&caps),
+            NOW + 3,
+            Admission::Scheduled,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    store
+        .finish_subscription(Some(&other), &independent, completed(), NOW + 4)
+        .await
+        .unwrap();
+    let allowed = at(deadline, Admission::Scheduled).await.unwrap().unwrap();
+    assert_eq!(allowed.subscription_item_id, blocked.item_id);
+    drop(store);
+    db.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn sqlite_shared_provider_floor_survives_reopen_and_replacement() {
+    let dir = tempfile::tempdir().unwrap();
+    shared_provider_floor(&format!("sqlite:{}", dir.path().join("floor.db").display())).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test]
+#[ignore = "requires explicitly provisioned isolated TROVE_TEST_DATABASE_URL"]
+async fn postgres_shared_provider_floor_survives_reopen_and_replacement() {
+    let url = std::env::var("TROVE_TEST_DATABASE_URL").unwrap();
+    assert!(url.starts_with("postgres:") || url.starts_with("postgresql:"));
+    Store::migrate(&url).await.unwrap();
+    shared_provider_floor(&url).await;
+}
