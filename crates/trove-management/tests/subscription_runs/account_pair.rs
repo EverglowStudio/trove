@@ -318,18 +318,38 @@ async fn overlap(h: &Harness, clock: &AtomicI64, order: First) {
     outputs(h, &[OLD, NEW]).await;
 }
 
+struct OccupiedScratch;
+impl trove_management::scratch::ScratchVolumeProbe for OccupiedScratch {
+    fn probe(&self) -> std::io::Result<trove_management::scratch::VolumeSpace> {
+        Ok(trove_management::scratch::VolumeSpace {
+            available_bytes: 128 << 30,
+            total_bytes: 256 << 30,
+            used_bytes: Some(1),
+        })
+    }
+}
+
 async fn contract(database: Option<String>, order: First) {
+    with_scratch(database, order, None).await
+}
+
+async fn with_scratch(
+    database: Option<String>,
+    order: First,
+    scratch: Option<Arc<trove_management::scratch::ScratchAdmission>>,
+) {
     if let Some(url) = &database {
         weft_core::service::Owner::migrate(url).await.unwrap();
     }
     let clock = Arc::new(AtomicI64::new(START));
     let read = clock.clone();
-    let h = Harness::database_with_clock(
+    let h = Harness::database_with_admissions(
         database,
         None,
         JobBudget::new(2).unwrap(),
         None,
         Some(Arc::new(move || read.load(Ordering::SeqCst))),
+        scratch.clone(),
     )
     .await;
     let result = AssertUnwindSafe(overlap(&h, &clock, order))
@@ -366,4 +386,16 @@ async fn postgres_account_pair_streams_history_during_incremental_import() {
 async fn postgres_account_pair_starts_history_after_incremental_receives_bytes() {
     let url = std::env::var("TROVE_TEST_DATABASE_URL").unwrap();
     contract(Some(url), First::Incremental).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn account_pair_uses_the_same_scratch_slots_in_both_orders() {
+    use trove_management::scratch::{ScratchAdmission, ScratchPolicy};
+    for order in [First::History, First::Incremental] {
+        let scratch =
+            ScratchAdmission::with_probe(Arc::new(OccupiedScratch), ScratchPolicy::default());
+        with_scratch(None, order, Some(scratch.clone())).await;
+        assert_eq!(scratch.active_reservations(), 0);
+        assert_eq!(scratch.reserved_bytes(), 0);
+    }
 }

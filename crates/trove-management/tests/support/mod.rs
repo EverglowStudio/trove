@@ -711,6 +711,17 @@ impl Harness {
         logs: Option<PathBuf>,
         clock: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
     ) -> Self {
+        Self::database_with_admissions(database, completion, budget, logs, clock, None).await
+    }
+
+    pub async fn database_with_admissions(
+        database: Option<String>,
+        completion: Option<weft_ingest::CompletionObserver>,
+        budget: weft_ingest::jobs::JobBudget,
+        logs: Option<PathBuf>,
+        clock: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
+        scratch: Option<Arc<trove_management::scratch::ScratchAdmission>>,
+    ) -> Self {
         // Keep UDS paths below macOS sockaddr_un's limit.
         let root = tempfile::Builder::new()
             .prefix("p17-")
@@ -785,13 +796,15 @@ impl Harness {
             })
             .await
             .unwrap();
-        let management = Management::new(
+        let management = Management::new_with_admissions(
             store,
             platform.clone(),
             ingest.clone(),
             host.clone(),
             Some(routes.clone()),
             logging.clone(),
+            None,
+            scratch,
         );
         management.attach_plugin(plugin, None).await.unwrap();
         let socket = root.path().join("management.sock");
