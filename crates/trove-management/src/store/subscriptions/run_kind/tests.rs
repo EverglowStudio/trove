@@ -46,13 +46,31 @@ async fn admit(
     item: &SubscriptionItem,
     admission: Admission<'_>,
 ) -> Option<runs::Model> {
+    admit_artifact(store, item, admission, "v1").await
+}
+
+async fn admit_artifact(
+    store: &ManagementStore,
+    item: &SubscriptionItem,
+    admission: Admission<'_>,
+    artifact: &str,
+) -> Option<runs::Model> {
     let caps = serde_json::from_value(serde_json::json!({
         "kind": item.subscription.kind,
         "continuous_history": true
     }))
     .unwrap();
     store
-        .admit_with_scan("space", item, "v1", None, Some(&caps), NOW, admission, None)
+        .admit_with_scan(
+            "space",
+            item,
+            artifact,
+            None,
+            Some(&caps),
+            NOW,
+            admission,
+            None,
+        )
         .await
         .unwrap()
 }
@@ -138,6 +156,32 @@ async fn account_pair(url: &str, history_first: bool) {
             .await
             .unwrap()
     );
+    // Another generation has an independent process-local request bucket.
+    // Neither an artifact switch nor an executor switch may open a second lane.
+    let selection = || {
+        if history_first {
+            Admission::Scheduled
+        } else {
+            Admission::History
+        }
+    };
+    assert!(
+        admit_artifact(&a, other, selection(), "v2").await.is_none(),
+        "a different artifact entered the complementary slot"
+    );
+    *a.plugin_defaults.write().await = Some(ExecutionDefaults {
+        plugins: BTreeMap::from([("fixture".into(), "v1".into())]),
+        executor: Some("ab".repeat(32)),
+    });
+    if !history_first {
+        assert!(!probe(&a, other).await);
+    }
+    assert!(
+        admit(&a, other, selection()).await.is_none(),
+        "a different executor entered the complementary slot"
+    );
+    *a.plugin_defaults.write().await = None;
+
     let (left, right) = if history_first {
         tokio::join!(
             admit(&a, &due, Admission::Scheduled),
