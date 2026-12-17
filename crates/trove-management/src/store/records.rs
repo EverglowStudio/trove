@@ -6,7 +6,8 @@
 mod provider_hold;
 
 pub(crate) use provider_hold::{
-    extend_provider_hold, provider_hold_until, remote_key as provider_hold_key,
+    ProviderWindow, extend_provider_hold, provider_hold_until, provider_window,
+    remote_key as provider_hold_key, save_provider_window,
 };
 
 use super::{
@@ -23,6 +24,7 @@ use trove_core::library::catalog::{
 
 pub(super) const KIND_RUN_SKIPS: &str = "subscription-run-skips";
 const KIND_PROVIDER_HOLD: &str = "provider-hold";
+const KIND_PROVIDER_WINDOW: &str = "provider-window";
 pub const KIND_SUBSCRIPTION_RUNTIME_EXT: &str = "subscription-runtime-ext";
 pub const KIND_INVENTORY_ASSOCIATION_META: &str = "inventory-association-meta";
 pub const KIND_INVENTORY_AUTO_CANCEL: &str = "inventory-auto-cancel";
@@ -1010,6 +1012,7 @@ pub(crate) fn is_internal_kind(kind: &str) -> bool {
         kind,
         KIND_JOB_ERROR
             | KIND_PROVIDER_HOLD
+            | KIND_PROVIDER_WINDOW
             | KIND_JOB_RESULTS
             | KIND_JOB_RESULT_PAGE
             | super::subscriptions::manual::RECEIPT
@@ -2389,7 +2392,7 @@ pub(super) async fn validate_offline_row(
         return Err(Error::Schema);
     }
     match row.kind.as_str() {
-        KIND_PROVIDER_HOLD => provider_hold::validate_row(row),
+        KIND_PROVIDER_HOLD | KIND_PROVIDER_WINDOW => provider_hold::validate_row(row),
         KIND_JOB_ERROR => {
             if !row.workspace.is_empty() || !row.provider.is_empty() {
                 return Err(Error::Schema);

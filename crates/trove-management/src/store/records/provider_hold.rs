@@ -33,9 +33,76 @@ pub(super) fn validate_row(row: &rows::Model) -> Result<()> {
     if digest.to_hex().as_str() != row.remote_key {
         return Err(Error::Schema);
     }
-    decode_ext::<ProviderHold>(&row.payload)?
-        .checked_until()
-        .map(|_| ())
+    match row.kind.as_str() {
+        KIND_PROVIDER_HOLD => decode_ext::<ProviderHold>(&row.payload)?
+            .checked_until()
+            .map(|_| ()),
+        KIND_PROVIDER_WINDOW => decode_ext::<ProviderWindow>(&row.payload)?.validate(),
+        _ => Err(Error::Schema),
+    }
+}
+
+/// A missing deadline is a write-ahead marker for an open request window.
+/// This is independent of an explicit upstream wait, which applies even to
+/// the original process and can outlive the process-local budget.
+#[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ProviderWindow {
+    version: u32,
+    pub(crate) instance: String,
+    pub(crate) until_ms: Option<i64>,
+}
+
+impl ProviderWindow {
+    pub(crate) fn open(instance: String) -> Self {
+        Self {
+            version: EXT_VERSION,
+            instance,
+            until_ms: None,
+        }
+    }
+
+    fn validate(&self) -> Result<()> {
+        let digest = blake3::Hash::from_hex(&self.instance).map_err(|_| Error::Schema)?;
+        if self.version != EXT_VERSION
+            || self.until_ms.is_some_and(|v| v <= 0)
+            || digest.to_hex().as_str() != self.instance
+        {
+            return Err(Error::Schema);
+        }
+        Ok(())
+    }
+}
+
+pub(crate) async fn provider_window(
+    db: &impl ConnectionTrait,
+    workspace: &str,
+    provider: &str,
+    account: &str,
+) -> Result<Option<ProviderWindow>> {
+    let key = remote_key(workspace, provider, account)?;
+    let window =
+        read_ext_in::<ProviderWindow>(db, KIND_PROVIDER_WINDOW, workspace, provider, &key).await?;
+    if let Some(value) = &window {
+        value.validate()?;
+    }
+    Ok(window)
+}
+
+pub(crate) async fn save_provider_window(
+    tx: &DatabaseTransaction,
+    workspace: &str,
+    provider: &str,
+    account: &str,
+    window: Option<&ProviderWindow>,
+) -> Result<()> {
+    let key = remote_key(workspace, provider, account)?;
+    if let Some(value) = window {
+        value.validate()?;
+        upsert_ext_in(tx, KIND_PROVIDER_WINDOW, workspace, provider, &key, value).await
+    } else {
+        delete_ext_in(tx, KIND_PROVIDER_WINDOW, workspace, provider, &key).await
+    }
 }
 
 pub(crate) async fn provider_hold_until(

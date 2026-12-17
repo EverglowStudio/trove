@@ -14,14 +14,17 @@ use std::{
 use tokio::task::JoinSet;
 use weft_plugin_host::DataCallPolicy;
 
+mod generation;
+use generation::{AccountScope, Usage};
+
 #[derive(Clone, Default)]
-pub(crate) struct ActiveHolds(Arc<Mutex<BTreeMap<String, Arc<AtomicI64>>>>);
+pub(crate) struct ActiveHolds(Arc<Mutex<BTreeMap<String, Arc<AccountScope>>>>);
 
 impl ActiveHolds {
-    fn attach(&self, key: String, now: i64) -> Arc<AtomicI64> {
+    fn attach(&self, key: String, now: i64) -> Arc<AccountScope> {
         let mut entries = self.0.lock().expect("active provider holds");
-        entries.retain(|_, deadline| {
-            Arc::strong_count(deadline) > 1 || deadline.load(Ordering::Acquire) > now
+        entries.retain(|_, scope| {
+            Arc::strong_count(scope) > 1 || scope.deadline.load(Ordering::Acquire) > now
         });
         entries.entry(key).or_default().clone()
     }
@@ -33,7 +36,8 @@ pub(crate) struct ProviderCalls {
     provider: String,
     account: String,
     diagnostics: ProviderDiagnostics,
-    deadline: Arc<AtomicI64>,
+    scope: Arc<AccountScope>,
+    usage: Mutex<Option<Arc<Usage>>>,
     writes: Mutex<JoinSet<Result<()>>>,
 }
 
@@ -48,11 +52,11 @@ impl ProviderCalls {
         // Join before reading so a concurrent RPC cannot fall into a gap
         // between the database snapshot and visibility to this attempt.
         let key = records::provider_hold_key(workspace, provider, account)?;
-        let deadline = store.active_holds.attach(key, store.now_ms());
+        let scope = store.active_holds.attach(key, store.now_ms());
         if let Some(until) =
             records::provider_hold_until(&store.connection, workspace, provider, account).await?
         {
-            deadline.fetch_max(until, Ordering::AcqRel);
+            scope.deadline.fetch_max(until, Ordering::AcqRel);
         }
         Ok(Arc::new(Self {
             store: store.clone(),
@@ -60,7 +64,8 @@ impl ProviderCalls {
             provider: provider.into(),
             account: account.into(),
             diagnostics,
-            deadline,
+            scope,
+            usage: Mutex::default(),
             writes: Mutex::default(),
         }))
     }
@@ -81,17 +86,25 @@ impl ProviderCalls {
         while let Some(next) = writes.join_next().await {
             result = result.and(next.unwrap_or_else(|error| Err(error.into())));
         }
-        result
+        crate::Error::combine(result, self.release_window().await)
     }
 }
 
 impl DataCallPolicy for ProviderCalls {
     fn admit(&self) -> std::result::Result<(), ConnectError> {
         let remaining = self
+            .scope
             .deadline
             .load(Ordering::Acquire)
             .saturating_sub(self.store.now_ms());
         if remaining <= 0 {
+            self.usage
+                .lock()
+                .expect("provider usage")
+                .as_ref()
+                .ok_or_else(|| ConnectError::failed_precondition("provider window closed"))?
+                .used
+                .store(true, Ordering::Release);
             return Ok(());
         }
         let mut denied = ConnectError::resource_exhausted("provider wait in effect");
@@ -107,7 +120,7 @@ impl DataCallPolicy for ProviderCalls {
         let after = retry::rpc_wait_ms(error, now)
             .max(self.diagnostics.registered_wait_ms(&self.provider, error));
         let until = now.saturating_add(after);
-        if after == 0 || self.deadline.fetch_max(until, Ordering::AcqRel) >= until {
+        if after == 0 || self.scope.deadline.fetch_max(until, Ordering::AcqRel) >= until {
             return;
         }
         // Only the frozen scope and a bounded absolute timestamp reach SQL.
@@ -140,9 +153,18 @@ mod tests {
         account: &str,
         diagnostics: ProviderDiagnostics,
     ) -> Arc<ProviderCalls> {
-        ProviderCalls::for_subscription(store, "space", "fixture", account, diagnostics)
-            .await
-            .unwrap()
+        let calls =
+            ProviderCalls::for_subscription(store, "space", "fixture", account, diagnostics)
+                .await
+                .unwrap();
+        assert!(
+            calls
+                .enter_window("host", "v1", "original")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        calls
     }
 
     fn wait(seconds: &str) -> ConnectError {
@@ -177,6 +199,13 @@ mod tests {
             ProviderCalls::for_subscription(&store, "other", "fixture", &id, Default::default())
                 .await
                 .unwrap();
+        assert!(
+            unrelated
+                .enter_window("host", "v1", "original")
+                .await
+                .unwrap()
+                .is_none()
+        );
         a.admit().unwrap();
         b.admit().unwrap();
         a.failed(&wait("13"));

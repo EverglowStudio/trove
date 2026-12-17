@@ -724,7 +724,24 @@ async fn execute(
             }
         };
         if let Some(calls) = &prepared.calls {
-            calls.bind_manifest(&plugin.manifest().metadata)?;
+            let manifest = plugin.manifest();
+            calls.bind_manifest(&manifest.metadata)?;
+            if let Some(wait) = calls
+                .enter_window(&binding.executor, &manifest.artifact, &manifest.instance_id)
+                .await?
+            {
+                // The pinned process has changed. Release scratch and resolve
+                // both the entitlement and process again after the wait.
+                drop(plugin);
+                drop(scratch_guard);
+                tokio::select! {
+                    _ = control.shutdown.cancelled() => return normalize(ingest, binding, Err(Error::Ingest(weft_ingest::Error::Closed))).await,
+                    _ = control.cancel.cancelled() => return withdraw(ingest, binding).await,
+                    _ = control.pause.cancelled() => return pause_receipt(ingest, binding, &control.progress).await,
+                    _ = wait.wait(calls) => {}
+                }
+                continue;
+            }
         }
         match ingest
             .start_resumable(
@@ -779,6 +796,9 @@ async fn execute(
                 drop(scratch_guard);
                 return normalize(ingest, binding, Err(error.into())).await;
             }
+        }
+        if let Some(calls) = &prepared.calls {
+            calls.release_window().await?;
         }
         // A refused pre-claim has released both permits. Keep the same durable
         // intent and observers, without querying PG while storage remains full.
