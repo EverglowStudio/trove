@@ -1,5 +1,6 @@
 use super::*;
 use serde_json::{Value, json};
+use std::sync::atomic::{AtomicBool, Ordering};
 use weft_plugin_sdk::incremental_discovery::Start;
 
 pub const ARCHIVE: &str = "pair-archive";
@@ -17,6 +18,9 @@ pub const READ_PREFIX: usize = 4 * weft_core::files::CHUNK_SIZE;
 pub const FIRST_CHUNKS: usize = 16;
 pub const HISTORY_CHUNKS: usize = 48;
 pub const FEED_CHUNKS: usize = 32;
+
+// Every harness owns a separate SDK process. Only a fault at the Read gate can change the pin.
+static SOURCE_CHANGED: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn metadata(bytes: Vec<u8>) -> Vec<u8> {
     let mut metadata: Value = serde_json::from_slice(&bytes).unwrap();
@@ -88,6 +92,13 @@ pub(super) async fn discover(
         r#final: true,
         ..Default::default()
     };
+    if request.describe_only
+        && request.target == RESUME_FILE
+        && SOURCE_CHANGED.load(Ordering::SeqCst)
+    {
+        frame.entry.as_option_mut().unwrap().version = "v2".into();
+        progress_gate(&call, b'v').await?;
+    }
     if !request.describe_only {
         frame.candidate_checkpoint = match (request.target.as_str(), &request.incremental.start) {
             (ARCHIVE | RESUME_ARCHIVE, None) => ARCHIVE_HEAD.to_vec(),
@@ -132,6 +143,7 @@ async fn resume_gate(call: &Call) -> Result<(), ConnectError> {
     match reply {
         b'r' => return Ok(()),
         b'!' => {}
+        b'v' => SOURCE_CHANGED.store(true, Ordering::SeqCst),
         b't' => {
             error
                 .trailers_mut()

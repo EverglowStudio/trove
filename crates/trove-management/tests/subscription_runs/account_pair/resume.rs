@@ -7,6 +7,8 @@ enum Scenario {
     PartialBlock,
     ThirdFailure,
     RetryAfter,
+    SourceChanged,
+    CorruptBlock,
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
@@ -27,6 +29,16 @@ async fn automatic_history_stops_after_a_third_failure_even_with_new_blocks() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn automatic_history_honors_retry_after_on_the_second_read() {
     contract(Scenario::RetryAfter).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn automatic_history_rejects_a_changed_version_before_the_third_read() {
+    contract(Scenario::SourceChanged).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn automatic_history_does_not_resume_past_a_corrupt_retry_block() {
+    contract(Scenario::CorruptBlock).await;
 }
 
 async fn contract(scenario: Scenario) {
@@ -72,14 +84,17 @@ async fn resume_history(h: &Harness, clock: &AtomicI64, scenario: Scenario) -> O
     let mut next_read = accept_tagged_gate(h).await;
     let pending = state(h, &key).await;
     let command = pending.active_command_id.as_ref().expect("history command");
-    let request = weft_ingest::JobKey {
+    let job_key = weft_ingest::JobKey {
         namespace: "trove".into(),
         command_id: command.clone(),
-    }
-    .request_id()
-    .unwrap();
+    };
+    let request = job_key.request_id().unwrap();
     assert_eq!(pending.backfills.len(), 1);
     assert_eq!(pending.backfills[0].history.batches, 0);
+    let last_start = match scenario {
+        Scenario::Resume | Scenario::ThirdFailure => 2 * READ_PREFIX,
+        _ => READ_PREFIX,
+    };
     for start in [0, READ_PREFIX, 2 * READ_PREFIX] {
         let (tag, socket) = next_read;
         let read = Gate(Some(socket));
@@ -95,46 +110,31 @@ async fn resume_history(h: &Harness, clock: &AtomicI64, scenario: Scenario) -> O
         assert_eq!(h.management.job(command).await.unwrap().published_files, 0);
         read.release().await;
 
-        // A 64 KiB tail raises the high water by 32 KiB but verifies no new block.
-        let partial = start == READ_PREFIX && scenario == Scenario::PartialBlock;
-        if start == READ_PREFIX && !partial {
-            gate(h, b'p').await.release().await;
+        let (fault, progress) = writer_gate(h, command, start, scenario).await;
+        if start < last_start {
+            fault.reply(b'!').await;
+            next_read = accept_tagged_gate(h).await;
+            continue;
         }
-        let (marker, delivered) = if partial {
-            (b'p', 2 * CHUNK)
-        } else {
-            (b'w', READ_PREFIX + CHUNK)
-        };
-        let fault = gate(h, marker).await;
-        let mut events = h.management.watch_progress(command).await.unwrap();
-        let high_water = (start + delivered) as u64;
-        timeout(LIMIT, async {
-            loop {
-                let progress = events.message().await.expect("transfer ended before fault");
-                if progress.bytes_done_total == high_water {
-                    return;
-                }
+        match scenario {
+            Scenario::Resume => fault.release().await,
+            Scenario::PartialBlock | Scenario::ThirdFailure => fault.reply(b'!').await,
+            Scenario::RetryAfter => fault.reply(b't').await,
+            Scenario::SourceChanged => {
+                fault.reply(b'v').await;
+                // Require a fresh Describe that actually returns v2 before checking for no Read.
+                gate(h, b'v').await.release().await;
             }
-        })
-        .await
-        .expect("writer did not receive the partial block");
-        if start == 2 * READ_PREFIX {
-            if scenario == Scenario::Resume {
-                fault.release().await;
-            } else {
+            Scenario::CorruptBlock => {
+                let target = progress
+                    .target_key
+                    .as_deref()
+                    .expect("active writer target");
+                corrupt_first_new_block(h, &job_key, target).await;
                 fault.reply(b'!').await;
             }
-            break;
         }
-        if start == READ_PREFIX && scenario == Scenario::RetryAfter {
-            fault.reply(b't').await;
-            break;
-        }
-        fault.reply(b'!').await;
-        if partial {
-            break;
-        }
-        next_read = accept_tagged_gate(h).await;
+        break;
     }
 
     let finished = tokio::select! {
@@ -176,10 +176,14 @@ async fn resume_history(h: &Harness, clock: &AtomicI64, scenario: Scenario) -> O
         assert_eq!(window.history.failures, 1);
         assert!(window.history.next_at_ms > window.history.last_finished_at_ms);
         assert_eq!(run.state, "failed");
-        assert_eq!(
-            run.error.and_then(|e| e.as_known()),
-            Some(TaskErrorCode::Unavailable)
-        );
+        if scenario == Scenario::SourceChanged {
+            assert_eq!(job.failure.kind, PublicationFailureKind::SourceChanged);
+        } else {
+            assert_eq!(
+                run.error.and_then(|e| e.as_known()),
+                Some(TaskErrorCode::Unavailable)
+            );
+        }
         if scenario == Scenario::RetryAfter {
             assert_eq!(
                 window.history.next_at_ms,
@@ -215,4 +219,72 @@ async fn resume_history(h: &Harness, clock: &AtomicI64, scenario: Scenario) -> O
     assert_eq!(job.published_bytes, body(RESUME_FILE).len() as u64);
     outputs(h, &[RESUME_FILE]).await;
     None
+}
+
+async fn writer_gate(
+    h: &Harness,
+    command: &str,
+    start: usize,
+    scenario: Scenario,
+) -> (Gate, JobProgress) {
+    // A 64 KiB tail raises the high water by 32 KiB but verifies no new block.
+    let partial = start == READ_PREFIX && scenario == Scenario::PartialBlock;
+    if start == READ_PREFIX && !partial {
+        gate(h, b'p').await.release().await;
+    }
+    let (marker, delivered) = if partial {
+        (b'p', 2 * CHUNK)
+    } else {
+        (b'w', READ_PREFIX + CHUNK)
+    };
+    let fault = gate(h, marker).await;
+    let mut events = h.management.watch_progress(command).await.unwrap();
+    let high_water = (start + delivered) as u64;
+    let receipt = timeout(LIMIT, async {
+        loop {
+            let progress = events.message().await.expect("transfer ended before fault");
+            if progress.bytes_done_total == high_water {
+                return progress;
+            }
+        }
+    })
+    .await
+    .expect("writer did not receive the partial block");
+    (fault, receipt)
+}
+
+async fn corrupt_first_new_block(h: &Harness, job: &weft_ingest::JobKey, key: &str) {
+    use std::{fs::OpenOptions, os::unix::fs::FileExt};
+    use weft_core::files::CHUNK_SIZE;
+
+    let target = h.ingest.jobs().target(job, key).await.unwrap();
+    assert_eq!(target.source.id, RESUME_FILE);
+    assert_eq!(target.source.version, "v1");
+    let path = h
+        .root
+        .path()
+        .join("staging")
+        .join(target.stage_name.unwrap());
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(path)
+        .unwrap();
+    let expected = body(RESUME_FILE);
+    let valid_prefix = || {
+        let mut staged = vec![0; 2 * READ_PREFIX];
+        file.read_exact_at(&mut staged, 0).unwrap();
+        staged
+            .chunks_exact(CHUNK_SIZE)
+            .zip(expected.chunks_exact(CHUNK_SIZE))
+            .take_while(|(actual, original)| actual == original)
+            .count()
+            * CHUNK_SIZE
+    };
+    assert_eq!(valid_prefix(), 2 * READ_PREFIX);
+    // Change the first byte beyond the previous high water, in the retry's first full block.
+    let at = READ_PREFIX + CHUNK;
+    file.write_all_at(&[expected[at] ^ 1], at as u64).unwrap();
+    file.sync_data().unwrap();
+    assert_eq!(valid_prefix(), READ_PREFIX);
 }
