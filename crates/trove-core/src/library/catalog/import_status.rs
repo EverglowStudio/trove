@@ -138,7 +138,36 @@ impl<'a> WorkKey<'a> {
     }
 }
 
-type WorkProbes = BTreeMap<String, Vec<usize>>;
+#[derive(Default)]
+struct MatchedWork {
+    probes: Vec<usize>,
+    provider_ids: BTreeSet<String>,
+}
+
+impl MatchedWork {
+    fn from_row(row: &ItemPropertyEntry) -> Self {
+        // Native and browser projections both store the value of the Work's
+        // external identity on the Artifact. URL probes can use it here too.
+        let provider_ids = [EXTERNAL_ID_PROPERTY, SOURCE_KEY]
+            .into_iter()
+            .filter_map(|field| text(row, field))
+            .filter_map(|key| serde_json::from_str::<(String, String)>(key).ok())
+            .map(|(_, value)| value)
+            .collect();
+        Self {
+            probes: Vec::new(),
+            provider_ids,
+        }
+    }
+
+    fn accepts(&self, owner: Option<&str>) -> bool {
+        owner.is_none_or(|id| {
+            id.is_empty() || self.provider_ids.is_empty() || self.provider_ids.contains(id)
+        })
+    }
+}
+
+type WorkProbes = BTreeMap<String, MatchedWork>;
 
 async fn find_works(
     library: &Library,
@@ -193,7 +222,8 @@ async fn find_works(
                     if key.matches(&row, slug) {
                         works
                             .entry(entry.item.id.clone())
-                            .or_default()
+                            .or_insert_with(|| MatchedWork::from_row(&row))
+                            .probes
                             .push(chunk * PROBES_PER_QUERY + i);
                     }
                 }
@@ -241,6 +271,7 @@ fn has_content(item: &ItemSummary) -> bool {
 #[derive(Default)]
 struct Evidence {
     imported: bool,
+    media_count: usize,
     wanted: BTreeMap<String, Vec<usize>>,
     matched: BTreeSet<usize>,
 }
@@ -248,7 +279,10 @@ struct Evidence {
 impl Evidence {
     // Keep memory proportional to the requested IDs even for very large Works.
     fn new(probe: &ImportProbe, slug: &str) -> Self {
-        let mut evidence = Self::default();
+        let mut evidence = Self {
+            media_count: probe.media_ids.len(),
+            ..Self::default()
+        };
         let Some(key) = probe.work_id.as_deref().or(probe.source_url.as_deref()) else {
             return evidence;
         };
@@ -282,6 +316,11 @@ impl Evidence {
         evidence
     }
 
+    fn complete(&self) -> bool {
+        // The other spellings of a matched position may still be in wanted.
+        self.imported && self.matched.len() == self.media_count
+    }
+
     fn observe(&mut self, media: &str) {
         if let Some(indexes) = self.wanted.remove(media) {
             self.matched.extend(indexes);
@@ -297,7 +336,16 @@ async fn read_details(
     ids: Vec<String>,
     works: &WorkProbes,
     evidence: &mut [Evidence],
+    page_budget: usize,
 ) -> Result<(), ConnectError> {
+    let mut pending = BTreeSet::new();
+    for id in &ids {
+        pending.extend(works.get(id).ok_or_else(stale)?.probes.iter().copied());
+    }
+    pending.retain(|&i| !evidence[i].complete());
+    if pending.is_empty() {
+        return Ok(());
+    }
     let selection = ItemAssertionSelection {
         scope: ItemSelectionScope {
             selection: ItemSelection::Query {
@@ -317,7 +365,7 @@ async fn read_details(
         expected: version.clone(),
     };
     let mut after = String::new();
-    for _ in 0..MAX_PAGES {
+    for _ in 0..page_budget {
         let page = library
             .client
             .item_selection_assertions(SelectionAssertions {
@@ -334,14 +382,26 @@ async fn read_details(
         if page.version != *version {
             return Err(stale());
         }
-        let mut owners = BTreeMap::<String, BTreeSet<usize>>::new();
+        let mut owners = BTreeMap::<String, BTreeSet<String>>::new();
         for row in page.entries {
             if row.edge.alive && row.edge.visible && has_content(&row.item) {
-                for &i in works.get(&row.unit_id).ok_or_else(stale)? {
+                let work = works.get(&row.unit_id).ok_or_else(stale)?;
+                for &i in &work.probes {
                     evidence[i].imported = true;
-                    if !evidence[i].wanted.is_empty() {
-                        owners.entry(row.edge.parent.clone()).or_default().insert(i);
-                    }
+                }
+                let binding_owner = row
+                    .edge
+                    .properties
+                    .get(PRESENTATION_FACTS)
+                    .and_then(|facts| facts.get("provider_work_id"))
+                    .and_then(serde_json::Value::as_str);
+                if work.accepts(binding_owner)
+                    && work.probes.iter().any(|&i| !evidence[i].complete())
+                {
+                    owners
+                        .entry(row.edge.parent)
+                        .or_default()
+                        .insert(row.unit_id);
                 }
             }
         }
@@ -356,7 +416,9 @@ async fn read_details(
                             .cloned()
                             .map(|id| ItemPropertyOwner::Item { id })
                             .collect(),
-                        paths: vec![vec![PRESENTATION_FACTS.into(), "provider_file_id".into()]],
+                        paths: ["provider_work_id", "provider_file_id"]
+                            .map(|name| vec![PRESENTATION_FACTS.into(), name.into()])
+                            .into(),
                         expected: version.clone(),
                     },
                 })
@@ -368,13 +430,22 @@ async fn read_details(
                 if let ItemPropertyOwner::Item { id } = &entry.owner
                     && let Some(media) = text(entry, "provider_file_id")
                 {
-                    for &i in owners.get(id).ok_or_else(stale)? {
-                        evidence[i].observe(media);
+                    // Shared Artifacts prove a live file for every linked Work, but
+                    // a short media ID belongs only to its stated provider Work.
+                    let owner = text(entry, "provider_work_id");
+                    for work_id in owners.get(id).ok_or_else(stale)? {
+                        let work = works.get(work_id).ok_or_else(stale)?;
+                        if work.accepts(owner) {
+                            for &i in &work.probes {
+                                evidence[i].observe(media);
+                            }
+                        }
                     }
                 }
             }
         }
-        if !page.has_more {
+        pending.retain(|&i| !evidence[i].complete());
+        if !page.has_more || pending.is_empty() {
             return Ok(());
         }
         after = page.through;
@@ -405,10 +476,12 @@ pub async fn query(
         .collect();
     let ids: Vec<_> = works.keys().cloned().collect();
     for batch in ids.chunks(MAX_ITEM_PAGE as usize) {
-        let (mut details, summaries): (Vec<_>, Vec<_>) = batch
-            .iter()
-            .cloned()
-            .partition(|id| works[id].iter().any(|&i| !probes[i].media_ids.is_empty()));
+        let (mut details, summaries): (Vec<_>, Vec<_>) = batch.iter().cloned().partition(|id| {
+            works[id]
+                .probes
+                .iter()
+                .any(|&i| !probes[i].media_ids.is_empty())
+        });
         if !summaries.is_empty() {
             let related = library
                 .client
@@ -431,14 +504,14 @@ pub async fn query(
                         details.push(row.unit_id);
                         continue;
                     }
-                    for &i in works.get(&row.unit_id).ok_or_else(stale)? {
+                    for &i in &works.get(&row.unit_id).ok_or_else(stale)?.probes {
                         evidence[i].imported = true;
                     }
                 }
             }
         }
         if !details.is_empty() {
-            read_details(library, &version, details, &works, &mut evidence).await?;
+            read_details(library, &version, details, &works, &mut evidence, MAX_PAGES).await?;
         }
     }
     Ok(evidence

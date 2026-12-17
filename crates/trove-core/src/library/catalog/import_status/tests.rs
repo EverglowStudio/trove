@@ -77,6 +77,15 @@ fn artifact(work: &str, id: &str, role: &str, media: &str) -> [ItemMutation; 3] 
     ]
 }
 
+fn owned_artifact(work: &str, id: &str, provider_work_id: &str, media: &str) -> [ItemMutation; 3] {
+    let mut mutations = artifact(work, id, "primary", media);
+    let ItemMutation::Create { properties, .. } = &mut mutations[0] else {
+        unreachable!()
+    };
+    properties.get_mut(PRESENTATION_FACTS).unwrap()["provider_work_id"] = provider_work_id.into();
+    mutations
+}
+
 fn probe(work: &str, media: &[&str]) -> ImportProbe {
     ImportProbe {
         work_id: Some(work.into()),
@@ -213,11 +222,11 @@ async fn media_witnesses_preserve_indexes_and_never_cross_work_boundaries() {
             .into(),
         ),
     ];
-    mutations.extend(artifact("one", "p1", "primary", "one:page:1"));
+    mutations.extend(owned_artifact("one", "p1", "one", "one:page:1"));
     mutations.extend(artifact("one", "p2", "primary", "short-id"));
     mutations.extend(artifact("one", "poster", "cover", "cover-id"));
     mutations.extend(artifact("two", "p3", "primary", "other-id"));
-    mutations.extend(artifact("capture", "captured", "primary", &media));
+    mutations.extend(owned_artifact("capture", "captured", &page, &media));
     let created = library
         .apply("setup".into(), None, mutations)
         .await
@@ -270,8 +279,15 @@ async fn media_witnesses_preserve_indexes_and_never_cross_work_boundaries() {
         &library,
         &version,
         vec![one.clone()],
-        &WorkProbes::from([(one, vec![0])]),
+        &WorkProbes::from([(
+            one,
+            MatchedWork {
+                probes: vec![0],
+                ..Default::default()
+            },
+        )]),
         &mut [Evidence::default()],
+        MAX_PAGES,
     )
     .await
     .unwrap_err();
@@ -327,6 +343,108 @@ async fn a_duplicate_on_the_next_work_page_can_supply_the_only_live_file() {
             .unwrap(),
         [found(true, &[])]
     );
+    library.client.close().await;
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_shared_artifact_only_confirms_media_for_its_stated_work() {
+    let owner = Owner::open("sqlite::memory:").await.unwrap();
+    let library = Library::local(owner.clone(), "shared-media");
+    library.catalog().initialize().await.unwrap();
+    let mut mutations = vec![
+        file(),
+        work("one"),
+        metadata(
+            "two",
+            WORK_TYPE,
+            [
+                (SOURCE_KEY.into(), key(PROVIDER, "two").into()),
+                (SOURCE_URL.into(), URL.into()),
+                (SOURCE_PROVIDER.into(), "fixture".into()),
+            ]
+            .into(),
+        ),
+    ];
+    mutations.extend(owned_artifact("one", "shared", "one", "page:1"));
+    mutations.push(edge(WORK_ARTIFACT_RELATION, "two", "shared"));
+    // A representation can carry the same ownership fact independently.
+    mutations.push(work("three"));
+    let mut binding = artifact("three", "bound", "primary", "page:1");
+    let ItemMutation::Link { properties, .. } = &mut binding[2] else {
+        unreachable!()
+    };
+    properties.insert(PRESENTATION_FACTS.into(), json!({"provider_work_id":"one"}));
+    mutations.extend(binding);
+    library
+        .apply("shared".into(), None, mutations)
+        .await
+        .unwrap();
+
+    let probes = [
+        probe("one", &["page:1", "one:page:1"]),
+        probe("two", &["page:1", "two:page:1"]),
+        probe("three", &["page:1"]),
+        ImportProbe {
+            work_id: None,
+            source_url: Some(URL.into()),
+            media_ids: vec!["page:1".into()],
+        },
+    ];
+    assert_eq!(
+        query(&library, PROVIDER, &probes).await.unwrap(),
+        [
+            found(true, &[0, 1]),
+            found(true, &[]),
+            found(true, &[]),
+            found(true, &[])
+        ]
+    );
+    assert_eq!(
+        query(&library, PROVIDER, &probes[1..2]).await.unwrap(),
+        [found(true, &[])]
+    );
+    library.client.close().await;
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_complete_match_can_stop_before_the_last_representation_page() {
+    let owner = Owner::open("sqlite::memory:").await.unwrap();
+    let library = Library::local(owner.clone(), "large-detail");
+    library.catalog().initialize().await.unwrap();
+    let mut mutations = vec![file(), work("one")];
+    mutations.extend(owned_artifact("one", "art", "one", "page:1"));
+    // Each assertion has a different edge UUID. Every page proves the same media ID.
+    for n in 0..MAX_ITEM_PAGE {
+        let mut another = edge(ARTIFACT_FILE_RELATION, "art", "file");
+        let ItemMutation::Link { temp_id, .. } = &mut another else {
+            unreachable!()
+        };
+        *temp_id = format!("representation-{n}");
+        mutations.push(another);
+    }
+    library
+        .apply("large".into(), None, mutations)
+        .await
+        .unwrap();
+    let probe = probe("one", &["one:page:1", "page:1", "page:1"]);
+    let key = WorkKey::new(&probe, PROVIDER, "fixture").unwrap();
+    let (works, version) = find_works(&library, "fixture", &[key]).await.unwrap();
+    let version = version.unwrap();
+    let ids: Vec<_> = works.keys().cloned().collect();
+    let mut evidence = [Evidence::new(&probe, "fixture")];
+    read_details(&library, &version, ids.clone(), &works, &mut evidence, 1)
+        .await
+        .unwrap();
+    assert!(evidence[0].complete());
+    let mut incomplete = probe;
+    incomplete.media_ids.push("page:2".into());
+    let mut evidence = [Evidence::new(&incomplete, "fixture")];
+    let error = read_details(&library, &version, ids, &works, &mut evidence, 1)
+        .await
+        .unwrap_err();
+    assert_eq!(error.code, weft_core::ErrorCode::ResourceExhausted);
     library.client.close().await;
     owner.close().await.unwrap();
 }
