@@ -585,7 +585,8 @@ fn discovery_stats_preserves_numeric_samples_and_unobserved_instances() {
         "promoted": 0, "pinned": 0, "retweets": 0, "unsupported": 0, "unavailable": 0,
         "posts": 0, "author_mismatch": 0, "out_of_range": 0, "no_assets": 0,
         "assets": 0, "filtered": 0, "excluded": 0, "duplicates": 0, "emitted": 0,
-        "confirmed_empty": 0, "partial": 0, "continued": 0, "stopped": 0, "delayed": 0
+        "confirmed_empty": 0, "partial": 0, "continued": 0, "stopped": 0, "delayed": 0,
+        "repeated_pages": 1
     });
     let mut second = counters.clone();
     second["requests"] = json!(2);

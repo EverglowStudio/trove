@@ -41,6 +41,7 @@ pub struct DiscoverySourceStats {
     pub continued: u64,
     pub stopped: u64,
     pub delayed: u64,
+    pub repeated_pages: u64,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -287,6 +288,7 @@ mod tests {
             sources: [
                 DiscoverySourceStats {
                     requests: 7,
+                    repeated_pages: 2,
                     ..Default::default()
                 },
                 DiscoverySourceStats {
