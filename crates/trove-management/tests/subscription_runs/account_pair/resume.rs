@@ -1,0 +1,132 @@
+//! Local automatic history must keep the same command beyond the single file retry.
+use super::*;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn automatic_history_resumes_verified_blocks_after_two_unavailable_reads() {
+    let clock = Arc::new(AtomicI64::new(START));
+    let read = clock.clone();
+    let h = Harness::database_with_clock(
+        None,
+        None,
+        JobBudget::new(2).unwrap(),
+        None,
+        Some(Arc::new(move || read.load(Ordering::SeqCst))),
+    )
+    .await;
+    let result = AssertUnwindSafe(resume_history(&h, &clock))
+        .catch_unwind()
+        .await;
+    let error = h.finish_with_gate_drain(result.is_err()).await;
+    if let Err(panic) = result {
+        std::panic::resume_unwind(panic);
+    }
+    assert_eq!(error, None);
+}
+
+async fn resume_history(h: &Harness, clock: &AtomicI64) {
+    let (account, _) = fixture_account(h, "ready").await;
+    let key = subscribe(h, &account, RESUME_ARCHIVE, 3600).await;
+    let mut scans = h.management.start_history_scheduler_for_test(SPACE);
+    let initial = settled(h, &key, ARCHIVE_HEAD).await;
+    for offset in [10_000, 20_000, 30_000] {
+        let now = START + offset;
+        clock.store(now, Ordering::SeqCst);
+        h.management.wake_subscription_scheduler();
+        timeout(LIMIT, async {
+            while scans.recv().await.unwrap().0 != now {}
+        })
+        .await
+        .expect("history scan did not finish");
+        if state(h, &key).await.active_command_id.is_some() {
+            break;
+        }
+    }
+
+    let mut next_read = accept_tagged_gate(h).await;
+    let pending = state(h, &key).await;
+    let command = pending.active_command_id.as_ref().expect("history command");
+    let request = weft_ingest::JobKey {
+        namespace: "trove".into(),
+        command_id: command.clone(),
+    }
+    .request_id()
+    .unwrap();
+    assert_eq!(pending.backfills.len(), 1);
+    assert_eq!(pending.backfills[0].history.batches, 0);
+    for start in [0, READ_PREFIX, 2 * READ_PREFIX] {
+        let (tag, socket) = next_read;
+        let read = Gate(Some(socket));
+        let (request_id, version, offset): (String, String, u64) =
+            serde_json::from_str(&tag).unwrap();
+        assert_eq!(request_id, request);
+        assert_eq!(version, "v1");
+        assert_eq!(offset, start as u64);
+        let current = state(h, &key).await;
+        assert_eq!(current.active_command_id.as_ref(), Some(command));
+        assert_eq!(current.backfills, pending.backfills);
+        assert_eq!(current.checkpoint, ARCHIVE_HEAD);
+        assert_eq!(h.management.job(command).await.unwrap().published_files, 0);
+        read.release().await;
+        if start == 2 * READ_PREFIX {
+            break;
+        }
+
+        // Wait for writer receipts beyond the previous high water on both Reads.
+        // The incomplete tail must be replayed, even after the file retry is spent.
+        let fault = gate(h, b'w').await;
+        let mut events = h.management.watch_progress(command).await.unwrap();
+        let high_water = (start + READ_PREFIX + CHUNK) as u64;
+        timeout(LIMIT, async {
+            loop {
+                let progress = events.message().await.expect("transfer ended before fault");
+                if progress.bytes_done_total == high_water {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("writer did not receive the partial block");
+        fault.reply(b'!').await;
+        next_read = accept_tagged_gate(h).await;
+    }
+
+    let finished = settled(h, &key, ARCHIVE_HEAD).await;
+    assert_eq!(finished.next_check_at_ms, initial.next_check_at_ms);
+    assert_eq!(finished.retry_keys, initial.retry_keys);
+    assert_eq!(finished.backfills.len(), 1);
+    let window = &finished.backfills[0];
+    assert_eq!(window.window_id, pending.backfills[0].window_id);
+    assert!(!window.completed);
+    assert_eq!(window.history.batches, 1);
+    assert_eq!(window.history.scanned, 1);
+    assert_eq!(window.history.published, 1);
+    assert_eq!(window.history.failures, 0);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&window.through).unwrap(),
+        serde_json::json!({"cursor":CURSOR,"since":null})
+    );
+    let history = h
+        .management
+        .list_subscription_runs(SubscriptionHistoryRequest {
+            key: Some(key).into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(history.runs.len(), 2);
+    let run = history
+        .runs
+        .iter()
+        .find(|r| &r.command_id == command)
+        .unwrap();
+    assert_eq!(run.window_id.as_ref(), Some(&window.window_id));
+    assert_eq!(run.state, "completed");
+    assert_eq!((run.published, run.failed), (1, 0));
+    assert_eq!(run.previous_checkpoint, ARCHIVE_HEAD);
+    assert_eq!(run.committed_checkpoint, ARCHIVE_HEAD);
+    let job = h.management.job(command).await.unwrap();
+    assert_eq!(job.state, "completed");
+    assert_eq!(job.published_files, 1);
+    assert_eq!(job.published_bytes, body(RESUME_FILE).len() as u64);
+    outputs(h, &[RESUME_FILE]).await;
+}

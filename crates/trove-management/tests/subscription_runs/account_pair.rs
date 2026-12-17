@@ -1,4 +1,6 @@
 //! A single provider process streams two subscriptions on one account.
+mod resume;
+
 use super::*;
 use crate::support::pair_stream::*;
 use std::{
@@ -63,8 +65,12 @@ async fn settled(h: &Harness, key: &SubscriptionKey, head: &[u8]) -> Subscriptio
 struct Gate(Option<UnixStream>);
 
 impl Gate {
-    async fn release(mut self) {
-        self.0.take().unwrap().write_u8(b'r').await.unwrap();
+    async fn release(self) {
+        self.reply(b'r').await;
+    }
+
+    async fn reply(mut self, byte: u8) {
+        self.0.take().unwrap().write_u8(byte).await.unwrap();
     }
 }
 

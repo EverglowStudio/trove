@@ -3,6 +3,8 @@ use serde_json::{Value, json};
 use weft_plugin_sdk::incremental_discovery::Start;
 
 pub const ARCHIVE: &str = "pair-archive";
+pub const RESUME_ARCHIVE: &str = "pair-archive-resume";
+pub const RESUME_FILE: &str = "pair-resume-file";
 pub const FEED: &str = "pair-feed";
 pub const OLD: &str = "pair-older-file";
 pub const NEW: &str = "pair-new-file";
@@ -11,6 +13,7 @@ pub const FEED_HEAD: &[u8] = b"feed-head";
 pub const NEXT_HEAD: &[u8] = b"feed-next";
 pub const CURSOR: &str = "older-page";
 pub const CHUNK: usize = 32 * 1024;
+pub const READ_PREFIX: usize = 4 * weft_core::files::CHUNK_SIZE;
 pub const FIRST_CHUNKS: usize = 16;
 pub const HISTORY_CHUNKS: usize = 48;
 pub const FEED_CHUNKS: usize = 32;
@@ -25,13 +28,17 @@ pub(super) fn metadata(bytes: Vec<u8>) -> Vec<u8> {
 }
 
 pub(super) fn handles(target: &str) -> bool {
-    matches!(target, ARCHIVE | FEED | OLD | NEW)
+    matches!(
+        target,
+        ARCHIVE | FEED | OLD | NEW | RESUME_ARCHIVE | RESUME_FILE
+    )
 }
 
 fn chunks(file: &str) -> u8 {
     match file {
         OLD => 64,
         NEW => 48,
+        RESUME_FILE => 96,
         _ => panic!("unexpected pair file"),
     }
 }
@@ -47,12 +54,16 @@ fn target(id: &str) -> Target {
     let mut entry = Target {
         id: id.into(),
         display_name: id.into(),
-        directory: matches!(id, ARCHIVE | FEED),
+        directory: matches!(id, ARCHIVE | FEED | RESUME_ARCHIVE),
         version: "v1".into(),
         ..Default::default()
     };
     if !entry.directory {
-        let author = if id == OLD { ARCHIVE } else { FEED };
+        let author = match id {
+            OLD => ARCHIVE,
+            RESUME_FILE => RESUME_ARCHIVE,
+            _ => FEED,
+        };
         entry.display_name = format!("{id}.bin");
         entry.size = Some(u64::from(chunks(id)) * CHUNK as u64);
         entry.public_metadata = serde_json::to_vec(&json!({
@@ -78,15 +89,21 @@ pub(super) async fn discover(
     };
     if !request.describe_only {
         frame.candidate_checkpoint = match (request.target.as_str(), &request.incremental.start) {
-            (ARCHIVE, None) => ARCHIVE_HEAD.to_vec(),
+            (ARCHIVE | RESUME_ARCHIVE, None) => ARCHIVE_HEAD.to_vec(),
             (FEED, None) => FEED_HEAD.to_vec(),
-            (ARCHIVE, Some(Start::Backfill(range))) => {
+            (ARCHIVE | RESUME_ARCHIVE, Some(Start::Backfill(range))) => {
                 assert_eq!(range.after, b"trove.history.v1");
                 assert_eq!(
                     serde_json::from_slice::<Value>(&range.through).unwrap(),
                     json!({"cursor":null,"since":null})
                 );
-                frame.targets.push(target(OLD));
+                frame
+                    .targets
+                    .push(target(if request.target == RESUME_ARCHIVE {
+                        RESUME_FILE
+                    } else {
+                        OLD
+                    }));
                 serde_json::to_vec(&json!({"cursor":CURSOR,"scanned":1})).unwrap()
             }
             (FEED, Some(Start::Checkpoint(head))) if head == FEED_HEAD => {
@@ -103,16 +120,25 @@ pub(super) async fn discover(
 pub(super) fn read(call: Call, request: ReadRequest) -> Result<PluginStream, ConnectError> {
     let id = request.target.id.clone();
     let bytes = body(&id);
+    let start = request.offset as usize;
     Ok(Box::pin(async_stream::try_stream! {
-        for (index, chunk) in bytes.chunks_exact(CHUNK).enumerate() {
+        if id == RESUME_FILE {
+            let tag = serde_json::to_string(&(
+                &call.invocation.request_id, &request.target.version, request.offset,
+            )).unwrap();
+            tagged_gate(&call, &tag).await?;
+        }
+        for (index, chunk) in bytes[start..].chunks_exact(CHUNK).enumerate() {
             yield ReadFrame {
                 invocation: Some(call.invocation.clone()).into(),
                 sequence: (index + 1) as u64,
-                offset: (index * CHUNK) as u64,
+                offset: (start + index * CHUNK) as u64,
                 data: chunk.to_vec(),
                 ..Default::default()
             };
             match (id.as_str(), index + 1) {
+                // Leave a partial CAS block past the verified prefix on each interrupted Read.
+                (RESUME_FILE, n) if n * CHUNK == READ_PREFIX + CHUNK => progress_gate(&call, b'w').await?,
                 (OLD, FIRST_CHUNKS) => progress_gate(&call, b'a').await?,
                 (OLD, HISTORY_CHUNKS) => progress_gate(&call, b'c').await?,
                 (NEW, FIRST_CHUNKS) => progress_gate(&call, b'b').await?,
@@ -122,7 +148,7 @@ pub(super) fn read(call: Call, request: ReadRequest) -> Result<PluginStream, Con
         }
         yield ReadFrame {
             invocation: Some(call.invocation).into(),
-            sequence: (bytes.len() / CHUNK + 1) as u64,
+            sequence: ((bytes.len() - start) / CHUNK + 1) as u64,
             offset: bytes.len() as u64,
             complete: true,
             ..Default::default()
