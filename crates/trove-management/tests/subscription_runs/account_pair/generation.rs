@@ -122,6 +122,9 @@ async fn postgres_account_pair_respects_recent_usage_after_replacement() {
 }
 
 async fn replacement(database: Option<String>) {
+    if let Some(url) = &database {
+        weft_core::service::Owner::migrate(url).await.unwrap();
+    }
     let clock = Arc::new(AtomicI64::new(START));
     let read = clock.clone();
     let h = Harness::database_with_clock(
