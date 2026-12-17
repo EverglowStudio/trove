@@ -17,7 +17,7 @@ impl ProviderHold {
     }
 }
 
-fn remote_key(workspace: &str, provider: &str, account: &str) -> Result<String> {
+pub(crate) fn remote_key(workspace: &str, provider: &str, account: &str) -> Result<String> {
     text(workspace, 256)?;
     text(provider, 128)?;
     uuid(account)?;

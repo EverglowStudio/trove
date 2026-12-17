@@ -5,7 +5,9 @@
 //! same SQL transaction as their primary subscription/inventory tables.
 mod provider_hold;
 
-pub(crate) use provider_hold::{extend_provider_hold, provider_hold_until};
+pub(crate) use provider_hold::{
+    extend_provider_hold, provider_hold_until, remote_key as provider_hold_key,
+};
 
 use super::{
     entities::{record as rows, subscription_runtime as states},

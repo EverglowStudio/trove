@@ -34,6 +34,14 @@ impl ProviderDiagnostics {
         map.remove(plugin_id);
     }
 
+    pub(crate) fn registered_wait_ms(&self, provider: &str, rpc: &connectrpc::ConnectError) -> i64 {
+        rpc.message
+            .as_deref()
+            .and_then(|text| self.match_rule(provider, rpc.code, text))
+            .and_then(|matched| crate::store::retry::provider_wait_ms(&matched.to_string()))
+            .unwrap_or(0)
+    }
+
     fn match_rule(
         &self,
         plugin_id: &str,

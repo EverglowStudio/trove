@@ -16,6 +16,7 @@ pub(crate) struct Preparation {
     plugin_id: String,
     request: Start,
     subscription: Option<SubscriptionExecution>,
+    pub(super) calls: Option<Arc<store::provider_calls::ProviderCalls>>,
     credential_revision: std::sync::OnceLock<u64>,
     state: Mutex<State>,
     ready: watch::Sender<Option<CancellationToken>>,
@@ -42,6 +43,7 @@ impl Preparation {
             plugin_id,
             request,
             subscription,
+            calls: None,
             credential_revision: Default::default(),
             state: Mutex::default(),
             ready: watch::channel(None).0,
@@ -92,6 +94,9 @@ impl Preparation {
         }
         current(attempt, stopped)?;
         attempt.bind_account_ref(self.request.account_id.as_deref())?;
+        if let Some(calls) = &self.calls {
+            attempt.bind_data_policy(calls.clone())?;
+        }
         let (mut context, has_retry_selector) = account_context(
             &self.store,
             &self.plugin_id,
@@ -224,9 +229,13 @@ impl Preparation {
 
     pub(crate) async fn release(&self) -> Result<()> {
         let permit = self.state.lock().expect("job context").permit.take();
-        match permit {
+        let route = match permit {
             Some(permit) => permit.release().await.map_err(Error::from),
             None => Ok(()),
+        };
+        match &self.calls {
+            Some(calls) => Error::combine(route, calls.drain().await),
+            None => route,
         }
     }
 

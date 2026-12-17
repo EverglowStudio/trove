@@ -490,7 +490,7 @@ async fn run(
     let mut transfer = input.transfer;
     let mut scratch = input.scratch;
     let (prepared, result, release) = loop {
-        let prepared = Arc::new(Preparation::new(
+        let mut prepared = Preparation::new(
             store.clone(),
             routes.clone(),
             binding.request.plugin_id.clone(),
@@ -500,7 +500,22 @@ async fn run(
                 .incremental
                 .is_some()
                 .then_some(SubscriptionExecution::Local),
-        ));
+        );
+        if binding.request.incremental.is_some()
+            && let Some(account) = input.start.account_id.as_deref()
+        {
+            prepared.calls = Some(
+                store::provider_calls::ProviderCalls::for_subscription(
+                    &store,
+                    &binding.request.space.workspace_id,
+                    &binding.request.plugin_id,
+                    account,
+                    operations::current_diagnostics().unwrap_or_default(),
+                )
+                .await?,
+            );
+        }
+        let prepared = Arc::new(prepared);
         let result = execute(
             &ingest,
             binding,

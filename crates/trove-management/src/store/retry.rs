@@ -192,28 +192,32 @@ pub(crate) fn server_wait_ms(error: &Error, now: i64) -> i64 {
                 .downcast_ref::<std::sync::Arc<ConnectError>>()
                 .map(AsRef::as_ref)
         }) {
-            return [rpc.response_headers(), rpc.trailers()]
-                .into_iter()
-                .flat_map(|headers| headers.get_all("retry-after"))
-                .filter_map(|value| {
-                    let value = value.to_str().ok()?;
-                    if let Some(seconds) = number(value) {
-                        return Some(seconds.min(86_400) as i64 * 1000);
-                    }
-                    let date = rc_zip::chrono::DateTime::parse_from_rfc2822(value).ok()?;
-                    Some(
-                        date.timestamp_millis()
-                            .saturating_sub(now)
-                            .clamp(0, 86_400_000),
-                    )
-                })
-                .max()
-                .unwrap_or(0);
+            return rpc_wait_ms(rpc, now);
         }
         let Some(next) = source.source() else { break };
         source = next;
     }
     0
+}
+
+pub(crate) fn rpc_wait_ms(rpc: &ConnectError, now: i64) -> i64 {
+    [rpc.response_headers(), rpc.trailers()]
+        .into_iter()
+        .flat_map(|headers| headers.get_all("retry-after"))
+        .filter_map(|value| {
+            let value = value.to_str().ok()?;
+            if let Some(seconds) = number(value) {
+                return Some(seconds.min(86_400) as i64 * 1000);
+            }
+            let date = rc_zip::chrono::DateTime::parse_from_rfc2822(value).ok()?;
+            Some(
+                date.timestamp_millis()
+                    .saturating_sub(now)
+                    .clamp(0, 86_400_000),
+            )
+        })
+        .max()
+        .unwrap_or(0)
 }
 
 #[cfg(test)]

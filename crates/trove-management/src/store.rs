@@ -12,6 +12,7 @@ mod named_uuid;
 mod operations;
 mod private_admin;
 mod private_pull;
+pub(crate) mod provider_calls;
 pub(crate) mod records;
 pub(crate) mod retry;
 mod schema;
@@ -85,6 +86,7 @@ pub struct ManagementStore {
     // The NAS selector is held through commit of a new binding. Command replays
     // compare their original input before consulting today's deployment.
     pub(crate) plugin_defaults: std::sync::Arc<tokio::sync::RwLock<Option<ExecutionDefaults>>>,
+    active_holds: provider_calls::ActiveHolds,
     pub(crate) subscription_gate: std::sync::Arc<tokio::sync::Mutex<()>>,
     pub(crate) schedule_changed: std::sync::Arc<tokio::sync::Notify>,
     pub(crate) paid_inventory: std::sync::Arc<crate::account_inventory::PaidInventory>,
@@ -188,6 +190,7 @@ impl ManagementStore {
             fixed_routes: Default::default(),
             pull_receiver: Default::default(),
             plugin_defaults: Default::default(),
+            active_holds: Default::default(),
             subscription_gate: Default::default(),
             operations: None,
             schedule_changed: Default::default(),
@@ -243,6 +246,7 @@ impl ManagementStore {
             fixed_routes: Default::default(),
             pull_receiver: Default::default(),
             plugin_defaults: Default::default(),
+            active_holds: Default::default(),
             subscription_gate: Default::default(),
             operations: None,
             schedule_changed: Default::default(),
