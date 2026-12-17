@@ -348,20 +348,27 @@ impl Management {
                 let mut active = BTreeMap::new();
                 // Rescan only after the settled task has left the active set.
                 // A wake from inside that task can arrive while it still owns the ID.
-                let joined_check = |active: &mut BTreeMap<String, Activity>, (id, result)| {
-                    active.remove(&id);
-                    match result {
-                        Ok(CheckOutcome::Settled) => return true,
-                        Ok(CheckOutcome::Pending) => {}
-                        Ok(CheckOutcome::InvalidEnvelope(command)) => {
-                            active.insert(id, Activity::InvalidEnvelope(command));
+                let joined_check =
+                    |active: &mut BTreeMap<String, Activity>,
+                     rounds: &mut history::Rounds,
+                     (id, result): (String, Result<CheckOutcome>)| {
+                        active.remove(&id);
+                        match result {
+                            Ok(CheckOutcome::Settled) => {
+                                rounds.settled(&id);
+                                return true;
+                            }
+                            Ok(CheckOutcome::Pending) => {}
+                            Ok(CheckOutcome::InvalidEnvelope(command)) => {
+                                active.insert(id, Activity::InvalidEnvelope(command));
+                            }
+                            Err(error) => record_check(error, "check_subscription"),
                         }
-                        Err(error) => record_check(error, "check_subscription"),
-                    }
-                    false
-                };
+                        false
+                    };
                 let mut rounds = history::Rounds::default();
                 let mut alarm = None;
+                let mut alarm_due = 0;
                 let mut probes = history::Probes::default();
                 let mut turns = history::Turns::default();
                 let mut timer = tokio::time::interval(Duration::from_secs(2));
@@ -371,7 +378,7 @@ impl Management {
                     tokio::select! { biased;
                         _=stop.cancelled()=>break,
                         Some(joined)=pending.join_next(),if !pending.is_empty()=>{
-                            if !joined_check(&mut active, joined.map_err(Error::from)?) {
+                            if !joined_check(&mut active, &mut rounds, joined.map_err(Error::from)?) {
                                 continue;
                             }
                         }
@@ -383,7 +390,7 @@ impl Management {
                     // Drain any already-completed tasks before scanning due rows so freed
                     // subscription IDs and account slots are visible immediately.
                     while let Some(joined) = pending.try_join_next() {
-                        joined_check(&mut active, joined.map_err(Error::from)?);
+                        joined_check(&mut active, &mut rounds, joined.map_err(Error::from)?);
                     }
                     let Some(manager) = manager.upgrade() else {
                         break;
@@ -403,7 +410,7 @@ impl Management {
                     let mut due_rows = Vec::new();
                     let mut upcoming = Vec::new();
                     let now = store.now_ms();
-                    let scan = now >= rounds.due && !stop.is_cancelled();
+                    let scan = now >= rounds.due() && !stop.is_cancelled();
                     let ahead = turns.lookahead(now, scan || reserved.is_some());
                     let refreshed = async {
                         let mut after = String::new();
@@ -469,13 +476,6 @@ impl Management {
                                 history::Candidates::default()
                             });
                         rounds.update(started, rows);
-                        // Recheck the store clock after waking. No timer owns a slot.
-                        let wait = rounds
-                            .due
-                            .saturating_sub(store.now_ms())
-                            .clamp(0, history::SCAN_MS);
-                        alarm =
-                            Some(tokio::time::Instant::now() + Duration::from_millis(wait as u64));
                     }
                     let mut admissions = AdmissionScan::new(&mut probes, &mut turns);
                     #[cfg(test)]
@@ -556,6 +556,18 @@ impl Management {
                                 }
                             }
                         }
+                    }
+                    rounds.admitted(admissions.history_providers, now);
+                    // Settlement can expose a nearer deadline even without a full scan.
+                    // An early timer alone must not rearm the same deadline in a loop.
+                    let due = rounds.due();
+                    if scan || due != alarm_due {
+                        alarm_due = due;
+                        let wait = due
+                            .saturating_sub(store.now_ms())
+                            .clamp(0, history::SCAN_MS);
+                        alarm =
+                            Some(tokio::time::Instant::now() + Duration::from_millis(wait as u64));
                     }
                     #[cfg(test)]
                     if (scan || from_probe)

@@ -204,8 +204,16 @@ impl AdmissionScan<'_> {
 #[derive(Default)]
 pub(super) struct Candidates {
     waiting: BTreeMap<String, i64>,
+    after_check: BTreeMap<String, (String, i64)>,
     busy: BTreeSet<String>,
     ready: Vec<(i64, String, String)>,
+}
+
+fn wake_at(waiting: &mut BTreeMap<String, i64>, provider: String, at: i64) {
+    waiting
+        .entry(provider)
+        .and_modify(|t| *t = (*t).min(at))
+        .or_insert(at);
 }
 
 impl Candidates {
@@ -219,22 +227,36 @@ impl Candidates {
         windows: &[u8],
     ) -> Result<()> {
         if active {
-            self.busy.insert(provider);
-        } else if due > now
-            && let Some(priority) = storage::history_priority(windows, now)?
-        {
-            match priority {
-                storage::HistoryPriority::Ready(previous) => {
-                    self.ready.push((previous, id, provider))
-                }
-                storage::HistoryPriority::WaitUntil(at) if at < due => {
-                    self.waiting
-                        .entry(provider)
-                        .and_modify(|t| *t = (*t).min(at))
-                        .or_insert(at);
-                }
-                storage::HistoryPriority::WaitUntil(_) => {}
+            self.busy.insert(provider.clone());
+        }
+        self.index(now, id, provider, (!active).then_some(due), windows)
+    }
+
+    fn index(
+        &mut self,
+        now: i64,
+        id: String,
+        provider: String,
+        ordinary_due: Option<i64>,
+        windows: &[u8],
+    ) -> Result<()> {
+        match storage::history_priority(windows, now)? {
+            Some(storage::HistoryPriority::Ready(previous))
+                if ordinary_due.is_some_and(|due| due > now) =>
+            {
+                self.ready.push((previous, id, provider));
             }
+            Some(storage::HistoryPriority::WaitUntil(at))
+                if ordinary_due.is_some_and(|due| at < due) =>
+            {
+                wake_at(&mut self.waiting, provider, at);
+            }
+            // A check on this subscription goes first. Keep its short history
+            // deadline dormant until that check leaves the dispatcher's active set.
+            Some(storage::HistoryPriority::WaitUntil(at)) if at < now.saturating_add(SCAN_MS) => {
+                self.after_check.insert(id, (provider, at));
+            }
+            _ => {}
         }
         Ok(())
     }
@@ -254,41 +276,55 @@ impl Candidates {
 // extra history turns. Keep all ready rows for validation of pending probes.
 #[derive(Default)]
 pub(super) struct Rounds {
-    pub due: i64,
     pub candidates: Vec<(String, String)>,
+    scan_at: i64,
     next_turn: BTreeMap<String, i64>,
-    fresh: BTreeSet<String>,
+    waiting: BTreeMap<String, i64>,
+    after_check: BTreeMap<String, (String, i64)>,
 }
 
 impl Rounds {
     pub fn update(&mut self, now: i64, mut rows: Candidates) {
         self.next_turn.retain(|_, at| *at > now);
-        self.fresh.clear();
-        self.due = now.saturating_add(SCAN_MS);
-        for (_, _, p) in &rows.ready {
-            rows.waiting.remove(p);
-        }
-        let waiting = std::mem::take(&mut rows.waiting);
-        for (provider, at) in waiting {
-            if at > now && !rows.busy.contains(&provider) && !self.next_turn.contains_key(&provider)
-            {
-                self.due = self.due.min(at);
-            }
-        }
+        self.scan_at = now.saturating_add(SCAN_MS);
+        self.waiting = std::mem::take(&mut rows.waiting);
+        self.waiting.retain(|provider, at| {
+            *at > now && !rows.busy.contains(provider) && !self.next_turn.contains_key(provider)
+        });
+        self.after_check = std::mem::take(&mut rows.after_check);
         self.candidates = rows.available();
-        for (_, provider) in &self.candidates {
-            if let Entry::Vacant(slot) = self.next_turn.entry(provider.clone()) {
-                slot.insert(now.saturating_add(SCAN_MS));
-                self.fresh.insert(provider.clone());
-            }
-        }
-        if let Some(earliest) = self.next_turn.values().min() {
-            self.due = self.due.min(*earliest);
+    }
+
+    pub fn settled(&mut self, id: &str) {
+        if let Some((provider, at)) = self.after_check.remove(id)
+            && self.fresh_for(&provider)
+        {
+            wake_at(&mut self.waiting, provider, at);
         }
     }
 
+    // Only actual admission can spend the provider's turn. A ready row may
+    // still be head-only or otherwise ineligible, or need a scratch probe.
+    pub fn admitted(&mut self, providers: BTreeSet<String>, now: i64) {
+        for provider in providers {
+            self.waiting.remove(&provider);
+            // A returned probe may have completed between scans. Align the
+            // periodic scan with this turn, keeping all earlier peer deadlines.
+            self.scan_at = now.saturating_add(SCAN_MS);
+            self.next_turn.insert(provider, self.scan_at);
+        }
+    }
+
+    pub fn due(&self) -> i64 {
+        self.next_turn
+            .values()
+            .chain(self.waiting.values())
+            .copied()
+            .fold(self.scan_at, i64::min)
+    }
+
     pub fn fresh_for(&self, provider: &str) -> bool {
-        self.fresh.contains(provider)
+        !self.next_turn.contains_key(provider)
     }
 }
 
@@ -604,11 +640,70 @@ mod tests {
                 .unwrap();
             }
             rounds.update(t, rows);
-            assert_eq!(rounds.due, now + deadline);
-            assert_eq!(rounds.fresh_for("active"), first);
-            assert_eq!(rounds.fresh_for("waiting"), second);
+            let admitted: BTreeSet<_> = rounds
+                .candidates
+                .iter()
+                .filter(|(_, provider)| rounds.fresh_for(provider))
+                .map(|(_, provider)| provider.clone())
+                .collect();
+            assert_eq!(admitted.contains("active"), first);
+            assert_eq!(admitted.contains("waiting"), second);
+            rounds.admitted(admitted, t);
+            assert_eq!(rounds.due(), now + deadline);
             // A still-valid probe does not lose its reservation on another provider's wake.
             assert!(rounds.candidates.contains(&("a".into(), "active".into())));
+        }
+    }
+
+    #[test]
+    fn unadmitted_candidate_keeps_its_peers_wake_until_a_probe_is_admitted() {
+        let mut rounds = Rounds::default();
+        let mut rows = Candidates::default();
+        let now = 100_000;
+        rows.add(
+            now,
+            "pending".into(),
+            "same".into(),
+            now + 60_000,
+            false,
+            b"[]",
+        )
+        .unwrap();
+        rows.add(
+            now,
+            "waiting".into(),
+            "same".into(),
+            now + 60_000,
+            false,
+            &at(now + 1_300),
+        )
+        .unwrap();
+        rounds.update(now, rows);
+        assert_eq!(rounds.due(), now + 1_300);
+        assert!(rounds.fresh_for("same"));
+        rounds.admitted(BTreeSet::from(["same".into()]), now + 500);
+        assert_eq!(rounds.due(), now + 500 + SCAN_MS);
+        rounds.update(now + SCAN_MS, Candidates::default());
+        assert!(!rounds.fresh_for("same"));
+        assert_eq!(rounds.due(), now + 500 + SCAN_MS);
+    }
+
+    #[test]
+    fn only_the_matching_settlement_arms_a_deferred_deadline() {
+        let now = 100_000;
+        for due in [None, Some(now), Some(now + 500)] {
+            let mut rows = Candidates::default();
+            rows.index(now, "head".into(), "provider".into(), due, &at(now + 3_000))
+                .unwrap();
+            let mut rounds = Rounds::default();
+            rounds.update(now, rows);
+            rounds.settled("other");
+            assert_eq!(rounds.due(), now + SCAN_MS);
+            rounds.settled("head");
+            assert_eq!(rounds.due(), now + 3_000);
+            rounds.update(now + 3_000, Candidates::default());
+            rounds.settled("head");
+            assert_eq!(rounds.due(), now + 3_000 + SCAN_MS);
         }
     }
 
@@ -635,10 +730,10 @@ mod tests {
             .unwrap();
         }
         rounds.update(now, rows);
-        assert_eq!(rounds.due, now + 1300);
+        assert_eq!(rounds.due(), now + 1300);
         assert!(rounds.candidates.is_empty());
         rounds.update(now + 1300, Candidates::default());
-        assert_eq!(rounds.due, now + 1300 + SCAN_MS);
+        assert_eq!(rounds.due(), now + 1300 + SCAN_MS);
         assert!(rounds.candidates.is_empty());
     }
 }
