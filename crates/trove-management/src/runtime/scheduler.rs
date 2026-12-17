@@ -285,13 +285,14 @@ impl Management {
         self.start_scheduler_with_reserve(
             workspace_id,
             history::RESERVE_BYTES,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "scheduler-fixture"))]
             None,
         );
     }
 
-    #[cfg(test)]
-    pub(crate) fn start_history_scheduler_for_test(
+    #[cfg(any(test, feature = "scheduler-fixture"))]
+    #[doc(hidden)]
+    pub fn start_history_scheduler_for_test(
         self: &Arc<Self>,
         workspace_id: &str,
     ) -> tokio::sync::mpsc::UnboundedReceiver<(i64, bool)> {
@@ -304,7 +305,9 @@ impl Management {
         self: &Arc<Self>,
         workspace_id: &str,
         reserve: u128,
-        #[cfg(test)] scans: Option<tokio::sync::mpsc::UnboundedSender<(i64, bool)>>,
+        #[cfg(any(test, feature = "scheduler-fixture"))] scans: Option<
+            tokio::sync::mpsc::UnboundedSender<(i64, bool)>,
+        >,
     ) {
         let mut slot = self.scheduler.lock().expect("subscription scheduler");
         if slot.is_some() || self.stop.is_cancelled() {
@@ -478,7 +481,7 @@ impl Management {
                         rounds.update(started, rows);
                     }
                     let mut admissions = AdmissionScan::new(&mut probes, &mut turns);
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "scheduler-fixture"))]
                     let from_probe = reserved.is_some();
                     let regular = due_rows.into_iter().map(|r| (r.item_id, None, None));
                     let ready = reserved
@@ -569,7 +572,7 @@ impl Management {
                         alarm =
                             Some(tokio::time::Instant::now() + Duration::from_millis(wait as u64));
                     }
-                    #[cfg(test)]
+                    #[cfg(any(test, feature = "scheduler-fixture"))]
                     if (scan || from_probe)
                         && let Some(scans) = &scans
                     {

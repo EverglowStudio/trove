@@ -7,6 +7,8 @@ license.workspace = true
 publish.workspace = true
 
 [features]
+# Integration tests run on small temporary volumes.
+scheduler-fixture = []
 postgres = ["weft-route/postgres", "weft-account-private/postgres", "weft-storage/postgres", "weft-ingest/postgres", "weft-core/postgres", "sea-orm/sqlx-postgres", "sea-orm/runtime-tokio-rustls"]
 
 [[bin]]
