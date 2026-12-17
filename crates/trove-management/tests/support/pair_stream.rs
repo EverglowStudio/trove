@@ -137,6 +137,8 @@ pub(super) fn read(call: Call, request: ReadRequest) -> Result<PluginStream, Con
                 ..Default::default()
             };
             match (id.as_str(), index + 1) {
+                // The retry has now exceeded the first high water by one frame only.
+                (RESUME_FILE, 2) if start == READ_PREFIX => progress_gate(&call, b'p').await?,
                 // Leave a partial CAS block past the verified prefix on each interrupted Read.
                 (RESUME_FILE, n) if n * CHUNK == READ_PREFIX + CHUNK => progress_gate(&call, b'w').await?,
                 (OLD, FIRST_CHUNKS) => progress_gate(&call, b'a').await?,
