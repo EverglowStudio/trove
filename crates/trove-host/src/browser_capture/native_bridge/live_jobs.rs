@@ -322,7 +322,9 @@ pub(super) fn project_job(
             .map_or(job.published_files, |p| p.targets_done)
             .min(u32::MAX as u64) as u32,
         items_total: live
-            .map_or(job.targets, |p| p.targets_known)
+            .map_or(job.files_known.max(job.published_files), |p| {
+                p.targets_known
+            })
             .min(u32::MAX as u64) as u32,
         error_code: job.failure_kind.clone().filter(|code| {
             code.len() <= 64 && code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
@@ -582,5 +584,76 @@ mod tests {
             "unobserved"
         );
         assert_eq!(project_job("other", &job, Some(&progress)).speed_bps, None);
+    }
+
+    #[test]
+    fn non_live_projection_counts_files_without_directory_containers() {
+        // Completed single-file work inside a directory container: targets=2, files_known=1, published_files=1 -> 1/1.
+        let single_file_work = Job {
+            command_id: "cmd-single".into(),
+            provider_id: "trove.example".into(),
+            state: "completed".into(),
+            targets: 2,
+            files_known: 1,
+            published_files: 1,
+            published_bytes: 1024,
+            ..Default::default()
+        };
+        let projected = project_job("node", &single_file_work, None);
+        assert_eq!((projected.items_done, projected.items_total), (1, 1));
+        assert_eq!(projected.percent, Some(100));
+
+        // Completed multi-file work inside a directory container: targets=35, files_known=34, published_files=34 -> 34/34.
+        let multi_file_work = Job {
+            command_id: "cmd-multi".into(),
+            provider_id: "trove.example".into(),
+            state: "completed".into(),
+            targets: 35,
+            files_known: 34,
+            published_files: 34,
+            published_bytes: 4096,
+            ..Default::default()
+        };
+        let projected = project_job("node", &multi_file_work, None);
+        assert_eq!((projected.items_done, projected.items_total), (34, 34));
+
+        // Directory-only work with zero files must not report 0/1.
+        let zero_file_dir = Job {
+            command_id: "cmd-dir-only".into(),
+            provider_id: "trove.example".into(),
+            state: "completed".into(),
+            targets: 1,
+            files_known: 0,
+            published_files: 0,
+            ..Default::default()
+        };
+        let projected = project_job("node", &zero_file_dir, None);
+        assert_eq!((projected.items_done, projected.items_total), (0, 0));
+
+        // Failed job after discovering 10 files and publishing 3: targets=11, files_known=10 -> 3/10.
+        let failed_partial = Job {
+            command_id: "cmd-failed".into(),
+            provider_id: "trove.example".into(),
+            state: "failed".into(),
+            targets: 11,
+            files_known: 10,
+            published_files: 3,
+            ..Default::default()
+        };
+        let projected = project_job("node", &failed_partial, None);
+        assert_eq!((projected.items_done, projected.items_total), (3, 10));
+
+        // If files_known is absent on a completed wire row, clamp total to published_files so done <= total.
+        let missing_files_known = Job {
+            command_id: "cmd-legacy".into(),
+            provider_id: "trove.example".into(),
+            state: "completed".into(),
+            targets: 2,
+            files_known: 0,
+            published_files: 1,
+            ..Default::default()
+        };
+        let projected = project_job("node", &missing_files_known, None);
+        assert_eq!((projected.items_done, projected.items_total), (1, 1));
     }
 }
