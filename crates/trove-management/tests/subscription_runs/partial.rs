@@ -456,6 +456,11 @@ async fn two_members_project_while_a_third_target_is_still_reading() {
 }
 
 async fn ordinary_batch(url: String, middle_reply: u8) {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    };
+
     let h = Harness::database(Some(url.clone())).await;
     let (key, mut draft) = start_subscription(&h).await;
 
@@ -561,7 +566,19 @@ async fn ordinary_batch(url: String, middle_reply: u8) {
     assert_ne!(first_graph.1, last_graph.1);
     assert!(h.finish().await.is_some());
 
-    let h = Harness::database(Some(url)).await;
+    // Reopening creates a new SDK instance with no local request history.
+    // Keep the original time until the durable prefix has been checked.
+    let closed = run.finished_at_ms.unwrap();
+    let now = Arc::new(AtomicI64::new(closed));
+    let clock = now.clone();
+    let h = Harness::database_with_clock(
+        Some(url),
+        None,
+        JobBudget::default(),
+        None,
+        Some(Arc::new(move || clock.load(Ordering::SeqCst))),
+    )
+    .await;
     let state = h
         .management
         .get_subscription(key.clone())
@@ -605,6 +622,8 @@ async fn ordinary_batch(url: String, middle_reply: u8) {
             .unwrap()
             .revision;
     }
+    now.store(closed + 300_000, Ordering::SeqCst);
+    h.management.wake_subscription_scheduler();
     let (marker, mut middle) = read_gate(&h).await;
     assert_eq!(marker, b'm');
     middle.write_u8(b'+').await.unwrap();
