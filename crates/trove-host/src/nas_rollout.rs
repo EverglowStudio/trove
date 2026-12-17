@@ -769,6 +769,14 @@ fn drain_json_preserves_numeric_counts_and_false_after_wire_round_trip() {
 
 #[cfg(test)]
 async fn with_local_control(test: impl AsyncFnOnce(PathBuf, CancellationToken)) {
+    with_test_control(None, test).await;
+}
+
+#[cfg(test)]
+async fn with_test_control(
+    fixture: Option<weft_plugin_host::Registration>,
+    test: impl AsyncFnOnce(PathBuf, CancellationToken),
+) {
     use std::time::Duration;
     let wait = Duration::from_secs(30);
     tokio::time::timeout(wait, async {
@@ -790,7 +798,16 @@ async fn with_local_control(test: impl AsyncFnOnce(PathBuf, CancellationToken)) 
         .await
         .unwrap();
         let plugins_file = root.join("plugins.json");
-        crate::startup_plugins::Manifest::from_nas_bytes_at(&plugins_file, br#"{"plugins":[]}"#)
+        if let Some(registration) = fixture {
+            host.management()
+                .register(registration, None)
+                .await
+                .unwrap();
+        } else {
+            crate::startup_plugins::Manifest::from_nas_bytes_at(
+                &plugins_file,
+                br#"{"plugins":[]}"#,
+            )
             .unwrap()
             .restore_nas_versions(
                 &host.management(),
@@ -799,6 +816,7 @@ async fn with_local_control(test: impl AsyncFnOnce(PathBuf, CancellationToken)) 
             )
             .await
             .unwrap();
+        }
         let socket = root.join("platform.sock");
         let stop = CancellationToken::new();
         let platform_stop = weft_core::CancellationToken::new();
@@ -820,6 +838,44 @@ async fn with_local_control(test: impl AsyncFnOnce(PathBuf, CancellationToken)) 
     })
     .await
     .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "requires a synthetic provider socket and a numeric snapshot from its process harness"]
+async fn discovery_stats_round_trip_with_resident_provider() {
+    use std::{env, time::Duration};
+    let plugin_id = env::var("TROVE_TEST_DISCOVERY_PLUGIN").unwrap();
+    let artifact = env::var("TROVE_TEST_DISCOVERY_ARTIFACT").unwrap();
+    let expected =
+        DiscoveryStats::parse(env::var("TROVE_TEST_DISCOVERY_SAMPLE").unwrap().as_bytes()).unwrap();
+    assert!(expected.revision > 0 && expected.sources.iter().all(|s| s.requests > 0));
+    let registration = weft_plugin_host::Registration {
+        plugin_id: plugin_id.clone(),
+        artifact: artifact.clone(),
+        endpoint: weft_plugin_host::Endpoint::DevelopmentSocket(
+            env::var_os("TROVE_TEST_DISCOVERY_SOCKET").unwrap().into(),
+        ),
+        startup_timeout: Duration::from_secs(5),
+        shutdown_timeout: Duration::from_secs(3),
+    };
+    with_test_control(Some(registration), async |socket, stop| {
+        let command = Command::DiscoveryStats {
+            plugin_id: plugin_id.clone(),
+            artifact: artifact.clone(),
+        };
+        let output = command.execute(socket).await.unwrap();
+        let rows: Vec<DiscoveryStatsRow> =
+            serde_json::from_slice(&serde_json::to_vec(&output).unwrap()).unwrap();
+        let [row] = rows.as_slice() else {
+            panic!("expected only the registered process")
+        };
+        assert!(row.plugin_id == plugin_id && row.artifact == artifact);
+        assert_eq!(row.status, "ok");
+        assert!(!row.instance_id.is_empty());
+        assert_eq!(row.stats.as_ref(), Some(&expected));
+        assert!(!stop.is_cancelled());
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
