@@ -159,6 +159,23 @@ impl TestHost {
         clock: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
         scratch: Option<Arc<crate::scratch::ScratchAdmission>>,
     ) -> Self {
+        Self::open_with_capacity(root, clock, scratch, Default::default()).await
+    }
+    async fn serial_provider(root: tempfile::TempDir, now: i64) -> Self {
+        Self::open_with_capacity(
+            root,
+            Some(Arc::new(move || now)),
+            None,
+            weft_plugin_sdk::ProviderCapacity::new(12, 1).unwrap(),
+        )
+        .await
+    }
+    async fn open_with_capacity(
+        root: tempfile::TempDir,
+        clock: Option<Arc<dyn Fn() -> i64 + Send + Sync>>,
+        scratch: Option<Arc<crate::scratch::ScratchAdmission>>,
+        capacity: weft_plugin_sdk::ProviderCapacity,
+    ) -> Self {
         let url = format!("sqlite:{}", root.path().join("management.db").display());
         let owner = Owner::open(&url).await.unwrap();
         let platform = Arc::new(Store::open(&url).await.unwrap());
@@ -170,7 +187,7 @@ impl TestHost {
         let logs = root.path().join("logs");
         let cas = root.path().join("cas");
         store.attach_host_operations(logs.clone(), cas.clone());
-        let host = Arc::new(Host::new());
+        let host = Arc::new(Host::with_capacity(capacity));
         let routes = weft_route::attach_routes(&owner, None, host.capacity())
             .await
             .unwrap();
@@ -5884,7 +5901,22 @@ async fn pull_claims_serialize_pre_admitted_same_account_runs_per_node() {
     }
     let library = Library::local(host.owner.clone(), SPACE);
 
-    let mut item_ids = Vec::new();
+    // Build two already frozen commands for the same account without
+    // relaxing admission. Temporarily detach only the first command in this
+    // offline fixture, then restore its original binding before any claim.
+    use crate::store::entities::subscription_runtime as states;
+    use sea_orm::sea_query::Expr;
+    let bind = async |item: &str, command: Option<String>| {
+        let changed = states::Entity::update_many()
+            .col_expr(states::Column::ActiveCommandId, Expr::val(command))
+            .filter(states::Column::SubscriptionItemId.eq(item))
+            .exec(&host.management.store.connection)
+            .await
+            .unwrap();
+        assert_eq!(changed.rows_affected, 1);
+    };
+    let mut detached = None;
+    let mut item_ids = Vec::<String>::new();
     for (target, acct) in [
         ("creator/pull-a1", &acct_a),
         ("creator/pull-a2", &acct_a),
@@ -5908,7 +5940,8 @@ async fn pull_claims_serialize_pre_admitted_same_account_runs_per_node() {
             .subscription(item_id.clone())
             .await
             .unwrap();
-        host.management
+        let run = host
+            .management
             .store
             .admit_subscription(
                 SPACE,
@@ -5921,6 +5954,12 @@ async fn pull_claims_serialize_pre_admitted_same_account_runs_per_node() {
             .await
             .unwrap()
             .expect("pre-admitted remote run");
+        if item_ids.is_empty() {
+            bind(&item_id, None).await;
+            detached = Some(run.command_id);
+        } else if let Some(command) = detached.take() {
+            bind(&item_ids[0], Some(command)).await;
+        }
         item_ids.push(item_id);
     }
 

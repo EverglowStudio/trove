@@ -794,13 +794,13 @@ async fn head_only_skips_the_probe_and_probe_errors_only_defer_history() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn joined_history_yields_to_incremental_before_projection_and_recovers() {
+async fn serial_provider_joined_history_yields_to_incremental_before_projection_and_recovers() {
     use crate::store::{entities::subscription_run as runs, subscriptions::state_in};
     use futures::FutureExt;
     use weft_ingest::jobs::{JobRecord, JobState};
 
     let now = utc_ms("2026-12-15T00:00:00Z");
-    let mut host = TestHost::open_with_time(tempfile::tempdir_in("/tmp").unwrap(), Some(now)).await;
+    let mut host = TestHost::serial_provider(tempfile::tempdir_in("/tmp").unwrap(), now).await;
     let (tx, listings) = std::sync::mpsc::channel();
     let read = Arc::new(tokio::sync::Barrier::new(2));
     host.attach_plugin(HistoryPlugin {
@@ -971,7 +971,7 @@ async fn wait_for_next_interval(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn history_release_mid_scan_preserves_due_account_order() {
+async fn serial_provider_history_release_mid_scan_preserves_due_account_order() {
     use crate::store::{
         entities::{subscription_run as runs, subscription_runtime as states},
         subscriptions::state_in,
@@ -980,7 +980,7 @@ async fn history_release_mid_scan_preserves_due_account_order() {
     use sea_orm::sea_query::Expr;
 
     let now = utc_ms("2026-12-15T00:00:00Z");
-    let mut host = TestHost::open_with_time(tempfile::tempdir_in("/tmp").unwrap(), Some(now)).await;
+    let mut host = TestHost::serial_provider(tempfile::tempdir_in("/tmp").unwrap(), now).await;
     let (tx, listings) = std::sync::mpsc::channel();
     let read = Arc::new(tokio::sync::Barrier::new(2));
     host.attach_plugin(HistoryPlugin {
@@ -1406,11 +1406,27 @@ async fn continuous_history_keeps_head_due_time_and_cursor_across_restart() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovered_pending_history_yields_to_due_account_and_preserves_cursor() {
+    recover_pending_history(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recovered_pending_history_runs_beside_a_compatible_due_subscription() {
+    recover_pending_history(true).await;
+}
+
+async fn recover_pending_history(paired: bool) {
     let now = utc_ms("2026-12-01T00:00:00Z");
     let mut host = TestHost::open_with_time(tempfile::tempdir_in("/tmp").unwrap(), Some(now)).await;
     let mut meta = capable_metadata();
     meta.subscriptions.as_mut().unwrap().targets[0].continuous_history = true;
-    host.attach_stub(CAPABLE_PROVIDER, "v1", Some(&meta)).await;
+    meta.subscriptions.as_mut().unwrap().targets[0].history_target = true;
+    let (tx, listings) = std::sync::mpsc::channel();
+    let plugin = HistoryPlugin {
+        provider: CAPABLE_PROVIDER,
+        listings: tx,
+        read_barrier: None,
+    };
+    host.attach_plugin(plugin.clone()).await;
     let store = &host.management.store;
     let account = create_account(store, CAPABLE_PROVIDER, "history")
         .await
@@ -1443,7 +1459,7 @@ async fn recovered_pending_history_yields_to_due_account_and_preserves_cursor() 
                 .unwrap()
         }
     };
-    let item = create("creator/background").await;
+    let item = create(SOURCE).await;
     let caps = meta
         .subscription_capabilities(item.subscription.kind, &item.subscription.external_id.value);
     let head = store
@@ -1476,7 +1492,7 @@ async fn recovered_pending_history_yields_to_due_account_and_preserves_cursor() 
         .unwrap();
     let before = store.observe_subscription(SPACE, &item, now).await.unwrap();
     assert_eq!(before.active_command_id.as_ref(), Some(&page.command_id));
-    let due = create("creator/foreground").await;
+    let due = create(PEER).await;
     assert!(
         store
             .has_active_account_run(&store.node_id, &account, &due.item_id)
@@ -1484,8 +1500,12 @@ async fn recovered_pending_history_yields_to_due_account_and_preserves_cursor() 
             .unwrap()
     );
     let root = host.close().await;
-    let mut host = TestHost::open_with_time(root, Some(now + 1)).await;
-    host.attach_stub(CAPABLE_PROVIDER, "v1", Some(&meta)).await;
+    let mut host = if paired {
+        TestHost::open_with_time(root, Some(now + 1)).await
+    } else {
+        TestHost::serial_provider(root, now + 1).await
+    };
+    host.attach_plugin(plugin).await;
     let store = &host.management.store;
     host.management
         .check_subscription_for_test(SPACE, &item.item_id)
@@ -1498,17 +1518,37 @@ async fn recovered_pending_history_yields_to_due_account_and_preserves_cursor() 
     assert_eq!(after.active_command_id, None);
     assert_eq!(after.checkpoint_bytes, b"head");
     assert_eq!(after.next_check_at_ms, before.next_check_at_ms);
-    assert_eq!(
-        runtime_wire(&before).unwrap().backfills[0].through,
-        runtime_wire(&after).unwrap().backfills[0].through
-    );
+    let after_window = runtime_wire(&after).unwrap().backfills.remove(0);
+    if paired {
+        assert_eq!(listings.try_recv().unwrap().target, SOURCE);
+        assert_eq!(after_window.history.published, 1);
+        assert_eq!(
+            serde_json::from_slice::<Value>(&after_window.through).unwrap()["cursor"],
+            CURSOR
+        );
+        assert_persisted_file(&host).await;
+    } else {
+        assert_eq!(
+            runtime_wire(&before).unwrap().backfills[0].through,
+            after_window.through
+        );
+    }
+    assert!(listings.try_recv().is_err());
     let job = host
         ._ingest
         .jobs()
         .query(&crate::store::job_key(&page.command_id).unwrap())
         .await
         .unwrap();
-    assert_eq!(job.state(), weft_ingest::jobs::JobState::Cancelled);
+    use weft_ingest::jobs::JobState;
+    assert_eq!(
+        job.state(),
+        if paired {
+            JobState::Completed
+        } else {
+            JobState::Cancelled
+        }
+    );
     assert!(
         !store
             .has_active_account_run(&store.node_id, &account, &due.item_id)
