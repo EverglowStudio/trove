@@ -7,6 +7,9 @@ pub const ARCHIVE: &str = "pair-archive";
 pub const RESUME_ARCHIVE: &str = "pair-archive-resume";
 pub const RESUME_FILE: &str = "pair-resume-file";
 pub const FEED: &str = "pair-feed";
+pub const QUOTA_DUE: &str = "pair-quota-due";
+pub const QUOTA_ACTIVE: &str = "pair-quota-active";
+pub const QUOTA_OTHER: &str = "pair-quota-other";
 pub const OLD: &str = "pair-older-file";
 pub const NEW: &str = "pair-new-file";
 pub const ARCHIVE_HEAD: &[u8] = b"archive-head";
@@ -19,7 +22,7 @@ pub const FIRST_CHUNKS: usize = 16;
 pub const HISTORY_CHUNKS: usize = 48;
 pub const FEED_CHUNKS: usize = 32;
 
-// Every harness owns a separate SDK process. Only a fault at the Read gate can change the pin.
+// Each SDK process has its own pin. Only a fault at the Read gate can change it.
 static SOURCE_CHANGED: AtomicBool = AtomicBool::new(false);
 
 pub(super) fn metadata(bytes: Vec<u8>) -> Vec<u8> {
@@ -31,11 +34,15 @@ pub(super) fn metadata(bytes: Vec<u8>) -> Vec<u8> {
     serde_json::to_vec(&metadata).unwrap()
 }
 
-pub(super) fn handles(target: &str) -> bool {
+fn directory(id: &str) -> bool {
     matches!(
-        target,
-        ARCHIVE | FEED | OLD | NEW | RESUME_ARCHIVE | RESUME_FILE
+        id,
+        ARCHIVE | FEED | RESUME_ARCHIVE | QUOTA_DUE | QUOTA_ACTIVE | QUOTA_OTHER
     )
+}
+
+pub(super) fn handles(target: &str) -> bool {
+    directory(target) || matches!(target, OLD | NEW | RESUME_FILE)
 }
 
 fn chunks(file: &str) -> u8 {
@@ -59,7 +66,7 @@ fn target(id: &str) -> Target {
     let mut entry = Target {
         id: id.into(),
         display_name: id.into(),
-        directory: matches!(id, ARCHIVE | FEED | RESUME_ARCHIVE),
+        directory: directory(id),
         version: "v1".into(),
         ..Default::default()
     };
@@ -101,6 +108,21 @@ pub(super) async fn discover(
     }
     if !request.describe_only {
         frame.candidate_checkpoint = match (request.target.as_str(), &request.incremental.start) {
+            (id @ (QUOTA_DUE | QUOTA_ACTIVE | QUOTA_OTHER), start) => {
+                let tag = format!("{id}/{}", call.invocation.instance_id);
+                tagged_gate(&call, &tag).await?;
+                match start {
+                    None => FEED_HEAD.to_vec(),
+                    Some(Start::Checkpoint(head)) if id == QUOTA_DUE && head == FEED_HEAD => {
+                        NEXT_HEAD.to_vec()
+                    }
+                    _ => {
+                        return Err(ConnectError::invalid_argument(
+                            "unexpected quota checkpoint",
+                        ));
+                    }
+                }
+            }
             (ARCHIVE | RESUME_ARCHIVE, None) => ARCHIVE_HEAD.to_vec(),
             (FEED, None) => FEED_HEAD.to_vec(),
             (ARCHIVE | RESUME_ARCHIVE, Some(Start::Backfill(range))) => {

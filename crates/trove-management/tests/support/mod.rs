@@ -609,6 +609,26 @@ pub fn start(command_id: &str) -> api::Start {
     }
 }
 
+pub fn fixture_registration(events_path: PathBuf) -> Registration {
+    let mut executable = Executable::new(std::env::current_exe().unwrap());
+    executable.args = vec![
+        "--exact".into(),
+        "fixture_plugin".into(),
+        "--ignored".into(),
+        "--nocapture".into(),
+    ];
+    executable
+        .env
+        .insert("TROVE_FIXTURE_EVENTS".into(), events_path.into_os_string());
+    Registration {
+        plugin_id: "management-fixture".into(),
+        artifact: "v1".into(),
+        endpoint: Endpoint::Executable(executable),
+        startup_timeout: Duration::from_secs(15),
+        shutdown_timeout: Duration::from_secs(3),
+    }
+}
+
 pub struct Harness {
     pub root: tempfile::TempDir,
     pub platform: Arc<Store>,
@@ -776,24 +796,8 @@ impl Harness {
         let logging = Arc::new(Logging::open(logs, "info").unwrap());
         let events_path = root.path().join("events.sock");
         let events = tokio::net::UnixListener::bind(&events_path).unwrap();
-        let mut executable = Executable::new(std::env::current_exe().unwrap());
-        executable.args = vec![
-            "--exact".into(),
-            "fixture_plugin".into(),
-            "--ignored".into(),
-            "--nocapture".into(),
-        ];
-        executable
-            .env
-            .insert("TROVE_FIXTURE_EVENTS".into(), events_path.into_os_string());
         let plugin = host
-            .register(Registration {
-                plugin_id: "management-fixture".into(),
-                artifact: "v1".into(),
-                endpoint: Endpoint::Executable(executable),
-                startup_timeout: Duration::from_secs(15),
-                shutdown_timeout: Duration::from_secs(3),
-            })
+            .register(fixture_registration(events_path))
             .await
             .unwrap();
         let management = Management::new_with_admissions(

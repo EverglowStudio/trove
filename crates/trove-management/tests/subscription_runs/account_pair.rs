@@ -1,4 +1,5 @@
-//! A single provider process streams two subscriptions on one account.
+//! Same-account subscriptions within and across provider processes.
+mod generation;
 mod resume;
 
 use super::*;
