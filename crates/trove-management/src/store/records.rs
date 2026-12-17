@@ -3,6 +3,10 @@
 //! All internal record kinds reuse the existing `trove_management_identity`
 //! unique index `(kind, workspace, provider, remote_key)` and commit in the
 //! same SQL transaction as their primary subscription/inventory tables.
+mod provider_hold;
+
+pub(crate) use provider_hold::{extend_provider_hold, provider_hold_until};
+
 use super::{
     entities::{record as rows, subscription_runtime as states},
     *,
@@ -16,6 +20,7 @@ use trove_core::library::catalog::{
 };
 
 pub(super) const KIND_RUN_SKIPS: &str = "subscription-run-skips";
+const KIND_PROVIDER_HOLD: &str = "provider-hold";
 pub const KIND_SUBSCRIPTION_RUNTIME_EXT: &str = "subscription-runtime-ext";
 pub const KIND_INVENTORY_ASSOCIATION_META: &str = "inventory-association-meta";
 pub const KIND_INVENTORY_AUTO_CANCEL: &str = "inventory-auto-cancel";
@@ -1002,6 +1007,7 @@ pub(crate) fn is_internal_kind(kind: &str) -> bool {
     matches!(
         kind,
         KIND_JOB_ERROR
+            | KIND_PROVIDER_HOLD
             | KIND_JOB_RESULTS
             | KIND_JOB_RESULT_PAGE
             | super::subscriptions::manual::RECEIPT
@@ -2381,6 +2387,7 @@ pub(super) async fn validate_offline_row(
         return Err(Error::Schema);
     }
     match row.kind.as_str() {
+        KIND_PROVIDER_HOLD => provider_hold::validate_row(row),
         KIND_JOB_ERROR => {
             if !row.workspace.is_empty() || !row.provider.is_empty() {
                 return Err(Error::Schema);
