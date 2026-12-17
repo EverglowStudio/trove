@@ -7,8 +7,8 @@ use connectrpc::{
 use std::{path::PathBuf, sync::Arc};
 use tokio_util::sync::CancellationToken;
 use trove_management::{
-    DrainStatus, ExecutorVersion, ExecutorVersions, Management, PluginCapacity, PluginVersion,
-    PluginVersions, rpc::MAX_CONTROL_BYTES,
+    DiscoveryStats, DiscoveryStatsRow, DrainStatus, ExecutorVersion, ExecutorVersions, Management,
+    PluginCapacity, PluginVersion, PluginVersions, rpc::MAX_CONTROL_BYTES,
 };
 
 #[allow(clippy::all)]
@@ -45,6 +45,7 @@ pub fn register_local(
     })
     .register(router)
     .with_route_limits("/trove.nas.v1.Rollout/Plugins", limits)
+    .with_route_limits("/trove.nas.v1.Rollout/DiscoveryStats", limits)
     .with_route_limits("/trove.nas.v1.Rollout/Drain", limits)
     .with_route_limits("/trove.nas.v1.Rollout/Executors", limits)
 }
@@ -114,6 +115,24 @@ impl api::Rollout for Control {
         Ok(Response::new(api::PluginVersions::from(versions)))
     }
 
+    async fn discovery_stats<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, api::PluginKey>,
+    ) -> ServiceResult<impl Encodable<api::DiscoveryStatsReport> + Send + use<'a>> {
+        require_local(&context)?;
+        let key = request.to_owned_message();
+        for part in [&key.plugin_id, &key.artifact] {
+            plugin_key_part(part).map_err(ConnectError::invalid_argument)?;
+        }
+        let rows = self
+            .management
+            .discovery_stats(&key.plugin_id, &key.artifact)
+            .await
+            .map_err(rejected)?;
+        Ok(Response::new(encode_discovery_stats(&key, rows)?))
+    }
+
     async fn drain<'a>(
         &'a self,
         context: RequestContext,
@@ -165,6 +184,13 @@ fn rejected(error: trove_management::Error) -> ConnectError {
     ConnectError::new(error.code(), "NAS plugin rollout rejected")
 }
 
+fn plugin_key_part(value: &str) -> Result<String, &'static str> {
+    if value.is_empty() || value.len() > 256 || value.chars().any(char::is_control) {
+        return Err("expected a plugin identity");
+    }
+    Ok(value.into())
+}
+
 fn executor_digest(value: &str) -> Result<String, &'static str> {
     if !is_sha256_hex(value) {
         return Err("expected a lowercase SHA-256 digest");
@@ -185,6 +211,13 @@ pub enum Command {
     Activate { release: String },
     #[command(name = "plugin-status")]
     Status,
+    /// Read discovery counters for one exact plugin version without loading it.
+    DiscoveryStats {
+        #[arg(long, value_parser = plugin_key_part)]
+        plugin_id: String,
+        #[arg(long, value_parser = plugin_key_part)]
+        artifact: String,
+    },
     #[command(name = "plugin-select")]
     Select { plugin_id: String, artifact: String },
     #[command(name = "plugin-retire")]
@@ -223,6 +256,7 @@ pub enum Command {
 #[serde(untagged)]
 pub enum Output {
     Plugins(PluginVersions),
+    DiscoveryStats(Vec<DiscoveryStatsRow>),
     Drain(DrainStatus),
     Executors(ExecutorVersions),
 }
@@ -272,6 +306,17 @@ impl Command {
         match self {
             Self::Activate { release } => plugins(Operation::Activate(release)).await,
             Self::Status => plugins(Operation::Status(Default::default())).await,
+            Self::DiscoveryStats {
+                plugin_id,
+                artifact,
+            } => {
+                let key = key(plugin_id, artifact);
+                let response = client.discovery_stats(key.clone()).await?;
+                Ok(Output::DiscoveryStats(decode_discovery_stats(
+                    &key,
+                    response.into_owned(),
+                )?))
+            }
             Self::Select {
                 plugin_id,
                 artifact,
@@ -290,6 +335,74 @@ impl Command {
             Self::ExecutorStatus => executors(Executor::Status(Default::default())).await,
         }
     }
+}
+
+fn invalid_discovery_stats() -> ConnectError {
+    ConnectError::data_loss("invalid discovery statistics")
+}
+
+fn check_discovery_row(key: &api::PluginKey, row: &DiscoveryStatsRow) -> Result<(), ConnectError> {
+    if row.plugin_id != key.plugin_id
+        || row.artifact != key.artifact
+        || !matches!(
+            (row.status.as_str(), row.stats.is_some()),
+            ("ok", true) | ("stored" | "unsupported" | "busy" | "failed", false)
+        )
+    {
+        return Err(invalid_discovery_stats());
+    }
+    Ok(())
+}
+
+fn encode_discovery_stats(
+    key: &api::PluginKey,
+    rows: Vec<DiscoveryStatsRow>,
+) -> Result<api::DiscoveryStatsReport, ConnectError> {
+    let mut report = api::DiscoveryStatsReport::default();
+    for row in rows {
+        check_discovery_row(key, &row)?;
+        report.rows.push(api::DiscoveryStatsRow {
+            plugin_id: row.plugin_id,
+            artifact: row.artifact,
+            executor: row.executor,
+            instance_id: row.instance_id,
+            status: row.status,
+            stats_json: row
+                .stats
+                .as_ref()
+                .map(serde_json::to_vec)
+                .transpose()
+                .map_err(|_| invalid_discovery_stats())?,
+            ..Default::default()
+        });
+    }
+    Ok(report)
+}
+
+fn decode_discovery_stats(
+    key: &api::PluginKey,
+    report: api::DiscoveryStatsReport,
+) -> Result<Vec<DiscoveryStatsRow>, ConnectError> {
+    report
+        .rows
+        .into_iter()
+        .map(|wire| {
+            let row = DiscoveryStatsRow {
+                plugin_id: wire.plugin_id,
+                artifact: wire.artifact,
+                executor: wire.executor,
+                instance_id: wire.instance_id,
+                status: wire.status,
+                stats: wire
+                    .stats_json
+                    .as_deref()
+                    .map(|bytes| DiscoveryStats::parse(bytes).ok_or_else(invalid_discovery_stats))
+                    .transpose()?,
+            };
+            check_discovery_row(key, &row)?;
+            Ok(row)
+        })
+        .collect()
 }
 
 impl From<ExecutorVersions> for api::ExecutorVersions {
@@ -454,6 +567,70 @@ impl TryFrom<api::PluginVersions> for PluginVersions {
                 .collect(),
         })
     }
+}
+
+#[test]
+fn discovery_stats_preserves_numeric_samples_and_unobserved_instances() {
+    use buffa::Message;
+    use serde_json::json;
+    let key = api::PluginKey {
+        plugin_id: "trove.fixture".into(),
+        artifact: "ab".repeat(32),
+        ..Default::default()
+    };
+    let counters = json!({
+        "requests": u64::MAX, "parsed": 1, "parse_errors": 0, "limited": 0,
+        "network_errors": 0, "other_errors": 0, "instructions": 0, "entries": 0,
+        "empty_lists": 0, "modules": 0, "empty_modules": 0, "cursors": 0,
+        "promoted": 0, "pinned": 0, "retweets": 0, "unsupported": 0, "unavailable": 0,
+        "posts": 0, "author_mismatch": 0, "out_of_range": 0, "no_assets": 0,
+        "assets": 0, "filtered": 0, "excluded": 0, "duplicates": 0, "emitted": 0,
+        "confirmed_empty": 0, "partial": 0, "continued": 0, "stopped": 0, "delayed": 0
+    });
+    let mut second = counters.clone();
+    second["requests"] = json!(2);
+    let expected = json!([
+        {
+            "plugin_id": key.plugin_id, "artifact": key.artifact, "executor": "builtin",
+            "instance_id": "", "status": "stored", "stats": null
+        },
+        {
+            "plugin_id": key.plugin_id, "artifact": key.artifact, "executor": "cd".repeat(32),
+            "instance_id": "instance-1", "status": "ok",
+            "stats": {"revision": 1, "sources": [counters, second]}
+        }
+    ]);
+    let rows = serde_json::from_value(expected.clone()).unwrap();
+    let encoded = encode_discovery_stats(&key, rows).unwrap().encode_to_vec();
+    let mut report = api::DiscoveryStatsReport::decode_from_slice(&encoded).unwrap();
+    let output = Output::DiscoveryStats(decode_discovery_stats(&key, report.clone()).unwrap());
+    assert_eq!(serde_json::to_value(output).unwrap(), expected);
+
+    let invalid = |report| {
+        let Err(error) = decode_discovery_stats(&key, report) else {
+            panic!("invalid discovery report accepted");
+        };
+        assert_eq!(error.code, connectrpc::ErrorCode::DataLoss);
+    };
+    let mut wrong = report.clone();
+    wrong.rows[0].artifact = "de".repeat(32);
+    invalid(wrong);
+    for status in ["ok", "unknown"] {
+        let mut wrong = report.clone();
+        wrong.rows[0].status = status.into();
+        invalid(wrong);
+    }
+    report.rows[1].status = "busy".into();
+    invalid(report.clone());
+    report.rows[1].status = "ok".into();
+    report.rows[1]
+        .stats_json
+        .as_mut()
+        .unwrap()
+        .resize(4097, b' ');
+    invalid(report.clone());
+    report.rows[1].stats_json = Some(br#"{"private":"untrusted"}"#.to_vec());
+    invalid(report);
 }
 
 #[test]
@@ -642,6 +819,42 @@ async fn with_local_control(test: impl AsyncFnOnce(PathBuf, CancellationToken)) 
     })
     .await
     .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn discovery_stats_rejects_forwarding_and_incomplete_keys_over_local_connect() {
+    with_local_control(async |socket, stop| {
+        let incomplete = Command::DiscoveryStats {
+            plugin_id: "trove.fixture".into(),
+            artifact: String::new(),
+        };
+        let Err(error) = incomplete.execute(socket.clone()).await else {
+            panic!("discovery without an artifact succeeded");
+        };
+        assert_eq!(error.code, connectrpc::ErrorCode::InvalidArgument);
+
+        for header in ["x-weft-remote", "x-weft-pair"] {
+            let uri: http::Uri = "http://weft.local".parse().unwrap();
+            let connection = Http2Connection::connect_unix(socket.clone(), uri.clone())
+                .await
+                .unwrap();
+            let client = api::RolloutClient::new(
+                connection.shared(1),
+                ClientConfig::new(uri).with_default_header(header, "forwarded"),
+            );
+            let key = api::PluginKey {
+                plugin_id: "trove.fixture".into(),
+                artifact: "ab".repeat(32),
+                ..Default::default()
+            };
+            let Err(error) = client.discovery_stats(key).await else {
+                panic!("forwarded discovery succeeded");
+            };
+            assert_eq!(error.code, connectrpc::ErrorCode::PermissionDenied);
+        }
+        assert!(!stop.is_cancelled());
+    })
+    .await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

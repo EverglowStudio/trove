@@ -207,6 +207,36 @@ fn rollout_takes_the_release_or_exact_plugin_version_as_positional_arguments() {
 
 #[cfg(all(test, unix))]
 #[test]
+fn discovery_stats_requires_only_the_exact_plugin_key() {
+    let artifact = "ab01".repeat(16);
+    let args = [
+        "discovery-stats",
+        "--plugin-id",
+        "trove.fixture",
+        "--artifact",
+        &artifact,
+    ];
+    let Command::Rollout(trove_host::nas_rollout::Command::DiscoveryStats {
+        plugin_id,
+        artifact: selected,
+    }) = parse_rollout(&args).unwrap().command
+    else {
+        panic!("expected discovery statistics");
+    };
+    assert_eq!(plugin_id, "trove.fixture");
+    assert_eq!(selected, artifact);
+    assert!(parse_rollout(&args[..3]).is_err());
+    assert!(parse_rollout(&["discovery-stats", "--artifact", &artifact]).is_err());
+    for invalid in ["", "bad\nkey", &"x".repeat(257)] {
+        assert!(parse_rollout(&[&args[..4], &[invalid]].concat()).is_err());
+    }
+    for extra in ["--account", "--context", "--action"] {
+        assert!(parse_rollout(&[&args[..], &[extra, "value"]].concat()).is_err());
+    }
+}
+
+#[cfg(all(test, unix))]
+#[test]
 fn rollout_drain_requires_bounded_timeout_or_one_token() {
     for timeout in ["1", "900000"] {
         assert!(parse_rollout(&["drain-begin", timeout]).is_ok());

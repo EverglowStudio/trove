@@ -4,6 +4,7 @@ package trove.nas.v1;
 // Available only on the owning NAS host's private platform socket.
 service Rollout {
   rpc Plugins(PluginRequest) returns (PluginVersions);
+  rpc DiscoveryStats(PluginKey) returns (DiscoveryStatsReport);
   rpc Drain(DrainRequest) returns (DrainStatus);
   rpc Executors(ExecutorRequest) returns (ExecutorVersions);
 }
@@ -55,6 +56,20 @@ message ExecutorVersion {
 message PluginKey {
   string plugin_id = 1;
   string artifact = 2;
+}
+
+message DiscoveryStatsReport {
+  repeated DiscoveryStatsRow rows = 1;
+}
+
+message DiscoveryStatsRow {
+  string plugin_id = 1;
+  string artifact = 2;
+  string executor = 3;
+  string instance_id = 4;
+  string status = 5;
+  // Only an observed sample has the bounded, fixed-schema counters.
+  optional bytes stats_json = 6;
 }
 
 message PluginRequest {
