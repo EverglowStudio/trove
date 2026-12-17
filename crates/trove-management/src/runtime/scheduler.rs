@@ -1,4 +1,6 @@
 //! The publishing node owns each occurrence through projection, history and compaction.
+#[cfg(test)]
+mod credential_tests;
 mod discovery;
 mod history;
 pub(crate) mod publications;
@@ -719,16 +721,22 @@ impl Management {
         subscription_item_id: &str,
         kind: RunKind,
         process: Option<&PairProcess>,
-    ) -> Option<AccountRunGuard> {
+    ) -> std::result::Result<AccountRunGuard, RunKind> {
         let mut slots = self
             .subscription_accounts
             .lock()
             .expect("subscription account slots");
         let slot = slots.entry(account_id.to_owned()).or_default();
         if !slot.acquire(subscription_item_id, kind, process) {
-            return None;
+            // Snapshot the contested lane before a release can race the next row.
+            // An exclusive waiter cannot reserve an idle complementary lane.
+            let blocked = match slot.owners.values().next() {
+                Some(&owner) if slot.owners.len() == 1 => owner,
+                _ => kind,
+            };
+            return Err(blocked);
         }
-        Some(AccountRunGuard {
+        Ok(AccountRunGuard {
             account_id: account_id.to_owned(),
             subscription_item_id: subscription_item_id.to_owned(),
             kind,
@@ -776,12 +784,35 @@ impl Management {
         }
     }
 
+    async fn recovery_process(
+        &self,
+        run: &runs::Model,
+        job: &JobSnapshot,
+    ) -> Result<Option<PairProcess>> {
+        let frozen = PairProcess::frozen(&self.store, &self.store.connection, run).await?;
+        if frozen.provider != job.request.plugin_id || frozen.artifact != job.request.artifact {
+            return Err(Error::Conflict);
+        }
+        // A cold replica can recover exclusively. Never invoke its loader under the gate.
+        if let Ok(registry) = self.registry.for_run(&frozen.executor).await
+            && registry
+                .plugins
+                .lock()
+                .await
+                .version(&frozen.provider, &frozen.artifact)
+                .is_some_and(|plugin| self.supports_pair(plugin))
+        {
+            return Ok(Some(frozen));
+        }
+        Ok(None)
+    }
+
     async fn check_credential_pause(
         &self,
         item: &trove_core::library::catalog::SubscriptionItem,
         state: &states::Model,
         now: i64,
-        deferred_accounts: &BTreeMap<String, RunKind>,
+        admissions: &mut AdmissionScan<'_>,
     ) -> Result<(bool, Option<String>, Option<AccountRunGuard>)> {
         let original = match &state.active_command_id {
             Some(command) => runs::Entity::find_by_id(command),
@@ -795,6 +826,7 @@ impl Management {
             .ok_or(Error::Schema)?;
         let mut artifact_changed = false;
         let mut repeated_failure = false;
+        let mut paused_job = None;
         if state.active_command_id.is_some()
             && run.dry_request.is_none()
             && let JobRecord::Full(job) = self
@@ -809,6 +841,7 @@ impl Management {
             repeated_failure = job.state == JobState::Failed && job.attempt >= 2;
             artifact_changed = run.execution_node_id == self.store.node_id
                 && self.retry_artifact_changed(&job).await;
+            paused_job = Some(job);
         }
         let config = &item.subscription.config;
         if !config.enabled && !storage::has_pending_preview(state)? {
@@ -861,25 +894,40 @@ impl Management {
                     }
                 }
                 if let Some(account_id) = config.account_ref.as_deref() {
-                    if deferred_accounts.contains_key(account_id) {
+                    let process = match paused_job.as_ref() {
+                        Some(job) => self.recovery_process(&run, job).await?,
+                        None => None,
+                    };
+                    let kind = RunKind::recovery(
+                        &self.store.connection,
+                        state,
+                        &run,
+                        account_id,
+                        process.is_some(),
+                    )
+                    .await?;
+                    if admissions.deferred(account_id, kind) {
                         return Ok((false, None, None));
                     }
-                    let Some(mut guard) = self.try_acquire_account_slot(
+                    let Ok(mut guard) = self.try_acquire_account_slot(
                         account_id,
                         &item.item_id,
-                        RunKind::Exclusive,
-                        None,
+                        kind,
+                        process.as_ref(),
                     ) else {
                         return Ok((false, None, None));
                     };
-                    if self
-                        .store
-                        .has_active_account_run(
-                            &config.execution_node_id,
-                            account_id,
-                            &item.item_id,
-                        )
-                        .await?
+                    // The resume transaction checks frozen peers. Only the runtime
+                    // knows when a cold or serial process also needs exclusivity.
+                    if kind == RunKind::Exclusive
+                        && self
+                            .store
+                            .has_active_account_run(
+                                &config.execution_node_id,
+                                account_id,
+                                &item.item_id,
+                            )
+                            .await?
                     {
                         guard.suppress_wake();
                         return Ok((false, None, None));
@@ -921,6 +969,7 @@ impl Management {
         subscription_item_id: &str,
     ) -> Option<AccountRunGuard> {
         self.try_acquire_account_slot(account_id, subscription_item_id, RunKind::Exclusive, None)
+            .ok()
     }
 
     #[cfg(test)]
@@ -1040,7 +1089,7 @@ impl Management {
             let mut account_guard: Option<AccountRunGuard> = None;
             if state.paused_reason.as_deref() == Some("credentials") {
                 let (resumed, abandoned, guard) = self
-                    .check_credential_pause(&item, &state, now, &admissions.deferred_accounts)
+                    .check_credential_pause(&item, &state, now, admissions)
                     .await?;
                 reclaim_abandoned = abandoned;
                 account_guard = guard;
@@ -1091,17 +1140,8 @@ impl Management {
                         if let JobRecord::Full(job) = &record
                             && should_run_local_job(&run, job, &self.store.node_id)
                         {
-                            let frozen = PairProcess::frozen(&self.store, &self.store.connection, &run).await?;
-                            if frozen.provider != job.request.plugin_id || frozen.artifact != job.request.artifact {
-                                return Err(Error::Conflict);
-                            }
-                            // A cold replica can still recover exclusively. Do not
-                            // invoke its loader while holding the subscription gate.
-                            if let Ok(registry) = self.registry.for_run(&frozen.executor).await
-                                && registry.plugins.lock().await.version(&frozen.provider, &frozen.artifact)
-                                    .is_some_and(|p| self.supports_pair(p))
-                            {
-                                process = Some(frozen);
+                            if account_guard.is_none() {
+                                process = self.recovery_process(&run, job).await?;
                             }
                             true
                         } else {
@@ -1124,12 +1164,10 @@ impl Management {
                         if let Some(account_id) = frozen.account_id
                             && account_guard.is_none()
                         {
-                            let kind = if process.is_some() {
-                                RunKind::stored(&self.store.connection, &state, &run, &account_id).await?
-                            } else {
-                                RunKind::Exclusive
-                            };
-                            let Some(guard) = self.try_acquire_account_slot(&account_id, id, kind, process.as_ref()) else {
+                            let kind = RunKind::recovery(
+                                &self.store.connection, &state, &run, &account_id, process.is_some(),
+                            ).await?;
+                            let Ok(guard) = self.try_acquire_account_slot(&account_id, id, kind, process.as_ref()) else {
                                 if pending {
                                     QueueEvent::AccountBusy.record(&run, &item.subscription.source_provider, now);
                                 }
@@ -1265,15 +1303,15 @@ impl Management {
                         if admissions.deferred(account_id, kind) {
                             return Ok(None);
                         }
-                        let Some(guard) = self.try_acquire_account_slot(account_id, id, kind, process.as_ref()) else {
-                            // A release can race the next row. Let its wake restart
-                            // at the earliest due peer instead of admitting the tail.
-                            if !history {
-                                admissions.deferred_accounts.insert(account_id.to_owned(), kind);
+                        match self.try_acquire_account_slot(account_id, id, kind, process.as_ref()) {
+                            Ok(guard) => account_guard = Some(guard),
+                            Err(blocked) => {
+                                if !history {
+                                    admissions.deferred_accounts.insert(account_id.to_owned(), blocked);
+                                }
+                                return Ok(None);
                             }
-                            return Ok(None);
-                        };
-                        account_guard = Some(guard);
+                        }
                     }
                     if self
                         .store

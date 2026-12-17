@@ -2542,7 +2542,15 @@ impl ManagementStore {
                 {
                     return Ok(false);
                 }
-                let kind = RunKind::stored(&tx, &row, &current, &account).await?;
+                // A remote pull's binding targets the publisher, not its assignee.
+                let kind = RunKind::recovery(
+                    &tx,
+                    &row,
+                    &current,
+                    &account,
+                    current.execution_node_id == self.node_id,
+                )
+                .await?;
                 let process = if kind == RunKind::Exclusive {
                     None
                 } else {

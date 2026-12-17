@@ -120,6 +120,20 @@ impl RunKind {
         }
     }
 
+    pub(crate) async fn recovery(
+        db: &impl ConnectionTrait,
+        state: &states::Model,
+        run: &runs::Model,
+        account: &str,
+        can_pair: bool,
+    ) -> Result<Self> {
+        if can_pair {
+            Self::stored(db, state, run, account).await
+        } else {
+            Ok(Self::Exclusive)
+        }
+    }
+
     // Settlement pulls also freeze an ordinary check. Their reservation
     // records the actual command atomically, including across a restart.
     pub(crate) async fn stored(
