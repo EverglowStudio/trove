@@ -65,6 +65,15 @@ impl RunKind {
         )
     }
 
+    pub(crate) fn conflicts_in(
+        self,
+        process: Option<&PairProcess>,
+        other: Self,
+        owner: Option<&PairProcess>,
+    ) -> bool {
+        self.conflicts(other) || process.is_none() || process != owner
+    }
+
     pub(crate) fn scheduled(state: &states::Model, enabled: bool) -> Result<Self> {
         Ok(Self::selected(next_window(&windows(state)?, enabled)))
     }

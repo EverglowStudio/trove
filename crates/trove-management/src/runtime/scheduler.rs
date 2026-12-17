@@ -44,7 +44,7 @@ enum CheckOutcome {
 #[derive(Default)]
 pub(crate) struct SubscriptionAccountSlot {
     pub(super) owners: BTreeMap<String, RunKind>,
-    process: Option<PairProcess>,
+    pub(super) process: Option<PairProcess>,
     waiters: bool,
 }
 
@@ -55,9 +55,10 @@ impl SubscriptionAccountSlot {
         }
         if self.owners.is_empty() {
             self.process = process.cloned();
-        } else if process.is_none()
-            || self.process.as_ref() != process
-            || self.owners.values().any(|other| kind.conflicts(*other))
+        } else if self
+            .owners
+            .values()
+            .any(|other| kind.conflicts_in(process, *other, self.process.as_ref()))
         {
             self.waiters = true;
             return false;

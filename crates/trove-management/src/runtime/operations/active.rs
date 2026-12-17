@@ -1,5 +1,5 @@
 use super::*;
-use crate::store::subscriptions::RunKind;
+use crate::store::subscriptions::{PairProcess, RunKind};
 
 impl Management {
     pub(super) async fn active_digest(
@@ -26,35 +26,62 @@ impl Management {
         };
         let (mut subscriptions, subscriptions_truncated, kinds) =
             self.store.active_subscriptions(workspace, limit).await?;
-        let mut owners = BTreeMap::<_, BTreeMap<String, RunKind>>::new();
-        for sub in &subscriptions {
-            if sub.active_command_id.is_some()
-                && !sub.paused_for_credentials
-                && sub.run_state.as_deref() != Some("projecting")
-                && let (Some(node), Some(account)) = (&sub.execution_node_id, &sub.account_id)
-            {
-                let kind = if node == &self.store.node_id {
-                    kinds[&sub.subscription_id]
-                } else {
-                    RunKind::Exclusive
-                };
-                owners
-                    .entry((node.clone(), account.clone()))
-                    .or_default()
-                    .insert(sub.subscription_id.clone(), kind);
-            }
-        }
+        let local = &self.store.node_id;
+        let mut owners = BTreeMap::<_, BTreeMap<_, _>>::new();
         for (account, slot) in self
             .subscription_accounts
             .lock()
             .expect("subscription account slots")
             .iter()
         {
-            owners
-                .entry((self.store.node_id.clone(), account.clone()))
-                .or_default()
-                .extend(slot.owners.clone());
+            owners.insert(
+                (local.clone(), account.clone()),
+                slot.owners
+                    .iter()
+                    .map(|(id, kind)| (id.clone(), (*kind, slot.process.clone())))
+                    .collect(),
+            );
         }
+        let due_accounts: BTreeSet<_> = subscriptions
+            .iter()
+            .filter(|sub| sub.due && sub.execution_node_id.as_ref() == Some(local))
+            .filter_map(|sub| sub.account_id.as_ref())
+            .collect();
+        for sub in &subscriptions {
+            if let Some(command) = &sub.active_command_id
+                && !sub.paused_for_credentials
+                && sub.run_state.as_deref() != Some("projecting")
+                && let (Some(node), Some(account)) = (&sub.execution_node_id, &sub.account_id)
+            {
+                let peers = owners.entry((node.clone(), account.clone())).or_default();
+                if peers.contains_key(&sub.subscription_id) {
+                    continue;
+                }
+                let kind = kinds[&sub.subscription_id];
+                // Only a due ordinary check can pair with a recovering history run.
+                // Inspect its frozen binding only when the live guard is absent.
+                let process = if node == local
+                    && kind == RunKind::History
+                    && due_accounts.contains(account)
+                {
+                    match self.store.binding(command).await {
+                        Ok(binding)
+                            if binding.source_id == sub.subscription_id
+                                && binding.request.incremental.is_some() =>
+                        {
+                            Some(PairProcess::from_binding(&binding))
+                        }
+                        Ok(_) | Err(Error::NotFound) => None,
+                        Err(error) => return Err(error),
+                    }
+                } else {
+                    None
+                };
+                peers.insert(sub.subscription_id.clone(), (kind, process));
+            }
+        }
+        // A missing selected executor keeps status available but prevents pairing.
+        let executor = store::executor(self.store.plugin_defaults.read().await.as_ref()).ok();
         let plugins = self.plugins.lock().await;
         for sub in &mut subscriptions {
             let reason = if sub.paused_for_credentials {
@@ -64,20 +91,24 @@ impl Management {
             } else if !plugins.current.contains_key(&sub.provider_id) {
                 Some(SubscriptionBlockReason::ProviderUnregistered)
             } else if let Some(node) = &sub.execution_node_id {
-                let requested = if node == &self.store.node_id
-                    && self.supports_pair(&plugins.current[&sub.provider_id])
-                {
-                    kinds[&sub.subscription_id]
-                } else {
-                    RunKind::Exclusive
-                };
+                let plugin = &plugins.current[&sub.provider_id];
+                let requested = kinds[&sub.subscription_id];
+                let process = executor
+                    .as_ref()
+                    .filter(|_| node == local && self.supports_pair(plugin))
+                    .map(|executor| PairProcess {
+                        executor: executor.clone(),
+                        provider: sub.provider_id.clone(),
+                        artifact: plugin.handle.manifest().artifact.clone(),
+                    });
                 sub.blocked_by_subscription_id = sub
                     .account_id
                     .as_ref()
                     .and_then(|account| owners.get(&(node.clone(), account.clone())))
                     .and_then(|peers| {
-                        peers.iter().find(|(id, kind)| {
-                            **id != sub.subscription_id && requested.conflicts(**kind)
+                        peers.iter().find(|(id, (kind, owner))| {
+                            **id != sub.subscription_id
+                                && requested.conflicts_in(process.as_ref(), *kind, owner.as_ref())
                         })
                     })
                     .map(|(id, _)| id.clone());
