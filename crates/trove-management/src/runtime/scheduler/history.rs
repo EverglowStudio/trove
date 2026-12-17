@@ -411,8 +411,10 @@ impl Management {
         current: &str,
         account: Option<&str>,
         process: Option<&PairProcess>,
+        scratch: Option<&ScratchReservation>,
     ) -> Result<bool> {
         use states::Column as C;
+        let blocks_ordinary = scratch.is_some_and(ScratchReservation::requires_first_job);
         let now = self.store.now_ms();
         let mut after = String::new();
         loop {
@@ -464,6 +466,11 @@ impl Management {
                             account.ok_or(Error::Schema)?,
                         )
                         .await?;
+                        // A dispatched check keeps its due time, but its worker may
+                        // not have reached scratch admission yet.
+                        if blocks_ordinary && kind == RunKind::Ordinary {
+                            return Ok(true);
+                        }
                         if !RunKind::History.conflicts(kind)
                             && &PairProcess::frozen(&self.store, &self.store.connection, &run)
                                 .await?
@@ -471,8 +478,8 @@ impl Management {
                         {
                             continue;
                         }
-                    } else if !RunKind::History
-                        .conflicts(RunKind::scheduled(&state, config.enabled)?)
+                    } else if !blocks_ordinary
+                        && !RunKind::History.conflicts(RunKind::scheduled(&state, config.enabled)?)
                     {
                         let provider = &item.subscription.source_provider;
                         let plugin = self.plugins.lock().await.current.get(provider).cloned();
@@ -611,6 +618,112 @@ impl Management {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn late_history_probe_yields_only_when_it_blocks_a_dispatched_ordinary_run() {
+        use crate::scratch::{ScratchPolicy, ScratchVolumeProbe, VolumeSpace};
+        use crate::w2s_contracts::{TestHost, base_draft};
+
+        const GIB: u64 = 1024 * 1024 * 1024;
+        struct Resident(u64);
+        impl ScratchVolumeProbe for Resident {
+            fn probe(&self) -> std::io::Result<VolumeSpace> {
+                Ok(VolumeSpace {
+                    available_bytes: 100 * GIB,
+                    total_bytes: 200 * GIB,
+                    used_bytes: Some(self.0),
+                })
+            }
+        }
+
+        for (resident, should_yield) in [(9 * GIB, true), (8 * GIB, false)] {
+            let now = 10_000;
+            let host =
+                TestHost::open_with_time(tempfile::tempdir_in("/tmp").unwrap(), Some(now)).await;
+            let m = &host.management;
+            let library = m.store.library("space").unwrap();
+            let account = ::uuid::Uuid::now_v7().to_string();
+            let process = PairProcess::selected(&m.store, "fixture", "v1")
+                .await
+                .unwrap();
+            let admission = ScratchAdmission::with_probe(
+                Arc::new(Resident(resident)),
+                ScratchPolicy::default(),
+            );
+            let demand = admission
+                .subscription_demand(
+                    8 * GIB,
+                    2 * GIB,
+                    &m.host,
+                    "space",
+                    "fixture",
+                    Some(&account),
+                )
+                .unwrap();
+            let stop = CancellationToken::new();
+            let guard = admission
+                .try_acquire_history(demand.clone(), &stop)
+                .unwrap()
+                .unwrap();
+            let due = async |scratch: Option<&ScratchReservation>| {
+                m.ordinary_due(
+                    &library,
+                    "space",
+                    "history",
+                    Some(&account),
+                    Some(&process),
+                    scratch,
+                )
+                .await
+                .unwrap()
+            };
+            assert!(!due(Some(&guard)).await);
+
+            // The regular scan runs before a returned probe. Persist the command
+            // but do not poll its scratch acquisition until the priority check.
+            let draft = base_draft(&m.store.node_id, "fixture", "peer", Some(account.clone()));
+            let item = library
+                .catalog()
+                .ensure_subscription(::uuid::Uuid::now_v7().to_string(), draft)
+                .await
+                .unwrap();
+            m.store
+                .observe_subscription("space", &item, now)
+                .await
+                .unwrap();
+            if should_yield {
+                assert!(due(Some(&guard)).await);
+            }
+            m.store
+                .admit_subscription("space", &item, "v1", None, None, now)
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(
+                !due(None).await,
+                "recovery holds no speculative reservation"
+            );
+            let yield_history = due(Some(&guard)).await;
+            assert_eq!(yield_history, should_yield);
+            let history = (!yield_history).then_some(guard);
+            let ordinary = tokio::time::timeout(
+                Duration::from_secs(2),
+                admission.acquire_demand(demand, &stop, &stop, &stop),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+            assert_eq!(admission.reserved_bytes(), 8 * GIB);
+            assert_eq!(
+                admission.active_reservations(),
+                if should_yield { 1 } else { 2 }
+            );
+            drop((ordinary, history));
+            assert_eq!(admission.reserved_bytes(), 0);
+            drop(library);
+            host.close().await;
+        }
+    }
 
     #[tokio::test]
     async fn late_probe_releases_scratch_when_the_latest_scan_excludes_it() {

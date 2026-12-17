@@ -258,6 +258,12 @@ enum Priority {
     History,
 }
 
+#[derive(PartialEq)]
+enum ScratchFit {
+    Shared,
+    FirstJobOnly,
+}
+
 // The future owns the registration across retries, even if a blocking probe outlives it.
 struct PendingAcquire<'a>(&'a Mutex<State>);
 
@@ -438,6 +444,7 @@ impl ScratchAdmission {
             return Ok(Some(ScratchReservation {
                 admission: Arc::clone(self),
                 demand,
+                fit: ScratchFit::Shared,
             }));
         }
         if requested_bytes > self.policy.max_shared_usage_bytes {
@@ -480,9 +487,9 @@ impl ScratchAdmission {
             }
             // Even when no additional slots are needed, require a fresh,
             // complete sample and enforce both volume limits.
-            if !self.admits_locked(space, state.reserved_bytes, extra) {
+            let Some(fit) = self.reservation_fit(space, state.reserved_bytes, extra) else {
                 return Ok(None);
-            }
+            };
             state.reserved_bytes = state
                 .reserved_bytes
                 .checked_add(extra)
@@ -499,6 +506,7 @@ impl ScratchAdmission {
             return Ok(Some(ScratchReservation {
                 admission: Arc::clone(self),
                 demand,
+                fit,
             }));
         }
         Ok(None)
@@ -532,6 +540,7 @@ impl ScratchAdmission {
             return Ok(ScratchReservation {
                 admission: Arc::clone(self),
                 demand,
+                fit: ScratchFit::Shared,
             });
         }
         if requested_bytes > self.policy.max_shared_usage_bytes {
@@ -594,11 +603,14 @@ impl ScratchAdmission {
         }
     }
 
-    fn admits_locked(&self, space: VolumeSpace, reserved_bytes: u64, requested_bytes: u64) -> bool {
+    fn reservation_fit(
+        &self,
+        space: VolumeSpace,
+        reserved_bytes: u64,
+        requested_bytes: u64,
+    ) -> Option<ScratchFit> {
         // Never admit downloads against an incomplete/truncated scratch usage scan.
-        let Some(used_bytes) = space.used_bytes else {
-            return false;
-        };
+        let used_bytes = space.used_bytes?;
         let available = u128::from(space.available_bytes);
         let used = u128::from(used_bytes);
         let reserved = u128::from(reserved_bytes);
@@ -607,18 +619,21 @@ impl ScratchAdmission {
         let min_headroom = u128::from(self.policy.min_headroom_bytes);
         let max_shared = u128::from(self.policy.max_shared_usage_bytes);
 
-        let headroom_ok = available >= reserved + requested + safety + min_headroom;
-        let shared_usage_ok = if reserved_bytes == 0 {
+        if available < reserved + requested + safety + min_headroom {
+            return None;
+        }
+        if used + reserved + requested <= max_shared {
+            Some(ScratchFit::Shared)
+        } else if reserved_bytes == 0 && used <= max_shared && requested <= max_shared {
             // When no other scratch job is running, admit the first scratch job as
             // long as on-disk resident cache stays within the shared budget and the
             // volume keeps post-write free headroom above the floor. Otherwise a
             // resident LRU cache >= 8 GiB would permanently prevent the worker from
             // starting to evict older entries.
-            used <= max_shared && requested <= max_shared
+            Some(ScratchFit::FirstJobOnly)
         } else {
-            used + reserved + requested <= max_shared
-        };
-        headroom_ok && shared_usage_ok
+            None
+        }
     }
 
     fn release(&self, demand: &ScratchDemand) {
@@ -670,11 +685,18 @@ fn check_wait_tokens(
 pub struct ScratchReservation {
     admission: Arc<ScratchAdmission>,
     demand: ScratchDemand,
+    fit: ScratchFit,
 }
 
 impl ScratchReservation {
     pub fn bytes(&self) -> u64 {
         self.demand.bytes
+    }
+
+    // Even a same-pool peer adding zero bytes would fail the shared usage
+    // check against the sample that committed this reservation.
+    pub(crate) fn requires_first_job(&self) -> bool {
+        self.fit == ScratchFit::FirstJobOnly
     }
 
     pub(crate) fn matches(&self, demand: &ScratchDemand) -> bool {
@@ -909,6 +931,7 @@ mod tests {
         assert!(history(same()).is_none());
         drop(waiting);
         let b = history(same()).unwrap();
+        assert!(!b.requires_first_job());
         assert_eq!(admission.active_reservations(), 2);
         assert_eq!(admission.reserved_bytes(), 8 * GIB);
         drop(b);
@@ -921,6 +944,20 @@ mod tests {
         ));
         assert_eq!(admission.active_reservations(), 1);
         drop(a);
+
+        // When history wins the first slot, even zero additional bytes may
+        // exceed the cap. Classify the exact sample used to reserve it.
+        for (used, blocks_peer) in [(8 * GIB, false), (8 * GIB + 1, true), (9 * GIB, true)] {
+            probe.set(128 * GIB, Some(used));
+            let guard = history(same()).unwrap();
+            assert_eq!(guard.requires_first_job(), blocks_peer);
+            let ordinary = admission
+                .try_acquire_with_tokens(same(), Priority::Normal, None, None, None)
+                .unwrap();
+            assert_eq!(ordinary.is_none(), blocks_peer);
+            assert_eq!(admission.reserved_bytes(), 8 * GIB);
+            drop((ordinary, guard));
+        }
         assert!(admission.state.lock().unwrap().pools.is_empty());
         assert_eq!(admission.reserved_bytes(), 0);
     }

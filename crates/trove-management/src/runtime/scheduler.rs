@@ -1217,6 +1217,7 @@ impl Management {
                                 || self.ordinary_due(
                                     library, workspace, id, item.subscription.config.account_ref.as_deref(),
                                     process.as_ref().filter(|_| kind == RunKind::History),
+                                    Some(&guard),
                                 ).await?
                             {
                                 return Ok(None);
@@ -1443,6 +1444,7 @@ impl Management {
                                     .filter(|guard| guard.kind == RunKind::History)
                                     .map(|_| PairProcess::from_binding(&binding))
                                     .as_ref(),
+                                None,
                             ),
                         )
                         .await?))
