@@ -553,6 +553,70 @@ async fn settlement_admission_waits_for_unowned_commands() {
     platform.close().await.unwrap();
 }
 
+#[tokio::test]
+async fn settlement_extends_the_floor_of_an_already_running_peer() {
+    use crate::store::provider_calls::ProviderCalls;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicI64, Ordering},
+    };
+    use weft_plugin_host::DataCallPolicy;
+    let db = Store::open("sqlite::memory:").await.unwrap();
+    let now = Arc::new(AtomicI64::new(NOW));
+    let clock = now.clone();
+    let store = ManagementStore::open(&db)
+        .await
+        .unwrap()
+        .with_clock(Arc::new(move || clock.load(Ordering::Acquire)));
+    let account = id();
+    let source = checked_head(&store, &account).await;
+    let history = admit(&store, &source, Admission::History).await.unwrap();
+    let peer =
+        ProviderCalls::for_subscription(&store, "space", "fixture", &account, Default::default())
+            .await
+            .unwrap();
+    assert!(
+        peer.enter_window("host", "v1", "original")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    let mut refusal = connectrpc::ConnectError::unavailable("fixture");
+    refusal
+        .trailers_mut()
+        .append("retry-after", "60".parse().unwrap());
+    peer.failed(&refusal);
+    // An admitted sibling takes ten seconds to finish draining.
+    now.store(NOW + 10_000, Ordering::Release);
+    let outcome = RunOutcome {
+        state: "failed",
+        error: Some(connectrpc::ErrorCode::Unavailable),
+        diagnostic_label: Some("plugin.rpc/unavailable".into()),
+        retry_after_ms: 60_000,
+        files: Default::default(),
+        ..completed()
+    };
+    store
+        .finish_subscription(Some(&source), &history, outcome, NOW + 10_000)
+        .await
+        .unwrap();
+    let until = NOW + 70_000;
+    assert_eq!(
+        records::provider_hold_until(&store.connection, "space", "fixture", &account)
+            .await
+            .unwrap(),
+        Some(until)
+    );
+    now.store(until - 1, Ordering::Release);
+    assert!(peer.admit().is_err());
+    now.store(until, Ordering::Release);
+    peer.admit().unwrap();
+    peer.drain().await.unwrap();
+    drop(peer);
+    drop(store);
+    db.close().await.unwrap();
+}
+
 async fn shared_provider_floor(url: &str) {
     let db = Store::open(url).await.unwrap();
     let store = ManagementStore::open(&db).await.unwrap();

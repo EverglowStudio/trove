@@ -30,6 +30,24 @@ impl ActiveHolds {
     }
 }
 
+impl ManagementStore {
+    /// Publish the exact SQL floor to calls already attached to this account.
+    /// Do this before commit so a live sibling cannot miss a longer settlement.
+    /// A failed transaction cannot undo the underlying provider refusal.
+    pub(crate) fn observe_provider_hold(
+        &self,
+        workspace: &str,
+        provider: &str,
+        account: &str,
+        until: i64,
+    ) -> Result<()> {
+        let key = records::provider_hold_key(workspace, provider, account)?;
+        let scope = self.active_holds.attach(key, self.now_ms());
+        scope.deadline.fetch_max(until, Ordering::AcqRel);
+        Ok(())
+    }
+}
+
 pub(crate) struct ProviderCalls {
     store: ManagementStore,
     workspace: String,

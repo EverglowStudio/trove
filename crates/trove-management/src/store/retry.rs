@@ -205,8 +205,10 @@ pub(crate) fn rpc_wait_ms(rpc: &ConnectError, now: i64) -> i64 {
         .into_iter()
         .flat_map(|headers| headers.get_all("retry-after"))
         .filter_map(|value| {
-            let value = value.to_str().ok()?;
-            if let Some(seconds) = number(value) {
+            let value = value.to_str().ok()?.trim();
+            if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+                // An oversized decimal is still a wait, never an absent header.
+                let seconds = value.parse::<u64>().unwrap_or(u64::MAX);
                 return Some(seconds.min(86_400) as i64 * 1000);
             }
             let date = rc_zip::chrono::DateTime::parse_from_rfc2822(value).ok()?;
@@ -344,6 +346,9 @@ mod tests {
 
         for (value, expected) in [
             ("60", 60_000),
+            ("18446744073709551616", 86_400_000),
+            ("18446744073709551616x", 1_000),
+            (" 00012 ", 12_000),
             ("86401", 86_400_000),
             ("Sat, 03 Jan 1970 00:00:00 GMT", 86_400_000),
         ] {

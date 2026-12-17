@@ -2990,14 +2990,10 @@ impl ManagementStore {
                     .and_then(retry::provider_wait_ms)
                 && wait > 0
             {
-                records::extend_provider_hold(
-                    &tx,
-                    &workspace_id,
-                    &provider_id,
-                    account,
-                    now.saturating_add(wait),
-                )
-                .await?;
+                let until = now.saturating_add(wait);
+                self.observe_provider_hold(&workspace_id, &provider_id, account, until)?;
+                records::extend_provider_hold(&tx, &workspace_id, &provider_id, account, until)
+                    .await?;
             }
             let run_succeeded = completed && outcome.error.is_none() && failed == 0;
             let all_expected_published_and_projected =
