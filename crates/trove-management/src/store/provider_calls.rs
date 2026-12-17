@@ -118,3 +118,114 @@ impl DataCallPolicy for ProviderCalls {
             });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use trove_core::library::views::ProviderDiagnosticRule;
+    use weft_storage::Store;
+
+    async fn calls(
+        store: &ManagementStore,
+        account: &str,
+        diagnostics: ProviderDiagnostics,
+    ) -> Arc<ProviderCalls> {
+        ProviderCalls::for_subscription(store, "space", "fixture", account, diagnostics)
+            .await
+            .unwrap()
+    }
+
+    fn wait(seconds: &str) -> ConnectError {
+        let mut rpc = ConnectError::unavailable("provider unavailable");
+        rpc.trailers_mut()
+            .append("retry-after", seconds.parse().unwrap());
+        rpc
+    }
+
+    #[tokio::test]
+    async fn siblings_share_waits_before_drain_and_reopen_with_the_longest_deadline() {
+        let platform = Store::open("sqlite::memory:").await.unwrap();
+        let now = Arc::new(AtomicI64::new(1000));
+        let clock = {
+            let now = now.clone();
+            Arc::new(move || now.load(Ordering::Acquire))
+        };
+        let store = ManagementStore::open(&platform)
+            .await
+            .unwrap()
+            .with_clock(clock.clone());
+        let id = uuid::Uuid::now_v7().to_string();
+        let a = calls(&store, &id, Default::default()).await;
+        let b = calls(&store, &id, Default::default()).await;
+        let other = calls(
+            &store,
+            &uuid::Uuid::now_v7().to_string(),
+            Default::default(),
+        )
+        .await;
+        let unrelated =
+            ProviderCalls::for_subscription(&store, "other", "fixture", &id, Default::default())
+                .await
+                .unwrap();
+        a.admit().unwrap();
+        b.admit().unwrap();
+        a.failed(&wait("13"));
+        let error = b.admit().unwrap_err();
+        assert_eq!(retry::rpc_wait_ms(&error, 1000), 13000);
+        b.failed(&wait("92"));
+        a.failed(&wait("1"));
+        assert_eq!(retry::rpc_wait_ms(&a.admit().unwrap_err(), 1000), 92000);
+        other.admit().unwrap();
+        unrelated.admit().unwrap();
+        b.drain().await.unwrap();
+        a.drain().await.unwrap();
+        let reopened = ManagementStore::open(&platform)
+            .await
+            .unwrap()
+            .with_clock(clock);
+        let recovered = calls(&reopened, &id, Default::default()).await;
+        now.store(92999, Ordering::Release);
+        assert_eq!(
+            retry::rpc_wait_ms(&recovered.admit().unwrap_err(), 92999),
+            1000
+        );
+        now.store(93000, Ordering::Release);
+        recovered.admit().unwrap();
+        b.admit().unwrap();
+    }
+
+    #[tokio::test]
+    async fn registered_limits_apply_without_headers_and_untrusted_text_does_not() {
+        let platform = Store::open("sqlite::memory:").await.unwrap();
+        let store = ManagementStore::open(&platform)
+            .await
+            .unwrap()
+            .with_clock(Arc::new(|| 30));
+        let id = uuid::Uuid::now_v7().to_string();
+        let diagnostics = ProviderDiagnostics::default();
+        diagnostics.register(
+            "fixture",
+            vec![ProviderDiagnosticRule {
+                code: "resource_exhausted".into(),
+                message_exact: None,
+                message_prefix: Some("Rate ".into()),
+                label: "plugin.rpc/resource_exhausted/remote.http_429".into(),
+                http_status: None,
+            }],
+        );
+        let a = calls(&store, &id, diagnostics).await;
+        a.failed(&ConnectError::resource_exhausted("wait retry_after=7200"));
+        a.failed(&ConnectError::unavailable("Rate retry_after=7200"));
+        a.admit().unwrap();
+        a.failed(&ConnectError::resource_exhausted("Rate retry_after=2"));
+        assert_eq!(retry::rpc_wait_ms(&a.admit().unwrap_err(), 30), 300000);
+        a.failed(&ConnectError::resource_exhausted("Rate retry_after=900"));
+        a.drain().await.unwrap();
+        assert_eq!(
+            records::provider_hold_until(&store.connection, "space", "fixture", &id)
+                .await
+                .unwrap(),
+            Some(900030)
+        );
+    }
+}
