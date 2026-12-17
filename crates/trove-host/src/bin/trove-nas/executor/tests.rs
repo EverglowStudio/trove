@@ -55,6 +55,17 @@ fn check(call: &Call) {
     assert_eq!(call.account_ref(), Some(ACCOUNT));
 }
 
+fn observation() -> trove_management::DiscoveryStats {
+    let mut stats = trove_management::DiscoveryStats {
+        revision: 17,
+        sources: Default::default(),
+    };
+    stats.sources[0].requests = 10;
+    stats.sources[1].requests = 7;
+    stats.sources[1].confirmed_empty = 3;
+    stats
+}
+
 struct Fixture {
     events: PathBuf,
     held: Mutex<Option<u64>>,
@@ -215,6 +226,7 @@ impl Plugin for Fixture {
         assert_eq!(call.invocation.attempt, 7);
         assert!(request.payload.is_empty() && request.context.is_empty());
         let payload = match call.invocation.request_id.as_str() {
+            "stats-ok" => serde_json::to_vec(&observation()).unwrap(),
             "stats-invalid" => br#"{"secret":"private detail"}"#.to_vec(),
             "stats-oversized" => vec![b' '; 4097],
             "stats-error" => return Err(ConnectError::permission_denied("private detail")),
@@ -411,6 +423,20 @@ async fn discovery_stats_restricts_inputs_redacts_failures_and_drains_cancellati
             assert!(matches!(&error, Error::Rpc(e) if e.code == code));
             assert!(!format!("{error:?}").contains("private detail"));
         }
+
+        let accepted = Attempt::new("stats-ok", 7).unwrap();
+        let answer = plugin
+            .action(&accepted, stats_request(), WAIT)
+            .await
+            .unwrap();
+        assert_eq!(
+            trove_management::DiscoveryStats::parse(&answer.payload),
+            Some(observation())
+        );
+        let echo = answer.invocation.as_option().unwrap();
+        assert_eq!(echo.request_id, "stats-ok");
+        assert_eq!(echo.instance_id, plugin.manifest().instance_id);
+        assert!(echo.account_ref.is_none());
 
         let attempt = Attempt::new("stats-held", 7).unwrap();
         let result = plugin.action(&attempt, stats_request(), WAIT);
