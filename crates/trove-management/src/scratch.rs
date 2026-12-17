@@ -866,6 +866,111 @@ mod tests {
     const MIB: u64 = 1024 * 1024;
 
     #[tokio::test]
+    async fn shared_file_pool_rechecks_disk_waiters_and_exact_scope() {
+        let probe = FakeProbe::new(128 * GIB, 256 * GIB, Some(1));
+        let admission = ScratchAdmission::with_probe(probe.clone(), ScratchPolicy::default());
+        let host = weft_plugin_host::Host::new();
+        let other = weft_plugin_host::Host::new();
+        let account = "00000000-0000-4000-8000-000000000001";
+        let second = "00000000-0000-4000-8000-000000000002";
+        let stop = CancellationToken::new();
+        let demand = |host: &weft_plugin_host::Host, space: &str, provider: &str, account| {
+            admission
+                .subscription_demand(8 * GIB, 2 * GIB, host, space, provider, account)
+                .unwrap()
+        };
+        let same = || demand(&host, "space", "fixture", Some(account));
+        let a = admission
+            .acquire_demand(same(), &stop, &stop, &stop)
+            .await
+            .unwrap();
+        let history = |request| admission.try_acquire_history(request, &stop).unwrap();
+        for separate in [
+            demand(&other, "space", "fixture", Some(account)),
+            demand(&host, "other", "fixture", Some(account)),
+            demand(&host, "space", "other", Some(account)),
+            demand(&host, "space", "fixture", Some(second)),
+            demand(&host, "space", "fixture", None),
+        ] {
+            assert!(!a.matches(&separate));
+            assert!(history(separate).is_none());
+        }
+        assert!(admission.try_acquire(8 * GIB).unwrap().is_none());
+        for (space, used) in [
+            (128 * GIB, None),
+            (40 * GIB, Some(1)),
+            (128 * GIB, Some(8 * GIB + 1)),
+        ] {
+            probe.set(space, used);
+            assert!(history(same()).is_none());
+        }
+        probe.set(128 * GIB, Some(1));
+        let waiting = PendingAcquire::register(&admission.state);
+        assert!(history(same()).is_none());
+        drop(waiting);
+        let b = history(same()).unwrap();
+        assert_eq!(admission.active_reservations(), 2);
+        assert_eq!(admission.reserved_bytes(), 8 * GIB);
+        drop(b);
+        assert_eq!(admission.reserved_bytes(), 8 * GIB);
+        let closed = CancellationToken::new();
+        closed.cancel();
+        assert!(matches!(
+            admission.try_acquire_history(same(), &closed),
+            Err(ScratchWaitError::Closed)
+        ));
+        assert_eq!(admission.active_reservations(), 1);
+        drop(a);
+        assert!(admission.state.lock().unwrap().pools.is_empty());
+        assert_eq!(admission.reserved_bytes(), 0);
+    }
+
+    #[tokio::test]
+    async fn partial_replays_charge_the_sum_up_to_the_file_slot_limit() {
+        let admission = ScratchAdmission::with_probe(
+            FakeProbe::new(128 * GIB, 256 * GIB, Some(1)),
+            ScratchPolicy::default(),
+        );
+        let host = weft_plugin_host::Host::new();
+        let stop = CancellationToken::new();
+        let acquire = |n, per| {
+            let bytes =
+                admission.reservation_for_directory(per, host.capacity().per_provider(), Some(n));
+            let request = admission
+                .subscription_demand(
+                    bytes,
+                    per,
+                    &host,
+                    "space",
+                    "fixture",
+                    Some("00000000-0000-4000-8000-000000000001"),
+                )
+                .unwrap();
+            admission
+                .try_acquire_history(request, &stop)
+                .unwrap()
+                .unwrap()
+        };
+        let a = acquire(1, 2 * GIB);
+        let b = acquire(2, 2 * GIB);
+        assert_eq!(admission.reserved_bytes(), 6 * GIB);
+        let c = acquire(4, 2 * GIB);
+        assert_eq!(admission.reserved_bytes(), 8 * GIB);
+        let d = acquire(2, GIB);
+        assert_eq!(admission.reserved_bytes(), 10 * GIB);
+        drop(c);
+        assert_eq!(admission.reserved_bytes(), 8 * GIB);
+        drop(a);
+        assert_eq!(admission.reserved_bytes(), 6 * GIB);
+        drop(d);
+        assert_eq!(admission.reserved_bytes(), b.bytes());
+        drop(b);
+        assert_eq!(admission.active_reservations(), 0);
+        assert_eq!(admission.reserved_bytes(), 0);
+        assert!(admission.state.lock().unwrap().pools.is_empty());
+    }
+
+    #[tokio::test]
     async fn low_headroom_waits_and_resumes_immediately_when_space_frees() {
         let probe = FakeProbe::new(33 * GIB, 100 * GIB, Some(0));
         let policy = ScratchPolicy {

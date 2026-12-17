@@ -152,7 +152,12 @@ enum First {
     Incremental,
 }
 
-async fn overlap(h: &Harness, clock: &AtomicI64, order: First) {
+async fn overlap(
+    h: &Harness,
+    clock: &AtomicI64,
+    order: First,
+    scratch: Option<&trove_management::scratch::ScratchAdmission>,
+) {
     let (account, _) = fixture_account(h, "ready").await;
     let archive = match order {
         First::History => Some(subscribe(h, &account, ARCHIVE, 3600).await),
@@ -221,6 +226,10 @@ async fn overlap(h: &Harness, clock: &AtomicI64, order: First) {
         }
     };
     assert_ne!(before.target_key, fresh.target_key);
+    if let Some(scratch) = scratch {
+        assert_eq!(scratch.active_reservations(), 2);
+        assert_eq!(scratch.reserved_bytes(), 8 << 30);
+    }
     first.release().await;
     let last = gate(h, b'c').await;
     let during = received(h, &a_command, HISTORY_CHUNKS).await;
@@ -353,7 +362,7 @@ async fn with_scratch(
         scratch.clone(),
     )
     .await;
-    let result = AssertUnwindSafe(overlap(&h, &clock, order))
+    let result = AssertUnwindSafe(overlap(&h, &clock, order, scratch.as_deref()))
         .catch_unwind()
         .await;
     let error = h.finish_with_gate_drain(result.is_err()).await;
@@ -391,12 +400,31 @@ async fn postgres_account_pair_starts_history_after_incremental_receives_bytes()
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn account_pair_uses_the_same_scratch_slots_in_both_orders() {
-    use trove_management::scratch::{ScratchAdmission, ScratchPolicy};
     for order in [First::History, First::Incremental] {
-        let scratch =
-            ScratchAdmission::with_probe(Arc::new(OccupiedScratch), ScratchPolicy::default());
-        with_scratch(None, order, Some(scratch.clone())).await;
-        assert_eq!(scratch.active_reservations(), 0);
-        assert_eq!(scratch.reserved_bytes(), 0);
+        occupied_scratch(None, order).await;
     }
+}
+
+async fn occupied_scratch(database: Option<String>, order: First) {
+    use trove_management::scratch::{ScratchAdmission, ScratchPolicy};
+    let scratch = ScratchAdmission::with_probe(Arc::new(OccupiedScratch), ScratchPolicy::default());
+    with_scratch(database, order, Some(scratch.clone())).await;
+    assert_eq!(scratch.active_reservations(), 0);
+    assert_eq!(scratch.reserved_bytes(), 0);
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "requires a fresh isolated PostgreSQL database"]
+async fn postgres_account_pair_shares_scratch_after_history_starts() {
+    let url = std::env::var("TROVE_TEST_DATABASE_URL").unwrap();
+    occupied_scratch(Some(url), First::History).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "requires a fresh isolated PostgreSQL database"]
+async fn postgres_account_pair_shares_scratch_after_incremental_starts() {
+    let url = std::env::var("TROVE_TEST_DATABASE_URL").unwrap();
+    occupied_scratch(Some(url), First::Incremental).await;
 }
