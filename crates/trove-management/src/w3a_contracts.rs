@@ -1632,6 +1632,8 @@ async fn credential_pause_repeated_denial_allows_explicit_clear_and_replacement_
             state.lock().await.artifact = "fixture-w3a-v2".into();
             host.attach_provider(state, None).await;
             host.save_credential(account, 2, "sid=three").await;
+            // The account's five-minute cooldown survives provider replacement.
+            clock.advance_ms(300_000).await;
         }
         host.management
             .check_subscription_for_test(SPACE, &key.item_id)
@@ -6679,7 +6681,6 @@ async fn w3a_p1_fences_dedup_collection_pin_replay_and_durable_effects() {
     host.refresh_and_apply(acc, COLLECTION_MEMBERSHIPS).await;
     host.defer_periodic_checks(acc, COLLECTION_MEMBERSHIPS, cycle2 + 86_400_000)
         .await;
-    host.management.start_scheduler(SPACE);
     clock.advance_to(cycle2 - AUTO_CANCEL_LEAD_MS).await;
     host.management
         .run_auto_cancel_tick(Some(acc))
@@ -6693,6 +6694,8 @@ async fn w3a_p1_fences_dedup_collection_pin_replay_and_durable_effects() {
         .unwrap();
     let pf_cmd = r_c2_t1.pull_command_ids.last().unwrap().clone();
     let pf_item = r_c2_t1.subscription_item_id.clone().unwrap();
+    // Queue the pull before the unrelated following subscription can claim the account.
+    host.management.start_scheduler(SPACE);
     host.wait_for_run_finished(&pf_item, &pf_cmd).await;
 
     let cancels_before_c2 = state.lock().await.cancel_calls.len();
