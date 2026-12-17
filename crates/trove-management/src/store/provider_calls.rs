@@ -230,7 +230,18 @@ mod tests {
         );
         now.store(93000, Ordering::Release);
         recovered.admit().unwrap();
+        recovered.drain().await.unwrap();
+        // The original invocation was closed before reopening the store.
+        // Reacquire its unchanged process before exercising the live floor.
+        assert!(b.admit().is_err());
+        assert!(
+            b.enter_window("host", "v1", "original")
+                .await
+                .unwrap()
+                .is_none()
+        );
         b.admit().unwrap();
+        b.drain().await.unwrap();
     }
 
     #[tokio::test]
