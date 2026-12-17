@@ -1,4 +1,6 @@
 //! Actual Control RPCs, provider streams, File publication and local progress.
+#[cfg(feature = "scheduler-fixture")]
+mod account_pair;
 mod interrupts;
 mod pair;
 mod partial;

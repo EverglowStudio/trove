@@ -14,6 +14,8 @@ use weft_plugin_host::{Endpoint, Executable, Host, Registration};
 use weft_plugin_sdk::*;
 use weft_route::RouteRuntime;
 use weft_storage::Store;
+#[cfg(feature = "scheduler-fixture")]
+pub mod pair_stream;
 pub mod partial;
 pub const CONTENT: &[u8] = b"real provider fixture bytes through Connect, disk, CAS and Item";
 pub const EMPTY_RANGE_TARGET: &str = "empty-backfill-collection";
@@ -199,12 +201,15 @@ fn fixture_target(id: String) -> Target {
 pub struct Fixture;
 impl Plugin for Fixture {
     fn manifest(&self) -> Manifest {
+        let metadata = br#"{"view":{"id":"synthetic","layout":"flat_works","date_source_label":{"code":"fx","separator":".","max_chars":18}},"diagnostics":[{"code":"failed_precondition","message_exact":"synthetic private detail","label":"plugin.rpc/failed_precondition/synthetic.folder_invalid"}]}"#.to_vec();
+        #[cfg(feature = "scheduler-fixture")]
+        let metadata = pair_stream::metadata(metadata);
         Manifest {
             protocol_version: PROTOCOL_VERSION,
             plugin_id: "management-fixture".into(),
             artifact: "v1".into(),
             capabilities: vec!["discover".into(), "read".into()],
-            metadata: br#"{"view":{"id":"synthetic","layout":"flat_works","date_source_label":{"code":"fx","separator":".","max_chars":18}},"diagnostics":[{"code":"failed_precondition","message_exact":"synthetic private detail","label":"plugin.rpc/failed_precondition/synthetic.folder_invalid"}]}"#.to_vec(),
+            metadata,
             incremental_discovery: true,
             ..Default::default()
         }
@@ -228,6 +233,10 @@ impl Plugin for Fixture {
             return partial::discover(&call, &request);
         }
         assert_eq!(route.endpoint, weft_route::RouteEndpoint::Direct);
+        #[cfg(feature = "scheduler-fixture")]
+        if pair_stream::handles(&request.target) {
+            return pair_stream::discover(call, request).await;
+        }
         if let Some(tag) = request.target.strip_prefix("subscription-gated:") {
             if !request.describe_only {
                 tagged_gate(&call, tag).await?;
@@ -391,6 +400,10 @@ impl Plugin for Fixture {
             request.target.id, QUERY_TARGET,
             "account query must not Read"
         );
+        #[cfg(feature = "scheduler-fixture")]
+        if pair_stream::handles(&request.target.id) {
+            return pair_stream::read(call, request);
+        }
         if request.target.id == "subscription-file" {
             progress_gate(&call, b's').await?;
         }
@@ -614,9 +627,30 @@ pub struct Harness {
 impl Harness {
     #[allow(dead_code)]
     pub async fn finish(self) -> Option<String> {
+        self.finish_with_gate_drain(false).await
+    }
+
+    pub async fn finish_with_gate_drain(self, drain: bool) -> Option<String> {
         self.transport_stop.cancel();
         self.server.await.unwrap().unwrap();
-        let error = self.management.close().await.err().map(|e| e.id);
+        let error = if drain {
+            // A failed contract may have left more provider gates queued behind the held one.
+            tokio::select! {
+                result = self.management.close() => result,
+                _ = async {
+                    loop {
+                        let (mut socket, _) = self.events.accept().await.unwrap();
+                        if socket.read_u8().await.is_ok() {
+                            let _ = socket.write_u8(b'r').await;
+                        }
+                    }
+                } => unreachable!(),
+            }
+        } else {
+            self.management.close().await
+        }
+        .err()
+        .map(|e| e.id);
         self.host.close().await.unwrap();
         self.routes.close().await.unwrap();
         self.route_owner.close().await.unwrap();
