@@ -171,3 +171,147 @@ impl ProviderCalls {
         finish(tx, result).await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use weft_storage::Store;
+
+    async fn store(db: &Store, clock: &Arc<AtomicI64>) -> ManagementStore {
+        let clock = clock.clone();
+        ManagementStore::open(db)
+            .await
+            .unwrap()
+            .with_clock(Arc::new(move || clock.load(Ordering::SeqCst)))
+    }
+
+    async fn make(store: &ManagementStore, account: &str) -> Arc<ProviderCalls> {
+        ProviderCalls::for_subscription(store, "space", "fixture", account, Default::default())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn last_peer_closes_the_window_and_unused_admissions_never_extend_it() {
+        let db = Store::open("sqlite::memory:").await.unwrap();
+        let clock = Arc::new(AtomicI64::new(1000));
+        let account = uuid::Uuid::now_v7().to_string();
+        let host = store(&db, &clock).await;
+        let a = make(&host, &account).await;
+        let b = make(&host, &account).await;
+        let other = make(&host, &account).await;
+        let (first, second) = tokio::join!(
+            a.enter_window("one", "v1", "original"),
+            b.enter_window("one", "v1", "original"),
+        );
+        assert!(first.unwrap().is_none() && second.unwrap().is_none());
+        a.admit().unwrap();
+        b.admit().unwrap();
+        a.drain().await.unwrap();
+        assert!(a.admit().is_err());
+        clock.store(600_000, Ordering::SeqCst);
+        assert!(matches!(
+            other.enter_window("one", "v2", "new").await.unwrap(),
+            Some(WindowWait::InUse)
+        ));
+        b.drain().await.unwrap();
+        clock.store(800_000, Ordering::SeqCst);
+        // Same-instance scratch/claim refusal never dispatched a provider call.
+        assert!(
+            other
+                .enter_window("one", "v1", "original")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        other.release_window().await.unwrap();
+        let reopened = store(&db, &clock).await;
+        let replacement = make(&reopened, &account).await;
+        clock.store(899_999, Ordering::SeqCst);
+        for (executor, version, instance) in [
+            ("two", "v1", "original"),
+            ("one", "v2", "original"),
+            ("one", "v1", "new"),
+        ] {
+            assert!(matches!(
+                replacement
+                    .enter_window(executor, version, instance)
+                    .await
+                    .unwrap(),
+                Some(WindowWait::Until(900_000))
+            ));
+        }
+        clock.store(900_000, Ordering::SeqCst);
+        assert!(
+            replacement
+                .enter_window("one", "v2", "new")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        replacement.admit().unwrap();
+        replacement.drain().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn abandoned_marker_is_converted_only_once_and_never_shortens_server_waits() {
+        let db = Store::open("sqlite::memory:").await.unwrap();
+        let clock = Arc::new(AtomicI64::new(1000));
+        let account = uuid::Uuid::now_v7().to_string();
+        {
+            let host = store(&db, &clock).await;
+            let old = make(&host, &account).await;
+            assert!(
+                old.enter_window("host", "v1", "old")
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+            old.admit().unwrap();
+            let tx = host.begin().await.unwrap();
+            records::extend_provider_hold(&tx, "space", "fixture", &account, 901_000)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            // Process loss after the RPC, before ordinary attempt cleanup.
+        }
+        for now in [10_000, 309_999] {
+            clock.store(now, Ordering::SeqCst);
+            let host = store(&db, &clock).await;
+            let new = make(&host, &account).await;
+            assert!(matches!(
+                new.enter_window("host", "v1", "new").await.unwrap(),
+                Some(WindowWait::Until(310_000))
+            ));
+            new.drain().await.unwrap();
+        }
+        let host = store(&db, &clock).await;
+        let new = make(&host, &account).await;
+        clock.store(310_000, Ordering::SeqCst);
+        assert!(
+            new.enter_window("host", "v1", "new")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            retry::rpc_wait_ms(&new.admit().unwrap_err(), 310_000),
+            591_000
+        );
+        new.drain().await.unwrap();
+        let saved = records::provider_window(&host.connection, "space", "fixture", &account)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(saved.until_ms, Some(310_000));
+        clock.store(901_000, Ordering::SeqCst);
+        assert!(
+            new.enter_window("host", "v1", "new")
+                .await
+                .unwrap()
+                .is_none()
+        );
+        new.admit().unwrap();
+        new.drain().await.unwrap();
+    }
+}

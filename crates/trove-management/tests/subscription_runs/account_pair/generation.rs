@@ -110,10 +110,22 @@ async fn check(h: &Harness, clock: &AtomicI64) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 async fn same_artifact_replacement_respects_recent_account_usage() {
+    replacement(None).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "requires a fresh isolated PostgreSQL database"]
+async fn postgres_account_pair_respects_recent_usage_after_replacement() {
+    let url = std::env::var("TROVE_TEST_DATABASE_URL").unwrap();
+    replacement(Some(url)).await;
+}
+
+async fn replacement(database: Option<String>) {
     let clock = Arc::new(AtomicI64::new(START));
     let read = clock.clone();
     let h = Harness::database_with_clock(
-        None,
+        database,
         None,
         JobBudget::new(2).unwrap(),
         None,
