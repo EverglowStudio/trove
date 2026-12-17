@@ -3,6 +3,7 @@ use super::*;
 use serde::{Deserialize, Serialize};
 
 const RECHECK_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+const MAX_PAGE_DELAY_MS: i64 = 24 * 60 * 60 * 1000;
 
 pub(super) async fn previous_succeeded(
     tx: &DatabaseTransaction,
@@ -44,6 +45,15 @@ struct Checkpoint {
     #[serde(deserialize_with = "cursor")]
     cursor: Option<String>,
     scanned: u64,
+    #[serde(default, deserialize_with = "present_time")]
+    next_at_ms: Option<i64>,
+}
+
+// Decode the integer directly so only a missing field defaults to None.
+fn present_time<'de, D: serde::Deserializer<'de>>(
+    input: D,
+) -> std::result::Result<Option<i64>, D::Error> {
+    i64::deserialize(input).map(Some)
 }
 
 // An absent cursor must fail decoding. Only an explicit null can end a round.
@@ -71,7 +81,8 @@ fn object<T: serde::de::DeserializeOwned>(bytes: &[u8]) -> Option<T> {
 fn next_page(
     window: &SubscriptionBackfillWindow,
     files: &FileSettlement,
-) -> Option<(Through, u64)> {
+    now: i64,
+) -> Option<(Through, u64, i64)> {
     if window.after != b"trove.history.v1"
         || !files.failed.is_empty()
         // Acknowledged projection quarantines are gaps in an otherwise settled page.
@@ -87,8 +98,14 @@ fn next_page(
     if checkpoint.cursor.is_some() && checkpoint.cursor == through.cursor {
         return None;
     }
+    let next_at_ms = match (&checkpoint.cursor, checkpoint.next_at_ms) {
+        (None, None) => now.saturating_add(RECHECK_MS),
+        (Some(_), None) => now,
+        (Some(_), Some(at)) if at > 0 && at <= now.saturating_add(MAX_PAGE_DELAY_MS) => now.max(at),
+        _ => return None,
+    };
     through.cursor = checkpoint.cursor;
-    Some((through, checkpoint.scanned))
+    Some((through, checkpoint.scanned, next_at_ms))
 }
 
 pub(super) fn settle(
@@ -98,13 +115,13 @@ pub(super) fn settle(
 ) -> Result<()> {
     let completed = outcome.state == "completed";
     let page = if completed && outcome.error.is_none() {
-        next_page(window, &outcome.files)
+        next_page(window, &outcome.files, now)
     } else {
         None
     };
     let progress = window.history.as_option_mut().ok_or(Error::Schema)?;
     progress.last_finished_at_ms = now;
-    if let Some((through, scanned)) = page {
+    if let Some((through, scanned, next_at_ms)) = page {
         window.completed = through.cursor.is_none();
         window.through = pack(&through)?;
         progress.batches = progress.batches.saturating_add(1);
@@ -125,11 +142,7 @@ pub(super) fn settle(
         progress.gaps = progress
             .gaps
             .saturating_add(outcome.files.quarantined.len() as u64);
-        progress.next_at_ms = if window.completed {
-            now.saturating_add(RECHECK_MS)
-        } else {
-            now
-        };
+        progress.next_at_ms = next_at_ms;
     } else {
         progress.failures = progress.failures.saturating_add(1);
         // Commit the failed occurrence and release the command so the head can still run.
@@ -194,6 +207,16 @@ mod tests {
         }
     }
 
+    fn empty_page(checkpoint: &[u8]) -> RunOutcome {
+        let mut empty = page(checkpoint);
+        empty.published = 0;
+        empty.discovered = 0;
+        empty.skipped = 0;
+        empty.skip_counts = Default::default();
+        empty.files.fulfilled.clear();
+        empty
+    }
+
     #[test]
     fn continues_with_exact_opaque_cursor_and_since_then_rechecks_in_seven_days() {
         let mut window = window();
@@ -247,11 +270,7 @@ mod tests {
     fn empty_initial_page_ends_only_with_an_explicit_boundary() {
         let mut window = window();
         window.through = br#"{"cursor":null,"since":null}"#.to_vec();
-        let mut empty = page(br#"{"cursor":null,"scanned":0}"#);
-        empty.published = 0;
-        empty.discovered = 0;
-        empty.skipped = 0;
-        empty.skip_counts = Default::default();
+        let mut empty = empty_page(br#"{"cursor":null,"scanned":0}"#);
         settle(&mut window, &mut empty, NOW).unwrap();
         assert!(window.completed);
         assert_eq!(window.history.batches, 1);
@@ -259,10 +278,32 @@ mod tests {
     }
 
     #[test]
+    fn history_wake_bounds_are_relative_to_settlement_and_saturate_safely() {
+        for (now, at, expected) in [
+            (NOW, 1, NOW),
+            (NOW, NOW, NOW),
+            (NOW, NOW + 1, NOW + 1),
+            (NOW, NOW + 86_400_000, NOW + 86_400_000),
+            (i64::MAX - 1, i64::MAX, i64::MAX),
+        ] {
+            let mut window = window();
+            let bytes = pack(&json!({"cursor":"more","scanned":3,"next_at_ms":at})).unwrap();
+            let mut outcome = page(&bytes);
+            settle(&mut window, &mut outcome, now).unwrap();
+            assert_eq!(outcome.state, "completed");
+            assert!(!window.completed);
+            assert_eq!(window.history.next_at_ms, expected);
+        }
+    }
+
+    #[test]
     fn rejects_missing_malformed_stalled_and_unsettled_pages() {
         let mut window = window();
         let input = window.through.clone();
-        let too_long = pack(&json!({"cursor":"🚀".repeat(1025),"scanned":1})).unwrap();
+        let too_long = pack(&json!({
+            "cursor":"🚀".repeat(1024) + "a", "scanned":1, "next_at_ms":NOW + 1
+        }))
+        .unwrap();
         for invalid in [
             b"".as_slice(),
             b"\xff",
@@ -275,6 +316,20 @@ mod tests {
             br#"{"cursor":null,"scanned":18446744073709551616}"#,
             br#"{"cursor":null,"scanned":0,"extra":false}"#,
             br#"{"cursor":"more","cursor":null,"scanned":1}"#,
+            br#"{"cursor":"more","scanned":1,"next_at_ms":null}"#,
+            br#"{"cursor":"more","scanned":1,"next_at_ms":0}"#,
+            br#"{"cursor":"more","scanned":1,"next_at_ms":-1}"#,
+            br#"{"cursor":"more","scanned":1,"next_at_ms":true}"#,
+            br#"{"cursor":"more","scanned":1,"next_at_ms":"1"}"#,
+            br#"{"cursor":"more","scanned":1,"next_at_ms":1.0}"#,
+            br#"{"cursor":"more","scanned":1,"next_at_ms":9223372036854775808}"#,
+            br#"{"cursor":"more","scanned":1,"next_at_ms":1,"next_at_ms":2}"#,
+            br#"{"cursor":"more","scanned":1,"next_at_ms":1,"extra":false}"#,
+            br#"{"cursor":"prior","scanned":1,"next_at_ms":10001}"#,
+            br#"{"cursor":"","scanned":1,"next_at_ms":10001}"#,
+            br#"{"cursor":null,"scanned":1,"next_at_ms":10001}"#,
+            br#"{"scanned":1,"next_at_ms":10001}"#,
+            br#"{"cursor":"more","next_at_ms":10001}"#,
             b"[null,0]",
             &too_long,
         ] {
@@ -479,8 +534,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn history_wake_over_one_day_keeps_the_prior_cursor_and_failure_backoff() {
+        let bytes = pack(&json!({
+            "cursor":"more", "scanned":3, "next_at_ms":NOW + 86_400_001
+        }))
+        .unwrap();
+        let (state, run, saved) = stored(page(&bytes)).await;
+        assert_eq!(run.state, "failed");
+        assert_eq!(run.error, Some(ErrorCode::DataLoss.grpc_code() as i32));
+        assert_eq!(state.next_check_at_ms, Some(HEAD_DUE));
+        assert!(state.active_command_id.is_none());
+        assert_eq!(saved.through, window().through);
+        assert!(!saved.completed);
+        assert_eq!(saved.history.batches, 0);
+        assert_eq!(saved.history.scanned, 0);
+        assert_eq!(saved.history.failures, 1);
+        assert_eq!(saved.history.next_at_ms, NOW + 600_000);
+    }
+
+    #[tokio::test]
     async fn provider_hold_and_credentials_do_not_advance_a_failed_page() {
-        let mut limited = page(br#"{"cursor":null,"scanned":5}"#);
+        let mut limited = page(br#"{"cursor":"more","scanned":5,"next_at_ms":10001}"#);
         limited.state = "failed";
         limited.error = Some(ErrorCode::Unavailable);
         limited.retry_after_ms = 950_000;
@@ -593,6 +667,79 @@ mod tests {
         let next = history_at(store, &item, &caps, NOW).await.unwrap();
         assert_eq!(next.window_id, run.window_id);
         (item, caps, next)
+    }
+
+    #[tokio::test]
+    async fn history_wake_survives_restart_and_allows_an_earlier_ordinary_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", dir.path().join("db").display());
+        let platform = weft_storage::Store::open(&url).await.unwrap();
+        let store = ManagementStore::open(&platform).await.unwrap();
+        let (item, caps) = checked_head(&store, 600).await;
+        let key = request(&item).key.into_option().unwrap();
+        let before = state_in(&store.connection, &key).await.unwrap();
+        let due = before.next_check_at_ms.unwrap();
+        let wake = due + 60_000;
+        let first = history_at(&store, &item, &caps, NOW - 1).await.unwrap();
+        let cursor = "🚀".repeat(1024);
+        let bytes = pack(&json!({"cursor":cursor,"scanned":0,"next_at_ms":wake})).unwrap();
+        store
+            .finish_subscription(Some(&item), &first, empty_page(&bytes), NOW)
+            .await
+            .unwrap();
+        drop(store);
+        platform.close().await.unwrap();
+
+        let platform = weft_storage::Store::open(&url).await.unwrap();
+        let store = ManagementStore::open(&platform).await.unwrap();
+        let state = state_in(&store.connection, &key).await.unwrap();
+        assert!(state.active_command_id.is_none());
+        assert_eq!(state.next_check_at_ms, Some(due));
+        assert_eq!(state.checkpoint_bytes, b"head");
+        let saved = windows(&state).unwrap().remove(0);
+        assert!(!saved.completed);
+        assert_eq!(saved.history.batches, 1);
+        assert_eq!(saved.history.scanned, 0);
+        assert_eq!(saved.history.next_at_ms, wake);
+        assert_eq!(
+            object::<Through>(&saved.through).unwrap().cursor,
+            Some(cursor)
+        );
+        assert!(history_at(&store, &item, &caps, due - 1).await.is_none());
+        let head = store
+            .admit_subscription("space", &item, "fixture", None, None, due)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(head.window_id.is_none());
+        store
+            .finish_subscription(Some(&item), &head, page(b"new-head"), due + 1)
+            .await
+            .unwrap();
+        assert!(history_at(&store, &item, &caps, wake - 1).await.is_none());
+        let next = history_at(&store, &item, &caps, wake).await.unwrap();
+        assert_eq!(next.window_id, first.window_id);
+        assert_eq!(next.previous_checkpoint, b"new-head");
+        let binding = store.binding(&next.command_id).await.unwrap();
+        assert_eq!(
+            binding.request.incremental,
+            Some(IncrementalDiscovery::Backfill {
+                after: saved.after,
+                through: saved.through,
+            })
+        );
+        let last = page(br#"{"cursor":null,"scanned":3}"#);
+        store
+            .finish_subscription(Some(&item), &next, last, wake + 1)
+            .await
+            .unwrap();
+        let state = state_in(&store.connection, &key).await.unwrap();
+        assert_eq!(state.checkpoint_bytes, b"new-head");
+        let finished = windows(&state).unwrap().remove(0);
+        assert!(finished.completed);
+        assert_eq!(finished.history.next_at_ms, wake + 1 + 604_800_000);
+        drop(store);
+        platform.close().await.unwrap();
     }
 
     #[tokio::test]
