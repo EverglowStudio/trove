@@ -168,10 +168,11 @@ async fn overlap(h: &Harness, clock: &AtomicI64, order: First) {
         clock.store(at, Ordering::SeqCst);
         h.management.wake_subscription_scheduler();
         timeout(LIMIT, async {
-            while scans.recv().await.unwrap() != (at, false) {}
+            // A completed scratch probe can itself wake the next due scan.
+            while scans.recv().await.unwrap().0 != at {}
         })
         .await
-        .expect("history scan did not finish");
+        .unwrap_or_else(|_| panic!("history scan did not finish at offset {}", at - START));
     };
     let a = if let Some(archive) = archive {
         archive
