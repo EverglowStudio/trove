@@ -624,14 +624,36 @@ async fn execute(
                     transfer,
                     control.per_provider,
                 );
+                let demand = if binding
+                    .request
+                    .expected_root
+                    .as_ref()
+                    .is_some_and(|r| !r.directory)
+                {
+                    bytes.into()
+                } else {
+                    scratch.subscription_demand(
+                        bytes,
+                        binding.request.max_file_bytes,
+                        &registry.host,
+                        &binding.request.space.workspace_id,
+                        &binding.request.plugin_id,
+                        prepared.subscription_account(),
+                    )?
+                };
                 // Consume the scheduler's reservation once. Capacity retries and
                 // provider restarts acquire against their own transfer state.
                 let acquired = match reserved.take() {
-                    Some(guard) if guard.bytes() == bytes => Ok(guard),
+                    Some(guard) if guard.matches(&demand) => Ok(guard),
                     Some(_) => return Err(Error::Conflict),
                     None => {
                         scratch
-                            .acquire(bytes, &control.cancel, &control.pause, &control.shutdown)
+                            .acquire_demand(
+                                demand,
+                                &control.cancel,
+                                &control.pause,
+                                &control.shutdown,
+                            )
                             .await
                     }
                 };

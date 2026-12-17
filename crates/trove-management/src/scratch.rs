@@ -208,8 +208,41 @@ pub enum ScratchWaitError {
     Worker(tokio::task::JoinError),
 }
 
+// Local subscriptions are bounded by one host file pool even across version
+// and executor changes. Match the live pool itself, not a capacity value.
+#[derive(Clone)]
+struct FilePool {
+    channel: tokio::sync::watch::Receiver<weft_plugin_host::FileSlotStatus>,
+    scope: String,
+    per_file: u64,
+    limit: u64,
+}
+
+impl PartialEq for FilePool {
+    fn eq(&self, other: &Self) -> bool {
+        self.channel.same_channel(&other.channel)
+            && self.scope == other.scope
+            && self.per_file == other.per_file
+            && self.limit == other.limit
+    }
+}
+
+#[derive(Clone, PartialEq)]
+pub(crate) struct ScratchDemand {
+    bytes: u64,
+    pool: Option<FilePool>,
+}
+
+impl From<u64> for ScratchDemand {
+    fn from(bytes: u64) -> Self {
+        Self { bytes, pool: None }
+    }
+}
+
 #[derive(Default)]
 struct State {
+    // Uncapped totals retain partial replays when the larger guard leaves first.
+    pools: Vec<(FilePool, u64)>,
     reserved_bytes: u64,
     active_reservations: usize,
     waiting_acquires: usize,
@@ -322,6 +355,34 @@ impl ScratchAdmission {
             .min(self.policy.max_shared_usage_bytes)
     }
 
+    pub(crate) fn subscription_demand(
+        &self,
+        bytes: u64,
+        max_file_bytes: u64,
+        host: &weft_plugin_host::Host,
+        workspace: &str,
+        provider: &str,
+        account: Option<&str>,
+    ) -> crate::Result<ScratchDemand> {
+        let Some(account) = account else {
+            return Ok(bytes.into());
+        };
+        let limit =
+            self.reservation_for_directory(max_file_bytes, host.capacity().per_provider(), None);
+        if bytes > limit {
+            return Ok(bytes.into());
+        }
+        Ok(ScratchDemand {
+            bytes,
+            pool: Some(FilePool {
+                channel: host.file_slot_status(),
+                scope: crate::store::records::provider_hold_key(workspace, provider, account)?,
+                per_file: self.reservation_for_target(max_file_bytes),
+                limit,
+            }),
+        })
+    }
+
     /// Current sum of active host-tracked uncommitted scratch reservations.
     pub fn reserved_bytes(&self) -> u64 {
         self.state.lock().expect("scratch admission").reserved_bytes
@@ -352,37 +413,31 @@ impl ScratchAdmission {
         self: &Arc<Self>,
         requested_bytes: u64,
     ) -> Result<Option<ScratchReservation>, ScratchWaitError> {
-        self.try_acquire_with_tokens(requested_bytes, Priority::Normal, None, None, None)
+        self.try_acquire_with_tokens(requested_bytes.into(), Priority::Normal, None, None, None)
     }
 
     pub(crate) fn try_acquire_history(
         self: &Arc<Self>,
-        requested_bytes: u64,
+        demand: impl Into<ScratchDemand>,
         shutdown: &CancellationToken,
     ) -> Result<Option<ScratchReservation>, ScratchWaitError> {
-        self.try_acquire_with_tokens(
-            requested_bytes,
-            Priority::History,
-            None,
-            None,
-            Some(shutdown),
-        )
+        self.try_acquire_with_tokens(demand.into(), Priority::History, None, None, Some(shutdown))
     }
 
     fn try_acquire_with_tokens(
         self: &Arc<Self>,
-        requested_bytes: u64,
+        demand: ScratchDemand,
         priority: Priority,
         cancel: Option<&CancellationToken>,
         pause: Option<&CancellationToken>,
         shutdown: Option<&CancellationToken>,
     ) -> Result<Option<ScratchReservation>, ScratchWaitError> {
+        let requested_bytes = demand.bytes;
         check_wait_tokens(cancel, pause, shutdown)?;
         if requested_bytes == 0 {
             return Ok(Some(ScratchReservation {
                 admission: Arc::clone(self),
-                bytes: 0,
-                counted: false,
+                demand,
             }));
         }
         if requested_bytes > self.policy.max_shared_usage_bytes {
@@ -410,19 +465,40 @@ impl ScratchAdmission {
                 // never combine a stale disk sample with post-release reservations.
                 continue;
             }
-            if !self.admits_locked(space, state.reserved_bytes, requested_bytes) {
+            let mut extra = requested_bytes;
+            let mut total = 0;
+            if let Some(pool) = &demand.pool {
+                let prior = state
+                    .pools
+                    .iter()
+                    .find(|(p, _)| p == pool)
+                    .map_or(0, |(_, n)| *n);
+                total = prior
+                    .checked_add(requested_bytes)
+                    .ok_or(ScratchWaitError::ExceedsBudget)?;
+                extra = total.min(pool.limit) - prior.min(pool.limit);
+            }
+            // Even when no additional slots are needed, require a fresh,
+            // complete sample and enforce both volume limits.
+            if !self.admits_locked(space, state.reserved_bytes, extra) {
                 return Ok(None);
             }
             state.reserved_bytes = state
                 .reserved_bytes
-                .checked_add(requested_bytes)
+                .checked_add(extra)
                 .ok_or(ScratchWaitError::ExceedsBudget)?;
+            if let Some(pool) = &demand.pool {
+                if let Some((_, n)) = state.pools.iter_mut().find(|(p, _)| p == pool) {
+                    *n = total;
+                } else {
+                    state.pools.push((pool.clone(), total));
+                }
+            }
             state.active_reservations += 1;
             state.generation = state.generation.wrapping_add(1);
             return Ok(Some(ScratchReservation {
                 admission: Arc::clone(self),
-                bytes: requested_bytes,
-                counted: true,
+                demand,
             }));
         }
         Ok(None)
@@ -439,12 +515,23 @@ impl ScratchAdmission {
         pause: &CancellationToken,
         shutdown: &CancellationToken,
     ) -> Result<ScratchReservation, ScratchWaitError> {
+        self.acquire_demand(requested_bytes.into(), cancel, pause, shutdown)
+            .await
+    }
+
+    pub(crate) async fn acquire_demand(
+        self: &Arc<Self>,
+        demand: ScratchDemand,
+        cancel: &CancellationToken,
+        pause: &CancellationToken,
+        shutdown: &CancellationToken,
+    ) -> Result<ScratchReservation, ScratchWaitError> {
+        let requested_bytes = demand.bytes;
         check_wait_tokens(Some(cancel), Some(pause), Some(shutdown))?;
         if requested_bytes == 0 {
             return Ok(ScratchReservation {
                 admission: Arc::clone(self),
-                bytes: 0,
-                counted: false,
+                demand,
             });
         }
         if requested_bytes > self.policy.max_shared_usage_bytes {
@@ -463,9 +550,10 @@ impl ScratchAdmission {
             let cancel_c = cancel.clone();
             let pause_c = pause.clone();
             let shutdown_c = shutdown.clone();
+            let demand = demand.clone();
             let probe_task = tokio::task::spawn_blocking(move || {
                 this.try_acquire_with_tokens(
-                    requested_bytes,
+                    demand,
                     Priority::Normal,
                     Some(&cancel_c),
                     Some(&pause_c),
@@ -533,10 +621,26 @@ impl ScratchAdmission {
         headroom_ok && shared_usage_ok
     }
 
-    fn release(&self, bytes: u64) {
+    fn release(&self, demand: &ScratchDemand) {
         {
             let mut state = self.state.lock().expect("scratch admission");
-            state.reserved_bytes = state.reserved_bytes.saturating_sub(bytes);
+            let mut released = demand.bytes;
+            if let Some(pool) = &demand.pool {
+                let i = state
+                    .pools
+                    .iter()
+                    .position(|(p, _)| p == pool)
+                    .expect("reserved pool");
+                let before = state.pools[i].1;
+                let after = before - demand.bytes;
+                released = before.min(pool.limit) - after.min(pool.limit);
+                if after == 0 {
+                    state.pools.swap_remove(i);
+                } else {
+                    state.pools[i].1 = after;
+                }
+            }
+            state.reserved_bytes -= released;
             state.active_reservations = state.active_reservations.saturating_sub(1);
             state.generation = state.generation.wrapping_add(1);
         }
@@ -565,20 +669,23 @@ fn check_wait_tokens(
 /// the uncommitted scratch bytes and immediately wakes waiting jobs.
 pub struct ScratchReservation {
     admission: Arc<ScratchAdmission>,
-    bytes: u64,
-    counted: bool,
+    demand: ScratchDemand,
 }
 
 impl ScratchReservation {
     pub fn bytes(&self) -> u64 {
-        self.bytes
+        self.demand.bytes
+    }
+
+    pub(crate) fn matches(&self, demand: &ScratchDemand) -> bool {
+        &self.demand == demand
     }
 }
 
 impl Drop for ScratchReservation {
     fn drop(&mut self) {
-        if self.counted {
-            self.admission.release(self.bytes);
+        if self.bytes() != 0 {
+            self.admission.release(&self.demand);
         }
     }
 }

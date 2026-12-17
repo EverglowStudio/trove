@@ -30,6 +30,10 @@ struct State {
 }
 
 impl Preparation {
+    pub(super) fn subscription_account(&self) -> Option<&str> {
+        self.calls.as_ref().and(self.request.account_id.as_deref())
+    }
+
     pub(crate) fn new(
         store: ManagementStore,
         routes: Option<Arc<RouteRuntime>>,

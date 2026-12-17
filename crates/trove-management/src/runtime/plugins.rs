@@ -318,7 +318,7 @@ type ExecutorLoader = Arc<dyn Fn(&str) -> Result<PathBuf> + Send + Sync>;
 pub(crate) struct PluginRegistry {
     executor: Option<(String, ExecutorLoader)>,
     pub(crate) plugins: RegisteredPlugins,
-    host: Arc<Host>,
+    pub(super) host: Arc<Host>,
     observer: Arc<dyn PluginObserver>,
     logging: Arc<Logging>,
     diagnostics: crate::error::ProviderDiagnostics,

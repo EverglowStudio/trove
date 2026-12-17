@@ -336,7 +336,7 @@ pub(super) struct Request {
     pub provider: String,
     pub artifact: String,
     pub executor: String,
-    pub bytes: u64,
+    pub demand: crate::scratch::ScratchDemand,
 }
 
 pub(super) type Reserved = (Request, ScratchReservation);
@@ -374,9 +374,9 @@ impl Probes {
     ) {
         self.providers.insert(request.provider.clone());
         self.tasks.push(async move {
-            let bytes = request.bytes;
+            let demand = request.demand.clone();
             let result = tokio::task::spawn_blocking(move || {
-                admission.try_acquire_history(bytes, &stop)
+                admission.try_acquire_history(demand, &stop)
             }).await;
             let guard = match result {
                 Ok(Ok(guard)) => guard,
@@ -609,7 +609,7 @@ mod tests {
                 artifact: "artifact".into(),
                 revision: 1,
                 executor: "local".into(),
-                bytes: 1,
+                demand: 1.into(),
             },
             admission.clone(),
             CancellationToken::new(),

@@ -1182,12 +1182,16 @@ impl Management {
                             provider: manifest.plugin_id.clone(),
                             artifact: manifest.artifact.clone(),
                             executor,
-                            bytes: admission.reservation_for_directory(
-                                storage::MAX_FILE_BYTES, self.host.capacity().per_provider(), None,
-                            ),
+                            demand: admission.subscription_demand(
+                                admission.reservation_for_directory(
+                                    storage::MAX_FILE_BYTES, self.host.capacity().per_provider(), None,
+                                ),
+                                storage::MAX_FILE_BYTES, &self.host, workspace, &manifest.plugin_id,
+                                item.subscription.config.account_ref.as_deref(),
+                            )?,
                         };
                         if let Some((original, guard)) = reservation {
-                            if original != request || guard.bytes() != request.bytes
+                            if original != request || !guard.matches(&request.demand)
                                 || self.ordinary_due(
                                     library, workspace, id, item.subscription.config.account_ref.as_deref(),
                                     kind == RunKind::History,
