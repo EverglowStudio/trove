@@ -787,3 +787,88 @@ test("mainEntity references resolve across separate JSON-LD scripts", () => {
     canonical_url: "https://film.example/watch/7"
   });
 });
+
+test("sub-frame webRequest responses never overwrite or conflict with top-level documentId", () => {
+  const sniffer = new MediaSniffer({
+    action: { setBadgeText() {}, setBadgeBackgroundColor() {} }
+  }, { minImageDimension: 0, persistDebounceMs: 0 });
+
+  // Tab begins loading without a known top-level documentId yet.
+  sniffer.onHeadersReceived({
+    tabId: 51,
+    frameId: 7,
+    type: "sub_frame",
+    documentId: "iframe-doc-1",
+    url: "https://embed.example/frame",
+    statusCode: 200,
+    responseHeaders: [{ name: "content-type", value: "text/html" }]
+  });
+  assert.equal(sniffer.getTabRouteState(51).documentId, null);
+
+  // Top-level passive observation establishes the real top-frame documentId.
+  const recorded = sniffer.recordObservation(51, "demo-site", {
+    schema_version: 1,
+    work_id: "demo:1",
+    title: "Top Frame Work",
+    assets: [{ asset_id: "demo:1:img:0", kind: "image", url: "https://cdn.example/photo.jpg", order_index: 0 }]
+  }, { url: "https://demo.example/post/1", documentId: "top-doc-1" });
+  assert.equal(recorded, true);
+  assert.equal(sniffer.getTabRouteState(51).documentId, "top-doc-1");
+
+  // A subsequent sub-frame media response with its own documentId is still captured
+  // under the top-level documentId without dropping the top-frame observation.
+  sniffer.onHeadersReceived({
+    tabId: 51,
+    frameId: 7,
+    parentFrameId: 0,
+    parentDocumentId: "top-doc-1",
+    documentLifecycle: "active",
+    type: "media",
+    documentId: "iframe-doc-1",
+    url: "https://cdn.example/embedded.mp4",
+    statusCode: 200,
+    responseHeaders: [{ name: "content-type", value: "video/mp4" }]
+  });
+  assert.equal(sniffer.getTabRouteState(51).documentId, "top-doc-1");
+  assert.equal(sniffer.getObservations(51, { url: "https://demo.example/post/1", documentId: "top-doc-1" }).length, 1);
+  assert.equal(sniffer.getMedia(51, 0, { url: "https://demo.example/post/1", documentId: "top-doc-1" }).length, 1);
+
+  // Late sub-frame response from a previous top-level document (mismatched parentDocumentId)
+  // and non-active lifecycles (pending_deletion / prerender) MUST be dropped.
+  for (const staleSubFrame of [
+    {
+      tabId: 51, frameId: 7, parentFrameId: 0, parentDocumentId: "stale-top-doc-0",
+      documentLifecycle: "active", type: "media", documentId: "old-iframe-doc",
+      url: "https://cdn.example/old-iframe.mp4", statusCode: 200,
+      responseHeaders: [{ name: "content-type", value: "video/mp4" }]
+    },
+    {
+      tabId: 51, frameId: 8, parentFrameId: 0, parentDocumentId: "top-doc-1",
+      documentLifecycle: "pending_deletion", type: "media", documentId: "dying-iframe-doc",
+      url: "https://cdn.example/dying.mp4", statusCode: 200,
+      responseHeaders: [{ name: "content-type", value: "video/mp4" }]
+    },
+    {
+      tabId: 51, frameId: 0, documentLifecycle: "prerender", type: "media",
+      documentId: "prerender-doc", url: "https://cdn.example/prerender.mp4",
+      statusCode: 200, responseHeaders: [{ name: "content-type", value: "video/mp4" }]
+    }
+  ]) {
+    sniffer.onHeadersReceived(staleSubFrame);
+  }
+
+  // Stale top-frame responses from an older document are still dropped.
+  sniffer.onHeadersReceived({
+    tabId: 51,
+    frameId: 0,
+    type: "media",
+    documentId: "stale-top-doc-0",
+    url: "https://cdn.example/stale.mp4",
+    statusCode: 200,
+    responseHeaders: [{ name: "content-type", value: "video/mp4" }]
+  });
+  assert.deepEqual(
+    sniffer.getMedia(51, 0, { url: "https://demo.example/post/1", documentId: "top-doc-1" }).map((m) => m.url),
+    ["https://cdn.example/embedded.mp4"]
+  );
+});

@@ -56,6 +56,25 @@ test("background rejects content scripts on privileged bridge/sniff messages whi
     }
   }, contentSender);
   assert.equal(obsRes.handled, true);
+  assert.equal(
+    pushedToUi.filter((m) => m.type === "tab_observations_updated" && m.tabId === 9).length,
+    1,
+    "new passive_observation notifies open UI pages once for live upgrade"
+  );
+  // Exact duplicate passive_observation MUST NOT re-broadcast tab_observations_updated (avoids rescan loop).
+  await dispatchMessage({
+    type: "passive_observation",
+    messageType: "sec_obs_v1",
+    payload: {
+      work_id: "w-99",
+      assets: [{ asset_id: "a1", url: "https://cdn.sec-alpha.example/1.jpg", kind: "image" }]
+    }
+  }, contentSender);
+  assert.equal(
+    pushedToUi.filter((m) => m.type === "tab_observations_updated" && m.tabId === 9).length,
+    1,
+    "duplicate passive_observation must not re-fire tab_observations_updated"
+  );
 
   // 4) Trusted extension page CAN read tab_sniff_state and sees ONLY sanitized fields.
   const popupSender = { id: extId, url: `chrome-extension://${extId}/popup.html` };

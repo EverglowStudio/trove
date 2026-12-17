@@ -342,6 +342,7 @@ export class MediaSniffer {
   #tabDocs = new Map();
   #tabTouchedAt = new Map();
   #tabRouteGen = new Map();
+  #tabObsRev = new Map();
   #removedBeforeHydration = new Set();
   #navigatedBeforeHydration = new Set();
   #minImageDimension = DEFAULT_MIN_IMAGE_DIMENSION;
@@ -386,6 +387,16 @@ export class MediaSniffer {
       url: doc?.url ?? null,
       documentId: doc?.documentId ?? null
     };
+  }
+
+  getObservationRevision(tabId) {
+    return this.#tabObsRev.get(tabId) ?? 0;
+  }
+
+  #bumpTabObsRev(tabId) {
+    const next = (this.#tabObsRev.get(tabId) ?? 0) + 1;
+    this.#tabObsRev.set(tabId, next);
+    return next;
   }
 
   #bumpTabRouteGen(tabId) {
@@ -486,6 +497,7 @@ export class MediaSniffer {
     const existingObs = this.#observations.get(tabId);
     if (existingObs) {
       const keptObs = nextUrl ? existingObs.filter((entry) => entry.pageUrl === nextUrl) : [];
+      if (keptObs.length !== existingObs.length) this.#bumpTabObsRev(tabId);
       if (keptObs.length) this.#observations.set(tabId, keptObs);
       else this.#observations.delete(tabId);
     }
@@ -696,9 +708,15 @@ export class MediaSniffer {
 
   onHeadersReceived(details) {
     if (!details || !Number.isSafeInteger(details.tabId) || details.tabId < 0) return;
+    if (typeof details.documentLifecycle === "string" && details.documentLifecycle !== "active") return;
     if (details.statusCode && (details.statusCode < 200 || details.statusCode >= 300)) return;
     const docState = this.#tabDocs.get(details.tabId);
     const reqDocId = typeof details.documentId === "string" ? details.documentId : null;
+    const isTopFrame = details.frameId === undefined || details.frameId === 0;
+    const topDocId = isTopFrame
+      ? reqDocId
+      : (details.parentFrameId === 0 && typeof details.parentDocumentId === "string"
+        ? details.parentDocumentId : null);
     if (details.type === "main_frame") {
       this.#markNavigated(details.tabId);
       this.clearTab(details.tabId);
@@ -708,18 +726,22 @@ export class MediaSniffer {
       });
       return;
     }
-    // Drop late responses belonging to a superseded document on this tab.
-    if (docState?.documentId && reqDocId && docState.documentId !== reqDocId) {
+    // Drop late responses belonging to a superseded top-level document on this tab.
+    // Sub-frames carry their own documentId; correlate via top-level parentDocumentId
+    // when available and never overwrite docState.documentId with a sub-frame documentId.
+    if (docState?.documentId && topDocId && docState.documentId !== topDocId) {
       return;
     }
-    if (!docState && reqDocId) {
-      this.#tabDocs.set(details.tabId, { url: null, documentId: reqDocId });
-    } else if (docState && !docState.documentId && reqDocId) {
-      docState.documentId = reqDocId;
+    if (topDocId) {
+      if (!docState) {
+        this.#tabDocs.set(details.tabId, { url: null, documentId: topDocId });
+      } else if (!docState.documentId) {
+        docState.documentId = topDocId;
+      }
     }
     const item = classifyMediaFromHeaders(details.url, details.responseHeaders, details.type);
     if (!item) return;
-    item.documentId = reqDocId ?? docState?.documentId ?? null;
+    item.documentId = topDocId ?? docState?.documentId ?? null;
     item.pageUrl = docState?.url ?? null;
     let list = this.#tabs.get(details.tabId);
     if (!list) {
@@ -780,6 +802,7 @@ export class MediaSniffer {
         pageUrl: effectivePageUrl,
         observedAtMs: Date.now()
       });
+      this.#bumpTabObsRev(tabId);
     }
     // Enforce both per-tab count cap and strict per-tab 512 KiB byte cap.
     let totalBytes = ring.reduce((sum, entry) => sum + entry.byteSize, 0);
@@ -840,11 +863,13 @@ export class MediaSniffer {
 
   clearTab(tabId) {
     this.#imported.delete(tabId);
-    const hadData = this.#tabs.has(tabId) || this.#observations.has(tabId);
+    const hadObs = this.#observations.has(tabId);
+    const hadData = this.#tabs.has(tabId) || hadObs;
     this.#tabs.delete(tabId);
     this.#observations.delete(tabId);
     this.#tabDocs.delete(tabId);
     this.#tabTouchedAt.delete(tabId);
+    if (hadObs) this.#bumpTabObsRev(tabId);
     updateTabBadge(this.#api, tabId, 0, "neutral");
     if (hadData) this.#schedulePersist();
   }

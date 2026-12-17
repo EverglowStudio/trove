@@ -246,6 +246,10 @@ export function initUnifiedUi({
   let currentWindowId = null;
   let scannedContext = null;
   let scanGeneration = 0;
+  let scanInFlight = false;
+  let rescanAfterObservation = false;
+  let obsRescansForRoute = 0;
+  let lastObsRescanRoute = null;
   let bridgeConnected = false;
   let nodeQueryFailed = false;
   let bridgeState = { host_connected: false, nodes: [], preferences: {}, jobs: [] };
@@ -2735,6 +2739,10 @@ export function initUnifiedUi({
 
   function invalidateScanState() {
     scanGeneration += 1;
+    scanInFlight = false;
+    rescanAfterObservation = false;
+    obsRescansForRoute = 0;
+    lastObsRescanRoute = null;
     deepSearching = false;
     scannedContext = null;
     currentDescriptor = null;
@@ -2880,8 +2888,27 @@ export function initUnifiedUi({
     });
   }
 
+  function needsObservationUpgrade() {
+    if (!currentTab?.url || !/^https?:/.test(currentTab.url)) return false;
+    return Boolean(currentDescriptor?.refreshHint) || currentItems.length === 0;
+  }
+
+  function triggerObservationRescan() {
+    if (!currentTab?.id || submitting || deepSearching || !needsObservationUpgrade()) return;
+    const routeKey = `${currentTab.id}|${currentTab.url ?? ""}`;
+    if (lastObsRescanRoute !== routeKey) {
+      lastObsRescanRoute = routeKey;
+      obsRescansForRoute = 0;
+    }
+    if (obsRescansForRoute >= 3) return;
+    obsRescansForRoute += 1;
+    void scanCurrentPage();
+  }
+
   async function scanCurrentPage() {
     const generation = ++scanGeneration;
+    scanInFlight = true;
+    rescanAfterObservation = false;
     try {
       const [tab] = await api.tabs.query({ active: true, currentWindow: true });
       if (generation !== scanGeneration) return;
@@ -3059,7 +3086,15 @@ export function initUnifiedUi({
       renderCaptureList();
       autoProbeVisibleHlsItems(6);
     } catch {
-      renderCaptureList();
+      if (generation === scanGeneration) renderCaptureList();
+    } finally {
+      if (generation === scanGeneration) {
+        scanInFlight = false;
+        if (rescanAfterObservation) {
+          rescanAfterObservation = false;
+          triggerObservationRescan();
+        }
+      }
     }
   }
 
@@ -3196,7 +3231,11 @@ export function initUnifiedUi({
 
   el("ui-deep-search")?.addEventListener("click", async () => { await runDeepSearch(); });
 
-  el("ui-rescan-page")?.addEventListener("click", () => { void scanCurrentPage(); });
+  el("ui-rescan-page")?.addEventListener("click", () => {
+    obsRescansForRoute = 0;
+    lastObsRescanRoute = null;
+    void scanCurrentPage();
+  });
 
   el("ui-toggle-all")?.addEventListener("click", () => {
     const selectable = selectableItems();
@@ -3521,6 +3560,15 @@ export function initUnifiedUi({
       if (Array.isArray(message.capture_batches)) captureBatches = message.capture_batches;
       if (Array.isArray(message.relay_imports)) relayImports = message.relay_imports;
       applyBridgePush(message.connected, message.state, message.unconfirmed);
+      return;
+    }
+    if (message?.type === "tab_observations_updated"
+        && message.tabId === currentTab?.id && !submitting && !deepSearching) {
+      if (scanInFlight) {
+        rescanAfterObservation = true;
+      } else {
+        triggerObservationRescan();
+      }
     }
   };
   const onTabActivated = (activeInfo) => {

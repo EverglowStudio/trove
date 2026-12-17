@@ -3130,3 +3130,126 @@ test("only a confirmed failed one-click publication offers a single scoped retry
   assert.equal(reopened.retry(), undefined);
   assert.equal(reopened.section.findAll((b) => b.dataset.relayReconcileReqId === target).length, 1);
 });
+
+test("unified popup auto-rescans when tab_observations_updated upgrades fallback state, and skips once complete", async (t) => {
+  resetSiteAdapters();
+  t.after(() => resetSiteAdapters());
+
+  const pageUrl = "https://obs-upgrade.example/post/42";
+  registerSiteAdapter({
+    id: "obs-upgrade",
+    provider: "trove.obs-upgrade",
+    matchesUrl: (u) => u.hostname === "obs-upgrade.example",
+    passiveObserver: { id: "obs-upgrade", matches: ["https://obs-upgrade.example/*"], messageType: "obs_upgrade_v1" },
+    extractCapture({ observedSnapshots }) {
+      const snap = observedSnapshots.find((s) => s?.work_id === "obs:post:42");
+      if (snap) {
+        return {
+          provider: "obs-upgrade",
+          viewKind: "work_detail",
+          routeModeLabel: "API 零请求观测",
+          refreshHint: null,
+          workExternalId: "obs:post:42",
+          pageMetadata: { title: snap.title },
+          observedSnapshot: snap,
+          items: snap.assets.map((a) => ({
+            id: a.asset_id,
+            sourceKey: a.asset_id,
+            url: a.url,
+            displayName: a.display_name,
+            kind: a.kind,
+            sourceKind: "api_spec"
+          }))
+        };
+      }
+      return {
+        provider: "obs-upgrade",
+        viewKind: "work_detail",
+        routeModeLabel: "媒体嗅探",
+        refreshHint: "刷新当前页可获取完整元数据",
+        workExternalId: "obs:post:42",
+        pageMetadata: { title: "Fallback" },
+        observedSnapshot: null,
+        items: [{
+          id: "fallback-1",
+          sourceKey: "fallback-1",
+          url: "https://cdn.obs-upgrade.example/thumb.jpg",
+          displayName: "thumb.jpg",
+          kind: "image",
+          sourceKind: "dom"
+        }]
+      };
+    }
+  });
+
+  let observations = [];
+  let sniffReads = 0;
+  const runtimeListeners = [];
+  const state = sampleBridgeState();
+  const { doc, elements } = await createDomFromPopupHtml();
+  const api = {
+    tabs: { query: async () => [{ id: 77, windowId: 1, url: pageUrl }] },
+    scripting: {
+      executeScript: async () => [{ documentId: "doc-obs-77", result: { url: pageUrl, items: [], page_metadata: {} } }]
+    },
+    runtime: {
+      onMessage: {
+        addListener(fn) { runtimeListeners.push(fn); },
+        removeListener(fn) {
+          const idx = runtimeListeners.indexOf(fn);
+          if (idx >= 0) runtimeListeners.splice(idx, 1);
+        }
+      },
+      async sendMessage(message) {
+        if (message.type === "bridge_snapshot") return { connected: true, state, unconfirmed: [] };
+        if (message.type === "query_tab_observations") return { ok: true, recorded: observations.length };
+        if (message.type === "tab_sniff_state") {
+          sniffReads += 1;
+          return { media: [], observations };
+        }
+        if (message.type === "tab_badge_update") return { ok: true };
+        if (message.action?.kind === "get_bridge_state") return { result: { type: "bridge_state", state } };
+        return {};
+      }
+    }
+  };
+
+  const ui = initUnifiedUi({ doc, api, win: { location: { search: "" } } });
+  await ui.ready;
+  assert.equal(sniffReads, 1);
+  assert.equal(elements.get("ui-route-badge").textContent, "媒体嗅探");
+  assert.equal(elements.get("capture-refresh-hint").hidden, false);
+
+  // Push for another tab is ignored.
+  runtimeListeners[0]({ type: "tab_observations_updated", tabId: 999 });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(sniffReads, 1);
+
+  // Passive observation arrives for current tab -> popup upgrades live with zero manual refresh!
+  observations = [{
+    adapterId: "obs-upgrade",
+    snapshot: {
+      schema_version: 1,
+      work_id: "obs:post:42",
+      title: "Observed Original",
+      assets: [{
+        asset_id: "obs:post:42:img:1",
+        url: "https://cdn.obs-upgrade.example/orig.jpg",
+        kind: "image",
+        display_name: "orig.jpg",
+        order_index: 0
+      }]
+    }
+  }];
+  runtimeListeners[0]({ type: "tab_observations_updated", tabId: 77 });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  assert.equal(sniffReads, 2);
+  assert.equal(elements.get("ui-route-badge").textContent, "API 零请求观测");
+  assert.equal(elements.get("capture-refresh-hint").hidden, true);
+
+  // Once upgraded (refreshHint === null and items present), further pushes do NOT rescan or reset selection.
+  runtimeListeners[0]({ type: "tab_observations_updated", tabId: 77 });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(sniffReads, 2);
+});

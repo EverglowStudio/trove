@@ -149,6 +149,17 @@ function broadcastBridgeState() {
   } catch { /* No popup or SidePanel currently listening. */ }
 }
 
+function notifyTabObservationsUpdated(tabId) {
+  if (!Number.isSafeInteger(tabId) || tabId < 0) return;
+  if (typeof chrome?.runtime?.sendMessage !== "function") return;
+  try {
+    void Promise.resolve(chrome.runtime.sendMessage({
+      type: "tab_observations_updated",
+      tabId
+    })).catch(() => {});
+  } catch { /* No popup or SidePanel currently listening. */ }
+}
+
 function persistUnconfirmedOps() {
   if (typeof chrome?.storage?.session?.set !== "function") return;
   try {
@@ -783,10 +794,13 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
         ? adapter.passiveObserver.normalizeObservation(message.payload, sender.tab.url)
         : message.payload;
       if (normalized) {
-        sniffer.recordObservation(sender.tab.id, adapter.id, normalized, {
+        const prevObsRev = sniffer.getObservationRevision(sender.tab.id);
+        if (sniffer.recordObservation(sender.tab.id, adapter.id, normalized, {
           documentId: sender.documentId,
           url: sender.tab.url
-        });
+        }) && sniffer.getObservationRevision(sender.tab.id) !== prevObsRev) {
+          notifyTabObservationsUpdated(sender.tab.id);
+        }
       }
     }
     respond({ ok: true });
