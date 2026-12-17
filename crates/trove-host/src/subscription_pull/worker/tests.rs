@@ -338,3 +338,62 @@ async fn skipped_descriptions_release_the_exact_lease_before_advancing() {
     stop.cancel();
     task.await.unwrap().unwrap();
 }
+
+#[test]
+fn pull_retry_after_is_job_scoped_bounded_and_redacted() {
+    for mut rpc in [
+        ConnectError::unavailable("private provider message"),
+        ConnectError::deadline_exceeded("private provider message"),
+    ] {
+        let retry = PullRetry::default();
+        assert!(retry.failure(rpc.code, Some(9)).is_none());
+        rpc.response_headers_mut()
+            .append("retry-after", "60".parse().unwrap());
+        rpc.trailers_mut()
+            .append("retry-after", "999999".parse().unwrap());
+        rpc.trailers_mut()
+            .append("x-private", "private".parse().unwrap());
+        retry.failed(&rpc);
+        let code = rpc.code;
+        let FileError::Job(redacted) = FileError::provider(rpc.into()) else {
+            panic!("provider wait cannot consume a file retry");
+        };
+        assert!(retry.admit().is_err());
+        assert_eq!(redacted.code, code);
+        let update = retry.failure(redacted.code, Some(9)).unwrap();
+        let wire = encode(&update).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&wire).unwrap(),
+            serde_json::json!({"RetryAfter":{
+                "wait_ms":86_400_000, "code":code.grpc_code(), "credential_revision":null
+            }})
+        );
+        assert!(matches!(
+            decode::<PullUpdate>(&wire).unwrap(),
+            PullUpdate::RetryAfter {
+                wait_ms: 86_400_000,
+                ..
+            }
+        ));
+    }
+    let mut ordinary = ConnectError::unavailable("retry-after: 3600");
+    ordinary
+        .trailers_mut()
+        .insert("retry-after", "0".parse().unwrap());
+    let retry = PullRetry::default();
+    retry.failed(&ordinary);
+    assert!(retry.failure(ordinary.code, None).is_none());
+    let mut transport = ConnectError::unavailable_from_transport(
+        "unconfirmed transfer",
+        std::io::Error::from(std::io::ErrorKind::ConnectionReset),
+    );
+    transport
+        .trailers_mut()
+        .insert("retry-after", "90".parse().unwrap());
+    retry.failed(&transport);
+    assert!(retry.failure(transport.code, None).is_none());
+    assert!(matches!(
+        FileError::provider(ordinary.into()),
+        FileError::Target(ErrorCode::Unavailable)
+    ));
+}

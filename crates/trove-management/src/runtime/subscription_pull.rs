@@ -5,8 +5,10 @@ use crate::store::{
     entities::{subscription_run as runs, subscription_runtime as states},
     subscriptions::PullSubscriptionAssignment,
 };
+use connectrpc::ErrorCode;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, sea_query::Expr};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicI64, Ordering};
 use weft_ingest::jobs::{
     self, DiscoveryPage, FailureKind, FileDelivery, JobClaim, JobError, JobLeaseProof, JobStore,
     MAX_PAGE, PublicationReceipt, SourceTarget, SubmitJob,
@@ -92,10 +94,89 @@ pub enum PullUpdate {
         target_key: String,
         code: i32,
     },
+    RetryAfter {
+        wait_ms: i64,
+        code: i32,
+        credential_revision: Option<u64>,
+    },
     Failed {
         kind: FailureKind,
         credential_revision: Option<u64>,
     },
+}
+
+/// Observe only direct provider data RPCs, before cleanup and error redaction.
+/// An uncertain NAS transfer or acknowledgement never supplies a provider wait.
+#[derive(Default)]
+pub struct PullRetry(AtomicI64);
+
+impl weft_plugin_host::DataCallPolicy for PullRetry {
+    fn admit(&self) -> std::result::Result<(), connectrpc::ConnectError> {
+        if self.0.load(Ordering::Acquire) > 0 {
+            return Err(connectrpc::ConnectError::unavailable(
+                "subscription provider wait",
+            ));
+        }
+        Ok(())
+    }
+
+    fn failed(&self, error: &connectrpc::ConnectError) {
+        if error.source_arc().is_some() {
+            return;
+        }
+        self.0.fetch_max(
+            store::retry::rpc_wait_ms(error, scheduler::now_ms()),
+            Ordering::AcqRel,
+        );
+    }
+}
+
+impl PullRetry {
+    pub fn failure(&self, code: ErrorCode, revision: Option<u64>) -> Option<PullUpdate> {
+        let kind = failure_kind(code);
+        let credential_revision = revision.filter(|_| kind == Some(FailureKind::Authentication));
+        let wait_ms = self.0.load(Ordering::Acquire);
+        if wait_ms > 0 {
+            return Some(PullUpdate::RetryAfter {
+                wait_ms,
+                code: code.grpc_code() as i32,
+                credential_revision,
+            });
+        }
+        Some(PullUpdate::Failed {
+            kind: kind?,
+            credential_revision,
+        })
+    }
+}
+
+// Unknown transport outcomes resume from the durable NAS frontier.
+fn failure_kind(code: ErrorCode) -> Option<FailureKind> {
+    Some(match code {
+        ErrorCode::Unavailable
+        | ErrorCode::DeadlineExceeded
+        | ErrorCode::Aborted
+        | ErrorCode::Canceled => return None,
+        ErrorCode::Unauthenticated | ErrorCode::PermissionDenied => FailureKind::Authentication,
+        ErrorCode::DataLoss | ErrorCode::FailedPrecondition => FailureKind::SourceChanged,
+        ErrorCode::OutOfRange | ErrorCode::ResourceExhausted => FailureKind::Capacity,
+        _ => FailureKind::Provider,
+    })
+}
+
+// Anonymous pulls have no account to share. Isolate their deadline by subscription.
+fn pull_scope<'a>(
+    provider: &'a str,
+    account: Option<&'a str>,
+    subscription: &'a str,
+) -> (std::borrow::Cow<'a, str>, &'a str) {
+    match account {
+        Some(account) => (provider.into(), account),
+        None => (
+            format!("anonymous/{}", blake3::hash(provider.as_bytes())).into(),
+            subscription,
+        ),
+    }
 }
 
 pub use weft_ingest::target_failure_kind;
@@ -255,18 +336,19 @@ impl Management {
             }
             _ => return Ok(PullClaim::Idle),
         };
-        if let Some(account_id) = assignment.start.account_id.as_deref()
-            && (store::records::provider_hold_until(
-                &self.store.connection,
-                workspace,
-                &state.provider_id,
-                account_id,
-            )
+        let account = assignment.start.account_id.as_deref();
+        let (provider, scope) =
+            pull_scope(&request.plugin_id, account, &assignment.subscription_id);
+        if store::records::provider_hold_until(&self.store.connection, workspace, &provider, scope)
             .await?
             .is_some_and(|until| until > self.store.now_ms())
-                || self
-                    .has_active_pull_lease_for_account(node, account_id, command)
-                    .await?)
+        {
+            return Ok(PullClaim::Idle);
+        }
+        if let Some(account_id) = account
+            && self
+                .has_active_pull_lease_for_account(node, account_id, command)
+                .await?
         {
             return Ok(PullClaim::Idle);
         }
@@ -438,6 +520,58 @@ impl Management {
         Ok(PullWork::Complete)
     }
 
+    async fn hold_subscription_pull(&self, claim: &JobClaim, wait_ms: i64) -> Result<()> {
+        if !(1..=86_400_000).contains(&wait_ms) {
+            return Err(Error::Invalid("invalid pull retry delay"));
+        }
+        let job = claim.snapshot();
+        let request = &job.request;
+        let command = &request.key.command_id;
+        let workspace = &request.space.workspace_id;
+        let tx = self.store.begin().await?;
+        self.ingest.jobs().guard_in_transaction(&tx, claim).await?;
+        let binding = self.store.binding_connection(&tx, command).await?;
+        let run = runs::Entity::find_by_id(command)
+            .filter(runs::Column::FinishedAtMs.is_null())
+            .filter(runs::Column::DryRequest.is_null())
+            .filter(runs::Column::State.eq("running"))
+            .one(&tx)
+            .await?
+            .ok_or(Error::Conflict)?;
+        let start = store::subscriptions::selectors(&run)?;
+        if binding.request != *request
+            || request.incremental.is_none()
+            || request.space.app_id != "trove"
+            || binding.source_id != run.subscription_item_id
+            || job.worker_id.as_ref() != Some(&run.execution_node_id)
+            || run.execution_node_id == self.store.node_id
+            || start.command_id != *command
+            || start.anonymous == start.account_id.is_some()
+            || states::Entity::find_by_id(&run.subscription_item_id)
+                .filter(states::Column::ActiveCommandId.eq(command))
+                .filter(states::Column::WorkspaceId.eq(workspace))
+                .filter(states::Column::ProviderId.eq(&request.plugin_id))
+                .one(&tx)
+                .await?
+                .is_none()
+        {
+            return Err(Error::Conflict);
+        }
+        let (provider, scope) = pull_scope(
+            &request.plugin_id,
+            start.account_id.as_deref(),
+            &run.subscription_item_id,
+        );
+        let until = self.store.now_ms().saturating_add(wait_ms);
+        store::records::extend_provider_hold(&tx, workspace, &provider, scope, until).await?;
+        tx.commit().await?;
+        if let Some(account) = start.account_id.as_deref() {
+            self.store
+                .observe_provider_hold(workspace, &request.plugin_id, account, until)?;
+        }
+        Ok(())
+    }
+
     pub async fn record_subscription_pull(
         &self,
         proof: &JobLeaseProof,
@@ -449,9 +583,10 @@ impl Management {
             .bind_lease(proof)
             .await?
             .with_target_exclusion(crate::recently_deleted::SUBSCRIBED_MEMBER_EXCLUSION);
-        match update {
+        let (kind, credential_revision, wait_ms) = match update {
             PullUpdate::Root(source) => {
                 jobs.record_root(&claim, source).await?;
+                return Ok(false);
             }
             PullUpdate::Page {
                 directory,
@@ -477,6 +612,7 @@ impl Management {
                     },
                 )
                 .await?;
+                return Ok(false);
             }
             PullUpdate::Resolved(source) => {
                 let target = jobs.resolved(&claim, &source.key(), source).await?;
@@ -497,37 +633,59 @@ impl Management {
                     },
                 )
                 .await?;
+                return Ok(false);
             }
             PullUpdate::Failed {
                 kind,
                 credential_revision,
+            } => (Some(kind), credential_revision, None),
+            PullUpdate::RetryAfter {
+                wait_ms,
+                code,
+                credential_revision,
             } => {
-                let detail = match credential_revision {
-                    None => String::new(),
-                    Some(r) if kind == FailureKind::Authentication && i64::try_from(r).is_ok() => {
-                        r.to_string()
-                    }
-                    Some(_) => return Err(Error::Invalid("invalid pull credential revision")),
-                };
-                let label = crate::error::publication_label(&kind);
-                jobs.fail(
-                    &claim,
-                    jobs::JobFailure {
-                        kind,
-                        operation: OPERATION.into(),
-                        detail,
-                    },
-                )
-                .await?;
-                self.store
-                    .set_job_diagnostic(&proof.key.command_id, Some(label))
-                    .await?;
-                tracing::warn!(target: "trove::management", job_id = %proof.key.command_id,
-                    provider_id = %claim.snapshot().request.plugin_id, diagnostic_label = label,
-                    phase = crate::api::TaskPhase::Failed as i32, "subscription pull failed");
-                self.wake_subscription_scheduler();
+                let code = ErrorCode::from_grpc_code(code as u32)
+                    .ok_or(Error::Invalid("invalid pull failure code"))?;
+                (failure_kind(code), credential_revision, Some(wait_ms))
             }
-        }
+        };
+        let detail = match credential_revision {
+            None => String::new(),
+            Some(r) if kind == Some(FailureKind::Authentication) && i64::try_from(r).is_ok() => {
+                r.to_string()
+            }
+            Some(_) => return Err(Error::Invalid("invalid pull credential revision")),
+        };
+        // Serialize the floor with inspection and persist it before giving up the lease.
+        let _gate = if let Some(wait_ms) = wait_ms {
+            let gate = self.store.subscription_gate.lock().await;
+            self.hold_subscription_pull(&claim, wait_ms).await?;
+            Some(gate)
+        } else {
+            None
+        };
+        let Some(kind) = kind else {
+            jobs.pause(&claim).await?;
+            self.wake_subscription_scheduler();
+            return Ok(false);
+        };
+        let label = crate::error::publication_label(&kind);
+        jobs.fail(
+            &claim,
+            jobs::JobFailure {
+                kind,
+                operation: OPERATION.into(),
+                detail,
+            },
+        )
+        .await?;
+        self.store
+            .set_job_diagnostic(&proof.key.command_id, Some(label))
+            .await?;
+        tracing::warn!(target: "trove::management", job_id = %proof.key.command_id,
+            provider_id = %claim.snapshot().request.plugin_id, diagnostic_label = label,
+            phase = crate::api::TaskPhase::Failed as i32, "subscription pull failed");
+        self.wake_subscription_scheduler();
         Ok(false)
     }
 

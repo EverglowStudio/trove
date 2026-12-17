@@ -5725,6 +5725,172 @@ async fn finish_empty_pull(manager: &Management, claim: &weft_ingest::jobs::JobC
 }
 
 #[tokio::test]
+async fn pull_retry_after_fences_reclaim_across_restart_and_preserves_the_frontier() {
+    use crate::subscription_pull::{PullClaim, PullUpdate};
+    use connectrpc::ErrorCode;
+    use weft_ingest::jobs::{FailureKind, JobError};
+
+    let node = "remote-pull-worker";
+    let now = utc_ms("2026-05-01T00:00:00Z");
+    let wait = |wait_ms| PullUpdate::RetryAfter {
+        wait_ms,
+        code: ErrorCode::Unavailable.grpc_code() as i32,
+        credential_revision: None,
+    };
+    for anonymous in [false, true] {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let host = TestHost::open_with_time(root, Some(now)).await;
+        let m = &host.management;
+        let account = if anonymous {
+            None
+        } else {
+            Some(
+                create_account(&m.store, CAPABLE_PROVIDER, "held")
+                    .await
+                    .account
+                    .id
+                    .to_string(),
+            )
+        };
+        let draft = base_draft(node, CAPABLE_PROVIDER, "creator/held", account.clone());
+        let entry = m
+            .ensure_subscription(EnsureSubscriptionRequest {
+                command_id: id(),
+                workspace_id: SPACE.into(),
+                draft_json: serde_json::to_vec(&draft).unwrap(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let item = m
+            .store
+            .library(SPACE)
+            .unwrap()
+            .catalog()
+            .subscription(entry.key.into_option().unwrap().item_id)
+            .await
+            .unwrap();
+        m.store
+            .admit_subscription(
+                SPACE,
+                &item,
+                "v1",
+                None,
+                None,
+                entry.runtime.next_check_at_ms.unwrap(),
+            )
+            .await
+            .unwrap()
+            .unwrap();
+        let PullClaim::Assigned((_, _, claim)) = m
+            .claim_subscription_pull(node, SPACE, "", None)
+            .await
+            .unwrap()
+        else {
+            panic!("missing initial assignment");
+        };
+        record_pull_root(m, &claim).await;
+        let proof = claim.lease_proof();
+        for delay in [0, -1, 86_400_001] {
+            assert!(matches!(
+                m.record_subscription_pull(&proof, wait(delay)).await,
+                Err(Error::Invalid(_))
+            ));
+        }
+        let mut wrong = proof.clone();
+        wrong.attempt += 1;
+        assert!(matches!(
+            m.record_subscription_pull(&wrong, wait(600_000)).await,
+            Err(Error::Job(JobError::LeaseLost))
+        ));
+        // A valid bearer proof cannot substitute for the active frozen binding.
+        use crate::store::entities::subscription_runtime as states;
+        use sea_orm::sea_query::Expr;
+        let bind = async |command: Option<String>| {
+            states::Entity::update_many()
+                .col_expr(states::Column::ActiveCommandId, Expr::val(command))
+                .filter(states::Column::SubscriptionItemId.eq(&item.item_id))
+                .exec(&m.store.connection)
+                .await
+                .unwrap();
+        };
+        bind(None).await;
+        assert!(matches!(
+            m.record_subscription_pull(&proof, wait(600_000)).await,
+            Err(Error::Conflict)
+        ));
+        bind(Some(proof.key.command_id.clone())).await;
+        m.record_subscription_pull(&proof, wait(90_000))
+            .await
+            .unwrap();
+        assert!(matches!(
+            m.record_subscription_pull(&proof, wait(600_000)).await,
+            Err(Error::Job(JobError::LeaseLost))
+        ));
+        if let Some(account) = account.as_deref() {
+            assert_eq!(
+                crate::store::records::provider_hold_until(
+                    &m.store.connection,
+                    SPACE,
+                    CAPABLE_PROVIDER,
+                    account
+                )
+                .await
+                .unwrap(),
+                Some(now + 90_000)
+            );
+        }
+        let root = host.close().await;
+        let host = TestHost::open_with_time(root, Some(now + 89_999)).await;
+        assert!(matches!(
+            host.management
+                .claim_subscription_pull(node, SPACE, "", None)
+                .await
+                .unwrap(),
+            PullClaim::Idle
+        ));
+        let root = host.close().await;
+        let host = TestHost::open_with_time(root, Some(now + 90_000)).await;
+        let m = &host.management;
+        let PullClaim::Assigned((_, _, recovered)) = m
+            .claim_subscription_pull(node, SPACE, "", None)
+            .await
+            .unwrap()
+        else {
+            panic!("original command must resume at the deadline");
+        };
+        assert_eq!(recovered.snapshot().request, claim.snapshot().request);
+        assert_eq!(recovered.snapshot().attempt, proof.attempt + 1);
+        if anonymous {
+            finish_empty_pull(m, &recovered).await;
+        } else {
+            m.record_subscription_pull(
+                &recovered.lease_proof(),
+                PullUpdate::RetryAfter {
+                    wait_ms: 60_000,
+                    code: ErrorCode::Unauthenticated.grpc_code() as i32,
+                    credential_revision: Some(7),
+                },
+            )
+            .await
+            .unwrap();
+            let job = host
+                ._ingest
+                .jobs()
+                .query(&proof.key)
+                .await
+                .unwrap()
+                .into_full()
+                .unwrap();
+            let failure = job.failure.unwrap();
+            assert_eq!(failure.kind, FailureKind::Authentication);
+            assert_eq!(failure.detail, "7");
+        }
+        host.close().await;
+    }
+}
+
+#[tokio::test]
 async fn drain_claims_and_recovers_only_frozen_remote_subscriptions() {
     use crate::subscription_pull::{CredentialReady, PullClaim, PullUpdate};
     use sea_orm::sea_query::{Expr, ExprTrait, Query};

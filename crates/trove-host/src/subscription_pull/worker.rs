@@ -9,7 +9,9 @@ use tokio::{io::AsyncWriteExt, net::TcpListener};
 use tokio_util::sync::CancellationToken;
 use trove_management::{
     Management,
-    subscription_pull::{CredentialReady, LEASE_MS, PullClaim, PullUpdate, PullWork, rpc_error},
+    subscription_pull::{
+        CredentialReady, LEASE_MS, PullClaim, PullRetry, PullUpdate, PullWork, rpc_error,
+    },
 };
 use weft_core::{
     ErrorCode,
@@ -21,7 +23,7 @@ use weft_core::{
     service::Owner,
 };
 use weft_ingest::jobs::{FailureKind, SourceTarget};
-use weft_plugin_host::{Attempt, PluginHandle};
+use weft_plugin_host::{Attempt, DataCallPolicy, PluginHandle};
 use weft_plugin_sdk::{DiscoverRequest, ReadRequest, ReleaseRequest, Target};
 
 const PROVIDER_TIMEOUT: Duration = Duration::from_secs(300);
@@ -204,6 +206,7 @@ impl Worker {
                 }
             }
         }
+        let retry = Arc::new(PullRetry::default());
         let work = async {
             self.management
                 .with_subscription_pull_provider(
@@ -212,6 +215,9 @@ impl Worker {
                     assignment.proof.attempt,
                     stop.clone(),
                     |plugin, attempt, context, cancel| async {
+                        attempt
+                            .bind_data_policy(retry.clone())
+                            .map_err(provider_error)?;
                         let execution = Execution {
                             worker: self,
                             assignment: &assignment,
@@ -220,7 +226,8 @@ impl Worker {
                             context,
                             cancel,
                         };
-                        execution.run().await
+                        execution.run().await?;
+                        retry.admit()
                     },
                 )
                 .await?;
@@ -248,43 +255,11 @@ impl Worker {
                 return error;
             }
         };
-        if stop.is_cancelled() {
-            return result.map_err(|(error, _)| error);
-        }
-        if let Err((error, revision)) = &result {
-            // Unknown transport outcomes are retried under the durable NAS frontier.
-            if !matches!(
-                error.code,
-                ErrorCode::Unavailable
-                    | ErrorCode::DeadlineExceeded
-                    | ErrorCode::Aborted
-                    | ErrorCode::Canceled
-            ) {
-                let kind = match error.code {
-                    ErrorCode::Unauthenticated | ErrorCode::PermissionDenied => {
-                        FailureKind::Authentication
-                    }
-                    ErrorCode::DataLoss | ErrorCode::FailedPrecondition => {
-                        FailureKind::SourceChanged
-                    }
-                    ErrorCode::OutOfRange | ErrorCode::ResourceExhausted => FailureKind::Capacity,
-                    _ => FailureKind::Provider,
-                };
-                let credential_revision = if kind == FailureKind::Authentication {
-                    *revision
-                } else {
-                    None
-                };
-                self.client
-                    .record(
-                        &assignment.proof,
-                        &PullUpdate::Failed {
-                            kind,
-                            credential_revision,
-                        },
-                    )
-                    .await?;
-            }
+        if let Err((error, revision)) = &result
+            && let Some(update) = retry.failure(error.code, *revision)
+            && (!stop.is_cancelled() || matches!(update, PullUpdate::RetryAfter { .. }))
+        {
+            self.client.record(&assignment.proof, &update).await?;
         }
         result.map_err(|(error, _)| error)
     }
