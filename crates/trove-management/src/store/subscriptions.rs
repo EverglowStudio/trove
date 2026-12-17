@@ -1076,7 +1076,7 @@ impl ManagementStore {
         &self,
         workspace: Option<&str>,
         limit: u32,
-    ) -> Result<(Vec<SubscriptionRunDigest>, bool)> {
+    ) -> Result<(Vec<SubscriptionRunDigest>, bool, BTreeMap<String, RunKind>)> {
         use sea_orm::sea_query::{Cond, JoinType, Order, Query};
         let mut candidates = Query::select();
         candidates
@@ -1115,6 +1115,7 @@ impl ManagementStore {
                     "diagnostic_label",
                     "state",
                     "start_selectors",
+                    "window_id",
                 ]
                 .map(|name| ("r", name)),
             )
@@ -1132,6 +1133,7 @@ impl ManagementStore {
         let rows = self.connection.query_all(&query).await?;
         let more = rows.len() > limit as usize;
         let mut output = Vec::new();
+        let mut kinds = BTreeMap::new();
         let mut due_by_workspace = BTreeMap::<String, Vec<usize>>::new();
         for row in rows.into_iter().take(limit as usize) {
             let windows: Vec<SubscriptionBackfillWindow> =
@@ -1159,6 +1161,18 @@ impl ManagementStore {
                 active_command_id: command,
                 ..Default::default()
             };
+            let kind = if digest.active_command_id.is_some() {
+                match row.try_get::<Option<String>>("", "window_id")? {
+                    None => RunKind::Ordinary,
+                    Some(id) => windows
+                        .iter()
+                        .find(|w| w.window_id == id)
+                        .map_or(RunKind::Exclusive, |w| RunKind::selected(Some(w))),
+                }
+            } else {
+                RunKind::selected(next_window(&windows, true))
+            };
+            kinds.insert(digest.subscription_id.clone(), kind);
             if digest.due {
                 due_by_workspace
                     .entry(row.try_get("", "workspace_id")?)
@@ -1175,7 +1189,7 @@ impl ManagementStore {
             self.load_due_configs(&workspace, &indices, &mut output)
                 .await?;
         }
-        Ok((output, more))
+        Ok((output, more, kinds))
     }
 
     pub async fn subscription_digests(

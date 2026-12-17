@@ -196,7 +196,8 @@ impl AdmissionScan<'_> {
         } else {
             return Ok(false);
         }
-        self.deferred_accounts.insert(account.to_owned());
+        self.deferred_accounts
+            .insert(account.to_owned(), RunKind::History);
         Ok(true)
     }
 }
@@ -409,6 +410,7 @@ impl Management {
         workspace: &str,
         current: &str,
         account: Option<&str>,
+        paired: bool,
     ) -> Result<bool> {
         use states::Column as C;
         let now = self.store.now_ms();
@@ -437,6 +439,35 @@ impl Management {
                     continue;
                 };
                 let config = &item.subscription.config;
+                if paired
+                    && config.account_ref.as_deref() == account
+                    && config.execution_node_id == self.store.node_id
+                {
+                    let Some(state) = states::Entity::find_by_id(id)
+                        .one(&self.store.connection)
+                        .await?
+                    else {
+                        continue;
+                    };
+                    let kind = if let Some(command) = &state.active_command_id {
+                        let run = runs::Entity::find_by_id(command)
+                            .one(&self.store.connection)
+                            .await?
+                            .ok_or(Error::Schema)?;
+                        RunKind::stored(
+                            &self.store.connection,
+                            &state,
+                            &run,
+                            account.ok_or(Error::Schema)?,
+                        )
+                        .await?
+                    } else {
+                        RunKind::scheduled(&state, config.enabled)?
+                    };
+                    if !RunKind::History.conflicts(kind) {
+                        continue;
+                    }
+                }
                 if config.execution_node_id == self.store.node_id
                     && config.account_ref.as_deref() == account
                     && self
@@ -463,7 +494,7 @@ impl Management {
         let Some(paths) = &self.store.operations else {
             return Ok(Candidates::default());
         };
-        let providers: Vec<_> = self
+        let providers: BTreeMap<_, _> = self
             .plugins
             .lock()
             .await
@@ -475,7 +506,7 @@ impl Management {
                     .as_ref()
                     .is_some_and(|subs| subs.targets.iter().any(|t| t.continuous_history))
             })
-            .map(|(id, _)| id.clone())
+            .map(|(id, plugin)| (id.clone(), self.supports_pair(plugin)))
             .collect();
         if providers.is_empty() {
             return Ok(Candidates::default());
@@ -504,7 +535,7 @@ impl Management {
                     C::BackfillWindows,
                 ])
                 .filter(C::WorkspaceId.eq(workspace))
-                .filter(C::ProviderId.is_in(providers.iter().cloned()))
+                .filter(C::ProviderId.is_in(providers.keys().cloned()))
                 .filter(C::PausedReason.is_null())
                 .filter(C::NextCheckAtMs.is_not_null())
                 .filter(C::SubscriptionItemId.gt(&after))
@@ -514,8 +545,36 @@ impl Management {
                 .all(&self.store.connection)
                 .await?;
             let full = page.len() == store::MAX_PAGE as usize;
+            // Keep one history occurrence per provider. A local, ordinary
+            // occurrence is not itself a history lease. The account gate still
+            // checks frozen restrictions when picking an individual candidate.
+            let active: Vec<_> = page
+                .iter()
+                .filter(|(_, provider, _, _, _)| providers.get(provider) == Some(&true))
+                .filter_map(|(_, _, _, command, _)| command.clone())
+                .collect();
+            let ordinary: BTreeSet<String> = if active.is_empty() {
+                BTreeSet::new()
+            } else {
+                runs::Entity::find()
+                    .select_only()
+                    .column(runs::Column::CommandId)
+                    .filter(runs::Column::CommandId.is_in(active))
+                    .filter(runs::Column::ExecutionNodeId.eq(&self.store.node_id))
+                    .filter(runs::Column::WindowId.is_null())
+                    .filter(runs::Column::DryRequest.is_null())
+                    .filter(runs::Column::FinishedAtMs.is_null())
+                    .into_tuple::<String>()
+                    .all(&self.store.connection)
+                    .await?
+                    .into_iter()
+                    .collect()
+            };
             for (id, provider, due, active, windows) in page {
                 after.clone_from(&id);
+                if active.as_ref().is_some_and(|id| ordinary.contains(id)) {
+                    continue;
+                }
                 rows.add(now, id, provider, due, active.is_some(), &windows)?;
             }
             if !full {

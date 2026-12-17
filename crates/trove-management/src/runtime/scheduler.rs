@@ -7,7 +7,7 @@ use super::*;
 use crate::scratch::ScratchReservation;
 use crate::store::{
     entities::{subscription_run as runs, subscription_runtime as states},
-    subscriptions::{self as storage, RunOutcome},
+    subscriptions::{self as storage, RunKind, RunOutcome},
 };
 use publications::Publications;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, sea_query::Expr};
@@ -40,10 +40,25 @@ enum CheckOutcome {
     Settled,
 }
 
-/// Tracks the single active local subscription run occupying an account slot.
+/// At most one ordinary and one automatic history run, never on the same subscription.
+#[derive(Default)]
 pub(crate) struct SubscriptionAccountSlot {
-    pub(super) subscription_item_id: String,
+    pub(super) owners: BTreeMap<String, RunKind>,
     waiters: bool,
+}
+
+impl SubscriptionAccountSlot {
+    fn acquire(&mut self, id: &str, kind: RunKind) -> bool {
+        if self.owners.contains_key(id) {
+            return false;
+        }
+        if self.owners.values().any(|other| kind.conflicts(*other)) {
+            self.waiters = true;
+            return false;
+        }
+        self.owners.insert(id.to_owned(), kind);
+        true
+    }
 }
 
 /// Releases an account's local subscription execution slot on drop and wakes the
@@ -51,6 +66,7 @@ pub(crate) struct SubscriptionAccountSlot {
 pub(crate) struct AccountRunGuard {
     account_id: String,
     subscription_item_id: String,
+    kind: RunKind,
     slots: Arc<Mutex<BTreeMap<String, SubscriptionAccountSlot>>>,
     schedule_changed: Arc<tokio::sync::Notify>,
     wake_on_drop: bool,
@@ -73,14 +89,15 @@ impl AccountRunGuard {
         self.released = true;
         let notify = {
             let mut slots = self.slots.lock().expect("subscription account slots");
-            match slots.get(&self.account_id) {
-                Some(slot) if slot.subscription_item_id == self.subscription_item_id => {
-                    let waiters = slot.waiters;
-                    slots.remove(&self.account_id);
-                    self.wake_on_drop && waiters
-                }
-                _ => false,
+            let Some(slot) = slots.get_mut(&self.account_id) else {
+                return;
+            };
+            let removed = slot.owners.remove(&self.subscription_item_id).is_some();
+            let wake = removed && self.wake_on_drop && slot.waiters;
+            if slot.owners.is_empty() {
+                slots.remove(&self.account_id);
             }
+            wake
         };
         if notify {
             self.schedule_changed.notify_one();
@@ -179,7 +196,7 @@ struct AdmissionScan<'a> {
     turns: &'a mut history::Turns,
     upcoming: BTreeMap<String, Vec<(i64, String)>>,
     history_providers: BTreeSet<String>,
-    deferred_accounts: BTreeSet<String>,
+    deferred_accounts: BTreeMap<String, RunKind>,
 }
 
 impl<'a> AdmissionScan<'a> {
@@ -189,8 +206,14 @@ impl<'a> AdmissionScan<'a> {
             turns,
             upcoming: BTreeMap::new(),
             history_providers: BTreeSet::new(),
-            deferred_accounts: BTreeSet::new(),
+            deferred_accounts: BTreeMap::new(),
         }
+    }
+
+    fn deferred(&self, account: &str, kind: RunKind) -> bool {
+        self.deferred_accounts
+            .get(account)
+            .is_some_and(|prior| prior.conflicts(kind))
     }
 }
 
@@ -678,31 +701,29 @@ impl Management {
         Ok(())
     }
 
+    pub(super) fn supports_pair(&self, plugin: &RegisteredPlugin) -> bool {
+        self.host.capacity().per_provider() > 1
+            && plugin.handle.manifest().max_concurrent_jobs != Some(1)
+    }
+
     fn try_acquire_account_slot(
         &self,
         account_id: &str,
         subscription_item_id: &str,
+        kind: RunKind,
     ) -> Option<AccountRunGuard> {
         let mut slots = self
             .subscription_accounts
             .lock()
             .expect("subscription account slots");
-        if let Some(existing) = slots.get_mut(account_id) {
-            if existing.subscription_item_id != subscription_item_id {
-                existing.waiters = true;
-            }
+        let slot = slots.entry(account_id.to_owned()).or_default();
+        if !slot.acquire(subscription_item_id, kind) {
             return None;
         }
-        slots.insert(
-            account_id.to_owned(),
-            SubscriptionAccountSlot {
-                subscription_item_id: subscription_item_id.to_owned(),
-                waiters: false,
-            },
-        );
         Some(AccountRunGuard {
             account_id: account_id.to_owned(),
             subscription_item_id: subscription_item_id.to_owned(),
+            kind,
             slots: self.subscription_accounts.clone(),
             schedule_changed: self.store.schedule_changed.clone(),
             wake_on_drop: true,
@@ -752,7 +773,7 @@ impl Management {
         item: &trove_core::library::catalog::SubscriptionItem,
         state: &states::Model,
         now: i64,
-        deferred_accounts: &BTreeSet<String>,
+        deferred_accounts: &BTreeMap<String, RunKind>,
     ) -> Result<(bool, Option<String>, Option<AccountRunGuard>)> {
         let original = match &state.active_command_id {
             Some(command) => runs::Entity::find_by_id(command),
@@ -832,11 +853,14 @@ impl Management {
                     }
                 }
                 if let Some(account_id) = config.account_ref.as_deref() {
-                    if deferred_accounts.contains(account_id) {
+                    if deferred_accounts.contains_key(account_id) {
                         return Ok((false, None, None));
                     }
-                    let Some(mut guard) = self.try_acquire_account_slot(account_id, &item.item_id)
-                    else {
+                    let Some(mut guard) = self.try_acquire_account_slot(
+                        account_id,
+                        &item.item_id,
+                        RunKind::Exclusive,
+                    ) else {
                         return Ok((false, None, None));
                     };
                     if self
@@ -887,7 +911,7 @@ impl Management {
         account_id: &str,
         subscription_item_id: &str,
     ) -> Option<AccountRunGuard> {
-        self.try_acquire_account_slot(account_id, subscription_item_id)
+        self.try_acquire_account_slot(account_id, subscription_item_id, RunKind::Exclusive)
     }
 
     #[cfg(test)]
@@ -1025,12 +1049,13 @@ impl Management {
                 } else {
                     state
                 };
-                if let Some(active) = state.active_command_id {
+                if let Some(active) = &state.active_command_id {
                     let run = runs::Entity::find_by_id(active)
                         .one(&self.store.connection)
                         .await?
                         .ok_or(Error::Schema)?;
                     let mut pending = false;
+                    let mut pair_capable = false;
                     let needs_local_slot = if run.dry_request.is_some() {
                         true
                     } else if run.execution_node_id == self.store.node_id
@@ -1054,6 +1079,11 @@ impl Management {
                             }
                         }
                         pending = record.state() == JobState::Pending;
+                        if let JobRecord::Full(job) = &record {
+                            pair_capable = self.plugins.lock().await
+                                .version(&job.request.plugin_id, &job.request.artifact)
+                                .is_some_and(|p| self.supports_pair(p));
+                        }
                         matches!(
                             &record,
                             JobRecord::Full(job)
@@ -1066,7 +1096,12 @@ impl Management {
                         if let Some(account_id) = storage::selectors(&run)?.account_id
                             && account_guard.is_none()
                         {
-                            let Some(guard) = self.try_acquire_account_slot(&account_id, id) else {
+                            let kind = if pair_capable {
+                                RunKind::stored(&self.store.connection, &state, &run, &account_id).await?
+                            } else {
+                                RunKind::Exclusive
+                            };
+                            let Some(guard) = self.try_acquire_account_slot(&account_id, id, kind) else {
                                 if pending {
                                     QueueEvent::AccountBusy.record(&run, &item.subscription.source_provider, now);
                                 }
@@ -1105,6 +1140,13 @@ impl Management {
                     return Ok(None);
                 };
                 let is_local = item.subscription.config.execution_node_id == self.store.node_id;
+                let kind = if !is_local || !self.supports_pair(&plugin) {
+                    RunKind::Exclusive
+                } else if history {
+                    RunKind::History
+                } else {
+                    RunKind::scheduled(&state, item.subscription.config.enabled)?
+                };
                 let target_caps = plugin.metadata.subscription_capabilities(
                     item.subscription.kind,
                     &item.subscription.external_id.value,
@@ -1138,6 +1180,7 @@ impl Management {
                             if original != request || guard.bytes() != request.bytes
                                 || self.ordinary_due(
                                     library, workspace, id, item.subscription.config.account_ref.as_deref(),
+                                    kind == RunKind::History,
                                 ).await?
                             {
                                 return Ok(None);
@@ -1155,7 +1198,7 @@ impl Management {
                 }
                 if local_history {
                     let account = item.subscription.config.account_ref.as_deref();
-                    if account.is_some_and(|id| admissions.deferred_accounts.contains(id)) {
+                    if account.is_some_and(|id| admissions.deferred(id, kind)) {
                         return Ok(None);
                     }
                     // Only an eligible history candidate may spend a turn. A probe
@@ -1182,14 +1225,14 @@ impl Management {
                 }
                 if let Some(account_id) = item.subscription.config.account_ref.as_deref() {
                     if is_local && account_guard.is_none() {
-                        if admissions.deferred_accounts.contains(account_id) {
+                        if admissions.deferred(account_id, kind) {
                             return Ok(None);
                         }
-                        let Some(guard) = self.try_acquire_account_slot(account_id, id) else {
+                        let Some(guard) = self.try_acquire_account_slot(account_id, id, kind) else {
                             // A release can race the next row. Let its wake restart
                             // at the earliest due peer instead of admitting the tail.
                             if !history {
-                                admissions.deferred_accounts.insert(account_id.to_owned());
+                                admissions.deferred_accounts.insert(account_id.to_owned(), kind);
                             }
                             return Ok(None);
                         };
@@ -1197,10 +1240,11 @@ impl Management {
                     }
                     if self
                         .store
-                        .has_active_account_run(
+                        .has_conflicting_account_run(
                             &item.subscription.config.execution_node_id,
                             account_id,
                             id,
+                            kind,
                         )
                         .await?
                     {
@@ -1351,12 +1395,17 @@ impl Management {
                     || (recovered
                         && automatic_history
                         && matches!(&record, JobRecord::Full(job) if never_claimed(job))
-                        && Box::pin(self.ordinary_due(
-                            library,
-                            &binding.request.space.workspace_id,
-                            id,
-                            start.account_id.as_deref(),
-                        ))
+                        && Box::pin(
+                            self.ordinary_due(
+                                library,
+                                &binding.request.space.workspace_id,
+                                id,
+                                start.account_id.as_deref(),
+                                account_guard
+                                    .as_ref()
+                                    .is_some_and(|guard| guard.kind == RunKind::History),
+                            ),
+                        )
                         .await?))
             {
                 record = self.ingest.cancel_and_wait(&key).await?;
@@ -2241,13 +2290,14 @@ mod tests {
             map.insert(
                 "acct-1".into(),
                 SubscriptionAccountSlot {
-                    subscription_item_id: "sub-1".into(),
+                    owners: BTreeMap::from([("sub-1".to_owned(), RunKind::Ordinary)]),
                     waiters: false,
                 },
             );
             AccountRunGuard {
                 account_id: "acct-1".into(),
                 subscription_item_id: "sub-1".into(),
+                kind: RunKind::Ordinary,
                 slots: slots.clone(),
                 schedule_changed: schedule_changed.clone(),
                 wake_on_drop: true,

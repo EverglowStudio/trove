@@ -1,4 +1,5 @@
 use super::*;
+use crate::store::subscriptions::RunKind;
 
 impl Management {
     pub(super) async fn active_digest(
@@ -23,16 +24,24 @@ impl Management {
                 })
                 .collect()
         };
-        let (mut subscriptions, subscriptions_truncated) =
+        let (mut subscriptions, subscriptions_truncated, kinds) =
             self.store.active_subscriptions(workspace, limit).await?;
-        let mut owners = BTreeMap::new();
+        let mut owners = BTreeMap::<_, BTreeMap<String, RunKind>>::new();
         for sub in &subscriptions {
             if sub.active_command_id.is_some()
                 && !sub.paused_for_credentials
                 && sub.run_state.as_deref() != Some("projecting")
                 && let (Some(node), Some(account)) = (&sub.execution_node_id, &sub.account_id)
             {
-                owners.insert((node.clone(), account.clone()), sub.subscription_id.clone());
+                let kind = if node == &self.store.node_id {
+                    kinds[&sub.subscription_id]
+                } else {
+                    RunKind::Exclusive
+                };
+                owners
+                    .entry((node.clone(), account.clone()))
+                    .or_default()
+                    .insert(sub.subscription_id.clone(), kind);
             }
         }
         for (account, slot) in self
@@ -41,10 +50,10 @@ impl Management {
             .expect("subscription account slots")
             .iter()
         {
-            owners.insert(
-                (self.store.node_id.clone(), account.clone()),
-                slot.subscription_item_id.clone(),
-            );
+            owners
+                .entry((self.store.node_id.clone(), account.clone()))
+                .or_default()
+                .extend(slot.owners.clone());
         }
         let plugins = self.plugins.lock().await;
         for sub in &mut subscriptions {
@@ -55,12 +64,23 @@ impl Management {
             } else if !plugins.current.contains_key(&sub.provider_id) {
                 Some(SubscriptionBlockReason::ProviderUnregistered)
             } else if let Some(node) = &sub.execution_node_id {
+                let requested = if node == &self.store.node_id
+                    && self.supports_pair(&plugins.current[&sub.provider_id])
+                {
+                    kinds[&sub.subscription_id]
+                } else {
+                    RunKind::Exclusive
+                };
                 sub.blocked_by_subscription_id = sub
                     .account_id
                     .as_ref()
                     .and_then(|account| owners.get(&(node.clone(), account.clone())))
-                    .filter(|owner| **owner != sub.subscription_id)
-                    .cloned();
+                    .and_then(|peers| {
+                        peers.iter().find(|(id, kind)| {
+                            **id != sub.subscription_id && requested.conflicts(**kind)
+                        })
+                    })
+                    .map(|(id, _)| id.clone());
                 sub.blocked_by_subscription_id
                     .as_ref()
                     .map(|_| SubscriptionBlockReason::AccountBusy)
