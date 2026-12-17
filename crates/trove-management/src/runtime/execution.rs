@@ -510,7 +510,7 @@ async fn run(
                     &binding.request.space.workspace_id,
                     &binding.request.plugin_id,
                     account,
-                    operations::current_diagnostics().unwrap_or_default(),
+                    Default::default(),
                 )
                 .await?,
             );
@@ -701,6 +701,9 @@ async fn execute(
                 return Err(error);
             }
         };
+        if let Some(calls) = &prepared.calls {
+            calls.bind_manifest(&plugin.manifest().metadata)?;
+        }
         match ingest
             .start_resumable(
                 &binding.request.key,

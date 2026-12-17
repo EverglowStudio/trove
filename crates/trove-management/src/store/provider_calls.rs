@@ -65,6 +65,16 @@ impl ProviderCalls {
         }))
     }
 
+    // The active default can change during a long transfer. Only the
+    // pinned instance's declaration can classify its own HTTP diagnostics.
+    pub(crate) fn bind_manifest(&self, bytes: &[u8]) -> Result<()> {
+        let metadata = trove_core::library::views::ProviderManifestMetadata::parse(bytes)
+            .map_err(|_| crate::Error::Invalid("invalid plugin manifest metadata"))?;
+        self.diagnostics
+            .register(&self.provider, metadata.diagnostics);
+        Ok(())
+    }
+
     pub(crate) async fn drain(&self) -> Result<()> {
         let mut writes = std::mem::take(&mut *self.writes.lock().expect("provider hold writes"));
         let mut result = Ok(());
@@ -202,23 +212,27 @@ mod tests {
             .unwrap()
             .with_clock(Arc::new(|| 30));
         let id = uuid::Uuid::now_v7().to_string();
-        let diagnostics = ProviderDiagnostics::default();
-        diagnostics.register(
-            "fixture",
-            vec![ProviderDiagnosticRule {
+        let a = calls(&store, &id, Default::default()).await;
+        let other = calls(&store, &id, Default::default()).await;
+        let manifest = trove_core::library::views::ProviderManifestMetadata {
+            diagnostics: vec![ProviderDiagnosticRule {
                 code: "resource_exhausted".into(),
                 message_exact: None,
                 message_prefix: Some("Rate ".into()),
                 label: "plugin.rpc/resource_exhausted/remote.http_429".into(),
                 http_status: None,
             }],
-        );
-        let a = calls(&store, &id, diagnostics).await;
+            ..Default::default()
+        };
+        a.bind_manifest(&serde_json::to_vec(&manifest).unwrap())
+            .unwrap();
+        other.bind_manifest(&[]).unwrap();
+        other.failed(&ConnectError::resource_exhausted("Rate retry_after=7200"));
         a.failed(&ConnectError::resource_exhausted("wait retry_after=7200"));
         a.failed(&ConnectError::unavailable("Rate retry_after=7200"));
         a.admit().unwrap();
         a.failed(&ConnectError::resource_exhausted("Rate retry_after=2"));
-        assert_eq!(retry::rpc_wait_ms(&a.admit().unwrap_err(), 30), 300000);
+        assert_eq!(retry::rpc_wait_ms(&other.admit().unwrap_err(), 30), 300000);
         a.failed(&ConnectError::resource_exhausted("Rate retry_after=900"));
         a.drain().await.unwrap();
         assert_eq!(
