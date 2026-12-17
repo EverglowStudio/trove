@@ -610,3 +610,81 @@ async fn effective_check_time_respects_provider_holds_paid_expiry_and_explicit_w
     assert_eq!(state_in(&store.connection, &peer).await.unwrap(), before);
     host.close().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn account_pair_active_digest_respects_live_and_frozen_generations() {
+    use crate::store::ExecutionDefaults;
+
+    let now = utc_ms("2026-12-15T00:00:00Z");
+    let mut host = TestHost::open_with_time(tempfile::tempdir_in("/tmp").unwrap(), Some(now)).await;
+    let (tx, _listings) = std::sync::mpsc::channel();
+    let read = Arc::new(tokio::sync::Barrier::new(2));
+    host.attach_plugin(HistoryPlugin {
+        provider: CAPABLE_PROVIDER,
+        listings: tx,
+        read_barrier: Some(read.clone()),
+    })
+    .await;
+    let m = &host.management;
+    let account = create_account(&m.store, CAPABLE_PROVIDER, "history")
+        .await
+        .account
+        .id
+        .to_string();
+    let key = history_subscription(&host, SOURCE, Some(account.clone()), &[]).await;
+    m.check_subscription_for_test(SPACE, &key.item_id)
+        .await
+        .unwrap();
+    let history = m.check_subscription_mode_for_test(SPACE, &key.item_id, true);
+    tokio::pin!(history);
+    tokio::select! {
+        _ = read.wait() => {}
+        result = &mut history => panic!("history ended before read: {result:?}"),
+    }
+    let peer = history_subscription(&host, PEER, Some(account.clone()), HEAD).await;
+    let blocker = async || {
+        let digest = m
+            .status_digest(StatusDigestRequest {
+                active: true,
+                workspace_id: Some(SPACE.into()),
+                limit: 16,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let due = digest
+            .subscriptions
+            .into_iter()
+            .find(|s| s.subscription_id == peer.item_id)
+            .unwrap();
+        assert!(due.due && due.active_command_id.is_none());
+        due.blocked_by_subscription_id
+    };
+    let observe = async || {
+        let same = blocker().await;
+        *m.store.plugin_defaults.write().await = Some(ExecutionDefaults {
+            plugins: BTreeMap::from([(CAPABLE_PROVIDER.into(), "v1".into())]),
+            executor: Some("ab".repeat(32)),
+        });
+        let different = blocker().await;
+        *m.store.plugin_defaults.write().await = None;
+        (same, different)
+    };
+    let live = observe().await;
+    // Model recovery before the scheduler reconstructs the in-memory guard.
+    let slot = m
+        .subscription_accounts
+        .lock()
+        .unwrap()
+        .remove(&account)
+        .unwrap();
+    let persisted = observe().await;
+    m.subscription_accounts
+        .lock()
+        .unwrap()
+        .insert(account, slot);
+    read.wait().await;
+    history.await.unwrap();
+    assert_eq!(live, (None, Some(key.item_id.clone())));
+    assert_eq!(persisted, live);
+}
