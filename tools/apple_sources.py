@@ -103,14 +103,28 @@ def checkout(root: Path) -> dict:
 
 def runtime_sources(data: dict, platform: Path) -> dict[str, str]:
     deps = tomllib.loads((platform / "Cargo.toml").read_text())["workspace"]["dependencies"]
+    linked = unique(data, "weft-core")["source"] is None
+    if linked:
+        manifest = (ROOT / "Cargo.toml").read_text()
+        _, begin, block = manifest.partition("# BEGIN Managed by tools/workspace.py dev-link; do not commit.")
+        block, end, _ = block.partition("# END Managed by tools/workspace.py dev-link; do not commit.")
+        if not begin or not end or platform != ROOT.parent / "weft":
+            raise RuntimeError("Local Weft sources require the workspace dev-link command")
+        patches = tomllib.loads(block).get("patch", {})
     selected = {}
     for name in ("rust-runtime", "rust-state"):
         url = f"https://github.com/EverglowStudio/{name}.git"
         pin = deps[name]
         rev = pin.get("rev", "")
         package = unique(data, name)
-        if (pin.get("git") != url or not re.fullmatch("[0-9a-f]{40}", rev)
-                or package["source"] != f"git+{url}?rev={rev}#{rev}"):
+        if pin.get("git") != url or not re.fullmatch("[0-9a-f]{40}", rev):
+            raise RuntimeError(f"Weft must pin a public Git revision for {name}")
+        if linked:
+            entry = patches.get(url, {}).get(name)
+            if (entry != {"path": f"../weft/{name}"} or package["source"] is not None
+                    or Path(package["manifest_path"]).resolve() != platform / name / "Cargo.toml"):
+                raise RuntimeError(f"{name} must use the local Weft submodule during dev-link")
+        elif package["source"] != f"git+{url}?rev={rev}#{rev}":
             raise RuntimeError(f"{name} must match the public Git revision pinned by Weft")
         selected[name] = package["id"]
     return selected
@@ -128,8 +142,12 @@ def sources(offline: bool = False) -> dict:
         if (Path(package["manifest_path"]).resolve() != root / "crates" / name / "Cargo.toml"
                 or package["source"] != source):
             raise RuntimeError("Weft crates 必须使用同一实际源码")
+    runtime = runtime_sources(data, root)
     platform_git = checkout(root)
-    if source is not None:
+    if source is None:
+        # A dirty gitlink does not distinguish successive edits inside a submodule.
+        platform_git["libraries"] = {name: checkout(root / name) for name in runtime}
+    else:
         match = re.fullmatch(r"git\+https://github.com/EverglowStudio/weft\.git\?rev=([0-9a-f]{40})#\1", source)
         if not match or platform_git["revision"] != match[1]:
             raise RuntimeError("Weft Git 来源必须固定完整实际 revision")
@@ -168,6 +186,6 @@ def sources(offline: bool = False) -> dict:
         inputs.update({f"crates/{name}/{path}": value
                        for path, value in hashes(ROOT / "crates" / name).items()})
     return {"trove": {"root": str(ROOT), "revision": output(["git", "rev-parse", "HEAD"])}, "platform": platform_git, "platform_source": source,
-            "uniffi": fork_git, "uniffi_gitlink": gitlink[2], "runtime": runtime_sources(data, root),
+            "uniffi": fork_git, "uniffi_gitlink": gitlink[2], "runtime": runtime,
             "generator_manifest": str(manifest), "generator_lock": digest(manifest.with_name("Cargo.lock")),
             "cargo_target_directory": data["target_directory"], "trove_inputs": inputs}
