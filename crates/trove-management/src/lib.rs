@@ -82,7 +82,8 @@ pub use runtime::scheduler::publications::{
 pub use runtime::subscription_pull;
 #[cfg(unix)]
 pub use runtime::versions::{
-    ExecutorVersion, ExecutorVersions, PluginCapacity, PluginInput, PluginVersion, PluginVersions,
+    DiscoverySourceStats, DiscoveryStats, DiscoveryStatsRow, ExecutorVersion, ExecutorVersions,
+    PluginCapacity, PluginInput, PluginVersion, PluginVersions,
 };
 #[cfg(unix)]
 pub use runtime::{

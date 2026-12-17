@@ -290,6 +290,7 @@ pub struct Management {
     dispatcher: tokio::sync::mpsc::Sender<dispatch::Command>,
     dispatcher_task: std::sync::OnceLock<Completion<()>>,
     residency: versions::Residency,
+    discovery_queries: TaskTracker,
     account_inventory_task: std::sync::OnceLock<Completion<()>>,
     pub(crate) maintenance_task: std::sync::OnceLock<Completion<()>>,
     pub(crate) maintenance_execution: Mutex<crate::maintenance::Execution>,
@@ -469,6 +470,7 @@ impl Management {
             dispatcher,
             dispatcher_task: Default::default(),
             residency: Default::default(),
+            discovery_queries: TaskTracker::new(),
             account_inventory_task: Default::default(),
             maintenance_task: Default::default(),
             maintenance_execution: Default::default(),
@@ -1380,6 +1382,8 @@ impl Management {
         if let Some((_, scheduler)) = scheduler {
             self.join_owned(scheduler).await;
         }
+        self.discovery_queries.close();
+        self.discovery_queries.wait().await;
         self.close_external().await;
         self.close_retentions().await;
         self.close_enrichment().await;

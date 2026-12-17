@@ -11,9 +11,11 @@ use std::{
     path::{Path, PathBuf},
 };
 
+mod discovery_stats;
 mod executors;
 mod residency;
 mod source;
+pub use discovery_stats::{DiscoverySourceStats, DiscoveryStats, DiscoveryStatsRow};
 pub use executors::{ExecutorVersion, ExecutorVersions};
 pub(super) use residency::Residency;
 use weft_plugin_host::ProcessReservation;
