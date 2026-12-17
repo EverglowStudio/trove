@@ -207,6 +207,33 @@ final class LibraryImageContracts: XCTestCase {
         assertDrained(original.media())
     }
 
+    func testPairPreviewCanReopenTheOriginalAfterItsSourceDrained() async throws {
+        let fixture = try LibraryImageFixture.read("TROVE_M13_ROI_PAIR_MANIFEST")
+        let model = try await openModel(fixture, paired: true)
+        let info = try XCTUnwrap(model.libraryInfo)
+        let original = try XCTUnwrap(model.image)
+        try await eventually(.originalSubmitted) { original.state.phase == .submitted }
+        model.requestLibraryPreview()
+        try await eventually(.previewVisible) { !model.transitioning && model.libraryImage?.preview?.prepared == true }
+        let preview = try XCTUnwrap(model.libraryImage?.preview)
+        try XCTUnwrap(model.sourceCloseResult).requireSuccess()
+        XCTAssertEqual(original.state.phase, .closed)
+        XCTAssertNil(model.image)
+        XCTAssertTrue(model.isOpen && model.canOpenLibraryOriginal)
+
+        model.openLibraryOriginal()
+        try await eventually(.originalOpened) { !model.transitioning }
+        let reopened = try XCTUnwrap(model.image)
+        XCTAssertFalse(reopened === original)
+        XCTAssertEqual(model.libraryInfo, info)
+        XCTAssertNil(model.sourceCloseResult)
+        XCTAssertNil(model.libraryImage)
+        assertImageClose(try XCTUnwrap(model.libraryImageCloseReport))
+        assertDrained(preview.media)
+        XCTAssertNil(model.hostError)
+        try await eventually(.originalSubmitted) { reopened.state.phase == .submitted }
+    }
+
     /// Separate authenticated Pair fixture. A Local success cannot satisfy this test.
     func testPairPreviewDetailPixelsStaleFenceAndBackgroundDrain() async throws {
         let fixture = try LibraryImageFixture.read("TROVE_M13_ROI_PAIR_MANIFEST")
@@ -251,6 +278,10 @@ final class LibraryImageContracts: XCTestCase {
         XCTAssertNil(original.pipeline.imageView.image)
         XCTAssertEqual(original.state.phase, .closed)
         assertBudgetDrained(original.pipeline.budget())
+        let originalClose = try XCTUnwrap(model.sourceCloseResult?.media)
+        try originalClose.requireSuccess()
+        XCTAssertNil(model.image)
+        XCTAssertTrue(model.isOpen && model.canCloseMedia)
         let evidence = try JSONSerialization.jsonObject(with: AppleImageEvidence.capture(preview.image.pipeline)) as? [String: Any]
         let pixels = try XCTUnwrap(evidence?["quadrantRgba"] as? [[Int]])
         XCTAssertEqual(pixels.count, 4)
@@ -325,6 +356,9 @@ final class LibraryImageContracts: XCTestCase {
         image.requestDetail()
         model.setActive(false)
         try await eventually(.libraryClosed) { !model.transitioning && model.library == nil && !model.isOpen }
+        XCTAssertNil(model.libraryImage)
+        XCTAssertEqual(model.sourceCloseResult?.media, originalClose)
+        assertLibraryClose(try XCTUnwrap(model.libraryCloseReport), first: nil)
         assertImageClose(try XCTUnwrap(model.libraryImageCloseReport))
         XCTAssertTrue(model.libraryImagePlatformErrors.isEmpty)
         XCTAssertNil(model.libraryImageCloseError)

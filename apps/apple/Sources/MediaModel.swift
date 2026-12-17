@@ -91,7 +91,7 @@ private struct ExplicitVideoIntent {
 @MainActor
 final class MediaModel: ObservableObject {
     @Published private(set) var state: MediaState?
-    @Published private(set) var isOpen = false
+    @Published private var session: TroveMediaSession?
     @Published private(set) var transitioning = false
     @Published private(set) var reading = false
     @Published private(set) var hasBytes = false
@@ -132,7 +132,6 @@ final class MediaModel: ObservableObject {
     private var selectedLibraryEntry: LibraryEntry?
     private var libraryMedia: TroveLibraryMedia?
     private var scopedURL: URL?
-    private var session: TroveMediaSession?
     private var stream: UniFfiStream<MediaState>?
     private var reader: Task<Void, Never>?
     private var readWork: Task<Void, Never>?
@@ -149,6 +148,8 @@ final class MediaModel: ObservableObject {
     private var backgroundTask: UIBackgroundTaskIdentifier = .invalid
     private var remuxExpectedCancellation = false
 
+    // A Library preview owns its own surfaces after the Original session has drained.
+    var isOpen: Bool { session != nil || libraryImage != nil }
     var canRead: Bool { isOpen && !transitioning && !reading && !quitting && remuxRequest == nil && selectionKind == .source }
     var canOpen: Bool {
         !isOpen && !transitioning && !quitting
@@ -427,7 +428,6 @@ final class MediaModel: ObservableObject {
             self.libraryInfo = original.info()
             self.sourceName = original.info().displayName
             self.selectionKind = mediaSelectionHint(hint: MediaFileHint(info: original.info()))
-            self.isOpen = true
             // Source-only: neither the image classifier nor a video backend runs on Original.
             try self.requireRemuxCurrent(request)
             self.lifecycle = "Probing video tracks"
@@ -621,7 +621,6 @@ final class MediaModel: ObservableObject {
         let current = library.library.snapshot()
         if failure == nil && request.errors.isEmpty && self.library === library && shouldAttachMedia
             && !current.closing && !current.closed && !request.image.retiring {
-            isOpen = true
             lifecycle = "Library image open"
         } else {
             request.cancel()
@@ -695,10 +694,7 @@ final class MediaModel: ObservableObject {
         let initial = opened.snapshot()
         state = initial
         // A late open remains owned and is drained without attaching a new surface.
-        if !shouldAttachMedia {
-            isOpen = true
-            return
-        }
+        guard shouldAttachMedia else { return }
         let intent = explicitVideoIntent
         if let intent, selectedVideoSelection != intent.selection { throw MediaError.Stale }
         observation = makeUUIDv7()
@@ -716,10 +712,7 @@ final class MediaModel: ObservableObject {
             }
         }
         let route = try await opened.selectReader(hint: hint, explicitVideo: intent?.source)
-        if !shouldAttachMedia {
-            isOpen = true
-            return
-        }
+        guard shouldAttachMedia else { return }
         selectionKind = route
         switch route {
         case .source:
@@ -756,7 +749,6 @@ final class MediaModel: ObservableObject {
                 }
             }
         }
-        isOpen = true
         lifecycle = "Source open"
     }
 
@@ -919,7 +911,6 @@ final class MediaModel: ObservableObject {
         libraryMedia = nil
         readHandle = nil
         readWork = nil
-        isOpen = false
         releaseSecurityScope()
         let result = SourceCloseResult.collected(media: media, backend: backend, host: host, complete: true)
         lifecycle = result.firstError == nil && result.omittedCleanupErrors == 0 ? "Closed" : "Close failed"
