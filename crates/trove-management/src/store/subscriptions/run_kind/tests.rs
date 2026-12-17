@@ -9,10 +9,12 @@ fn only_complementary_runs_can_share_an_account() {
     use RunKind::*;
     assert!(!Ordinary.conflicts(History));
     assert!(!History.conflicts(Ordinary));
-    for kind in [Ordinary, History, Exclusive] {
+    for kind in [Ordinary, History, Exclusive, ReserveAutoCancelPull] {
         assert!(kind.conflicts(kind));
         assert!(kind.conflicts(Exclusive));
         assert!(Exclusive.conflicts(kind));
+        assert!(kind.conflicts(ReserveAutoCancelPull));
+        assert!(ReserveAutoCancelPull.conflicts(kind));
     }
 }
 
@@ -409,6 +411,144 @@ async fn remote_and_settlement_pulls_remain_exclusive() {
     finish(tx, Ok(())).await.unwrap();
     assert!(!probe(&store, &history).await);
     assert!(admit(&store, &history, Admission::History).await.is_none());
+    drop(store);
+    platform.close().await.unwrap();
+}
+
+async fn reserve_pull(store: &ManagementStore, item: &SubscriptionItem) -> runs::Model {
+    let tx = store.begin().await.unwrap();
+    ManagementStore::lock(&tx).await.unwrap();
+    let run = store
+        .admit_subscription_in(
+            &tx,
+            &key(item),
+            "space",
+            item,
+            "v1",
+            None,
+            None,
+            NOW,
+            Admission::AutoCancelPull,
+            None,
+        )
+        .await
+        .unwrap()
+        .unwrap();
+    let reservation = records::InventoryAutoCancelReservation {
+        workspace_id: "space".into(),
+        account_id: item.subscription.config.account_ref.clone().unwrap(),
+        provider_id: "fixture".into(),
+        artifact: "v1".into(),
+        remote_account_key: id(),
+        target_key: item.subscription.external_id.value.clone(),
+        plan_key: id(),
+        billing_cycle_at_ms: NOW + 1,
+        credential_revision: 1,
+        subscription_item_id: Some(item.item_id.clone()),
+        expected_config_revision: Some(item.revision),
+        frozen_execution_node_id: Some(store.node_id.clone()),
+        pull_command_ids: vec![run.command_id.clone()],
+        state: records::AutoCancelState::Pulling,
+        ..Default::default()
+    };
+    records::upsert_inventory_auto_cancel_in(&tx, "space", &reservation)
+        .await
+        .unwrap();
+    finish(tx, Ok(run)).await.unwrap()
+}
+
+#[tokio::test]
+async fn settlement_pulls_queue_together_and_recover_exclusively() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", dir.path().join("pulls.db").display());
+    let platform = Store::open(&url).await.unwrap();
+    let store = ManagementStore::open(&platform).await.unwrap();
+    let account = id();
+    let history = checked_head(&store, &account).await;
+    let due = subscription(&store, &account).await;
+    let first = subscription(&store, &account).await;
+    let second = subscription(&store, &account).await;
+    let a = reserve_pull(&store, &first).await;
+    let b = reserve_pull(&store, &second).await;
+    assert_ne!(a.command_id, b.command_id);
+    drop(store);
+    platform.close().await.unwrap();
+
+    let platform = Store::open(&url).await.unwrap();
+    let store = ManagementStore::open(&platform).await.unwrap();
+    let third = subscription(&store, &account).await;
+    let c = reserve_pull(&store, &third).await;
+    for (item, command) in [
+        (&first, a.command_id),
+        (&second, b.command_id),
+        (&third, c.command_id),
+    ] {
+        let run = admit(&store, item, Admission::Scheduled).await.unwrap();
+        assert_eq!(run.command_id, command);
+        let state = state_in(&store.connection, &key(item)).await.unwrap();
+        assert_eq!(
+            RunKind::stored(&store.connection, &state, &run, &account)
+                .await
+                .unwrap(),
+            RunKind::Exclusive
+        );
+        assert_eq!(
+            JobStore::query_connection(&store.connection, &job_key(&run.command_id).unwrap())
+                .await
+                .unwrap()
+                .state(),
+            JobState::Pending
+        );
+        assert!(
+            admit(&store, item, Admission::AutoCancelPull)
+                .await
+                .is_none()
+        );
+    }
+    assert!(admit(&store, &due, Admission::Scheduled).await.is_none());
+    assert!(admit(&store, &due, Admission::Manual).await.is_none());
+    assert!(admit(&store, &history, Admission::History).await.is_none());
+    // A command ID on its own is insufficient, even alongside a valid sibling.
+    let mut reservations =
+        records::list_inventory_auto_cancels_in(&store.connection, Some(&account), None)
+            .await
+            .unwrap();
+    let (_, mut wrong) = reservations.pop().unwrap();
+    wrong.artifact = "other".into();
+    let tx = store.begin().await.unwrap();
+    ManagementStore::lock(&tx).await.unwrap();
+    records::upsert_inventory_auto_cancel_in(&tx, "space", &wrong)
+        .await
+        .unwrap();
+    finish(tx, Ok(())).await.unwrap();
+    assert!(
+        admit(&store, &due, Admission::AutoCancelPull)
+            .await
+            .is_none()
+    );
+    drop(store);
+    platform.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn settlement_admission_waits_for_unowned_commands() {
+    let platform = Store::open("sqlite::memory:").await.unwrap();
+    let store = ManagementStore::open(&platform).await.unwrap();
+    for mode in [
+        Admission::Scheduled,
+        Admission::Manual,
+        Admission::AutoCancelPull,
+    ] {
+        let account = id();
+        let active = subscription(&store, &account).await;
+        let peer = subscription(&store, &account).await;
+        admit(&store, &active, mode).await.unwrap();
+        assert!(
+            admit(&store, &peer, Admission::AutoCancelPull)
+                .await
+                .is_none()
+        );
+    }
     drop(store);
     platform.close().await.unwrap();
 }

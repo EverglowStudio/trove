@@ -1976,6 +1976,7 @@ impl ManagementStore {
                 Admission::Scheduled | Admission::History | Admission::CheckHistory(_) => {
                     RunKind::selected(window.as_ref())
                 }
+                Admission::AutoCancelPull => RunKind::ReserveAutoCancelPull,
                 _ => RunKind::Exclusive,
             };
             if self
@@ -2387,6 +2388,11 @@ impl ManagementStore {
         if active_commands.is_empty() {
             return Ok(None);
         }
+        let reservations = if kind == RunKind::ReserveAutoCancelPull {
+            records::list_inventory_auto_cancels_in(db, Some(account_id), None).await?
+        } else {
+            Vec::new()
+        };
         for chunk in active_commands.chunks(128) {
             let active_runs = runs::Entity::find()
                 .filter(runs::Column::CommandId.is_in(chunk.iter().cloned()))
@@ -2409,6 +2415,12 @@ impl ManagementStore {
                     .one(db)
                     .await?
                     .ok_or(Error::Schema)?;
+                if kind == RunKind::ReserveAutoCancelPull {
+                    if run_kind::owns_active_pull(self, db, &state, &run, &reservations).await? {
+                        continue;
+                    }
+                    return Ok(Some(run.command_id));
+                }
                 if kind.conflicts(RunKind::stored(db, &state, &run, account_id).await?)
                     || process != Some(&PairProcess::frozen(self, db, &run).await?)
                 {

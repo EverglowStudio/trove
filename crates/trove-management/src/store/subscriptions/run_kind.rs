@@ -55,6 +55,8 @@ pub(crate) enum RunKind {
     Ordinary,
     History,
     Exclusive,
+    // Admission only. A frozen settlement always executes as Exclusive.
+    ReserveAutoCancelPull,
 }
 
 impl RunKind {
@@ -137,4 +139,46 @@ impl RunKind {
         }
         Ok(kind)
     }
+}
+
+// The caller already verified the incoming reservation under the management
+// lock. Only a sibling's own latest, atomically recorded pull may queue beside it.
+pub(super) async fn owns_active_pull(
+    store: &ManagementStore,
+    db: &impl ConnectionTrait,
+    state: &states::Model,
+    run: &runs::Model,
+    reservations: &[(String, records::InventoryAutoCancelReservation)],
+) -> Result<bool> {
+    if RunKind::frozen(state, run)? != RunKind::Ordinary {
+        return Ok(false);
+    }
+    let mut owners = reservations
+        .iter()
+        .filter(|(_, res)| res.pull_command_ids.contains(&run.command_id));
+    let (Some((workspace, owner)), None) = (owners.next(), owners.next()) else {
+        return Ok(false);
+    };
+    if owner.state != records::AutoCancelState::Pulling
+        || owner.pull_command_ids.last() != Some(&run.command_id)
+        || owner.subscription_item_id.as_ref() != Some(&run.subscription_item_id)
+        || owner.frozen_execution_node_id.as_ref() != Some(&run.execution_node_id)
+        || owner.expected_config_revision.is_none()
+        || workspace != &state.workspace_id
+        || owner.provider_id != state.provider_id
+    {
+        return Ok(false);
+    }
+    let binding = store.binding_connection(db, &run.command_id).await?;
+    let request = binding.request;
+    Ok(binding.source_id == run.subscription_item_id
+        && request.target_node == run.execution_node_id
+        && request.space.workspace_id == state.workspace_id
+        && request.plugin_id == owner.provider_id
+        && request.artifact == owner.artifact
+        && request.source == owner.target_key
+        && matches!(
+            request.incremental,
+            Some(IncrementalDiscovery::Initial | IncrementalDiscovery::Checkpoint(_))
+        ))
 }
