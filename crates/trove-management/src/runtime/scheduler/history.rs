@@ -642,6 +642,7 @@ mod tests {
                 TestHost::open_with_time(tempfile::tempdir_in("/tmp").unwrap(), Some(now)).await;
             let m = &host.management;
             let library = m.store.library("space").unwrap();
+            library.catalog().initialize().await.unwrap();
             let account = ::uuid::Uuid::now_v7().to_string();
             let process = PairProcess::selected(&m.store, "fixture", "v1")
                 .await
