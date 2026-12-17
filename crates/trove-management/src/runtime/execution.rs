@@ -1,7 +1,10 @@
 use super::scheduler::{ProjectionFailure, publications::Publications};
 use super::*;
+use crate::error::ProviderDiagnostics;
 use crate::scratch::ScratchReservation;
 pub(crate) mod context;
+#[cfg(test)]
+mod diagnostics;
 use context::{Preparation, SubscriptionExecution};
 use weft_route::RouteError;
 
@@ -25,6 +28,7 @@ struct Input {
     snapshot: Option<JobRecord>,
     transfer: Option<weft_ingest::jobs::JobTransfer>,
     start: Start,
+    call_diagnostics: Option<ProviderDiagnostics>,
     captured: Option<super::capture::Input>,
     scratch: Option<ScratchReservation>,
 }
@@ -208,15 +212,25 @@ impl Management {
             download?;
             admission.execution_capacity(&request.command_id)?;
             let id = request.command_id.clone();
+            let subscription_id = binding
+                .request
+                .incremental
+                .as_ref()
+                .map(|_| binding.source_id.clone());
+            // The pinned instance binds these rules before its first RPC. Keep
+            // the same registry through failure logging and durable settlement,
+            // even if a different artifact becomes the default in the meantime.
+            let call_diagnostics = (subscription_id.is_some() && request.account_id.is_some())
+                .then(ProviderDiagnostics::default);
             let log = super::operations::JobLog {
                 job_id: id.clone(),
                 provider_id: binding.request.plugin_id.clone(),
-                subscription_id: binding
-                    .request
-                    .incremental
-                    .as_ref()
-                    .map(|_| binding.source_id.clone()),
-                diagnostics: Some(self.diagnostics.clone()),
+                subscription_id,
+                diagnostics: Some(
+                    call_diagnostics
+                        .clone()
+                        .unwrap_or_else(|| self.diagnostics.clone()),
+                ),
             };
             let completion = JobCompletion {
                 log,
@@ -282,6 +296,7 @@ impl Management {
                                 snapshot: previous_snapshot,
                                 transfer: previous_transfer,
                                 start: request,
+                                call_diagnostics,
                                 captured,
                                 scratch,
                             },
@@ -501,8 +516,8 @@ async fn run(
                 .is_some()
                 .then_some(SubscriptionExecution::Local),
         );
-        if binding.request.incremental.is_some()
-            && let Some(account) = input.start.account_id.as_deref()
+        if let (Some(diagnostics), Some(account)) =
+            (&input.call_diagnostics, input.start.account_id.as_deref())
         {
             prepared.calls = Some(
                 store::provider_calls::ProviderCalls::for_subscription(
@@ -510,7 +525,7 @@ async fn run(
                     &binding.request.space.workspace_id,
                     &binding.request.plugin_id,
                     account,
-                    Default::default(),
+                    diagnostics.clone(),
                 )
                 .await?,
             );
