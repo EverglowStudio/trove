@@ -7,7 +7,7 @@ use super::*;
 use crate::scratch::ScratchReservation;
 use crate::store::{
     entities::{subscription_run as runs, subscription_runtime as states},
-    subscriptions::{self as storage, RunKind, RunOutcome},
+    subscriptions::{self as storage, PairProcess, RunKind, RunOutcome},
 };
 use publications::Publications;
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder, QuerySelect, sea_query::Expr};
@@ -44,15 +44,21 @@ enum CheckOutcome {
 #[derive(Default)]
 pub(crate) struct SubscriptionAccountSlot {
     pub(super) owners: BTreeMap<String, RunKind>,
+    process: Option<PairProcess>,
     waiters: bool,
 }
 
 impl SubscriptionAccountSlot {
-    fn acquire(&mut self, id: &str, kind: RunKind) -> bool {
+    fn acquire(&mut self, id: &str, kind: RunKind, process: Option<&PairProcess>) -> bool {
         if self.owners.contains_key(id) {
             return false;
         }
-        if self.owners.values().any(|other| kind.conflicts(*other)) {
+        if self.owners.is_empty() {
+            self.process = process.cloned();
+        } else if process.is_none()
+            || self.process.as_ref() != process
+            || self.owners.values().any(|other| kind.conflicts(*other))
+        {
             self.waiters = true;
             return false;
         }
@@ -711,13 +717,14 @@ impl Management {
         account_id: &str,
         subscription_item_id: &str,
         kind: RunKind,
+        process: Option<&PairProcess>,
     ) -> Option<AccountRunGuard> {
         let mut slots = self
             .subscription_accounts
             .lock()
             .expect("subscription account slots");
         let slot = slots.entry(account_id.to_owned()).or_default();
-        if !slot.acquire(subscription_item_id, kind) {
+        if !slot.acquire(subscription_item_id, kind, process) {
             return None;
         }
         Some(AccountRunGuard {
@@ -860,6 +867,7 @@ impl Management {
                         account_id,
                         &item.item_id,
                         RunKind::Exclusive,
+                        None,
                     ) else {
                         return Ok((false, None, None));
                     };
@@ -911,7 +919,7 @@ impl Management {
         account_id: &str,
         subscription_item_id: &str,
     ) -> Option<AccountRunGuard> {
-        self.try_acquire_account_slot(account_id, subscription_item_id, RunKind::Exclusive)
+        self.try_acquire_account_slot(account_id, subscription_item_id, RunKind::Exclusive, None)
     }
 
     #[cfg(test)]
@@ -1055,7 +1063,7 @@ impl Management {
                         .await?
                         .ok_or(Error::Schema)?;
                     let mut pending = false;
-                    let mut pair_capable = false;
+                    let mut process = None;
                     let needs_local_slot = if run.dry_request.is_some() {
                         true
                     } else if run.execution_node_id == self.store.node_id
@@ -1079,16 +1087,25 @@ impl Management {
                             }
                         }
                         pending = record.state() == JobState::Pending;
-                        if let JobRecord::Full(job) = &record {
-                            pair_capable = self.plugins.lock().await
-                                .version(&job.request.plugin_id, &job.request.artifact)
-                                .is_some_and(|p| self.supports_pair(p));
+                        if let JobRecord::Full(job) = &record
+                            && should_run_local_job(&run, job, &self.store.node_id)
+                        {
+                            let frozen = PairProcess::frozen(&self.store, &self.store.connection, &run).await?;
+                            if frozen.provider != job.request.plugin_id || frozen.artifact != job.request.artifact {
+                                return Err(Error::Conflict);
+                            }
+                            // A cold replica can still recover exclusively. Do not
+                            // invoke its loader while holding the subscription gate.
+                            if let Ok(registry) = self.registry.for_run(&frozen.executor).await
+                                && registry.plugins.lock().await.version(&frozen.provider, &frozen.artifact)
+                                    .is_some_and(|p| self.supports_pair(p))
+                            {
+                                process = Some(frozen);
+                            }
+                            true
+                        } else {
+                            false
                         }
-                        matches!(
-                            &record,
-                            JobRecord::Full(job)
-                                if should_run_local_job(&run, job, &self.store.node_id)
-                        )
                     } else {
                         false
                     };
@@ -1106,12 +1123,12 @@ impl Management {
                         if let Some(account_id) = frozen.account_id
                             && account_guard.is_none()
                         {
-                            let kind = if pair_capable {
+                            let kind = if process.is_some() {
                                 RunKind::stored(&self.store.connection, &state, &run, &account_id).await?
                             } else {
                                 RunKind::Exclusive
                             };
-                            let Some(guard) = self.try_acquire_account_slot(&account_id, id, kind) else {
+                            let Some(guard) = self.try_acquire_account_slot(&account_id, id, kind, process.as_ref()) else {
                                 if pending {
                                     QueueEvent::AccountBusy.record(&run, &item.subscription.source_provider, now);
                                 }
@@ -1157,6 +1174,10 @@ impl Management {
                 } else {
                     RunKind::scheduled(&state, item.subscription.config.enabled)?
                 };
+                let process = if kind == RunKind::Exclusive { None } else {
+                    let manifest = plugin.handle.manifest();
+                    Some(PairProcess::selected(&self.store, &manifest.plugin_id, &manifest.artifact).await?)
+                };
                 let target_caps = plugin.metadata.subscription_capabilities(
                     item.subscription.kind,
                     &item.subscription.external_id.value,
@@ -1194,7 +1215,7 @@ impl Management {
                             if original != request || !guard.matches(&request.demand)
                                 || self.ordinary_due(
                                     library, workspace, id, item.subscription.config.account_ref.as_deref(),
-                                    kind == RunKind::History,
+                                    process.as_ref().filter(|_| kind == RunKind::History),
                                 ).await?
                             {
                                 return Ok(None);
@@ -1242,7 +1263,7 @@ impl Management {
                         if admissions.deferred(account_id, kind) {
                             return Ok(None);
                         }
-                        let Some(guard) = self.try_acquire_account_slot(account_id, id, kind) else {
+                        let Some(guard) = self.try_acquire_account_slot(account_id, id, kind, process.as_ref()) else {
                             // A release can race the next row. Let its wake restart
                             // at the earliest due peer instead of admitting the tail.
                             if !history {
@@ -1259,6 +1280,7 @@ impl Management {
                             account_id,
                             id,
                             kind,
+                            process.as_ref(),
                         )
                         .await?
                     {
@@ -1417,7 +1439,9 @@ impl Management {
                                 start.account_id.as_deref(),
                                 account_guard
                                     .as_ref()
-                                    .is_some_and(|guard| guard.kind == RunKind::History),
+                                    .filter(|guard| guard.kind == RunKind::History)
+                                    .map(|_| PairProcess::from_binding(&binding))
+                                    .as_ref(),
                             ),
                         )
                         .await?))
@@ -2291,6 +2315,43 @@ mod tests {
         assert!(!recovering_withdrawal(&run, &empty));
     }
 
+    #[test]
+    fn complementary_slots_require_the_same_live_generation_in_either_order() {
+        let process = PairProcess {
+            executor: "builtin".into(),
+            provider: "fixture".into(),
+            artifact: "v1".into(),
+        };
+        for (first, second) in [
+            (RunKind::Ordinary, RunKind::History),
+            (RunKind::History, RunKind::Ordinary),
+        ] {
+            let mut slot = SubscriptionAccountSlot::default();
+            assert!(slot.acquire("one", first, Some(&process)));
+            for different in [
+                PairProcess {
+                    artifact: "v2".into(),
+                    ..process.clone()
+                },
+                PairProcess {
+                    executor: "other".into(),
+                    ..process.clone()
+                },
+                PairProcess {
+                    provider: "other".into(),
+                    ..process.clone()
+                },
+            ] {
+                assert!(!slot.acquire("two", second, Some(&different)));
+                assert!(slot.waiters);
+            }
+            assert!(!slot.acquire("two", second, None));
+            assert!(!slot.acquire("one", second, Some(&process)));
+            assert!(slot.acquire("two", second, Some(&process)));
+            assert_eq!(slot.owners.len(), 2);
+        }
+    }
+
     #[tokio::test]
     async fn account_run_guard_wakes_scheduler_immediately_when_a_waiter_was_deferred() {
         let slots = Arc::new(Mutex::new(BTreeMap::new()));
@@ -2305,6 +2366,7 @@ mod tests {
                 "acct-1".into(),
                 SubscriptionAccountSlot {
                     owners: BTreeMap::from([("sub-1".to_owned(), RunKind::Ordinary)]),
+                    process: None,
                     waiters: false,
                 },
             );

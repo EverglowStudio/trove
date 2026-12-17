@@ -151,8 +151,9 @@ async fn account_pair(url: &str, history_first: bool) {
             .await
             .unwrap()
     );
+    let process = PairProcess::selected(&a, "fixture", "v1").await.unwrap();
     assert!(
-        !a.has_conflicting_account_run(&a.node_id, &account, &other.item_id, kind)
+        !a.has_conflicting_account_run(&a.node_id, &account, &other.item_id, kind, Some(&process))
             .await
             .unwrap()
     );
@@ -214,7 +215,7 @@ async fn account_pair(url: &str, history_first: bool) {
     let peer = id();
     for kind in [RunKind::Ordinary, RunKind::History, RunKind::Exclusive] {
         assert!(
-            a.has_conflicting_account_run(&a.node_id, &account, &peer, kind)
+            a.has_conflicting_account_run(&a.node_id, &account, &peer, kind, Some(&process))
                 .await
                 .unwrap()
         );
@@ -370,7 +371,13 @@ async fn remote_and_settlement_pulls_remain_exclusive() {
     assert!(admit(&store, &peer, Admission::Scheduled).await.is_none());
     assert!(
         store
-            .has_conflicting_account_run("other-node", &account, &history.item_id, RunKind::History)
+            .has_conflicting_account_run(
+                "other-node",
+                &account,
+                &history.item_id,
+                RunKind::History,
+                None
+            )
             .await
             .unwrap()
     );

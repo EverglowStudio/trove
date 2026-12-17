@@ -8,7 +8,7 @@ use super::{
     records::{self, PendingFilterRebind, SubscriptionRuntimeExt},
     *,
 };
-pub(crate) use run_kind::RunKind;
+pub(crate) use run_kind::{PairProcess, RunKind};
 use sea_orm::{ActiveModelTrait, IntoActiveModel};
 use std::collections::{BTreeMap, BTreeSet};
 use trove_core::library::{
@@ -1963,6 +1963,12 @@ impl ManagementStore {
         } else {
             next_window(&queue, config.enabled).cloned()
         };
+        let dry = window.as_ref().is_some_and(|w| w.dry_run);
+        let process = if dry {
+            None
+        } else {
+            Some(PairProcess::selected(self, &draft.source_provider, artifact).await?)
+        };
         // The caller holds the management lock. Recheck the actual selection
         // before merging a pending receipt or reserving a job in this transaction.
         if let Some(account) = &config.account_ref {
@@ -1973,7 +1979,14 @@ impl ManagementStore {
                 _ => RunKind::Exclusive,
             };
             if self
-                .account_blocker(tx, &config.execution_node_id, account, &key.item_id, kind)
+                .account_blocker(
+                    tx,
+                    &config.execution_node_id,
+                    account,
+                    &key.item_id,
+                    kind,
+                    process.as_ref(),
+                )
                 .await?
                 .is_some()
             {
@@ -1989,7 +2002,6 @@ impl ManagementStore {
         {
             return Ok(None);
         }
-        let dry = window.as_ref().is_some_and(|w| w.dry_run);
         if dry && config.execution_node_id != self.node_id {
             return Err(Error::Invalid(
                 "discovery preview requires the publishing node",
@@ -2243,7 +2255,7 @@ impl ManagementStore {
         let dry_request = if dry { Some(pack(&request)?) } else { None };
         if !dry {
             let binding = Binding {
-                executor: super::executor(self.plugin_defaults.read().await.as_ref())?,
+                executor: process.ok_or(Error::Schema)?.executor,
                 start_on_submit: true,
                 recovery_start: None,
                 source_id: item.item_id.clone(),
@@ -2325,6 +2337,7 @@ impl ManagementStore {
             account_id,
             exclude_subscription_id,
             RunKind::Exclusive,
+            None,
         )
         .await
     }
@@ -2335,6 +2348,7 @@ impl ManagementStore {
         account_id: &str,
         exclude_subscription_id: &str,
         kind: RunKind,
+        process: Option<&PairProcess>,
     ) -> Result<bool> {
         Ok(self
             .account_blocker(
@@ -2343,6 +2357,7 @@ impl ManagementStore {
                 account_id,
                 exclude_subscription_id,
                 kind,
+                process,
             )
             .await?
             .is_some())
@@ -2355,6 +2370,7 @@ impl ManagementStore {
         account_id: &str,
         exclude_subscription_id: &str,
         kind: RunKind,
+        process: Option<&PairProcess>,
     ) -> Result<Option<String>> {
         let active_commands: Vec<String> = states::Entity::find()
             .select_only()
@@ -2393,7 +2409,9 @@ impl ManagementStore {
                     .one(db)
                     .await?
                     .ok_or(Error::Schema)?;
-                if kind.conflicts(RunKind::stored(db, &state, &run, account_id).await?) {
+                if kind.conflicts(RunKind::stored(db, &state, &run, account_id).await?)
+                    || process != Some(&PairProcess::frozen(self, db, &run).await?)
+                {
                     return Ok(Some(run.command_id));
                 }
             }
@@ -2513,6 +2531,11 @@ impl ManagementStore {
                     return Ok(false);
                 }
                 let kind = RunKind::stored(&tx, &row, &current, &account).await?;
+                let process = if kind == RunKind::Exclusive {
+                    None
+                } else {
+                    Some(PairProcess::frozen(self, &tx, &current).await?)
+                };
                 if self
                     .account_blocker(
                         &tx,
@@ -2520,6 +2543,7 @@ impl ManagementStore {
                         &account,
                         &current.subscription_item_id,
                         kind,
+                        process.as_ref(),
                     )
                     .await?
                     .is_some()

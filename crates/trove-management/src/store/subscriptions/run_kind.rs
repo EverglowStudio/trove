@@ -3,6 +3,52 @@ use super::*;
 #[cfg(all(test, unix))]
 mod tests;
 
+/// Only a single registered process shares its local request and input budgets.
+/// Activation changes the default, never the identity of a frozen binding.
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct PairProcess {
+    pub(crate) executor: String,
+    pub(crate) provider: String,
+    pub(crate) artifact: String,
+}
+
+impl PairProcess {
+    pub(crate) async fn selected(
+        store: &ManagementStore,
+        provider: &str,
+        artifact: &str,
+    ) -> Result<Self> {
+        Ok(Self {
+            executor: crate::store::executor(store.plugin_defaults.read().await.as_ref())?,
+            provider: provider.into(),
+            artifact: artifact.into(),
+        })
+    }
+
+    pub(crate) fn from_binding(binding: &Binding) -> Self {
+        Self {
+            executor: binding.executor.clone(),
+            provider: binding.request.plugin_id.clone(),
+            artifact: binding.request.artifact.clone(),
+        }
+    }
+
+    pub(crate) async fn frozen(
+        store: &ManagementStore,
+        db: &impl ConnectionTrait,
+        run: &runs::Model,
+    ) -> Result<Self> {
+        let binding = store.binding_connection(db, &run.command_id).await?;
+        if binding.source_id != run.subscription_item_id
+            || binding.request.target_node != run.execution_node_id
+            || binding.request.incremental.is_none()
+        {
+            return Err(Error::Schema);
+        }
+        Ok(Self::from_binding(&binding))
+    }
+}
+
 /// Applies only to different subscriptions on the same local node and account.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum RunKind {

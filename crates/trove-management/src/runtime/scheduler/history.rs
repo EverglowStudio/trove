@@ -410,7 +410,7 @@ impl Management {
         workspace: &str,
         current: &str,
         account: Option<&str>,
-        paired: bool,
+        process: Option<&PairProcess>,
     ) -> Result<bool> {
         use states::Column as C;
         let now = self.store.now_ms();
@@ -439,7 +439,7 @@ impl Management {
                     continue;
                 };
                 let config = &item.subscription.config;
-                if paired
+                if let Some(process) = process
                     && config.account_ref.as_deref() == account
                     && config.execution_node_id == self.store.node_id
                 {
@@ -449,23 +449,45 @@ impl Management {
                     else {
                         continue;
                     };
-                    let kind = if let Some(command) = &state.active_command_id {
+                    if let Some(command) = &state.active_command_id {
                         let run = runs::Entity::find_by_id(command)
                             .one(&self.store.connection)
                             .await?
                             .ok_or(Error::Schema)?;
-                        RunKind::stored(
+                        if run.state == "projecting" {
+                            continue;
+                        }
+                        let kind = RunKind::stored(
                             &self.store.connection,
                             &state,
                             &run,
                             account.ok_or(Error::Schema)?,
                         )
-                        .await?
-                    } else {
-                        RunKind::scheduled(&state, config.enabled)?
-                    };
-                    if !RunKind::History.conflicts(kind) {
-                        continue;
+                        .await?;
+                        if !RunKind::History.conflicts(kind)
+                            && &PairProcess::frozen(&self.store, &self.store.connection, &run)
+                                .await?
+                                == process
+                        {
+                            continue;
+                        }
+                    } else if !RunKind::History
+                        .conflicts(RunKind::scheduled(&state, config.enabled)?)
+                    {
+                        let provider = &item.subscription.source_provider;
+                        let plugin = self.plugins.lock().await.current.get(provider).cloned();
+                        if let Some(plugin) = plugin
+                            && self.supports_pair(&plugin)
+                            && &PairProcess::selected(
+                                &self.store,
+                                provider,
+                                &plugin.handle.manifest().artifact,
+                            )
+                            .await?
+                                == process
+                        {
+                            continue;
+                        }
                     }
                 }
                 if config.execution_node_id == self.store.node_id
