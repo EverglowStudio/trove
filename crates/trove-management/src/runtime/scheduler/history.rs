@@ -595,6 +595,7 @@ impl Management {
             for (id, provider, due, active, windows) in page {
                 after.clone_from(&id);
                 if active.as_ref().is_some_and(|id| ordinary.contains(id)) {
+                    rows.index(now, id, provider, None, &windows)?;
                     continue;
                 }
                 rows.add(now, id, provider, due, active.is_some(), &windows)?;
