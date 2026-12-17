@@ -1,3 +1,4 @@
+import { captureTarget, createPageImports } from "./import-status.js";
 import { CaptureReceipts, RelayReceipts } from "./capture-receipts.js";
 import { uuidv7 } from "./uuidv7.js";
 import { createRelayImport } from "./relay-import.js";
@@ -11,8 +12,7 @@ import {
   MediaSniffer,
   isAllowedHlsProbeUrl,
   normalizePageUrl,
-  parseHlsPlaylist,
-  updateTabBadge
+  parseHlsPlaylist
 } from "./sniffer.js";
 import {
   MAX_PREVIEW_HEADER_RULES,
@@ -92,6 +92,9 @@ const sniffer = new MediaSniffer(chrome, {
   }
 });
 sniffer.install();
+const pageImports = createPageImports(chrome, receiptStep, () => captureTarget(bridgeState),
+  (tabId, imported) => sniffer.markImported(tabId, imported));
+let pageTarget = "";
 
 function isPortOpen(conn = connection) {
   return Boolean(conn && !conn.closing && !conn.session?.closed);
@@ -127,6 +130,11 @@ function taskSnapshot() {
 }
 
 function broadcastBridgeState() {
+  const target = captureTarget(bridgeState);
+  if (target !== pageTarget) {
+    pageTarget = target;
+    pageImports.refresh();
+  }
   if (typeof chrome?.runtime?.sendMessage !== "function") return;
   const connected = isBridgeConnected();
   const connecting = isPortOpen() && !connected;
@@ -410,7 +418,7 @@ function sendBridgeRpc(action, timeoutMs = BRIDGE_RPC_TIMEOUT_MS, requestId = uu
       result: { type: "error", code: "host_unavailable" }
     });
   }
-  const reference = ["submit_capture", "capture_step", "compare_receipts"].includes(action.kind)
+  const reference = ["submit_capture", "capture_step", "compare_receipts", "check_imports"].includes(action.kind)
     ? { kind: action.kind } : action;
   return new Promise((resolve) => {
     const timer = setTimeout(() => interruptBridgeRpc(requestId), timeoutMs);
@@ -758,8 +766,12 @@ if (chrome.permissions?.onAdded?.addListener) {
 chrome.runtime.onMessage.addListener((message, sender, respond) => {
   if (sender?.id !== chrome.runtime.id) return false;
 
-  // Content scripts may ONLY deliver tab-bound passive observations, never invoke bridge RPCs
-  // or inspect sniffed media across tabs.
+  // Content scripts receive only positions in this same-site batch. They
+  // cannot choose a node, read the catalog directly or invoke bridge RPCs.
+  if (message?.type === "import_badges") {
+    void pageImports.read(sender, message.entries).then(respond, () => respond({ imported: [] }));
+    return true;
+  }
   if (message?.type === "passive_observation") {
     if (!Number.isSafeInteger(sender.tab?.id)
         || (sender.frameId !== undefined && sender.frameId !== 0)) {
@@ -904,7 +916,7 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     return true;
   }
   if (message?.type === "tab_badge_update" && Number.isSafeInteger(message.tabId)) {
-    updateTabBadge(chrome, message.tabId, Number(message.count) || 0, message.tone);
+    sniffer.badge(message.tabId, Number(message.count) || 0, message.tone);
     respond({ ok: true });
     return false;
   }
@@ -931,3 +943,4 @@ void sniffer.hydrate();
 void open();
 void syncPassiveObservers();
 void syncPreviewHeaderRules();
+void pageImports.sync();

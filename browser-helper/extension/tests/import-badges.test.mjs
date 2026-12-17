@@ -154,9 +154,11 @@ test("an isolated, click-through badge follows imported covers without modifying
   assert.deepEqual(f.requests.map((r) => r.message), [
     { type: "import_badges", entries: [{ href: href(1) }, { href: href(2) }] },
   ]);
+  const beforeReply = [...f.html.children];
+  assert.equal(f.html.children.length, 2);
   f.requests[0].resolve({ imported: [0] });
   await f.frame();
-  assert.equal(f.html.children.length, 2);
+  assert.deepEqual(f.html.children, beforeReply);
   assert.match(f.host.style.cssText, /position: fixed !important/);
   assert.match(f.host.style.cssText, /pointer-events: none !important/);
   assert.deepEqual(a.style, {});

@@ -74,7 +74,7 @@ test("the first cookie-only or generic grant includes future declared header col
   assert.deepEqual((await popup("https://alpha.example", { state: pendingPlan("trove.alpha", "https://alpha.example") })).requests, [ALL]);
   assert.deepEqual((await popup("https://example.invalid")).requests, [ALL]);
   const manifest = JSON.parse(await readFile(new URL("../manifest.json", import.meta.url)));
-  assert.equal(manifest.version, "0.6.20");
+  assert.equal(manifest.version, "0.6.21");
   assert.deepEqual(manifest.optional_permissions, ALL.permissions);
   assert.deepEqual(manifest.optional_host_permissions, ALL.origins);
 });

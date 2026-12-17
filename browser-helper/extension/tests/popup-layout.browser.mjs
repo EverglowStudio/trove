@@ -90,6 +90,15 @@ test("capture controls and final list/grid items stay reachable with long labels
     }
     for (const mode of ["grid", "list"]) {
       if (mode === "list") await page.locator("#ui-view-list").click();
+      const badge = page.locator('[data-item-index="0"] .imported-check');
+      assert.equal(await badge.count(), 1);
+      assert.equal(await page.locator('[data-item-index="1"] .imported-check').count(), 0);
+      assert.ok(await badge.evaluate((el) => {
+        const mark = el.getBoundingClientRect();
+        const thumb = el.parentElement.getBoundingClientRect();
+        return mark.width >= 18 && Math.abs(thumb.right - mark.right) <= 7
+          && Math.abs(thumb.bottom - mark.bottom) <= 7 && getComputedStyle(el).pointerEvents === "none";
+      }));
       const last = page.locator('[data-item-index="127"]').first();
       await last.locator("canvas").waitFor({ state: "attached" });
       await page.waitForFunction(() => document.querySelector('[data-item-index="127"] canvas').width === 100);

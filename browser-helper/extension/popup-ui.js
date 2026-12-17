@@ -1,8 +1,9 @@
+import { lookupDescriptor } from "./import-status.js";
 import { articlePublication, captureBatch } from "./capture-receipts.js";
 import { createImportTasks } from "./popup-tasks.js";
 import { uuidv7 } from "./uuidv7.js";
 import { canRetryPublication, hasPaidPreview, relayPublicationName } from "./relay-import.js";
-import { networkUrl, prepareCapture } from "./protocol.js";
+import { pageUrl, prepareCapture } from "./protocol.js";
 import { captureHeaders, collectDeepSearchSources } from "./page-capture.js";
 import { extractGenericPageSnapshot } from "./page-metadata.js";
 import {
@@ -51,6 +52,7 @@ export function applyQualitySelection(item, qualityId = null) {
       url: item.url,
       previewUrl: item.previewUrl,
       sourceKey: ownBaseSourceKey,
+      mediaExternalId: item.mediaExternalId ?? item.media_external_id,
       mimeType: item.mimeType,
       width: item.width,
       height: item.height,
@@ -79,6 +81,8 @@ export function applyQualitySelection(item, qualityId = null) {
     : (base.sourceKind === "hls_manifest" ? "direct_file" : base.sourceKind);
   item.previewUrl = isHls ? undefined : (chosen.url || base.previewUrl);
   item.sourceKey = chosen.source_key ?? base.sourceKey;
+  const mediaId = chosen.media_external_id ?? chosen.mediaExternalId ?? base.mediaExternalId;
+  item.mediaExternalId = item.media_external_id = mediaId;
   item.width = chosen.width ?? base.width;
   item.height = chosen.height ?? base.height;
   item.bitrateBps = chosen.bitrate_bps ?? base.bitrateBps;
@@ -261,7 +265,9 @@ export function initUnifiedUi({
   let manuallyToggledIds = new Set();
   let autoDeselectedIds = new Set();
   let expandedIds = new Set();
+  let dedupGeneration = 0;
   let dedupExistingMediaIds = new Set();
+  let dedupMediaByWork = null;
   let dedupExistingWorkIds = new Set();
   let dedupRegisteredMediaIds = new Set();
   let dedupRegisteredWorkIds = new Set();
@@ -281,10 +287,25 @@ export function initUnifiedUi({
   function isItemInCatalog(item) {
     if (!item) return false;
     const mediaExt = item.mediaExternalId || item.media_external_id;
-    if (mediaExt && dedupExistingMediaIds.has(mediaExt)) return true;
-    if (item.sourceKey && dedupExistingMediaIds.has(item.sourceKey)) return true;
-    if (item.id && dedupExistingMediaIds.has(item.id)) return true;
+    const media = dedupMediaByWork ? dedupMediaByWork.get(item.workExternalId) : dedupExistingMediaIds;
+    if (!media) return false;
+    if (mediaExt && media.has(mediaExt)) return true;
+    if (item.sourceKey && media.has(item.sourceKey)) return true;
+    if (!mediaExt && !item.sourceKey && item.id && media.has(item.id)) return true;
     return false;
+  }
+
+  // Only confirmed files affect the automatic selection. Respect manual edits.
+  function reconcileSelection(item) {
+    if (manuallyToggledIds.has(item.id)) return;
+    if (isItemInCatalog(item)) {
+      if (selectedIds.delete(item.id)) {
+        autoDeselectedIds.add(item.id);
+      }
+    } else if (autoDeselectedIds.has(item.id)) {
+      autoDeselectedIds.delete(item.id);
+      selectedIds.add(item.id);
+    }
   }
 
   function isItemRegisteredOnly(item) {
@@ -1627,6 +1648,7 @@ export function initUnifiedUi({
             btn.addEventListener("click", async () => { await importReusableRelayLink(link); });
           }
           actions.append(btn);
+          if (dedupExistingMediaIds.has(link.source_key)) actions.append(importedMark());
           box.append(head, meta, actions);
           reusableSection.append(box);
         }
@@ -1876,6 +1898,8 @@ export function initUnifiedUi({
             tasksBtn.addEventListener("click", () => { setActiveTab("tasks"); });
             actions.append(tasksBtn);
           }
+          if (dedupExistingMediaIds.has(req.selected_key)
+              || (st.publishedFileId && st.targetNodeId === effectiveCaptureNodeId())) actions.append(importedMark());
           if (actions.children.length) box.append(actions);
           reqSection.append(box);
         }
@@ -1923,6 +1947,15 @@ export function initUnifiedUi({
     return output;
   }
 
+  function importedMark() {
+    const mark = doc.createElement("span");
+    mark.className = "imported-check";
+    mark.setAttribute("role", "img");
+    mark.setAttribute("aria-label", "已导入");
+    mark.title = "已导入";
+    return mark;
+  }
+
   function renderMediaThumbnail(container, item) {
     container.replaceChildren();
     const sprite = sanitizeThumbnailSprite(item.thumbnailSprite);
@@ -1948,6 +1981,7 @@ export function initUnifiedUi({
       overlay.textContent = formatVideoOverlayText(item);
       container.append(overlay);
     }
+    if (isItemInCatalog(item)) container.append(importedMark());
   }
 
   function populateListBadges(badgesEl, item) {
@@ -2034,6 +2068,7 @@ export function initUnifiedUi({
       pill.addEventListener("click", (event) => {
         event?.stopPropagation?.();
         applyQualitySelection(item, variant.id);
+        reconcileSelection(item);
         const probe = hlsProbeStates.get(item.id)?.playlist;
         if (probe?.totalDurationSec && variant.bitrate_bps && !variant.size_bytes) {
           item.estimatedSizeBytes = Math.round((probe.totalDurationSec * variant.bitrate_bps) / 8);
@@ -2250,7 +2285,7 @@ export function initUnifiedUi({
 
     const meta = currentDescriptor?.pageMetadata ?? {};
     const workId = currentDescriptor?.workExternalId || currentDescriptor?.work_external_id || null;
-    const workInCatalog = Boolean(workId && dedupExistingWorkIds.has(workId));
+    const workInCatalog = dedupExistingWorkIds.has(workId);
     const workRegisteredOnly = Boolean(workId && !workInCatalog && dedupRegisteredWorkIds.has(workId));
     if (el("capture-meta-title")) {
       el("capture-meta-title").textContent = meta.title || currentTab?.title || "当前页面";
@@ -2552,7 +2587,7 @@ export function initUnifiedUi({
   }
 
   function applyBridgePush(connected, nextState, nextUnconfirmed) {
-    const wasConnected = Boolean(effectiveCaptureNodeId());
+    const previousTarget = effectiveCaptureNodeId();
     bridgeConnected = Boolean(connected);
     if (nextState?.host_connected || !bridgeConnected) nodeQueryFailed = false;
     if (nextState) bridgeState = nextState;
@@ -2563,8 +2598,9 @@ export function initUnifiedUi({
     renderAuthorBar();
     renderRelayCard();
     renderFooter();
-    if (!wasConnected && effectiveCaptureNodeId() && currentDescriptor) {
+    if (previousTarget !== effectiveCaptureNodeId() && currentDescriptor) {
       void Promise.all([queryCatalogDedup(), rehydrateRelayOperations()]).then(renderCaptureList);
+      renderCaptureList();
     }
   }
 
@@ -2652,7 +2688,9 @@ export function initUnifiedUi({
   }
 
   async function queryCatalogDedup() {
+    const run = ++dedupGeneration;
     dedupExistingMediaIds = new Set();
+    dedupMediaByWork = null;
     dedupExistingWorkIds = new Set();
     dedupRegisteredMediaIds = new Set();
     dedupRegisteredWorkIds = new Set();
@@ -2672,38 +2710,25 @@ export function initUnifiedUi({
       if (mediaIdSet.size >= 128) break;
     }
     const mediaIds = [...mediaIdSet];
-    if (!workIds.length && !mediaIds.length) return;
+    const hasCatalog = currentTab?.url && matchSiteAdapter(currentTab.url)?.importStatus;
+    if (!hasCatalog && !workIds.length && !mediaIds.length) return;
     try {
-      const resp = await api.runtime.sendMessage({
-        type: "bridge_rpc",
-        action: {
-          kind: "check_catalog_dedup",
-          target_node_id: targetNodeId,
-          provider,
-          work_external_ids: workIds,
-          media_external_ids: mediaIds
-        }
-      });
-      // Discard replies for superseded scans or target node changes.
-      if (scanGeneration !== reqGen || effectiveCaptureNodeId() !== reqNode) return;
-      if (resp?.result?.type === "catalog_dedup" && resp.result.dedup) {
-        dedupExistingWorkIds = new Set(resp.result.dedup.existing_work_ids ?? []);
-        dedupExistingMediaIds = new Set(resp.result.dedup.existing_media_ids ?? []);
-        dedupRegisteredWorkIds = new Set(resp.result.dedup.registered_work_ids ?? []);
-        dedupRegisteredMediaIds = new Set(resp.result.dedup.registered_media_ids ?? []);
-        // Reconcile auto-deselection strictly against confirmed published Catalog assets
-        // (`existing_*_ids`), never auto-deselecting source-only (`registered_*_ids`) matches.
-        for (const item of currentItems) {
-          if (manuallyToggledIds.has(item.id)) continue;
-          if (isItemInCatalog(item)) {
-            if (selectedIds.delete(item.id)) {
-              autoDeselectedIds.add(item.id);
-            }
-          } else if (autoDeselectedIds.has(item.id)) {
-            autoDeselectedIds.delete(item.id);
-            selectedIds.add(item.id);
-          }
-        }
+      const rpc = (action) => api.runtime.sendMessage({ type: "bridge_rpc", action });
+      const evidence = hasCatalog
+        ? await lookupDescriptor(rpc, targetNodeId, currentDescriptor, currentItems, currentTab.url)
+        : null;
+      const registration = hasCatalog ? null : (await rpc({
+        kind: "check_catalog_dedup", target_node_id: targetNodeId, provider,
+        work_external_ids: workIds, media_external_ids: mediaIds
+      }))?.result;
+      if (run !== dedupGeneration || scanGeneration !== reqGen || effectiveCaptureNodeId() !== reqNode) return;
+      if (evidence || (registration?.type === "catalog_dedup" && registration.dedup)) {
+        dedupExistingWorkIds = new Set(evidence ? (evidence.imported ? [workId] : []) : registration.dedup.existing_work_ids);
+        dedupExistingMediaIds = evidence?.media ?? new Set(registration.dedup.existing_media_ids);
+        dedupRegisteredWorkIds = new Set(registration?.dedup?.registered_work_ids);
+        dedupRegisteredMediaIds = new Set(registration?.dedup?.registered_media_ids);
+        dedupMediaByWork = evidence?.byWork ?? null;
+        for (const item of currentItems) reconcileSelection(item);
       }
     } catch { /* Dedup is advisory display. */ }
   }
@@ -2723,6 +2748,7 @@ export function initUnifiedUi({
     autoDeselectedIds = new Set();
     expandedIds = new Set();
     dedupExistingMediaIds = new Set();
+    dedupMediaByWork = null;
     dedupExistingWorkIds = new Set();
     dedupRegisteredMediaIds = new Set();
     dedupRegisteredWorkIds = new Set();
@@ -2938,7 +2964,7 @@ export function initUnifiedUi({
       if (adapter?.extractCapture) {
         descriptor = await adapter.extractCapture({
           tabId: tab.id,
-          url: networkUrl(tab.url),
+          url: pageUrl(tab.url),
           domSnapshot,
           observedSnapshots,
           sniffedMedia: sniffState?.media ?? []

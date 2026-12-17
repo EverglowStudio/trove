@@ -103,7 +103,8 @@
         marks.delete(element);
       }
     }
-    if (positions.size && !host.isConnected) document.documentElement.append(host);
+    // The shared DOM must look identical for hits, misses and unbound libraries.
+    if (!host.isConnected) document.documentElement.append(host);
     for (const [element, position] of positions) {
       let mark = marks.get(element);
       if (!mark) {
@@ -213,7 +214,10 @@
 
   globalThis.troveImportBadgesActive = true;
   const mutations = new MutationObserver(rescan);
-  mutations.observe(document, { attributes: true, childList: true, subtree: true });
+  mutations.observe(document, {
+    childList: true, subtree: true,
+    attributeFilter: ["href", "src", "data-src", "hidden", "aria-hidden", "data-post-id", "id", "class", "data-testid", "data-bg", "data-background"]
+  });
   window.addEventListener("scroll", schedule, { capture: true, passive: true, signal });
   window.addEventListener("resize", rescan, { signal });
   window.addEventListener("load", schedule, { capture: true, signal });

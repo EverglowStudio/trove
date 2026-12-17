@@ -1864,3 +1864,65 @@ fn capture_commands_require_distinct_v7_ids_and_allow_exact_readback() {
     decoded.validate(now).unwrap();
     assert!(matches!(decoded.action, BridgeAction::GetJob { command_id, .. } if command_id == id));
 }
+
+#[test]
+fn import_queries_are_bounded_and_cannot_supply_addresses_or_request_metadata() {
+    let probe = json!({"work_id":"fixture:work:42","media_ids":[]});
+    let frame = |probes: Vec<Value>| -> BridgeRequestFrame {
+        serde_json::from_value(json!({
+            "version": 1, "type": "bridge_request", "request_id":Uuid::now_v7().to_string(),
+            "action":{"kind":"check_imports","target_node_id":"nas-remote-1",
+                "provider":"trove.fixture","probes":probes}
+        }))
+        .unwrap()
+    };
+    frame(vec![probe.clone(); 32]).validate(0).unwrap();
+    assert!(frame(vec![probe; 33]).validate(0).is_err());
+    assert!(
+        frame(vec![
+            json!({"work_id":"work","media_ids":vec!["asset";129]})
+        ])
+        .validate(0)
+        .is_err()
+    );
+    let page = |source: &str| frame(vec![json!({"source_url":source,"media_ids":[]})]).validate(0);
+    page("https://works.example/42/").unwrap();
+    for source in [
+        "http://works.example/42/",
+        "https://works.example/42/?access=x",
+        "https://user@localhost/42/",
+        "https://works.example/42/#secret",
+        "file:///tmp/test",
+        "https://works.example:444/a",
+    ] {
+        assert!(page(source).is_err(), "{source}");
+    }
+    assert!(
+        serde_json::from_value::<BridgeAction>(json!({
+            "kind":"check_imports","provider":"trove.fixture","target_node_id":"mac-local",
+            "probes":[{"work_id":"42","media_ids":[]}],"socket":"/tmp/forbidden"
+        }))
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn import_query_cannot_fall_through_to_an_unbound_controller() {
+    let dir = Directory::new();
+    let mut browser = Browser::start(dir.config(), PROFILE1).await;
+    assert!(matches!(
+        browser.message().await,
+        wire::NativeMessage::Status(_)
+    ));
+    let result = capture_rpc(
+        &mut browser,
+        json!({
+            "kind":"check_imports","provider":"trove.fixture","target_node_id":"mac-local",
+            "probes":[{"work_id":"fixture:work:7","media_ids":[]}]
+        }),
+    )
+    .await;
+    assert_eq!(result["type"], "error");
+    assert_eq!(result["code"], "host_unavailable");
+    browser.close(Ok(())).await;
+}

@@ -485,3 +485,18 @@ and native process contracts before claiming the installed flow works.
 only for unpacked local checkouts without `update_url`. It accepts `dev_probe`
 and `dev_reload` strictly from the workspace reloader extension ID, requires no
 additional manifest permissions, and stays inactive in packaged distributions.
+
+
+## Imported items
+
+On supported HTTPS pages with site access, a green check in the lower right
+marks a work with at least one published primary file. The toolbar also marks
+the current detail page. The popup marks individual media only when the same
+work and media identity match. Its selection control is separate. This works
+for historical imports regardless of which client submitted them.
+
+The native host consults the synchronized local Catalog for the selected target.
+A missing check can mean the replica is catching up, the page is unsupported or
+a historical record has no stable identity. It does not establish that a file
+is absent. Only batch positions reach the isolated page script. See
+[registration and lookup](../native-protocol.md#published-import-evidence).

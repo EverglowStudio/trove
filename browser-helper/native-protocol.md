@@ -302,7 +302,7 @@ legacy `pending` or `watch_credentials` slots:
 - **Extension-to-host requests (`bridge_request` / `bridge_response`)**:
   Bounded typed actions (`get_bridge_state`, `set_target_preferences`,
   `capture_step`, `submit_capture`, `get_job`, `compare_receipts`,
-  `check_catalog_dedup`, `job_action`, `locate_local_item`,
+  `check_catalog_dedup`, `check_imports`, `job_action`, `locate_local_item`,
   `query_subscription`, `create_subscription`, `update_subscription`,
   `external_operation`).
   Preferences are persisted locally in `0600` JSON (`bridge-preferences.json`);
@@ -351,3 +351,26 @@ The target Management service checks the executor's descriptor during
 session for the configured remote account and retains the producing provider,
 source and account on the selected material. Selection requires no account
 inventory access or descriptor in plugin manifest metadata.
+
+
+## Published import evidence
+
+The native host answers `check_imports` locally. Its action contains
+`target_node_id`, the namespaced `provider`, and up to 32 `probes`. Each probe
+contains `work_id`, an optional canonical HTTPS `source_url`, and `media_ids`
+(128 total). The source URL must have no query, fragment or credentials. It is
+an exact lookup key scoped to the provider and is never fetched. A work ID,
+when present, takes precedence. The result is `import_status` with one entry
+per probe in order. Each has an `imported` boolean and a list of matched
+zero-based `media` positions. A work match alone does not imply a complete set.
+
+The default macOS registration uses the Trove mount LaunchAgent. A custom
+installation may pass `--launch-agent /absolute/path/to/mount.plist` to
+`tools/install_browser_native.py`. The installer verifies the local mount node,
+workspace and extension origin, and binds only configured synchronized peers.
+The host reads this user-only binding from `~/.trove/browser-native.catalog.json`
+beside the native socket directory. It contains the extension origin, local node
+ID, allowed remote node IDs, workspace ID and absolute platform socket path.
+The extension cannot override them. Keep the binding private (0600), and reload
+the extension after registration. An unbound, offline or changed target returns
+`host_unavailable`. It does not trigger downloads or switch capture targets.

@@ -150,7 +150,11 @@ pub(super) async fn controller_connection(
     result.and(cleanup)
 }
 
+mod imports;
 pub(super) struct BridgeHub {
+    pub(super) reads: JoinSet<imports::Completed>,
+    binding: Option<imports::Binding>,
+    reading: std::collections::HashSet<String>,
     browser_id: String,
     prefs_store: BridgePreferencesStore,
     configured_nodes: Vec<crate::native::BridgeNode>,
@@ -164,6 +168,9 @@ impl BridgeHub {
     pub fn new(browser_id: String, directory: &Path) -> Self {
         Self {
             browser_id,
+            binding: None,
+            reading: Default::default(),
+            reads: JoinSet::new(),
             prefs_store: BridgePreferencesStore::in_directory(directory),
             configured_nodes: load_configured_nodes(directory),
             active_state: None,
@@ -365,7 +372,9 @@ impl BridgeHub {
     ) -> Result<(), Error> {
         // A duplicated frame shares the outstanding reply. Replacing its
         // owner would send two writes and let the later one settle the first.
-        if self.inflight_requests.contains_key(&request.request_id) {
+        if self.inflight_requests.contains_key(&request.request_id)
+            || self.reading.contains(&request.request_id)
+        {
             return Ok(());
         }
         let now = wire::now()?;
@@ -389,6 +398,17 @@ impl BridgeHub {
         }
 
         match &request.action {
+            BridgeAction::CheckImports {
+                target_node_id,
+                provider,
+                probes,
+            } => self.read_imports(
+                &request.request_id,
+                target_node_id,
+                provider,
+                probes,
+                outgoing,
+            ),
             // Consent and destructive reads belong to this extension port only.
             // Never forward them to a controller or publish them in bridge state.
             BridgeAction::SetCaptureMetrics { enabled } => {

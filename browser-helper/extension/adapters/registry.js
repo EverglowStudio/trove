@@ -1,4 +1,4 @@
-import { networkUrl } from "../protocol.js";
+import { networkUrl, pageUrl } from "../protocol.js";
 import { registerPageAdapter, resetPageAdapters } from "../page-capture.js";
 
 const ADAPTER_ID = /^[a-z0-9][a-z0-9._-]{0,63}$/;
@@ -278,6 +278,8 @@ function sanitizeQualities(rawQualities) {
     if (format) entry.format = format;
     const sourceKey = cleanSingleLine(raw.source_key ?? raw.sourceKey, 512);
     if (sourceKey) entry.source_key = sourceKey;
+    const mediaId = cleanSingleLine(raw.media_external_id ?? raw.mediaExternalId, 512);
+    if (mediaId) entry.media_external_id = mediaId;
     out.push(entry);
     if (out.length >= MAX_ITEM_QUALITIES) break;
   }
@@ -524,6 +526,8 @@ function sanitizeCaptureItem(raw, index) {
     mediaExternalId,
     media_external_id: mediaExternalId
   };
+  const workId = cleanSingleLine(raw.workExternalId ?? raw.work_external_id, 512);
+  if (workId) item.workExternalId = workId;
   if (estimatedSizeBytes !== undefined) item.estimatedSizeBytes = estimatedSizeBytes;
   if (posterUrl !== undefined) item.posterUrl = posterUrl;
   if (thumbnailUrl !== undefined) item.thumbnailUrl = thumbnailUrl;
@@ -698,6 +702,7 @@ export function sanitizeCaptureDescriptor(raw, defaults = {}) {
  * - `matchesUrl(url: URL): boolean`
  * - `resolveAuthor?(url: URL, context?: { observedAuthor?: object, domSnapshot?: object, descriptor?: object }): AuthorDescriptor | null`
  * - `extractCapture?(context: { tabId, url, domSnapshot, observedSnapshots, sniffedMedia }): Promise<CaptureDescriptor | null> | CaptureDescriptor | null`
+ * - `importStatus?`: authorized HTTPS patterns, isolated scanner and work identity parser.
  * - `passiveObserver?`: `{ id, matches: string[], mainWorldScript?, isolatedBridgeScript?, messageType, normalizeObservation?(payload, tabUrl) }`
  * - `pageAdapter?`: `{ provider, matchesHost, capture, prepare }` (bridged to `page-capture.js`)
  */
@@ -720,6 +725,12 @@ export function registerSiteAdapter(adapter) {
   }
   if (adapter.previewHeaderRules !== undefined && !Array.isArray(adapter.previewHeaderRules)) {
     throw new Error("Site adapter previewHeaderRules must be an array.");
+  }
+  const status = adapter.importStatus;
+  if (status !== undefined && (!status || !Array.isArray(status.matches) || !status.matches.length
+      || !status.matches.every((pattern) => /^https:\/\/(?:\*\.)?(?:[a-z0-9-]+\.)+[a-z]{2,}\/\*$/.test(pattern))
+      || !/^observers\/[a-z0-9-]+\.js$/.test(status.script) || typeof status.identify !== "function")) {
+    throw new Error("Invalid import status configuration.");
   }
   if (adapter.passiveObserver !== undefined) {
     const obs = adapter.passiveObserver;
@@ -759,6 +770,7 @@ export function registerSiteAdapter(adapter) {
     matchesUrl: adapter.matchesUrl,
     resolveAuthor: adapter.resolveAuthor ?? null,
     extractCapture: wrappedExtract,
+    importStatus: status ? Object.freeze({ ...status, matches: Object.freeze([...status.matches]) }) : null,
     passiveObserver: adapter.passiveObserver ? Object.freeze({ ...adapter.passiveObserver }) : null,
     pageAdapter: adapter.pageAdapter ?? null
   });
@@ -784,7 +796,7 @@ export function listSiteAdapters() {
 
 export function matchSiteAdapter(rawUrl) {
   let url;
-  try { url = networkUrl(rawUrl); } catch { return null; }
+  try { url = pageUrl(rawUrl); } catch { return null; }
   for (const adapter of siteAdapters.values()) {
     try {
       if (adapter.matchesUrl(url)) return adapter;
@@ -801,7 +813,7 @@ export function resolveAuthorForUrl(rawUrl, context = {}) {
   const adapter = matchSiteAdapter(rawUrl);
   if (!adapter?.resolveAuthor) return null;
   let url;
-  try { url = networkUrl(rawUrl); } catch { return null; }
+  try { url = pageUrl(rawUrl); } catch { return null; }
   let raw;
   try { raw = adapter.resolveAuthor(url, context); } catch { return null; }
   const normalized = sanitizeAuthorDescriptor(raw, adapter);

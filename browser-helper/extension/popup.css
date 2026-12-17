@@ -949,3 +949,31 @@ dd { margin: 0 0 5px; overflow-wrap: anywhere; white-space: pre-wrap; }
 .account-auth-note { margin-bottom: 0; }
 #manual-tools { margin-top: 8px; border-top: 1px solid var(--border); padding-top: 8px; }
 #manual-tools summary { cursor: pointer; font-size: 12px; color: var(--muted); }
+
+/* A receipt is separate from the interactive selection control. */
+.imported-check {
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  box-sizing: border-box;
+  border: 1.5px solid white;
+  border-radius: 50%;
+  background: linear-gradient(145deg, #24c980, #048255);
+  box-shadow: 0 1px 4px #001e2652, 0 0 0 1px #003e2826;
+  pointer-events: none;
+}
+.imported-check::after {
+  content: "";
+  width: 7px;
+  height: 4px;
+  border: solid white;
+  border-width: 0 0 2px 2px;
+  transform: translateY(-1px) rotate(-45deg);
+}
+.media-thumb .imported-check,
+.grid-thumb .imported-check { position: absolute; bottom: 3px; right: 3px; }
+.grid-thumb .imported-check { width: 21px; height: 21px; bottom: 5px; right: 5px; }
+.media-thumb:has(.imported-check) .video-overlay-badge { bottom: auto; top: 2px; left: 2px; padding: 1px 2px; }
+.relay-actions .imported-check { margin-inline-start: auto; align-self: center; }

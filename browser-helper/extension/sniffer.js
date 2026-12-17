@@ -294,6 +294,7 @@ const BADGE_COLORS = Object.freeze({
   neutral: "#4b5563",
   media: "#2563eb",
   site: "#15803d",
+  imported: "#078154",
   attention: "#dc2626"
 });
 
@@ -302,7 +303,7 @@ export function updateTabBadge(api, tabId, count, tone = "media") {
       || typeof api?.action?.setBadgeText !== "function") {
     return;
   }
-  const text = count > 99 ? "99+" : count > 0 ? String(count) : "";
+  const text = tone === "imported" ? "✓" : count > 99 ? "99+" : count > 0 ? String(count) : "";
   try {
     void Promise.resolve(api.action.setBadgeText({ tabId, text })).catch(() => {});
     if (text && typeof api.action.setBadgeBackgroundColor === "function") {
@@ -336,6 +337,7 @@ export function normalizePageUrl(rawUrl) {
  */
 export class MediaSniffer {
   #tabs = new Map();
+  #imported = new Set();
   #observations = new Map();
   #tabDocs = new Map();
   #tabTouchedAt = new Map();
@@ -474,6 +476,7 @@ export class MediaSniffer {
   }
 
   #pruneTabForSpaUrl(tabId, nextUrl, documentId) {
+    this.#imported.delete(tabId);
     const existingMedia = this.#tabs.get(tabId);
     if (existingMedia) {
       const keptMedia = nextUrl ? existingMedia.filter((item) => item.pageUrl === nextUrl) : [];
@@ -816,16 +819,27 @@ export class MediaSniffer {
     return deduplicateMediaItems(items, { minImageDimension });
   }
 
+  markImported(tabId, value) {
+    if (value) this.#imported.add(tabId);
+    else if (!this.#imported.delete(tabId)) return;
+    this.syncBadge(tabId);
+  }
+
+  badge(tabId, count, tone) {
+    updateTabBadge(this.#api, tabId, count, this.#imported.has(tabId) ? "imported" : tone);
+  }
+
   syncBadge(tabId, toneOverride) {
     const mediaCount = this.getMedia(tabId).length;
     const obs = this.#observations.get(tabId) ?? [];
     const obsAssetCount = obs.reduce((acc, entry) => acc + (entry.snapshot?.assets?.length ?? 0), 0);
     const total = Math.max(mediaCount, obsAssetCount);
     const tone = toneOverride ?? (obs.length > 0 ? "site" : "media");
-    updateTabBadge(this.#api, tabId, total, tone);
+    this.badge(tabId, total, tone);
   }
 
   clearTab(tabId) {
+    this.#imported.delete(tabId);
     const hadData = this.#tabs.has(tabId) || this.#observations.has(tabId);
     this.#tabs.delete(tabId);
     this.#observations.delete(tabId);

@@ -10,7 +10,8 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use trove_browser_contract::{Capture, text};
+use trove_browser_contract::{Capture, http_url, text};
+use trove_core::library::catalog::import_status::{ImportMatch, ImportProbe};
 
 use super::{Error, MAX_CONTROL_BYTES, MAX_FRAME_BYTES, wire};
 
@@ -595,6 +596,11 @@ pub enum BridgeAction {
         route_mode: Option<String>,
         capture: Box<Capture>,
     },
+    CheckImports {
+        target_node_id: String,
+        provider: String,
+        probes: Vec<ImportProbe>,
+    },
     CheckCatalogDedup {
         target_node_id: String,
         provider: String,
@@ -702,6 +708,9 @@ pub enum BridgeResult {
         elapsed_ms: u64,
         artifact_digest: Option<String>,
         commands: Vec<CaptureCommand>,
+    },
+    ImportStatus {
+        matches: Vec<ImportMatch>,
     },
     CatalogDedup {
         dedup: CatalogDedupResult,
@@ -1131,6 +1140,49 @@ impl BridgeRequestFrame {
                     text(mode, 128).map_err(|_| Error::InvalidRequest)?;
                 }
                 capture.validate(now).map_err(|_| Error::InvalidRequest)
+            }
+            BridgeAction::CheckImports {
+                target_node_id,
+                provider,
+                probes,
+            } => {
+                validate_id(target_node_id)?;
+                validate_provider(
+                    provider
+                        .strip_prefix("trove.")
+                        .ok_or(Error::InvalidRequest)?,
+                )?;
+                if probes.is_empty()
+                    || probes.len() > 32
+                    || probes.iter().map(|p| p.media_ids.len()).sum::<usize>()
+                        > MAX_BRIDGE_DEDUP_IDS
+                {
+                    return Err(Error::ResourceExhausted);
+                }
+                for probe in probes {
+                    if probe.work_id.is_none() && probe.source_url.is_none() {
+                        return Err(Error::InvalidRequest);
+                    }
+                    for key in probe.work_id.iter().chain(&probe.media_ids) {
+                        text(key, 512).map_err(|_| Error::InvalidRequest)?;
+                        if key.contains(['/', '?', '#', '=']) {
+                            return Err(Error::InvalidRequest);
+                        }
+                    }
+                    if let Some(url) = &probe.source_url {
+                        let parsed = http_url(url).map_err(|_| Error::InvalidRequest)?;
+                        if url.len() > 2048
+                            || parsed.scheme() != "https"
+                            || parsed.query().is_some()
+                            || parsed.as_str() != url
+                            || parsed.path() == "/"
+                            || parsed.port().is_some()
+                        {
+                            return Err(Error::InvalidRequest);
+                        }
+                    }
+                }
+                Ok(())
             }
             BridgeAction::CheckCatalogDedup {
                 target_node_id,

@@ -288,6 +288,7 @@ where
     let (outgoing, mut outgoing_rx) = mpsc::channel::<Outgoing>(16);
     let mut publication = status::Publication::new(hello.browser_id.clone());
     let mut bridge_hub = bridge::BridgeHub::new(hello.browser_id.clone(), &config.directory);
+    bridge_hub.bind_catalog(&config);
     // A newly connected extension must never retain a previous host's cards.
     outgoing
         .try_send(publication.initial()?)
@@ -413,6 +414,9 @@ where
                     };
                     let _ = active.reply.send(response);
                 }
+                Some(done) = bridge_hub.reads.join_next(), if !bridge_hub.reads.is_empty() => {
+                    bridge_hub.finish_read(done.map_err(|_| Error::Protocol)?, &outgoing)?;
+                }
                 joined = io_tasks.join_next(), if !io_tasks.is_empty() => {
                     joined.ok_or(Error::Disconnected)?.map_err(|_| Error::Protocol)??;
                 }
@@ -510,6 +514,7 @@ where
             .terminal
             .send(Reply::error(observer.request.id(), Error::Disconnected));
     }
+    bridge_hub.reads.shutdown().await;
     drop(commands);
     drop(outgoing);
     let mut joined = Ok(());

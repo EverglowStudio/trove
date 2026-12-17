@@ -1020,6 +1020,11 @@ test("An adapter can offer a single background import per owned target without s
   complete({ result: { type: "external_operation", result: receipt } });
   await continuing;
   assert.equal(resumed.ui.getState().relayRequestStates["file:b"].phase, "published");
+  const imported = () => resumed.section.findAll((e) => e.className === "imported-check").length;
+  assert.equal(imported(), 1);
+  push({ type: "bridge_state_push", connected: true,
+    state: { ...state, preferences: { capture_target_node_id: "mac-local" } } });
+  assert.equal(imported(), 0);
   restored = undefined;
   optIn = "true";
   const ordinary = await open();
