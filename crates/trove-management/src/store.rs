@@ -181,8 +181,8 @@ impl ManagementStore {
         Ok(checked.node_id)
     }
 
-    /// Recover external dispatch fences in one transaction. Borrows the caller's
-    /// pool without schema open, initialization, plugins, network or workers.
+    /// Recover external dispatch fences and provider windows in one transaction.
+    /// Borrow the caller's pool without initialization, plugins, network or workers.
     /// Caller retains all offline gates through pool close and final Check.
     pub async fn recover_offline(connection: &DatabaseConnection) -> Result<()> {
         let store = Self {
@@ -212,18 +212,19 @@ impl ManagementStore {
                 return Err(Error::Conflict);
             }
             crate::external::recover_in_transaction(&tx, &node_id).await?;
-            Ok(())
+            store.recover_provider_windows(&tx).await
         }
         .await;
         finish(tx, result).await
     }
 
     /// Before starting any NAS workers, the exclusive owner resolves uncertain
-    /// dispatches to Unknown. A crash can never authorize another send.
+    /// dispatches to Unknown and starts the wait for abandoned provider windows.
     pub async fn recover_dispatches_on_owner_start(&self) -> Result<u64> {
         let tx = self.begin().await?;
         let result = async {
             Self::lock(&tx).await?;
+            self.recover_provider_windows(&tx).await?;
             crate::external::recover_in_transaction(&tx, &self.node_id).await
         }
         .await;

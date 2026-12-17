@@ -120,9 +120,7 @@ impl DataCallPolicy for ProviderCalls {
                 .lock()
                 .expect("provider usage")
                 .as_ref()
-                .ok_or_else(|| ConnectError::failed_precondition("provider window closed"))?
-                .used
-                .store(true, Ordering::Release);
+                .ok_or_else(|| ConnectError::failed_precondition("provider window closed"))?;
             return Ok(());
         }
         let mut denied = ConnectError::resource_exhausted("provider wait in effect");
@@ -131,6 +129,16 @@ impl DataCallPolicy for ProviderCalls {
             .response_headers_mut()
             .insert("retry-after", seconds.into());
         Err(denied)
+    }
+
+    fn dispatched(&self) {
+        self.usage
+            .lock()
+            .expect("provider usage")
+            .as_ref()
+            .expect("admitted provider window")
+            .dispatched
+            .store(true, Ordering::Release);
     }
 
     fn failed(&self, error: &ConnectError) {
@@ -226,6 +234,8 @@ mod tests {
         );
         a.admit().unwrap();
         b.admit().unwrap();
+        a.dispatched();
+        b.dispatched();
         a.failed(&wait("13"));
         let error = b.admit().unwrap_err();
         assert_eq!(retry::rpc_wait_ms(&error, 1000), 13000);

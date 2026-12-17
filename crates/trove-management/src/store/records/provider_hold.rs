@@ -72,6 +72,46 @@ impl ProviderWindow {
         }
         Ok(())
     }
+
+    /// Resolve abandoned markers once, under the exclusive recovery fence.
+    /// Explicit holds keep their own deadline and apply to every instance.
+    pub(crate) async fn recover_open(
+        tx: &DatabaseTransaction,
+        until_ms: i64,
+        active: impl Fn(&str) -> bool,
+    ) -> Result<()> {
+        let mut after = String::new();
+        loop {
+            let page = rows::Entity::find()
+                .filter(rows::Column::Kind.eq(KIND_PROVIDER_WINDOW))
+                .filter(rows::Column::Id.gt(&after))
+                .order_by_asc(rows::Column::Id)
+                .limit(u64::from(MAX_PAGE))
+                .all(tx)
+                .await?;
+            if page.is_empty() {
+                return Ok(());
+            }
+            for row in page {
+                let mut window: Self = decode_ext(&row.payload)?;
+                if window.until_ms.is_none() && !active(&row.remote_key) {
+                    validate_offline_row(tx, &row).await?;
+                    window.until_ms = Some(until_ms);
+                    window.validate()?;
+                    upsert_ext_in(
+                        tx,
+                        KIND_PROVIDER_WINDOW,
+                        &row.workspace,
+                        &row.provider,
+                        &row.remote_key,
+                        &window,
+                    )
+                    .await?;
+                }
+                after = row.id;
+            }
+        }
+    }
 }
 
 pub(crate) async fn provider_window(

@@ -13,17 +13,27 @@ async fn discover(h: &Harness, target: &str, instance: &str) -> Gate {
     gate
 }
 
-async fn expect_quiet(h: &Harness, due: &SubscriptionKey, at: i64) {
-    assert_eq!(state(h, due).await.checkpoint, FEED_HEAD);
-    // Observe the actual SDK boundary after a completed scheduler pass.
-    // Either pending admission or a deferred dispatch is acceptable.
-    if let Ok((tag, socket)) = timeout(Duration::from_millis(250), accept_tagged_gate(h)).await {
-        Gate(Some(socket)).release().await;
-        panic!(
-            "SDK Discover {tag} began {} ms before quota recovery",
-            RESUME - at
-        );
+async fn expect_quiet(h: &Harness, due: &SubscriptionKey, account: &str, provider: &str, at: i64) {
+    // The scheduler may finish a pass while the executor still sleeps on an
+    // earlier clock value. Wait for this account's actual execution gate.
+    let recheck = h
+        .management
+        .store
+        .provider_window_recheck_for_test(SPACE, provider, account, at);
+    tokio::select! {
+        biased;
+        (tag, socket) = accept_tagged_gate(h) => {
+            Gate(Some(socket)).release().await;
+            panic!("SDK Discover {tag} began {} ms before quota recovery", RESUME - at);
+        }
+        result = timeout(LIMIT, recheck) => {
+            let until = result.expect("executor did not recheck the injected clock").unwrap();
+            assert_eq!(until, RESUME);
+        }
     }
+    let pending = state(h, due).await;
+    assert!(pending.active_command_id.is_some());
+    assert_eq!(pending.checkpoint, FEED_HEAD);
 }
 
 async fn check(h: &Harness, clock: &AtomicI64) {
@@ -72,7 +82,7 @@ async fn check(h: &Harness, clock: &AtomicI64) {
     assert_ne!(replacement.instance_id, original.instance_id);
 
     scan(due_at).await;
-    expect_quiet(h, &due, due_at).await;
+    expect_quiet(h, &due, &account, &replacement.plugin_id, due_at).await;
 
     let peer = subscribe(h, &other, QUOTA_OTHER, 3600).await;
     discover(h, QUOTA_OTHER, &replacement.instance_id)
@@ -81,7 +91,7 @@ async fn check(h: &Harness, clock: &AtomicI64) {
         .await;
     settled(h, &peer, FEED_HEAD).await;
     scan(RESUME - 1).await;
-    expect_quiet(h, &due, RESUME - 1).await;
+    expect_quiet(h, &due, &account, &replacement.plugin_id, RESUME - 1).await;
 
     clock.store(RESUME, Ordering::SeqCst);
     h.management.wake_subscription_scheduler();
