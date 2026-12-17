@@ -472,9 +472,15 @@ impl ManagementStore {
             {
                 order.reject("account_unavailable");
             } else if let Some(account) = &config.account_ref
-                && let Some(command) =
-                    Self::account_blocker(tx, &config.execution_node_id, account, &key.item_id)
-                        .await?
+                && let Some(command) = self
+                    .account_blocker(
+                        tx,
+                        &config.execution_node_id,
+                        account,
+                        &key.item_id,
+                        RunKind::Exclusive,
+                    )
+                    .await?
             {
                 order.defer("account_busy", "account", Some(command));
             } else if let Some(run) = self

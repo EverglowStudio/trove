@@ -2,11 +2,13 @@
 mod history;
 pub(crate) use history::MARKER as HISTORY_MARKER;
 pub(crate) mod manual;
+mod run_kind;
 use super::{
     entities::{binding, subscription_run as runs, subscription_runtime as states},
     records::{self, PendingFilterRebind, SubscriptionRuntimeExt},
     *,
 };
+pub(crate) use run_kind::RunKind;
 use sea_orm::{ActiveModelTrait, IntoActiveModel};
 use std::collections::{BTreeMap, BTreeSet};
 use trove_core::library::{
@@ -1916,6 +1918,23 @@ impl ManagementStore {
         } else {
             next_window(&queue, config.enabled).cloned()
         };
+        // The caller holds the management lock. Recheck the actual selection
+        // before merging a pending receipt or reserving a job in this transaction.
+        if let Some(account) = &config.account_ref {
+            let kind = match &admission {
+                Admission::Scheduled | Admission::History | Admission::CheckHistory(_) => {
+                    RunKind::selected(window.as_ref())
+                }
+                _ => RunKind::Exclusive,
+            };
+            if self
+                .account_blocker(tx, &config.execution_node_id, account, &key.item_id, kind)
+                .await?
+                .is_some()
+            {
+                return Ok(None);
+            }
+        }
         let command = ::uuid::Uuid::now_v7().to_string();
         if window.is_none()
             && matches!(admission, Admission::Scheduled)
@@ -2256,21 +2275,41 @@ impl ManagementStore {
         account_id: &str,
         exclude_subscription_id: &str,
     ) -> Result<bool> {
-        Ok(Self::account_blocker(
-            &self.connection,
+        self.has_conflicting_account_run(
             execution_node_id,
             account_id,
             exclude_subscription_id,
+            RunKind::Exclusive,
         )
-        .await?
-        .is_some())
+        .await
+    }
+
+    pub(crate) async fn has_conflicting_account_run(
+        &self,
+        execution_node_id: &str,
+        account_id: &str,
+        exclude_subscription_id: &str,
+        kind: RunKind,
+    ) -> Result<bool> {
+        Ok(self
+            .account_blocker(
+                &self.connection,
+                execution_node_id,
+                account_id,
+                exclude_subscription_id,
+                kind,
+            )
+            .await?
+            .is_some())
     }
 
     async fn account_blocker(
+        &self,
         db: &impl ConnectionTrait,
         execution_node_id: &str,
         account_id: &str,
         exclude_subscription_id: &str,
+        kind: RunKind,
     ) -> Result<Option<String>> {
         let active_commands: Vec<String> = states::Entity::find()
             .select_only()
@@ -2296,7 +2335,20 @@ impl ManagementStore {
                 .all(db)
                 .await?;
             for run in active_runs {
-                if selectors(&run)?.account_id.as_deref() == Some(account_id) {
+                if selectors(&run)?.account_id.as_deref() != Some(account_id) {
+                    continue;
+                }
+                if execution_node_id != self.node_id
+                    || kind == RunKind::Exclusive
+                    || (kind == RunKind::Ordinary && run.window_id.is_none())
+                {
+                    return Ok(Some(run.command_id));
+                }
+                let state = states::Entity::find_by_id(&run.subscription_item_id)
+                    .one(db)
+                    .await?
+                    .ok_or(Error::Schema)?;
+                if kind.conflicts(RunKind::stored(db, &state, &run, account_id).await?) {
                     return Ok(Some(run.command_id));
                 }
             }
@@ -2404,11 +2456,27 @@ impl ManagementStore {
             {
                 return Ok(false);
             }
-            let mut history = runs::Entity::find_by_id(&run.command_id)
+            let current = runs::Entity::find_by_id(&run.command_id)
                 .one(&tx)
                 .await?
-                .ok_or(Error::Schema)?
-                .into_active_model();
+                .ok_or(Error::Schema)?;
+            if reuse && let Some(account) = selectors(&current)?.account_id {
+                let kind = RunKind::stored(&tx, &row, &current, &account).await?;
+                if self
+                    .account_blocker(
+                        &tx,
+                        &current.execution_node_id,
+                        &account,
+                        &current.subscription_item_id,
+                        kind,
+                    )
+                    .await?
+                    .is_some()
+                {
+                    return Ok(false);
+                }
+            }
+            let mut history = current.into_active_model();
             let mut runtime = row.into_active_model();
             runtime.paused_reason = Set(None);
             runtime.next_check_at_ms = Set(Some(now));
