@@ -2,8 +2,8 @@ use super::*;
 use std::net::Shutdown;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use weft_plugin_sdk::{
-    ActionRequest, ActionResponse, DiscoveryFrame, ErrorCode, Progress, ProgressPhase,
-    ProgressStageState, ProgressTotalKind, ProgressUnit, ReadFrame,
+    DiscoveryFrame, ErrorCode, Progress, ProgressPhase, ProgressStageState, ProgressTotalKind,
+    ProgressUnit, ReadFrame,
 };
 
 const ACCOUNT: &str = "ba680d2a-4141-4aec-baac-000000000001";
@@ -15,7 +15,7 @@ fn manifest() -> Manifest {
         plugin_id: "fixture".into(),
         artifact: "v7".into(),
         capabilities: vec!["discover".into(), "read".into(), "action".into()],
-        metadata: br#"{"fixture":true}"#.to_vec(),
+        metadata: br#"{"subscriptions":{}}"#.to_vec(),
         incremental_discovery: true,
         max_concurrent_jobs: Some(2),
         ..Default::default()
@@ -80,7 +80,11 @@ impl Fixture {
 
 impl Plugin for Fixture {
     fn manifest(&self) -> Manifest {
-        manifest()
+        let mut declaration = manifest();
+        if env::var_os("FIXTURE_DISCOVERY_STATS").is_some() {
+            declaration.metadata = br#"{"discovery_stats":true}"#.to_vec();
+        }
+        declaration
     }
 
     async fn discover_stream(
@@ -200,10 +204,30 @@ impl Plugin for Fixture {
         Ok(())
     }
 
-    async fn action(&self, call: Call, _: ActionRequest) -> Result<ActionResponse, ConnectError> {
+    async fn action(
+        &self,
+        call: Call,
+        request: ActionRequest,
+    ) -> Result<ActionResponse, ConnectError> {
+        assert_eq!(request.action, "trove.discovery_stats.v1");
+        assert_eq!(request.invocation.as_option(), Some(&call.invocation));
+        assert_eq!(call.account_ref(), None);
+        assert_eq!(call.invocation.attempt, 7);
+        assert!(request.payload.is_empty() && request.context.is_empty());
+        let payload = match call.invocation.request_id.as_str() {
+            "stats-invalid" => br#"{"secret":"private detail"}"#.to_vec(),
+            "stats-oversized" => vec![b' '; 4097],
+            "stats-error" => return Err(ConnectError::permission_denied("private detail")),
+            "stats-held" => {
+                *self.held.lock().unwrap() = Some(call.invocation.lease_id);
+                let _gate = self.event(b'A').await;
+                return std::future::pending().await;
+            }
+            _ => panic!("unexpected forwarding"),
+        };
         Ok(ActionResponse {
             invocation: Some(call.invocation).into(),
-            payload: b"unexpected forwarding".to_vec(),
+            payload,
             ..Default::default()
         })
     }
@@ -336,6 +360,78 @@ impl Rig {
     }
 }
 
+fn stats_request() -> ActionRequest {
+    ActionRequest {
+        action: "trove.discovery_stats.v1".into(),
+        ..Default::default()
+    }
+}
+
+#[tokio::test]
+async fn discovery_stats_restricts_inputs_redacts_failures_and_drains_cancellation() {
+    timeout(WAIT, async {
+        let rig = Rig::new();
+        let owner = Host::new();
+        let mut registration = rig.executor();
+        if let Endpoint::Executable(exe) = &mut registration.endpoint {
+            exe.env.extend([(
+                OsString::from("FIXTURE_DISCOVERY_STATS"),
+                OsString::from("1"),
+            )]);
+        }
+        let plugin = owner.register(registration).await.unwrap();
+        let mut lifetime = rig.event(b'P').await;
+        let anonymous = Attempt::new("stats-denied", 7).unwrap();
+        let account = attempt();
+        let mut other = stats_request();
+        other.action.push_str(".other");
+        let mut with_payload = stats_request();
+        with_payload.payload.push(1);
+        let mut with_context = stats_request();
+        with_context.context.push(1);
+        for (scope, request) in [
+            (&anonymous, other),
+            (&anonymous, with_payload),
+            (&anonymous, with_context),
+            (&account, stats_request()),
+        ] {
+            assert!(matches!(plugin.action(scope, request, WAIT).await,
+                Err(Error::Rpc(e)) if e.code == ErrorCode::Unimplemented));
+        }
+        for (id, code) in [
+            ("stats-invalid", ErrorCode::DataLoss),
+            ("stats-oversized", ErrorCode::DataLoss),
+            ("stats-error", ErrorCode::PermissionDenied),
+        ] {
+            let attempt = Attempt::new(id, 7).unwrap();
+            let error = plugin
+                .action(&attempt, stats_request(), WAIT)
+                .await
+                .unwrap_err();
+            assert!(matches!(&error, Error::Rpc(e) if e.code == code));
+            assert!(!format!("{error:?}").contains("private detail"));
+        }
+
+        let attempt = Attempt::new("stats-held", 7).unwrap();
+        let result = plugin.action(&attempt, stats_request(), WAIT);
+        tokio::pin!(result);
+        let _held = tokio::select! {
+            result = &mut result => panic!("unexpected early return: {result:?}"),
+            held = rig.event(b'A') => held,
+        };
+        attempt.cancel();
+        tokio::select! {
+            result = &mut result => panic!("cancel returned before cleanup: {result:?}"),
+            mut finish = rig.event(b'F') => finish.write_u8(1).await.unwrap(),
+        }
+        assert!(matches!(result.await, Err(Error::Cancelled)));
+        owner.close().await.unwrap();
+        assert_eq!(lifetime.read_u8().await.unwrap(), b'D');
+    })
+    .await
+    .unwrap();
+}
+
 #[tokio::test]
 async fn forwards_read_only_calls_and_drains_only_the_cancelled_sibling() {
     timeout(WAIT, round_trip()).await.unwrap();
@@ -351,6 +447,11 @@ async fn round_trip() {
         .instance_id
         .clone_from(&plugin.manifest().instance_id);
     assert_eq!(plugin.manifest(), &expected);
+    let anonymous = Attempt::new("stats-disabled", 7).unwrap();
+    assert!(
+        matches!(plugin.action(&anonymous, stats_request(), WAIT).await,
+        Err(Error::Rpc(e)) if e.code == ErrorCode::Unimplemented)
+    );
     let attempt = attempt();
     let denied = plugin
         .action(

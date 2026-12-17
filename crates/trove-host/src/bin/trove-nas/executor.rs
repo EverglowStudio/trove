@@ -17,18 +17,22 @@ use tokio::{
     net::{UnixListener, UnixStream},
     time::timeout,
 };
+use trove_core::library::views::ProviderManifestMetadata;
 use weft_plugin_host::{
     Attempt, CONTROL_TIMEOUT, Endpoint, Error, Executable, FrameStream, Host, PluginHandle,
     ProgressReceiver, ProgressSink, Registration,
 };
 use weft_plugin_sdk::{
-    CacheStats, Call, CancellationToken, ConnectError, DiscoverRequest, DiscoveryStream,
-    Invocation, Manifest, PROTOCOL_VERSION, Plugin, PluginStream, ProviderCapacity, ReadRequest,
-    ReleaseRequest, Server, Target, process_slots,
+    ActionRequest, ActionResponse, CacheStats, Call, CancellationToken, ConnectError,
+    DiscoverRequest, DiscoveryStream, Invocation, Manifest, PROTOCOL_VERSION, Plugin, PluginStream,
+    ProviderCapacity, ReadRequest, ReleaseRequest, Server, Target, process_slots,
 };
 
 #[cfg(test)]
 mod tests;
+
+const DISCOVERY_STATS_ACTION: &str = "trove.discovery_stats.v1";
+const MAX_DISCOVERY_STATS_BYTES: usize = 4096;
 
 pub async fn run() -> Result<(), Box<dyn std::error::Error>> {
     run_with_args(env::args_os().skip(1)).await
@@ -251,7 +255,41 @@ fn inner_attempt(call: &Call) -> Result<Attempt, ConnectError> {
         .map_err(call_error)
 }
 
+fn discovery_stats_payload(payload: &[u8]) -> Option<Vec<u8>> {
+    if payload.len() > MAX_DISCOVERY_STATS_BYTES {
+        return None;
+    }
+    let stats = trove_management::DiscoveryStats::parse(payload)?;
+    let normalized = serde_json::to_vec(&stats).ok()?;
+    (normalized.len() <= MAX_DISCOVERY_STATS_BYTES).then_some(normalized)
+}
+
 impl Gateway {
+    async fn unary<T, F>(
+        &self,
+        call: &Call,
+        open: impl FnOnce(PluginHandle, Attempt) -> F,
+    ) -> Result<T, ConnectError>
+    where
+        T: Clone + Send + Sync + 'static,
+        F: Future<Output = Result<T, Error>> + Send + 'static,
+    {
+        let attempt = inner_attempt(call)?;
+        let cancel = attempt.clone();
+        // The SDK can drop this unary future on cancellation. Keep the same
+        // in-flight operation alive for finish_call to cancel and join.
+        let operation = open(self.provider.clone(), attempt).shared();
+        let drain = operation.clone();
+        self.calls.lock().expect("executor leases").insert(
+            call.invocation.lease_id,
+            Box::pin(async move {
+                cancel.cancel();
+                drain_result(drain.await.map(|_| ()))
+            }),
+        );
+        operation.await.map_err(call_error)
+    }
+
     fn forward<F: Send + 'static>(
         &self,
         call: Call,
@@ -331,7 +369,7 @@ fn call_error(error: Error) -> ConnectError {
 impl Plugin for Gateway {
     fn manifest(&self) -> Manifest {
         // Preserve the full verified declaration for the owner's comparison.
-        // Server assigns its own instance ID. Action keeps SDK's refusal.
+        // Server assigns its own instance ID.
         self.provider.manifest().clone()
     }
 
@@ -384,26 +422,58 @@ impl Plugin for Gateway {
             &call.invocation,
             request.target.as_option_mut(),
         )?;
-        let attempt = inner_attempt(&call)?;
-        let cancel = attempt.clone();
-        let provider = self.provider.clone();
-        // The SDK can drop this unary future on cancellation. Keep the same
-        // in-flight operation alive for finish_call to cancel and join.
-        let release = async move {
+        self.unary(&call, |provider, attempt| async move {
             provider
                 .release_when_ready(&attempt, request, CALL_TIMEOUT)
                 .await
+        })
+        .await
+    }
+
+    async fn action(
+        &self,
+        call: Call,
+        request: ActionRequest,
+    ) -> Result<ActionResponse, ConnectError> {
+        let manifest = self.provider.manifest();
+        if request.action != DISCOVERY_STATS_ACTION
+            || !request.payload.is_empty()
+            || !request.context.is_empty()
+            || call.account_ref().is_some()
+            || call.invocation.lease_id == 0
+            || call.invocation.instance_id.is_empty()
+            || request.invocation.as_option() != Some(&call.invocation)
+            || !manifest.capabilities.iter().any(|c| c == "action")
+            || !ProviderManifestMetadata::parse(&manifest.metadata)
+                .is_ok_and(|metadata| metadata.discovery_stats)
+        {
+            return Err(ConnectError::unimplemented("action not supported"));
         }
-        .shared();
-        let drain = release.clone();
-        self.calls.lock().expect("executor leases").insert(
-            call.invocation.lease_id,
-            Box::pin(async move {
-                cancel.cancel();
-                drain_result(drain.await)
-            }),
-        );
-        release.await.map_err(call_error)
+
+        // Rebuild both envelopes. Only the fixed operation and typed counters
+        // cross this boundary, never arbitrary fields or provider error details.
+        let payload = self
+            .unary(&call, |provider, attempt| async move {
+                provider
+                    .action(
+                        &attempt,
+                        ActionRequest {
+                            action: DISCOVERY_STATS_ACTION.into(),
+                            ..Default::default()
+                        },
+                        CALL_TIMEOUT,
+                    )
+                    .await
+                    .map(|response| discovery_stats_payload(&response.payload))
+            })
+            .await
+            .map_err(|error| ConnectError::new(error.code, "provider discovery stats failed"))?
+            .ok_or_else(|| ConnectError::data_loss("invalid provider discovery stats"))?;
+        Ok(ActionResponse {
+            invocation: Some(call.invocation).into(),
+            payload,
+            ..Default::default()
+        })
     }
 
     async fn read(

@@ -1334,6 +1334,7 @@ fn initial_window_utc_boundaries_filter_normalization_and_manifest_capabilities(
     // Manifest subscription capabilities validation & longest-prefix matching
     let meta = ProviderManifestMetadata {
         view: None,
+        discovery_stats: false,
         diagnostics: Vec::new(),
         subscriptions: Some(ProviderSubscriptionCapabilities {
             targets: vec![
@@ -1432,6 +1433,7 @@ fn initial_window_utc_boundaries_filter_normalization_and_manifest_capabilities(
     // Reject invalid manifest: default_initial_window not in initial_windows, or duplicate target
     let bad_default = ProviderManifestMetadata {
         view: None,
+        discovery_stats: false,
         diagnostics: Vec::new(),
         subscriptions: Some(ProviderSubscriptionCapabilities {
             targets: vec![SubscriptionTargetCapabilities {
@@ -1452,6 +1454,7 @@ fn initial_window_utc_boundaries_filter_normalization_and_manifest_capabilities(
 
     let dup_target = ProviderManifestMetadata {
         view: None,
+        discovery_stats: false,
         diagnostics: Vec::new(),
         subscriptions: Some(ProviderSubscriptionCapabilities {
             targets: vec![

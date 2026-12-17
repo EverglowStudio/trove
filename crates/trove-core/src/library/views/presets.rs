@@ -354,6 +354,9 @@ pub struct ProviderManifestMetadata {
     pub diagnostics: Vec<ProviderDiagnosticRule>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub subscriptions: Option<ProviderSubscriptionCapabilities>,
+    /// Opt in to account-free, read-only discovery counters.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub discovery_stats: bool,
 }
 
 impl ProviderManifestMetadata {
@@ -417,6 +420,19 @@ impl ProviderManifestMetadata {
         }
         Ok(())
     }
+}
+
+#[test]
+fn discovery_stats_requires_opt_in_and_preserves_existing_manifest_bytes() {
+    let original = br#"{"subscriptions":{}}"#;
+    let mut metadata = ProviderManifestMetadata::parse(original).unwrap();
+    assert!(!metadata.discovery_stats);
+    assert_eq!(serde_json::to_vec(&metadata).unwrap(), original);
+    metadata.discovery_stats = true;
+    let enabled = br#"{"subscriptions":{},"discovery_stats":true}"#;
+    assert_eq!(serde_json::to_vec(&metadata).unwrap(), enabled);
+    assert_eq!(ProviderManifestMetadata::parse(enabled).unwrap(), metadata);
+    assert!(ProviderManifestMetadata::parse(br#"{"discovery_stats":1}"#).is_err());
 }
 
 pub(crate) fn validate_provider_specs(

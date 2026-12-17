@@ -440,6 +440,7 @@ impl MockProvider {
     fn new(state: Arc<Mutex<MockState>>, provider_id: &str, artifact: &str, whoami: bool) -> Self {
         let metadata = serde_json::to_vec(&ProviderManifestMetadata {
             view: None,
+            discovery_stats: false,
             diagnostics: vec![
                 ProviderDiagnosticRule {
                     code: "invalid_argument".into(),

@@ -330,6 +330,7 @@ impl TestStore {
 fn capable_metadata() -> ProviderManifestMetadata {
     ProviderManifestMetadata {
         view: None,
+        discovery_stats: false,
         diagnostics: Vec::new(),
         subscriptions: Some(ProviderSubscriptionCapabilities {
             targets: vec![SubscriptionTargetCapabilities {
@@ -4398,6 +4399,7 @@ async fn inventory_options_and_defaults_resolve_per_concrete_target_prefix() {
     let mut host = TestHost::open().await;
     let multi_meta = ProviderManifestMetadata {
         view: None,
+        discovery_stats: false,
         diagnostics: Vec::new(),
         subscriptions: Some(ProviderSubscriptionCapabilities {
             targets: vec![
