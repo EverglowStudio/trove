@@ -17,6 +17,7 @@
   "include": [
     "src/capabilities.ts",
     "src/worker/protocol.ts",
+    "src/worker/command-journal.ts",
     "src/worker/runtime.ts",
     "src/worker/wasm-backend.ts",
     "src/worker/client.ts",

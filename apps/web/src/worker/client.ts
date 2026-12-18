@@ -23,11 +23,16 @@ import type {
   UndoToken,
   ViewEditorIntent,
   ViewEditorSnapshot,
-  ViewIntent,
   ViewSessionSnapshot,
   ViewSpec,
 } from "@trove/panels";
-import { resolveWebCapabilities } from "../capabilities.ts";
+import {
+  createRevokedActivitySnapshot,
+  createRevokedConnectionSnapshot,
+  createRevokedInspectorSnapshot,
+  createRevokedViewSnapshot,
+  resolveWebCapabilities,
+} from "../capabilities.ts";
 import type { WebCapabilityMatrix } from "../capabilities.ts";
 import {
   createInitialActionCenterSnapshot,
@@ -36,10 +41,12 @@ import {
   createInitialInspectorSnapshot,
   createInitialRuntimeMeta,
   createInitialViewSnapshot,
+  normalizeLosslessU64,
 } from "./protocol.ts";
 import type {
   HttpsRemoteConnectConfig,
   ListedViewsResult,
+  MediaOpenTargetInput,
   MediaOpenTargetRequest,
   MediaOpenTargetResult,
   OpfsLocalConnectConfig,
@@ -47,6 +54,7 @@ import type {
   SnapshotPushMessage,
   UiWorkerTransport,
   WebRuntimeSessionMeta,
+  WebViewIntent,
   WorkerCloseReport,
   WorkerConnectConfig,
   WorkerOutboundMessage,
@@ -54,10 +62,18 @@ import type {
   WorkerSnapshotMap,
 } from "./protocol.ts";
 import { TroveWorkerRuntime } from "./runtime.ts";
-import type { WorkerWasmBackend } from "./runtime.ts";
+import type { TroveWorkerRuntimeOptions, WorkerWasmBackend } from "./runtime.ts";
+
+export {
+  createBrowserCommandJournalStorage,
+  createMemoryCommandJournalStorage,
+  WebCommandJournal,
+} from "./command-journal.ts";
+export type { PersistedCommandEntry, WebCommandJournalStorage } from "./command-journal.ts";
 
 export interface WebWorkerClientStatus {
   readonly closed: boolean;
+  readonly failed: boolean;
   readonly busy: boolean;
   readonly meta: WebRuntimeSessionMeta;
   readonly capabilities: WebCapabilityMatrix;
@@ -80,6 +96,13 @@ export class WorkerRpcError extends Error {
 interface PendingRpc {
   readonly resolve: (value: unknown) => void;
   readonly reject: (error: unknown) => void;
+}
+
+interface ClientDomainCursor {
+  handleId: number;
+  generation: bigint;
+  revision: bigint;
+  overlaySeq: number;
 }
 
 let commandCounter = 0;
@@ -109,11 +132,22 @@ export function createDedicatedWorkerTransport(
       return () => worker.removeEventListener("message", handler);
     },
     onError: (listener) => {
-      const handler = (event: ErrorEvent) => {
-        listener(event.error instanceof Error ? event.error : new Error(event.message || "Web Worker error"));
+      const onErr = (event: ErrorEvent) => {
+        listener(
+          event.error instanceof Error
+            ? event.error
+            : new Error(event.message || "Fatal Web Worker error"),
+        );
       };
-      worker.addEventListener("error", handler);
-      return () => worker.removeEventListener("error", handler);
+      const onMsgErr = () => {
+        listener(new Error("Web Worker message serialization/deserialization failed (messageerror)"));
+      };
+      worker.addEventListener("error", onErr);
+      worker.addEventListener("messageerror", onMsgErr);
+      return () => {
+        worker.removeEventListener("error", onErr);
+        worker.removeEventListener("messageerror", onMsgErr);
+      };
     },
     terminate: () => worker.terminate(),
   };
@@ -121,24 +155,45 @@ export function createDedicatedWorkerTransport(
 
 /**
  * Create a deterministic in-memory `UiWorkerTransport` running `TroveWorkerRuntime`
- * asynchronously over microtasks — enables full end-to-end Worker RPC & snapshot
- * tests in Bun without requiring browser OPFS.
+ * asynchronously over microtasks — enables full end-to-end Worker RPC, snapshot,
+ * command-journal restart, and fatal-worker-error tests in Bun.
  */
 export function createInMemoryWorkerTransport(
   backend: WorkerWasmBackend,
-): { readonly transport: UiWorkerTransport; readonly runtime: TroveWorkerRuntime } {
+  options: TroveWorkerRuntimeOptions = {},
+): {
+  readonly transport: UiWorkerTransport;
+  readonly runtime: TroveWorkerRuntime;
+  readonly failWorker: (error: Error) => void;
+} {
   const listeners = new Set<(message: WorkerOutboundMessage) => void>();
+  const errorListeners = new Set<(error: Error) => void>();
   let terminated = false;
 
-  const runtime = new TroveWorkerRuntime(backend, (outbound) => {
-    if (terminated) return;
-    queueMicrotask(() => {
+  const runtime = new TroveWorkerRuntime(
+    backend,
+    (outbound) => {
       if (terminated) return;
-      for (const listener of Array.from(listeners)) {
-        listener(outbound);
-      }
-    });
-  });
+      queueMicrotask(() => {
+        if (terminated) return;
+        for (const listener of Array.from(listeners)) {
+          listener(outbound);
+        }
+      });
+    },
+    options,
+  );
+
+  const failWorker = (error: Error) => {
+    if (terminated) return;
+    terminated = true;
+    const targets = Array.from(errorListeners);
+    listeners.clear();
+    errorListeners.clear();
+    for (const listener of targets) {
+      listener(error);
+    }
+  };
 
   const transport: UiWorkerTransport = {
     postMessage: (message) => {
@@ -154,13 +209,20 @@ export function createInMemoryWorkerTransport(
         listeners.delete(listener);
       };
     },
+    onError: (listener) => {
+      errorListeners.add(listener);
+      return () => {
+        errorListeners.delete(listener);
+      };
+    },
     terminate: () => {
       terminated = true;
       listeners.clear();
+      errorListeners.clear();
     },
   };
 
-  return { transport, runtime };
+  return { transport, runtime, failWorker };
 }
 
 /**
@@ -174,25 +236,18 @@ export class TroveUiWorkerClient {
   private readonly pending = new Map<number, PendingRpc>();
   private nextRequestId = 1;
   private closed = false;
+  private fatalError: UiError | null = null;
+  private fatalCloseReport: WorkerCloseReport | null = null;
   private closingPromise: Promise<WorkerCloseReport> | null = null;
   private inFlightRequests = 0;
 
-  private readonly lastRevision: Record<SnapshotDomain, number> = {
-    connection: -1,
-    view: -1,
-    inspector: -1,
-    actions: -1,
-    editor: -1,
-    activity: -1,
-  };
-
-  private readonly lastGeneration: Record<SnapshotDomain, number> = {
-    connection: -1,
-    view: -1,
-    inspector: -1,
-    actions: -1,
-    editor: -1,
-    activity: -1,
+  private readonly cursors: Record<SnapshotDomain, ClientDomainCursor> = {
+    connection: { handleId: 0, generation: -1n, revision: -1n, overlaySeq: -1 },
+    view: { handleId: 0, generation: -1n, revision: -1n, overlaySeq: -1 },
+    inspector: { handleId: 0, generation: -1n, revision: -1n, overlaySeq: -1 },
+    actions: { handleId: 0, generation: -1n, revision: -1n, overlaySeq: -1 },
+    editor: { handleId: 0, generation: -1n, revision: -1n, overlaySeq: -1 },
+    activity: { handleId: 0, generation: -1n, revision: -1n, overlaySeq: -1 },
   };
 
   private readonly connectionAdapter: WritableStoreAdapter<ConnectionSnapshot>;
@@ -225,16 +280,10 @@ export class TroveUiWorkerClient {
     this.activityAdapter = createMemoryStoreAdapter(createInitialActivitySnapshot());
     this.statusAdapter = createMemoryStoreAdapter<WebWorkerClientStatus>({
       closed: false,
+      failed: false,
       busy: false,
       meta: initialMeta,
-      capabilities: resolveWebCapabilities({
-        mode: initialMeta.mode,
-        connection: initialConnection,
-        hasPairedRemote: initialMeta.hasPairedRemote,
-        remoteWritable: initialMeta.remoteWritable,
-        remoteManagementAuthorized: initialMeta.remoteManagementAuthorized,
-        opfsSupported: initialMeta.opfsSupported,
-      }),
+      capabilities: this.recomputeCapabilities(initialMeta, initialConnection),
       lastError: null,
       lastCloseReport: null,
     });
@@ -252,15 +301,17 @@ export class TroveUiWorkerClient {
     });
     this.unsubscribeError = this.transport.onError
       ? this.transport.onError((error) => {
-          this.updateStatus({
-            lastError: { code: "internal", message: error.message },
-          });
+          this.handleFatalWorkerFailure(error);
         })
       : null;
   }
 
   get isClosed(): boolean {
     return this.closed;
+  }
+
+  get isFailed(): boolean {
+    return this.fatalError !== null;
   }
 
   private recomputeCapabilities(
@@ -274,6 +325,9 @@ export class TroveUiWorkerClient {
       remoteWritable: meta.remoteWritable,
       remoteManagementAuthorized: meta.remoteManagementAuthorized,
       opfsSupported: meta.opfsSupported,
+      opfsUnavailableReason: meta.opfsUnavailableReason,
+      activityBackendAvailable: meta.activityBackendAvailable,
+      hasPlaybackBridge: meta.hasPlaybackBridge,
     });
   }
 
@@ -292,7 +346,110 @@ export class TroveUiWorkerClient {
     });
   }
 
+  /**
+   * P1 #20: Immediately transition into a terminal failed state when the Worker
+   * emits a fatal `error` / `messageerror` or dies unexpectedly:
+   * - Reject ALL in-flight RPCs with a typed transport error,
+   * - Clear `busy`,
+   * - Invalidate capabilities & wipe ALL sensitive snapshots,
+   * - Ensure `close()` resolves immediately with an explicit failed report.
+   */
+  private handleFatalWorkerFailure(error: unknown): void {
+    if (this.fatalError !== null) return;
+
+    const rawMessage = error instanceof Error ? error.message : String(error);
+    const transportError: UiError = {
+      code: "unavailable",
+      message: `Worker transport failed: ${rawMessage}`,
+      retryable: false,
+    };
+
+    this.fatalError = transportError;
+    this.closed = true;
+    this.inFlightRequests = 0;
+
+    this.unsubscribeMessage();
+    this.unsubscribeError?.();
+    try {
+      this.transport.terminate();
+    } catch {
+      // Worker may already be dead; proceed with terminal cleanup.
+    }
+
+    const failedReport: WorkerCloseReport = {
+      clean: false,
+      errors: [transportError.message],
+      drainedSessions: [],
+      wasmClosed: false,
+    };
+    this.fatalCloseReport = failedReport;
+
+    // Immediately wipe all sensitive domain snapshots & invalidate capabilities.
+    const revokedConnection: ConnectionSnapshot = {
+      ...createRevokedConnectionSnapshot(
+        this.connectionAdapter.getSnapshot(),
+        "offline",
+        transportError,
+      ),
+      closed: true,
+    };
+    const revokedView: ViewSessionSnapshot = {
+      ...createRevokedViewSnapshot(this.viewAdapter.getSnapshot(), "offline"),
+      phase: { phase: "closed" },
+    };
+    const revokedInspector: InspectorSnapshot = {
+      ...createRevokedInspectorSnapshot(this.inspectorAdapter.getSnapshot(), "offline"),
+      phase: { phase: "closed" },
+    };
+    const revokedActions: ActionCenterSnapshot = {
+      ...createInitialActionCenterSnapshot(),
+      closed: true,
+    };
+    const revokedActivity: ActivitySnapshot = {
+      ...createRevokedActivitySnapshot(this.activityAdapter.getSnapshot(), "offline"),
+      last_error: transportError,
+      closed: true,
+    };
+
+    this.connectionAdapter.setSnapshot(revokedConnection);
+    this.viewAdapter.setSnapshot(revokedView);
+    this.inspectorAdapter.setSnapshot(revokedInspector);
+    this.actionCenterAdapter.setSnapshot(revokedActions);
+    this.viewEditorAdapter.setSnapshot(null);
+    this.activityAdapter.setSnapshot(revokedActivity);
+
+    const prevMeta = this.statusAdapter.getSnapshot().meta;
+    const failedMeta: WebRuntimeSessionMeta = {
+      mode: "disconnected",
+      hasPairedRemote: false,
+      remoteWritable: false,
+      remoteManagementAuthorized: false,
+      opfsSupported: prevMeta.opfsSupported,
+      opfsUnavailableReason: prevMeta.opfsUnavailableReason,
+      activityBackendAvailable: false,
+      hasPlaybackBridge: false,
+    };
+
+    this.updateStatus({
+      closed: true,
+      failed: true,
+      busy: false,
+      meta: failedMeta,
+      lastError: transportError,
+      lastCloseReport: failedReport,
+    });
+
+    // Reject EVERY outstanding RPC immediately with typed WorkerRpcError.
+    const rpcError = new WorkerRpcError(transportError);
+    for (const [id, entry] of Array.from(this.pending.entries())) {
+      this.pending.delete(id);
+      entry.reject(rpcError);
+    }
+  }
+
   private handleOutbound(message: WorkerOutboundMessage): void {
+    if (this.fatalError !== null) return;
+
     if (message.type === "response") {
       const entry = this.pending.get(message.id);
       if (!entry) return;
@@ -317,16 +474,42 @@ export class TroveUiWorkerClient {
   }
 
   private applySnapshotPush(message: SnapshotPushMessage): void {
-    const prevRev = this.lastRevision[message.domain];
-    const prevGen = this.lastGeneration[message.domain];
+    if (this.fatalError !== null) return;
 
-    // Enforce monotonic per-domain revision ordering so stale/duplicate frames
-    // never overwrite newer state or trigger needless React re-renders.
-    if (message.generation < prevGen) return;
-    if (message.generation === prevGen && message.revision <= prevRev) return;
+    const prev = this.cursors[message.domain];
+    const msgGen =
+      message.rustGeneration !== undefined
+        ? BigInt(message.rustGeneration)
+        : BigInt(message.generation);
+    const msgRev =
+      message.rustRevision !== undefined
+        ? BigInt(message.rustRevision)
+        : BigInt(message.revision);
+    const msgOverlay = message.overlaySeq ?? 0;
 
-    this.lastRevision[message.domain] = message.revision;
-    this.lastGeneration[message.domain] = message.generation;
+    // P1 #13: Strictly enforce monotonic `(handleId, rustGeneration, rustRevision, overlaySeq)`.
+    // Drop any message from a superseded handle or with older/duplicate `(generation, revision)`.
+    if (message.handleId !== undefined) {
+      if (message.handleId < prev.handleId) return;
+      if (message.handleId === prev.handleId) {
+        if (msgGen < prev.generation) return;
+        if (msgGen === prev.generation && msgRev < prev.revision) return;
+        if (msgGen === prev.generation && msgRev === prev.revision && msgOverlay <= prev.overlaySeq) {
+          return;
+        }
+      }
+      prev.handleId = message.handleId;
+    } else {
+      if (msgGen < prev.generation) return;
+      if (msgGen === prev.generation && msgRev < prev.revision) return;
+      if (msgGen === prev.generation && msgRev === prev.revision && msgOverlay <= prev.overlaySeq) {
+        return;
+      }
+    }
+
+    prev.generation = msgGen;
+    prev.revision = msgRev;
+    prev.overlaySeq = msgOverlay;
 
     switch (message.domain) {
       case "connection":
@@ -355,6 +538,9 @@ export class TroveUiWorkerClient {
     build: (id: number) => WorkerRequest,
     allowWhenClosing = false,
   ): Promise<T> {
+    if (this.fatalError !== null) {
+      return Promise.reject(new WorkerRpcError(this.fatalError));
+    }
     if (this.closed && !allowWhenClosing) {
       return Promise.reject(
         new WorkerRpcError({
@@ -379,13 +565,16 @@ export class TroveUiWorkerClient {
         reject(error);
       }
     }).finally(() => {
+      if (this.fatalError !== null) return;
       this.inFlightRequests = Math.max(0, this.inFlightRequests - 1);
       this.updateStatus({ busy: this.inFlightRequests > 0 });
     });
   }
 
   connect(config: WorkerConnectConfig): Promise<ConnectionSnapshot> {
-    this.updateStatus({ lastError: null });
+    if (this.fatalError === null) {
+      this.updateStatus({ lastError: null });
+    }
     return this.sendRequest<ConnectionSnapshot>((id) => ({
       type: "request",
       id,
@@ -454,7 +643,7 @@ export class TroveUiWorkerClient {
     }));
   }
 
-  dispatchView(intent: ViewIntent): Promise<ViewSessionSnapshot> {
+  dispatchView(intent: WebViewIntent): Promise<ViewSessionSnapshot> {
     return this.sendRequest<ViewSessionSnapshot>((id) => ({
       type: "request",
       id,
@@ -479,6 +668,10 @@ export class TroveUiWorkerClient {
       method: "dispatch_action",
       intent,
     }));
+  }
+
+  reconcilePending(): Promise<ActionCenterSnapshot> {
+    return this.dispatchAction({ kind: "reconcile_pending" });
   }
 
   dispatchEditor(intent: ViewEditorIntent): Promise<ViewEditorSnapshot | null> {
@@ -508,12 +701,39 @@ export class TroveUiWorkerClient {
     }));
   }
 
-  openMediaTarget(target: MediaOpenTargetRequest): Promise<MediaOpenTargetResult> {
+  openMediaTarget(target: MediaOpenTargetInput): Promise<MediaOpenTargetResult> {
+    let normalizedSize: string;
+    try {
+      normalizedSize = normalizeLosslessU64(target.expectedSize, "expectedSize");
+    } catch (error) {
+      return Promise.reject(
+        new WorkerRpcError({
+          code: "invalid_argument",
+          message: error instanceof Error ? error.message : String(error),
+        }),
+      );
+    }
+    const wireTarget: MediaOpenTargetRequest = {
+      itemId: target.itemId,
+      entryId: target.entryId,
+      displayName: target.displayName,
+      expectedHash: target.expectedHash,
+      expectedSize: normalizedSize,
+      mediaType: target.mediaType,
+    };
     return this.sendRequest<MediaOpenTargetResult>((id) => ({
       type: "request",
       id,
       method: "open_media_target",
-      target,
+      target: wireTarget,
+    }));
+  }
+
+  closeMediaTarget(): Promise<null> {
+    return this.sendRequest<null>((id) => ({
+      type: "request",
+      id,
+      method: "close_media_target",
     }));
   }
 
@@ -585,9 +805,18 @@ export class TroveUiWorkerClient {
   /**
    * Deterministically drain all child sessions in the Dedicated Web Worker,
    * close its WASM runtime, terminate the worker, and prevent resurrection.
+   *
+   * If the Worker already died with a fatal transport error, resolves
+   * immediately with an explicit failed `WorkerCloseReport`.
    */
   close(): Promise<WorkerCloseReport> {
     if (this.closingPromise) return this.closingPromise;
+    if (this.fatalCloseReport !== null) {
+      this.closed = true;
+      this.closingPromise = Promise.resolve(this.fatalCloseReport);
+      return this.closingPromise;
+    }
+
     this.closed = true;
 
     this.closingPromise = (async () => {
@@ -598,12 +827,19 @@ export class TroveUiWorkerClient {
           true,
         );
       } catch (error) {
+        if (this.fatalCloseReport !== null) {
+          return this.fatalCloseReport;
+        }
         report = {
           clean: false,
           errors: [error instanceof Error ? error.message : String(error)],
           drainedSessions: [],
           wasmClosed: false,
         };
+      }
+
+      if (this.fatalCloseReport !== null) {
+        return this.fatalCloseReport;
       }
 
       // Reject any straggler requests that did not settle before worker teardown.

@@ -28,6 +28,7 @@ export const WEB_CAPABILITY_REASONS = {
   OPFS_REMOTE_MANAGEMENT: "Remote management requires an authenticated HTTPS peer connection",
   OPFS_SEARCH_PREPARING: "OPFS search index is still preparing",
   OPFS_UNAVAILABLE: "Origin Private File System (OPFS) is unavailable in this browser context",
+  OPFS_BINDING_UNAVAILABLE: "OPFS local library requires the production WASM OPFS binding",
 
   REMOTE_MOUNT_PUBLISH: "Mount publication requires local daemon authority",
   REMOTE_LOCAL_MANAGEMENT: "Local daemon management is unavailable in HTTPS remote mode",
@@ -37,6 +38,11 @@ export const WEB_CAPABILITY_REASONS = {
     "Remote management requires explicit authenticated management capability",
   REMOTE_MEDIA_UNAVAILABLE: "Remote media channel is unavailable on this HTTPS connection",
   REMOTE_SEARCH_NOT_READY: "Remote search index is not ready yet",
+
+  PLAYBACK_BRIDGE_UNAVAILABLE:
+    "Direct workspace playback bridge is unavailable in this mode; open in Media Stage",
+  ACTIVITY_UNAVAILABLE:
+    "Management activity requires a paired or local management connection",
 
   OFFLINE_WRITE: "Offline: connect to a library before rating or editing",
   OFFLINE_SEARCH: "Offline: search requires an active library connection",
@@ -63,8 +69,14 @@ export interface WebCapabilityContext {
   readonly remoteWritable?: boolean;
   /** True when an HTTPS remote connection explicitly carries authenticated management capability. */
   readonly remoteManagementAuthorized?: boolean;
-  /** True when browser OPFS storage is available (defaults to true). */
+  /** True when browser OPFS storage and production WASM OPFS binding are available (defaults to true). */
   readonly opfsSupported?: boolean;
+  /** Explicit capability reason when OPFS local mode is unavailable. */
+  readonly opfsUnavailableReason?: string | null;
+  /** Whether a live management activity backend is attached in the current runtime session. */
+  readonly activityBackendAvailable?: boolean;
+  /** Whether a live worker-to-main-thread playback bridge is available in the current runtime mode. */
+  readonly hasPlaybackBridge?: boolean;
 }
 
 export interface WebCapabilityMatrix {
@@ -73,7 +85,10 @@ export interface WebCapabilityMatrix {
   readonly statusBadge: ConnectionSyncStatus;
   readonly syncWriteStatus: ConnectionSyncStatus | null;
   readonly capabilities: Capabilities;
+  readonly canWrite: boolean;
+  readonly activityAvailable: boolean;
 
+  readonly opfsOpen: CapabilityDecision;
   readonly localLibrary: CapabilityDecision;
   readonly remoteMedia: CapabilityDecision;
   readonly search: CapabilityDecision;
@@ -83,6 +98,7 @@ export interface WebCapabilityMatrix {
   readonly publishMounts: CapabilityDecision;
   readonly localManagement: CapabilityDecision;
   readonly remoteManagement: CapabilityDecision;
+  readonly activity: CapabilityDecision;
   readonly jobControls: CapabilityDecision;
   readonly offlineLocalWrite: CapabilityDecision;
 }
@@ -95,8 +111,47 @@ function deny(reason: string): CapabilityDecision {
   return { allowed: false, reason };
 }
 
+function isAuthoritativeCommitRecord(
+  commit: ConnectionSnapshot["sync_commits"][string],
+): boolean {
+  if (commit.state.state === "remote_confirmed") {
+    return (
+      typeof commit.state.confirmed_watermark === "string" &&
+      commit.state.confirmed_watermark.trim().length > 0
+    );
+  }
+  return true;
+}
+
+/**
+ * Strip any non-authoritative `remote_confirmed` commit records that lack a
+ * non-empty remote confirmation watermark so UI badges never fabricate
+ * `RemoteConfirmed`.
+ */
+export function sanitizeConnectionSyncCommits(
+  connection: ConnectionSnapshot,
+): ConnectionSnapshot {
+  const entries = Object.entries(connection.sync_commits);
+  if (entries.length === 0) return connection;
+
+  let changed = false;
+  const filtered: Record<string, ConnectionSnapshot["sync_commits"][string]> = {};
+  for (const [id, commit] of entries) {
+    if (isAuthoritativeCommitRecord(commit)) {
+      filtered[id] = commit;
+    } else {
+      changed = true;
+    }
+  }
+  if (!changed) return connection;
+  return {
+    ...connection,
+    sync_commits: filtered,
+  };
+}
+
 function resolveLatestCommitStatus(connection: ConnectionSnapshot): ConnectionSyncStatus | null {
-  const commits = Object.values(connection.sync_commits);
+  const commits = Object.values(connection.sync_commits).filter(isAuthoritativeCommitRecord);
   if (commits.length === 0) return null;
   commits.sort((a, b) => b.updated_at_ms - a.updated_at_ms);
   const newest = commits[0];
@@ -111,6 +166,9 @@ export function resolveWebCapabilities(ctx: WebCapabilityContext): WebCapability
   const { connection, mode } = ctx;
   const isUnauthorized = connection.phase === "unauthorized";
   const isConnected = !connection.closed && connection.phase === "connected" && mode !== "disconnected";
+  const opfsSupported = ctx.opfsSupported ?? true;
+  const opfsReason = ctx.opfsUnavailableReason ?? WEB_CAPABILITY_REASONS.OPFS_UNAVAILABLE;
+  const opfsOpen = opfsSupported ? allow() : deny(opfsReason);
 
   if (!isConnected) {
     const statusBadge: ConnectionSyncStatus = isUnauthorized
@@ -131,6 +189,9 @@ export function resolveWebCapabilities(ctx: WebCapabilityContext): WebCapability
     const jobReason = isUnauthorized
       ? WEB_CAPABILITY_REASONS.UNAUTHORIZED_JOBS
       : WEB_CAPABILITY_REASONS.OFFLINE_JOBS;
+    const activityReason = isUnauthorized
+      ? WEB_CAPABILITY_REASONS.UNAUTHORIZED_JOBS
+      : WEB_CAPABILITY_REASONS.ACTIVITY_UNAVAILABLE;
 
     return {
       mode: "disconnected",
@@ -144,6 +205,9 @@ export function resolveWebCapabilities(ctx: WebCapabilityContext): WebCapability
         remote_management: false,
         search_ready: false,
       },
+      canWrite: false,
+      activityAvailable: false,
+      opfsOpen,
       localLibrary: deny(searchReason),
       remoteMedia: deny(playbackReason),
       search: deny(searchReason),
@@ -157,25 +221,27 @@ export function resolveWebCapabilities(ctx: WebCapabilityContext): WebCapability
           ? WEB_CAPABILITY_REASONS.UNAUTHORIZED_JOBS
           : WEB_CAPABILITY_REASONS.OPFS_REMOTE_MANAGEMENT,
       ),
+      activity: deny(activityReason),
       jobControls: deny(jobReason),
       offlineLocalWrite: deny(writeReason),
     };
   }
 
   if (mode === "opfs_local") {
-    const opfsSupported = ctx.opfsSupported ?? true;
     const localReady = opfsSupported && connection.capabilities.local_library;
     const searchReady = localReady && connection.capabilities.search_ready;
     const pairedRemote = Boolean(ctx.hasPairedRemote);
     const remoteMediaAllowed = pairedRemote && connection.capabilities.remote_media;
+    // Never fabricate LocalSaved or PendingSync without an authoritative sync_commits entry.
     const latestCommit = resolveLatestCommitStatus(connection);
-    const defaultWriteSync: ConnectionSyncStatus = pairedRemote ? "PendingSync" : "LocalSaved";
+    const hasPlaybackBridge = ctx.hasPlaybackBridge ?? true;
+    const activityAvailable = Boolean(ctx.activityBackendAvailable);
 
     return {
       mode: "opfs_local",
       modeLabel: pairedRemote ? "OPFS Local (Worker · Paired)" : "OPFS Local (Worker)",
       statusBadge: "Connected",
-      syncWriteStatus: latestCommit ?? defaultWriteSync,
+      syncWriteStatus: latestCommit,
       capabilities: {
         local_library: localReady,
         local_management: false,
@@ -183,25 +249,29 @@ export function resolveWebCapabilities(ctx: WebCapabilityContext): WebCapability
         remote_management: false,
         search_ready: searchReady,
       },
-      localLibrary: localReady ? allow() : deny(WEB_CAPABILITY_REASONS.OPFS_UNAVAILABLE),
+      canWrite: localReady,
+      activityAvailable,
+      opfsOpen,
+      localLibrary: localReady ? allow() : deny(opfsReason),
       remoteMedia: remoteMediaAllowed
         ? allow()
         : deny("Remote media streaming requires a paired HTTPS remote peer"),
       search: searchReady
         ? allow()
-        : deny(
-            localReady
-              ? WEB_CAPABILITY_REASONS.OPFS_SEARCH_PREPARING
-              : WEB_CAPABILITY_REASONS.OPFS_UNAVAILABLE,
-          ),
-      playback: localReady ? allow() : deny(WEB_CAPABILITY_REASONS.OPFS_UNAVAILABLE),
-      rateWork: localReady ? allow() : deny(WEB_CAPABILITY_REASONS.OPFS_UNAVAILABLE),
-      editView: localReady ? allow() : deny(WEB_CAPABILITY_REASONS.OPFS_UNAVAILABLE),
+        : deny(localReady ? WEB_CAPABILITY_REASONS.OPFS_SEARCH_PREPARING : opfsReason),
+      playback: !localReady
+        ? deny(opfsReason)
+        : hasPlaybackBridge
+          ? allow()
+          : deny(WEB_CAPABILITY_REASONS.PLAYBACK_BRIDGE_UNAVAILABLE),
+      rateWork: localReady ? allow() : deny(opfsReason),
+      editView: localReady ? allow() : deny(opfsReason),
       publishMounts: deny(WEB_CAPABILITY_REASONS.OPFS_MOUNT_PUBLISH),
       localManagement: deny(WEB_CAPABILITY_REASONS.OPFS_LOCAL_MANAGEMENT),
       remoteManagement: deny(WEB_CAPABILITY_REASONS.OPFS_REMOTE_MANAGEMENT),
+      activity: activityAvailable ? allow() : deny(WEB_CAPABILITY_REASONS.ACTIVITY_UNAVAILABLE),
       jobControls: deny(WEB_CAPABILITY_REASONS.OPFS_LOCAL_MANAGEMENT),
-      offlineLocalWrite: localReady ? allow() : deny(WEB_CAPABILITY_REASONS.OPFS_UNAVAILABLE),
+      offlineLocalWrite: localReady ? allow() : deny(opfsReason),
     };
   }
 
@@ -212,13 +282,19 @@ export function resolveWebCapabilities(ctx: WebCapabilityContext): WebCapability
     (ctx.remoteManagementAuthorized ?? false) && connection.capabilities.remote_management,
   );
   const searchReady = connection.capabilities.search_ready;
+  // Never fabricate RemoteConfirmed from connection mode without an authoritative commit record.
   const latestCommit = resolveLatestCommitStatus(connection);
+  const hasPlaybackBridge = ctx.hasPlaybackBridge ?? true;
+  const activityAvailable =
+    ctx.activityBackendAvailable !== undefined
+      ? Boolean(ctx.activityBackendAvailable)
+      : remoteManagementReady;
 
   return {
     mode: "https_remote",
     modeLabel: remoteWritable ? "HTTPS Remote" : "HTTPS Remote (Read-Only)",
     statusBadge: "Connected",
-    syncWriteStatus: latestCommit ?? (remoteWritable ? "RemoteConfirmed" : null),
+    syncWriteStatus: latestCommit,
     capabilities: {
       local_library: false,
       local_management: false,
@@ -226,14 +302,19 @@ export function resolveWebCapabilities(ctx: WebCapabilityContext): WebCapability
       remote_management: remoteManagementReady,
       search_ready: searchReady,
     },
+    canWrite: remoteWritable,
+    activityAvailable,
+    opfsOpen,
     localLibrary: deny("OPFS local SQLite library is inactive in HTTPS remote mode"),
     remoteMedia: remoteMediaReady
       ? allow()
       : deny(WEB_CAPABILITY_REASONS.REMOTE_MEDIA_UNAVAILABLE),
     search: searchReady ? allow() : deny(WEB_CAPABILITY_REASONS.REMOTE_SEARCH_NOT_READY),
-    playback: remoteMediaReady
-      ? allow()
-      : deny(WEB_CAPABILITY_REASONS.REMOTE_MEDIA_UNAVAILABLE),
+    playback: !remoteMediaReady
+      ? deny(WEB_CAPABILITY_REASONS.REMOTE_MEDIA_UNAVAILABLE)
+      : hasPlaybackBridge
+        ? allow()
+        : deny(WEB_CAPABILITY_REASONS.PLAYBACK_BRIDGE_UNAVAILABLE),
     rateWork: remoteWritable
       ? allow()
       : deny(WEB_CAPABILITY_REASONS.REMOTE_READONLY_WRITE),
@@ -245,9 +326,15 @@ export function resolveWebCapabilities(ctx: WebCapabilityContext): WebCapability
     remoteManagement: remoteManagementReady
       ? allow()
       : deny(WEB_CAPABILITY_REASONS.REMOTE_MANAGEMENT_UNAUTHORIZED),
-    jobControls: remoteManagementReady
-      ? allow()
-      : deny(WEB_CAPABILITY_REASONS.REMOTE_MANAGEMENT_UNAUTHORIZED),
+    activity: activityAvailable ? allow() : deny(WEB_CAPABILITY_REASONS.ACTIVITY_UNAVAILABLE),
+    jobControls:
+      activityAvailable && remoteManagementReady
+        ? allow()
+        : deny(
+            remoteManagementReady
+              ? WEB_CAPABILITY_REASONS.ACTIVITY_UNAVAILABLE
+              : WEB_CAPABILITY_REASONS.REMOTE_MANAGEMENT_UNAUTHORIZED,
+          ),
     offlineLocalWrite: deny(
       remoteWritable
         ? WEB_CAPABILITY_REASONS.REMOTE_OFFLINE_LOCAL_WRITE
@@ -342,10 +429,11 @@ export function createRevokedConnectionSnapshot(
   prev: ConnectionSnapshot,
   phase: Extract<ConnectionPhase, "offline" | "unauthorized">,
   error?: UiError | null,
+  target?: { readonly nodeId?: string; readonly workspaceId?: string },
 ): ConnectionSnapshot {
   return {
-    node_id: prev.node_id,
-    workspace_id: prev.workspace_id,
+    node_id: target?.nodeId ?? prev.node_id,
+    workspace_id: target?.workspaceId ?? prev.workspace_id,
     route_generation: prev.route_generation + 1,
     phase,
     capabilities: {
@@ -357,15 +445,15 @@ export function createRevokedConnectionSnapshot(
     },
     remote_confirmed_watermark: null,
     sync_commits: {},
-    reconciling_commands: prev.reconciling_commands,
+    reconciling_commands: [],
     last_error: error ?? null,
     closed: false,
   };
 }
 
 /**
- * Clear all sensitive rows, sections, selection, and column caches when a
- * session disconnects or credentials are revoked.
+ * Clear all sensitive rows, titles, sections, selection, and column caches when
+ * a session disconnects, switches workspaces, or credentials are revoked.
  */
 export function createRevokedViewSnapshot(
   prev: ViewSessionSnapshot,
@@ -373,8 +461,11 @@ export function createRevokedViewSnapshot(
 ): ViewSessionSnapshot {
   return {
     ...prev,
+    view_id: "",
+    title: "",
     generation: prev.generation + 1,
     revision: prev.revision + 1,
+    read_version: null,
     phase: reason === "unauthorized" ? { phase: "permission_denied" } : { phase: "disconnected" },
     capabilities: {
       ...prev.capabilities,
@@ -452,5 +543,32 @@ export function createRevokedActivitySnapshot(
           }
         : null,
     closed: false,
+  };
+}
+
+/**
+ * Create an explicit unavailable `ActivitySnapshot` when no management activity
+ * backend is present so Web never presents a misleading empty ready job list.
+ */
+export function createUnavailableActivitySnapshot(
+  nodeId: string,
+  workspaceId: string,
+  reason: string = WEB_CAPABILITY_REASONS.ACTIVITY_UNAVAILABLE,
+): ActivitySnapshot {
+  return {
+    node_id: nodeId,
+    workspace_id: workspaceId,
+    jobs: [],
+    next_cursor: null,
+    has_more: false,
+    badge: { active_count: 0, has_error: false },
+    active_observation_counts: {},
+    view_this_batch: null,
+    loading: false,
+    last_error: {
+      code: "unsupported",
+      message: reason,
+    },
+    closed: true,
   };
 }

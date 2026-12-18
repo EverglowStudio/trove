@@ -979,7 +979,7 @@ describe("Explicit OPFS Local vs HTTPS Remote capability gating", () => {
     closed: false,
   };
 
-  it("enforces OPFS Local capabilities (LocalSaved / PendingSync, disabled mounts & local daemon)", () => {
+  it("enforces OPFS Local capabilities (no fabricated sync status until real sync_commits, disabled mounts & local daemon)", () => {
     const unpaired = resolveWebCapabilities({
       mode: "opfs_local",
       connection: baseConnected,
@@ -990,7 +990,8 @@ describe("Explicit OPFS Local vs HTTPS Remote capability gating", () => {
     expect(unpaired.capabilities.local_management).toBe(false);
     expect(unpaired.rateWork.allowed).toBe(true);
     expect(unpaired.editView.allowed).toBe(true);
-    expect(unpaired.syncWriteStatus).toBe("LocalSaved");
+    // P1 #16: Never fabricate LocalSaved when sync_commits is empty.
+    expect(unpaired.syncWriteStatus).toBeNull();
     expect(unpaired.publishMounts).toEqual({
       allowed: false,
       reason: WEB_CAPABILITY_REASONS.OPFS_MOUNT_PUBLISH,
@@ -1000,13 +1001,45 @@ describe("Explicit OPFS Local vs HTTPS Remote capability gating", () => {
       reason: WEB_CAPABILITY_REASONS.OPFS_LOCAL_MANAGEMENT,
     });
 
-    const paired = resolveWebCapabilities({
+    const withLocalSavedCommit = resolveWebCapabilities({
+      mode: "opfs_local",
+      connection: {
+        ...baseConnected,
+        sync_commits: {
+          "commit-1": {
+            commit_id: "commit-1",
+            state: { state: "local_saved", local_version: [{ peer_id: U64_MAX_PEER_ID, counter: 1 }] },
+            updated_at_ms: 1000,
+          },
+        },
+      },
+      hasPairedRemote: false,
+    });
+    expect(withLocalSavedCommit.syncWriteStatus).toBe("LocalSaved");
+
+    const pairedNoCommits = resolveWebCapabilities({
       mode: "opfs_local",
       connection: baseConnected,
       hasPairedRemote: true,
     });
-    expect(paired.syncWriteStatus).toBe("PendingSync");
-    expect(paired.remoteMedia.allowed).toBe(true);
+    expect(pairedNoCommits.syncWriteStatus).toBeNull();
+    expect(pairedNoCommits.remoteMedia.allowed).toBe(true);
+
+    const pairedWithPendingCommit = resolveWebCapabilities({
+      mode: "opfs_local",
+      connection: {
+        ...baseConnected,
+        sync_commits: {
+          "commit-2": {
+            commit_id: "commit-2",
+            state: { state: "pending_sync", local_version: [{ peer_id: U64_MAX_PEER_ID, counter: 2 }] },
+            updated_at_ms: 2000,
+          },
+        },
+      },
+      hasPairedRemote: true,
+    });
+    expect(pairedWithPendingCommit.syncWriteStatus).toBe("PendingSync");
   });
 
   it("enforces HTTPS Remote writable vs read-only vs management-authorized gating", () => {
@@ -1112,9 +1145,10 @@ describe("WebWorkspaceView integration with @trove/panels", () => {
     );
 
     try {
-      // OPFS Local paired shows PendingSync badge and explicit disabled reasons
+      // OPFS Local paired with empty sync_commits shows Connected (no fabricated PendingSync!)
       expect(render.container.querySelector('[data-status="Connected"]')).not.toBeNull();
-      expect(render.container.querySelector('[data-status="PendingSync"]')).not.toBeNull();
+      expect(render.container.querySelector('[data-status="PendingSync"]')).toBeNull();
+      expect(render.container.querySelector('[data-status="RemoteConfirmed"]')).toBeNull();
 
       const publishMountBtn = render.container.querySelector('[data-testid="web-cap-publish-mount"]');
       expect(publishMountBtn?.disabled).toBe(true);

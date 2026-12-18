@@ -62,12 +62,66 @@ export interface HttpsRemoteConnectConfig {
 
 export type WorkerConnectConfig = OpfsLocalConnectConfig | HttpsRemoteConnectConfig;
 
+export type WebViewIntent = ViewIntent | { readonly kind: "apply_refresh" };
+
+export type LosslessU64String = string;
+export type LosslessU64Input = string | bigint | number;
+
+const MAX_U64_BIGINT = 18446744073709551615n;
+
+/**
+ * Normalize a non-negative `u64` value (`string | bigint | safe integer`) into
+ * a lossless decimal string so values above `Number.MAX_SAFE_INTEGER` never
+ * lose precision across the Worker RPC boundary.
+ */
+export function normalizeLosslessU64(
+  value: LosslessU64Input,
+  fieldName = "expectedSize",
+): LosslessU64String {
+  if (typeof value === "string") {
+    const trimmed = value.trim();
+    if (!/^\d+$/.test(trimmed)) {
+      throw new RangeError(`${fieldName} must be an unsigned decimal integer string`);
+    }
+    const parsed = BigInt(trimmed);
+    if (parsed < 0n || parsed > MAX_U64_BIGINT) {
+      throw new RangeError(`${fieldName} out of u64 range: ${trimmed}`);
+    }
+    return parsed.toString(10);
+  }
+  if (typeof value === "bigint") {
+    if (value < 0n || value > MAX_U64_BIGINT) {
+      throw new RangeError(`${fieldName} out of u64 range: ${value.toString()}`);
+    }
+    return value.toString(10);
+  }
+  if (!Number.isSafeInteger(value) || value < 0) {
+    throw new RangeError(
+      `${fieldName} (${value}) is not a non-negative safe integer; pass a decimal string or bigint`,
+    );
+  }
+  return String(value);
+}
+
+/**
+ * Parse a lossless decimal `u64` string into a JS `bigint` for UniFFI `u64` calls.
+ */
+export function parseLosslessU64ToBigInt(
+  value: LosslessU64String,
+  fieldName = "expectedSize",
+): bigint {
+  return BigInt(normalizeLosslessU64(value, fieldName));
+}
+
 export interface WebRuntimeSessionMeta {
   readonly mode: WebRuntimeMode;
   readonly hasPairedRemote: boolean;
   readonly remoteWritable: boolean;
   readonly remoteManagementAuthorized: boolean;
   readonly opfsSupported: boolean;
+  readonly opfsUnavailableReason: string | null;
+  readonly activityBackendAvailable: boolean;
+  readonly hasPlaybackBridge: boolean;
 }
 
 export interface BuiltinViewPresetSummary {
@@ -86,7 +140,16 @@ export interface MediaOpenTargetRequest {
   readonly entryId: string;
   readonly displayName: string;
   readonly expectedHash: string;
-  readonly expectedSize: number;
+  readonly expectedSize: LosslessU64String;
+  readonly mediaType: string;
+}
+
+export interface MediaOpenTargetInput {
+  readonly itemId: string;
+  readonly entryId: string;
+  readonly displayName: string;
+  readonly expectedHash: string;
+  readonly expectedSize: LosslessU64Input;
   readonly mediaType: string;
 }
 
@@ -95,9 +158,10 @@ export interface MediaOpenTargetResult {
   readonly entryId: string;
   readonly displayName: string;
   readonly expectedHash: string;
-  readonly expectedSize: number;
+  readonly expectedSize: LosslessU64String;
   readonly mediaType: string;
   readonly mode: WebRuntimeMode;
+  readonly mediaHandleId?: number;
 }
 
 export interface WorkerCloseReport {
@@ -131,7 +195,7 @@ export type WorkerRequest =
       readonly existingViewId: string | null;
     }
   | { readonly type: "request"; readonly id: number; readonly method: "close_view_editor" }
-  | { readonly type: "request"; readonly id: number; readonly method: "dispatch_view"; readonly intent: ViewIntent }
+  | { readonly type: "request"; readonly id: number; readonly method: "dispatch_view"; readonly intent: WebViewIntent }
   | {
       readonly type: "request";
       readonly id: number;
@@ -163,6 +227,7 @@ export type WorkerRequest =
       readonly method: "open_media_target";
       readonly target: MediaOpenTargetRequest;
     }
+  | { readonly type: "request"; readonly id: number; readonly method: "close_media_target" }
   | { readonly type: "request"; readonly id: number; readonly method: "close" };
 
 export interface WorkerSuccessResponse {
@@ -184,8 +249,15 @@ export type WorkerResponse = WorkerSuccessResponse | WorkerErrorResponse;
 export interface SnapshotPushMessage<K extends SnapshotDomain = SnapshotDomain> {
   readonly type: "snapshot";
   readonly domain: K;
+  /** Monotonic Worker-owned handle identifier distinguishing active session handles across resets/switches. */
+  readonly handleId?: number;
   readonly revision: number;
   readonly generation: number;
+  /** Lossless decimal encoding of Rust `u64` generation & revision. */
+  readonly rustGeneration?: string;
+  readonly rustRevision?: string;
+  /** Monotonic local projection overlay sequence for the same `(handleId, rustGeneration, rustRevision)`. */
+  readonly overlaySeq?: number;
   readonly snapshot: WorkerSnapshotMap[K];
 }
 
@@ -352,5 +424,8 @@ export function createInitialRuntimeMeta(): WebRuntimeSessionMeta {
     remoteWritable: false,
     remoteManagementAuthorized: false,
     opfsSupported: true,
+    opfsUnavailableReason: null,
+    activityBackendAvailable: false,
+    hasPlaybackBridge: true,
   };
 }

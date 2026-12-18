@@ -12,6 +12,7 @@ import {
   releaseReference,
 } from "../bindings.ts";
 import type { WorkerOutboundMessage, WorkerRequest } from "./protocol.ts";
+import { createBrowserCommandJournalStorage, WebCommandJournal } from "./command-journal.ts";
 import { TroveWorkerRuntime } from "./runtime.ts";
 import { createWasmWorkerBackend } from "./wasm-backend.ts";
 import type { GeneratedWasmApiLike } from "./wasm-backend.ts";
@@ -36,9 +37,15 @@ const backend = createWasmWorkerBackend({
   isCancelledError: (error) => isUniffiCancelled(error),
 });
 
-const runtime = new TroveWorkerRuntime(backend, (message) => {
-  workerScope.postMessage(message);
-});
+const commandJournal = new WebCommandJournal(createBrowserCommandJournalStorage());
+
+const runtime = new TroveWorkerRuntime(
+  backend,
+  (message) => {
+    workerScope.postMessage(message);
+  },
+  { commandJournal },
+);
 
 workerScope.addEventListener("message", (event) => {
   void runtime.handleRequest(event.data);

@@ -13,13 +13,18 @@ import {
   useSnapshotStore,
 } from "@trove/components";
 import type { StarRating } from "@trove/components";
-import { RatingWorkspacePanel } from "@trove/panels";
+import {
+  JobsActivityPanel,
+  normalizeItemVersion,
+  RatingWorkspacePanel,
+} from "@trove/panels";
 import type {
   ActionIntent,
   ActivityIntent,
   AppPredicate,
   InspectorIntent,
   InspectorMemberSummary,
+  InspectorSnapshot,
   ItemVersion,
   RatingFilterMode,
   ViewEditorIntent,
@@ -31,6 +36,8 @@ import {
   applyWebEditorCapabilityGating,
   applyWebViewCapabilityGating,
   buildWebToolbarActions,
+  sanitizeConnectionSyncCommits,
+  WEB_CAPABILITY_REASONS,
 } from "../capabilities.ts";
 import type { LibraryBootstrap } from "../library/bootstrap.ts";
 import type { TroveUiWorkerClient } from "../worker/client.ts";
@@ -38,11 +45,78 @@ import type { TroveUiWorkerClient } from "../worker/client.ts";
 export interface WebWorkspaceViewProps {
   readonly client: TroveUiWorkerClient;
   readonly remoteBootstrap?: LibraryBootstrap | null;
-  readonly onOpenMediaRow?: (row: ViewRow) => void;
-  readonly onOpenMember?: (member: InspectorMemberSummary) => void;
+  readonly onOpenMediaRow?: (row: ViewRow) => void | Promise<void>;
+  readonly onOpenMember?: (member: InspectorMemberSummary) => void | Promise<void>;
   readonly onSwitchToMediaStage?: () => void;
   readonly defaultShowActivity?: boolean;
   readonly compact?: boolean;
+}
+
+interface FrozenRatingTarget {
+  readonly workId: string;
+  readonly expectedVersion: ItemVersion;
+  readonly previousRating100: number | null;
+  readonly bindingId: string | null;
+}
+
+const RATING_TARGET_NOT_READY_MESSAGE =
+  "Select this Work and wait for Inspector details to finish loading before rating.";
+
+function resolveInspectorWorkId(inspector: InspectorSnapshot): string | null {
+  if (inspector.phase.phase !== "ready" || !inspector.detail) return null;
+  const disambiguation = inspector.detail.disambiguation;
+  if (disambiguation.kind === "single_work") {
+    return disambiguation.work_id;
+  }
+  if (disambiguation.kind === "ambiguous_multi_work") {
+    return disambiguation.chosen_work_id ?? null;
+  }
+  return null;
+}
+
+/**
+ * P0 #8: Resolve a frozen rating target strictly from the matching loaded
+ * Inspector snapshot so keyboard shortcuts NEVER submit `expected_version: null`
+ * and NEVER borrow `previous_rating100` from a different Work.
+ */
+function resolveFrozenRatingTarget(
+  workId: string,
+  inspector: InspectorSnapshot,
+  passedExpectedVersion?: ItemVersion | null,
+): FrozenRatingTarget | null {
+  if (inspector.phase.phase !== "ready" || !inspector.detail || !inspector.can_rate) {
+    return null;
+  }
+  const loadedWorkId = resolveInspectorWorkId(inspector);
+  if (loadedWorkId !== workId) {
+    return null;
+  }
+
+  const rawVersion = passedExpectedVersion ?? inspector.detail.expected_version ?? null;
+  if (rawVersion == null) {
+    return null;
+  }
+  const normalizedVersion = normalizeItemVersion(rawVersion);
+  if (normalizedVersion.length === 0) {
+    return null;
+  }
+
+  let previousRating100: number | null = inspector.detail.rating100 ?? null;
+  if (inspector.detail.disambiguation.kind === "ambiguous_multi_work") {
+    const candidate = inspector.detail.disambiguation.candidates.find(
+      (c) => c.work_id === workId,
+    );
+    if (candidate && candidate.rating100 !== undefined) {
+      previousRating100 = candidate.rating100 ?? null;
+    }
+  }
+
+  return {
+    workId,
+    expectedVersion: normalizedVersion,
+    previousRating100,
+    bindingId: inspector.target?.binding_id ?? null,
+  };
 }
 
 function buildRatingFilterPredicate(mode: RatingFilterMode): AppPredicate | null {
@@ -103,7 +177,7 @@ export function WebWorkspaceView({
   compact = false,
 }: WebWorkspaceViewProps) {
   const status = useSnapshotStore(client.statusStore);
-  const connection = useSnapshotStore(client.connectionStore);
+  const rawConnection = useSnapshotStore(client.connectionStore);
   const rawView = useSnapshotStore(client.viewStore);
   const inspector = useSnapshotStore(client.inspectorStore);
   const actions = useSnapshotStore(client.actionCenterStore);
@@ -124,6 +198,12 @@ export function WebWorkspaceView({
 
   const matrix = status.capabilities;
 
+  // P1 #16: Strip any non-authoritative remote_confirmed commit records lacking
+  // an explicit watermark before passing connection snapshots to shared panels.
+  const connection = useMemo(
+    () => sanitizeConnectionSyncCommits(rawConnection),
+    [rawConnection],
+  );
   const gatedView = useMemo(
     () => applyWebViewCapabilityGating(rawView, matrix),
     [rawView, matrix],
@@ -167,6 +247,11 @@ export function WebWorkspaceView({
         }
         return;
       }
+      if (intent.kind === "refresh") {
+        // P1 #12: Translate UI refresh intent to Rust's exact `apply_refresh`.
+        runWorkerCall(client.dispatchView({ kind: "apply_refresh" }));
+        return;
+      }
       if (intent.kind === "open_media") {
         if (!matrix.playback.allowed) {
           setLocalError(matrix.playback.reason ?? "Media playback is unavailable");
@@ -174,7 +259,7 @@ export function WebWorkspaceView({
         }
         const row = gatedView.rows.find((r) => r.row_id === intent.row_id);
         if (row && onOpenMediaRow) {
-          onOpenMediaRow(row);
+          runWorkerCall(Promise.resolve().then(() => onOpenMediaRow(row)));
           return;
         }
       }
@@ -199,9 +284,13 @@ export function WebWorkspaceView({
 
   const handleActivityIntent = useCallback(
     (intent: ActivityIntent) => {
+      if (!matrix.activityAvailable) {
+        setLocalError(matrix.activity.reason ?? WEB_CAPABILITY_REASONS.ACTIVITY_UNAVAILABLE);
+        return;
+      }
       runWorkerCall(client.dispatchActivity(intent));
     },
-    [client, runWorkerCall],
+    [client, matrix.activity.reason, matrix.activityAvailable, runWorkerCall],
   );
 
   const handleEditorIntent = useCallback(
@@ -221,14 +310,20 @@ export function WebWorkspaceView({
         setLocalError(matrix.rateWork.reason ?? "Rating writes are disabled");
         return;
       }
+      const target = resolveFrozenRatingTarget(workId, inspector, expectedVersion);
+      if (!target) {
+        setLocalError(RATING_TARGET_NOT_READY_MESSAGE);
+        return;
+      }
       runWorkerCall(
-        client.rateWork(workId, stars, expectedVersion ?? null, {
-          previousRating100: inspector.detail?.rating100 ?? null,
+        client.rateWork(target.workId, stars, target.expectedVersion, {
+          bindingId: target.bindingId,
+          previousRating100: target.previousRating100,
           activeFilterMayExclude: ratingFilter === "unrated",
         }),
       );
     },
-    [client, inspector.detail?.rating100, matrix.rateWork.allowed, matrix.rateWork.reason, ratingFilter, runWorkerCall],
+    [client, inspector, matrix.rateWork.allowed, matrix.rateWork.reason, ratingFilter, runWorkerCall],
   );
 
   const handleClearWorkRating = useCallback(
@@ -237,14 +332,20 @@ export function WebWorkspaceView({
         setLocalError(matrix.rateWork.reason ?? "Rating writes are disabled");
         return;
       }
+      const target = resolveFrozenRatingTarget(workId, inspector, expectedVersion);
+      if (!target) {
+        setLocalError(RATING_TARGET_NOT_READY_MESSAGE);
+        return;
+      }
       runWorkerCall(
-        client.clearWorkRating(workId, expectedVersion ?? null, {
-          previousRating100: inspector.detail?.rating100 ?? null,
+        client.clearWorkRating(target.workId, target.expectedVersion, {
+          bindingId: target.bindingId,
+          previousRating100: target.previousRating100,
           activeFilterMayExclude: ratingFilter === "rated" || ratingFilter === "min_4_stars",
         }),
       );
     },
-    [client, inspector.detail?.rating100, matrix.rateWork.allowed, matrix.rateWork.reason, ratingFilter, runWorkerCall],
+    [client, inspector, matrix.rateWork.allowed, matrix.rateWork.reason, ratingFilter, runWorkerCall],
   );
 
   const handleRatingFilterChange = useCallback(
@@ -269,9 +370,11 @@ export function WebWorkspaceView({
         setLocalError(matrix.playback.reason ?? "Media playback is unavailable");
         return;
       }
-      onOpenMediaRow?.(row);
+      if (onOpenMediaRow) {
+        runWorkerCall(Promise.resolve().then(() => onOpenMediaRow(row)));
+      }
     },
-    [matrix.playback.allowed, matrix.playback.reason, onOpenMediaRow],
+    [matrix.playback.allowed, matrix.playback.reason, onOpenMediaRow, runWorkerCall],
   );
 
   const handleOpenMember = useCallback(
@@ -280,13 +383,16 @@ export function WebWorkspaceView({
         setLocalError(matrix.playback.reason ?? "Media playback is unavailable");
         return;
       }
-      onOpenMember?.(member);
+      if (onOpenMember) {
+        runWorkerCall(Promise.resolve().then(() => onOpenMember(member)));
+      }
     },
-    [matrix.playback.allowed, matrix.playback.reason, onOpenMember],
+    [matrix.playback.allowed, matrix.playback.reason, onOpenMember, runWorkerCall],
   );
 
   const handleReloadConflict = useCallback(() => {
-    runWorkerCall(client.dispatchView({ kind: "refresh" }));
+    // P1 #12: Dispatch Rust's exact `apply_refresh` intent!
+    runWorkerCall(client.dispatchView({ kind: "apply_refresh" }));
     if (inspector.target) {
       runWorkerCall(client.dispatchInspector({ kind: "select", target: inspector.target }));
     }
@@ -312,21 +418,29 @@ export function WebWorkspaceView({
         <div className="trove-toolbar-group">
           <strong data-testid="web-runtime-mode-label">{matrix.modeLabel}</strong>
           <StatusBadge status={matrix.statusBadge} />
+          {/* P1 #16: Only show write-status badge from real Rust sync_commits records */}
           {matrix.syncWriteStatus && (
             <StatusBadge status={matrix.syncWriteStatus} />
           )}
         </div>
 
         <div className="trove-toolbar-group">
-          <button
-            type="button"
-            className="trove-btn"
-            disabled={status.busy || status.closed}
+          <CapabilityButton
+            allowed={matrix.opfsOpen.allowed && !status.busy && !status.closed}
+            disabledReason={
+              !matrix.opfsOpen.allowed
+                ? matrix.opfsOpen.reason
+                : status.closed
+                  ? "Worker session is closed"
+                  : status.busy
+                    ? "Connection busy"
+                    : null
+            }
             data-testid="web-connect-opfs-button"
             onClick={() =>
               runWorkerCall(
                 client.connectOpfsLocal({
-                  workspaceId: "library-example",
+                  workspaceId: remoteWorkspaceId.trim() || "default",
                   storageKey: opfsStorageKey,
                   create: false,
                 }),
@@ -334,7 +448,7 @@ export function WebWorkspaceView({
             }
           >
             Open OPFS Local
-          </button>
+          </CapabilityButton>
           <button
             type="button"
             className="trove-btn"
@@ -549,8 +663,53 @@ export function WebWorkspaceView({
         controlDisabledReason={matrix.jobControls.reason}
         toolbarActions={toolbarActions}
         compact={compact}
-        defaultShowActivity={defaultShowActivity}
+        defaultShowActivity={false}
       />
+
+      {/* P1 #19: Render explicit unavailable Activity panel with disabled Refresh
+          whenever management activity is unavailable instead of an empty ready list. */}
+      {defaultShowActivity &&
+        (matrix.activityAvailable ? (
+          <JobsActivityPanel
+            snapshot={activity}
+            onIntent={handleActivityIntent}
+            connection={connection}
+            canControlJobs={matrix.jobControls.allowed}
+            controlDisabledReason={matrix.jobControls.reason}
+            compact={compact}
+          />
+        ) : (
+          <section
+            className="trove-panel"
+            aria-label="Import jobs and activity"
+            data-testid="jobs-activity-unavailable"
+            data-activity-available="false"
+          >
+            <header className="trove-panel-toolbar">
+              <div className="trove-toolbar-group">
+                <h2 className="trove-panel-title">Activity</h2>
+                <StatusBadge status={matrix.statusBadge} />
+              </div>
+              <button
+                type="button"
+                className="trove-btn"
+                disabled
+                aria-disabled="true"
+                data-testid="activity-refresh-button"
+                title={matrix.activity.reason ?? WEB_CAPABILITY_REASONS.ACTIVITY_UNAVAILABLE}
+              >
+                Refresh
+              </button>
+            </header>
+            <div
+              className="trove-empty-state"
+              role="status"
+              data-testid="activity-unavailable-notice"
+            >
+              {matrix.activity.reason ?? WEB_CAPABILITY_REASONS.ACTIVITY_UNAVAILABLE}
+            </div>
+          </section>
+        ))}
     </div>
   );
 }

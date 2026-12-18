@@ -52,7 +52,12 @@ interface WorkerRangeIoCallback {
 export interface GeneratedWasmApiLike {
   readonly LibraryRangeIoError: new (message: string, variant: string, tag: string) => Error;
   readonly TroveLibrary: {
-    readonly openExample?: (root: string, create: boolean) => Promise<WorkerLibraryHandle>;
+    /** Production OPFS SQLite local library constructor (never `openExample`). */
+    readonly openOpfs?: (
+      storageKey: string,
+      workspaceId: string,
+      create: boolean,
+    ) => Promise<WorkerLibraryHandle>;
     readonly openPeer: (
       workspaceId: string,
       url: string,
@@ -73,6 +78,11 @@ export interface GeneratedWasmApiLike {
       commandStorePath: string | null,
     ) => WorkerUiAppHandle;
   };
+}
+
+export interface WasmWorkerBackendOptions {
+  readonly detectOpfs?: () => Promise<boolean>;
+  readonly playbackBridgeAvailable?: boolean;
 }
 
 export interface WorkerBindingsBridge {
@@ -273,29 +283,45 @@ async function detectOpfsAvailability(): Promise<boolean> {
 /**
  * Create a `WorkerWasmBackend` wired to the generated browser WASM runtime.
  */
-export function createWasmWorkerBackend(bridge: WorkerBindingsBridge): WorkerWasmBackend {
+export function createWasmWorkerBackend(
+  bridge: WorkerBindingsBridge,
+  options: WasmWorkerBackendOptions = {},
+): WorkerWasmBackend {
+  const checkOpfs = options.detectOpfs ?? detectOpfsAvailability;
+
   return {
     async openLibrary(config: WorkerConnectConfig): Promise<WorkerOpenedBundle> {
       const runtime = await bridge.init();
       const api = runtime.api;
-      const opfsSupported = await detectOpfsAvailability();
+      const browserOpfsSupported = await checkOpfs();
+      const hasProductionOpfs = typeof api.TroveLibrary.openOpfs === "function";
+      const opfsSupported = browserOpfsSupported && hasProductionOpfs;
+      const opfsUnavailableReason = !browserOpfsSupported
+        ? WEB_CAPABILITY_REASONS.OPFS_UNAVAILABLE
+        : !hasProductionOpfs
+          ? WEB_CAPABILITY_REASONS.OPFS_BINDING_UNAVAILABLE
+          : null;
 
       let library: WorkerLibraryHandle;
       if (config.mode === "opfs_local") {
-        if (!opfsSupported) {
+        if (!browserOpfsSupported) {
           throw {
             code: "unsupported",
             message: WEB_CAPABILITY_REASONS.OPFS_UNAVAILABLE,
           } satisfies UiError;
         }
-        if (typeof api.TroveLibrary.openExample !== "function") {
+        if (!hasProductionOpfs || !api.TroveLibrary.openOpfs) {
+          // NEVER fall back to `TroveLibrary.openExample` as a production OPFS backend.
           throw {
             code: "unsupported",
-            message:
-              "This WASM build does not expose an OPFS local SQLite constructor (enable library-example/OPFS feature or connect over HTTPS remote).",
+            message: WEB_CAPABILITY_REASONS.OPFS_BINDING_UNAVAILABLE,
           } satisfies UiError;
         }
-        library = await api.TroveLibrary.openExample(config.storageKey, config.create ?? false);
+        library = await api.TroveLibrary.openOpfs(
+          config.storageKey,
+          config.workspaceId,
+          config.create ?? false,
+        );
       } else {
         const rangeIo = createWorkerRangeIo(api, bridge.releaseReference);
         try {
@@ -337,6 +363,8 @@ export function createWasmWorkerBackend(bridge: WorkerBindingsBridge): WorkerWas
         app,
         activity: null,
         opfsSupported,
+        opfsUnavailableReason,
+        playbackBridgeAvailable: options.playbackBridgeAvailable ?? false,
       };
     },
     releaseReference: (handle) => bridge.releaseReference(handle),

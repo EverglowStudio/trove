@@ -12,10 +12,11 @@ import { WebLibraryHost } from "./library/host.ts";
 import { LibraryPanel, libraryImagePresentation } from "./library/panel.tsx";
 import { BrowserThumbnails } from "./reader/thumbnails.ts";
 import { TroveUiWorkerClient } from "./worker/client.ts";
+import { normalizeLosslessU64 } from "./worker/protocol.ts";
+import { WebSurfaceShell } from "./workspace/WebSurfaceShell.tsx";
+import type { WebAppSurface } from "./workspace/WebSurfaceShell.tsx";
 import { WebWorkspaceView } from "./workspace/WebWorkspaceView.tsx";
 import "./style.css";
-
-type WebAppSurface = "media" | "workspace";
 
 function readInitialSurface(): WebAppSurface {
   const hash = window.location.hash.toLowerCase();
@@ -67,6 +68,7 @@ interface FileChoice { item: OpenItem; input: SourceInput }
 
 function App() {
   const [surfaceMode, setSurfaceMode] = useState<WebAppSurface>(readInitialSurface);
+  const [workspaceMounted, setWorkspaceMounted] = useState(() => readInitialSurface() === "workspace");
   const view = useSyncExternalStore(host.subscribe, host.getSnapshot);
   const libraryView = useSyncExternalStore(library.subscribe, library.getSnapshot);
   const surface = useRef<HTMLDivElement>(null);
@@ -76,11 +78,14 @@ function App() {
   const thumbnailMounts = useRef(new Map<string, HTMLElement>());
 
   const activeWorkerClient = useMemo(
-    () => (surfaceMode === "workspace" ? ensureWorkerClient() : null),
-    [surfaceMode],
+    () => (workspaceMounted ? ensureWorkerClient() : null),
+    [workspaceMounted],
   );
 
   const switchSurface = useCallback((next: WebAppSurface) => {
+    if (next === "workspace") {
+      setWorkspaceMounted(true);
+    }
     setSurfaceMode(next);
     const nextHash = next === "workspace" ? "#/workspace" : "#/media";
     if (window.location.hash !== nextHash) {
@@ -89,7 +94,13 @@ function App() {
   }, []);
 
   useEffect(() => {
-    const onHashChange = () => setSurfaceMode(readInitialSurface());
+    const onHashChange = () => {
+      const next = readInitialSurface();
+      if (next === "workspace") {
+        setWorkspaceMounted(true);
+      }
+      setSurfaceMode(next);
+    };
     window.addEventListener("hashchange", onHashChange);
     return () => window.removeEventListener("hashchange", onHashChange);
   }, []);
@@ -126,34 +137,30 @@ function App() {
     open(choice);
   };
 
-  const openWorkspaceMediaRow = useCallback((row: ViewRow) => {
+  const openWorkspaceMediaRow = useCallback(async (row: ViewRow) => {
     if (activeWorkerClient && row.media_ref) {
-      void activeWorkerClient
-        .openMediaTarget({
-          itemId: row.media_ref.file_id,
-          entryId: row.binding?.binding_id ?? row.row_id,
-          displayName: row.title,
-          expectedHash: row.media_ref.expected_hash,
-          expectedSize: row.media_ref.expected_size,
-          mediaType: row.media_ref.media_type,
-        })
-        .catch(() => {});
+      await activeWorkerClient.openMediaTarget({
+        itemId: row.media_ref.file_id,
+        entryId: row.binding?.binding_id ?? row.row_id,
+        displayName: row.title,
+        expectedHash: row.media_ref.expected_hash,
+        expectedSize: normalizeLosslessU64(row.media_ref.expected_size, "expectedSize"),
+        mediaType: row.media_ref.media_type,
+      });
     }
     switchSurface("media");
   }, [activeWorkerClient, switchSurface]);
 
-  const openWorkspaceMember = useCallback((member: InspectorMemberSummary) => {
+  const openWorkspaceMember = useCallback(async (member: InspectorMemberSummary) => {
     if (activeWorkerClient) {
-      void activeWorkerClient
-        .openMediaTarget({
-          itemId: member.file_id,
-          entryId: member.binding_id,
-          displayName: member.title,
-          expectedHash: member.expected_hash,
-          expectedSize: member.expected_size,
-          mediaType: member.media_kind === "video" ? "video/mp4" : "image/png",
-        })
-        .catch(() => {});
+      await activeWorkerClient.openMediaTarget({
+        itemId: member.file_id,
+        entryId: member.binding_id,
+        displayName: member.title,
+        expectedHash: member.expected_hash,
+        expectedSize: normalizeLosslessU64(member.expected_size, "expectedSize"),
+        mediaType: member.media_kind === "video" ? "video/mp4" : "image/png",
+      });
     }
     switchSurface("media");
   }, [activeWorkerClient, switchSurface]);
@@ -174,41 +181,10 @@ function App() {
   const presentation = libraryImagePresentation(library, libraryView.image);
 
   return (
-    <>
-      <nav className="web-surface-bar" aria-label="Application surface" data-testid="web-surface-bar">
-        <div className="web-surface-nav" role="tablist" aria-label="Web surfaces">
-          <button
-            type="button"
-            role="tab"
-            aria-selected={surfaceMode === "media"}
-            className={surfaceMode === "media" ? "trove-btn trove-btn-primary" : "trove-btn"}
-            data-testid="surface-tab-media"
-            onClick={() => switchSurface("media")}
-          >
-            Media Stage
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={surfaceMode === "workspace"}
-            className={surfaceMode === "workspace" ? "trove-btn trove-btn-primary" : "trove-btn"}
-            data-testid="surface-tab-workspace"
-            onClick={() => switchSurface("workspace")}
-          >
-            Library &amp; Rating Workspace
-          </button>
-        </div>
-      </nav>
-
-      {surfaceMode === "workspace" && activeWorkerClient ? (
-        <WebWorkspaceView
-          client={activeWorkerClient}
-          remoteBootstrap={initialBootstrap}
-          onOpenMediaRow={openWorkspaceMediaRow}
-          onOpenMember={openWorkspaceMember}
-          onSwitchToMediaStage={() => switchSurface("media")}
-        />
-      ) : (
+    <WebSurfaceShell
+      surfaceMode={surfaceMode}
+      onSwitchSurface={switchSurface}
+      mediaStage={
         <>
           <LibraryPanel library={library} mount={surface} mediaView={view} />
           <MediaPage
@@ -231,8 +207,19 @@ function App() {
             onCommand={command => host.command(command)}
           />
         </>
-      )}
-    </>
+      }
+      workspace={
+        activeWorkerClient ? (
+          <WebWorkspaceView
+            client={activeWorkerClient}
+            remoteBootstrap={initialBootstrap}
+            onOpenMediaRow={openWorkspaceMediaRow}
+            onOpenMember={openWorkspaceMember}
+            onSwitchToMediaStage={() => switchSurface("media")}
+          />
+        ) : null
+      }
+    />
   );
 }
 
