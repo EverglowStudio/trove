@@ -683,7 +683,7 @@ class Ownership(unittest.TestCase):
             self.assertIsNone(self.active)
         elif command == "up":
             self.assertIsNone(self.active, "compose replaced a running host")
-            self.assertEqual(args, ("--wait", "--wait-timeout", "150"))
+            self.assertEqual(args, ("--wait", "--wait-timeout", "120"))
             self.assertEqual(deadline, self.clock + self.ns["STARTUP_TIMEOUT"])
             self.startup_deadline = deadline
             if not self.ns["pointer"]("current"):
@@ -754,7 +754,7 @@ class Ownership(unittest.TestCase):
         docker.chmod(0o700)
         self.ns["docker"] = self.real_docker
         base = ["compose", "--project-name", "test", "--env-file", str(env), "-f", str(compose), "-f", str(override)]
-        up = ["up", "--wait", "--wait-timeout", "150"]
+        up = ["up", "--wait", "--wait-timeout", "120"]
         with patch.dict(os.environ, PATH=str(self.root)):
             self.assertEqual(json.loads(self.real_compose("r1", *up, replacement=True)),
                              [base + ["-f", "-", *up, "--force-recreate", "nas"], 'services: {nas: {restart: "no"}}\n'])
