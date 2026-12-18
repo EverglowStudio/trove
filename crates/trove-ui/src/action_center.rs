@@ -209,7 +209,11 @@ pub struct FrozenActionTarget {
     pub target_entity_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::item_version_serde::option"
+    )]
     pub expected_version: Option<ItemVersion>,
     pub params: serde_json::Value,
     /// Previous Work rating captured before mutation (for Undo token construction).
@@ -229,6 +233,7 @@ pub struct UndoToken {
     /// `None` restores the missing (unrated) attribute via `Clear`; `Some(v)` restores exact `v`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub restore_rating100: Option<i64>,
+    #[serde(with = "crate::item_version_serde")]
     pub confirmed_version: ItemVersion,
     pub original_command_id: String,
     pub retain_playback: bool,
@@ -239,7 +244,11 @@ pub struct UndoToken {
 #[serde(deny_unknown_fields)]
 pub struct CommandReceipt {
     pub command_id: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::item_version_serde::option"
+    )]
     pub confirmed_version: Option<ItemVersion>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub new_rating100: Option<i64>,
@@ -301,6 +310,8 @@ pub struct ActionCenterSnapshot {
     pub unresolved_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latest_undo: Option<UndoToken>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_persist_error: Option<UiError>,
     pub closed: bool,
 }
 
@@ -322,6 +333,7 @@ pub enum ActionIntent {
         command_id: String,
         work_id: String,
         binding_id: Option<String>,
+        #[serde(default, with = "crate::item_version_serde::option")]
         expected_version: Option<ItemVersion>,
         previous_rating100: Option<i64>,
         input: WorkRatingInput,
@@ -362,6 +374,7 @@ pub enum ActionWork {
         command_id: String,
         work_id: String,
         patch: RatingPatch,
+        #[serde(default, with = "crate::item_version_serde::option")]
         expected_version: Option<ItemVersion>,
     },
     ReconcileCommand {
@@ -430,6 +443,7 @@ pub enum ActionFact {
         work_id: String,
         previous_rating100: Option<i64>,
         new_rating100: Option<i64>,
+        #[serde(default, with = "crate::item_version_serde::option")]
         confirmed_version: Option<ItemVersion>,
         retain_playback: bool,
         undo_token: Option<UndoToken>,
@@ -471,6 +485,7 @@ pub struct ActionCenter {
     reconcile_tasks: BTreeMap<String, TaskId>,
     persist_slot: Option<TaskId>,
     pending_close_unresolved: Option<Vec<PersistedPendingCommand>>,
+    last_persist_error: Option<UiError>,
     latest_undo: Option<UndoToken>,
     closing: bool,
     closed: bool,
@@ -817,6 +832,7 @@ impl Feature for ActionCenter {
             active_by_entity: self.active_by_entity.clone(),
             unresolved_count,
             latest_undo: self.latest_undo.clone(),
+            last_persist_error: self.last_persist_error.clone(),
             closed: self.closed,
         }
     }
@@ -860,19 +876,37 @@ impl Feature for ActionCenter {
             return;
         }
         if self.closing {
-            if let Input::Receive {
-                id,
-                reply: ActionReply::UnresolvedPersisted | ActionReply::PersistFailed { .. },
-            } = input
+            if let Input::Receive { id, reply } = input
                 && self.persist_slot == Some(*id)
             {
-                self.persist_slot = None;
-                self.closing = false;
-                self.closed = true;
-                let unresolved_commands = self.pending_close_unresolved.take().unwrap_or_default();
-                cx.fact(ActionFact::Closed {
-                    unresolved_commands,
-                });
+                match reply {
+                    ActionReply::UnresolvedPersisted => {
+                        self.persist_slot = None;
+                        self.closing = false;
+                        self.closed = true;
+                        self.last_persist_error = None;
+                        let unresolved_commands =
+                            self.pending_close_unresolved.take().unwrap_or_default();
+                        cx.fact(ActionFact::Closed {
+                            unresolved_commands,
+                        });
+                    }
+                    ActionReply::PersistFailed { error } => {
+                        self.persist_slot = None;
+                        self.closing = false;
+                        self.closed = true;
+                        self.last_persist_error = Some(error.clone());
+                        // Preserve unresolved commands intact when durable persistence fails.
+                        let unresolved_commands = self
+                            .pending_close_unresolved
+                            .clone()
+                            .unwrap_or_else(|| self.unresolved_commands());
+                        cx.fact(ActionFact::Closed {
+                            unresolved_commands,
+                        });
+                    }
+                    _ => {}
+                }
             }
             return;
         }
@@ -1062,6 +1096,7 @@ impl Feature for ActionCenter {
                     // Await durable persistence of the unresolved command set (including empty
                     // sets to clear stale persisted entries) before marking closed.
                     self.closing = true;
+                    self.last_persist_error = None;
                     self.pending_close_unresolved = Some(unresolved.clone());
                     cx.run_latest(
                         &mut self.persist_slot,
@@ -1139,10 +1174,17 @@ impl Feature for ActionCenter {
                         }
                     }
                 }
-                ActionReply::UnresolvedPersisted | ActionReply::PersistFailed { .. } => {
+                ActionReply::UnresolvedPersisted => {
                     if self.persist_slot == Some(*id) {
                         self.persist_slot = None;
                     }
+                    self.last_persist_error = None;
+                }
+                ActionReply::PersistFailed { error } => {
+                    if self.persist_slot == Some(*id) {
+                        self.persist_slot = None;
+                    }
+                    self.last_persist_error = Some(error.clone());
                 }
             },
         }

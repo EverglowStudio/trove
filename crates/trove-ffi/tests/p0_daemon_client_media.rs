@@ -17,10 +17,12 @@
 
 #![cfg(unix)]
 
-use futures::StreamExt;
+use futures::{FutureExt, StreamExt};
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
+    process::Command as ProcessCommand,
+    sync::Arc,
     time::Duration,
 };
 use trove_core::library::{
@@ -38,14 +40,14 @@ use trove_core::library::{
 use trove_ffi::*;
 use trove_host::{Config, TroveHost};
 use trove_ui::{
-    ActionCenterSnapshot, ActionIntent, CommandStatus, ComputedLayout, ConnectionIntent,
-    ConnectionPhase, ConnectionSnapshot, InspectorIntent, InspectorPhase, InspectorSnapshot,
-    InspectorTarget, MediaItemKind, MediaOpenTarget, MediaSequence, MediaStageIntent,
-    MediaStageSnapshot, OutputLease, PageRequestDirection, Pane, PaneKind, PaneNode,
+    ActionCategory, ActionCenterSnapshot, ActionIntent, CommandStatus, ComputedLayout,
+    ConnectionIntent, ConnectionPhase, ConnectionSnapshot, FrozenActionTarget, InspectorIntent,
+    InspectorPhase, InspectorSnapshot, InspectorTarget, MediaItemKind, MediaOpenTarget,
+    MediaPaneBinding, MediaSequence, MediaStageIntent, MediaStageReply, OutputLease,
+    PageRequestDirection, Pane, PaneKind, PaneNode, PersistedPendingCommand,
     ThumbnailDerivationKind, ThumbnailIntent, ThumbnailKey, ThumbnailPixelTier, ThumbnailReply,
     ThumbnailRequest, ViewEditorIntent, ViewEditorPhase, ViewEditorSnapshot, ViewIntent,
     ViewPhase, ViewSnapshot, WorkMediaGroup, WorkRatingInput, WorkspaceIntent, WorkspaceSnapshot,
-    MediaPaneBinding,
 };
 use weft_core::{
     file_http::MAX_HTTP_READERS,
@@ -94,31 +96,333 @@ fn generate_real_png(width: u32, height: u32) -> Vec<u8> {
     buf
 }
 
-/// Build a valid multi-chunk ISO BMFF MP4 container (`ftyp` + `moov` + `mdat`) spanning > 2 CAS chunks.
-fn generate_multichunk_mp4(total_len: usize, seed: u8) -> Vec<u8> {
-    assert!(total_len > CHUNK_SIZE * 2 + 256);
-    let mut out = Vec::with_capacity(total_len);
-    // ftyp box (24 bytes): isom / mp42
-    out.extend_from_slice(&24u32.to_be_bytes());
-    out.extend_from_slice(b"ftyp");
-    out.extend_from_slice(b"isom");
-    out.extend_from_slice(&0x0000_0200u32.to_be_bytes());
-    out.extend_from_slice(b"isommp41");
-    // Minimal moov box (16 bytes: 8-byte header + 8-byte free box inside)
-    out.extend_from_slice(&16u32.to_be_bytes());
-    out.extend_from_slice(b"moov");
-    out.extend_from_slice(&8u32.to_be_bytes());
-    out.extend_from_slice(b"free");
-    // mdat box filling the remainder with deterministic verifiable bytes
-    let mdat_size = (total_len - out.len()) as u32;
-    out.extend_from_slice(&mdat_size.to_be_bytes());
-    out.extend_from_slice(b"mdat");
-    let body_len = total_len - out.len();
-    for i in 0..body_len {
-        out.push(((i.wrapping_mul(37) ^ (i >> 8)) as u8).wrapping_add(seed));
+#[derive(Debug)]
+struct Mp4ContainerSummary {
+    duration_us: u64,
+    sample_count: u32,
+    first_sample_offset: u64,
+    first_sample_size: u32,
+    mdat_start: u64,
+    mdat_end: u64,
+}
+
+/// Generate a REAL playable multi-chunk H.264 MP4 (> 2 CAS chunks) using `ffmpeg` with
+/// `-movflags +faststart` so `moov` (`mvhd`/`trak`/`mdia`/`stbl`/`avc1`) precedes `mdat`.
+fn generate_playable_multichunk_mp4(staging_dir: &Path, name: &str, seed: u8) -> Vec<u8> {
+    let out_path = staging_dir.join(format!("gen-{seed}-{name}"));
+    let noise_strength = 30 + (seed % 9);
+    let filter = format!(
+        "testsrc2=size=160x120:rate=30:duration=2,noise=alls={noise_strength}:allf=t"
+    );
+    let status = ProcessCommand::new("ffmpeg")
+        .args([
+            "-v",
+            "error",
+            "-y",
+            "-f",
+            "lavfi",
+            "-i",
+            &filter,
+            "-c:v",
+            "libx264",
+            "-preset",
+            "ultrafast",
+            "-crf",
+            "21",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            "-metadata",
+            &format!("comment=trove-p0-fixture-{seed}"),
+        ])
+        .arg(&out_path)
+        .status()
+        .expect("ffmpeg must be installed to generate real playable MP4 fixture");
+    assert!(
+        status.success(),
+        "ffmpeg failed to encode playable MP4 fixture: {status}"
+    );
+    let bytes = std::fs::read(&out_path).expect("read generated playable MP4");
+    let _ = std::fs::remove_file(&out_path);
+    assert!(
+        bytes.len() > CHUNK_SIZE * 2 + 256,
+        "playable MP4 must span > 2 CAS chunks, got {} bytes",
+        bytes.len()
+    );
+    verify_playable_mp4_container(&bytes);
+    bytes
+}
+
+fn iter_mp4_boxes(buf: &[u8]) -> Vec<([u8; 4], usize, usize)> {
+    let mut boxes = Vec::new();
+    let mut pos = 0usize;
+    while pos + 8 <= buf.len() {
+        let size32 = u32::from_be_bytes(buf[pos..pos + 4].try_into().unwrap()) as usize;
+        let box_type: [u8; 4] = buf[pos + 4..pos + 8].try_into().unwrap();
+        let (header_len, total_len) = if size32 == 1 {
+            assert!(pos + 16 <= buf.len(), "truncated extended MP4 box");
+            let size64 = u64::from_be_bytes(buf[pos + 8..pos + 16].try_into().unwrap()) as usize;
+            (16, size64)
+        } else if size32 == 0 {
+            (8, buf.len() - pos)
+        } else {
+            (8, size32)
+        };
+        assert!(
+            total_len >= header_len && pos + total_len <= buf.len(),
+            "corrupt MP4 box {:?} at offset {pos}",
+            std::str::from_utf8(&box_type)
+        );
+        boxes.push((box_type, pos + header_len, pos + total_len));
+        pos += total_len;
     }
-    assert_eq!(out.len(), total_len);
+    boxes
+}
+
+/// Parse real ISO BMFF structure (`ftyp` + `moov` -> `mvhd`, `trak`/`mdia`/`hdlr(vide)`/`minf`/`stbl`
+/// -> `stsd(avc1)`, `stsz`, `stco|co64` + `mdat`) and assert playable H.264 samples exist inside `mdat`.
+fn verify_playable_mp4_container(bytes: &[u8]) -> Mp4ContainerSummary {
+    let top = iter_mp4_boxes(bytes);
+    assert!(
+        top.iter().any(|(t, _, _)| t == b"ftyp"),
+        "MP4 missing ftyp box"
+    );
+    let (_, moov_start, moov_end) = top
+        .iter()
+        .find(|(t, _, _)| t == b"moov")
+        .copied()
+        .expect("MP4 missing moov box");
+    let (_, mdat_start, mdat_end) = top
+        .iter()
+        .find(|(t, _, _)| t == b"mdat")
+        .copied()
+        .expect("MP4 missing mdat box");
+    assert!(mdat_end > mdat_start, "MP4 mdat box must be non-empty");
+
+    let moov_children = iter_mp4_boxes(&bytes[moov_start..moov_end]);
+    let (_, mvhd_rel_start, mvhd_rel_end) = moov_children
+        .iter()
+        .find(|(t, _, _)| t == b"mvhd")
+        .copied()
+        .expect("MP4 moov missing mvhd box");
+    let mvhd = &bytes[moov_start + mvhd_rel_start..moov_start + mvhd_rel_end];
+    let (timescale, duration) = if mvhd[0] == 1 {
+        let ts = u32::from_be_bytes(mvhd[20..24].try_into().unwrap()) as u64;
+        let dur = u64::from_be_bytes(mvhd[24..32].try_into().unwrap());
+        (ts, dur)
+    } else {
+        let ts = u32::from_be_bytes(mvhd[12..16].try_into().unwrap()) as u64;
+        let dur = u32::from_be_bytes(mvhd[16..20].try_into().unwrap()) as u64;
+        (ts, dur)
+    };
+    assert!(timescale > 0 && duration > 0, "mvhd must have positive duration");
+    let duration_us = duration.saturating_mul(1_000_000) / timescale;
+
+    let mut found_video_track = None;
+    for (t, rel_s, rel_e) in moov_children {
+        if &t != b"trak" {
+            continue;
+        }
+        let trak = &bytes[moov_start + rel_s..moov_start + rel_e];
+        let trak_boxes = iter_mp4_boxes(trak);
+        let Some((_, mdia_s, mdia_e)) = trak_boxes.iter().find(|(t, _, _)| t == b"mdia").copied()
+        else {
+            continue;
+        };
+        let mdia = &trak[mdia_s..mdia_e];
+        let mdia_boxes = iter_mp4_boxes(mdia);
+        let Some((_, hdlr_s, hdlr_e)) = mdia_boxes.iter().find(|(t, _, _)| t == b"hdlr").copied()
+        else {
+            continue;
+        };
+        let hdlr = &mdia[hdlr_s..hdlr_e];
+        if hdlr.len() < 12 || &hdlr[8..12] != b"vide" {
+            continue;
+        }
+        let (_, minf_s, minf_e) = mdia_boxes
+            .iter()
+            .find(|(t, _, _)| t == b"minf")
+            .copied()
+            .expect("video track missing minf");
+        let minf = &mdia[minf_s..minf_e];
+        let (_, stbl_s, stbl_e) = iter_mp4_boxes(minf)
+            .into_iter()
+            .find(|(t, _, _)| t == b"stbl")
+            .expect("video track missing stbl");
+        let stbl = &minf[stbl_s..stbl_e];
+        let stbl_boxes = iter_mp4_boxes(stbl);
+
+        let (_, stsd_s, stsd_e) = stbl_boxes
+            .iter()
+            .find(|(t, _, _)| t == b"stsd")
+            .copied()
+            .expect("video track missing stsd");
+        let stsd = &stbl[stsd_s..stsd_e];
+        assert!(
+            stsd.windows(4).any(|w| w == b"avc1"),
+            "video track stsd must declare avc1 (H.264) sample entry"
+        );
+
+        let (_, stsz_s, stsz_e) = stbl_boxes
+            .iter()
+            .find(|(t, _, _)| t == b"stsz")
+            .copied()
+            .expect("video track missing stsz");
+        let stsz = &stbl[stsz_s..stsz_e];
+        let uniform_size = u32::from_be_bytes(stsz[4..8].try_into().unwrap());
+        let sample_count = u32::from_be_bytes(stsz[8..12].try_into().unwrap());
+        assert!(sample_count >= 30, "expected >= 30 video samples, got {sample_count}");
+        let first_sample_size = if uniform_size > 0 {
+            uniform_size
+        } else {
+            u32::from_be_bytes(stsz[12..16].try_into().unwrap())
+        };
+        assert!(first_sample_size > 0, "first H.264 sample must be non-empty");
+
+        let first_sample_offset = if let Some((_, s, e)) =
+            stbl_boxes.iter().find(|(t, _, _)| t == b"stco").copied()
+        {
+            let stco = &stbl[s..e];
+            assert!(u32::from_be_bytes(stco[4..8].try_into().unwrap()) > 0);
+            u32::from_be_bytes(stco[8..12].try_into().unwrap()) as u64
+        } else if let Some((_, s, e)) =
+            stbl_boxes.iter().find(|(t, _, _)| t == b"co64").copied()
+        {
+            let co64 = &stbl[s..e];
+            assert!(u32::from_be_bytes(co64[4..8].try_into().unwrap()) > 0);
+            u64::from_be_bytes(co64[8..16].try_into().unwrap())
+        } else {
+            panic!("video track missing stco/co64 chunk offset table");
+        };
+        assert!(
+            first_sample_offset >= mdat_start as u64
+                && first_sample_offset + first_sample_size as u64 <= mdat_end as u64,
+            "first sample [{first_sample_offset}..+{first_sample_size}] must lie inside mdat [{mdat_start}..{mdat_end}]"
+        );
+        found_video_track = Some((sample_count, first_sample_offset, first_sample_size));
+        break;
+    }
+
+    let (sample_count, first_sample_offset, first_sample_size) =
+        found_video_track.expect("MP4 must contain a playable H.264 video track");
+    Mp4ContainerSummary {
+        duration_us,
+        sample_count,
+        first_sample_offset,
+        first_sample_size,
+        mdat_start: mdat_start as u64,
+        mdat_end: mdat_end as u64,
+    }
+}
+
+async fn read_full_media_bytes(media: &TroveLibraryMedia, total_size: u64) -> Vec<u8> {
+    let mut out = Vec::with_capacity(total_size as usize);
+    let mut offset = 0u64;
+    while offset < total_size {
+        let len = (total_size - offset).min(CHUNK_SIZE as u64) as u32;
+        let chunk = read_media_slice(media, offset, len)
+            .await
+            .expect("read full media chunk");
+        assert!(!chunk.is_empty());
+        offset += chunk.len() as u64;
+        out.extend_from_slice(&chunk);
+    }
     out
+}
+
+async fn drive_media_stage_close_with_host_acks(stage: &Arc<TroveUiMediaStage>) -> UiCloseReport {
+    let mut states = stage.states();
+    stage
+        .dispatch_json(serde_json::to_string(&MediaStageIntent::Close).unwrap())
+        .await
+        .expect("dispatch MediaStageIntent::Close");
+
+    // 1. StoppingAudio -> MUST wait for host `AudioStopped`!
+    let (_, stop_snap): (_, serde_json::Value) = wait_envelope(&mut states, |v: &serde_json::Value| {
+        v["close_phase"]["phase"] == "stopping_audio"
+            && v["pending_work"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|w| w["work"]["kind"] == "stop_audio"))
+    })
+    .await;
+    let stop_task_id = stop_snap["pending_work"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["work"]["kind"] == "stop_audio")
+        .unwrap()["task_id"]
+        .as_u64()
+        .unwrap();
+    stage
+        .complete_work_json(
+            stop_task_id,
+            serde_json::to_string(&MediaStageReply::AudioStopped { error: None }).unwrap(),
+        )
+        .await
+        .expect("complete StopAudio");
+
+    // 2. ReleasingSurfaces -> MUST wait for host `SurfacesReleased`!
+    let (_, release_snap): (_, serde_json::Value) =
+        wait_envelope(&mut states, |v: &serde_json::Value| {
+            v["close_phase"]["phase"] == "releasing_surfaces"
+                && v["pending_work"].as_array().is_some_and(|arr| {
+                    arr.iter().any(|w| w["work"]["kind"] == "release_surfaces")
+                })
+        })
+        .await;
+    let release_task_id = release_snap["pending_work"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["work"]["kind"] == "release_surfaces")
+        .unwrap()["task_id"]
+        .as_u64()
+        .unwrap();
+    stage
+        .complete_work_json(
+            release_task_id,
+            serde_json::to_string(&MediaStageReply::SurfacesReleased { error: None }).unwrap(),
+        )
+        .await
+        .expect("complete ReleaseSurfaces");
+
+    // 3. AwaitingBackendAck -> MUST wait for host `BackendClosed`!
+    let (_, backend_snap): (_, serde_json::Value) =
+        wait_envelope(&mut states, |v: &serde_json::Value| {
+            v["close_phase"]["phase"] == "awaiting_backend_ack"
+                && v["pending_work"].as_array().is_some_and(|arr| {
+                    arr.iter()
+                        .any(|w| w["work"]["kind"] == "await_backend_close")
+                })
+        })
+        .await;
+    let backend_task_id = backend_snap["pending_work"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["work"]["kind"] == "await_backend_close")
+        .unwrap()["task_id"]
+        .as_u64()
+        .unwrap();
+    stage
+        .complete_work_json(
+            backend_task_id,
+            serde_json::to_string(&MediaStageReply::BackendClosed { error: None }).unwrap(),
+        )
+        .await
+        .expect("complete AwaitBackendClose");
+
+    // 4. Rust automatically executes `CloseRustReader`, closes `active_media`, and transitions to `Closed`!
+    let _ = wait_envelope(&mut states, |v: &serde_json::Value| {
+        v["close_phase"]["phase"] == "closed"
+    })
+    .await;
+    assert!(
+        stage.active_media().is_none(),
+        "CloseRustReader must close and release active_media handle"
+    );
+    stage.close().await
 }
 
 async fn import_blob(host: &TroveHost, staging: &Path, name: &str, bytes: &[u8]) -> Manifest {
@@ -316,12 +620,13 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
         .expect("utf8 management_sock")
         .to_owned();
 
-    // 2. Import 1 real PNG image, 1 real multi-chunk MP4 video, a second multi-chunk MP4 for
-    //    grant-revocation verification, plus a file in a separate workspace `"ws-other"`.
+    // 2. Import 1 real PNG image, 1 REAL playable multi-chunk H.264 MP4 video (P1 #16),
+    //    a second playable MP4 for grant-revocation verification, plus a file in `"ws-other"`.
     let png_bytes = generate_real_png(96, 64);
     assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1a\n"));
-    let mp4_bytes = generate_multichunk_mp4(CHUNK_SIZE * 2 + 4096, 0x3A);
-    let revocable_mp4_bytes = generate_multichunk_mp4(CHUNK_SIZE * 2 + 2048, 0x71);
+    let mp4_bytes = generate_playable_multichunk_mp4(&staging_dir, "aurora-clip.mp4", 1);
+    let mp4_summary = verify_playable_mp4_container(&mp4_bytes);
+    let revocable_mp4_bytes = generate_playable_multichunk_mp4(&staging_dir, "grant-check.mp4", 2);
     let other_ws_bytes = generate_real_png(32, 32);
 
     let png_manifest = import_blob(&host, &staging_dir, "aurora.png", &png_bytes).await;
@@ -461,7 +766,9 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
         .await
         .expect("warm search index");
 
-    // 3. Issue workspace file grant for `"ws-p0"`.
+    // 3. Issue explicit workspace file grant for revocation test later; primary separate-app
+    //    client connects with `file_grant_token: None` and acquires its grant purely via
+    //    `management.sock` (P1 #3)!
     let grant = host
         .grant_file_workspace(WS_P0)
         .expect("grant_file_workspace");
@@ -472,7 +779,7 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
             platform_sock.clone(),
             Some(management_sock.clone()),
             WS_P0.into(),
-            grant.clone(),
+            Some(grant.clone()),
             daemon_root.join("media-cache").to_str().unwrap().into(),
             LibraryLocation::Local,
         )
@@ -486,7 +793,7 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
             String::new(),
             None,
             WS_P0.into(),
-            grant.clone(),
+            Some(grant.clone()),
             app_cache_root.to_str().unwrap().into(),
             LibraryLocation::Local,
         )
@@ -499,7 +806,7 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
             platform_sock.clone(),
             None,
             WS_P0.into(),
-            String::new(),
+            Some(String::new()),
             app_cache_root.to_str().unwrap().into(),
             LibraryLocation::Local,
         )
@@ -507,17 +814,31 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
         .err(),
         Some(LibraryError::InvalidInput)
     );
+    assert_eq!(
+        TroveLibrary::connect_daemon(
+            platform_sock.clone(),
+            None,
+            WS_P0.into(),
+            None,
+            app_cache_root.to_str().unwrap().into(),
+            LibraryLocation::Local,
+        )
+        .await
+        .err(),
+        Some(LibraryError::InvalidInput),
+        "missing both file_grant_token and management_sock must be rejected"
+    );
 
     let daemon_lib = TroveLibrary::connect_daemon(
         platform_sock.clone(),
         Some(management_sock.clone()),
         WS_P0.into(),
-        grant.clone(),
+        None,
         app_cache_root.to_str().unwrap().into(),
         LibraryLocation::Local,
     )
     .await
-    .expect("TroveLibrary::connect_daemon");
+    .expect("TroveLibrary::connect_daemon acquiring file grant purely via management.sock");
 
     assert!(
         app_cache_root.exists(),
@@ -761,8 +1082,9 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
     assert!(mgmt_val["routes"]["last_error"].is_null());
     assert!(mgmt_val["activity"]["last_error"].is_null());
 
-    // 6g. Open BOTH the PNG image and the multi-chunk MP4 video via `open_media_target`
-    //     (non-current directory!), read & seek across chunk boundaries, verify exact bytes!
+    // 6g. Open BOTH the PNG image and the playable multi-chunk H.264 MP4 via `open_media_target`
+    //     (non-current directory!), verify cross-directory `select_image` (P1 #5), verify real
+    //     ISO BMFF container/tracks over UDS bytes AND `TroveMediaSession` backend Open/Seek/Close (P1 #16)!
     let png_media = ui_app
         .open_media_target(LibraryMediaOpenTarget {
             item_id: png_file_id.clone(),
@@ -783,6 +1105,18 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
         .expect("seek read PNG middle");
     assert_eq!(png_mid, &png_bytes[17..81]);
 
+    // P1 #5: Cross-directory target-opened PNG MUST enter `select_image` cleanly even while
+    // `daemon_lib` is on the root directory page (which only lists `photos` and `videos` folders).
+    let selected_image = daemon_lib
+        .select_image(png_media.clone())
+        .expect("cross-directory target-opened PNG must enter select_image");
+    let img_view = selected_image.snapshot();
+    assert_eq!(img_view.phase, LibraryImagePhase::Selected);
+    assert_eq!(img_view.error, None);
+    let img_close = selected_image.owned_cancel_and_wait().await;
+    assert_eq!(img_close.first_error, None);
+    assert!(img_close.operation_settled && img_close.media_drained);
+
     let mp4_media = ui_app
         .open_media_target(LibraryMediaOpenTarget {
             item_id: mp4_file_id.clone(),
@@ -794,12 +1128,46 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
         })
         .await
         .expect("open_media_target MP4");
-    // Read header (chunk 0) and seek across chunk 0 -> chunk 1 boundary!
-    // Intentionally leave chunk 2 unread so live deletion test hits UDS FileHttp uncached!
-    let mp4_header = read_media_slice(&mp4_media, 0, 64)
+    // Exercise full `TroveMediaSession` backend contract: attach -> Open -> Play -> Seek -> read real H.264 sample -> Close!
+    let mp4_session = mp4_media.media();
+    let mut backend_requests = mp4_session.attach_backend().expect("attach_backend");
+    let open_req = tokio::time::timeout(DEADLINE, backend_requests.next())
         .await
-        .expect("read MP4 header");
-    assert_eq!(mp4_header, &mp4_bytes[..64]);
+        .expect("initial BackendRequest timeout")
+        .expect("initial BackendRequest item")
+        .expect("initial BackendRequest ok");
+    assert_eq!(open_req.source.size, mp4_manifest.size);
+    mp4_session
+        .report_backend(BackendReport {
+            sequence: open_req.sequence,
+            generation: open_req.generation,
+            event: BackendEvent::Opened {
+                capabilities: BackendCapabilities {
+                    backend: "avfoundation-test".into(),
+                    platform: "macos".into(),
+                    kind: MediaKind::Video,
+                    container: "mp4".into(),
+                    video_codec: Some("h264".into()),
+                    audio_codec: None,
+                    profile: Some("high".into()),
+                    output: "sample-buffer".into(),
+                    hardware_decode: Evidence::Supported,
+                    seamless_renewal: Evidence::Unsupported,
+                    duration_us: Some(mp4_summary.duration_us),
+                    tracks: Vec::new(),
+                },
+            },
+        })
+        .expect("report Opened");
+
+    // Read full playable MP4 over daemon UDS and verify real ISO BMFF boxes + H.264 sample bytes!
+    let uds_mp4_bytes = read_full_media_bytes(&mp4_media, mp4_manifest.size).await;
+    assert_eq!(uds_mp4_bytes, mp4_bytes);
+    let uds_summary = verify_playable_mp4_container(&uds_mp4_bytes);
+    assert_eq!(uds_summary.sample_count, mp4_summary.sample_count);
+    assert_eq!(uds_summary.mdat_start, mp4_summary.mdat_start);
+    assert_eq!(uds_summary.mdat_end, mp4_summary.mdat_end);
+
     let cross_offset = (CHUNK_SIZE - 32) as u64;
     let mp4_cross = read_media_slice(&mp4_media, cross_offset, 96)
         .await
@@ -809,10 +1177,87 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
         &mp4_bytes[cross_offset as usize..(cross_offset as usize + 96)]
     );
 
-    // 6h. `TroveUiMediaStage`: open Works sequence, navigate across works, reject stale frame.
+    // Issue Play + Seek on TroveMediaSession and read the real H.264 first sample at its `stco` offset!
+    let play_req = mp4_session
+        .command(MediaCommand::Play)
+        .expect("MediaCommand::Play");
+    assert_eq!(play_req.target.intent, PlaybackIntent::Playing);
+    let seek_req = mp4_session
+        .command(MediaCommand::Seek {
+            position_us: 1_000_000,
+        })
+        .expect("MediaCommand::Seek");
+    assert!(seek_req.generation > open_req.generation);
+    assert_eq!(seek_req.target.seek_us, Some(1_000_000));
+    let first_sample_read = read_media_slice(
+        &mp4_media,
+        uds_summary.first_sample_offset,
+        uds_summary.first_sample_size,
+    )
+    .await
+    .expect("read real H.264 sample after Seek");
+    assert_eq!(
+        first_sample_read,
+        &mp4_bytes[uds_summary.first_sample_offset as usize
+            ..(uds_summary.first_sample_offset as usize + uds_summary.first_sample_size as usize)]
+    );
+    mp4_session
+        .report_backend(BackendReport {
+            sequence: seek_req.sequence,
+            generation: seek_req.generation,
+            event: BackendEvent::Seeked {
+                position_us: 1_000_000,
+            },
+        })
+        .expect("report Seeked");
+
+    // 6h. `TroveUiMediaStage` (P1 #6):
+    //     - Nonexistent file target MUST fail with real `MediaOpenFailed` (NEVER fabricated `Opened`!)
+    //     - Real sequence opens genuine `active_media()`, supports real `Seek`, rejects stale frames,
+    //       and strictly gates close phases on host `complete_work_json` acknowledgements!
+    let bad_stage = ui_app
+        .open_media_stage("pane-media-bad".into())
+        .expect("open bad media stage");
+    let mut bad_states = bad_stage.states();
+    bad_stage
+        .dispatch_json(
+            serde_json::to_string(&MediaStageIntent::OpenTarget {
+                target: MediaOpenTarget {
+                    session_id: "sess-recent".into(),
+                    query_generation: 1,
+                    row_id: "missing-row".into(),
+                    title: "Missing File".into(),
+                    work_id: None,
+                    artifact_id: None,
+                    binding_id: None,
+                    file_id: uuid::Uuid::now_v7().to_string(),
+                    expected_hash: "0".repeat(64),
+                    expected_size: 123,
+                    alias_occurrence: None,
+                    media_kind: MediaItemKind::Image,
+                },
+            })
+            .unwrap(),
+        )
+        .await
+        .expect("dispatch OpenTarget nonexistent");
+    let (_, bad_snap): (_, serde_json::Value) =
+        wait_envelope(&mut bad_states, |v: &serde_json::Value| {
+            v["playback_state"]["state"] == "error"
+        })
+        .await;
+    assert_eq!(bad_snap["playback_state"]["error"]["kind"], "not_found");
+    assert!(
+        bad_stage.active_media().is_none(),
+        "failed OpenMedia must NOT hold an active_media handle"
+    );
+    let bad_close = drive_media_stage_close_with_host_acks(&bad_stage).await;
+    assert!(bad_close.clean, "bad stage close failed: {bad_close:?}");
+
     let media_stage = ui_app
         .open_media_stage("pane-media-1".into())
         .expect("open_media_stage");
+    let mut stage_states = media_stage.states();
     let mut stage_facts = media_stage.facts();
     let png_open_target = MediaOpenTarget {
         session_id: "sess-recent".into(),
@@ -875,11 +1320,35 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
         .await
         .expect("NavigateNextWork");
     assert!(next_env.generation > gen1);
-    let stage_snap: MediaStageSnapshot = serde_json::from_str(&next_env.json).unwrap();
+    let stage_snap: serde_json::Value = serde_json::from_str(&next_env.json).unwrap();
+    assert_eq!(stage_snap["current_target"]["file_id"], mp4_file_id);
+    // Wait until Rust actually opens `mp4_file_id` and publishes `active_media_generation`!
+    let _ = wait_envelope(&mut stage_states, |v: &serde_json::Value| {
+        v["media_generation"].as_u64() == Some(next_env.generation)
+            && v["active_media_generation"].as_u64() == Some(next_env.generation)
+    })
+    .await;
+    let stage_media = media_stage
+        .active_media()
+        .expect("TroveUiMediaStage must expose real opened TroveLibraryMedia");
+    assert_eq!(stage_media.info().file.hash, mp4_manifest.hash);
+    // Real Seek through `TroveUiMediaStage` drives `TroveMediaSession::command(Seek)`!
+    media_stage
+        .dispatch_json(serde_json::to_string(&MediaStageIntent::Seek { target_ms: 1_000 }).unwrap())
+        .await
+        .expect("MediaStageIntent::Seek");
+    let (_, seeked_snap): (_, serde_json::Value) =
+        wait_envelope(&mut stage_states, |v: &serde_json::Value| {
+            v["position_ms"].as_u64() == Some(1_000)
+        })
+        .await;
+    assert_eq!(seeked_snap["position_ms"].as_u64(), Some(1_000));
     assert_eq!(
-        stage_snap.current_target.as_ref().map(|t| t.file_id.as_str()),
-        Some(mp4_file_id.as_str())
+        stage_media.media().snapshot().desired.seek_us,
+        Some(1_000_000),
+        "MediaStage Seek must drive real TroveMediaSession Seek"
     );
+
     // Stale frame observation from gen1 must be rejected!
     media_stage
         .dispatch_json(
@@ -903,6 +1372,16 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
     .await
     .expect("stale fact timeout");
     assert_eq!(rejected_fact.kind, "stale_observation_rejected");
+
+    // Drive strict host-gated close phases on `media_stage` before `ui_app.close()`!
+    drop(stage_media);
+    drop(stage_states);
+    drop(stage_facts);
+    let stage_close = drive_media_stage_close_with_host_acks(&media_stage).await;
+    assert!(
+        stage_close.clean,
+        "host-acknowledged media stage close must be clean: {stage_close:?}"
+    );
 
     // 6i. `TroveUiThumbnails`: schedule visible + prefetch, complete visible, apply pressure.
     let thumbs = ui_app.open_thumbnails().expect("open_thumbnails");
@@ -1296,6 +1775,29 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
     );
 
     png_media.close().await.expect("close png_media");
+    // Acknowledge backend close before closing `mp4_media` so clean close drain completes cleanly!
+    mp4_media.begin_close();
+    let close_req = tokio::time::timeout(DEADLINE, async {
+        while let Some(item) = backend_requests.next().await {
+            let req = item.expect("backend request during close");
+            if req.target.intent == PlaybackIntent::Closed {
+                return req;
+            }
+        }
+        panic!("expected backend close request");
+    })
+    .await
+    .expect("backend close request timeout");
+    mp4_session
+        .report_backend(BackendReport {
+            sequence: close_req.sequence,
+            generation: close_req.generation,
+            event: BackendEvent::Closed {
+                result: MediaCloseResult::default(),
+            },
+        })
+        .expect("report backend Closed");
+    drop(backend_requests);
     mp4_media.close().await.expect("close mp4_media");
 
     let ui_close_1 = ui_app.close().await;
@@ -1323,15 +1825,18 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
         "daemon client must NEVER close external TroveHost"
     );
 
-    // 8. Mid-stream item deletion (WITHOUT `host.revoke_file_hash()`) and workspace file grant
-    //    revocation immediately reject uncached reads on already-open daemon media streams.
-    //    (`weft-file-cache` intentionally retains HTTP 403 authorization failures on cache close.)
+    // 8. P0 #1 (F01): Live authorization MUST be enforced even for 100%-WARM-CACHED blocks!
+    //    Verify BOTH:
+    //    (a) Reading an ALREADY-WARM-CACHED block (chunk 0) on an already-open reader fails
+    //        immediately after Item deletion AND after workspace grant revocation;
+    //    (b) Reopening the same warm-cached file via `open_media_target` after grant revocation
+    //        fails immediately with `LibraryError::PermissionDenied`!
     let revoke_cache_root = app_cache_root.with_file_name("app-private-cache-revoke");
     let revoke_lib = TroveLibrary::connect_daemon(
         platform_sock.clone(),
         None,
         WS_P0.into(),
-        grant.clone(),
+        Some(grant.clone()),
         revoke_cache_root.to_str().unwrap().into(),
         LibraryLocation::Local,
     )
@@ -1349,10 +1854,17 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
         })
         .await
         .expect("open MP4 on revoke_lib");
+    // Warm chunk 0 in `revoke_cache_root` and prove repeat warm reads succeed while authorized.
     assert_eq!(
         read_media_slice(&live_mp4, 0, 64)
             .await
-            .expect("read MP4 chunk 0 before delete"),
+            .expect("warm MP4 chunk 0 before delete"),
+        &mp4_bytes[..64]
+    );
+    assert_eq!(
+        read_media_slice(&live_mp4, 0, 64)
+            .await
+            .expect("repeat warm MP4 chunk 0 read before delete"),
         &mp4_bytes[..64]
     );
 
@@ -1367,14 +1879,16 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
         })
         .await
         .expect("open revocable MP4");
+    // Warm chunk 0 of revocable_media as well!
     assert_eq!(
         read_media_slice(&revocable_media, 0, 64)
             .await
-            .expect("read revocable chunk 0 before revocation"),
+            .expect("warm revocable chunk 0 before revocation"),
         &revocable_mp4_bytes[..64]
     );
 
-    // Delete MP4 item on daemon WITHOUT calling `host.revoke_file_hash()`.
+    // (a1) Delete MP4 item on daemon WITHOUT calling `host.revoke_file_hash()` ->
+    //      reading ALREADY-WARM-CACHED chunk 0 MUST fail immediately!
     ws_p0_lib
         .apply(
             "p0:delete-mp4".into(),
@@ -1385,26 +1899,50 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
         )
         .await
         .expect("delete mp4 file item");
-    let chunk2_offset = (CHUNK_SIZE * 2) as u64;
-    let deleted_read_err = read_media_slice(&live_mp4, chunk2_offset, 128)
+    let warm_deleted_err = read_media_slice(&live_mp4, 0, 64)
         .await
-        .expect_err("reading uncached chunk 2 after Item deletion must fail immediately without revoke_file_hash");
-    assert!(
-        !matches!(deleted_read_err, MediaError::InvalidInput),
-        "expected transport/permission error on deleted item read, got: {deleted_read_err:?}"
+        .expect_err("reading ALREADY-WARM-CACHED chunk 0 after Item deletion MUST fail immediately");
+    assert_eq!(
+        warm_deleted_err,
+        MediaError::Io,
+        "expected MediaError::Io on warm cached read after item deletion, got: {warm_deleted_err:?}"
     );
 
-    // Revoke workspace file grant -> immediately rejects uncached chunk 2 on revocable MP4!
+    // (a2) Revoke workspace file grant -> reading ALREADY-WARM-CACHED chunk 0 on the already-open
+    //      `revocable_media` reader MUST fail immediately!
     assert!(
         host.revoke_file_grant(&grant),
         "revoke_file_grant must succeed"
     );
-    let post_revoke_err = read_media_slice(&revocable_media, chunk2_offset, 64)
+    let warm_revoked_err = read_media_slice(&revocable_media, 0, 64)
         .await
-        .expect_err("reading uncached chunk after workspace grant revocation must fail immediately");
-    assert!(
-        !matches!(post_revoke_err, MediaError::InvalidInput),
-        "unexpected error class after grant revocation: {post_revoke_err:?}"
+        .expect_err(
+            "reading ALREADY-WARM-CACHED chunk 0 after workspace grant revocation MUST fail immediately",
+        );
+    assert_eq!(
+        warm_revoked_err,
+        MediaError::Io,
+        "expected MediaError::Io on warm cached read after grant revocation, got: {warm_revoked_err:?}"
+    );
+
+    // (b) Reopening the SAME warm-cached file via `open_media_target` after grant revocation
+    //     MUST fail immediately with `LibraryError::PermissionDenied`!
+    let reopen_revoked_err = revoke_lib
+        .open_media_target(LibraryMediaOpenTarget {
+            item_id: revocable_file_id.clone(),
+            entry_id: String::new(),
+            display_name: "grant-check.mp4".into(),
+            expected_hash: revocable_manifest.hash.clone(),
+            expected_size: revocable_manifest.size,
+            media_type: "video/mp4".into(),
+        })
+        .await
+        .err()
+        .expect("reopening warm-cached file after grant revocation MUST fail immediately");
+    assert_eq!(
+        reopen_revoked_err,
+        LibraryError::PermissionDenied,
+        "expected PermissionDenied when reopening warm-cached file with revoked grant"
     );
 
     let _ = live_mp4.close().await;
@@ -1412,23 +1950,16 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
 
     let revoke_close = revoke_lib.close().await;
     assert!(
+        revoke_close.cache_closed,
+        "revoked client cache must close cleanly: {revoke_close:?}"
+    );
+    assert!(
         revoke_close.client_local_drained,
         "revoked UDS client must still drain all local calls/watches cleanly"
     );
     assert_eq!(
         revoke_close.host_closed, None,
         "revoked daemon client must NEVER close external TroveHost"
-    );
-    assert_eq!(
-        revoke_close.first_error,
-        Some(LibraryError::Media),
-        "first_error records the closed media session's read failure: {revoke_close:?}"
-    );
-    assert!(
-        revoke_close
-            .cleanup_errors
-            .contains(&LibraryError::PermissionDenied),
-        "cleanup_errors must include the cache's retained HTTP 403 PermissionDenied: {revoke_close:?}"
     );
 
     // 9. Clean close of external TroveHost with zero leaked CAS pins or FileHttp reader permits!
@@ -1460,4 +1991,716 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
         MAX_HTTP_READERS,
         "FileHttp leaked reader semaphore permits on shutdown"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn connect_daemon_pair_connects_to_real_https_peer_and_enforces_live_auth() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let remote_root = dir.path().join("remote-peer");
+    let local_root = dir.path().join("local-daemon");
+    let staging = dir.path().join("staging");
+    let pair_cache = dir.path().join("pair-private-cache");
+    std::fs::create_dir_all(&staging).expect("staging");
+
+    // 1. Launch REAL remote TroveHost serving authenticated TLS 1.3 HTTPS via `weft_core::lan::serve_lan`.
+    let remote_host = TroveHost::initialize(host_config(remote_root))
+        .await
+        .expect("init remote host");
+    let png_bytes = generate_real_png(64, 48);
+    let mp4_bytes = generate_playable_multichunk_mp4(&staging, "paired-clip.mp4", 7);
+    let png_manifest = import_blob(&remote_host, &staging, "paired.png", &png_bytes).await;
+    let mp4_manifest = import_blob(&remote_host, &staging, "paired-clip.mp4", &mp4_bytes).await;
+
+    let remote_owner = remote_host.files().owner();
+    let remote_lib = Library::local(remote_owner.clone(), WS_P0);
+    remote_lib.catalog().initialize().await.expect("remote catalog init");
+    let created = remote_lib
+        .apply(
+            "pair:seed".into(),
+            None,
+            vec![
+                ItemMutation::Create {
+                    temp_id: "png".into(),
+                    kind: ItemContentKind::File,
+                    types: vec![FILE_TYPE.into()],
+                    title: "paired.png".into(),
+                    properties: ItemProperties::new(),
+                    file: Some(ItemFile {
+                        hash: png_manifest.hash.clone(),
+                        size: png_manifest.size,
+                        media_type: "image/png".into(),
+                    }),
+                },
+                ItemMutation::Create {
+                    temp_id: "mp4".into(),
+                    kind: ItemContentKind::File,
+                    types: vec![FILE_TYPE.into()],
+                    title: "paired-clip.mp4".into(),
+                    properties: ItemProperties::new(),
+                    file: Some(ItemFile {
+                        hash: mp4_manifest.hash.clone(),
+                        size: mp4_manifest.size,
+                        media_type: "video/mp4".into(),
+                    }),
+                },
+            ],
+        )
+        .await
+        .expect("seed remote files")
+        .created_items;
+    let remote_png_id = created["png"].clone();
+    let remote_mp4_id = created["mp4"].clone();
+    remote_owner
+        .item_mark_local_ready(remote_lib.space(), remote_png_id.clone())
+        .await
+        .expect("mark remote png ready");
+    remote_owner
+        .item_mark_local_ready(remote_lib.space(), remote_mp4_id.clone())
+        .await
+        .expect("mark remote mp4 ready");
+
+    let cert = rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).expect("self-signed");
+    let cert_pem = cert.cert.pem();
+    let key_pem = cert.signing_key.serialize_pem();
+    let bearer_token = "c".repeat(64);
+    let lan = weft_core::lan::LanConfig::from_pem(
+        cert_pem.as_bytes(),
+        key_pem.as_bytes(),
+        &bearer_token,
+    )
+    .expect("LanConfig");
+    let lan = remote_host
+        .files()
+        .with_lan_files(lan)
+        .expect("attach LAN file store");
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind HTTPS listener");
+    let remote_addr = listener.local_addr().expect("remote local_addr");
+    let remote_url = format!("https://127.0.0.1:{}", remote_addr.port());
+    let lan_stop = weft_core::CancellationToken::new();
+    let lan_stop_task = lan_stop.clone();
+    let lan_owner = remote_owner.clone();
+    let lan_task = tokio::spawn(async move {
+        let _ = weft_core::lan::serve_lan(listener, lan_owner, lan_stop_task, lan).await;
+    });
+
+    // 2. Launch local daemon (`local_host`) and persist the HTTPS pairing on its Owner.
+    let local_host = TroveHost::initialize(host_config(local_root))
+        .await
+        .expect("init local host");
+    let local_endpoints = local_host.listen().expect("local listen");
+    local_host
+        .files()
+        .owner()
+        .item_pair(weft_core::proto::weft::items::v1::PairRequest {
+            scope: Some(weft_core::proto::weft::items::v1::ItemSpaceKey {
+                app_id: "trove".into(),
+                workspace_id: WS_P0.into(),
+                ..Default::default()
+            })
+            .into(),
+            pairing_id: "lan-peer".into(),
+            base_url: remote_url,
+            trusted_cert_pem: cert_pem,
+            bearer_token,
+            enabled: true,
+            ssh_loopback: false,
+            ..Default::default()
+        })
+        .await
+        .expect("register HTTPS pairing on local daemon");
+
+    // 3. Connect separate daemon client via `LibraryLocation::Pair` (P1 #4 — NEVER returns Unsupported!).
+    let paired_lib = TroveLibrary::connect_daemon(
+        local_endpoints.platform.to_str().unwrap().into(),
+        Some(local_endpoints.management.to_str().unwrap().into()),
+        WS_P0.into(),
+        None,
+        pair_cache.to_str().unwrap().into(),
+        LibraryLocation::Pair {
+            pairing_id: "lan-peer".into(),
+        },
+    )
+    .await
+    .expect("connect_daemon with LibraryLocation::Pair over real HTTPS");
+
+    let paired_png = paired_lib
+        .open_media_target(LibraryMediaOpenTarget {
+            item_id: remote_png_id.clone(),
+            entry_id: String::new(),
+            display_name: "paired.png".into(),
+            expected_hash: png_manifest.hash.clone(),
+            expected_size: png_manifest.size,
+            media_type: "image/png".into(),
+        })
+        .await
+        .expect("open paired PNG over HTTPS");
+    assert_eq!(
+        read_media_slice(&paired_png, 0, png_bytes.len() as u32)
+            .await
+            .expect("read paired PNG over HTTPS"),
+        png_bytes
+    );
+
+    let paired_mp4 = paired_lib
+        .open_media_target(LibraryMediaOpenTarget {
+            item_id: remote_mp4_id.clone(),
+            entry_id: String::new(),
+            display_name: "paired-clip.mp4".into(),
+            expected_hash: mp4_manifest.hash.clone(),
+            expected_size: mp4_manifest.size,
+            media_type: "video/mp4".into(),
+        })
+        .await
+        .expect("open paired MP4 over HTTPS");
+    let full_remote_mp4 = read_full_media_bytes(&paired_mp4, mp4_manifest.size).await;
+    assert_eq!(full_remote_mp4, mp4_bytes);
+    verify_playable_mp4_container(&full_remote_mp4);
+
+    // P0 #1 on Pair: deleting the remote File Item immediately fails warm-cached reads AND re-opens!
+    remote_lib
+        .apply(
+            "pair:delete-mp4".into(),
+            None,
+            vec![ItemMutation::Delete {
+                item: ItemRef::Id(remote_mp4_id.clone()),
+            }],
+        )
+        .await
+        .expect("delete remote mp4");
+    let warm_pair_err = read_media_slice(&paired_mp4, 0, 64)
+        .await
+        .expect_err("warm-cached Pair read MUST fail after remote Item deletion");
+    assert_eq!(warm_pair_err, MediaError::Io);
+    let reopen_pair_err = paired_lib
+        .open_media_target(LibraryMediaOpenTarget {
+            item_id: remote_mp4_id.clone(),
+            entry_id: String::new(),
+            display_name: "paired-clip.mp4".into(),
+            expected_hash: mp4_manifest.hash.clone(),
+            expected_size: mp4_manifest.size,
+            media_type: "video/mp4".into(),
+        })
+        .await
+        .err()
+        .expect("reopen Pair MP4 after remote Item deletion MUST fail");
+    assert!(
+        matches!(
+            reopen_pair_err,
+            LibraryError::NotFound | LibraryError::PermissionDenied
+        ),
+        "unexpected reopen error on Pair: {reopen_pair_err:?}"
+    );
+
+    paired_png.close().await.expect("close paired png");
+    let _ = paired_mp4.close().await;
+    let pair_close = paired_lib.close().await;
+    assert!(pair_close.cache_closed);
+    assert!(pair_close.client_local_drained);
+    assert_eq!(pair_close.host_closed, None);
+
+    lan_stop.cancel();
+    let _ = tokio::time::timeout(DEADLINE, lan_task).await;
+    drop(remote_lib);
+    drop(remote_owner);
+    local_host.close().await.expect("close local host");
+    remote_host.close().await.expect("close remote host");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ui_sessions_hardening_contracts_p1_7_through_15() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon_root = dir.path().join("daemon");
+    let app_cache = dir.path().join("app-cache");
+    let cmd_store_path = dir.path().join("commands.json");
+    let ws_store_path = dir.path().join("workspace.json");
+
+    let host = TroveHost::initialize(host_config(daemon_root))
+        .await
+        .expect("init host");
+    let endpoints = host.listen().expect("listen");
+    let platform_sock = endpoints.platform.to_str().unwrap().to_owned();
+    let management_sock = endpoints.management.to_str().unwrap().to_owned();
+
+    let owner = host.files().owner();
+    let direct_lib = Library::local(owner.clone(), WS_P0);
+    direct_lib.catalog().initialize().await.expect("catalog init");
+    direct_lib
+        .view_store()
+        .initialize()
+        .await
+        .expect("view_store init");
+
+    let daemon_lib = TroveLibrary::connect_daemon(
+        platform_sock.clone(),
+        Some(management_sock.clone()),
+        WS_P0.into(),
+        None,
+        app_cache.to_str().unwrap().into(),
+        LibraryLocation::Local,
+    )
+    .await
+    .expect("connect_daemon via management.sock");
+
+    let ui_app = TroveUiApp::from_library(
+        daemon_lib.clone(),
+        "mac-node-hardening".into(),
+        Some(cmd_store_path.to_str().unwrap().into()),
+    )
+    .expect("TroveUiApp::from_library");
+
+    // 1. P1 #15 (G02): Built-in `similar` random seed MUST remain identical across repeated
+    //    `list_views_json()`, `open_view("similar")`, and `open_view_editor(Some("similar"))`.
+    let extract_similar_seed_from_list = |json: &str| -> String {
+        let v: serde_json::Value = serde_json::from_str(json).unwrap();
+        let presets: Vec<trove_core::library::views::presets::AppBuiltinViewPreset> =
+            serde_json::from_value(v["builtin"].clone()).unwrap();
+        let similar = presets
+            .into_iter()
+            .find(|p| p.id == "similar")
+            .expect("similar builtin preset");
+        similar
+            .spec
+            .query
+            .orders
+            .into_iter()
+            .find_map(|o| match o.kind {
+                trove_core::library::views::OrderKind::Random { seed } => Some(seed),
+                _ => None,
+            })
+            .expect("similar preset must have Random seed")
+    };
+    let seed_list_1 = extract_similar_seed_from_list(
+        &ui_app.list_views_json().await.expect("list_views_json #1"),
+    );
+    let seed_list_2 = extract_similar_seed_from_list(
+        &ui_app.list_views_json().await.expect("list_views_json #2"),
+    );
+    assert_eq!(seed_list_1, seed_list_2, "similar seed must not churn across list_views_json");
+
+    let sim_view = ui_app
+        .open_view("sess-sim".into(), "similar".into(), None)
+        .await
+        .expect("open_view similar");
+    let mut sim_view_states = sim_view.states();
+    sim_view
+        .dispatch_json(
+            serde_json::to_string(&ViewIntent::RequestPage {
+                direction: PageRequestDirection::Initial,
+            })
+            .unwrap(),
+        )
+        .await
+        .expect("request similar page");
+    let (_, sim_view_snap): (_, ViewSnapshot) =
+        wait_envelope(&mut sim_view_states, |v: &ViewSnapshot| {
+            matches!(v.phase, ViewPhase::Ready | ViewPhase::Empty)
+        })
+        .await;
+    assert_eq!(sim_view_snap.view_id, "similar");
+    assert_eq!(
+        sim_view_snap.source_kind,
+        trove_core::library::views::ViewSourceKind::Similar
+    );
+    drop(sim_view_states);
+
+    let sim_editor = ui_app
+        .open_view_editor(Some("similar".into()), false)
+        .await
+        .expect("open_view_editor similar");
+    let sim_editor_snap: ViewEditorSnapshot =
+        serde_json::from_str(&sim_editor.snapshot().unwrap().json).unwrap();
+    let seed_editor = sim_editor_snap
+        .draft
+        .query
+        .orders
+        .iter()
+        .find_map(|o| match &o.kind {
+            trove_core::library::views::OrderKind::Random { seed } => Some(seed.clone()),
+            _ => None,
+        })
+        .expect("similar ViewEditor must have Random seed");
+    assert_eq!(
+        seed_editor, seed_list_1,
+        "open_view_editor('similar') must match list_views_json() seed"
+    );
+    sim_view.close().await;
+    sim_editor.close().await;
+
+    // 2. P1 #10: Workspace switching MUST verify the actual connected library and reject mismatch;
+    //    `attach_management_unix` MUST reject mismatched workspace_id!
+    let conn = ui_app.open_connection().expect("open_connection");
+    let mut conn_states = conn.states();
+    conn.dispatch_json(
+        serde_json::to_string(&ConnectionIntent::SwitchWorkspace {
+            node_id: "mac-node-hardening".into(),
+            workspace_id: WS_OTHER.into(),
+        })
+        .unwrap(),
+    )
+    .await
+    .expect("SwitchWorkspace mismatch");
+    let (_, rejected_conn): (_, ConnectionSnapshot) =
+        wait_envelope(&mut conn_states, |s: &ConnectionSnapshot| {
+            s.phase == ConnectionPhase::Unauthorized && s.last_error.is_some()
+        })
+        .await;
+    assert_eq!(rejected_conn.phase, ConnectionPhase::Unauthorized);
+    assert!(rejected_conn.last_error.is_some());
+    conn.close().await;
+
+    let mgmt_mismatch = ui_app.attach_management_unix(management_sock.clone(), WS_OTHER.into());
+    assert!(
+        matches!(mgmt_mismatch, Err(UiFfiError::PermissionDenied { .. })),
+        "attach_management_unix with mismatched workspace_id must return PermissionDenied"
+    );
+
+    // 3. P1 #11: `TroveUiThumbnails` retains unacknowledged decode AND release directives in
+    //    `pending_work_json()` and snapshot JSON so late subscribers recover 100% of work!
+    let thumbs = ui_app.open_thumbnails().expect("open_thumbnails");
+    let key1 = ThumbnailKey {
+        file_hash: "1".repeat(64),
+        derivation_kind: ThumbnailDerivationKind::ImagePreview,
+        pixel_tier: ThumbnailPixelTier::Medium,
+    };
+    // Dispatch BEFORE subscribing to `facts()`!
+    let vp_env = thumbs
+        .dispatch_json(
+            serde_json::to_string(&ThumbnailIntent::SetViewport {
+                viewport_id: "late-grid".into(),
+                generation: 1,
+                visible: vec![ThumbnailRequest {
+                    key: key1.clone(),
+                    file_id: "f-late-1".into(),
+                    expected_size: 4096,
+                }],
+                prefetch: Vec::new(),
+            })
+            .unwrap(),
+        )
+        .await
+        .expect("SetViewport before facts subscription");
+    let pending_decode: serde_json::Value =
+        serde_json::from_str(&thumbs.pending_work_json().expect("pending_work_json")).unwrap();
+    let vp_snap_val: serde_json::Value = serde_json::from_str(&vp_env.json).unwrap();
+    assert_eq!(pending_decode, vp_snap_val["pending_work"]);
+    let decode_task_id = pending_decode
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["work"]["kind"] == "decode_thumbnail")
+        .expect("DecodeThumbnail must be recoverable from pending_work without facts()")["task_id"]
+        .as_u64()
+        .unwrap();
+
+    thumbs
+        .complete_work_json(
+            decode_task_id,
+            serde_json::to_string(&ThumbnailReply::Decoded {
+                key: key1.clone(),
+                generation: 1,
+                lease_id: "lease-late-1".into(),
+                decoded_bytes: 16 * 1024,
+                cache_bytes: 4 * 1024,
+            })
+            .unwrap(),
+        )
+        .await
+        .expect("complete recovered DecodeThumbnail");
+    let after_decode_pending: serde_json::Value =
+        serde_json::from_str(&thumbs.pending_work_json().unwrap()).unwrap();
+    assert!(
+        after_decode_pending.as_array().unwrap().is_empty(),
+        "settled DecodeThumbnail must be cleared from pending_work"
+    );
+
+    // Trigger lease release by switching viewport to empty -> ReleaseLease MUST remain pending
+    // until host explicitly settles it via `complete_work_json`!
+    let _ = thumbs
+        .dispatch_json(
+            serde_json::to_string(&ThumbnailIntent::SetViewport {
+                viewport_id: "late-grid".into(),
+                generation: 2,
+                visible: Vec::new(),
+                prefetch: Vec::new(),
+            })
+            .unwrap(),
+        )
+        .await
+        .expect("clear viewport");
+    let _ = thumbs
+        .dispatch_json(serde_json::to_string(&ThumbnailIntent::ApplyBudgetPressure).unwrap())
+        .await
+        .expect("ApplyBudgetPressure to trigger ReleaseLease");
+    let pending_release: serde_json::Value =
+        serde_json::from_str(&thumbs.pending_work_json().unwrap()).unwrap();
+    let release_task_id = pending_release
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["work"]["kind"] == "release_lease")
+        .expect("ReleaseLease MUST NOT be auto-acknowledged; must stay in pending_work")["task_id"]
+        .as_u64()
+        .unwrap();
+    thumbs
+        .complete_work_json(
+            release_task_id,
+            serde_json::to_string(&ThumbnailReply::LeaseReleased {
+                lease_id: "lease-late-1".into(),
+            })
+            .unwrap(),
+        )
+        .await
+        .expect("complete ReleaseLease");
+    let final_pending: serde_json::Value =
+        serde_json::from_str(&thumbs.pending_work_json().unwrap()).unwrap();
+    assert!(
+        !final_pending
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|w| w["task_id"].as_u64() == Some(release_task_id)),
+        "settled ReleaseLease must be cleared from pending_work"
+    );
+    thumbs.close().await;
+
+    // 4. P1 #13: `open_action_center()` returns the ONE shared Arc<TroveUiActionCenter>!
+    let ac1 = ui_app.open_action_center().expect("open_action_center #1");
+    let ac2 = ui_app.open_action_center().expect("open_action_center #2");
+    assert!(
+        Arc::ptr_eq(&ac1, &ac2),
+        "TroveUiApp::open_action_center MUST return the single shared ActionCenter instance"
+    );
+    drop(ac2);
+
+    // 5. P1 #7: `TroveUiWorkspace` durable on-disk persistence + real child session drain
+    //    on tab close & workspace close + error surfacing on unwritable path!
+    let ws = ui_app
+        .open_workspace_with_store(None, Some(ws_store_path.to_str().unwrap().into()))
+        .expect("open_workspace_with_store");
+    let ws_init: WorkspaceSnapshot = serde_json::from_str(&ws.snapshot().unwrap().json).unwrap();
+    let first_tab_id = ws_init.active_tab_id.clone();
+    let PaneNode::Leaf(Pane {
+        pane_id: first_pane_id,
+        ..
+    }) = &ws_init.tabs[&first_tab_id].root
+    else {
+        panic!("expected leaf pane");
+    };
+    let split_env = ws
+        .dispatch_json(
+            serde_json::to_string(&WorkspaceIntent::DoubleClickMedia {
+                tab_id: first_tab_id.clone(),
+                pane_id: first_pane_id.clone(),
+                media: MediaPaneBinding {
+                    title: "Tab Drain Item".into(),
+                    row_id: "row-1".into(),
+                    work_id: None,
+                    artifact_id: None,
+                    binding_id: None,
+                    file_id: "file-1".into(),
+                    expected_hash: "2".repeat(64),
+                    expected_size: 100,
+                    alias_occurrence: None,
+                    media_kind: MediaItemKind::Image,
+                },
+            })
+            .unwrap(),
+        )
+        .await
+        .expect("DoubleClickMedia");
+    let split_ws: WorkspaceSnapshot = serde_json::from_str(&split_env.json).unwrap();
+    let split_tab_id = split_ws.active_tab_id.clone();
+    let mut split_view_session_id = String::new();
+    split_ws.tabs[&split_tab_id]
+        .root
+        .for_each_pane(&mut |pane| {
+            if let PaneKind::View(ctx) = &pane.kind {
+                split_view_session_id = ctx.session_id.clone();
+            }
+        });
+    assert!(!split_view_session_id.is_empty());
+
+    // Bind a real `TroveUiView` with that exact `session_id`, then close the tab ->
+    // `DrainTabResources` MUST actually close that `TroveUiView`!
+    let bound_view = ui_app
+        .open_view(split_view_session_id.clone(), "recent_imports".into(), None)
+        .await
+        .expect("open bound view");
+    assert!(bound_view.snapshot().is_ok());
+
+    let ws_facts = ws.facts();
+    ws.dispatch_json(
+        serde_json::to_string(&WorkspaceIntent::CloseTab {
+            tab_id: split_tab_id.clone(),
+        })
+        .unwrap(),
+    )
+    .await
+    .expect("CloseTab");
+    // Wait for `tab_closed` / `DrainTabResources` completion via state stream & close!
+    let ws_close = ws.close().await;
+    assert!(ws_close.clean, "workspace close must be clean: {ws_close:?}");
+    assert_eq!(
+        bound_view.snapshot().err(),
+        Some(UiFfiError::Closed),
+        "closing tab/workspace MUST actually drain and close bound TroveUiView"
+    );
+    drop(ws_facts);
+    assert!(
+        ws_store_path.exists(),
+        "workspace store file MUST be durably persisted to disk"
+    );
+    // Reopen from disk with `persisted_json: None` and confirm valid reload!
+    let ws_reloaded = ui_app
+        .open_workspace_with_store(None, Some(ws_store_path.to_str().unwrap().into()))
+        .expect("reload workspace from durable store_path");
+    assert!(ws_reloaded.snapshot().is_ok());
+    assert!(ws_reloaded.close().await.clean);
+
+    // Unwritable workspace store path (replaced with a directory before close!) MUST surface error on close!
+    let bad_ws_path = dir.path().join("workspace-persist-fail.json");
+    let bad_ws_app = TroveUiApp::from_library(daemon_lib.clone(), "mac-node-ws-fail".into(), None)
+        .expect("TroveUiApp for ws persist fail test");
+    let bad_ws = bad_ws_app
+        .open_workspace_with_store(None, Some(bad_ws_path.to_str().unwrap().into()))
+        .expect("open workspace before path becomes unwritable");
+    std::fs::create_dir(&bad_ws_path).expect("replace target path with directory");
+    let bad_ws_close = bad_ws.close().await;
+    assert!(
+        !bad_ws_close.clean && !bad_ws_close.errors.is_empty(),
+        "unwritable workspace store MUST report non-clean close: {bad_ws_close:?}"
+    );
+    assert!(
+        bad_ws.last_persist_error().is_some(),
+        "last_persist_error must record disk failure"
+    );
+    let bad_ws_app_close = bad_ws_app.close().await;
+    assert!(
+        !bad_ws_app_close.clean,
+        "parent TroveUiApp::close must also propagate retained child persist errors"
+    );
+
+    // 6. P1 #12: Unresolved ActionCenter command persistence failure MUST produce
+    //    `UiCloseReport { clean: false, errors }` (NEVER clean: true!).
+    let ac_fail_dir = dir.path().join("ac-persist-fail");
+    std::fs::create_dir_all(&ac_fail_dir).expect("ac_fail_dir");
+    let ac_fail_store = ac_fail_dir.join("commands.json");
+    let seeded_unresolved = vec![PersistedPendingCommand {
+        command_id: "cmd-unresolved-fail".into(),
+        category: ActionCategory::WorkWrite,
+        action_key: "rate_work".into(),
+        target_entity_id: "work-test-1".into(),
+        frozen: FrozenActionTarget {
+            target_entity_id: "work-test-1".into(),
+            binding_id: None,
+            expected_version: None,
+            params: serde_json::json!({ "rating100": 100 }),
+            previous_rating100: None,
+            active_filter_may_exclude: false,
+        },
+        idempotent_reconcilable: true,
+        created_at_ms: 1,
+    }];
+    std::fs::write(
+        &ac_fail_store,
+        serde_json::to_vec(&seeded_unresolved).unwrap(),
+    )
+    .expect("seed unresolved commands file");
+
+    let fail_ac_app = TroveUiApp::from_library(
+        daemon_lib.clone(),
+        "mac-node-ac-fail".into(),
+        Some(ac_fail_store.to_str().unwrap().into()),
+    )
+    .expect("TroveUiApp for persist fail test");
+    let fail_ac = fail_ac_app
+        .open_action_center()
+        .expect("open action center with seeded unresolved command");
+    // Replace the commands file with a directory so `JsonFileCommandStore::save_unresolved` fails!
+    std::fs::remove_file(&ac_fail_store).expect("remove seeded file");
+    std::fs::create_dir(&ac_fail_store).expect("replace file with directory to trigger I/O failure");
+
+    let fail_ac_close = fail_ac.close().await;
+    assert!(
+        !fail_ac_close.clean && !fail_ac_close.errors.is_empty(),
+        "ActionCenter persist failure MUST return clean=false with error: {fail_ac_close:?}"
+    );
+    let _ = fail_ac_app.close().await;
+
+    // 7. P1 #8 & #9: Concurrent child creation racing `TroveUiApp::close()`, AND dropping the
+    //    first `close()` future immediately after starting while a second `close()` awaits the
+    //    complete drain!
+    let race_app = TroveUiApp::from_library(
+        daemon_lib.clone(),
+        "mac-node-race".into(),
+        None,
+    )
+    .expect("TroveUiApp for close race");
+    let pre_view = race_app
+        .open_view("pre-close-view".into(), "recent_imports".into(), None)
+        .await
+        .expect("pre-close view");
+    let pre_insp = race_app.open_inspector().expect("pre-close inspector");
+
+    // Start first `close()` future, poll it once (which seals admission & spawns owned drain task),
+    // then IMMEDIATELY DROP that first future (P1 #9)!
+    {
+        let mut first_close = Box::pin(race_app.close());
+        let _ = first_close.as_mut().now_or_never();
+        // Dropped here! Owned drain task MUST continue uninterrupted!
+    }
+    // Concurrent factories after close started MUST be rejected cleanly with `Closed` (P1 #8)!
+    assert_eq!(
+        race_app
+            .open_view("late-view".into(), "recent_imports".into(), None)
+            .await
+            .err(),
+        Some(UiFfiError::Closed)
+    );
+    assert_eq!(race_app.open_inspector().err(), Some(UiFfiError::Closed));
+
+    // Second `close()` observer MUST receive the retained clean report after all children drain!
+    let second_report = race_app.close().await;
+    assert!(
+        second_report.clean,
+        "owned close drain must complete cleanly even after first observer dropped: {second_report:?}"
+    );
+    assert_eq!(pre_view.snapshot().err(), Some(UiFfiError::Closed));
+    assert_eq!(pre_insp.snapshot().err(), Some(UiFfiError::Closed));
+
+    // Also race `open_view` truly concurrently against `close()` on a fresh app!
+    let concurrent_app = TroveUiApp::from_library(
+        daemon_lib.clone(),
+        "mac-node-concurrent".into(),
+        None,
+    )
+    .expect("TroveUiApp for concurrent race");
+    let (v1, v2, close_report) = tokio::join!(
+        concurrent_app.open_view("race-v1".into(), "recent_imports".into(), None),
+        concurrent_app.open_view("race-v2".into(), "rated".into(), None),
+        concurrent_app.close(),
+    );
+    assert!(close_report.clean, "concurrent close report: {close_report:?}");
+    for res in [v1, v2] {
+        match res {
+            Err(UiFfiError::Closed) => {}
+            Ok(view) => assert_eq!(
+                view.snapshot().err(),
+                Some(UiFfiError::Closed),
+                "any child created just before close MUST be drained before close() returns"
+            ),
+            Err(other) => panic!("unexpected error during concurrent close race: {other:?}"),
+        }
+    }
+
+    drop(ac1);
+    let main_ui_close = ui_app.close().await;
+    assert!(main_ui_close.clean, "main ui_app close: {main_ui_close:?}");
+    let lib_close = daemon_lib.close().await;
+    assert_eq!(lib_close.first_error, None);
+    drop(direct_lib);
+    drop(owner);
+    host.close().await.expect("close host");
 }

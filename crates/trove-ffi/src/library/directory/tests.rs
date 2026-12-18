@@ -144,6 +144,7 @@ fn selecting_an_original_requires_the_live_row_and_the_previous_drain() {
         closed: false,
         registered: true,
         previous_drained: false,
+        target_validated: false,
     };
     let mut s = TestStore::new(
         Directory {
@@ -166,8 +167,18 @@ fn selecting_an_original_requires_the_live_row_and_the_previous_drain() {
         e.metric(LibraryMetric::ImageSelected);
     });
     original.file.media_type = "image/gif".into();
-    s.send(Intent::Select(original), |e| {
+    s.send(Intent::Select(original.clone()), |e| {
         e.fact(Fact::Rejected(LibraryError::VersionChanged))
+    });
+    // Cross-directory `open_media_target` originals bypass legacy page membership while still
+    // enforcing ownership, liveness, registration, and previous-selection drain.
+    original.item = "cross-directory-item".into();
+    original.revision = 0;
+    original.target_validated = true;
+    s.send(Intent::Select(original), |e| {
+        e.state.selection_id = 2;
+        e.fact(Fact::Selected);
+        e.metric(LibraryMetric::ImageSelected);
     });
     s.finish();
 }

@@ -1718,3 +1718,221 @@ async fn f01_views_isolation_cross_dir_search_and_authorized_uds_file_http() {
         "FileHttp leaked reader semaphore permits on shutdown"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_daemon_control_issues_grants_and_resolves_pairings_exclusively_over_management_uds() {
+    let dir = tempfile::tempdir_in("/tmp").expect("tempdir");
+    let root = dir.path().canonicalize().expect("canonicalize");
+    let host = TroveHost::initialize(host_config(root.join("daemon")))
+        .await
+        .expect("init host");
+    let endpoints = host.listen().expect("listen");
+
+    // 1. Acquire a workspace-scoped file grant strictly over management.sock and verify
+    //    it authorizes real FileService reads on platform.sock for a ready File Item.
+    let grant_token = trove_host::issue_local_file_grant(&endpoints.management, WORKSPACE)
+        .await
+        .expect("issue_local_file_grant over management.sock");
+    assert_eq!(grant_token.len(), 64);
+
+    let owner = host.files().owner();
+    let staging = root.join("staging");
+    std::fs::create_dir_all(&staging).expect("staging dir");
+    let payload = deterministic_bytes(2048, 0x33);
+    let manifest = import_blob(&host, &staging, "granted.bin", &payload).await;
+    let direct_lib = Library::local(owner.clone(), WORKSPACE);
+    direct_lib
+        .catalog()
+        .initialize()
+        .await
+        .expect("catalog initialize");
+    let created = direct_lib
+        .apply(
+            "cmd-local-ctrl-file".into(),
+            None,
+            vec![ItemMutation::Create {
+                temp_id: "granted".into(),
+                kind: ItemContentKind::File,
+                types: vec![FILE_TYPE.into()],
+                title: "granted.bin".into(),
+                properties: ItemProperties::new(),
+                file: Some(ItemFile {
+                    hash: manifest.hash.clone(),
+                    size: manifest.size,
+                    media_type: "application/octet-stream".into(),
+                }),
+            }],
+        )
+        .await
+        .expect("create file item")
+        .created_items;
+    let file_id = created["granted"].clone();
+    owner
+        .item_mark_local_ready(direct_lib.space(), file_id)
+        .await
+        .expect("item_mark_local_ready");
+
+    let headers = file_grant_headers(WORKSPACE, &grant_token).expect("file_grant_headers");
+    let scoped_client = Client::unix_with_headers(
+        endpoints.platform.to_str().expect("utf8 socket"),
+        headers,
+    )
+    .expect("unix_with_headers");
+    let file_rpc = uds_file_client_with_headers(&scoped_client, &[]).await;
+    use weft_core::files::FileRemote;
+    let live_manifest = file_rpc
+        .manifest(&manifest.hash)
+        .await
+        .expect("manifest authorized via management-issued grant");
+    assert_eq!(live_manifest, manifest);
+
+    // 2. Register an enabled SshLoopback pairing and a disabled pairing on Owner, then
+    //    verify resolve_local_paired_endpoint over management.sock returns the enabled one
+    //    with redacted Debug and rejects disabled/missing pairings.
+    let secret_token = "a".repeat(64);
+    owner
+        .item_pair(weft_core::proto::weft::items::v1::PairRequest {
+            scope: Some(weft_core::proto::weft::items::v1::ItemSpaceKey {
+                app_id: "trove".into(),
+                workspace_id: WORKSPACE.into(),
+                ..Default::default()
+            })
+            .into(),
+            pairing_id: "loopback-peer".into(),
+            base_url: "http://127.0.0.1:49152/".into(),
+            trusted_cert_pem: String::new(),
+            bearer_token: secret_token.clone(),
+            enabled: true,
+            ssh_loopback: true,
+            ..Default::default()
+        })
+        .await
+        .expect("save enabled loopback pairing");
+    owner
+        .item_pair(weft_core::proto::weft::items::v1::PairRequest {
+            scope: Some(weft_core::proto::weft::items::v1::ItemSpaceKey {
+                app_id: "trove".into(),
+                workspace_id: WORKSPACE.into(),
+                ..Default::default()
+            })
+            .into(),
+            pairing_id: "disabled-peer".into(),
+            base_url: "http://127.0.0.1:49153/".into(),
+            trusted_cert_pem: String::new(),
+            bearer_token: "b".repeat(64),
+            enabled: false,
+            ssh_loopback: true,
+            ..Default::default()
+        })
+        .await
+        .expect("save disabled loopback pairing");
+
+    let resolved =
+        trove_host::resolve_local_paired_endpoint(&endpoints.management, WORKSPACE, "loopback-peer")
+            .await
+            .expect("resolve enabled pairing");
+    assert_eq!(resolved.route, trove_host::PairingRoute::SshLoopback);
+    assert_eq!(resolved.base_url, "http://127.0.0.1:49152/");
+    assert_eq!(resolved.bearer_token, secret_token);
+    let debug_text = format!("{resolved:?}");
+    assert!(
+        !debug_text.contains(&secret_token),
+        "ResolvedPairedEndpoint Debug must redact bearer_token: {debug_text}"
+    );
+    let paired_client = resolved
+        .connect_client()
+        .expect("construct authenticated loopback Client");
+    paired_client.close().await;
+
+    let disabled_err = trove_host::resolve_local_paired_endpoint(
+        &endpoints.management,
+        WORKSPACE,
+        "disabled-peer",
+    )
+    .await
+    .expect_err("disabled pairing must be rejected");
+    assert_eq!(disabled_err.code, ErrorCode::FailedPrecondition);
+
+    let missing_err =
+        trove_host::resolve_local_paired_endpoint(&endpoints.management, WORKSPACE, "missing-peer")
+            .await
+            .expect_err("missing pairing must be rejected");
+    assert_eq!(missing_err.code, ErrorCode::NotFound);
+
+    // 3. Proxy headers (x-weft-remote / x-weft-pair) MUST be rejected on management.sock,
+    //    and neither local control RPC may exist on platform.sock!
+    async fn raw_control_call(
+        sock: &Path,
+        path: &'static str,
+        body: serde_json::Value,
+        extra_header: Option<(&str, &str)>,
+    ) -> Result<(), weft_core::ConnectError> {
+        use connectrpc::client::{CallOptions, ClientConfig, Http2Connection, call_unary};
+        use trove_management::api::{PrivateAccountInput, PrivateAccountOutputView};
+        let uri: Uri = "http://trove.management".parse().unwrap();
+        let conn = Http2Connection::connect_unix(sock.to_path_buf(), uri.clone())
+            .await?
+            .shared(2);
+        let cfg = ClientConfig::new(uri);
+        let mut opts = CallOptions::default().with_timeout(Duration::from_secs(5));
+        if let Some((k, v)) = extra_header {
+            opts = opts.try_with_header(k, v)?;
+        }
+        let _ = call_unary::<_, _, PrivateAccountOutputView<'static>>(
+            &conn,
+            &cfg,
+            connectrpc::Spec::client(path, connectrpc::StreamType::Unary),
+            PrivateAccountInput {
+                private_json: serde_json::to_vec(&body).unwrap(),
+                ..Default::default()
+            },
+            opts,
+        )
+        .await?;
+        Ok(())
+    }
+
+    for hdr in [("x-weft-remote", "1"), ("x-weft-pair", "loopback-peer")] {
+        let err = raw_control_call(
+            &endpoints.management,
+            trove_host::ISSUE_FILE_GRANT_PATH,
+            serde_json::json!({ "workspace_id": WORKSPACE }),
+            Some(hdr),
+        )
+        .await
+        .expect_err("proxy header on IssueFileGrant must fail");
+        assert_eq!(err.code, ErrorCode::PermissionDenied);
+
+        let err = raw_control_call(
+            &endpoints.management,
+            trove_host::RESOLVE_PAIRED_ENDPOINT_PATH,
+            serde_json::json!({ "workspace_id": WORKSPACE, "pairing_id": "loopback-peer" }),
+            Some(hdr),
+        )
+        .await
+        .expect_err("proxy header on ResolvePairedEndpoint must fail");
+        assert_eq!(err.code, ErrorCode::PermissionDenied);
+    }
+
+    for (path, body) in [
+        (
+            trove_host::ISSUE_FILE_GRANT_PATH,
+            serde_json::json!({ "workspace_id": WORKSPACE }),
+        ),
+        (
+            trove_host::RESOLVE_PAIRED_ENDPOINT_PATH,
+            serde_json::json!({ "workspace_id": WORKSPACE, "pairing_id": "loopback-peer" }),
+        ),
+    ] {
+        let err = raw_control_call(&endpoints.platform, path, body, None)
+            .await
+            .expect_err("local daemon control must NOT be mounted on platform.sock");
+        assert_eq!(err.code, ErrorCode::Unimplemented);
+    }
+
+    scoped_client.close().await;
+    tokio::time::timeout(DEADLINE, host.close())
+        .await
+        .expect("host close timeout")
+        .expect("host clean close");
+}

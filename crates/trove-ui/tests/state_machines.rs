@@ -4870,3 +4870,177 @@ fn activity_view_this_batch_authoritative_summary_and_multi_work_ids() {
     assert_eq!(bv2.imported_file_ids, vec!["f-1", "f-2"]);
     assert_eq!(bv2.imported_work_ids, vec!["w-1", "w-2", "w-3"]);
 }
+
+#[test]
+fn action_center_persist_failed_retains_error_and_unresolved_commands() {
+    let mut store = Store::new(ActionCenter::new());
+    let _ = store.send(ActionIntent::RateWork {
+        command_id: "cmd-fail-persist".into(),
+        work_id: "work-fail-persist".into(),
+        binding_id: None,
+        expected_version: Some(ver(1)),
+        previous_rating100: None,
+        input: WorkRatingInput::Stars { stars: 4 },
+        active_filter_may_exclude: false,
+    });
+    let _ = store.send(ActionIntent::ConnectionInterrupted {
+        reason: "socket closed".into(),
+    });
+
+    let closing = store.send(ActionIntent::Close);
+    assert!(!closing.view.closed);
+    assert!(closing.view.last_persist_error.is_none());
+    let persist_tid = match &closing.step.effects[0] {
+        Effect::Run {
+            id,
+            work: ActionWork::PersistUnresolved { commands },
+        } => {
+            assert_eq!(commands.len(), 1);
+            assert_eq!(commands[0].command_id, "cmd-fail-persist");
+            *id
+        }
+        other => panic!("expected PersistUnresolved, got {other:?}"),
+    };
+
+    let persist_err = UiError::new(UiErrorCode::Internal, "disk full");
+    let failed = store.receive(
+        persist_tid,
+        ActionReply::PersistFailed {
+            error: persist_err.clone(),
+        },
+    );
+    assert!(failed.view.closed);
+    assert_eq!(failed.view.last_persist_error, Some(persist_err));
+    assert_eq!(failed.view.unresolved_count, 1);
+    assert_eq!(store.state().unresolved_commands().len(), 1);
+    assert_eq!(
+        store.state().unresolved_commands()[0].command_id,
+        "cmd-fail-persist"
+    );
+}
+
+#[test]
+fn item_version_u64_max_peer_id_round_trips_losslessly_as_decimal_string_and_accepts_integers() {
+    let max_ver = vec![
+        ItemPeerVersion {
+            peer_id: u64::MAX,
+            counter: 42,
+        },
+        ItemPeerVersion {
+            peer_id: (1u64 << 53) + 7,
+            counter: 9,
+        },
+    ];
+
+    // 1. ActionCenter UndoToken + ActionIntent::RateWork
+    let token = UndoToken {
+        work_id: "work-max".into(),
+        restore_rating100: Some(80),
+        confirmed_version: max_ver.clone(),
+        original_command_id: "cmd-max".into(),
+        retain_playback: false,
+    };
+    let token_json = serde_json::to_string(&token).expect("serialize UndoToken");
+    let token_val: serde_json::Value = serde_json::from_str(&token_json).unwrap();
+    assert_eq!(
+        token_val["confirmed_version"][0]["peer_id"],
+        serde_json::Value::String(u64::MAX.to_string())
+    );
+    assert_eq!(
+        token_val["confirmed_version"][1]["peer_id"],
+        serde_json::Value::String(((1u64 << 53) + 7).to_string())
+    );
+    let token_back: UndoToken = serde_json::from_str(&token_json).expect("deserialize UndoToken");
+    assert_eq!(token_back, token);
+
+    let intent = ActionIntent::RateWork {
+        command_id: "cmd-rate-max".into(),
+        work_id: "work-max".into(),
+        binding_id: None,
+        expected_version: Some(max_ver.clone()),
+        previous_rating100: None,
+        input: WorkRatingInput::Stars { stars: 5 },
+        active_filter_may_exclude: false,
+    };
+    let intent_json = serde_json::to_string(&intent).expect("serialize RateWork");
+    let intent_val: serde_json::Value = serde_json::from_str(&intent_json).unwrap();
+    assert_eq!(
+        intent_val["expected_version"][0]["peer_id"],
+        serde_json::Value::String(u64::MAX.to_string())
+    );
+    let intent_back: ActionIntent = serde_json::from_str(&intent_json).expect("deserialize RateWork");
+    assert_eq!(intent_back, intent);
+
+    // Backward-compatible numeric u64 deserialization:
+    let legacy_numeric_json = serde_json::json!({
+        "kind": "rate_work",
+        "command_id": "cmd-legacy",
+        "work_id": "work-legacy",
+        "binding_id": null,
+        "expected_version": [{ "peer_id": u64::MAX, "counter": 7 }],
+        "previous_rating100": null,
+        "input": { "kind": "clear" },
+        "active_filter_may_exclude": false
+    })
+    .to_string();
+    let legacy_intent: ActionIntent =
+        serde_json::from_str(&legacy_numeric_json).expect("deserialize numeric peer_id");
+    match legacy_intent {
+        ActionIntent::RateWork {
+            expected_version, ..
+        } => {
+            assert_eq!(
+                expected_version,
+                Some(vec![ItemPeerVersion {
+                    peer_id: u64::MAX,
+                    counter: 7,
+                }])
+            );
+        }
+        other => panic!("unexpected intent: {other:?}"),
+    }
+
+    // 2. InspectorDetail + Connection SyncCommitState
+    let detail = InspectorDetail {
+        title: "Work".into(),
+        source_provider: None,
+        media_count: 1,
+        rating100: Some(80),
+        locked_fields: Vec::new(),
+        fields: Vec::new(),
+        relations: Vec::new(),
+        members: Vec::new(),
+        disambiguation: DisambiguationState::None,
+        expected_version: Some(max_ver.clone()),
+    };
+    let detail_json = serde_json::to_string(&detail).unwrap();
+    let detail_val: serde_json::Value = serde_json::from_str(&detail_json).unwrap();
+    assert_eq!(
+        detail_val["expected_version"][0]["peer_id"],
+        serde_json::Value::String(u64::MAX.to_string())
+    );
+    assert_eq!(
+        serde_json::from_str::<InspectorDetail>(&detail_json).unwrap(),
+        detail
+    );
+
+    let commit_state = SyncCommitState::Conflict {
+        local_version: max_ver.clone(),
+        remote_version: Some(max_ver),
+        reason: "diverged".into(),
+    };
+    let commit_json = serde_json::to_string(&commit_state).unwrap();
+    let commit_val: serde_json::Value = serde_json::from_str(&commit_json).unwrap();
+    assert_eq!(
+        commit_val["local_version"][0]["peer_id"],
+        serde_json::Value::String(u64::MAX.to_string())
+    );
+    assert_eq!(
+        commit_val["remote_version"][0]["peer_id"],
+        serde_json::Value::String(u64::MAX.to_string())
+    );
+    assert_eq!(
+        serde_json::from_str::<SyncCommitState>(&commit_json).unwrap(),
+        commit_state
+    );
+}

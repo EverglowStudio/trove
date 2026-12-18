@@ -30,10 +30,15 @@ pub use search_warmup::{
 };
 use std::{
     path::PathBuf,
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 pub use transport::{
-    Endpoints, FILE_GRANT_HEADER, WORKSPACE_HEADER, file_grant_headers, platform_router,
+    Endpoints, FILE_GRANT_HEADER, ISSUE_FILE_GRANT_PATH, LOCAL_CONTROL_SERVICE, PairingRoute,
+    RESOLVE_PAIRED_ENDPOINT_PATH, ResolvedPairedEndpoint, WORKSPACE_HEADER, file_grant_headers,
+    issue_local_file_grant, platform_router, resolve_local_paired_endpoint,
 };
 use trove_management::{Management, ManagementStore};
 use weft_file_host::FileHost;
@@ -66,6 +71,7 @@ pub struct TroveHost {
     derived_activity: Arc<search_warmup::DerivedActivity>,
     file_http: Arc<Mutex<Option<weft_core::file_http::FileHttp>>>,
     file_grants: Arc<transport::FileWorkspaceGrants>,
+    closing: Arc<AtomicBool>,
     #[cfg(target_os = "macos")]
     startup_views: tokio::sync::watch::Sender<bool>,
     local_stop: tokio_util::sync::CancellationToken,
@@ -325,6 +331,7 @@ impl TroveHost {
                         derived_activity,
                         file_http: Arc::new(Mutex::new(None)),
                         file_grants: Arc::new(transport::FileWorkspaceGrants::default()),
+                        closing: Arc::new(AtomicBool::new(false)),
                         #[cfg(target_os = "macos")]
                         startup_views: tokio::sync::watch::channel(false).0,
                         local_stop: tokio_util::sync::CancellationToken::new(),
@@ -675,6 +682,7 @@ impl TroveHost {
         if let Some(done) = &admission.close {
             return done.clone();
         }
+        self.closing.store(true, Ordering::Release);
         let preview = admission.preview.clone();
         if let Some(preview) = &preview {
             preview.begin_close();

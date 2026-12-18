@@ -29,6 +29,14 @@ pub(crate) trait ClosableSession: SendOutsideWasm + SyncOutsideWasm {
     fn close_erased(&self) -> BoxFuture<'_, UiCloseReport>;
 }
 
+/// Task-correlated host-owned work directive retained in the session's live state
+/// until settled via `complete_work_json` or cancelled via `Effect::Cancel`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct PendingWorkDirective<W> {
+    pub task_id: u64,
+    pub work: W,
+}
+
 /// Strategy for how `Effect::Run` work items are exposed on the `facts()` stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum WorkFactMode {
@@ -67,16 +75,40 @@ where
     }
 }
 
+trait ViewSerializer<V, W>: SendOutsideWasm {
+    fn serialize(
+        &self,
+        view: &V,
+        pending: &BTreeMap<TaskId, W>,
+    ) -> Result<String, serde_json::Error>;
+}
+
+impl<V, W, F> ViewSerializer<V, W> for F
+where
+    F: Fn(&V, &BTreeMap<TaskId, W>) -> Result<String, serde_json::Error> + SendOutsideWasm,
+{
+    fn serialize(
+        &self,
+        view: &V,
+        pending: &BTreeMap<TaskId, W>,
+    ) -> Result<String, serde_json::Error> {
+        self(view, pending)
+    }
+}
+
 struct SessionWriter<S: RuntimeFeature> {
     store: Store<S>,
     driver: Box<dyn SessionDriver<S>>,
     jobs: BTreeMap<TaskId, CancellationToken>,
     started: Instant,
     generation_fn: fn(&S::View) -> u64,
-    serialize_view_fn: fn(&S::View) -> Result<String, serde_json::Error>,
+    serialize_view_fn: Box<dyn ViewSerializer<S::View, S::Work>>,
+    host_work_fn: fn(&S::Work) -> bool,
+    pending_work: Arc<Mutex<BTreeMap<TaskId, S::Work>>>,
     work_fact_mode: WorkFactMode,
     revision: u64,
     last_view: S::View,
+    last_json: String,
     latest_view: Arc<Mutex<Option<S::View>>>,
     views: watch::Sender<Option<UiSnapshotEnvelope>>,
     facts: broadcast::Sender<UiFactEvent>,
@@ -88,6 +120,10 @@ impl<S: RuntimeFeature> Drop for SessionWriter<S> {
         for token in std::mem::take(&mut self.jobs).into_values() {
             token.cancel();
         }
+        self.pending_work
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clear();
         self.views.send_replace(None);
         self.closed_notify.cancel();
     }
@@ -108,7 +144,7 @@ impl<S> Handler<DispatchMsg<S>> for SessionWriter<S>
 where
     S: RuntimeFeature,
     S::Fact: Serialize,
-    S::Work: Serialize,
+    S::Work: Clone + Serialize,
 {
     type Future<'a> = std::future::Ready<Result<UiSnapshotEnvelope, UiFfiError>>;
 
@@ -122,7 +158,7 @@ impl<S> SessionWriter<S>
 where
     S: RuntimeFeature,
     S::Fact: Serialize,
-    S::Work: Serialize,
+    S::Work: Clone + Serialize,
 {
     fn apply(
         &mut self,
@@ -130,11 +166,10 @@ where
         ctx: &ActorContext,
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
         let now = self.started.elapsed().as_millis() as u64;
-        if let Input::Receive { id, .. } = &msg.input
-            && let Some(token) = self.jobs.remove(id)
-        {
-            token.cancel();
-        }
+        let received_id = match &msg.input {
+            Input::Receive { id, .. } => Some(*id),
+            Input::Send(_) => None,
+        };
         let tx = self.store.dispatch_at(now, msg.input);
         if let Input::Receive { .. } = tx.input
             && !matches!(tx.step.admission, Admission::Applied | Admission::Stale)
@@ -143,29 +178,68 @@ where
                 message: format!("rejected reply admission: {:?}", tx.step.admission),
             });
         }
+        if let Some(id) = received_id
+            && let Some(token) = self.jobs.remove(&id)
+        {
+            token.cancel();
+        }
 
-        // Publish snapshot before facts/work so observers seeing a fact always read a
-        // snapshot at least as recent as the transition that produced it.
-        let envelope = if self.last_view != tx.view {
-            self.revision = self.revision.saturating_add(1);
-            self.last_view = tx.view.clone();
-            let envelope = make_envelope(
-                self.revision,
-                self.generation_fn,
-                self.serialize_view_fn,
-                &tx.view,
-            )?;
-            *self
-                .latest_view
+        // Update durable host-owned pending work directives BEFORE publishing the snapshot
+        // so late subscribers and lagged fact consumers can always recover 100% of outstanding work.
+        let mut pending_changed = false;
+        let envelope = {
+            let mut pending = self
+                .pending_work
                 .lock()
-                .unwrap_or_else(|err| err.into_inner()) = Some(tx.view);
-            self.views.send_replace(Some(envelope.clone()));
-            envelope
-        } else {
-            self.views
-                .borrow()
-                .clone()
-                .ok_or(UiFfiError::Closed)?
+                .unwrap_or_else(|err| err.into_inner());
+            if let Some(id) = received_id
+                && pending.remove(&id).is_some()
+            {
+                pending_changed = true;
+            }
+            for effect in &tx.step.effects {
+                match effect {
+                    Effect::Cancel { id } => {
+                        if pending.remove(id).is_some() {
+                            pending_changed = true;
+                        }
+                    }
+                    Effect::Run { id, work } => {
+                        if (self.host_work_fn)(work) {
+                            pending.insert(*id, work.clone());
+                            pending_changed = true;
+                        }
+                    }
+                }
+            }
+
+            // Publish snapshot before facts/work so observers seeing a fact always read a
+            // snapshot at least as recent as the transition that produced it.
+            let next_json = self
+                .serialize_view_fn
+                .serialize(&tx.view, &pending)
+                .map_err(UiFfiError::serialization)?;
+            if self.last_view != tx.view || pending_changed || self.last_json != next_json {
+                self.revision = self.revision.saturating_add(1);
+                self.last_view = tx.view.clone();
+                self.last_json = next_json.clone();
+                let envelope = UiSnapshotEnvelope {
+                    revision: self.revision,
+                    generation: (self.generation_fn)(&tx.view),
+                    json: next_json,
+                };
+                *self
+                    .latest_view
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner()) = Some(tx.view);
+                self.views.send_replace(Some(envelope.clone()));
+                envelope
+            } else {
+                self.views
+                    .borrow()
+                    .clone()
+                    .ok_or(UiFfiError::Closed)?
+            }
         };
 
         // Emit business facts in exact reduction order.
@@ -251,6 +325,7 @@ pub(crate) struct FactSession<S: RuntimeFeature> {
     address: ActorRef<SessionWriter<S>>,
     views: watch::Receiver<Option<UiSnapshotEnvelope>>,
     latest_view: Arc<Mutex<Option<S::View>>>,
+    pending_work: Arc<Mutex<BTreeMap<TaskId, S::Work>>>,
     facts: broadcast::Sender<UiFactEvent>,
     closed_notify: CancellationToken,
     close_state: tokio::sync::Mutex<Option<UiCloseReport>>,
@@ -260,7 +335,7 @@ impl<S> FactSession<S>
 where
     S: RuntimeFeature,
     S::Fact: Serialize,
-    S::Work: Serialize,
+    S::Work: Clone + Serialize,
 {
     pub(crate) fn start<Fut>(
         initial: S,
@@ -272,31 +347,44 @@ where
         S::View: Serialize,
         Fut: Future<Output = Option<S::Reply>> + SendOutsideWasm + 'static,
     {
-        Self::start_with_serializer(
+        Self::start_with_pending_work(
             initial,
             generation_fn,
-            serde_json::to_string,
+            |view, _| serde_json::to_string(view),
+            |_| false,
             work_fact_mode,
             driver,
         )
     }
 
-    pub(crate) fn start_with_serializer<Fut>(
+    pub(crate) fn start_with_pending_work<Fut, Ser>(
         initial: S,
         generation_fn: fn(&S::View) -> u64,
-        serialize_view_fn: fn(&S::View) -> Result<String, serde_json::Error>,
+        serialize_view_fn: Ser,
+        host_work_fn: fn(&S::Work) -> bool,
         work_fact_mode: WorkFactMode,
         driver: impl FnMut(TaskId, S::Work, CancellationToken) -> Fut + SendOutsideWasm + 'static,
     ) -> Result<Self, UiFfiError>
     where
+        Ser: Fn(&S::View, &BTreeMap<TaskId, S::Work>) -> Result<String, serde_json::Error>
+            + SendOutsideWasm
+            + 'static,
         Fut: Future<Output = Option<S::Reply>> + SendOutsideWasm + 'static,
     {
         let initial_view = initial.view();
-        let initial_envelope = make_envelope(0, generation_fn, serialize_view_fn, &initial_view)?;
+        let initial_pending = BTreeMap::new();
+        let initial_json =
+            serialize_view_fn(&initial_view, &initial_pending).map_err(UiFfiError::serialization)?;
+        let initial_envelope = UiSnapshotEnvelope {
+            revision: 0,
+            generation: generation_fn(&initial_view),
+            json: initial_json.clone(),
+        };
         let (views_tx, views_rx) = watch::channel(Some(initial_envelope));
         let (facts_tx, _) = broadcast::channel(FACT_BROADCAST_CAPACITY);
         let closed_notify = CancellationToken::new();
         let latest_view = Arc::new(Mutex::new(Some(initial_view.clone())));
+        let pending_work = Arc::new(Mutex::new(initial_pending));
 
         let writer = SessionWriter {
             store: Store::new(initial),
@@ -304,10 +392,13 @@ where
             jobs: BTreeMap::new(),
             started: Instant::now(),
             generation_fn,
-            serialize_view_fn,
+            serialize_view_fn: Box::new(serialize_view_fn),
+            host_work_fn,
+            pending_work: pending_work.clone(),
             work_fact_mode,
             revision: 0,
             last_view: initial_view,
+            last_json: initial_json,
             latest_view: latest_view.clone(),
             views: views_tx,
             facts: facts_tx.clone(),
@@ -320,10 +411,33 @@ where
             address,
             views: views_rx,
             latest_view,
+            pending_work,
             facts: facts_tx,
             closed_notify,
             close_state: tokio::sync::Mutex::new(None),
         })
+    }
+
+    pub(crate) fn pending_work_json(&self) -> Result<String, UiFfiError> {
+        if self.views.borrow().is_none() {
+            return Err(UiFfiError::Closed);
+        }
+        let guard = self
+            .pending_work
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        let directives: Vec<PendingWorkDirective<&S::Work>> = guard
+            .iter()
+            .map(|(task_id, work)| PendingWorkDirective {
+                task_id: *task_id,
+                work,
+            })
+            .collect();
+        serde_json::to_string(&directives).map_err(UiFfiError::serialization)
+    }
+
+    pub(crate) fn fact_sender(&self) -> broadcast::Sender<UiFactEvent> {
+        self.facts.clone()
     }
 
     pub(crate) fn snapshot(&self) -> Result<UiSnapshotEnvelope, UiFfiError> {
@@ -480,20 +594,6 @@ impl<S: RuntimeFeature> Drop for FactSession<S> {
     fn drop(&mut self) {
         self.owner.cancel();
     }
-}
-
-fn make_envelope<V>(
-    revision: u64,
-    generation_fn: fn(&V) -> u64,
-    serialize_view_fn: fn(&V) -> Result<String, serde_json::Error>,
-    view: &V,
-) -> Result<UiSnapshotEnvelope, UiFfiError> {
-    let json = serialize_view_fn(view).map_err(UiFfiError::serialization)?;
-    Ok(UiSnapshotEnvelope {
-        revision,
-        generation: generation_fn(view),
-        json,
-    })
 }
 
 fn serialize_fact_event<F: Serialize>(fact: &F) -> Option<UiFactEvent> {

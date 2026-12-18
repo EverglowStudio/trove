@@ -157,12 +157,17 @@ impl TroveLibrary {
 
     /// Connect to an already-running local daemon over UDS without opening a second
     /// `TroveHost`, SQLite database, or shared daemon `media-cache`.
+    ///
+    /// When `file_grant_token` is `None` for `LibraryLocation::Local`, acquires a
+    /// workspace-scoped file grant from the running daemon over `management_sock`.
+    /// For `LibraryLocation::Pair`, resolves the authenticated paired peer endpoint
+    /// from the running daemon over `management_sock`.
     #[cfg_attr(feature = "native-file-bindings", uniffi::constructor)]
     pub async fn connect_daemon(
         platform_sock: String,
         management_sock: Option<String>,
         workspace_id: String,
-        file_grant_token: String,
+        file_grant_token: Option<String>,
         media_cache_root: String,
         location: LibraryLocation,
     ) -> Result<Arc<Self>, LibraryError> {

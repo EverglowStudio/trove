@@ -1,13 +1,20 @@
 use crate::{Error, Result, TroveHost};
+use connectrpc::{RequestContext, Response, ServiceResult};
 use http::{HeaderName, HeaderValue};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    path::PathBuf,
-    sync::{Arc, Mutex},
+    fmt,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use subtle::ConstantTimeEq;
 use tracing::instrument::WithSubscriber;
+use trove_management::api::{PrivateAccountInput, PrivateAccountOutput, PrivateAccountOutputView};
 use weft_core::{
     ConnectError,
     file_http::{FileHttp, TicketAuthorizer},
@@ -16,9 +23,327 @@ use weft_core::{
     service::Owner,
 };
 use weft_file_host::FileHost;
+pub use weft_storage::pairings::PairingRoute;
 
 const MAX_LOCAL_FILE_AUTH_BATCH: u64 = 64;
 const MAX_FILE_WORKSPACE_GRANTS: usize = 1024;
+const MAX_LOCAL_CONTROL_BYTES: usize = 64 * 1024;
+const LOCAL_CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Local-UDS-only Connect service mounted exclusively on `management.sock`.
+/// Never mounted on `platform.sock`, HTTPS, or any remote router.
+pub const LOCAL_CONTROL_SERVICE: &str = "trove.host.v1.LocalDaemonControl";
+pub const ISSUE_FILE_GRANT_METHOD: &str = "IssueFileGrant";
+pub const ISSUE_FILE_GRANT_PATH: &str = "/trove.host.v1.LocalDaemonControl/IssueFileGrant";
+pub const RESOLVE_PAIRED_ENDPOINT_METHOD: &str = "ResolvePairedEndpoint";
+pub const RESOLVE_PAIRED_ENDPOINT_PATH: &str =
+    "/trove.host.v1.LocalDaemonControl/ResolvePairedEndpoint";
+
+/// Authenticated remote pairing connection details resolved over the local
+/// owner-only `management.sock` Unix domain socket.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ResolvedPairedEndpoint {
+    pub route: PairingRoute,
+    pub base_url: String,
+    pub trusted_cert_pem: String,
+    pub bearer_token: String,
+}
+
+impl fmt::Debug for ResolvedPairedEndpoint {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ResolvedPairedEndpoint")
+            .field("route", &self.route)
+            .field("base_url", &self.base_url)
+            .field("trusted_cert_pem_len", &self.trusted_cert_pem.len())
+            .field("bearer_token", &"<redacted>")
+            .finish()
+    }
+}
+
+impl ResolvedPairedEndpoint {
+    /// Build a genuine authenticated `weft_core::client::Client` for this paired
+    /// endpoint (`Client::peer` for HTTPS or `Client::authenticated_loopback` for
+    /// SSH loopback).
+    pub fn connect_client(&self) -> std::result::Result<weft_core::client::Client, ConnectError> {
+        match &self.route {
+            PairingRoute::Https => weft_core::client::Client::peer(
+                &self.base_url,
+                &self.trusted_cert_pem,
+                &self.bearer_token,
+            ),
+            PairingRoute::SshLoopback => {
+                weft_core::client::Client::authenticated_loopback(
+                    &self.base_url,
+                    &self.bearer_token,
+                )
+            }
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IssueFileGrantRequest {
+    workspace_id: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct IssueFileGrantResponse {
+    grant_token: String,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResolvePairedEndpointRequest {
+    workspace_id: String,
+    pairing_id: String,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum WirePairingRoute {
+    Https,
+    SshLoopback,
+}
+
+impl From<PairingRoute> for WirePairingRoute {
+    fn from(route: PairingRoute) -> Self {
+        match route {
+            PairingRoute::Https => Self::Https,
+            PairingRoute::SshLoopback => Self::SshLoopback,
+        }
+    }
+}
+
+impl From<WirePairingRoute> for PairingRoute {
+    fn from(route: WirePairingRoute) -> Self {
+        match route {
+            WirePairingRoute::Https => Self::Https,
+            WirePairingRoute::SshLoopback => Self::SshLoopback,
+        }
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResolvePairedEndpointResponse {
+    route: WirePairingRoute,
+    base_url: String,
+    trusted_cert_pem: String,
+    bearer_token: String,
+}
+
+fn require_direct_local_uds(
+    context: &RequestContext,
+    closing: &AtomicBool,
+    stop: &tokio_util::sync::CancellationToken,
+) -> std::result::Result<(), ConnectError> {
+    if context.header("x-weft-remote").is_some() || context.header("x-weft-pair").is_some() {
+        return Err(ConnectError::permission_denied(
+            "local daemon control requires direct UDS connection",
+        ));
+    }
+    if closing.load(Ordering::Acquire) || stop.is_cancelled() {
+        return Err(ConnectError::unavailable("trove host is closing"));
+    }
+    Ok(())
+}
+
+fn local_daemon_control_router(
+    owner: Arc<Owner>,
+    file_grants: Arc<FileWorkspaceGrants>,
+    closing: Arc<AtomicBool>,
+    stop: tokio_util::sync::CancellationToken,
+) -> connectrpc::Router {
+    let route_limits = || {
+        connectrpc::Limits::default()
+            .with_max_request_body_size(MAX_LOCAL_CONTROL_BYTES)
+            .with_max_message_size(MAX_LOCAL_CONTROL_BYTES)
+            .with_element_memory_limit(MAX_LOCAL_CONTROL_BYTES)
+    };
+
+    let grant_closing = closing.clone();
+    let grant_stop = stop.clone();
+    let router = connectrpc::Router::new()
+        .route(
+            LOCAL_CONTROL_SERVICE,
+            ISSUE_FILE_GRANT_METHOD,
+            connectrpc::handler_fn(
+                move |context: RequestContext, req: PrivateAccountInput| {
+                    let file_grants = file_grants.clone();
+                    let closing = grant_closing.clone();
+                    let stop = grant_stop.clone();
+                    async move {
+                        require_direct_local_uds(&context, &closing, &stop)?;
+                        let input: IssueFileGrantRequest =
+                            serde_json::from_slice(&req.private_json).map_err(|_| {
+                                ConnectError::invalid_argument("invalid file grant request")
+                            })?;
+                        let grant_token = file_grants.issue(&input.workspace_id).map_err(|err| {
+                            match err {
+                                Error::Invalid("file workspace grant capacity reached") => {
+                                    ConnectError::resource_exhausted(
+                                        "file workspace grant capacity reached",
+                                    )
+                                }
+                                Error::Invalid(msg) => ConnectError::invalid_argument(msg),
+                                _ => ConnectError::internal("failed to issue file workspace grant"),
+                            }
+                        })?;
+                        let private_json =
+                            serde_json::to_vec(&IssueFileGrantResponse { grant_token }).map_err(
+                                |_| ConnectError::internal("failed to encode file grant response"),
+                            )?;
+                        let result: ServiceResult<PrivateAccountOutput> =
+                            Ok(Response::new(PrivateAccountOutput {
+                                private_json,
+                                ..Default::default()
+                            }));
+                        result
+                    }
+                },
+            ),
+        )
+        .with_route_limits(ISSUE_FILE_GRANT_PATH, route_limits());
+
+    router
+        .route(
+            LOCAL_CONTROL_SERVICE,
+            RESOLVE_PAIRED_ENDPOINT_METHOD,
+            connectrpc::handler_fn(
+                move |context: RequestContext, req: PrivateAccountInput| {
+                    let owner = owner.clone();
+                    let closing = closing.clone();
+                    let stop = stop.clone();
+                    async move {
+                        require_direct_local_uds(&context, &closing, &stop)?;
+                        let input: ResolvePairedEndpointRequest =
+                            serde_json::from_slice(&req.private_json).map_err(|_| {
+                                ConnectError::invalid_argument("invalid paired endpoint request")
+                            })?;
+                        validate_workspace_id(&input.workspace_id).map_err(|_| {
+                            ConnectError::invalid_argument("invalid workspace identifier")
+                        })?;
+                        if input.pairing_id.is_empty() || input.pairing_id.len() > 128 {
+                            return Err(ConnectError::invalid_argument(
+                                "invalid pairing identifier",
+                            ));
+                        }
+                        let record = owner
+                            .paired_record("trove", &input.workspace_id, &input.pairing_id)
+                            .await?;
+                        let private_json = serde_json::to_vec(&ResolvePairedEndpointResponse {
+                            route: record.route.into(),
+                            base_url: record.base_url,
+                            trusted_cert_pem: record.trusted_cert_pem,
+                            bearer_token: record.bearer_token,
+                        })
+                        .map_err(|_| {
+                            ConnectError::internal("failed to encode paired endpoint response")
+                        })?;
+                        let result: ServiceResult<PrivateAccountOutput> =
+                            Ok(Response::new(PrivateAccountOutput {
+                                private_json,
+                                ..Default::default()
+                            }));
+                        result
+                    }
+                },
+            ),
+        )
+        .with_route_limits(RESOLVE_PAIRED_ENDPOINT_PATH, route_limits())
+}
+
+async fn call_local_control<Req: Serialize, Resp: for<'de> Deserialize<'de>>(
+    management_sock: &Path,
+    path: &'static str,
+    payload: &Req,
+) -> std::result::Result<Resp, ConnectError> {
+    use connectrpc::client::{CallOptions, ClientConfig, Http2Connection, call_unary};
+    let private_json = serde_json::to_vec(payload)
+        .map_err(|_| ConnectError::internal("failed to encode local control request"))?;
+    let uri = "http://trove.management"
+        .parse()
+        .expect("constant authority");
+    let connection = Http2Connection::connect_unix(management_sock.to_path_buf(), uri)
+        .await?
+        .shared(4);
+    let config = ClientConfig::new(
+        "http://trove.management"
+            .parse()
+            .expect("constant authority"),
+    )
+    .with_default_max_message_size(MAX_LOCAL_CONTROL_BYTES)
+    .with_default_element_memory_limit(MAX_LOCAL_CONTROL_BYTES);
+    let response = call_unary::<_, _, PrivateAccountOutputView<'static>>(
+        &connection,
+        &config,
+        connectrpc::Spec::client(path, connectrpc::StreamType::Unary),
+        PrivateAccountInput {
+            private_json,
+            ..Default::default()
+        },
+        CallOptions::default().with_timeout(LOCAL_CONTROL_TIMEOUT),
+    )
+    .await?;
+    let owned = response.into_view().to_owned_message();
+    serde_json::from_slice(&owned.private_json)
+        .map_err(|_| ConnectError::internal("invalid local control response"))
+}
+
+/// Request a workspace-scoped 64-lowercase-hex local UDS file-read capability
+/// grant from the running daemon over its owner-only `management.sock`.
+pub async fn issue_local_file_grant(
+    management_sock: impl AsRef<Path>,
+    workspace_id: &str,
+) -> std::result::Result<String, ConnectError> {
+    validate_workspace_id(workspace_id)
+        .map_err(|_| ConnectError::invalid_argument("invalid workspace identifier"))?;
+    let response: IssueFileGrantResponse = call_local_control(
+        management_sock.as_ref(),
+        ISSUE_FILE_GRANT_PATH,
+        &IssueFileGrantRequest {
+            workspace_id: workspace_id.to_owned(),
+        },
+    )
+    .await?;
+    if !is_hex_64(&response.grant_token) {
+        return Err(ConnectError::internal(
+            "daemon returned malformed file workspace grant token",
+        ));
+    }
+    Ok(response.grant_token)
+}
+
+/// Resolve an enabled paired peer endpoint `(route, base_url, trusted_cert_pem, bearer_token)`
+/// from the running daemon over its owner-only `management.sock`.
+pub async fn resolve_local_paired_endpoint(
+    management_sock: impl AsRef<Path>,
+    workspace_id: &str,
+    pairing_id: &str,
+) -> std::result::Result<ResolvedPairedEndpoint, ConnectError> {
+    validate_workspace_id(workspace_id)
+        .map_err(|_| ConnectError::invalid_argument("invalid workspace identifier"))?;
+    if pairing_id.is_empty() || pairing_id.len() > 128 {
+        return Err(ConnectError::invalid_argument("invalid pairing identifier"));
+    }
+    let response: ResolvePairedEndpointResponse = call_local_control(
+        management_sock.as_ref(),
+        RESOLVE_PAIRED_ENDPOINT_PATH,
+        &ResolvePairedEndpointRequest {
+            workspace_id: workspace_id.to_owned(),
+            pairing_id: pairing_id.to_owned(),
+        },
+    )
+    .await?;
+    Ok(ResolvedPairedEndpoint {
+        route: response.route.into(),
+        base_url: response.base_url,
+        trusted_cert_pem: response.trusted_cert_pem,
+        bearer_token: response.bearer_token,
+    })
+}
 
 /// Mandatory capability-token header authorizing local UDS `FileService` RPCs
 /// for the single `"trove"` workspace bound to that grant.
@@ -214,9 +539,16 @@ impl TroveHost {
         };
         let local_stop = self.local_stop.clone();
         let platform_stop = self.platform_stop.clone();
+        let local_control = local_daemon_control_router(
+            self.files.owner(),
+            self.file_grants.clone(),
+            self.closing.clone(),
+            local_stop.clone(),
+        );
         let local = tokio::spawn(
-            trove_management::rpc::serve_local(
+            trove_management::rpc::serve_local_with_router(
                 self.management.clone(),
+                local_control,
                 management,
                 local_stop.clone(),
             )

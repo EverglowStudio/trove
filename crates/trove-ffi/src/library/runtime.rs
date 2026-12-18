@@ -35,6 +35,7 @@ pub(super) struct Media {
     pub info: LibraryMediaInfo,
     pub owner: Weak<Shared>,
     pub revision: u64,
+    pub target_validated: bool,
     #[cfg(unix)]
     pub derivation: Option<weft_media_derive::ReadyDerivation>,
 }
@@ -621,6 +622,7 @@ impl Runtime {
                 .selection
                 .as_ref()
                 .is_none_or(|value| value.is_drained()),
+            target_validated: original.inner.target_validated,
         };
         self.shared
             .dispatch(&mut state, Input::Send(Intent::Select(captured)))?;
@@ -629,6 +631,7 @@ impl Runtime {
             selection_id,
             selected_page_revision: state.directory().page.revision,
             navigation_epoch: state.directory().navigation_epoch,
+            target_validated: original.inner.target_validated,
             space: self.space.clone(),
             item_id: info.item_id,
             entry_id: info.entry_id,
@@ -770,7 +773,9 @@ impl Shared {
             match fact {
                 Fact::Invalidate(reason) => {
                     state.thumbnails.withdraw();
-                    if let Some(selection) = &state.selection {
+                    if let Some(selection) = &state.selection
+                        && (state.directory().page.closing || !selection.is_target_validated())
+                    {
                         if let Some(error) = reason {
                             selection.invalidate(error);
                         } else {
@@ -843,8 +848,10 @@ impl Shared {
         ) {
             return Err(LibraryError::Closed);
         }
-        if state.directory().page.revision != revision
-            || original.inner.revision != revision
+        let revision_ok = original.inner.target_validated
+            || (state.directory().page.revision == revision
+                && original.inner.revision == revision);
+        if !revision_ok
             || !state
                 .media
                 .iter()
@@ -918,7 +925,7 @@ impl Shared {
     pub(super) fn image_current(&self, key: &ImageSelectionKey) -> Result<()> {
         let state = self.lock();
         state.ensure_open()?;
-        if state.directory().navigation_epoch != key.navigation_epoch
+        if (!key.target_validated && state.directory().navigation_epoch != key.navigation_epoch)
             || state.directory().selection_id != key.selection_id
         {
             return Err(LibraryError::Cancelled);

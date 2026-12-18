@@ -315,6 +315,7 @@ impl Native {
             },
             owner: Weak::new(),
             revision: 0,
+            target_validated: false,
             derivation: None,
         })
     }

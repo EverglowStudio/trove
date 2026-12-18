@@ -4,11 +4,9 @@
 use super::{UiCloseReport, UiFactEvent, UiFfiError, UiSnapshotEnvelope};
 use futures::{StreamExt, stream};
 use rust_runtime::{BoxStream, CancellationToken, TaskHandle};
+use rust_state::Published;
 use serde::{Deserialize, Serialize};
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::{Arc, Mutex};
 use tokio::sync::{broadcast, watch};
 use trove_core::library::Library;
 use trove_management::api::ManagementServiceClient;
@@ -43,12 +41,173 @@ enum ManagementIntent {
     Activity(ActivityIntent),
 }
 
-pub(super) struct ManagementInner {
+enum DomainUpdate {
+    Subscriptions(Published<SubscriptionOpsSnapshot>),
+    Routes(Published<RouteOpsSnapshot>),
+    Activity(Published<ActivitySnapshot>),
+}
+
+/// Serialized publication state guaranteeing that management snapshots can NEVER
+/// regress to an older per-domain source revision even when the background pump
+/// and synchronous `publish_now` race.
+struct PublishState {
     node_id: String,
     workspace_id: String,
+    subs_rev: u64,
+    routes_rev: u64,
+    activity_rev: u64,
+    last_subs: SubscriptionOpsSnapshot,
+    last_routes: RouteOpsSnapshot,
+    last_activity: ActivitySnapshot,
+    published_rev: u64,
+    latest_envelope: UiSnapshotEnvelope,
+    closed: bool,
+}
+
+impl PublishState {
+    fn new(
+        node_id: String,
+        workspace_id: String,
+        subs: Published<SubscriptionOpsSnapshot>,
+        routes: Published<RouteOpsSnapshot>,
+        activity: Published<ActivitySnapshot>,
+    ) -> Result<Self, UiFfiError> {
+        let closed = subs.view.closed && routes.view.closed && activity.view.closed;
+        let initial_snap = ManagementSnapshot {
+            node_id: node_id.clone(),
+            workspace_id: workspace_id.clone(),
+            subscriptions: subs.view.clone(),
+            routes: routes.view.clone(),
+            activity: activity.view.clone(),
+            closed,
+        };
+        let initial_envelope = UiSnapshotEnvelope {
+            revision: 0,
+            generation: 0,
+            json: serde_json::to_string(&initial_snap).map_err(UiFfiError::serialization)?,
+        };
+        Ok(Self {
+            node_id,
+            workspace_id,
+            subs_rev: subs.revision,
+            routes_rev: routes.revision,
+            activity_rev: activity.revision,
+            last_subs: subs.view,
+            last_routes: routes.view,
+            last_activity: activity.view,
+            published_rev: 0,
+            latest_envelope: initial_envelope,
+            closed: false,
+        })
+    }
+
+    fn apply_domain(
+        &mut self,
+        update: DomainUpdate,
+    ) -> Result<Option<(UiSnapshotEnvelope, &'static str)>, UiFfiError> {
+        if self.closed {
+            return Ok(None);
+        }
+        let fact = match update {
+            DomainUpdate::Subscriptions(published) => {
+                if published.revision < self.subs_rev
+                    || (published.revision == self.subs_rev && published.view == self.last_subs)
+                {
+                    return Ok(None);
+                }
+                self.subs_rev = published.revision;
+                self.last_subs = published.view;
+                "subscriptions_updated"
+            }
+            DomainUpdate::Routes(published) => {
+                if published.revision < self.routes_rev
+                    || (published.revision == self.routes_rev && published.view == self.last_routes)
+                {
+                    return Ok(None);
+                }
+                self.routes_rev = published.revision;
+                self.last_routes = published.view;
+                "routes_updated"
+            }
+            DomainUpdate::Activity(published) => {
+                if published.revision < self.activity_rev
+                    || (published.revision == self.activity_rev
+                        && published.view == self.last_activity)
+                {
+                    return Ok(None);
+                }
+                self.activity_rev = published.revision;
+                self.last_activity = published.view;
+                "activity_updated"
+            }
+        };
+        let envelope = self.build_and_advance()?;
+        Ok(Some((envelope, fact)))
+    }
+
+    fn apply_combined(
+        &mut self,
+        subs: Published<SubscriptionOpsSnapshot>,
+        routes: Published<RouteOpsSnapshot>,
+        activity: Published<ActivitySnapshot>,
+    ) -> Result<(UiSnapshotEnvelope, bool), UiFfiError> {
+        if self.closed {
+            return Err(UiFfiError::Closed);
+        }
+        let mut changed = false;
+        if subs.revision > self.subs_rev
+            || (subs.revision == self.subs_rev && subs.view != self.last_subs)
+        {
+            self.subs_rev = subs.revision;
+            self.last_subs = subs.view;
+            changed = true;
+        }
+        if routes.revision > self.routes_rev
+            || (routes.revision == self.routes_rev && routes.view != self.last_routes)
+        {
+            self.routes_rev = routes.revision;
+            self.last_routes = routes.view;
+            changed = true;
+        }
+        if activity.revision > self.activity_rev
+            || (activity.revision == self.activity_rev && activity.view != self.last_activity)
+        {
+            self.activity_rev = activity.revision;
+            self.last_activity = activity.view;
+            changed = true;
+        }
+        if !changed {
+            return Ok((self.latest_envelope.clone(), false));
+        }
+        let envelope = self.build_and_advance()?;
+        Ok((envelope, true))
+    }
+
+    fn build_and_advance(&mut self) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        let combined = ManagementSnapshot {
+            node_id: self.node_id.clone(),
+            workspace_id: self.workspace_id.clone(),
+            subscriptions: self.last_subs.clone(),
+            routes: self.last_routes.clone(),
+            activity: self.last_activity.clone(),
+            closed: self.last_subs.closed && self.last_routes.closed && self.last_activity.closed,
+        };
+        let json = serde_json::to_string(&combined).map_err(UiFfiError::serialization)?;
+        self.published_rev = self.published_rev.saturating_add(1);
+        let envelope = UiSnapshotEnvelope {
+            revision: self.published_rev,
+            generation: 0,
+            json,
+        };
+        self.latest_envelope = envelope.clone();
+        Ok(envelope)
+    }
+}
+
+pub(super) struct ManagementInner {
     driver: tokio::sync::RwLock<Option<ManagementOpsDriver<ManagementServiceClient<Transport>>>>,
     client_handle: tokio::sync::Mutex<Option<Client>>,
-    revision: Arc<AtomicU64>,
+    publish: Arc<Mutex<PublishState>>,
     views_tx: watch::Sender<Option<UiSnapshotEnvelope>>,
     views_rx: watch::Receiver<Option<UiSnapshotEnvelope>>,
     facts_tx: broadcast::Sender<UiFactEvent>,
@@ -73,36 +232,22 @@ impl ManagementInner {
             library,
         )?;
 
-        let initial_sub = driver
-            .subscription_snapshot()
-            .map(|p| p.view)
-            .ok_or(UiFfiError::Closed)?;
-        let initial_route = driver
-            .route_snapshot()
-            .map(|p| p.view)
-            .ok_or(UiFfiError::Closed)?;
-        let initial_act = driver
-            .activity_snapshot()
-            .map(|p| p.view)
-            .ok_or(UiFfiError::Closed)?;
+        let initial_sub = driver.subscription_snapshot().ok_or(UiFfiError::Closed)?;
+        let initial_route = driver.route_snapshot().ok_or(UiFfiError::Closed)?;
+        let initial_act = driver.activity_snapshot().ok_or(UiFfiError::Closed)?;
 
-        let initial_snap = ManagementSnapshot {
-            node_id: node_id.clone(),
-            workspace_id: workspace_id.clone(),
-            subscriptions: initial_sub.clone(),
-            routes: initial_route.clone(),
-            activity: initial_act.clone(),
-            closed: false,
-        };
-        let initial_envelope = UiSnapshotEnvelope {
-            revision: 0,
-            generation: 0,
-            json: serde_json::to_string(&initial_snap).map_err(UiFfiError::serialization)?,
-        };
+        let publish_state = PublishState::new(
+            node_id,
+            workspace_id,
+            initial_sub,
+            initial_route,
+            initial_act,
+        )?;
+        let initial_envelope = publish_state.latest_envelope.clone();
 
         let (views_tx, views_rx) = watch::channel(Some(initial_envelope));
         let (facts_tx, _) = broadcast::channel(MANAGEMENT_FACT_CAPACITY);
-        let revision = Arc::new(AtomicU64::new(0));
+        let publish = Arc::new(Mutex::new(publish_state));
         let closed_notify = CancellationToken::new();
         let pump_cancel = CancellationToken::new();
 
@@ -110,62 +255,36 @@ impl ManagementInner {
         let mut route_updates = driver.route_updates();
         let mut act_updates = driver.activity_updates();
 
-        let pump_node = node_id.clone();
-        let pump_ws = workspace_id.clone();
-        let pump_rev = revision.clone();
+        let pump_publish = publish.clone();
         let pump_views = views_tx.clone();
         let pump_facts = facts_tx.clone();
         let pump_stop = pump_cancel.clone();
 
         let pump_handle = rust_runtime::spawn(async move {
-            let mut cur_sub = initial_sub;
-            let mut cur_route = initial_route;
-            let mut cur_act = initial_act;
             let mut sub_open = true;
             let mut route_open = true;
             let mut act_open = true;
 
             while sub_open || route_open || act_open {
-                let changed_domain = tokio::select! {
+                let update = tokio::select! {
                     biased;
                     _ = pump_stop.cancelled() => break,
                     item = sub_updates.next(), if sub_open => match item {
-                        Some(Ok(published)) => {
-                            if cur_sub != published.view {
-                                cur_sub = published.view;
-                                Some("subscriptions_updated")
-                            } else {
-                                None
-                            }
-                        }
+                        Some(Ok(published)) => Some(DomainUpdate::Subscriptions(published)),
                         _ => {
                             sub_open = false;
                             None
                         }
                     },
                     item = route_updates.next(), if route_open => match item {
-                        Some(Ok(published)) => {
-                            if cur_route != published.view {
-                                cur_route = published.view;
-                                Some("routes_updated")
-                            } else {
-                                None
-                            }
-                        }
+                        Some(Ok(published)) => Some(DomainUpdate::Routes(published)),
                         _ => {
                             route_open = false;
                             None
                         }
                     },
                     item = act_updates.next(), if act_open => match item {
-                        Some(Ok(published)) => {
-                            if cur_act != published.view {
-                                cur_act = published.view;
-                                Some("activity_updated")
-                            } else {
-                                None
-                            }
-                        }
+                        Some(Ok(published)) => Some(DomainUpdate::Activity(published)),
                         _ => {
                             act_open = false;
                             None
@@ -173,23 +292,22 @@ impl ManagementInner {
                     },
                 };
 
-                if let Some(domain_fact) = changed_domain {
-                    let combined = ManagementSnapshot {
-                        node_id: pump_node.clone(),
-                        workspace_id: pump_ws.clone(),
-                        subscriptions: cur_sub.clone(),
-                        routes: cur_route.clone(),
-                        activity: cur_act.clone(),
-                        closed: cur_sub.closed && cur_route.closed && cur_act.closed,
+                if let Some(update) = update {
+                    let published = {
+                        let mut guard = pump_publish
+                            .lock()
+                            .unwrap_or_else(|err| err.into_inner());
+                        match guard.apply_domain(update) {
+                            Ok(Some((envelope, fact))) => {
+                                // Send into the watch channel INSIDE the lock so published
+                                // revisions are strictly monotonic and never regress!
+                                pump_views.send_replace(Some(envelope.clone()));
+                                Some((envelope.revision, fact))
+                            }
+                            Ok(None) | Err(_) => None,
+                        }
                     };
-                    if let Ok(json) = serde_json::to_string(&combined) {
-                        let next_rev = pump_rev.fetch_add(1, Ordering::AcqRel) + 1;
-                        let envelope = UiSnapshotEnvelope {
-                            revision: next_rev,
-                            generation: 0,
-                            json,
-                        };
-                        pump_views.send_replace(Some(envelope));
+                    if let Some((next_rev, domain_fact)) = published {
                         let _ = pump_facts.send(UiFactEvent {
                             kind: domain_fact.into(),
                             json: serde_json::json!({
@@ -204,11 +322,9 @@ impl ManagementInner {
         });
 
         Ok(Arc::new(Self {
-            node_id,
-            workspace_id,
             driver: tokio::sync::RwLock::new(Some(driver)),
             client_handle: tokio::sync::Mutex::new(client_handle),
-            revision,
+            publish,
             views_tx,
             views_rx,
             facts_tx,
@@ -343,35 +459,14 @@ impl ManagementInner {
         &self,
         driver: &ManagementOpsDriver<ManagementServiceClient<Transport>>,
     ) -> Result<UiSnapshotEnvelope, UiFfiError> {
-        let subscriptions = driver
-            .subscription_snapshot()
-            .map(|p| p.view)
-            .ok_or(UiFfiError::Closed)?;
-        let routes = driver
-            .route_snapshot()
-            .map(|p| p.view)
-            .ok_or(UiFfiError::Closed)?;
-        let activity = driver
-            .activity_snapshot()
-            .map(|p| p.view)
-            .ok_or(UiFfiError::Closed)?;
-        let closed = subscriptions.closed && routes.closed && activity.closed;
-        let snapshot = ManagementSnapshot {
-            node_id: self.node_id.clone(),
-            workspace_id: self.workspace_id.clone(),
-            subscriptions,
-            routes,
-            activity,
-            closed,
-        };
-        let json = serde_json::to_string(&snapshot).map_err(UiFfiError::serialization)?;
-        let next_rev = self.revision.fetch_add(1, Ordering::AcqRel) + 1;
-        let envelope = UiSnapshotEnvelope {
-            revision: next_rev,
-            generation: 0,
-            json,
-        };
-        self.views_tx.send_replace(Some(envelope.clone()));
+        let subs = driver.subscription_snapshot().ok_or(UiFfiError::Closed)?;
+        let routes = driver.route_snapshot().ok_or(UiFfiError::Closed)?;
+        let activity = driver.activity_snapshot().ok_or(UiFfiError::Closed)?;
+        let mut guard = self.publish.lock().unwrap_or_else(|err| err.into_inner());
+        let (envelope, changed) = guard.apply_combined(subs, routes, activity)?;
+        if changed {
+            self.views_tx.send_replace(Some(envelope.clone()));
+        }
         Ok(envelope)
     }
 
@@ -417,7 +512,11 @@ impl ManagementInner {
             json: serde_json::json!({ "kind": "management_closed" }).to_string(),
         });
         self.closed_notify.cancel();
-        self.views_tx.send_replace(None);
+        {
+            let mut publish = self.publish.lock().unwrap_or_else(|err| err.into_inner());
+            publish.closed = true;
+            self.views_tx.send_replace(None);
+        }
 
         let report = UiCloseReport {
             clean: errors.is_empty(),
@@ -431,5 +530,105 @@ impl ManagementInner {
 impl Drop for ManagementInner {
     fn drop(&mut self) {
         self.cancel();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rust_state::Feature;
+    use trove_ui::{ActivitySession, RouteOps, SubscriptionOps};
+
+    fn initial_views() -> (
+        SubscriptionOpsSnapshot,
+        RouteOpsSnapshot,
+        ActivitySnapshot,
+    ) {
+        (
+            SubscriptionOps::new("node-1", "ws-1").view(),
+            RouteOps::new("node-1").view(),
+            ActivitySession::new("node-1", "ws-1").view(),
+        )
+    }
+
+    #[test]
+    fn publish_state_rejects_stale_domain_revisions_and_never_regresses() {
+        let (sub0, route0, act0) = initial_views();
+        let mut state = PublishState::new(
+            "node-1".into(),
+            "ws-1".into(),
+            Published {
+                revision: 1,
+                view: sub0.clone(),
+            },
+            Published {
+                revision: 1,
+                view: route0.clone(),
+            },
+            Published {
+                revision: 1,
+                view: act0.clone(),
+            },
+        )
+        .expect("init publish state");
+
+        let mut sub_v3 = sub0.clone();
+        sub_v3.closed = true;
+        let (env1, fact1) = state
+            .apply_domain(DomainUpdate::Subscriptions(Published {
+                revision: 3,
+                view: sub_v3.clone(),
+            }))
+            .expect("apply sub v3")
+            .expect("should publish v3");
+        assert_eq!(env1.revision, 1);
+        assert_eq!(fact1, "subscriptions_updated");
+
+        // Stale pump delivery (revision 2 < 3) MUST be ignored and MUST NOT regress `subscriptions.closed`!
+        let mut sub_v2 = sub0.clone();
+        sub_v2.closed = false;
+        let stale = state
+            .apply_domain(DomainUpdate::Subscriptions(Published {
+                revision: 2,
+                view: sub_v2.clone(),
+            }))
+            .expect("apply stale sub v2");
+        assert!(stale.is_none(), "stale revision 2 must be rejected");
+        assert!(state.last_subs.closed, "subscriptions must not regress");
+        assert_eq!(state.published_rev, 1);
+
+        // Combined publish where subscriptions is stale (rev 2 < 3) while activity advances (rev 4 > 1)
+        // MUST keep subscriptions rev 3 AND advance activity to rev 4!
+        let mut act_v4 = act0;
+        act_v4.closed = true;
+        let (env2, changed) = state
+            .apply_combined(
+                Published {
+                    revision: 2,
+                    view: sub_v2,
+                },
+                Published {
+                    revision: 1,
+                    view: route0,
+                },
+                Published {
+                    revision: 4,
+                    view: act_v4,
+                },
+            )
+            .expect("apply combined");
+        assert!(changed);
+        assert_eq!(env2.revision, 2);
+        let parsed: serde_json::Value = serde_json::from_str(&env2.json).unwrap();
+        assert_eq!(
+            parsed["subscriptions"]["closed"],
+            serde_json::Value::Bool(true),
+            "newer subscriptions snapshot MUST be preserved during combined publish"
+        );
+        assert_eq!(
+            parsed["activity"]["closed"],
+            serde_json::Value::Bool(true),
+            "newer activity snapshot MUST be adopted during combined publish"
+        );
     }
 }

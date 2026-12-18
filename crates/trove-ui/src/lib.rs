@@ -20,6 +20,131 @@ pub mod view_editor;
 pub mod view_session;
 pub mod workspace;
 
+/// Lossless JSON serialization for `ItemVersion` (`Vec<ItemPeerVersion>`).
+///
+/// Encodes `peer_id: u64` as a decimal JSON string so JavaScript `JSON.parse`
+/// (53-bit IEEE-754 mantissa) never loses precision and Swift `Codable` never
+/// overflows signed `Int64`, while deserializing either a decimal string or a
+/// `u64` integer for backward compatibility with existing Rust callers.
+pub mod item_version_serde {
+    use serde::{
+        Deserialize, Deserializer, Serialize, Serializer,
+        de::{self, Visitor},
+    };
+    use std::fmt;
+    use weft_core::items::{ItemPeerVersion, ItemVersion};
+
+    fn serialize_u64_as_string<S: Serializer>(value: &u64, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&value.to_string())
+    }
+
+    fn deserialize_u64_from_string_or_int<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<u64, D::Error> {
+        struct PeerIdVisitor;
+
+        impl Visitor<'_> for PeerIdVisitor {
+            type Value = u64;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a u64 peer_id encoded as a decimal string or unsigned integer")
+            }
+
+            fn visit_u64<E: de::Error>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(value)
+            }
+
+            fn visit_i64<E: de::Error>(self, value: i64) -> Result<Self::Value, E> {
+                u64::try_from(value).map_err(|_| E::custom("peer_id must be non-negative"))
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                value
+                    .parse::<u64>()
+                    .map_err(|_| E::custom("invalid decimal u64 peer_id"))
+            }
+        }
+
+        deserializer.deserialize_any(PeerIdVisitor)
+    }
+
+    #[derive(Serialize, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct WirePeerVersion {
+        #[serde(
+            serialize_with = "serialize_u64_as_string",
+            deserialize_with = "deserialize_u64_from_string_or_int"
+        )]
+        peer_id: u64,
+        counter: u32,
+    }
+
+    pub fn serialize<S: Serializer>(
+        version: &ItemVersion,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        let wire: Vec<WirePeerVersion> = version
+            .iter()
+            .map(|entry| WirePeerVersion {
+                peer_id: entry.peer_id,
+                counter: entry.counter,
+            })
+            .collect();
+        wire.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<ItemVersion, D::Error> {
+        let wire = Vec::<WirePeerVersion>::deserialize(deserializer)?;
+        Ok(wire
+            .into_iter()
+            .map(|entry| ItemPeerVersion {
+                peer_id: entry.peer_id,
+                counter: entry.counter,
+            })
+            .collect())
+    }
+
+    pub mod option {
+        use super::*;
+
+        pub fn serialize<S: Serializer>(
+            version: &Option<ItemVersion>,
+            serializer: S,
+        ) -> Result<S::Ok, S::Error> {
+            match version {
+                Some(entries) => {
+                    let wire: Vec<WirePeerVersion> = entries
+                        .iter()
+                        .map(|entry| WirePeerVersion {
+                            peer_id: entry.peer_id,
+                            counter: entry.counter,
+                        })
+                        .collect();
+                    serializer.serialize_some(&wire)
+                }
+                None => serializer.serialize_none(),
+            }
+        }
+
+        pub fn deserialize<'de, D: Deserializer<'de>>(
+            deserializer: D,
+        ) -> Result<Option<ItemVersion>, D::Error> {
+            let wire = Option::<Vec<WirePeerVersion>>::deserialize(deserializer)?;
+            Ok(wire.map(|entries| {
+                entries
+                    .into_iter()
+                    .map(|entry| ItemPeerVersion {
+                        peer_id: entry.peer_id,
+                        counter: entry.counter,
+                    })
+                    .collect()
+            }))
+        }
+    }
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 pub use action_center::JsonFileCommandStore;
 pub use action_center::{

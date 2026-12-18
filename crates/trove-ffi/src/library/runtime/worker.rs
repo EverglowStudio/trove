@@ -263,7 +263,8 @@ async fn dispatch(
                 shared.lock().ensure_open()?;
                 let _foreground = shared.foreground(&shared.stop).await?;
                 let reservation = shared.reserve_foreground().await?;
-                let media = backing.open_item(&client, library.space(), entry).await?;
+                let mut media = backing.open_item(&client, library.space(), entry).await?;
+                media.target_validated = true;
                 let revision = shared.lock().directory().page.revision;
                 Ok(reservation.register(media, revision, None))
             }
@@ -275,6 +276,7 @@ async fn dispatch(
             original,
             mut reply,
         } => {
+            let target_validated = original.inner.target_validated;
             let result = async {
                 let _foreground = shared.foreground(&shared.stop).await?;
                 crate::library::preview::prepare(
@@ -289,10 +291,14 @@ async fn dispatch(
                 .await
             }
             .await;
-            if matches!(result, Err(LibraryError::VersionChanged)) {
+            if matches!(result, Err(LibraryError::VersionChanged)) && !target_validated {
                 refresh_after_conflict(&shared, revision);
             }
-            deliver(&shared, revision, result, reply).await;
+            if target_validated {
+                deliver_target(&shared, result, reply).await;
+            } else {
+                deliver(&shared, revision, result, reply).await;
+            }
         }
         Command::ProbeVideo {
             revision,

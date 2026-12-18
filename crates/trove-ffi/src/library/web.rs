@@ -236,6 +236,7 @@ impl Web {
             },
             owner: Weak::new(),
             revision: 0,
+            target_validated: false,
             #[cfg(unix)]
             derivation: None,
         })

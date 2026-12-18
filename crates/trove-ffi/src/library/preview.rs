@@ -33,6 +33,7 @@ pub(super) async fn prepare(
     original: Arc<TroveLibraryMedia>,
     observer: &mut Reply,
 ) -> Result<Arc<Media>> {
+    let target_validated = original.inner.target_validated;
     if !original.inner.owner.ptr_eq(&Arc::downgrade(shared))
         || original.info().representation != crate::Representation::Original
     {
@@ -135,12 +136,16 @@ pub(super) async fn prepare(
     // Its pump must keep running; no foreign renderer may await this future while
     // retaining allocations that the original session is waiting to reclaim.
     original.close().await?;
-    shared.current(revision)?;
+    if target_validated {
+        shared.lock().ensure_open()?;
+    } else {
+        shared.current(revision)?;
+    }
     if observer.is_closed() {
         return Err(LibraryError::Cancelled);
     }
     let reservation = shared.reserve()?;
-    let media = match backing {
+    let mut media = match backing {
         #[cfg(unix)]
         Backing::Native(native) => {
             native
@@ -155,6 +160,7 @@ pub(super) async fn prepare(
         }
         Backing::Web(web) => web.open_fixed(client, file, entry, representation).await,
     }?;
+    media.target_validated = target_validated;
     Ok(reservation.register(media, revision, None))
 }
 
@@ -183,9 +189,16 @@ async fn owned<T>(
     cancel: &CancellationToken,
     work: impl Future<Output = Result<T>>,
 ) -> Result<T> {
+    let target_validated = original.inner.target_validated;
     tokio::pin!(work);
     tokio::select! { biased;
-        _ = shared.superseded(revision) => {},
+        _ = async {
+            if target_validated {
+                shared.stop.cancelled().await;
+            } else {
+                shared.superseded(revision).await;
+            }
+        } => {},
         _ = retired(original) => {},
         _ = observer.closed() => {},
         result = &mut work => return result,

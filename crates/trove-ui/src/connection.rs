@@ -51,18 +51,26 @@ impl Capabilities {
 #[serde(tag = "state", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SyncCommitState {
     LocalSaved {
+        #[serde(with = "crate::item_version_serde")]
         local_version: ItemVersion,
     },
     PendingSync {
+        #[serde(with = "crate::item_version_serde")]
         local_version: ItemVersion,
     },
     RemoteConfirmed {
+        #[serde(with = "crate::item_version_serde")]
         local_version: ItemVersion,
         confirmed_watermark: String,
     },
     Conflict {
+        #[serde(with = "crate::item_version_serde")]
         local_version: ItemVersion,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            with = "crate::item_version_serde::option"
+        )]
         remote_version: Option<ItemVersion>,
         reason: String,
     },
@@ -132,6 +140,7 @@ pub enum ConnectionIntent {
     /// NEVER `RemoteConfirmed`.
     RecordLocalWrite {
         commit_id: String,
+        #[serde(with = "crate::item_version_serde")]
         local_version: ItemVersion,
         remote_sync_configured: bool,
     },
@@ -147,6 +156,7 @@ pub enum ConnectionIntent {
     /// Record an explicit sync conflict for a tracked commit.
     RecordSyncConflict {
         commit_id: String,
+        #[serde(default, with = "crate::item_version_serde::option")]
         remote_version: Option<ItemVersion>,
         reason: String,
     },

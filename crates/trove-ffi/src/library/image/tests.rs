@@ -704,6 +704,7 @@ async fn selection_prune_consumes_the_original_report_once_and_parent_slot_skips
             selection_id: 1,
             selected_page_revision: 1,
             navigation_epoch: 0,
+            target_validated: false,
             space: ItemSpaceKey {
                 app_id: "trove".into(),
                 workspace_id: "close".into(),

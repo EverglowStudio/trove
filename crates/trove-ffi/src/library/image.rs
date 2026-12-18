@@ -34,6 +34,7 @@ pub(super) struct ImageSelectionKey {
     pub selection_id: u64,
     pub selected_page_revision: u64,
     pub navigation_epoch: u64,
+    pub target_validated: bool,
     pub space: ItemSpaceKey,
     pub item_id: String,
     pub entry_id: Option<String>,
@@ -323,6 +324,10 @@ impl Selection {
         let (reply, receive) = oneshot::channel();
         state.pending = Some(Demand { task, kind, reply });
         Ok(receive)
+    }
+
+    pub(super) fn is_target_validated(&self) -> bool {
+        self.key.target_validated
     }
 
     pub(super) fn source_changed(&self) {

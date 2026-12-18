@@ -139,6 +139,7 @@ pub struct ViewPreviewResult {
 #[serde(deny_unknown_fields)]
 pub struct ConflictResolution {
     pub current_remote: Box<ViewRecord>,
+    #[serde(with = "crate::item_version_serde")]
     pub remote_version: ItemVersion,
     pub local_draft: Box<ViewSpec>,
 }
@@ -301,6 +302,7 @@ pub enum ViewEditorWork {
     SaveView {
         command_id: String,
         item_id: Option<String>,
+        #[serde(default, with = "crate::item_version_serde::option")]
         expected_version: Option<ItemVersion>,
         spec: Box<ViewSpec>,
         enabled: bool,
@@ -324,10 +326,12 @@ pub enum ViewEditorReply {
     },
     Saved {
         record: Box<ViewRecord>,
+        #[serde(with = "crate::item_version_serde")]
         new_version: ItemVersion,
     },
     SaveConflict {
         current_remote: Box<ViewRecord>,
+        #[serde(with = "crate::item_version_serde")]
         remote_version: ItemVersion,
     },
     SaveFailed {
@@ -335,6 +339,7 @@ pub enum ViewEditorReply {
     },
     SavedAs {
         record: Box<ViewRecord>,
+        #[serde(with = "crate::item_version_serde")]
         new_version: ItemVersion,
     },
 }
@@ -346,6 +351,7 @@ pub enum ViewEditorFact {
     SavedInPlace {
         item_id: String,
         spec: Box<ViewSpec>,
+        #[serde(with = "crate::item_version_serde")]
         new_version: ItemVersion,
     },
     SavedAsNewView {

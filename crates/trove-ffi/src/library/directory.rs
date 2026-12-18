@@ -76,6 +76,8 @@ pub(super) struct Original {
     pub closed: bool,
     pub registered: bool,
     pub previous_drained: bool,
+    /// True when opened directly via `open_media_target` (independent of legacy directory page).
+    pub target_validated: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -190,22 +192,30 @@ impl Directory {
     }
 
     fn select(&mut self, original: &Original) -> Result<()> {
-        self.ready()?;
+        if original.target_validated {
+            self.ensure_open()?;
+        } else {
+            self.ready()?;
+        }
         if !original.owned_original {
             return Err(LibraryError::InvalidInput);
         }
         if original.closed {
             return Err(LibraryError::Closed);
         }
-        self.current(original.revision)?;
+        if !original.target_validated {
+            self.current(original.revision)?;
+        }
         if !original.registered {
             return Err(LibraryError::Cancelled);
         }
-        if !self.page.entries.iter().any(|row| {
-            row.item_id == original.item
-                && row.entry_id == original.entry
-                && row.file.as_ref() == Some(&original.file)
-        }) {
+        if !original.target_validated
+            && !self.page.entries.iter().any(|row| {
+                row.item_id == original.item
+                    && row.entry_id == original.entry
+                    && row.file.as_ref() == Some(&original.file)
+            })
+        {
             return Err(LibraryError::VersionChanged);
         }
         if !original.previous_drained {

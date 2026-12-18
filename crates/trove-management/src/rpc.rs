@@ -1540,6 +1540,17 @@ pub async fn serve_local(
     listener: tokio::net::UnixListener,
     stop: CancellationToken,
 ) -> std::io::Result<()> {
+    serve_local_with_router(management, connectrpc::Router::new(), listener, stop).await
+}
+
+/// Serve a caller-owned listener in a private directory with caller-supplied
+/// local-only Connect routes composed onto the same Unix domain socket.
+pub async fn serve_local_with_router(
+    management: Arc<Management>,
+    extra_router: connectrpc::Router,
+    listener: tokio::net::UnixListener,
+    stop: CancellationToken,
+) -> std::io::Result<()> {
     use hyper_util::{
         rt::{TokioExecutor, TokioIo},
         service::TowerToHyperService,
@@ -1555,14 +1566,13 @@ pub async fn serve_local(
             }
         }),
     );
-    let service =
-        connectrpc::ConnectRpcService::new(Arc::new(rpc).register(connectrpc::Router::new()))
-            .with_limits(
-                connectrpc::Limits::default()
-                    .with_max_request_body_size(MAX_CONTROL_BYTES)
-                    .with_max_message_size(MAX_CONTROL_BYTES * 2)
-                    .with_element_memory_limit(MAX_CONTROL_BYTES * 4),
-            );
+    let service = connectrpc::ConnectRpcService::new(Arc::new(rpc).register(extra_router))
+        .with_limits(
+            connectrpc::Limits::default()
+                .with_max_request_body_size(MAX_CONTROL_BYTES)
+                .with_max_message_size(MAX_CONTROL_BYTES * 2)
+                .with_element_memory_limit(MAX_CONTROL_BYTES * 4),
+        );
     let mut connections = tokio::task::JoinSet::new();
     let result = loop {
         tokio::select! {

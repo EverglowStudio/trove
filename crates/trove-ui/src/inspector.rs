@@ -145,7 +145,11 @@ pub struct InspectorDetail {
     pub relations: Vec<InspectorRelation>,
     pub members: Vec<InspectorMemberSummary>,
     pub disambiguation: DisambiguationState,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::item_version_serde::option"
+    )]
     pub expected_version: Option<ItemVersion>,
 }
 
@@ -156,7 +160,11 @@ pub struct FrozenWriteTarget {
     pub target_id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub binding_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "crate::item_version_serde::option"
+    )]
     pub expected_version: Option<ItemVersion>,
     pub action_key: String,
     pub params: serde_json::Value,
@@ -214,6 +222,7 @@ pub enum InspectorIntent {
     WorkRatingUpdated {
         work_id: String,
         new_rating100: Option<i64>,
+        #[serde(default, with = "crate::item_version_serde::option")]
         new_version: Option<ItemVersion>,
     },
     Close,
