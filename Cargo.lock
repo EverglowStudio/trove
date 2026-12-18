@@ -4887,6 +4887,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "trove-ui"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "futures",
+ "rust-runtime",
+ "rust-state",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "trove-core",
+ "trove-management",
+ "uuid",
+ "web-time",
+ "weft-core",
+ "weft-ui",
+]
+
+[[package]]
 name = "try-lock"
 version = "0.2.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
