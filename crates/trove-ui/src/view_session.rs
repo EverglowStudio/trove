@@ -1,0 +1,2049 @@
+//! Portable `ViewSession` state machine covering §06 snapshots & intents, bounded 3-page
+//! sliding windows, independent forward/backward pagination slots, search lifecycle with
+//! readiness awareness, multi-mode switching, `ColumnNavigator`, and device-local List columns.
+
+use crate::error::{MediaItemKind, UiError, ViewSessionId};
+use rust_state::{Context, Feature, Input, TaskId};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, VecDeque};
+use trove_core::library::{
+    ItemQueryScope, ItemReadVersion,
+    views::{
+        ActionScope, AppViewQuery, CursorSortKey, DEFAULT_PAGE_SIZE, DirectoryKey, EntryIdentity,
+        FieldFormat, ViewAnchor, ViewLayout, ViewSourceKind, ViewSpec,
+    },
+};
+
+/// Maximum number of pages resident in memory simultaneously (previous + current + next).
+pub const MAX_RESIDENT_PAGES: usize = 3;
+
+/// Default page window size matching `trove_core::library::views::DEFAULT_PAGE_SIZE`.
+pub const VIEW_PAGE_SIZE: u32 = DEFAULT_PAGE_SIZE;
+
+/// Lifecycle phase of a `ViewSession`, distinguishing index preparation and catching-up
+/// from genuine zero hits (§04, §06, A04).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ViewPhase {
+    #[default]
+    Idle,
+    Loading,
+    Ready,
+    Empty,
+    IndexPreparing,
+    IndexCatchingUp,
+    Disconnected,
+    Stale,
+    PermissionDenied,
+    Error {
+        error: UiError,
+    },
+    Closed,
+}
+
+/// Non-destructive notice informing the user of external mutations without jumping the viewport.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "notice", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RefreshNotice {
+    NewItemsAvailable { version: ItemReadVersion },
+    DefinitionUpdated { view_id: String },
+    SeedUpdated { scope: Vec<String> },
+    CursorInvalidated,
+}
+
+/// Capability flags computed for the active `ViewSpec` and connection context.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewCapabilities {
+    pub can_search: bool,
+    pub can_rate: bool,
+    pub can_edit_view: bool,
+    pub can_rerandomize: bool,
+    pub supported_layouts: Vec<ViewLayout>,
+}
+
+impl ViewCapabilities {
+    pub fn for_source(source: ViewSourceKind, has_random_order: bool) -> Self {
+        match source {
+            ViewSourceKind::Works => Self {
+                can_search: true,
+                can_rate: true,
+                can_edit_view: true,
+                can_rerandomize: has_random_order,
+                supported_layouts: vec![ViewLayout::List, ViewLayout::Gallery, ViewLayout::Column],
+            },
+            ViewSourceKind::Directory => Self {
+                can_search: true,
+                can_rate: true,
+                can_edit_view: true,
+                can_rerandomize: false,
+                supported_layouts: vec![ViewLayout::List, ViewLayout::Gallery, ViewLayout::Column],
+            },
+            ViewSourceKind::Similar => Self {
+                can_search: true,
+                can_rate: true,
+                can_edit_view: true,
+                can_rerandomize: has_random_order,
+                supported_layouts: vec![ViewLayout::List, ViewLayout::Gallery],
+            },
+            ViewSourceKind::Search => Self {
+                can_search: true,
+                can_rate: true,
+                can_edit_view: false,
+                can_rerandomize: false,
+                supported_layouts: vec![ViewLayout::List, ViewLayout::Gallery],
+            },
+            ViewSourceKind::Items => Self {
+                can_search: true,
+                can_rate: false,
+                can_edit_view: true,
+                can_rerandomize: has_random_order,
+                supported_layouts: vec![ViewLayout::List, ViewLayout::Gallery],
+            },
+            ViewSourceKind::Subscriptions | ViewSourceKind::Jobs | ViewSourceKind::JobTargets => {
+                Self {
+                    can_search: false,
+                    can_rate: false,
+                    can_edit_view: false,
+                    can_rerandomize: false,
+                    supported_layouts: vec![ViewLayout::List],
+                }
+            }
+        }
+    }
+}
+
+/// Typed display value inside a `RowFieldValue` distinguishing empty, unauthorized,
+/// loading, stale, and failed states (§03).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum FieldDisplayValue {
+    Text { value: String },
+    Integer { value: i64 },
+    Boolean { value: bool },
+    TimestampMs { value: i64 },
+    DurationMs { value: i64 },
+    StringList { values: Vec<String> },
+    Rating100 { value: i64 },
+    Progress {
+        percent: Option<f64>,
+        label: String,
+        stale: bool,
+    },
+    Empty,
+    Unauthorized,
+    Loading,
+    Stale,
+    Failed { message: String },
+}
+
+/// One typed field cell attached to a `ViewRow`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RowFieldValue {
+    pub key: String,
+    pub format: FieldFormat,
+    pub value: FieldDisplayValue,
+}
+
+/// Visual badge attached to a `ViewRow`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Badge {
+    pub key: String,
+    pub label: String,
+    pub tone: BadgeTone,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BadgeTone {
+    #[default]
+    Neutral,
+    Accent,
+    Success,
+    Warning,
+    Error,
+}
+
+/// Typed media reference carried by a `ViewRow` for cover thumbnails and opening media.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaRef {
+    pub file_id: String,
+    pub expected_hash: String,
+    pub expected_size: u64,
+    pub media_type: String,
+    pub media_kind: MediaItemKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<i64>,
+}
+
+/// Authoritative identity binding attached to a `ViewRow` so actions and media opening
+/// never infer identity from path, title, hash, or index alone (§03, §07).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RowBinding {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_size: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_identity: Option<EntryIdentity>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_key: Option<DirectoryKey>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias_occurrence: Option<String>,
+    #[serde(default)]
+    pub is_directory: bool,
+}
+
+/// Executable action descriptor surfaced on a `ViewRow`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AvailableAction {
+    pub key: String,
+    pub scope: ActionScope,
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub disabled_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input: Option<String>,
+}
+
+/// Grouped section header in a `ViewSnapshot`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SectionSnapshot {
+    pub section_id: String,
+    pub level: usize,
+    pub group_field: String,
+    pub group_key: String,
+    pub label: String,
+    pub path: Vec<String>,
+    pub continued_from_previous: bool,
+    pub total_items: u64,
+}
+
+/// Canonical row projection matching §06 `ViewRow`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewRow {
+    pub row_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<RowBinding>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub group_path: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sort_keys: Vec<CursorSortKey>,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtitle: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fields: Vec<RowFieldValue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub badges: Vec<Badge>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_ref: Option<MediaRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_actions: Vec<AvailableAction>,
+}
+
+/// Readiness state returned alongside a search query (A04).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchReadinessPhase {
+    #[default]
+    Ready,
+    Preparing,
+    CatchingUp,
+}
+
+/// Context captured on `EnterSearch` and restored verbatim on `ExitSearch` (Esc).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SearchRestoreContext {
+    pub path: Vec<String>,
+    pub query_override: Option<AppViewQuery>,
+    pub selection: Option<String>,
+    pub anchor: Option<ViewAnchor>,
+    pub layout: ViewLayout,
+}
+
+/// Search bar UI state kept strictly scoped to a single `ViewSession` (B08).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SearchUiState {
+    pub is_active: bool,
+    pub input_expanded: bool,
+    pub query_text: String,
+    pub readiness: SearchReadinessPhase,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_context: Option<SearchRestoreContext>,
+}
+
+/// Device-local List column definition (persisted per device, NEVER overwritten by narrow collapse).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListColumnSpec {
+    pub field_key: String,
+    pub label: String,
+    pub width: f64,
+    pub min_width: f64,
+    pub sortable: bool,
+    /// Lower priority number stays visible longer in compact mode:
+    /// 0 = title, 1 = rating, 2 = mediaCount, 3 = latestImport/time, 4+ = secondary.
+    pub compact_priority: u8,
+}
+
+/// Persisted device-local List column preferences (A08).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListColumnPreferences {
+    pub columns: Vec<ListColumnSpec>,
+}
+
+impl Default for ListColumnPreferences {
+    fn default() -> Self {
+        Self::default_works_list()
+    }
+}
+
+impl ListColumnPreferences {
+    pub fn default_works_list() -> Self {
+        Self {
+            columns: vec![
+                ListColumnSpec {
+                    field_key: "work.title".into(),
+                    label: "Title".into(),
+                    width: 240.0,
+                    min_width: 160.0,
+                    sortable: true,
+                    compact_priority: 0,
+                },
+                ListColumnSpec {
+                    field_key: "work.rating100".into(),
+                    label: "Rating".into(),
+                    width: 96.0,
+                    min_width: 80.0,
+                    sortable: true,
+                    compact_priority: 1,
+                },
+                ListColumnSpec {
+                    field_key: "work.mediaCount".into(),
+                    label: "Items".into(),
+                    width: 72.0,
+                    min_width: 60.0,
+                    sortable: true,
+                    compact_priority: 2,
+                },
+                ListColumnSpec {
+                    field_key: "work.latestImport".into(),
+                    label: "Imported".into(),
+                    width: 132.0,
+                    min_width: 110.0,
+                    sortable: true,
+                    compact_priority: 3,
+                },
+                ListColumnSpec {
+                    field_key: "work.source".into(),
+                    label: "Source".into(),
+                    width: 100.0,
+                    min_width: 84.0,
+                    sortable: true,
+                    compact_priority: 4,
+                },
+            ],
+        }
+    }
+
+    pub fn min_wide_width(&self) -> f64 {
+        self.columns.iter().map(|c| c.min_width).sum()
+    }
+
+    /// Compute effective wide vs compact column layout for `available_width` without
+    /// mutating `self.columns` order or widths (A08).
+    pub fn layout_for_width(&self, available_width: f64) -> ListColumnsLayoutSnapshot {
+        let min_wide = self.min_wide_width();
+        if available_width + 1e-6 >= min_wide {
+            return ListColumnsLayoutSnapshot {
+                is_compact: false,
+                show_sticky_header: true,
+                available_width,
+                min_wide_width: min_wide,
+                visible_columns: self.columns.clone(),
+                overflow_to_inspector: Vec::new(),
+            };
+        }
+
+        // Compact single-row mode: preserve title + rating first, then count, then time.
+        let mut by_priority: Vec<(usize, &ListColumnSpec)> =
+            self.columns.iter().enumerate().collect();
+        by_priority.sort_by_key(|(idx, col)| (col.compact_priority, *idx));
+
+        let mut used = 0.0;
+        let mut chosen_indices = Vec::new();
+        let mut overflow = Vec::new();
+        for (idx, col) in by_priority {
+            if col.compact_priority <= 1 || used + col.min_width <= available_width {
+                used += col.min_width;
+                chosen_indices.push(idx);
+            } else {
+                overflow.push(col.field_key.clone());
+            }
+        }
+        chosen_indices.sort_unstable();
+        let visible_columns = chosen_indices
+            .into_iter()
+            .map(|idx| self.columns[idx].clone())
+            .collect();
+
+        ListColumnsLayoutSnapshot {
+            is_compact: true,
+            show_sticky_header: false,
+            available_width,
+            min_wide_width: min_wide,
+            visible_columns,
+            overflow_to_inspector: overflow,
+        }
+    }
+}
+
+/// Computed List header/column layout for the current pane width.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ListColumnsLayoutSnapshot {
+    pub is_compact: bool,
+    pub show_sticky_header: bool,
+    pub available_width: f64,
+    pub min_wide_width: f64,
+    pub visible_columns: Vec<ListColumnSpec>,
+    pub overflow_to_inspector: Vec<String>,
+}
+
+/// One column inside `ColumnNavigator` (A02).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColumnState {
+    pub column_index: usize,
+    pub title: String,
+    pub path: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_key: Option<DirectoryKey>,
+    pub generation: u64,
+    pub rows: Vec<ViewRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor: Option<String>,
+    pub has_more: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<ViewAnchor>,
+    pub loading: bool,
+    #[serde(skip)]
+    pub pending_task: Option<TaskId>,
+}
+
+/// Snapshot of `ColumnNavigator` including narrow-mode breadcrumb collapse.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColumnNavigatorSnapshot {
+    pub breadcrumb_collapsed_ancestors: Vec<String>,
+    pub visible_column_indices: Vec<usize>,
+    pub columns: Vec<ColumnState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspector_file: Option<Box<ViewRow>>,
+}
+
+/// Parameters for loading a newly opened Miller column.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OpenedColumnRequest {
+    pub column_index: usize,
+    pub path: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub directory_key: Option<DirectoryKey>,
+}
+
+/// Result of selecting an entry inside a `ColumnNavigator`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ColumnSelectOutcome {
+    pub cancelled_tasks: Vec<TaskId>,
+    pub opened_column: Option<OpenedColumnRequest>,
+}
+
+/// Multi-column Miller-columns navigation state (A02).
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ColumnNavigator {
+    pub columns: Vec<ColumnState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspector_file: Option<Box<ViewRow>>,
+    pub min_column_width: f64,
+    pub inspector_column_width: f64,
+}
+
+impl ColumnNavigator {
+    pub fn new(root_title: impl Into<String>, root_path: Vec<String>, root_key: Option<DirectoryKey>) -> Self {
+        Self {
+            columns: vec![ColumnState {
+                column_index: 0,
+                title: root_title.into(),
+                path: root_path,
+                directory_key: root_key,
+                generation: 1,
+                rows: Vec::new(),
+                selection: None,
+                cursor: None,
+                has_more: false,
+                anchor: None,
+                loading: false,
+                pending_task: None,
+            }],
+            inspector_file: None,
+            min_column_width: 220.0,
+            inspector_column_width: 280.0,
+        }
+    }
+
+    pub fn current_path(&self) -> Vec<String> {
+        self.columns
+            .last()
+            .map(|c| c.path.clone())
+            .unwrap_or_default()
+    }
+
+    /// Select an entry inside `column_index`.
+    /// - Directory: truncates ONLY right descendants (`> column_index`), cancelling their tasks,
+    ///   and appends a new child column with bumped generation.
+    /// - File: truncates right descendants and shows the file in the right inspector column.
+    ///
+    /// Returns cancelled descendant tasks and any newly opened child column request.
+    pub fn select_entry(
+        &mut self,
+        column_index: usize,
+        row_id: &str,
+        next_generation: u64,
+    ) -> ColumnSelectOutcome {
+        if column_index >= self.columns.len() {
+            return ColumnSelectOutcome::default();
+        }
+        let chosen = self.columns[column_index]
+            .rows
+            .iter()
+            .find(|r| r.row_id == row_id)
+            .cloned();
+        let Some(row) = chosen else {
+            return ColumnSelectOutcome::default();
+        };
+
+        self.columns[column_index].selection = Some(row.row_id.clone());
+        self.columns[column_index].anchor = Some(ViewAnchor {
+            row_id: row.row_id.clone(),
+            last_known_keys: (!row.sort_keys.is_empty()).then(|| row.sort_keys.clone()),
+        });
+
+        let mut cancelled_tasks = Vec::new();
+        while self.columns.len() > column_index + 1 {
+            if let Some(popped) = self.columns.pop()
+                && let Some(task) = popped.pending_task
+            {
+                cancelled_tasks.push(task);
+            }
+        }
+
+        let is_dir = row.binding.as_ref().is_some_and(|b| b.is_directory);
+        if is_dir {
+            self.inspector_file = None;
+            let mut next_path = self.columns[column_index].path.clone();
+            next_path.push(row.title.clone());
+            let dir_key = row.binding.as_ref().and_then(|b| b.directory_key.clone());
+            let new_idx = column_index + 1;
+            self.columns.push(ColumnState {
+                column_index: new_idx,
+                title: row.title,
+                path: next_path.clone(),
+                directory_key: dir_key.clone(),
+                generation: next_generation,
+                rows: Vec::new(),
+                selection: None,
+                cursor: None,
+                has_more: false,
+                anchor: None,
+                loading: true,
+                pending_task: None,
+            });
+            ColumnSelectOutcome {
+                cancelled_tasks,
+                opened_column: Some(OpenedColumnRequest {
+                    column_index: new_idx,
+                    path: next_path,
+                    directory_key: dir_key,
+                }),
+            }
+        } else {
+            // File selected: show in adjacent right inspector column without replacing parent columns.
+            self.inspector_file = Some(Box::new(row));
+            ColumnSelectOutcome {
+                cancelled_tasks,
+                opened_column: None,
+            }
+        }
+    }
+
+    /// Navigate back one column, restoring the parent column's selection and anchor (A02).
+    pub fn go_back(&mut self) -> (Option<TaskId>, Option<ViewAnchor>) {
+        if self.inspector_file.take().is_some() {
+            let anchor = self.columns.last().and_then(|c| c.anchor.clone());
+            return (None, anchor);
+        }
+        if self.columns.len() <= 1 {
+            return (None, self.columns.first().and_then(|c| c.anchor.clone()));
+        }
+        let popped = self.columns.pop();
+        let cancelled = popped.and_then(|c| c.pending_task);
+        let parent_anchor = self.columns.last().and_then(|c| c.anchor.clone());
+        (cancelled, parent_anchor)
+    }
+
+    /// Compute visible columns and collapsed ancestor breadcrumbs for `available_width`.
+    /// Collapses farthest ancestors first while ALWAYS keeping the active column + inspector!
+    pub fn snapshot(&self, available_width: f64) -> ColumnNavigatorSnapshot {
+        let inspector_reserve = if self.inspector_file.is_some() {
+            self.inspector_column_width
+        } else {
+            0.0
+        };
+        let remaining_for_cols = (available_width - inspector_reserve).max(self.min_column_width);
+        let max_visible_cols = ((remaining_for_cols / self.min_column_width).floor() as usize).max(1);
+        let total = self.columns.len();
+        let collapsed_count = total.saturating_sub(max_visible_cols);
+
+        let breadcrumb_collapsed_ancestors = self.columns[..collapsed_count]
+            .iter()
+            .map(|c| c.title.clone())
+            .collect();
+        let visible_column_indices = (collapsed_count..total).collect();
+
+        ColumnNavigatorSnapshot {
+            breadcrumb_collapsed_ancestors,
+            visible_column_indices,
+            columns: self.columns.clone(),
+            inspector_file: self.inspector_file.clone(),
+        }
+    }
+}
+
+/// One resident page stored in the bounded 3-page sliding window.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResidentPage {
+    pub sections: Vec<SectionSnapshot>,
+    pub rows: Vec<ViewRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_cursor: Option<String>,
+    pub has_more: bool,
+    pub has_previous: bool,
+}
+
+/// Direction for a `ViewIntent::RequestPage`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "direction", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PageRequestDirection {
+    Initial,
+    Next,
+    Prev,
+    Relocate { anchor: ViewAnchor },
+}
+
+/// Canonical view snapshot matching §06 `ViewSnapshot`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewSnapshot {
+    pub session_id: ViewSessionId,
+    pub view_id: String,
+    pub title: String,
+    pub source_kind: ViewSourceKind,
+    pub generation: u64,
+    pub revision: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_version: Option<ItemReadVersion>,
+    pub phase: ViewPhase,
+    pub capabilities: ViewCapabilities,
+    pub layout: ViewLayout,
+    pub sections: Vec<SectionSnapshot>,
+    pub rows: Vec<ViewRow>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<ViewAnchor>,
+    pub has_previous: bool,
+    pub has_next: bool,
+    pub resident_page_count: usize,
+    pub total_rows: u64,
+    pub pending_actions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refresh_notice: Option<RefreshNotice>,
+    pub search: SearchUiState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub column_navigator: Option<ColumnNavigatorSnapshot>,
+    pub list_columns: ListColumnsLayoutSnapshot,
+}
+
+/// Intents driving `ViewSession` (§06).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ViewIntent {
+    ChangeQuery {
+        spec: Box<ViewSpec>,
+        query_override: Option<AppViewQuery>,
+    },
+    RequestPage {
+        direction: PageRequestDirection,
+    },
+    Select {
+        row_id: Option<String>,
+    },
+    SetVisible {
+        first_visible_row_id: Option<String>,
+        visible_row_ids: Vec<String>,
+    },
+    OpenMedia {
+        row_id: String,
+        member_index: Option<usize>,
+    },
+    SetLayout {
+        layout: ViewLayout,
+    },
+    EnterSearch,
+    UpdateSearchText {
+        text: String,
+    },
+    SubmitSearch,
+    /// Collapse search box on blur while keeping active search query, results, and anchor (B08).
+    CollapseSearchInput,
+    /// Esc exits search and restores exact prior `(path, query_override, selection, anchor, layout)`
+    /// without closing any split tab (A04, B08).
+    ExitSearch,
+    ColumnSelectEntry {
+        column_index: usize,
+        row_id: String,
+    },
+    ColumnBack,
+    ColumnRequestPage {
+        column_index: usize,
+    },
+    SetAvailableWidth {
+        width: f64,
+    },
+    ReorderListColumn {
+        from_index: usize,
+        to_index: usize,
+    },
+    ResizeListColumn {
+        field_key: String,
+        width: f64,
+    },
+    ExternalChangeObserved {
+        new_version: ItemReadVersion,
+    },
+    /// Targeted single-Work invalidation (A06, F02): updates ONLY the matching Work row
+    /// across instances while preserving anchor and unrelated rows.
+    TargetedWorkInvalidated {
+        work_id: String,
+        new_rating100: Option<i64>,
+        removed_from_filter: bool,
+    },
+    ApplyRefresh,
+    PreviewDefinition {
+        draft: Box<ViewSpec>,
+    },
+    SaveDefinition {
+        spec: Box<ViewSpec>,
+    },
+    RunAction {
+        action_key: String,
+        row_id: Option<String>,
+        command_id: String,
+        payload: serde_json::Value,
+    },
+    ActionSettled {
+        command_id: String,
+    },
+    Reconcile,
+    Close,
+}
+
+/// Asynchronous work emitted by `ViewSession`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ViewWork {
+    QueryPage {
+        session_id: ViewSessionId,
+        generation: u64,
+        spec: Box<ViewSpec>,
+        scope: ItemQueryScope,
+        direction: PageRequestDirection,
+        cursor: Option<String>,
+        expected_read_version: Option<ItemReadVersion>,
+        limit: u32,
+    },
+    ExecuteSearch {
+        session_id: ViewSessionId,
+        generation: u64,
+        text: String,
+        scope: ItemQueryScope,
+        cursor: Option<String>,
+        limit: u32,
+    },
+    LoadColumnPage {
+        session_id: ViewSessionId,
+        column_index: usize,
+        column_generation: u64,
+        path: Vec<String>,
+        directory_key: Option<DirectoryKey>,
+        cursor: Option<String>,
+        limit: u32,
+    },
+    PrefetchWindow {
+        session_id: ViewSessionId,
+        generation: u64,
+        row_ids: Vec<String>,
+    },
+    ResolveOpenMedia {
+        session_id: ViewSessionId,
+        generation: u64,
+        row_id: String,
+        member_index: Option<usize>,
+        read_version: Option<ItemReadVersion>,
+    },
+    PreviewDefinition {
+        session_id: ViewSessionId,
+        generation: u64,
+        draft: Box<ViewSpec>,
+    },
+}
+
+/// Asynchronous replies returned to `ViewSession`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ViewReply {
+    PageLoaded {
+        generation: u64,
+        direction: PageRequestDirection,
+        read_version: ItemReadVersion,
+        page: ResidentPage,
+        total_rows: u64,
+        anchor_row_id: Option<String>,
+    },
+    SearchLoaded {
+        generation: u64,
+        readiness: SearchReadinessPhase,
+        read_version: Option<ItemReadVersion>,
+        page: ResidentPage,
+        total_rows: u64,
+    },
+    ColumnPageLoaded {
+        column_index: usize,
+        column_generation: u64,
+        rows: Vec<ViewRow>,
+        next_cursor: Option<String>,
+        has_more: bool,
+        append: bool,
+    },
+    Failed {
+        generation: u64,
+        direction: Option<PageRequestDirection>,
+        error: UiError,
+    },
+    ColumnFailed {
+        column_index: usize,
+        column_generation: u64,
+        error: UiError,
+    },
+    PrefetchCompleted {
+        generation: u64,
+    },
+    MediaResolved {
+        generation: u64,
+        row_id: String,
+    },
+    PreviewCompleted {
+        generation: u64,
+        row_count: usize,
+    },
+}
+
+/// Business facts emitted by `ViewSession`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ViewFact {
+    PagesEvicted {
+        session_id: ViewSessionId,
+        evicted_row_ids: Vec<String>,
+    },
+    SearchExitedRestored {
+        session_id: ViewSessionId,
+        restored_selection: Option<String>,
+    },
+    ActionRequested {
+        session_id: ViewSessionId,
+        command_id: String,
+        action_key: String,
+        row_id: Option<String>,
+    },
+    OpenMediaRequested {
+        session_id: ViewSessionId,
+        generation: u64,
+        row_id: String,
+        member_index: Option<usize>,
+    },
+    Closed {
+        session_id: ViewSessionId,
+    },
+}
+
+/// Allowlisted metric categories for `ViewSession`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewMetric {
+    PageLoaded,
+    SearchCompleted,
+    LayoutSwitched,
+    ColumnDrilled,
+}
+
+/// Portable `rust-state` feature owning one independent view session instance.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewSession {
+    session_id: ViewSessionId,
+    view_id: String,
+    spec: ViewSpec,
+    query_override: Option<AppViewQuery>,
+    scope: ItemQueryScope,
+    generation: u64,
+    revision: u64,
+    read_version: Option<ItemReadVersion>,
+    phase: ViewPhase,
+    layout: ViewLayout,
+    pages: VecDeque<ResidentPage>,
+    total_rows: u64,
+    selection: Option<String>,
+    anchor: Option<ViewAnchor>,
+    visible_row_ids: Vec<String>,
+    pending_actions: Vec<String>,
+    refresh_notice: Option<RefreshNotice>,
+    search: SearchUiState,
+    column_navigator: Option<ColumnNavigator>,
+    list_column_prefs: ListColumnPreferences,
+    available_width: f64,
+    /// Replaceable slot for query change, search, initial load, refresh, and relocate.
+    primary_query_slot: Option<TaskId>,
+    /// Independent forward page slot deduped by cursor (NEVER cancels `prev_page_slot`).
+    next_page_slot: Option<(String, TaskId)>,
+    /// Independent backward page slot deduped by cursor (NEVER cancels `next_page_slot`).
+    prev_page_slot: Option<(String, TaskId)>,
+    /// Replaceable prefetch slot.
+    prefetch_slot: Option<TaskId>,
+    /// Replaceable preview slot.
+    preview_slot: Option<TaskId>,
+    closed: bool,
+}
+
+impl ViewSession {
+    pub fn new(
+        session_id: impl Into<String>,
+        view_id: impl Into<String>,
+        spec: ViewSpec,
+    ) -> Self {
+        let layout = spec.presentation.layout;
+        let column_navigator = if spec.source.kind() == ViewSourceKind::Directory
+            || layout == ViewLayout::Column
+        {
+            let root_path = match &spec.source {
+                trove_core::library::views::ViewSource::Directory { subroot, .. } => subroot.clone(),
+                _ => Vec::new(),
+            };
+            Some(ColumnNavigator::new(spec.name.clone(), root_path, None))
+        } else {
+            None
+        };
+        Self {
+            session_id: session_id.into(),
+            view_id: view_id.into(),
+            spec,
+            query_override: None,
+            scope: ItemQueryScope::All,
+            generation: 1,
+            revision: 0,
+            read_version: None,
+            phase: ViewPhase::Idle,
+            layout,
+            pages: VecDeque::new(),
+            total_rows: 0,
+            selection: None,
+            anchor: None,
+            visible_row_ids: Vec::new(),
+            pending_actions: Vec::new(),
+            refresh_notice: None,
+            search: SearchUiState::default(),
+            column_navigator,
+            list_column_prefs: ListColumnPreferences::default(),
+            available_width: 1000.0,
+            primary_query_slot: None,
+            next_page_slot: None,
+            prev_page_slot: None,
+            prefetch_slot: None,
+            preview_slot: None,
+            closed: false,
+        }
+    }
+
+    pub fn session_id(&self) -> &str {
+        &self.session_id
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.generation
+    }
+
+    pub fn spec(&self) -> &ViewSpec {
+        &self.spec
+    }
+
+    pub fn list_column_preferences(&self) -> &ListColumnPreferences {
+        &self.list_column_prefs
+    }
+
+    pub fn with_list_column_preferences(mut self, prefs: ListColumnPreferences) -> Self {
+        self.list_column_prefs = prefs;
+        self
+    }
+
+    pub fn with_scope(mut self, scope: ItemQueryScope) -> Self {
+        self.scope = scope;
+        self
+    }
+
+    pub fn effective_spec(&self) -> ViewSpec {
+        let mut spec = self.spec.clone();
+        if let Some(override_q) = &self.query_override {
+            spec.query = override_q.clone();
+        }
+        spec
+    }
+
+    fn cancel_page_slots(&mut self, cx: &mut Context<ViewWork, ViewFact>) {
+        if let Some((_, id)) = self.next_page_slot.take() {
+            cx.cancel(id);
+        }
+        if let Some((_, id)) = self.prev_page_slot.take() {
+            cx.cancel(id);
+        }
+    }
+
+    fn bump_generation(&mut self) -> u64 {
+        self.generation = self.generation.saturating_add(1);
+        self.revision = self.revision.saturating_add(1);
+        self.generation
+    }
+
+    fn find_row(&self, row_id: &str) -> Option<&ViewRow> {
+        for page in &self.pages {
+            if let Some(row) = page.rows.iter().find(|r| r.row_id == row_id) {
+                return Some(row);
+            }
+        }
+        None
+    }
+
+    fn stitched_sections_and_rows(&self) -> (Vec<SectionSnapshot>, Vec<ViewRow>) {
+        let mut sections = Vec::new();
+        let mut rows = Vec::new();
+        let mut last_section_paths: BTreeMap<usize, Vec<String>> = BTreeMap::new();
+        for (page_idx, page) in self.pages.iter().enumerate() {
+            for sec in &page.sections {
+                // Stitch adjacent pages cleanly without duplicating a continuing section header!
+                let duplicate_continuation = page_idx > 0
+                    && sec.continued_from_previous
+                    && last_section_paths
+                        .get(&sec.level)
+                        .is_some_and(|prev| *prev == sec.path);
+                if !duplicate_continuation {
+                    sections.push(sec.clone());
+                }
+                last_section_paths.insert(sec.level, sec.path.clone());
+            }
+            rows.extend(page.rows.iter().cloned());
+        }
+        (sections, rows)
+    }
+
+    fn has_random_order(&self) -> bool {
+        let spec = self.effective_spec();
+        spec.query
+            .orders
+            .iter()
+            .any(|o| matches!(o.kind, trove_core::library::views::OrderKind::Random { .. }))
+    }
+
+    fn dispatch_primary_query(
+        &mut self,
+        direction: PageRequestDirection,
+        cx: &mut Context<ViewWork, ViewFact>,
+    ) {
+        self.cancel_page_slots(cx);
+        let generation = self.bump_generation();
+        self.phase = ViewPhase::Loading;
+        let work = ViewWork::QueryPage {
+            session_id: self.session_id.clone(),
+            generation,
+            spec: Box::new(self.effective_spec()),
+            scope: self.scope.clone(),
+            direction,
+            cursor: None,
+            expected_read_version: None,
+            limit: VIEW_PAGE_SIZE,
+        };
+        cx.run_latest(&mut self.primary_query_slot, work);
+    }
+
+    fn dispatch_search(
+        &mut self,
+        cursor: Option<String>,
+        cx: &mut Context<ViewWork, ViewFact>,
+    ) {
+        self.cancel_page_slots(cx);
+        let generation = self.bump_generation();
+        self.phase = ViewPhase::Loading;
+        let work = ViewWork::ExecuteSearch {
+            session_id: self.session_id.clone(),
+            generation,
+            text: self.search.query_text.clone(),
+            scope: self.scope.clone(),
+            cursor,
+            limit: VIEW_PAGE_SIZE,
+        };
+        cx.run_latest(&mut self.primary_query_slot, work);
+    }
+
+    fn evict_front_if_needed(&mut self, cx: &mut Context<ViewWork, ViewFact>) {
+        while self.pages.len() > MAX_RESIDENT_PAGES {
+            if let Some(evicted) = self.pages.pop_front() {
+                if let Some(first) = self.pages.front_mut() {
+                    first.has_previous = true;
+                }
+                let evicted_row_ids = evicted.rows.into_iter().map(|r| r.row_id).collect();
+                cx.fact(ViewFact::PagesEvicted {
+                    session_id: self.session_id.clone(),
+                    evicted_row_ids,
+                });
+            }
+        }
+    }
+
+    fn evict_back_if_needed(&mut self, cx: &mut Context<ViewWork, ViewFact>) {
+        while self.pages.len() > MAX_RESIDENT_PAGES {
+            if let Some(evicted) = self.pages.pop_back() {
+                if let Some(last) = self.pages.back_mut() {
+                    last.has_more = true;
+                }
+                let evicted_row_ids = evicted.rows.into_iter().map(|r| r.row_id).collect();
+                cx.fact(ViewFact::PagesEvicted {
+                    session_id: self.session_id.clone(),
+                    evicted_row_ids,
+                });
+            }
+        }
+    }
+}
+
+impl Feature for ViewSession {
+    const SCHEMA: &'static str = "trove.ui.view_session/v1";
+
+    type Intent = ViewIntent;
+    type Reply = ViewReply;
+    type Work = ViewWork;
+    type Fact = ViewFact;
+    type View = ViewSnapshot;
+    type Metric = ViewMetric;
+
+    fn view(&self) -> Self::View {
+        let (sections, rows) = self.stitched_sections_and_rows();
+        let has_previous = self.pages.front().is_some_and(|p| p.has_previous);
+        let has_next = self.pages.back().is_some_and(|p| p.has_more);
+        let effective_source = if self.search.is_active {
+            ViewSourceKind::Search
+        } else {
+            self.spec.source.kind()
+        };
+        ViewSnapshot {
+            session_id: self.session_id.clone(),
+            view_id: self.view_id.clone(),
+            title: self.spec.name.clone(),
+            source_kind: effective_source,
+            generation: self.generation,
+            revision: self.revision,
+            read_version: self.read_version.clone(),
+            phase: self.phase.clone(),
+            capabilities: ViewCapabilities::for_source(effective_source, self.has_random_order()),
+            layout: self.layout,
+            sections,
+            rows,
+            selection: self.selection.clone(),
+            anchor: self.anchor.clone(),
+            has_previous,
+            has_next,
+            resident_page_count: self.pages.len(),
+            total_rows: self.total_rows,
+            pending_actions: self.pending_actions.clone(),
+            refresh_notice: self.refresh_notice.clone(),
+            search: self.search.clone(),
+            column_navigator: self
+                .column_navigator
+                .as_ref()
+                .map(|nav| nav.snapshot(self.available_width)),
+            list_columns: self.list_column_prefs.layout_for_width(self.available_width),
+        }
+    }
+
+    fn metrics(
+        &self,
+        input: &Input<Self::Intent, Self::Reply>,
+        _step: &rust_state::Step<Self::Work, Self::Fact>,
+    ) -> Vec<Self::Metric> {
+        match input {
+            Input::Receive {
+                reply: ViewReply::PageLoaded { .. },
+                ..
+            } => vec![ViewMetric::PageLoaded],
+            Input::Receive {
+                reply: ViewReply::SearchLoaded { .. },
+                ..
+            } => vec![ViewMetric::SearchCompleted],
+            Input::Send(ViewIntent::SetLayout { .. }) => vec![ViewMetric::LayoutSwitched],
+            Input::Send(ViewIntent::ColumnSelectEntry { .. }) => vec![ViewMetric::ColumnDrilled],
+            _ => Vec::new(),
+        }
+    }
+
+    fn reduce(
+        &mut self,
+        input: &Input<Self::Intent, Self::Reply>,
+        cx: &mut Context<Self::Work, Self::Fact>,
+    ) {
+        if self.closed {
+            return;
+        }
+        match input {
+            Input::Send(intent) => match intent {
+                ViewIntent::ChangeQuery {
+                    spec,
+                    query_override,
+                } => {
+                    self.spec = (**spec).clone();
+                    self.query_override = query_override.clone();
+                    self.refresh_notice = None;
+                    let dir = match self.anchor.clone() {
+                        Some(anchor) => PageRequestDirection::Relocate { anchor },
+                        None => PageRequestDirection::Initial,
+                    };
+                    self.dispatch_primary_query(dir, cx);
+                }
+                ViewIntent::RequestPage { direction } => match direction {
+                    PageRequestDirection::Initial | PageRequestDirection::Relocate { .. } => {
+                        if self.search.is_active {
+                            self.dispatch_search(None, cx);
+                        } else {
+                            self.dispatch_primary_query(direction.clone(), cx);
+                        }
+                    }
+                    PageRequestDirection::Next => {
+                        let Some(cursor) = self
+                            .pages
+                            .back()
+                            .filter(|p| p.has_more)
+                            .and_then(|p| p.next_cursor.clone())
+                        else {
+                            return;
+                        };
+                        // Dedup identical `(Next, cursor)` and NEVER cancel `prev_page_slot`!
+                        if self
+                            .next_page_slot
+                            .as_ref()
+                            .is_some_and(|(existing, _)| *existing == cursor)
+                        {
+                            return;
+                        }
+                        if let Some((_, old_next)) = self.next_page_slot.take() {
+                            cx.cancel(old_next);
+                        }
+                        let work = if self.search.is_active {
+                            ViewWork::ExecuteSearch {
+                                session_id: self.session_id.clone(),
+                                generation: self.generation,
+                                text: self.search.query_text.clone(),
+                                scope: self.scope.clone(),
+                                cursor: Some(cursor.clone()),
+                                limit: VIEW_PAGE_SIZE,
+                            }
+                        } else {
+                            ViewWork::QueryPage {
+                                session_id: self.session_id.clone(),
+                                generation: self.generation,
+                                spec: Box::new(self.effective_spec()),
+                                scope: self.scope.clone(),
+                                direction: PageRequestDirection::Next,
+                                cursor: Some(cursor.clone()),
+                                expected_read_version: self.read_version.clone(),
+                                limit: VIEW_PAGE_SIZE,
+                            }
+                        };
+                        let id = cx.run(work);
+                        self.next_page_slot = Some((cursor, id));
+                    }
+                    PageRequestDirection::Prev => {
+                        let Some(cursor) = self
+                            .pages
+                            .front()
+                            .filter(|p| p.has_previous)
+                            .and_then(|p| p.prev_cursor.clone())
+                        else {
+                            return;
+                        };
+                        // Dedup identical `(Prev, cursor)` and NEVER cancel `next_page_slot`!
+                        if self
+                            .prev_page_slot
+                            .as_ref()
+                            .is_some_and(|(existing, _)| *existing == cursor)
+                        {
+                            return;
+                        }
+                        if let Some((_, old_prev)) = self.prev_page_slot.take() {
+                            cx.cancel(old_prev);
+                        }
+                        let work = ViewWork::QueryPage {
+                            session_id: self.session_id.clone(),
+                            generation: self.generation,
+                            spec: Box::new(self.effective_spec()),
+                            scope: self.scope.clone(),
+                            direction: PageRequestDirection::Prev,
+                            cursor: Some(cursor.clone()),
+                            expected_read_version: self.read_version.clone(),
+                            limit: VIEW_PAGE_SIZE,
+                        };
+                        let id = cx.run(work);
+                        self.prev_page_slot = Some((cursor, id));
+                    }
+                },
+                ViewIntent::Select { row_id } => {
+                    self.selection = row_id.clone();
+                    if let Some(id) = row_id
+                        && let Some(row) = self.find_row(id)
+                    {
+                        self.anchor = Some(ViewAnchor {
+                            row_id: row.row_id.clone(),
+                            last_known_keys: (!row.sort_keys.is_empty())
+                                .then(|| row.sort_keys.clone()),
+                        });
+                    }
+                    self.revision = self.revision.saturating_add(1);
+                }
+                ViewIntent::SetVisible {
+                    first_visible_row_id,
+                    visible_row_ids,
+                } => {
+                    self.visible_row_ids = visible_row_ids.clone();
+                    if let Some(first_id) = first_visible_row_id
+                        && let Some(row) = self.find_row(first_id)
+                    {
+                        self.anchor = Some(ViewAnchor {
+                            row_id: row.row_id.clone(),
+                            last_known_keys: (!row.sort_keys.is_empty())
+                                .then(|| row.sort_keys.clone()),
+                        });
+                    }
+                    if !visible_row_ids.is_empty() {
+                        cx.run_latest(
+                            &mut self.prefetch_slot,
+                            ViewWork::PrefetchWindow {
+                                session_id: self.session_id.clone(),
+                                generation: self.generation,
+                                row_ids: visible_row_ids.clone(),
+                            },
+                        );
+                    } else {
+                        cx.cancel_slot(&mut self.prefetch_slot);
+                    }
+                }
+                ViewIntent::OpenMedia {
+                    row_id,
+                    member_index,
+                } => {
+                    cx.run(ViewWork::ResolveOpenMedia {
+                        session_id: self.session_id.clone(),
+                        generation: self.generation,
+                        row_id: row_id.clone(),
+                        member_index: *member_index,
+                        read_version: self.read_version.clone(),
+                    });
+                    cx.fact(ViewFact::OpenMediaRequested {
+                        session_id: self.session_id.clone(),
+                        generation: self.generation,
+                        row_id: row_id.clone(),
+                        member_index: *member_index,
+                    });
+                }
+                ViewIntent::SetLayout { layout } => {
+                    // Preserves scope, groups, orders, selection, anchor, and directory path (A07)!
+                    let supported =
+                        ViewCapabilities::for_source(self.spec.source.kind(), self.has_random_order())
+                            .supported_layouts;
+                    if !supported.contains(layout) {
+                        return;
+                    }
+                    self.layout = *layout;
+                    if *layout == ViewLayout::Column {
+                        let root_rows = self.stitched_sections_and_rows().1;
+                        if self.column_navigator.is_none() {
+                            let root_path = match &self.spec.source {
+                                trove_core::library::views::ViewSource::Directory {
+                                    subroot,
+                                    ..
+                                } => subroot.clone(),
+                                _ => Vec::new(),
+                            };
+                            let mut nav = ColumnNavigator::new(self.spec.name.clone(), root_path, None);
+                            if !root_rows.is_empty()
+                                && let Some(root) = nav.columns.first_mut()
+                            {
+                                root.rows = root_rows;
+                            }
+                            self.column_navigator = Some(nav);
+                        } else if let Some(nav) = &mut self.column_navigator
+                            && nav.columns.len() == 1
+                            && nav.columns[0].rows.is_empty()
+                            && !root_rows.is_empty()
+                        {
+                            nav.columns[0].rows = root_rows;
+                        }
+                    }
+                    self.revision = self.revision.saturating_add(1);
+                }
+                ViewIntent::EnterSearch => {
+                    if !self.search.is_active && self.search.restore_context.is_none() {
+                        let path = self
+                            .column_navigator
+                            .as_ref()
+                            .map(ColumnNavigator::current_path)
+                            .unwrap_or_default();
+                        self.search.restore_context = Some(SearchRestoreContext {
+                            path,
+                            query_override: self.query_override.clone(),
+                            selection: self.selection.clone(),
+                            anchor: self.anchor.clone(),
+                            layout: self.layout,
+                        });
+                    }
+                    self.search.input_expanded = true;
+                    self.revision = self.revision.saturating_add(1);
+                }
+                ViewIntent::UpdateSearchText { text } => {
+                    if self.search.restore_context.is_none() {
+                        let path = self
+                            .column_navigator
+                            .as_ref()
+                            .map(ColumnNavigator::current_path)
+                            .unwrap_or_default();
+                        self.search.restore_context = Some(SearchRestoreContext {
+                            path,
+                            query_override: self.query_override.clone(),
+                            selection: self.selection.clone(),
+                            anchor: self.anchor.clone(),
+                            layout: self.layout,
+                        });
+                    }
+                    self.search.is_active = true;
+                    self.search.input_expanded = true;
+                    self.search.query_text = text.clone();
+                    if text.trim().is_empty() {
+                        cx.cancel_slot(&mut self.primary_query_slot);
+                        self.cancel_page_slots(cx);
+                        self.pages.clear();
+                        self.total_rows = 0;
+                        self.phase = ViewPhase::Idle;
+                        self.bump_generation();
+                    } else {
+                        self.dispatch_search(None, cx);
+                    }
+                }
+                ViewIntent::SubmitSearch => {
+                    if !self.search.query_text.trim().is_empty() {
+                        self.search.is_active = true;
+                        self.dispatch_search(None, cx);
+                    }
+                }
+                ViewIntent::CollapseSearchInput => {
+                    // Blur hides the input field while keeping active query, results, selection, and anchor (B08)!
+                    self.search.input_expanded = false;
+                    self.revision = self.revision.saturating_add(1);
+                }
+                ViewIntent::ExitSearch => {
+                    cx.cancel_slot(&mut self.primary_query_slot);
+                    self.cancel_page_slots(cx);
+                    self.search.is_active = false;
+                    self.search.input_expanded = false;
+                    self.search.query_text.clear();
+                    self.search.readiness = SearchReadinessPhase::Ready;
+                    let restored = self.search.restore_context.take();
+                    if let Some(ctx) = restored {
+                        self.query_override = ctx.query_override;
+                        self.selection = ctx.selection.clone();
+                        self.anchor = ctx.anchor.clone();
+                        self.layout = ctx.layout;
+                        let dir = match ctx.anchor {
+                            Some(anchor) => PageRequestDirection::Relocate { anchor },
+                            None => PageRequestDirection::Initial,
+                        };
+                        self.dispatch_primary_query(dir, cx);
+                        cx.fact(ViewFact::SearchExitedRestored {
+                            session_id: self.session_id.clone(),
+                            restored_selection: ctx.selection,
+                        });
+                    } else {
+                        self.dispatch_primary_query(PageRequestDirection::Initial, cx);
+                        cx.fact(ViewFact::SearchExitedRestored {
+                            session_id: self.session_id.clone(),
+                            restored_selection: self.selection.clone(),
+                        });
+                    }
+                }
+                ViewIntent::ColumnSelectEntry {
+                    column_index,
+                    row_id,
+                } => {
+                    let next_gen = self.bump_generation();
+                    let Some(nav) = &mut self.column_navigator else {
+                        return;
+                    };
+                    let outcome = nav.select_entry(*column_index, row_id, next_gen);
+                    for task_id in outcome.cancelled_tasks {
+                        cx.cancel(task_id);
+                    }
+                    if let Some(opened) = outcome.opened_column {
+                        let new_idx = opened.column_index;
+                        let task = cx.run(ViewWork::LoadColumnPage {
+                            session_id: self.session_id.clone(),
+                            column_index: new_idx,
+                            column_generation: next_gen,
+                            path: opened.path,
+                            directory_key: opened.directory_key,
+                            cursor: None,
+                            limit: VIEW_PAGE_SIZE,
+                        });
+                        if let Some(col) = nav.columns.get_mut(new_idx) {
+                            col.pending_task = Some(task);
+                        }
+                    }
+                }
+                ViewIntent::ColumnBack => {
+                    let Some(nav) = &mut self.column_navigator else {
+                        return;
+                    };
+                    let (cancelled, parent_anchor) = nav.go_back();
+                    if let Some(task_id) = cancelled {
+                        cx.cancel(task_id);
+                    }
+                    if let Some(anchor) = parent_anchor {
+                        self.selection = Some(anchor.row_id.clone());
+                        self.anchor = Some(anchor);
+                    }
+                    self.revision = self.revision.saturating_add(1);
+                }
+                ViewIntent::ColumnRequestPage { column_index } => {
+                    let Some(nav) = &mut self.column_navigator else {
+                        return;
+                    };
+                    let Some(col) = nav.columns.get_mut(*column_index) else {
+                        return;
+                    };
+                    if !col.has_more || col.pending_task.is_some() {
+                        return;
+                    }
+                    col.loading = true;
+                    let task = cx.run(ViewWork::LoadColumnPage {
+                        session_id: self.session_id.clone(),
+                        column_index: *column_index,
+                        column_generation: col.generation,
+                        path: col.path.clone(),
+                        directory_key: col.directory_key.clone(),
+                        cursor: col.cursor.clone(),
+                        limit: VIEW_PAGE_SIZE,
+                    });
+                    col.pending_task = Some(task);
+                }
+                ViewIntent::SetAvailableWidth { width } => {
+                    if width.is_finite() && *width > 0.0 {
+                        // NEVER mutates `self.list_column_prefs` (A08)!
+                        self.available_width = *width;
+                        self.revision = self.revision.saturating_add(1);
+                    }
+                }
+                ViewIntent::ReorderListColumn {
+                    from_index,
+                    to_index,
+                } => {
+                    let len = self.list_column_prefs.columns.len();
+                    if *from_index < len && *to_index < len && from_index != to_index {
+                        let col = self.list_column_prefs.columns.remove(*from_index);
+                        self.list_column_prefs.columns.insert(*to_index, col);
+                        self.revision = self.revision.saturating_add(1);
+                    }
+                }
+                ViewIntent::ResizeListColumn { field_key, width } => {
+                    if width.is_finite()
+                        && let Some(col) = self
+                            .list_column_prefs
+                            .columns
+                            .iter_mut()
+                            .find(|c| c.field_key == *field_key)
+                    {
+                        col.width = width.max(col.min_width);
+                        self.revision = self.revision.saturating_add(1);
+                    }
+                }
+                ViewIntent::ExternalChangeObserved { new_version } => {
+                    if self.read_version.as_ref() != Some(new_version) {
+                        self.refresh_notice = Some(RefreshNotice::NewItemsAvailable {
+                            version: new_version.clone(),
+                        });
+                        self.revision = self.revision.saturating_add(1);
+                    }
+                }
+                ViewIntent::TargetedWorkInvalidated {
+                    work_id,
+                    new_rating100,
+                    removed_from_filter,
+                } => {
+                    // Only touch rows matching `work_id`, preserving anchor and unrelated rows (A06, F02)!
+                    let mut touched = false;
+                    for page in &mut self.pages {
+                        for row in &mut page.rows {
+                            if row.work_id.as_deref() == Some(work_id.as_str()) {
+                                touched = true;
+                                for field in &mut row.fields {
+                                    if field.key == "work.rating100"
+                                        || field.key == "dir.rating100"
+                                        || field.key == "search.rating100"
+                                    {
+                                        field.value = match new_rating100 {
+                                            Some(v) => FieldDisplayValue::Rating100 { value: *v },
+                                            None => FieldDisplayValue::Empty,
+                                        };
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if *removed_from_filter && touched {
+                        self.refresh_notice = Some(RefreshNotice::CursorInvalidated);
+                    }
+                    if touched {
+                        self.revision = self.revision.saturating_add(1);
+                    }
+                }
+                ViewIntent::ApplyRefresh => {
+                    self.refresh_notice = None;
+                    let dir = match self.anchor.clone() {
+                        Some(anchor) => PageRequestDirection::Relocate { anchor },
+                        None => PageRequestDirection::Initial,
+                    };
+                    if self.search.is_active {
+                        self.dispatch_search(None, cx);
+                    } else {
+                        self.dispatch_primary_query(dir, cx);
+                    }
+                }
+                ViewIntent::PreviewDefinition { draft } => {
+                    let generation = self.generation;
+                    cx.run_latest(
+                        &mut self.preview_slot,
+                        ViewWork::PreviewDefinition {
+                            session_id: self.session_id.clone(),
+                            generation,
+                            draft: draft.clone(),
+                        },
+                    );
+                }
+                ViewIntent::SaveDefinition { spec } => {
+                    self.spec = (**spec).clone();
+                    self.refresh_notice = Some(RefreshNotice::DefinitionUpdated {
+                        view_id: self.view_id.clone(),
+                    });
+                    let dir = match self.anchor.clone() {
+                        Some(anchor) => PageRequestDirection::Relocate { anchor },
+                        None => PageRequestDirection::Initial,
+                    };
+                    self.dispatch_primary_query(dir, cx);
+                }
+                ViewIntent::RunAction {
+                    action_key,
+                    row_id,
+                    command_id,
+                    ..
+                } => {
+                    if !self.pending_actions.contains(command_id) {
+                        self.pending_actions.push(command_id.clone());
+                    }
+                    self.revision = self.revision.saturating_add(1);
+                    cx.fact(ViewFact::ActionRequested {
+                        session_id: self.session_id.clone(),
+                        command_id: command_id.clone(),
+                        action_key: action_key.clone(),
+                        row_id: row_id.clone(),
+                    });
+                }
+                ViewIntent::ActionSettled { command_id } => {
+                    self.pending_actions.retain(|id| id != command_id);
+                    self.revision = self.revision.saturating_add(1);
+                }
+                ViewIntent::Reconcile => {
+                    let dir = match self.anchor.clone() {
+                        Some(anchor) => PageRequestDirection::Relocate { anchor },
+                        None => PageRequestDirection::Initial,
+                    };
+                    if self.search.is_active {
+                        self.dispatch_search(None, cx);
+                    } else {
+                        self.dispatch_primary_query(dir, cx);
+                    }
+                }
+                ViewIntent::Close => {
+                    self.closed = true;
+                    self.phase = ViewPhase::Closed;
+                    cx.cancel_slot(&mut self.primary_query_slot);
+                    self.cancel_page_slots(cx);
+                    cx.cancel_slot(&mut self.prefetch_slot);
+                    cx.cancel_slot(&mut self.preview_slot);
+                    if let Some(nav) = &mut self.column_navigator {
+                        for col in &mut nav.columns {
+                            if let Some(task) = col.pending_task.take() {
+                                cx.cancel(task);
+                            }
+                        }
+                    }
+                    self.pages.clear();
+                    cx.fact(ViewFact::Closed {
+                        session_id: self.session_id.clone(),
+                    });
+                }
+            },
+            Input::Receive { id, reply } => match reply {
+                ViewReply::PageLoaded {
+                    generation,
+                    direction,
+                    read_version,
+                    page,
+                    total_rows,
+                    anchor_row_id,
+                } => {
+                    if self.primary_query_slot == Some(*id) {
+                        self.primary_query_slot = None;
+                    }
+                    if self.next_page_slot.as_ref().is_some_and(|(_, tid)| tid == id) {
+                        self.next_page_slot = None;
+                    }
+                    if self.prev_page_slot.as_ref().is_some_and(|(_, tid)| tid == id) {
+                        self.prev_page_slot = None;
+                    }
+                    if *generation != self.generation {
+                        return;
+                    }
+                    self.read_version = Some(read_version.clone());
+                    self.total_rows = *total_rows;
+                    self.refresh_notice = None;
+                    match direction {
+                        PageRequestDirection::Initial | PageRequestDirection::Relocate { .. } => {
+                            self.pages.clear();
+                            if !page.rows.is_empty() {
+                                self.pages.push_back(page.clone());
+                            }
+                            if let Some(nav) = &mut self.column_navigator
+                                && nav.columns.len() == 1
+                            {
+                                nav.columns[0].rows = page.rows.clone();
+                                nav.columns[0].cursor = page.next_cursor.clone();
+                                nav.columns[0].has_more = page.has_more;
+                                nav.columns[0].loading = false;
+                            }
+                            if let Some(anc_id) = anchor_row_id
+                                && let Some(row) = self.find_row(anc_id)
+                            {
+                                self.anchor = Some(ViewAnchor {
+                                    row_id: row.row_id.clone(),
+                                    last_known_keys: (!row.sort_keys.is_empty())
+                                        .then(|| row.sort_keys.clone()),
+                                });
+                            }
+                        }
+                        PageRequestDirection::Next => {
+                            self.pages.push_back(page.clone());
+                            self.evict_front_if_needed(cx);
+                        }
+                        PageRequestDirection::Prev => {
+                            self.pages.push_front(page.clone());
+                            self.evict_back_if_needed(cx);
+                        }
+                    }
+                    self.phase = if self.pages.iter().all(|p| p.rows.is_empty()) {
+                        ViewPhase::Empty
+                    } else {
+                        ViewPhase::Ready
+                    };
+                    self.revision = self.revision.saturating_add(1);
+                }
+                ViewReply::SearchLoaded {
+                    generation,
+                    readiness,
+                    read_version,
+                    page,
+                    total_rows,
+                } => {
+                    if self.primary_query_slot == Some(*id) {
+                        self.primary_query_slot = None;
+                    }
+                    if self.next_page_slot.as_ref().is_some_and(|(_, tid)| tid == id) {
+                        self.next_page_slot = None;
+                    }
+                    // Strictly drop late replies from older search generations!
+                    if *generation != self.generation || !self.search.is_active {
+                        return;
+                    }
+                    self.search.readiness = *readiness;
+                    if let Some(rv) = read_version {
+                        self.read_version = Some(rv.clone());
+                    }
+                    self.total_rows = *total_rows;
+                    if page.has_previous {
+                        self.pages.push_back(page.clone());
+                        self.evict_front_if_needed(cx);
+                    } else {
+                        self.pages.clear();
+                        if !page.rows.is_empty() {
+                            self.pages.push_back(page.clone());
+                        }
+                    }
+                    let has_rows = self.pages.iter().any(|p| !p.rows.is_empty());
+                    // Distinguish IndexPreparing / IndexCatchingUp from genuine zero hits (A04)!
+                    self.phase = match (readiness, has_rows) {
+                        (SearchReadinessPhase::Preparing, false) => ViewPhase::IndexPreparing,
+                        (SearchReadinessPhase::CatchingUp, false) => ViewPhase::IndexCatchingUp,
+                        (SearchReadinessPhase::Ready, false) => ViewPhase::Empty,
+                        (_, true) => ViewPhase::Ready,
+                    };
+                    self.revision = self.revision.saturating_add(1);
+                }
+                ViewReply::ColumnPageLoaded {
+                    column_index,
+                    column_generation,
+                    rows,
+                    next_cursor,
+                    has_more,
+                    append,
+                } => {
+                    if let Some(nav) = &mut self.column_navigator
+                        && let Some(col) = nav.columns.get_mut(*column_index)
+                    {
+                        if col.pending_task == Some(*id) {
+                            col.pending_task = None;
+                        }
+                        if col.generation != *column_generation {
+                            return;
+                        }
+                        col.loading = false;
+                        if *append {
+                            col.rows.extend(rows.iter().cloned());
+                        } else {
+                            col.rows = rows.clone();
+                        }
+                        col.cursor = next_cursor.clone();
+                        col.has_more = *has_more;
+                        self.revision = self.revision.saturating_add(1);
+                    }
+                }
+                ViewReply::Failed {
+                    generation,
+                    direction: _,
+                    error,
+                } => {
+                    if self.primary_query_slot == Some(*id) {
+                        self.primary_query_slot = None;
+                    }
+                    if self.next_page_slot.as_ref().is_some_and(|(_, tid)| tid == id) {
+                        self.next_page_slot = None;
+                    }
+                    if self.prev_page_slot.as_ref().is_some_and(|(_, tid)| tid == id) {
+                        self.prev_page_slot = None;
+                    }
+                    if *generation != self.generation {
+                        return;
+                    }
+                    self.phase = match error.code {
+                        crate::error::UiErrorCode::PermissionDenied
+                        | crate::error::UiErrorCode::Unauthenticated => ViewPhase::PermissionDenied,
+                        crate::error::UiErrorCode::Unavailable => ViewPhase::Disconnected,
+                        crate::error::UiErrorCode::VersionChanged
+                        | crate::error::UiErrorCode::Conflict => {
+                            self.refresh_notice = Some(RefreshNotice::CursorInvalidated);
+                            ViewPhase::Stale
+                        }
+                        _ => ViewPhase::Error {
+                            error: error.clone(),
+                        },
+                    };
+                    self.revision = self.revision.saturating_add(1);
+                }
+                ViewReply::ColumnFailed {
+                    column_index,
+                    column_generation,
+                    error,
+                } => {
+                    if let Some(nav) = &mut self.column_navigator
+                        && let Some(col) = nav.columns.get_mut(*column_index)
+                        && col.generation == *column_generation
+                    {
+                        if col.pending_task == Some(*id) {
+                            col.pending_task = None;
+                        }
+                        col.loading = false;
+                        self.phase = ViewPhase::Error {
+                            error: error.clone(),
+                        };
+                        self.revision = self.revision.saturating_add(1);
+                    }
+                }
+                ViewReply::PrefetchCompleted { .. } => {
+                    if self.prefetch_slot == Some(*id) {
+                        self.prefetch_slot = None;
+                    }
+                }
+                ViewReply::MediaResolved { .. } => {}
+                ViewReply::PreviewCompleted { .. } => {
+                    if self.preview_slot == Some(*id) {
+                        self.preview_slot = None;
+                    }
+                }
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod test_store_tests {
+    use super::*;
+    use rust_state::TestStore;
+    use trove_core::library::views::presets::app_builtin_views;
+
+    #[test]
+    fn test_store_exhaustive_search_run_latest_and_late_drop() {
+        let spec = app_builtin_views()
+            .into_iter()
+            .find(|p| p.id == "recent_imports")
+            .unwrap()
+            .spec;
+        let initial = ViewSession::new("ts-search", "recent_imports", spec.clone());
+        let initial_view = initial.view();
+        let mut s = TestStore::new(initial, initial_view);
+
+        s.send(ViewIntent::EnterSearch, |e| {
+            e.state.search.input_expanded = true;
+            e.state.search.restore_context = Some(SearchRestoreContext {
+                path: Vec::new(),
+                query_override: None,
+                selection: None,
+                anchor: None,
+                layout: spec.presentation.layout,
+            });
+            e.state.revision = 1;
+            *e.view = e.state.view();
+        });
+
+        let t1 = s.send(ViewIntent::UpdateSearchText { text: "a".into() }, |e| {
+            e.state.search.is_active = true;
+            e.state.search.input_expanded = true;
+            e.state.search.query_text = "a".into();
+            e.state.generation = 2;
+            e.state.revision = 2;
+            e.state.phase = ViewPhase::Loading;
+            let id = e.run_latest(
+                |st| &mut st.primary_query_slot,
+                ViewWork::ExecuteSearch {
+                    session_id: "ts-search".into(),
+                    generation: 2,
+                    text: "a".into(),
+                    scope: ItemQueryScope::All,
+                    cursor: None,
+                    limit: VIEW_PAGE_SIZE,
+                },
+            );
+            *e.view = e.state.view();
+            id
+        });
+
+        let _t2 = s.send(ViewIntent::UpdateSearchText { text: "ab".into() }, |e| {
+            e.state.search.query_text = "ab".into();
+            e.state.generation = 3;
+            e.state.revision = 3;
+            e.state.phase = ViewPhase::Loading;
+            let id = e.run_latest(
+                |st| &mut st.primary_query_slot,
+                ViewWork::ExecuteSearch {
+                    session_id: "ts-search".into(),
+                    generation: 3,
+                    text: "ab".into(),
+                    scope: ItemQueryScope::All,
+                    cursor: None,
+                    limit: VIEW_PAGE_SIZE,
+                },
+            );
+            *e.view = e.state.view();
+            id
+        });
+
+        s.late(
+            t1,
+            ViewReply::SearchLoaded {
+                generation: 2,
+                readiness: SearchReadinessPhase::Ready,
+                read_version: None,
+                page: ResidentPage {
+                    sections: Vec::new(),
+                    rows: Vec::new(),
+                    next_cursor: None,
+                    prev_cursor: None,
+                    has_more: false,
+                    has_previous: false,
+                },
+                total_rows: 0,
+            },
+        );
+
+        s.finish();
+    }
+}

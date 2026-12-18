@@ -1,0 +1,2967 @@
+//! Deterministic `rust-state` state-machine tests for `trove-ui`.
+//!
+//! Portable across both native targets and `wasm32-unknown-unknown` (no sleeps,
+//! no mock call-count assertions, no filesystem dependencies).
+
+use rust_state::{Admission, Effect, Feature, Input, Store};
+use serde_json::json;
+use std::collections::{BTreeMap, BTreeSet};
+use trove_core::library::{
+    ItemReadVersion, ItemVersion,
+    catalog::{
+        ExternalId, SubscriptionConfig, SubscriptionDraft, SubscriptionFilters, SubscriptionKind,
+        SubscriptionRoute, projection::RatingPatch,
+    },
+    views::{
+        ActionScope, CursorSortKey, EntryIdentity, FieldFormat, MountDiffPreview, OrderDirection,
+        OrderKind, ScopedOrder, SidebarPinState, ViewLayout, ViewMountSpec, ViewRecord, ViewSource,
+        ViewSpec, presets::app_builtin_views, validate_view_spec,
+    },
+};
+use trove_ui::{
+    action_center::*,
+    connection::*,
+    error::{MediaItemKind, PaneId, UiError},
+    inspector::*,
+    management_ops::*,
+    media_stage::*,
+    thumbnails::*,
+    view_editor::*,
+    view_session::*,
+    workspace::*,
+};
+use weft_core::items::ItemPeerVersion;
+
+fn ver(counter: u32) -> ItemVersion {
+    vec![ItemPeerVersion {
+        peer_id: 1,
+        counter,
+    }]
+}
+
+fn read_ver(change_head: u64) -> ItemReadVersion {
+    ItemReadVersion {
+        epoch: "epoch-1".into(),
+        change_head,
+    }
+}
+
+fn preset_spec(id: &str) -> ViewSpec {
+    app_builtin_views()
+        .into_iter()
+        .find(|p| p.id == id)
+        .map(|p| p.spec)
+        .expect("builtin preset must exist")
+}
+
+fn sample_row(id: &str, work_id: Option<&str>, rating100: Option<i64>, is_dir: bool) -> ViewRow {
+    let mut fields = Vec::new();
+    if let Some(r) = rating100 {
+        fields.push(RowFieldValue {
+            key: "work.rating100".into(),
+            format: FieldFormat::Rating,
+            value: FieldDisplayValue::Rating100 { value: r },
+        });
+    }
+    ViewRow {
+        row_id: id.into(),
+        item_id: Some(id.into()),
+        work_id: work_id.map(str::to_owned),
+        binding: Some(RowBinding {
+            artifact_id: work_id.map(|w| format!("art-{w}")),
+            binding_id: work_id.map(|w| format!("bind-{w}")),
+            file_id: (!is_dir).then(|| format!("file-{id}")),
+            expected_hash: (!is_dir).then(|| format!("hash-{id}")),
+            expected_size: (!is_dir).then_some(4096),
+            entry_identity: work_id.map(|w| EntryIdentity::Representation {
+                work: w.into(),
+                artifact: format!("art-{w}"),
+                binding: format!("bind-{w}"),
+                file: format!("file-{id}"),
+                alias: None,
+            }),
+            directory_key: None,
+            alias_occurrence: None,
+            is_directory: is_dir,
+        }),
+        group_path: Vec::new(),
+        sort_keys: vec![CursorSortKey::text(OrderDirection::Asc, Some(id.into()))],
+        title: format!("Title {id}"),
+        subtitle: Some(format!("Sub {id}")),
+        fields,
+        badges: Vec::new(),
+        media_ref: if is_dir {
+            None
+        } else {
+            Some(MediaRef {
+                file_id: format!("file-{id}"),
+                expected_hash: format!("hash-{id}"),
+                expected_size: 4096,
+                media_type: "video/mp4".into(),
+                media_kind: MediaItemKind::Video,
+                width: Some(1920),
+                height: Some(1080),
+                duration_ms: Some(12_000),
+            })
+        },
+        available_actions: vec![AvailableAction {
+            key: "work.rate".into(),
+            scope: ActionScope::Row,
+            enabled: work_id.is_some(),
+            disabled_reason: None,
+            input: Some("stars".into()),
+        }],
+    }
+}
+
+fn sample_page(
+    rows: Vec<ViewRow>,
+    next_cursor: Option<&str>,
+    prev_cursor: Option<&str>,
+) -> ResidentPage {
+    ResidentPage {
+        sections: Vec::new(),
+        rows,
+        prev_cursor: prev_cursor.map(str::to_owned),
+        next_cursor: next_cursor.map(str::to_owned),
+        has_previous: prev_cursor.is_some(),
+        has_more: next_cursor.is_some(),
+    }
+}
+
+fn sample_media_target(file_id: &str, work_id: Option<&str>, kind: MediaItemKind) -> MediaOpenTarget {
+    MediaOpenTarget {
+        session_id: "sess-1".into(),
+        query_generation: 1,
+        row_id: work_id.unwrap_or(file_id).into(),
+        title: format!("Media {file_id}"),
+        work_id: work_id.map(str::to_owned),
+        artifact_id: work_id.map(|w| format!("art-{w}")),
+        binding_id: work_id.map(|w| format!("bind-{w}")),
+        file_id: file_id.into(),
+        expected_hash: format!("hash-{file_id}"),
+        expected_size: 8192,
+        alias_occurrence: None,
+        media_kind: kind,
+    }
+}
+
+fn sample_media_binding(row_id: &str, file_id: &str, title: &str, kind: MediaItemKind) -> MediaPaneBinding {
+    MediaPaneBinding {
+        title: title.into(),
+        row_id: row_id.into(),
+        work_id: Some(row_id.into()),
+        artifact_id: None,
+        binding_id: None,
+        file_id: file_id.into(),
+        expected_hash: format!("hash-{file_id}"),
+        expected_size: 8192,
+        alias_occurrence: None,
+        media_kind: kind,
+    }
+}
+
+fn sample_subscription_draft(provider: &str, account_id: &str, target: &str) -> SubscriptionDraft {
+    SubscriptionDraft {
+        kind: SubscriptionKind::PublicIdentity,
+        title: format!("Sub {target}"),
+        external_id: ExternalId {
+            namespace: "creator".into(),
+            value: target.into(),
+        },
+        source_provider: provider.into(),
+        config: SubscriptionConfig {
+            enabled: true,
+            interval_secs: 3600,
+            filters: SubscriptionFilters::default(),
+            route_policy: SubscriptionRoute::Direct,
+            execution_node_id: "node-1".into(),
+            parent_item_id: None,
+            account_ref: Some(account_id.into()),
+            initial_window: None,
+        },
+    }
+}
+
+fn sample_provider_group(provider: &str, accounts: Vec<(&str, bool)>) -> ProviderGroupState {
+    ProviderGroupState {
+        provider_id: provider.into(),
+        label: format!("Provider {provider}"),
+        plugin_available: true,
+        authorized: true,
+        unavailable_reason: None,
+        total_subscription_count: 0,
+        supports_paid_sync: true,
+        provider_route_override: None,
+        route_ready: true,
+        route_unavailable_reason: None,
+        accounts: accounts
+            .into_iter()
+            .map(|(id, ready)| ProviderAccountOption {
+                account_id: id.into(),
+                provider: provider.into(),
+                label: format!("Account {id}"),
+                enabled: true,
+                credential_ready: ready,
+            })
+            .collect(),
+        manifest_metadata: None,
+        entries: Vec::new(),
+        next_cursor: None,
+        has_more: false,
+        loading_page: false,
+    }
+}
+
+// ============================================================================
+// 1. ConnectionSession: strict remote watermark, route invalidation, revocation
+// ============================================================================
+
+#[test]
+fn connection_watermark_invalidation_and_revocation() {
+    let mut store = Store::new(ConnectionSession::new("node-a", "ws-1"));
+
+    // Local write MUST stay LocalSaved (never RemoteConfirmed), even when remote sync configured!
+    let t1 = store.send(ConnectionIntent::RecordLocalWrite {
+        commit_id: "c-1".into(),
+        local_version: ver(1),
+        remote_sync_configured: true,
+    });
+    assert!(matches!(
+        t1.view.sync_commits["c-1"].state,
+        SyncCommitState::LocalSaved { .. }
+    ));
+
+    // Connect & verify route: network Connected MUST NOT promote c-1 to RemoteConfirmed!
+    let t2 = store.send(ConnectionIntent::Connect);
+    let verify_id = match &t2.step.effects[0] {
+        Effect::Run { id, .. } => *id,
+        other => panic!("expected VerifyRoute, got {other:?}"),
+    };
+    let t3 = store.receive(
+        verify_id,
+        ConnectionReply::RouteVerified {
+            node_id: "node-a".into(),
+            workspace_id: "ws-1".into(),
+            route_generation: 1,
+            capabilities: Capabilities {
+                local_library: true,
+                local_management: true,
+                remote_media: true,
+                remote_management: true,
+                search_ready: true,
+            },
+        },
+    );
+    assert_eq!(t3.view.phase, ConnectionPhase::Connected);
+    assert!(
+        matches!(
+            t3.view.sync_commits["c-1"].state,
+            SyncCommitState::LocalSaved { .. }
+        ),
+        "connecting network must NEVER fabricate RemoteConfirmed"
+    );
+
+    // Empty remote watermark MUST be rejected!
+    let t_bad = store.send(ConnectionIntent::ConfirmRemoteWatermark {
+        commit_ids: vec!["c-1".into()],
+        watermark: "   ".into(),
+    });
+    assert!(matches!(
+        t_bad.view.sync_commits["c-1"].state,
+        SyncCommitState::LocalSaved { .. }
+    ));
+    assert!(
+        t_bad
+            .step
+            .facts
+            .iter()
+            .any(|f| matches!(f, ConnectionFact::RemoteWatermarkRejected { .. }))
+    );
+
+    // Explicit non-empty remote confirmation watermark promotes to RemoteConfirmed!
+    let t_ok = store.send(ConnectionIntent::ConfirmRemoteWatermark {
+        commit_ids: vec!["c-1".into()],
+        watermark: "nas-wm-42".into(),
+    });
+    assert!(matches!(
+        &t_ok.view.sync_commits["c-1"].state,
+        SyncCommitState::RemoteConfirmed {
+            confirmed_watermark,
+            ..
+        } if confirmed_watermark == "nas-wm-42"
+    ));
+
+    // Register a read and track an in-flight command, then invalidate route:
+    // route_generation bumps, read is cancelled, command moves to reconciliation (NEVER dropped!).
+    let t_read = store.send(ConnectionIntent::RegisterRead {
+        read_key: "view-read-1".into(),
+    });
+    let read_tid = match &t_read.step.effects[0] {
+        Effect::Run { id, .. } => *id,
+        other => panic!("expected RunScopedRead, got {other:?}"),
+    };
+    let _ = store.send(ConnectionIntent::TrackInFlightCommand {
+        command_id: "cmd-rate-1".into(),
+    });
+
+    let t_inv = store.send(ConnectionIntent::InvalidateRoute {
+        reason: "daemon restarted".into(),
+    });
+    assert_eq!(t_inv.view.route_generation, 2);
+    assert!(
+        t_inv
+            .step
+            .effects
+            .contains(&Effect::Cancel { id: read_tid })
+    );
+    assert!(
+        t_inv
+            .view
+            .reconciling_commands
+            .contains(&"cmd-rate-1".to_owned())
+    );
+
+    // Late completion of cancelled read from old generation MUST be rejected as Stale!
+    let t_late = store.receive(
+        read_tid,
+        ConnectionReply::ScopedReadCompleted {
+            read_key: "view-read-1".into(),
+            route_generation: 1,
+        },
+    );
+    assert_eq!(t_late.step.admission, Admission::Stale);
+
+    // Authorization revocation immediately clears capabilities and sets Unauthorized!
+    let t_rev = store.send(ConnectionIntent::RevokeAuthorization {
+        reason: "token revoked".into(),
+    });
+    assert_eq!(t_rev.view.phase, ConnectionPhase::Unauthorized);
+    assert_eq!(t_rev.view.capabilities, Capabilities::default());
+    assert!(t_rev.view.sync_commits.is_empty());
+}
+
+// ============================================================================
+// 2. ViewSession: late search reply dropped (TestStore::late), readiness, Esc
+// ============================================================================
+
+#[test]
+fn view_session_late_search_reply_readiness_and_escape_restore() {
+    let spec = preset_spec("recent_imports");
+    let mut store = Store::new(ViewSession::new("sess-search", "recent_imports", spec));
+
+    let init = store.send(ViewIntent::RequestPage {
+        direction: PageRequestDirection::Initial,
+    });
+    let init_tid = match &init.step.effects[0] {
+        Effect::Run { id, .. } => *id,
+        other => panic!("expected QueryPage, got {other:?}"),
+    };
+    let _ = store.receive(
+        init_tid,
+        ViewReply::PageLoaded {
+            generation: 2,
+            direction: PageRequestDirection::Initial,
+            read_version: read_ver(1),
+            page: sample_page(
+                vec![
+                    sample_row("w-1", Some("w-1"), None, false),
+                    sample_row("w-2", Some("w-2"), Some(80), false),
+                ],
+                None,
+                None,
+            ),
+            total_rows: 2,
+            anchor_row_id: None,
+        },
+    );
+    let _ = store.send(ViewIntent::Select {
+        row_id: Some("w-2".into()),
+    });
+
+    // Enter search -> expands search input and snapshots prior selection/anchor/layout.
+    let entered = store.send(ViewIntent::EnterSearch);
+    assert!(!entered.view.search.is_active);
+    assert!(entered.view.search.input_expanded);
+
+    // Type "al" -> activates search & dispatches search generation 3.
+    let s1 = store.send(ViewIntent::UpdateSearchText { text: "al".into() });
+    assert!(s1.view.search.is_active);
+    let tid1 = match &s1.step.effects[0] {
+        Effect::Run {
+            id,
+            work: ViewWork::ExecuteSearch { generation, .. },
+        } => {
+            assert_eq!(*generation, 3);
+            *id
+        }
+        other => panic!("expected ExecuteSearch gen 3, got {other:?}"),
+    };
+
+    // Type "alpha" -> cancels tid1 and dispatches search generation 4!
+    let s2 = store.send(ViewIntent::UpdateSearchText {
+        text: "alpha".into(),
+    });
+    assert!(s2.step.effects.contains(&Effect::Cancel { id: tid1 }));
+    let tid2 = s2
+        .step
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Run {
+                id,
+                work: ViewWork::ExecuteSearch { generation: 4, .. },
+            } => Some(*id),
+            _ => None,
+        })
+        .expect("expected ExecuteSearch gen 4");
+
+    // Late reply from "al" (tid1) MUST be dropped as Stale without mutating state!
+    let late_step = store.receive(
+        tid1,
+        ViewReply::SearchLoaded {
+            generation: 3,
+            readiness: SearchReadinessPhase::Ready,
+            read_version: Some(read_ver(1)),
+            page: sample_page(
+                vec![sample_row("stale", Some("stale"), None, false)],
+                None,
+                None,
+            ),
+            total_rows: 1,
+        },
+    );
+    assert_eq!(late_step.step.admission, Admission::Stale);
+    assert!(late_step.view.rows.iter().all(|r| r.row_id != "stale"));
+
+    // Readiness distinction: Preparing with 0 rows is NOT Ready zero-hits!
+    let prep = store.receive(
+        tid2,
+        ViewReply::SearchLoaded {
+            generation: 4,
+            readiness: SearchReadinessPhase::Preparing,
+            read_version: Some(read_ver(1)),
+            page: sample_page(Vec::new(), None, None),
+            total_rows: 0,
+        },
+    );
+    assert_eq!(prep.view.phase, ViewPhase::IndexPreparing);
+    assert_eq!(prep.view.search.readiness, SearchReadinessPhase::Preparing);
+
+    // Submit again -> Ready hit list arrives.
+    let sub = store.send(ViewIntent::SubmitSearch);
+    let tid3 = match &sub.step.effects[0] {
+        Effect::Run { id, .. } => *id,
+        other => panic!("expected ExecuteSearch, got {other:?}"),
+    };
+    let ready = store.receive(
+        tid3,
+        ViewReply::SearchLoaded {
+            generation: 5,
+            readiness: SearchReadinessPhase::Ready,
+            read_version: Some(read_ver(1)),
+            page: sample_page(
+                vec![sample_row("hit-alpha", Some("w-alpha"), None, false)],
+                None,
+                None,
+            ),
+            total_rows: 1,
+        },
+    );
+    assert_eq!(ready.view.phase, ViewPhase::Ready);
+    assert_eq!(ready.view.rows.len(), 1);
+    assert_eq!(ready.view.rows[0].row_id, "hit-alpha");
+
+    // CollapseSearchInput (blur) MUST preserve active search query & results!
+    let collapsed = store.send(ViewIntent::CollapseSearchInput);
+    assert!(collapsed.view.search.is_active);
+    assert!(!collapsed.view.search.input_expanded);
+    assert_eq!(collapsed.view.search.query_text, "alpha");
+    assert_eq!(collapsed.view.rows[0].row_id, "hit-alpha");
+
+    // ExitSearch (Esc) MUST restore exact prior selection & anchor and issue Relocate query!
+    let exited = store.send(ViewIntent::ExitSearch);
+    assert!(!exited.view.search.is_active);
+    assert_eq!(exited.view.selection.as_deref(), Some("w-2"));
+    assert_eq!(
+        exited.view.anchor.as_ref().map(|a| a.row_id.as_str()),
+        Some("w-2")
+    );
+    assert!(exited.step.facts.iter().any(|f| matches!(
+        f,
+        ViewFact::SearchExitedRestored {
+            restored_selection: Some(sel),
+            ..
+        } if sel == "w-2"
+    )));
+}
+
+// ============================================================================
+// 3. ViewSession: separate PagePrev / PageNext slots & 3-page sliding window
+// ============================================================================
+
+#[test]
+fn view_session_separate_prev_next_pagination_and_three_page_window() {
+    let mut store = Store::new(ViewSession::new(
+        "sess-page",
+        "recent_imports",
+        preset_spec("recent_imports"),
+    ));
+
+    let init = store.send(ViewIntent::RequestPage {
+        direction: PageRequestDirection::Initial,
+    });
+    let init_id = match &init.step.effects[0] {
+        Effect::Run { id, .. } => *id,
+        _ => panic!("expected Run"),
+    };
+    let _ = store.receive(
+        init_id,
+        ViewReply::PageLoaded {
+            generation: 2,
+            direction: PageRequestDirection::Initial,
+            read_version: read_ver(1),
+            page: sample_page(
+                vec![sample_row("p1-r1", Some("p1-r1"), None, false)],
+                Some("cur-next-2"),
+                Some("cur-prev-0"),
+            ),
+            total_rows: 10,
+            anchor_row_id: None,
+        },
+    );
+
+    // Issue PagePrev AND PageNext concurrently -> PageNext MUST NOT cancel PagePrev!
+    let prev_step = store.send(ViewIntent::RequestPage {
+        direction: PageRequestDirection::Prev,
+    });
+    let prev_id = match &prev_step.step.effects[0] {
+        Effect::Run { id, .. } => *id,
+        _ => panic!("expected Prev Run"),
+    };
+
+    let next_step = store.send(ViewIntent::RequestPage {
+        direction: PageRequestDirection::Next,
+    });
+    assert!(
+        !next_step
+            .step
+            .effects
+            .contains(&Effect::Cancel { id: prev_id }),
+        "PageNext must NEVER cancel in-flight PagePrev!"
+    );
+    let next_id = match &next_step.step.effects[0] {
+        Effect::Run { id, .. } => *id,
+        _ => panic!("expected Next Run"),
+    };
+
+    // Duplicate PageNext with same cursor MUST be deduplicated!
+    let dup = store.send(ViewIntent::RequestPage {
+        direction: PageRequestDirection::Next,
+    });
+    assert!(dup.step.effects.is_empty());
+
+    let _ = store.receive(
+        prev_id,
+        ViewReply::PageLoaded {
+            generation: 2,
+            direction: PageRequestDirection::Prev,
+            read_version: read_ver(1),
+            page: sample_page(
+                vec![sample_row("p0-r1", Some("p0-r1"), None, false)],
+                Some("cur-next-1"),
+                None,
+            ),
+            total_rows: 10,
+            anchor_row_id: None,
+        },
+    );
+    let _ = store.receive(
+        next_id,
+        ViewReply::PageLoaded {
+            generation: 2,
+            direction: PageRequestDirection::Next,
+            read_version: read_ver(1),
+            page: sample_page(
+                vec![sample_row("p2-r1", Some("p2-r1"), None, false)],
+                Some("cur-next-3"),
+                Some("cur-prev-1"),
+            ),
+            total_rows: 10,
+            anchor_row_id: None,
+        },
+    );
+    assert_eq!(store.state().view().resident_page_count, 3);
+
+    // Load 4th page (p3) -> sliding window evicts p0 and emits ViewFact::PagesEvicted!
+    let p3_req = store.send(ViewIntent::RequestPage {
+        direction: PageRequestDirection::Next,
+    });
+    let p3_id = match &p3_req.step.effects[0] {
+        Effect::Run { id, .. } => *id,
+        _ => panic!("expected Next p3"),
+    };
+    let p3_done = store.receive(
+        p3_id,
+        ViewReply::PageLoaded {
+            generation: 2,
+            direction: PageRequestDirection::Next,
+            read_version: read_ver(1),
+            page: sample_page(
+                vec![sample_row("p3-r1", Some("p3-r1"), None, false)],
+                None,
+                Some("cur-prev-2"),
+            ),
+            total_rows: 10,
+            anchor_row_id: None,
+        },
+    );
+    assert_eq!(p3_done.view.resident_page_count, MAX_RESIDENT_PAGES);
+    assert!(p3_done.view.rows.iter().all(|r| r.row_id != "p0-r1"));
+    assert!(p3_done.step.facts.iter().any(|f| matches!(
+        f,
+        ViewFact::PagesEvicted { evicted_row_ids, .. } if evicted_row_ids == &vec!["p0-r1".to_owned()]
+    )));
+}
+
+// ============================================================================
+// 4. Dual-instance isolation (F02) + targeted Work rating update
+// ============================================================================
+
+#[test]
+fn view_session_dual_instance_isolation_and_targeted_rating() {
+    let spec = preset_spec("recent_imports");
+    let mut inst_a = Store::new(ViewSession::new("sess-a", "recent_imports", spec.clone()));
+    let mut inst_b = Store::new(ViewSession::new("sess-b", "recent_imports", spec));
+
+    for inst in [&mut inst_a, &mut inst_b] {
+        let req = inst.send(ViewIntent::RequestPage {
+            direction: PageRequestDirection::Initial,
+        });
+        let tid = match &req.step.effects[0] {
+            Effect::Run { id, .. } => *id,
+            _ => panic!("expected Run"),
+        };
+        let _ = inst.receive(
+            tid,
+            ViewReply::PageLoaded {
+                generation: 2,
+                direction: PageRequestDirection::Initial,
+                read_version: read_ver(1),
+                page: sample_page(
+                    vec![
+                        sample_row("work-a", Some("work-a"), None, false),
+                        sample_row("work-b", Some("work-b"), Some(60), false),
+                    ],
+                    None,
+                    None,
+                ),
+                total_rows: 2,
+                anchor_row_id: None,
+            },
+        );
+    }
+
+    // Instance A selects work-a and enters search; Instance B selects work-b and stays in browse mode.
+    let _ = inst_a.send(ViewIntent::Select {
+        row_id: Some("work-a".into()),
+    });
+    let _ = inst_a.send(ViewIntent::EnterSearch);
+    let _ = inst_a.send(ViewIntent::UpdateSearchText { text: "foo".into() });
+
+    let _ = inst_b.send(ViewIntent::Select {
+        row_id: Some("work-b".into()),
+    });
+
+    assert!(inst_a.state().view().search.is_active);
+    assert!(!inst_b.state().view().search.is_active);
+    assert_eq!(inst_b.state().view().selection.as_deref(), Some("work-b"));
+
+    // Targeted invalidation for work-a updates ONLY work-a, keeping work-b and anchor intact!
+    let upd_b = inst_b.send(ViewIntent::TargetedWorkInvalidated {
+        work_id: "work-a".into(),
+        new_rating100: Some(100),
+        removed_from_filter: false,
+    });
+    assert_eq!(upd_b.view.selection.as_deref(), Some("work-b"));
+    let row_a = upd_b.view.rows.iter().find(|r| r.row_id == "work-a").unwrap();
+    let row_b = upd_b.view.rows.iter().find(|r| r.row_id == "work-b").unwrap();
+    assert!(row_a.fields.iter().any(|f| {
+        f.key == "work.rating100" && f.value == FieldDisplayValue::Rating100 { value: 100 }
+    }));
+    assert!(row_b.fields.iter().any(|f| {
+        f.key == "work.rating100" && f.value == FieldDisplayValue::Rating100 { value: 60 }
+    }));
+}
+
+// ============================================================================
+// 5. ColumnNavigator (A02) & Device-Local List Columns narrow collapse (A08)
+// ============================================================================
+
+#[test]
+fn view_session_column_navigator_and_list_narrow_collapse() {
+    let mut spec = preset_spec("native");
+    spec.presentation.layout = ViewLayout::Column;
+    let mut store = Store::new(ViewSession::new("sess-col", "native", spec));
+
+    let dir_a = sample_row("dir-a", None, None, true);
+    let dir_b = sample_row("dir-b", None, None, true);
+    let mut alias_1 = sample_row("file-alias-1", Some("w-1"), Some(80), false);
+    if let Some(b) = &mut alias_1.binding {
+        b.alias_occurrence = Some("1".into());
+        b.entry_identity = Some(EntryIdentity::Representation {
+            work: "w-1".into(),
+            artifact: "art-w-1".into(),
+            binding: "bind-w-1".into(),
+            file: "file-w-1".into(),
+            alias: Some("1".into()),
+        });
+    }
+    let mut alias_2 = sample_row("file-alias-2", Some("w-1"), Some(80), false);
+    if let Some(b) = &mut alias_2.binding {
+        b.alias_occurrence = Some("2".into());
+        b.entry_identity = Some(EntryIdentity::Representation {
+            work: "w-1".into(),
+            artifact: "art-w-1".into(),
+            binding: "bind-w-1".into(),
+            file: "file-w-1".into(),
+            alias: Some("2".into()),
+        });
+    }
+    assert_ne!(
+        alias_1.binding.as_ref().unwrap().entry_identity,
+        alias_2.binding.as_ref().unwrap().entry_identity,
+        "aliases MUST retain distinct EntryIdentity"
+    );
+    assert!(store.state().view().column_navigator.is_some());
+
+    let init = store.send(ViewIntent::RequestPage {
+        direction: PageRequestDirection::Initial,
+    });
+    let init_id = match &init.step.effects[0] {
+        Effect::Run { id, .. } => *id,
+        _ => panic!("expected Run"),
+    };
+    let _ = store.receive(
+        init_id,
+        ViewReply::PageLoaded {
+            generation: 2,
+            direction: PageRequestDirection::Initial,
+            read_version: read_ver(1),
+            page: sample_page(vec![dir_a, dir_b, alias_1, alias_2], None, None),
+            total_rows: 4,
+            anchor_row_id: None,
+        },
+    );
+    let _ = store.send(ViewIntent::SetLayout {
+        layout: ViewLayout::List,
+    });
+    let _ = store.send(ViewIntent::SetLayout {
+        layout: ViewLayout::Column,
+    });
+
+    // Click dir-a -> opens column 1 & issues LoadColumnPage!
+    let open_a = store.send(ViewIntent::ColumnSelectEntry {
+        column_index: 0,
+        row_id: "dir-a".into(),
+    });
+    let col1_task = match &open_a.step.effects[0] {
+        Effect::Run {
+            id,
+            work: ViewWork::LoadColumnPage { column_index: 1, .. },
+        } => *id,
+        other => panic!("expected LoadColumnPage col 1, got {other:?}"),
+    };
+
+    // Click dir-b in col 0 before col 1 finishes -> cancels col 1 task & replaces ONLY right descendants!
+    let open_b = store.send(ViewIntent::ColumnSelectEntry {
+        column_index: 0,
+        row_id: "dir-b".into(),
+    });
+    assert!(
+        open_b
+            .step
+            .effects
+            .contains(&Effect::Cancel { id: col1_task })
+    );
+    let col1b_task = open_b
+        .step
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Run {
+                id,
+                work:
+                    ViewWork::LoadColumnPage {
+                        column_index: 1,
+                        column_generation,
+                        ..
+                    },
+            } => Some((*id, *column_generation)),
+            _ => None,
+        })
+        .expect("expected LoadColumnPage for dir-b");
+
+    let child_file = sample_row("leaf-file", Some("w-leaf"), Some(100), false);
+    let loaded_b = store.receive(
+        col1b_task.0,
+        ViewReply::ColumnPageLoaded {
+            column_index: 1,
+            column_generation: col1b_task.1,
+            rows: vec![child_file],
+            next_cursor: None,
+            has_more: false,
+            append: false,
+        },
+    );
+    assert_eq!(
+        loaded_b
+            .view
+            .column_navigator
+            .as_ref()
+            .unwrap()
+            .columns
+            .len(),
+        2
+    );
+
+    // Click file inside column 1 -> displays right inspector file without removing parent columns!
+    let sel_file = store.send(ViewIntent::ColumnSelectEntry {
+        column_index: 1,
+        row_id: "leaf-file".into(),
+    });
+    let nav_snap = sel_file.view.column_navigator.as_ref().unwrap();
+    assert_eq!(
+        nav_snap.inspector_file.as_ref().map(|r| r.row_id.as_str()),
+        Some("leaf-file")
+    );
+
+    // Narrow width collapses farthest ancestor columns while keeping breadcrumb + current column + inspector!
+    let narrow = store.send(ViewIntent::SetAvailableWidth { width: 520.0 });
+    let narrow_cols = narrow.view.column_navigator.as_ref().unwrap();
+    assert!(!narrow_cols.breadcrumb_collapsed_ancestors.is_empty());
+    assert!(narrow_cols.inspector_file.is_some());
+
+    // ColumnBack closes inspector first, then pops column 1 and restores parent anchor ("dir-b")!
+    let _ = store.send(ViewIntent::ColumnBack);
+    let back_to_root = store.send(ViewIntent::ColumnBack);
+    assert_eq!(back_to_root.view.selection.as_deref(), Some("dir-b"));
+
+    // Wide List mode: reorder & resize columns, then shrink -> compact WITHOUT mutating persisted prefs (A08)!
+    let _ = store.send(ViewIntent::SetLayout {
+        layout: ViewLayout::List,
+    });
+    let _ = store.send(ViewIntent::SetAvailableWidth { width: 1200.0 });
+    let reordered = store.send(ViewIntent::ReorderListColumn {
+        from_index: 1,
+        to_index: 2,
+    });
+    let saved_order: Vec<String> = reordered
+        .view
+        .list_columns
+        .visible_columns
+        .iter()
+        .map(|c| c.field_key.clone())
+        .collect();
+    let _ = store.send(ViewIntent::ResizeListColumn {
+        field_key: "title".into(),
+        width: 310.0,
+    });
+
+    let compact = store.send(ViewIntent::SetAvailableWidth { width: 320.0 });
+    assert!(compact.view.list_columns.is_compact);
+
+    let restored_wide = store.send(ViewIntent::SetAvailableWidth { width: 1200.0 });
+    assert!(!restored_wide.view.list_columns.is_compact);
+    let restored_order: Vec<String> = restored_wide
+        .view
+        .list_columns
+        .visible_columns
+        .iter()
+        .map(|c| c.field_key.clone())
+        .collect();
+    assert_eq!(
+        restored_order, saved_order,
+        "narrow collapse MUST NOT overwrite persisted column order!"
+    );
+    let title_col = restored_wide
+        .view
+        .list_columns
+        .visible_columns
+        .iter()
+        .find(|c| c.field_key == "title")
+        .unwrap();
+    assert!((title_col.width - 310.0).abs() < 1e-6);
+}
+
+// ============================================================================
+// 6. InspectorSession: run_latest cancel, multi-work disambiguation, orphan
+// ============================================================================
+
+#[test]
+fn inspector_run_latest_multi_work_disambiguation_and_orphan() {
+    let mut store = Store::new(InspectorSession::new());
+
+    let s1 = store.send(InspectorIntent::Select {
+        target: InspectorTarget {
+            row_id: "r1".into(),
+            item_id: Some("r1".into()),
+            work_id: None,
+            artifact_id: None,
+            binding_id: None,
+            file_id: Some("file-1".into()),
+            expected_hash: None,
+            expected_size: None,
+        },
+    });
+    let t1 = match &s1.step.effects[0] {
+        Effect::Run { id, .. } => *id,
+        _ => panic!("expected LoadDetail"),
+    };
+
+    // Select file-2 -> cancels t1 and starts gen 2!
+    let s2 = store.send(InspectorIntent::Select {
+        target: InspectorTarget {
+            row_id: "r2".into(),
+            item_id: Some("r2".into()),
+            work_id: None,
+            artifact_id: None,
+            binding_id: None,
+            file_id: Some("file-2".into()),
+            expected_hash: None,
+            expected_size: None,
+        },
+    });
+    assert!(s2.step.effects.contains(&Effect::Cancel { id: t1 }));
+    let t2 = s2
+        .step
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Run { id, .. } => Some(*id),
+            _ => None,
+        })
+        .unwrap();
+
+    // Late reply for t1 MUST be rejected as Stale!
+    let late = store.receive(
+        t1,
+        InspectorReply::DetailLoaded {
+            generation: 1,
+            detail: Box::new(InspectorDetail {
+                title: "Stale".into(),
+                source_provider: None,
+                media_count: 1,
+                rating100: None,
+                locked_fields: Vec::new(),
+                fields: Vec::new(),
+                relations: Vec::new(),
+                members: Vec::new(),
+                disambiguation: DisambiguationState::SingleWork {
+                    work_id: "w-old".into(),
+                    work_title: "Old".into(),
+                    rating100: None,
+                },
+                expected_version: Some(ver(1)),
+            }),
+        },
+    );
+    assert_eq!(late.step.admission, Admission::Stale);
+
+    // Load file-2 as multi-work ambiguous file -> rating MUST be blocked until disambiguated!
+    let loaded = store.receive(
+        t2,
+        InspectorReply::DetailLoaded {
+            generation: 2,
+            detail: Box::new(InspectorDetail {
+                title: "Shared Media".into(),
+                source_provider: None,
+                media_count: 1,
+                rating100: None,
+                locked_fields: Vec::new(),
+                fields: Vec::new(),
+                relations: Vec::new(),
+                members: Vec::new(),
+                disambiguation: DisambiguationState::AmbiguousMultiWork {
+                    file_id: "file-2".into(),
+                    candidates: vec![
+                        WorkBindingCandidate {
+                            work_id: "w-10".into(),
+                            work_title: "Work Ten".into(),
+                            artifact_id: "art-10".into(),
+                            binding_id: "bind-10".into(),
+                            rating100: Some(60),
+                        },
+                        WorkBindingCandidate {
+                            work_id: "w-20".into(),
+                            work_title: "Work Twenty".into(),
+                            artifact_id: "art-20".into(),
+                            binding_id: "bind-20".into(),
+                            rating100: None,
+                        },
+                    ],
+                    chosen_work_id: None,
+                },
+                expected_version: Some(ver(2)),
+            }),
+        },
+    );
+    assert!(!loaded.view.can_rate);
+    let blocked = store.send(InspectorIntent::PrepareWriteAction {
+        action_key: "work.rate".into(),
+        params: json!({ "stars": 4 }),
+    });
+    assert!(
+        blocked
+            .step
+            .facts
+            .iter()
+            .any(|f| matches!(f, InspectorFact::WriteRejected { .. }))
+    );
+
+    // Disambiguate to w-20 -> PrepareWriteAction freezes (target_id, binding_id, expected_version)!
+    let _ = store.send(InspectorIntent::SelectDisambiguatedWork {
+        work_id: "w-20".into(),
+    });
+    let prepared = store.send(InspectorIntent::PrepareWriteAction {
+        action_key: "work.rate".into(),
+        params: json!({ "stars": 4 }),
+    });
+    let frozen = prepared
+        .step
+        .facts
+        .iter()
+        .find_map(|f| match f {
+            InspectorFact::WritePrepared { frozen } => Some(frozen.clone()),
+            _ => None,
+        })
+        .expect("expected WritePrepared after disambiguation");
+    assert_eq!(frozen.target_id, "w-20");
+    assert_eq!(frozen.binding_id.as_deref(), Some("bind-20"));
+    assert_eq!(frozen.expected_version, Some(ver(2)));
+
+    // Orphan/isolated file: previewable, rating explicitly disabled!
+    let s3 = store.send(InspectorIntent::Select {
+        target: InspectorTarget {
+            row_id: "orphan-1".into(),
+            item_id: Some("orphan-1".into()),
+            work_id: None,
+            artifact_id: None,
+            binding_id: None,
+            file_id: Some("file-orphan".into()),
+            expected_hash: None,
+            expected_size: None,
+        },
+    });
+    let t3 = match &s3.step.effects[0] {
+        Effect::Run { id, .. } => *id,
+        _ => panic!("expected Run"),
+    };
+    let orphan = store.receive(
+        t3,
+        InspectorReply::DetailLoaded {
+            generation: 3,
+            detail: Box::new(InspectorDetail {
+                title: "Loose Clip".into(),
+                source_provider: None,
+                media_count: 1,
+                rating100: None,
+                locked_fields: Vec::new(),
+                fields: Vec::new(),
+                relations: Vec::new(),
+                members: Vec::new(),
+                disambiguation: DisambiguationState::OrphanFile {
+                    file_id: "file-orphan".into(),
+                },
+                expected_version: None,
+            }),
+        },
+    );
+    assert!(!orphan.view.can_rate);
+    assert!(orphan.view.can_preview);
+    let rej = store.send(InspectorIntent::PrepareWriteAction {
+        action_key: "work.rate".into(),
+        params: json!({ "stars": 5 }),
+    });
+    assert!(
+        rej.step
+            .facts
+            .iter()
+            .any(|f| matches!(f, InspectorFact::WriteRejected { .. }))
+    );
+}
+
+// ============================================================================
+// 7. ActionCenter: Work rating 1..=5, Clear, historical 0 & 79, Undo, Reconcile
+// ============================================================================
+
+#[test]
+fn action_center_rating_stars_clear_historical_undo_and_reconcile() {
+    assert_eq!(
+        WorkRatingInput::Stars { stars: 1 }.to_rating_patch().unwrap(),
+        RatingPatch::Set { value: 20 }
+    );
+    assert_eq!(
+        WorkRatingInput::Stars { stars: 4 }.to_rating_patch().unwrap(),
+        RatingPatch::Set { value: 80 }
+    );
+    assert_eq!(
+        WorkRatingInput::Stars { stars: 5 }.to_rating_patch().unwrap(),
+        RatingPatch::Set { value: 100 }
+    );
+    assert_eq!(
+        WorkRatingInput::Stars { stars: 0 }.to_rating_patch().unwrap(),
+        RatingPatch::Clear
+    );
+    assert_eq!(WorkRatingInput::Clear.to_rating_patch().unwrap(), RatingPatch::Clear);
+    assert!(is_work_rated(Some(0)), "historical 0 MUST remain rated!");
+    assert!(!is_work_rated(None), "missing rating100 is unrated");
+    assert!(
+        !matches_min_stars(Some(79), 4),
+        "historical 79 MUST NOT be rounded up into 4-star >= 80!"
+    );
+    assert!(matches_min_stars(Some(80), 4));
+
+    let mut store = Store::new(ActionCenter::new());
+
+    let t_rate = store.send(ActionIntent::RateWork {
+        command_id: "cmd-rate-a".into(),
+        work_id: "work-a".into(),
+        binding_id: Some("bind-a".into()),
+        expected_version: Some(ver(10)),
+        previous_rating100: None,
+        input: WorkRatingInput::Stars { stars: 4 },
+        active_filter_may_exclude: true,
+    });
+    let rate_tid = match &t_rate.step.effects[0] {
+        Effect::Run {
+            id,
+            work:
+                ActionWork::ExecuteWorkRating {
+                    work_id,
+                    patch: RatingPatch::Set { value: 80 },
+                    ..
+                },
+        } => {
+            assert_eq!(work_id, "work-a");
+            *id
+        }
+        other => panic!("expected ExecuteWorkRating 80, got {other:?}"),
+    };
+
+    // Duplicate click while pending MUST deduplicate and emit zero new work!
+    let dup = store.send(ActionIntent::RateWork {
+        command_id: "cmd-rate-a-dup".into(),
+        work_id: "work-a".into(),
+        binding_id: Some("bind-a".into()),
+        expected_version: Some(ver(10)),
+        previous_rating100: None,
+        input: WorkRatingInput::Stars { stars: 4 },
+        active_filter_may_exclude: true,
+    });
+    assert!(dup.step.effects.is_empty());
+    assert!(dup.step.facts.iter().any(|f| matches!(
+        f,
+        ActionFact::DuplicateDeduplicated { existing_command_id, .. } if existing_command_id == "cmd-rate-a"
+    )));
+
+    // Receipt commits -> emits targeted WorkRatingCommitted with retain_playback=true and UndoToken!
+    let done = store.receive(
+        rate_tid,
+        ActionReply::Succeeded {
+            command_id: "cmd-rate-a".into(),
+            receipt: Box::new(CommandReceipt {
+                command_id: "cmd-rate-a".into(),
+                confirmed_version: Some(ver(11)),
+                new_rating100: Some(80),
+                rating_cleared: false,
+                skipped_locked_fields: Vec::new(),
+                undo_token: None,
+                detail: None,
+            }),
+        },
+    );
+    let undo_token = done
+        .step
+        .facts
+        .iter()
+        .find_map(|f| match f {
+            ActionFact::WorkRatingCommitted {
+                work_id,
+                retain_playback,
+                undo_token,
+                ..
+            } => {
+                assert_eq!(work_id, "work-a");
+                assert!(*retain_playback);
+                undo_token.clone()
+            }
+            _ => None,
+        })
+        .expect("expected UndoToken when active filter may exclude rated Work");
+    assert_eq!(undo_token.confirmed_version, ver(11));
+    assert_eq!(undo_token.restore_rating100, None);
+
+    // Undo dispatches a NEW command against confirmed version v11 restoring prior Missing state!
+    let undo_step = store.send(ActionIntent::DispatchUndo {
+        new_command_id: "cmd-undo-a".into(),
+        undo_token,
+    });
+    let undo_tid = match &undo_step.step.effects[0] {
+        Effect::Run {
+            id,
+            work:
+                ActionWork::ExecuteWorkRating {
+                    command_id,
+                    work_id,
+                    patch: RatingPatch::Clear,
+                    expected_version,
+                },
+        } => {
+            assert_eq!(command_id, "cmd-undo-a");
+            assert_eq!(work_id, "work-a");
+            assert_eq!(*expected_version, Some(ver(11)));
+            *id
+        }
+        other => panic!("expected Undo Clear rating, got {other:?}"),
+    };
+    let undo_conflict = store.receive(
+        undo_tid,
+        ActionReply::Failed {
+            command_id: "cmd-undo-a".into(),
+            error: UiError::conflict("work changed concurrently"),
+        },
+    );
+    assert!(undo_conflict.step.facts.iter().any(|f| matches!(
+        f,
+        ActionFact::ConflictRequiresReload {
+            command_id,
+            target_entity_id,
+            ..
+        } if command_id == "cmd-undo-a" && target_entity_id == "work-a"
+    )));
+
+    // Dropped command receipt & restart recovery (F03):
+    let disp = store.send(ActionIntent::Dispatch {
+        command_id: "cmd-non-idem".into(),
+        category: ActionCategory::TaskControl,
+        action_key: "subscription.run_now".into(),
+        frozen: FrozenActionTarget {
+            target_entity_id: "sub-1".into(),
+            binding_id: None,
+            expected_version: None,
+            params: json!({}),
+            previous_rating100: None,
+            active_filter_may_exclude: false,
+        },
+        idempotent_reconcilable: false,
+    });
+    assert!(!disp.step.effects.is_empty());
+
+    let interrupted = store.send(ActionIntent::ConnectionInterrupted {
+        reason: "socket closed".into(),
+    });
+    assert_eq!(
+        interrupted.view.commands["cmd-non-idem"].status,
+        CommandStatus::UnknownAwaitingReconcile {
+            reason: "socket closed".into()
+        }
+    );
+
+    // Persisting unresolved commands across process restart & reconciling by original command_id:
+    let persisted = store.state().unresolved_commands();
+    assert_eq!(persisted.len(), 1);
+    let mut restored = Store::new(ActionCenter::from_persisted(persisted));
+    let rec = restored.send(ActionIntent::ReconcilePending);
+    assert!(rec.step.effects.iter().all(|e| matches!(
+        e,
+        Effect::Run {
+            work: ActionWork::ReconcileCommand { command_id, .. },
+            ..
+        } if command_id == "cmd-non-idem"
+    )));
+    let rec_tid = match &rec.step.effects[0] {
+        Effect::Run { id, .. } => *id,
+        _ => panic!("expected ReconcileCommand"),
+    };
+    let settled = restored.receive(
+        rec_tid,
+        ActionReply::Reconciled {
+            command_id: "cmd-non-idem".into(),
+            outcome: ReconcileOutcome::ConfirmedSucceeded {
+                receipt: Box::new(CommandReceipt {
+                    command_id: "cmd-non-idem".into(),
+                    confirmed_version: None,
+                    new_rating100: None,
+                    rating_cleared: false,
+                    skipped_locked_fields: Vec::new(),
+                    undo_token: None,
+                    detail: Some("verified".into()),
+                }),
+            },
+        },
+    );
+    assert!(matches!(
+        settled.view.commands["cmd-non-idem"].status,
+        CommandStatus::Succeeded { .. }
+    ));
+}
+
+// ============================================================================
+// 8. Workspace layout solver (B02) & non-destructive narrow degradation
+// ============================================================================
+
+fn make_view_pane(pane_id: &str, session_id: &str, view_id: &str) -> Pane {
+    Pane {
+        pane_id: pane_id.into(),
+        kind: PaneKind::View(ViewPaneState {
+            session_id: session_id.into(),
+            context: ViewPaneContext {
+                view_id: view_id.into(),
+                ..ViewPaneContext::default()
+            },
+            inspector: None,
+            search_input_expanded: false,
+            list_columns_min_width: None,
+            column_depth: 0,
+        }),
+    }
+}
+
+fn make_media_pane(pane_id: &str) -> Pane {
+    Pane {
+        pane_id: pane_id.into(),
+        kind: PaneKind::Media(MediaPaneState {
+            binding: None,
+            position_ms: 0,
+            is_playing: false,
+            was_playing_before_leave: false,
+            player_pinned: false,
+            volume: 1.0,
+            user_muted: false,
+        }),
+    }
+}
+
+#[test]
+fn workspace_layout_math_and_non_destructive_narrow_degradation() {
+    let view_pane = make_view_pane("p-view", "sess-1", "recent_imports");
+    let media_pane = make_media_pane("p-media");
+    let tree = PaneNode::Split {
+        id: "split-main".into(),
+        axis: SplitAxis::Horizontal,
+        ratio: DEFAULT_VIEW_PLAYER_RATIO,
+        first: Box::new(PaneNode::Leaf(view_pane)),
+        second: Box::new(PaneNode::Leaf(media_pane)),
+    };
+    let zero_chrome = LayoutChrome {
+        divider_thickness: 0.0,
+        ..LayoutChrome::default()
+    };
+
+    // Exact §02 / B02 math: W = 1000 -> 350 / 650; W = 840 -> 300 / 540!
+    let l1000 = compute_layout(
+        &tree,
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1000.0,
+            height: 600.0,
+        },
+        zero_chrome,
+    );
+    assert!(l1000.degradation.stacked_subtrees.is_empty());
+    assert!((l1000.panes["p-view"].frame.width - 350.0).abs() < 1e-6);
+    assert!((l1000.panes["p-media"].frame.width - 650.0).abs() < 1e-6);
+
+    let l840 = compute_layout(
+        &tree,
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 840.0,
+            height: 600.0,
+        },
+        zero_chrome,
+    );
+    assert!((l840.panes["p-view"].frame.width - 300.0).abs() < 1e-6);
+    assert!((l840.panes["p-media"].frame.width - 540.0).abs() < 1e-6);
+
+    // 1024x600 window: >= 14 visible list rows at 36pt compact row height inside content_frame!
+    let l1024 = compute_layout(
+        &tree,
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1024.0,
+            height: 600.0,
+        },
+        LayoutChrome::default(),
+    );
+    let visible_rows = (l1024.panes["p-view"].content_frame.height / 36.0).floor() as usize;
+    assert!(visible_rows >= 14, "expected >= 14 rows, got {visible_rows}");
+
+    // Narrow degradation (< 660.0): temporary stacked subtree WITHOUT mutating tree.ratio!
+    let l500 = compute_layout(
+        &tree,
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 500.0,
+            height: 600.0,
+        },
+        zero_chrome,
+    );
+    assert_eq!(l500.degradation.stacked_subtrees.len(), 1);
+    if let PaneNode::Split { ratio, .. } = &tree {
+        assert!((*ratio - DEFAULT_VIEW_PLAYER_RATIO).abs() < 1e-9);
+    }
+
+    // Two (view + player) pairs stacked into 2 horizontal rows:
+    let pair1 = PaneNode::Split {
+        id: "row-1".into(),
+        axis: SplitAxis::Horizontal,
+        ratio: DEFAULT_VIEW_PLAYER_RATIO,
+        first: Box::new(PaneNode::Leaf(make_view_pane("v1", "s1", "v"))),
+        second: Box::new(PaneNode::Leaf(make_media_pane("m1"))),
+    };
+    let pair2 = PaneNode::Split {
+        id: "row-2".into(),
+        axis: SplitAxis::Horizontal,
+        ratio: DEFAULT_VIEW_PLAYER_RATIO,
+        first: Box::new(PaneNode::Leaf(make_view_pane("v2", "s2", "v"))),
+        second: Box::new(PaneNode::Leaf(make_media_pane("m2"))),
+    };
+    let two_pairs = PaneNode::Split {
+        id: "outer".into(),
+        axis: SplitAxis::Vertical,
+        ratio: DEFAULT_EQUAL_RATIO,
+        first: Box::new(pair1),
+        second: Box::new(pair2),
+    };
+    let lp = compute_layout(
+        &two_pairs,
+        Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 1000.0,
+            height: 700.0,
+        },
+        zero_chrome,
+    );
+    assert!(lp.degradation.stacked_subtrees.is_empty());
+    assert!((lp.panes["v1"].frame.height - 350.0).abs() < 1e-6);
+    assert!((lp.panes["v2"].frame.height - 350.0).abs() < 1e-6);
+    assert!((lp.panes["v1"].frame.width - 350.0).abs() < 1e-6);
+    assert!((lp.panes["m2"].frame.width - 650.0).abs() < 1e-6);
+}
+
+// ============================================================================
+// 9. Dual playback audio ownership: Mute(old) BEFORE Apply(new), manual mute
+// ============================================================================
+
+fn first_pane_id(node: &PaneNode) -> PaneId {
+    let mut ids = Vec::new();
+    node.collect_pane_ids(&mut ids);
+    ids.into_iter().next().expect("tab has at least one pane")
+}
+
+#[test]
+fn workspace_dual_playback_audio_ownership_ordering() {
+    let mut store = Store::new(WorkspaceSession::new("ws-audio"));
+
+    let recent_pane_id = first_pane_id(&store.state().view().tabs[TAB_RECENT_IMPORTS].root);
+    let rated_pane_id = first_pane_id(&store.state().view().tabs[TAB_RATED].root);
+
+    let t_open1 = store.send(WorkspaceIntent::DoubleClickMedia {
+        tab_id: TAB_RECENT_IMPORTS.into(),
+        pane_id: recent_pane_id,
+        media: sample_media_binding("w1", "f1", "Clip 1", MediaItemKind::Video),
+    });
+    let (split_tab_id, view_pane_id, media_1_id) = t_open1
+        .step
+        .facts
+        .iter()
+        .find_map(|f| match f {
+            WorkspaceFact::SplitTabSpawned {
+                tab_id,
+                view_pane_id,
+                media_pane_id,
+                ..
+            } => Some((tab_id.clone(), view_pane_id.clone(), media_pane_id.clone())),
+            _ => None,
+        })
+        .unwrap();
+
+    let t_open2 = store.send(WorkspaceIntent::DoubleClickMedia {
+        tab_id: TAB_RATED.into(),
+        pane_id: rated_pane_id,
+        media: sample_media_binding("w2", "f2", "Clip 2", MediaItemKind::Video),
+    });
+    let (split_tab_2, media_2_id) = t_open2
+        .step
+        .facts
+        .iter()
+        .find_map(|f| match f {
+            WorkspaceFact::SplitTabSpawned {
+                tab_id,
+                media_pane_id,
+                ..
+            } => Some((tab_id.clone(), media_pane_id.clone())),
+            _ => None,
+        })
+        .unwrap();
+
+    // Move media_2_id into split_tab_id at Bottom edge -> stable pane_id preserved!
+    let merged = store.send(WorkspaceIntent::SplitPaneAtEdge {
+        source_tab_id: split_tab_2,
+        source_pane_id: media_2_id.clone(),
+        target_tab_id: split_tab_id.clone(),
+        target_pane_id: media_1_id.clone(),
+        edge: DropEdge::Bottom,
+    });
+    assert!(merged.step.facts.iter().any(|f| matches!(
+        f,
+        WorkspaceFact::PaneTreeReorganized { preserved_pane_ids, .. }
+            if preserved_pane_ids.contains(&media_1_id) && preserved_pane_ids.contains(&media_2_id)
+    )));
+
+    let _ = store.send(WorkspaceIntent::SelectTab {
+        tab_id: split_tab_id.clone(),
+    });
+    let _ = store.send(WorkspaceIntent::ActivateAudioPane {
+        tab_id: split_tab_id.clone(),
+        pane_id: media_1_id.clone(),
+    });
+    assert_eq!(
+        store.state().view().active_audio_pane_id.as_deref(),
+        Some(media_1_id.as_str())
+    );
+
+    // Clicking list pane MUST NOT change active_audio_pane_id!
+    let focus_list = store.send(WorkspaceIntent::FocusPane {
+        tab_id: split_tab_id.clone(),
+        pane_id: view_pane_id,
+    });
+    assert_eq!(
+        focus_list.view.active_audio_pane_id.as_deref(),
+        Some(media_1_id.as_str())
+    );
+
+    // Manually mute media_2_id, then switch audio focus to media_2_id:
+    // MUST emit MuteAudioPane(media_1) STRICTLY BEFORE ApplyAudioState(media_2, effective_muted=true)!
+    let _ = store.send(WorkspaceIntent::SetMediaVolume {
+        tab_id: split_tab_id.clone(),
+        pane_id: media_2_id.clone(),
+        volume: 0.65,
+    });
+    let _ = store.send(WorkspaceIntent::SetMediaUserMuted {
+        tab_id: split_tab_id.clone(),
+        pane_id: media_2_id.clone(),
+        muted: true,
+    });
+
+    let switch = store.send(WorkspaceIntent::ActivateAudioPane {
+        tab_id: split_tab_id.clone(),
+        pane_id: media_2_id.clone(),
+    });
+    let audio_ops: Vec<&WorkspaceWork> = switch
+        .step
+        .effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::Run { work, .. }
+                if matches!(
+                    work,
+                    WorkspaceWork::MuteAudioPane { .. } | WorkspaceWork::ApplyAudioState { .. }
+                ) =>
+            {
+                Some(work)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(audio_ops.len(), 2);
+    assert_eq!(
+        audio_ops[0],
+        &WorkspaceWork::MuteAudioPane {
+            pane_id: media_1_id
+        },
+        "Mute(old) MUST precede Apply(new)!"
+    );
+    assert_eq!(
+        audio_ops[1],
+        &WorkspaceWork::ApplyAudioState {
+            pane_id: media_2_id.clone(),
+            volume: 0.65,
+            effective_muted: true,
+        }
+    );
+
+    // Switching media_2_id to an Image immediately stops its audio track!
+    let to_img = store.send(WorkspaceIntent::UpdateMediaKind {
+        tab_id: split_tab_id,
+        pane_id: media_2_id.clone(),
+        media_kind: MediaItemKind::Image,
+    });
+    assert!(to_img.step.effects.iter().any(|e| matches!(
+        e,
+        Effect::Run {
+            work: WorkspaceWork::StopAudioTrack { pane_id },
+            ..
+        } if pane_id == &media_2_id
+    )));
+    assert_eq!(to_img.view.active_audio_pane_id, None);
+}
+
+// ============================================================================
+// 10. Split-tab lifecycle, leave/return pause/resume, restart recovery, sidebar
+// ============================================================================
+
+#[test]
+fn workspace_split_tab_lifecycle_leave_return_restart_and_sidebar() {
+    let mut store = Store::new(WorkspaceSession::new("ws-life"));
+    let snap0 = store.state().view();
+
+    // Default sidebar layout matches §02 & A01:
+    assert_eq!(snap0.active_tab_id, TAB_RECENT_IMPORTS);
+    assert_eq!(snap0.fixed_bottom.len(), 2);
+    assert_eq!(
+        snap0.tabs[TAB_SUBSCRIPTIONS].pin_state,
+        SidebarPinState::IconOnly
+    );
+    assert_eq!(
+        snap0.tabs[TAB_RECENT_IMPORTS].pin_state,
+        SidebarPinState::IconOnly
+    );
+    assert_eq!(snap0.tabs[TAB_RATED].pin_state, SidebarPinState::IconOnly);
+    assert_eq!(snap0.tabs[TAB_NATIVE].pin_state, SidebarPinState::Normal);
+    assert_eq!(
+        snap0.tabs[TAB_IMPORTED_FILE].pin_state,
+        SidebarPinState::Normal
+    );
+    assert_eq!(snap0.tabs[TAB_STASH].pin_state, SidebarPinState::Normal);
+    assert_eq!(snap0.tabs[TAB_SIMILAR].pin_state, SidebarPinState::Normal);
+
+    // Single click updates ONLY local pane inspector (sidebar & active tab untouched).
+    let recent_pane_id = first_pane_id(&snap0.tabs[TAB_RECENT_IMPORTS].root);
+    let sc = store.send(WorkspaceIntent::SingleClickRow {
+        tab_id: TAB_RECENT_IMPORTS.into(),
+        pane_id: recent_pane_id.clone(),
+        selection: PaneInspectorSelection {
+            row_id: "w-1".into(),
+            item_id: Some("w-1".into()),
+            work_id: Some("w-1".into()),
+            file_id: Some("f-1".into()),
+        },
+    });
+    assert_eq!(sc.view.active_tab_id, TAB_RECENT_IMPORTS);
+    assert!(sc.step.effects.is_empty());
+
+    // Double-click media from independent tab -> creates ONE Unpinned split tab cloning view context!
+    let dc1 = store.send(WorkspaceIntent::DoubleClickMedia {
+        tab_id: TAB_RECENT_IMPORTS.into(),
+        pane_id: recent_pane_id,
+        media: sample_media_binding("w-1", "f-1", "Alpha Video", MediaItemKind::Video),
+    });
+    let (split_id, split_view_pane, split_media_pane) = dc1
+        .step
+        .facts
+        .iter()
+        .find_map(|f| match f {
+            WorkspaceFact::SplitTabSpawned {
+                tab_id,
+                view_pane_id,
+                media_pane_id,
+                ..
+            } => Some((tab_id.clone(), view_pane_id.clone(), media_pane_id.clone())),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(dc1.view.tabs[&split_id].pin_state, SidebarPinState::Unpinned);
+    assert_eq!(dc1.view.tabs[&split_id].title, "Recent Imports + Alpha Video");
+    assert!(dc1.step.effects.iter().any(|e| matches!(
+        e,
+        Effect::Run {
+            work: WorkspaceWork::CloneViewSession { .. },
+            ..
+        }
+    )));
+
+    // Double-click inside split tab with unpinned player -> REUSES existing player!
+    let dc_reuse = store.send(WorkspaceIntent::DoubleClickMedia {
+        tab_id: split_id.clone(),
+        pane_id: split_view_pane.clone(),
+        media: sample_media_binding("w-2", "f-2", "Beta Video", MediaItemKind::Video),
+    });
+    assert!(dc_reuse.step.facts.iter().any(|f| matches!(
+        f,
+        WorkspaceFact::PlayerReused { media_pane_id, .. } if media_pane_id == &split_media_pane
+    )));
+
+    // Pin player (`player_pinned = true`), mark playing at 42_000 ms, then double-click -> new split tab!
+    let _ = store.send(WorkspaceIntent::SetPlayerPinned {
+        tab_id: split_id.clone(),
+        pane_id: split_media_pane.clone(),
+        pinned: true,
+    });
+    let _ = store.send(WorkspaceIntent::UpdateMediaPlayback {
+        tab_id: split_id.clone(),
+        pane_id: split_media_pane.clone(),
+        position_ms: 42_000,
+        is_playing: true,
+    });
+    let dc_pinned = store.send(WorkspaceIntent::DoubleClickMedia {
+        tab_id: split_id.clone(),
+        pane_id: split_view_pane,
+        media: sample_media_binding("w-3", "f-3", "Gamma Video", MediaItemKind::Video),
+    });
+    let split_id_2 = dc_pinned
+        .step
+        .facts
+        .iter()
+        .find_map(|f| match f {
+            WorkspaceFact::SplitTabSpawned { tab_id, .. } => Some(tab_id.clone()),
+            _ => None,
+        })
+        .expect("pinned player MUST spawn new Unpinned split tab");
+    assert_ne!(split_id_2, split_id);
+    assert!(dc_pinned.step.effects.iter().any(|e| matches!(
+        e,
+        Effect::Run {
+            work: WorkspaceWork::PauseMediaPane { pane_id },
+            ..
+        } if pane_id == &split_media_pane
+    )));
+
+    // Switching back to `split_id` MUST resume ONLY playing pane at 42_000 ms!
+    let back = store.send(WorkspaceIntent::SelectTab {
+        tab_id: split_id.clone(),
+    });
+    assert!(back.step.effects.iter().any(|e| matches!(
+        e,
+        Effect::Run {
+            work: WorkspaceWork::ResumeMediaPane {
+                pane_id,
+                position_ms: 42_000
+            },
+            ..
+        } if pane_id == &split_media_pane
+    )));
+
+    // Process restart recovery MUST force `was_playing_before_leave = false` and `is_playing = false`!
+    let persisted = back.view.for_restart_recovery();
+    let restarted = WorkspaceSession::from_persisted_snapshot(persisted);
+    let restored_pane = restarted.view().tabs[&split_id]
+        .root
+        .find_pane(&split_media_pane)
+        .unwrap()
+        .clone();
+    let PaneKind::Media(restored_media) = restored_pane.kind else {
+        panic!("expected Media pane");
+    };
+    assert!(!restored_media.is_playing);
+    assert!(!restored_media.was_playing_before_leave);
+    assert_eq!(restored_media.position_ms, 42_000);
+
+    // Closing background tab (`split_id_2`) MUST keep current focus on `split_id`!
+    let close_bg = store.send(WorkspaceIntent::CloseTab { tab_id: split_id_2 });
+    assert_eq!(close_bg.view.active_tab_id, split_id);
+
+    // Closing active split tab returns to source independent tab (`recent_imports`)!
+    let close_active = store.send(WorkspaceIntent::CloseTab { tab_id: split_id });
+    assert_eq!(close_active.view.active_tab_id, TAB_RECENT_IMPORTS);
+}
+
+// ============================================================================
+// 11. ViewEditorSession: isolated draft, validation, mount confirm, OCC, SaveAs
+// ============================================================================
+
+#[test]
+fn view_editor_isolated_draft_validation_mount_confirm_occ_and_save_as() {
+    let mut base_spec = preset_spec("similar");
+    let (mount_def, mount_query) =
+        trove_core::library::views::presets::similar_media_program().unwrap();
+    base_spec.mount = Some(ViewMountSpec {
+        definition: mount_def,
+        matching: mount_query,
+        subroot: Vec::new(),
+        publish: false,
+    });
+    let record = ViewRecord {
+        item_id: "view-sim-1".into(),
+        spec: base_spec,
+        enabled: true,
+    };
+
+    let mut store = Store::new(ViewEditorSession::from_record(
+        &record,
+        Some(ver(5)),
+        EditorPermissions::default(),
+    ));
+
+    // Live-field sort (`run.rate`) MUST fail validation!
+    let _ = store.send(ViewEditorIntent::AddOrder {
+        order: ScopedOrder {
+            scope: Vec::new(),
+            kind: OrderKind::Field {
+                field: "run.rate".into(),
+                direction: OrderDirection::Desc,
+            },
+        },
+    });
+    assert!(!store.state().view().validation_errors.is_empty());
+    let blocked = store.send(ViewEditorIntent::Save {
+        command_id: "cmd-invalid".into(),
+    });
+    assert!(blocked.step.effects.is_empty());
+    assert!(
+        blocked
+            .step
+            .facts
+            .iter()
+            .any(|f| matches!(f, ViewEditorFact::ValidationBlocked { .. }))
+    );
+
+    // Remove invalid order -> valid again.
+    let invalid_idx = store.state().view().draft.query.orders.len() - 1;
+    let _ = store.send(ViewEditorIntent::RemoveOrder { index: invalid_idx });
+    assert!(store.state().view().validation_errors.is_empty());
+
+    // Source change impact detects incompatible predicates cleanly!
+    let mut works_editor = Store::new(ViewEditorSession::for_new_spec(
+        preset_spec("recent_imports"),
+        EditorPermissions::default(),
+    ));
+    let _ = works_editor.send(ViewEditorIntent::AddMinStarsFilter { min_stars: 4 });
+    let changed = works_editor.send(ViewEditorIntent::ChangeSource {
+        source: ViewSource::Similar,
+    });
+    assert!(!changed.view.source_change_impact.is_empty());
+
+    // ReRandomize generates new seed and triggers isolated preview!
+    let rand_idx = store
+        .state()
+        .view()
+        .draft
+        .query
+        .orders
+        .iter()
+        .position(|o| matches!(o.kind, OrderKind::Random { .. }))
+        .expect("similar preset has a Random order");
+    let rerand = store.send(ViewEditorIntent::ReRandomize {
+        order_index: rand_idx,
+        new_seed: Some("seed-deterministic-99".into()),
+    });
+    let preview_tid = match &rerand.step.effects[0] {
+        Effect::Run {
+            id,
+            work: ViewEditorWork::RunIsolatedPreview { .. },
+        } => *id,
+        other => panic!("expected RunIsolatedPreview, got {other:?}"),
+    };
+
+    // Preview reports mount_plan_digest change -> Save MUST require ConfirmMountChanges!
+    let preview_done = store.receive(
+        preview_tid,
+        ViewEditorReply::PreviewReady {
+            preview: Box::new(ViewPreviewResult {
+                sections: Vec::new(),
+                rows: Vec::new(),
+                total_rows: 12,
+                mount_diff: Some(MountDiffPreview {
+                    current_digest: Some("dig-old".into()),
+                    proposed_digest: Some("dig-new".into()),
+                    mount_changed: true,
+                    publish_changed: false,
+                    added_paths: Vec::new(),
+                    removed_paths: Vec::new(),
+                    renamed_paths: Vec::new(),
+                    conflicts: Vec::new(),
+                    truncated: false,
+                    requires_confirmation: true,
+                }),
+            }),
+        },
+    );
+    assert!(preview_done.view.mount_confirmation_required);
+
+    let save_blocked = store.send(ViewEditorIntent::Save {
+        command_id: "cmd-save-1".into(),
+    });
+    assert!(save_blocked.step.effects.is_empty());
+    assert!(save_blocked.step.facts.iter().any(|f| matches!(
+        f,
+        ViewEditorFact::MountConfirmationRequired { .. }
+    )));
+
+    // Confirm mount changes -> Save now dispatches with expected_version = v5!
+    let _ = store.send(ViewEditorIntent::ConfirmMountChanges);
+    let save_go = store.send(ViewEditorIntent::Save {
+        command_id: "cmd-save-2".into(),
+    });
+    let save_tid = match &save_go.step.effects[0] {
+        Effect::Run {
+            id,
+            work: ViewEditorWork::SaveView { expected_version, .. },
+        } => {
+            assert_eq!(*expected_version, Some(ver(5)));
+            *id
+        }
+        other => panic!("expected SaveView, got {other:?}"),
+    };
+
+    // OCC Conflict -> enters ConflictResolution (never blind overwrite!)
+    let mut remote = record.clone();
+    remote.spec.name = "Remote Edited".into();
+    let conflicted = store.receive(
+        save_tid,
+        ViewEditorReply::SaveConflict {
+            current_remote: Box::new(remote),
+            remote_version: ver(6),
+        },
+    );
+    assert!(matches!(
+        conflicted.view.phase,
+        ViewEditorPhase::Conflict { .. }
+    ));
+
+    // ResolveConflictRebaseRetry retries with expected_version = v6!
+    let mut rebased = store.state().view().draft.clone();
+    rebased.name = "Merged Name".into();
+    let retry = store.send(ViewEditorIntent::ResolveConflictRebaseRetry {
+        command_id: "cmd-save-3".into(),
+        resolved_spec: Box::new(rebased),
+    });
+    let retry_tid = match &retry.step.effects[0] {
+        Effect::Run {
+            id,
+            work: ViewEditorWork::SaveView { expected_version, .. },
+        } => {
+            assert_eq!(*expected_version, Some(ver(6)));
+            *id
+        }
+        other => panic!("expected rebased SaveView, got {other:?}"),
+    };
+    let _ = store.receive(
+        retry_tid,
+        ViewEditorReply::Saved {
+            record: Box::new(record.clone()),
+            new_version: ver(7),
+        },
+    );
+
+    // SaveAs strips mount and emits SavedAsNewView { open_unpinned_tab: true }!
+    let save_as = store.send(ViewEditorIntent::SaveAs {
+        new_name: "My Random Copy".into(),
+    });
+    let save_as_tid = match &save_as.step.effects[0] {
+        Effect::Run {
+            id,
+            work: ViewEditorWork::SaveAsView { spec, .. },
+        } => {
+            assert!(spec.mount.is_none(), "SaveAs MUST strip mount/publish!");
+            assert_eq!(spec.name, "My Random Copy");
+            *id
+        }
+        other => panic!("expected SaveAsView, got {other:?}"),
+    };
+    let mut copy_rec = record;
+    copy_rec.item_id = "view-copy-99".into();
+    copy_rec.spec.name = "My Random Copy".into();
+    copy_rec.spec.mount = None;
+    assert!(validate_view_spec(&copy_rec.spec).is_ok());
+    let done_as = store.receive(
+        save_as_tid,
+        ViewEditorReply::SavedAs {
+            record: Box::new(copy_rec),
+            new_version: ver(8),
+        },
+    );
+    assert!(done_as.step.facts.iter().any(|f| matches!(
+        f,
+        ViewEditorFact::SavedAsNewView {
+            open_unpinned_tab: true,
+            ..
+        }
+    )));
+}
+
+// ============================================================================
+// 12. MediaStageSession: B03 nav, re-randomize identity, stale gen, close drain
+// ============================================================================
+
+#[test]
+fn media_stage_navigation_rerandomize_stale_rejection_retry_and_close_drain() {
+    let seq = MediaSequence::Works {
+        groups: vec![
+            WorkMediaGroup {
+                work_id: "w1".into(),
+                title: "Work 1".into(),
+                rating100: None,
+                members: vec![
+                    sample_media_target("w1-m1", Some("w1"), MediaItemKind::Video),
+                    sample_media_target("w1-m2", Some("w1"), MediaItemKind::Image),
+                ],
+            },
+            WorkMediaGroup {
+                work_id: "w2".into(),
+                title: "Work 2".into(),
+                rating100: Some(80),
+                members: vec![sample_media_target(
+                    "w2-m1",
+                    Some("w2"),
+                    MediaItemKind::Video,
+                )],
+            },
+        ],
+    };
+
+    let mut store = Store::new(MediaStageSession::new("media-1"));
+
+    // First open MUST start Paused (B03).
+    let open = store.send(MediaStageIntent::OpenSequence {
+        sequence: seq,
+        group_index: 0,
+        member_index: 0,
+    });
+    assert_eq!(open.view.playback_intent, PlaybackIntent::Paused);
+    assert_eq!(open.view.media_generation, 1);
+
+    // Hit start boundary on NavigatePrevItem -> emits BoundaryNotice!
+    let start_b = store.send(MediaStageIntent::NavigatePrevItem);
+    assert!(start_b.step.facts.iter().any(|f| matches!(
+        f,
+        MediaStageFact::HitBoundary {
+            notice: BoundaryNotice::StartOfSequence,
+            ..
+        }
+    )));
+
+    // Start playing, then NavigateNextItem -> preserves Playing intent across item switches!
+    let _ = store.send(MediaStageIntent::Play);
+    let next1 = store.send(MediaStageIntent::NavigateNextItem);
+    assert_eq!(next1.view.media_generation, 2);
+    assert_eq!(next1.view.current_target.as_ref().unwrap().file_id, "w1-m2");
+    assert_eq!(next1.view.playback_intent, PlaybackIntent::Playing);
+
+    // NavigateNextItem again wraps from w1's last member to w2's first member!
+    let next2 = store.send(MediaStageIntent::NavigateNextItem);
+    assert_eq!(next2.view.current_target.as_ref().unwrap().file_id, "w2-m1");
+
+    // NavigatePrevWork jumps to w1's first member (`w1-m1`)!
+    let prev_w = store.send(MediaStageIntent::NavigatePrevWork);
+    assert_eq!(
+        prev_w.view.current_target.as_ref().unwrap().file_id,
+        "w1-m1"
+    );
+    let cur_gen = prev_w.view.media_generation;
+
+    // Observe valid position, then re-randomize sequence order [w2, w1]:
+    // MUST keep playing w1-m1 at its position AND resolve successor by stable identity!
+    let _ = store.send(MediaStageIntent::ObservePosition {
+        media_generation: cur_gen,
+        position_ms: 5_500,
+        duration_ms: Some(12_000),
+    });
+    let reordered = MediaSequence::Works {
+        groups: vec![
+            WorkMediaGroup {
+                work_id: "w2".into(),
+                title: "Work 2".into(),
+                rating100: Some(80),
+                members: vec![sample_media_target(
+                    "w2-m1",
+                    Some("w2"),
+                    MediaItemKind::Video,
+                )],
+            },
+            WorkMediaGroup {
+                work_id: "w1".into(),
+                title: "Work 1".into(),
+                rating100: None,
+                members: vec![
+                    sample_media_target("w1-m1", Some("w1"), MediaItemKind::Video),
+                    sample_media_target("w1-m2", Some("w1"), MediaItemKind::Image),
+                ],
+            },
+        ],
+    };
+    let upd = store.send(MediaStageIntent::UpdateSequence {
+        sequence: reordered,
+    });
+    assert_eq!(upd.view.current_target.as_ref().unwrap().file_id, "w1-m1");
+    assert_eq!(upd.view.position_ms, 5_500);
+    assert_eq!(upd.view.group_index, Some(1));
+
+    // Stale frame/position/error from old generation MUST be strictly rejected!
+    let stale_frame = store.send(MediaStageIntent::ObserveFrame {
+        media_generation: 1,
+        position_ms: 99_999,
+    });
+    assert_eq!(stale_frame.view.position_ms, 5_500);
+    assert!(stale_frame.step.facts.iter().any(|f| matches!(
+        f,
+        MediaStageFact::StaleObservationRejected {
+            observed_generation: 1,
+            ..
+        }
+    )));
+
+    // Read error keeps current target & position and offers RetryCurrent (NEVER silently skips!).
+    let err_step = store.send(MediaStageIntent::ObserveError {
+        media_generation: cur_gen,
+        error: MediaStageError {
+            kind: MediaStageErrorKind::VersionChanged,
+            message: "hash mismatch".into(),
+            error_id: None,
+            can_retry_in_place: true,
+        },
+    });
+    assert!(matches!(
+        err_step.view.playback_state,
+        PlaybackState::Error { .. }
+    ));
+    assert_eq!(
+        err_step.view.current_target.as_ref().unwrap().file_id,
+        "w1-m1"
+    );
+    let retry = store.send(MediaStageIntent::RetryCurrent);
+    assert!(retry.step.effects.iter().any(|e| matches!(
+        e,
+        Effect::Run {
+            work: MediaStageWork::OpenMedia { target, .. },
+            ..
+        } if target.file_id == "w1-m1"
+    )));
+
+    // Strict multi-phase idempotent close drain!
+    let c1 = store.send(MediaStageIntent::Close);
+    assert_eq!(c1.view.close_phase, MediaStageClosePhase::DrainingReads);
+    let drain_id = match &c1.step.effects[0] {
+        Effect::Run {
+            id,
+            work: MediaStageWork::DrainReads { .. },
+        } => *id,
+        other => panic!("expected DrainReads, got {other:?}"),
+    };
+    let c2 = store.send(MediaStageIntent::Close);
+    assert!(c2.step.effects.is_empty());
+    assert!(c2.step.facts.iter().any(|f| matches!(
+        f,
+        MediaStageFact::CloseCoalesced {
+            coalesced_count: 1,
+            ..
+        }
+    )));
+
+    let r1 = store.receive(drain_id, MediaStageReply::ReadsDrained { error: None });
+    let stop_id = match &r1.step.effects[0] {
+        Effect::Run {
+            id,
+            work: MediaStageWork::StopAudio { .. },
+        } => *id,
+        other => panic!("expected StopAudio, got {other:?}"),
+    };
+    let r2 = store.receive(stop_id, MediaStageReply::AudioStopped { error: None });
+    let rel_id = match &r2.step.effects[0] {
+        Effect::Run {
+            id,
+            work: MediaStageWork::ReleaseSurfaces { .. },
+        } => *id,
+        other => panic!("expected ReleaseSurfaces, got {other:?}"),
+    };
+    let r3 = store.receive(rel_id, MediaStageReply::SurfacesReleased { error: None });
+    let ack_id = match &r3.step.effects[0] {
+        Effect::Run {
+            id,
+            work: MediaStageWork::AwaitBackendClose { .. },
+        } => *id,
+        other => panic!("expected AwaitBackendClose, got {other:?}"),
+    };
+    let r4 = store.receive(ack_id, MediaStageReply::BackendClosed { error: None });
+    let rust_id = match &r4.step.effects[0] {
+        Effect::Run {
+            id,
+            work: MediaStageWork::CloseRustReader { .. },
+        } => *id,
+        other => panic!("expected CloseRustReader, got {other:?}"),
+    };
+    let r5 = store.receive(rust_id, MediaStageReply::RustReaderClosed { error: None });
+    match &r5.view.close_phase {
+        MediaStageClosePhase::Closed { report } => {
+            assert_eq!(report.coalesced_close_requests, 1);
+            assert!(report.is_clean());
+        }
+        other => panic!("expected Closed phase, got {other:?}"),
+    }
+}
+
+// ============================================================================
+// 13. ThumbnailWindowSession: dedup, priority, empty cancel, late lease, budget
+// ============================================================================
+
+#[test]
+fn thumbnails_dedup_priority_empty_cancel_late_lease_and_pressure_budget() {
+    let budget = ResourceBudget {
+        max_active_players: 2,
+        max_concurrent_decodes: 2,
+        max_decoded_pixel_bytes: 1000,
+        max_visible_output_leases: 4,
+        max_cache_bytes: 1000,
+        cache_low_watermark_bytes: 400,
+    };
+    let mut store = Store::new(ThumbnailWindowSession::new("vp-list", budget));
+    let _ = store.send(ThumbnailIntent::SetActivePlayers { active_players: 2 });
+
+    let req = |hash: &str| ThumbnailRequest {
+        key: ThumbnailKey {
+            file_hash: hash.into(),
+            derivation_kind: ThumbnailDerivationKind::ImagePreview,
+            pixel_tier: ThumbnailPixelTier::Small,
+        },
+        file_id: format!("f-{hash}"),
+        expected_size: 200,
+    };
+
+    // Visible (with duplicate h1!) + Prefetch h3: visible ALWAYS precedes prefetch, duplicate deduped!
+    let s1 = store.send(ThumbnailIntent::SetViewport {
+        viewport_id: "vp-list".into(),
+        generation: 1,
+        visible: vec![req("h1"), req("h1"), req("h2")],
+        prefetch: vec![req("h3")],
+    });
+    assert_eq!(s1.step.effects.len(), 2, "max_concurrent_decodes == 2");
+    let mut tids = Vec::new();
+    for eff in &s1.step.effects {
+        if let Effect::Run {
+            id,
+            work:
+                ThumbnailWork::DecodeThumbnail {
+                    priority, request, ..
+                },
+        } = eff
+        {
+            assert_eq!(*priority, ThumbnailPriority::Visible);
+            tids.push((*id, request.key.clone()));
+        }
+    }
+    assert_eq!(tids.len(), 2);
+
+    // Complete h1 -> opens slot for prefetch h3!
+    let d1 = store.receive(
+        tids[0].0,
+        ThumbnailReply::Decoded {
+            key: tids[0].1.clone(),
+            generation: 1,
+            lease_id: "lease-h1".into(),
+            decoded_bytes: 200,
+            cache_bytes: 600,
+        },
+    );
+    let h3_tid = d1
+        .step
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Run {
+                id,
+                work:
+                    ThumbnailWork::DecodeThumbnail {
+                        priority, request, ..
+                    },
+            } if *priority == ThumbnailPriority::Prefetch && request.key.file_hash == "h3" => {
+                Some(*id)
+            }
+            _ => None,
+        })
+        .expect("prefetch h3 should start once slot opens");
+
+    // ApplyBudgetPressure: cancels prefetch h3 & reclaims cache while ALWAYS protecting 2 players!
+    let pressure = store.send(ThumbnailIntent::ApplyBudgetPressure);
+    assert!(
+        pressure
+            .step
+            .effects
+            .contains(&Effect::Cancel { id: h3_tid })
+    );
+    assert!(pressure.step.facts.iter().any(|f| matches!(
+        f,
+        ThumbnailFact::PressureReclaimed {
+            cancelled_prefetch: 1,
+            protected_active_players: 2,
+            ..
+        }
+    )));
+    assert_eq!(pressure.view.active_players, 2);
+
+    // Move viewport to gen 2 with empty visible set -> cancels obsolete h2 & releases h1 lease!
+    let empty = store.send(ThumbnailIntent::SetViewport {
+        viewport_id: "vp-list".into(),
+        generation: 2,
+        visible: Vec::new(),
+        prefetch: Vec::new(),
+    });
+    assert!(
+        empty
+            .step
+            .effects
+            .contains(&Effect::Cancel { id: tids[1].0 })
+    );
+    assert!(empty.step.effects.iter().any(|e| matches!(
+        e,
+        Effect::Run {
+            work: ThumbnailWork::ReleaseLease { lease_id, .. },
+            ..
+        } if lease_id == "lease-h1"
+    )));
+
+    // Late completion with stale generation MUST immediately release lease!
+    let s3 = store.send(ThumbnailIntent::SetViewport {
+        viewport_id: "vp-list".into(),
+        generation: 3,
+        visible: vec![req("h9")],
+        prefetch: Vec::new(),
+    });
+    let h9_tid = match &s3.step.effects[0] {
+        Effect::Run { id, .. } => *id,
+        _ => panic!("expected DecodeThumbnail h9"),
+    };
+    let late_gen = store.receive(
+        h9_tid,
+        ThumbnailReply::Decoded {
+            key: req("h9").key,
+            generation: 2,
+            lease_id: "lease-stale-h9".into(),
+            decoded_bytes: 200,
+            cache_bytes: 200,
+        },
+    );
+    assert!(late_gen.step.effects.iter().any(|e| matches!(
+        e,
+        Effect::Run {
+            work: ThumbnailWork::ReleaseLease { lease_id, .. },
+            ..
+        } if lease_id == "lease-stale-h9"
+    )));
+    assert!(late_gen.step.facts.iter().any(|f| matches!(
+        f,
+        ThumbnailFact::LateCompletionDiscarded {
+            observed_generation: 2,
+            current_generation: 3,
+            ..
+        }
+    )));
+}
+
+// ============================================================================
+// 14. SubscriptionOps: groups, account isolation, RunNow, PaidSync safety
+// ============================================================================
+
+#[test]
+fn management_subscription_ops_groups_run_now_and_paid_sync() {
+    let mut store = Store::new(SubscriptionOps::new("node-1", "ws-1"));
+
+    let lg = store.send(SubscriptionOpsIntent::LoadProviderGroups);
+    let lg_tid = match &lg.step.effects[0] {
+        Effect::Run { id, .. } => *id,
+        _ => panic!("expected ListProviderGroups"),
+    };
+    let _ = store.receive(
+        lg_tid,
+        SubscriptionOpsReply::ProviderGroupsLoaded {
+            groups: vec![
+                sample_provider_group("provider-a", vec![("acct-a1", true)]),
+                sample_provider_group("provider-b", vec![("acct-b1", true)]),
+            ],
+        },
+    );
+
+    // Cross-group account leak MUST be rejected by capability-driven validation!
+    let bad_draft = sample_subscription_draft("provider-a", "acct-b1", "creator-1");
+    let bad = store.send(SubscriptionOpsIntent::CreateSubscription {
+        command_id: "cmd-bad".into(),
+        provider_id: "provider-a".into(),
+        draft: Box::new(bad_draft),
+    });
+    assert!(bad.step.effects.is_empty());
+    assert!(bad.step.facts.iter().any(|f| matches!(
+        f,
+        SubscriptionOpsFact::ValidationRejected { .. }
+    )));
+
+    // Valid draft in empty group dispatches EnsureSubscription!
+    let good_draft = sample_subscription_draft("provider-a", "acct-a1", "creator-1");
+    let good = store.send(SubscriptionOpsIntent::CreateSubscription {
+        command_id: "cmd-good".into(),
+        provider_id: "provider-a".into(),
+        draft: Box::new(good_draft.clone()),
+    });
+    let ens_tid = match &good.step.effects[0] {
+        Effect::Run {
+            id,
+            work: SubscriptionOpsWork::EnsureSubscription { .. },
+        } => *id,
+        other => panic!("expected EnsureSubscription, got {other:?}"),
+    };
+    let _ = store.receive(
+        ens_tid,
+        SubscriptionOpsReply::SubscriptionUpserted {
+            entry: Box::new(SubscriptionRowState {
+                subscription_id: "sub-1".into(),
+                revision: 1,
+                draft: good_draft,
+                next_check_at_ms: Some(1_000_000),
+                blocked_reason: None,
+                effective_route: EffectiveRouteDisplay {
+                    source: EffectiveRouteSource::SubscriptionConfig,
+                    choice: Some(RouteChoiceValue::Direct),
+                    ready: true,
+                    unavailable_reason: None,
+                },
+                active_run_command_id: None,
+                active_route_choice: None,
+                live_progress: None,
+                run_now: None,
+                last_settled_run: None,
+                settled_quarantine_count: 0,
+                run_history: Vec::new(),
+            }),
+        },
+    );
+
+    // RunNow tracks request_id vs run_command_id separately and deduplicates while pending!
+    let rn = store.send(SubscriptionOpsIntent::RunNow {
+        request_id: "req-1".into(),
+        subscription_id: "sub-1".into(),
+        expected_revision: 1,
+        defer: true,
+    });
+    let rn_tid = match &rn.step.effects[0] {
+        Effect::Run {
+            id,
+            work:
+                SubscriptionOpsWork::RunSubscriptionNow {
+                    request_id,
+                    defer: true,
+                    query: false,
+                    cancel: false,
+                    ..
+                },
+        } => {
+            assert_eq!(request_id, "req-1");
+            *id
+        }
+        other => panic!("expected RunSubscriptionNow, got {other:?}"),
+    };
+    let dup_rn = store.send(SubscriptionOpsIntent::RunNow {
+        request_id: "req-2".into(),
+        subscription_id: "sub-1".into(),
+        expected_revision: 1,
+        defer: true,
+    });
+    assert!(dup_rn.step.effects.is_empty());
+    assert!(dup_rn.step.facts.iter().any(|f| matches!(
+        f,
+        SubscriptionOpsFact::RunNowPendingDeduplicated {
+            existing_request_id,
+            ..
+        } if existing_request_id == "req-1"
+    )));
+
+    let rn_ok = store.receive(
+        rn_tid,
+        SubscriptionOpsReply::RunNowReceipt {
+            subscription_id: "sub-1".into(),
+            state: RunNowState::Accepted {
+                request_id: "req-1".into(),
+                run_command_id: "job-run-77".into(),
+            },
+        },
+    );
+    assert!(rn_ok.step.facts.iter().any(|f| matches!(
+        f,
+        SubscriptionOpsFact::RunNowLinkedToJob {
+            request_id,
+            run_command_id,
+            ..
+        } if request_id == "req-1" && run_command_id == "job-run-77"
+    )));
+
+    // Separate WithdrawPendingRunNow vs ToggleEnabled (disable schedule)!
+    let wd = store.send(SubscriptionOpsIntent::WithdrawPendingRunNow {
+        subscription_id: "sub-1".into(),
+        request_id: "req-1".into(),
+        expected_revision: 1,
+    });
+    assert!(wd.step.effects.iter().any(|e| matches!(
+        e,
+        Effect::Run {
+            work: SubscriptionOpsWork::RunSubscriptionNow { cancel: true, .. },
+            ..
+        }
+    )));
+
+    // PaidSync safety: incomplete preview FORBIDS pause_missing == true, and expired preview is rejected!
+    let pv = store.send(SubscriptionOpsIntent::RequestPaidSyncPreview {
+        provider_id: "provider-a".into(),
+        account_id: "acct-a1".into(),
+        route: RouteChoiceValue::Direct,
+    });
+    let pv_tid = match &pv.step.effects[0] {
+        Effect::Run { id, .. } => *id,
+        _ => panic!("expected PreviewPaidSync"),
+    };
+    let _ = store.dispatch_at(
+        1000,
+        Input::Receive {
+            id: pv_tid,
+            reply: SubscriptionOpsReply::PaidSyncPreviewLoaded {
+                preview: Box::new(PaidSyncPreviewState {
+                    preview_id: "pv-1".into(),
+                    node_id: "node-1".into(),
+                    workspace_id: "ws-1".into(),
+                    provider: "provider-a".into(),
+                    account_id: "acct-a1".into(),
+                    batch_id: "batch-1".into(),
+                    rule_version: 1,
+                    created_at_ms: 1000,
+                    expires_at_ms: 5000,
+                    complete: false,
+                    incomplete_reason: Some("page truncated".into()),
+                    items: Vec::new(),
+                    added_count: 2,
+                    existing_count: 1,
+                    conflict_count: 0,
+                    may_pause_count: 1,
+                    last_receipt: None,
+                }),
+            },
+        },
+    );
+    let rej_incomplete = store.dispatch_at(
+        2000,
+        Input::Send(SubscriptionOpsIntent::ConfirmApplyPaidSync {
+            command_id: "cmd-paid-1".into(),
+            pause_missing: true,
+        }),
+    );
+    assert!(rej_incomplete.step.effects.is_empty());
+    assert!(rej_incomplete.step.facts.iter().any(|f| matches!(
+        f,
+        SubscriptionOpsFact::PaidSyncRejected { .. }
+    )));
+
+    // After expires_at_ms (6000 > 5000), even pause_missing=false MUST be rejected!
+    let rej_expired = store.dispatch_at(
+        6000,
+        Input::Send(SubscriptionOpsIntent::ConfirmApplyPaidSync {
+            command_id: "cmd-paid-2".into(),
+            pause_missing: false,
+        }),
+    );
+    assert!(rej_expired.step.effects.is_empty());
+    assert!(rej_expired.step.facts.iter().any(|f| matches!(
+        f,
+        SubscriptionOpsFact::PaidSyncRejected { .. }
+    )));
+}
+
+// ============================================================================
+// 15. RouteOps: write-only URLs, effective precedence, frozen in-flight routes
+// ============================================================================
+
+#[test]
+fn management_route_ops_write_only_precedence_and_frozen_runs() {
+    let mut store = Store::new(RouteOps::new("node-1"));
+
+    // Write-only URL feed: snapshot NEVER stores or echoes raw URL!
+    let sub = store.send(RouteOpsIntent::SubscribeRouteFeed {
+        subscription_id: "feed-secret".into(),
+        url: "https://secret.example.invalid/token=supersecret123".into(),
+        first_port: 10800,
+        fetch_route: RouteChoiceValue::Direct,
+    });
+    let serialized = serde_json::to_string(&sub.view).unwrap();
+    assert!(!serialized.contains("supersecret123"));
+    assert_eq!(
+        mask_route_subscription_label("feed-secret"),
+        "subscription:feed-secret (url hidden)"
+    );
+
+    let load = store.send(RouteOpsIntent::LoadRoutes);
+    let load_tid = match &load.step.effects[0] {
+        Effect::Run { id, .. } => *id,
+        _ => panic!("expected ListRoutes"),
+    };
+    let loaded = store.receive(
+        load_tid,
+        RouteOpsReply::RoutesLoaded {
+            catalog: RouteCatalogSnapshot {
+                generation: 4,
+                direct_enabled: true,
+                active_leases: 1,
+                queued_leases: 0,
+                closed: false,
+                candidate_pending: false,
+                failure: None,
+                subscriptions: vec![RouteSubscriptionDisplay {
+                    subscription_id: "feed-secret".into(),
+                    masked_label: mask_route_subscription_label("feed-secret"),
+                    node_count: 1,
+                    refresh_pending: false,
+                    last_refreshed_at_ms: Some(1000),
+                    last_error: None,
+                }],
+                nodes: vec![RouteNodeDisplay {
+                    id: "rn-1".into(),
+                    name: "Edge 1".into(),
+                    enabled: true,
+                    subscription_id: "feed-secret".into(),
+                }],
+                pools: vec![RoutePoolDisplay {
+                    id: "pool-1".into(),
+                    node_ids: vec!["rn-1".into()],
+                    selected_node: "rn-1".into(),
+                }],
+            },
+        },
+    );
+
+    // Effective route precedence: ProviderOverride -> SubscriptionConfig -> Unconfigured!
+    let r_unconf = resolve_effective_route(
+        "prov-x",
+        None,
+        &RouteChoiceValue::Inherit,
+        &loaded.view.catalog,
+    );
+    assert_eq!(r_unconf.source, EffectiveRouteSource::Unconfigured);
+    assert!(!r_unconf.ready);
+
+    let r_sub = resolve_effective_route(
+        "prov-x",
+        None,
+        &RouteChoiceValue::Pool {
+            pool_id: "pool-1".into(),
+        },
+        &loaded.view.catalog,
+    );
+    assert_eq!(r_sub.source, EffectiveRouteSource::SubscriptionConfig);
+    assert!(r_sub.ready);
+
+    let r_over = resolve_effective_route(
+        "prov-x",
+        Some(&RouteChoiceValue::Node {
+            node_id: "rn-1".into(),
+        }),
+        &RouteChoiceValue::Direct,
+        &loaded.view.catalog,
+    );
+    assert_eq!(r_over.source, EffectiveRouteSource::ProviderOverride);
+    assert_eq!(
+        r_over.choice,
+        Some(RouteChoiceValue::Node {
+            node_id: "rn-1".into()
+        })
+    );
+
+    // Freeze active route on in-flight run -> updating ProviderOverride MUST NOT mutate frozen run!
+    let _ = store.send(RouteOpsIntent::FreezeRunRoute {
+        run_command_id: "run-9".into(),
+        route: RouteChoiceValue::Node {
+            node_id: "rn-1".into(),
+        },
+    });
+    let after_override = store.send(RouteOpsIntent::SetProviderOverride {
+        provider_id: "prov-x".into(),
+        route: RouteChoiceValue::Direct,
+    });
+    assert_eq!(
+        after_override.view.frozen_run_routes["run-9"],
+        RouteChoiceValue::Node {
+            node_id: "rn-1".into()
+        }
+    );
+}
+
+// ============================================================================
+// 16. ActivitySession: shared observation refcount, staleness, ViewThisBatch
+// ============================================================================
+
+#[test]
+fn management_activity_shared_observation_staleness_and_view_this_batch() {
+    let mut store = Store::new(ActivitySession::new("node-1", "ws-1"));
+
+    let key = JobObservationKey {
+        node_id: "node-1".into(),
+        workspace_id: "ws-1".into(),
+        namespace: "trove".into(),
+        run_command_id: "job-10".into(),
+    };
+
+    // Two surfaces (Subscription row + Jobs panel) observe the SAME job -> ONLY ONE StartWatchJobProgress!
+    let a1 = store.send(ActivityIntent::AcquireObservation {
+        key: key.clone(),
+        observer_id: "subscription-row".into(),
+    });
+    assert_eq!(a1.step.effects.len(), 1);
+    assert!(matches!(
+        &a1.step.effects[0],
+        Effect::Run {
+            work: ActivityWork::StartWatchJobProgress { key: k },
+            ..
+        } if k == &key
+    ));
+
+    let a2 = store.send(ActivityIntent::AcquireObservation {
+        key: key.clone(),
+        observer_id: "jobs-panel".into(),
+    });
+    assert!(
+        a2.step.effects.is_empty(),
+        "second observer MUST share existing WatchJobProgress stream!"
+    );
+
+    // Frame with exact_percent = 99.8 while Running MUST clamp display_percent <= 99!
+    let f1 = store.dispatch_at(
+        1000,
+        Input::Send(ActivityIntent::ReceiveProgressFrame {
+            key: key.clone(),
+            progress: Box::new(JobProgressView {
+                watermark: ObservationWatermark {
+                    attempt: 1,
+                    generation: 1,
+                    sequence: 10,
+                    stage_instance: 1,
+                    observation_id: "obs-1".into(),
+                },
+                state: ObservedJobState::Running,
+                phase: "source_download".into(),
+                completed: 998,
+                total: Some(1000),
+                total_kind: TotalKind::Exact,
+                exact_percent: Some(99.8),
+                display_percent: Some(100),
+                bytes_retried: 0,
+                rate_per_sec: Some(100.0),
+                eta_seconds: Some(1),
+                eta_basis: "ewma".into(),
+                waiting_reason: WaitingReason::None,
+                observation_stale: false,
+                targets_known: 2,
+                targets_done: 1,
+                targets_final: true,
+                last_sample_at_ms: 1000,
+                stage_meters: Vec::new(),
+            }),
+            active_targets: Vec::new(),
+        }),
+    );
+    let job10 = f1
+        .view
+        .jobs
+        .iter()
+        .find(|j| j.run_command_id == "job-10")
+        .unwrap();
+    assert_eq!(job10.progress.display_percent, Some(99));
+
+    // Stale frame (sequence 9 < 10) MUST be strictly rejected!
+    let stale = store.dispatch_at(
+        1100,
+        Input::Send(ActivityIntent::ReceiveProgressFrame {
+            key: key.clone(),
+            progress: Box::new(JobProgressView {
+                watermark: ObservationWatermark {
+                    attempt: 1,
+                    generation: 1,
+                    sequence: 9,
+                    stage_instance: 1,
+                    observation_id: "obs-1".into(),
+                },
+                state: ObservedJobState::Running,
+                ..JobProgressView::default()
+            }),
+            active_targets: Vec::new(),
+        }),
+    );
+    assert!(stale.step.facts.iter().any(|f| matches!(
+        f,
+        ActivityFact::StaleFrameRejected {
+            observed_sequence: 9,
+            current_sequence: 10,
+            ..
+        }
+    )));
+
+    // Disconnect -> after OBSERVATION_STALE_AFTER_MS (<= 1000ms), observation_stale=true & ETA stops!
+    let _ = store.dispatch_at(
+        2000,
+        Input::Send(ActivityIntent::StreamDisconnected { key: key.clone() }),
+    );
+    let ticked = store.dispatch_at(
+        2000 + OBSERVATION_STALE_AFTER_MS,
+        Input::Send(ActivityIntent::TickStaleness),
+    );
+    let job10_stale = ticked
+        .view
+        .jobs
+        .iter()
+        .find(|j| j.run_command_id == "job-10")
+        .unwrap();
+    assert!(job10_stale.progress.observation_stale);
+    assert_eq!(job10_stale.progress.eta_seconds, None);
+    assert_eq!(
+        job10_stale.progress.waiting_reason,
+        WaitingReason::Disconnected
+    );
+
+    // Release first observer -> watch stays alive; release last observer -> stops watch WITHOUT cancelling job!
+    let rel1 = store.send(ActivityIntent::ReleaseObservation {
+        key: key.clone(),
+        observer_id: "subscription-row".into(),
+    });
+    assert!(rel1.step.effects.is_empty());
+
+    let rel2 = store.send(ActivityIntent::ReleaseObservation {
+        key: key.clone(),
+        observer_id: "jobs-panel".into(),
+    });
+    assert!(rel2.step.effects.iter().any(|e| matches!(
+        e,
+        Effect::Run {
+            work: ActivityWork::StopWatchJobProgress { key: k },
+            ..
+        } if k == &key
+    )));
+    assert!(rel2.step.effects.iter().all(|e| !matches!(
+        e,
+        Effect::Run {
+            work: ActivityWork::CancelJob { .. },
+            ..
+        }
+    )));
+    assert!(rel2.step.facts.iter().any(|f| matches!(
+        f,
+        ActivityFact::ObservationStoppedWithoutCancellingJob { .. }
+    )));
+
+    // ViewThisBatch: 124 processed (119 skipped + 5 failed => 0 imported) -> Empty!
+    let open_b = store.send(ActivityIntent::OpenViewThisBatch {
+        run_command_id: "job-empty".into(),
+    });
+    let b_tid = match &open_b.step.effects[0] {
+        Effect::Run { id, .. } => *id,
+        _ => panic!("expected ListJobResults"),
+    };
+    let mut empty_entries = Vec::new();
+    for i in 0..119 {
+        empty_entries.push(BatchResultEntry {
+            target_key: format!("skip-{i}"),
+            outcome: BatchResultOutcome::Skipped,
+            projected: false,
+            quarantined: false,
+            directory: false,
+            file_id: None,
+            work_id: None,
+        });
+    }
+    for i in 0..5 {
+        empty_entries.push(BatchResultEntry {
+            target_key: format!("fail-{i}"),
+            outcome: BatchResultOutcome::Failed,
+            projected: false,
+            quarantined: false,
+            directory: false,
+            file_id: None,
+            work_id: None,
+        });
+    }
+    let res_empty = store.receive(
+        b_tid,
+        ActivityReply::JobResultsLoaded {
+            run_command_id: "job-empty".into(),
+            coverage: ResultsCoverage::Complete,
+            entries: empty_entries,
+            next_cursor: None,
+            local_visible_files: None,
+        },
+    );
+    let bv = res_empty.view.view_this_batch.as_ref().unwrap();
+    assert_eq!(bv.status, BatchViewStatus::Empty);
+    assert_eq!(bv.imported_file_count(), 0);
+    assert_eq!(bv.skipped_count, 119);
+    assert_eq!(bv.failed_count, 5);
+
+    // ViewThisBatch: SyncLag -> local recheck resolves to Ready with deduplicated file_ids & work_ids!
+    let open_lag = store.send(ActivityIntent::OpenViewThisBatch {
+        run_command_id: "job-lag".into(),
+    });
+    let lag_tid = match &open_lag.step.effects[0] {
+        Effect::Run { id, .. } => *id,
+        _ => panic!("expected ListJobResults"),
+    };
+    let lag_res = store.receive(
+        lag_tid,
+        ActivityReply::JobResultsLoaded {
+            run_command_id: "job-lag".into(),
+            coverage: ResultsCoverage::Complete,
+            entries: vec![BatchResultEntry {
+                target_key: "t-1".into(),
+                outcome: BatchResultOutcome::Added,
+                projected: true,
+                quarantined: false,
+                directory: false,
+                file_id: Some("f-new-1".into()),
+                work_id: Some("w-new-1".into()),
+            }],
+            next_cursor: None,
+            local_visible_files: Some(BTreeSet::new()),
+        },
+    );
+    assert_eq!(
+        lag_res.view.view_this_batch.as_ref().unwrap().status,
+        BatchViewStatus::SyncLag
+    );
+
+    let recheck = store.send(ActivityIntent::RecheckBatchLocalVisibility);
+    let rc_tid = match &recheck.step.effects[0] {
+        Effect::Run { id, .. } => *id,
+        _ => panic!("expected CheckLocalFileVisibility"),
+    };
+    let mut visible_map = BTreeMap::new();
+    visible_map.insert("f-new-1".into(), vec!["w-new-1".into()]);
+    let ready = store.receive(
+        rc_tid,
+        ActivityReply::LocalFileVisibilityChecked {
+            run_command_id: "job-lag".into(),
+            visible_file_to_works: visible_map,
+        },
+    );
+    let bv_ready = ready.view.view_this_batch.as_ref().unwrap();
+    assert_eq!(bv_ready.status, BatchViewStatus::Ready);
+    assert_eq!(bv_ready.imported_file_ids, vec!["f-new-1".to_owned()]);
+    assert_eq!(bv_ready.imported_work_ids, vec!["w-new-1".to_owned()]);
+
+    // ViewThisBatch: Expired coverage MUST NOT guess by import date!
+    let open_exp = store.send(ActivityIntent::OpenViewThisBatch {
+        run_command_id: "job-exp".into(),
+    });
+    let exp_tid = match &open_exp.step.effects[0] {
+        Effect::Run { id, .. } => *id,
+        _ => panic!("expected ListJobResults"),
+    };
+    let exp_res = store.receive(
+        exp_tid,
+        ActivityReply::JobResultsLoaded {
+            run_command_id: "job-exp".into(),
+            coverage: ResultsCoverage::Expired,
+            entries: Vec::new(),
+            next_cursor: None,
+            local_visible_files: None,
+        },
+    );
+    assert_eq!(
+        exp_res.view.view_this_batch.as_ref().unwrap().status,
+        BatchViewStatus::ResultsExpired
+    );
+}

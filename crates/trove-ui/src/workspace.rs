@@ -1,0 +1,2451 @@
+//! Workspace tabs, 3-state sidebar pinning, pane-tree operations, exact layout solver,
+//! progressive narrow degradation, tab recovery, and dual-playback audio ownership.
+
+use crate::error::{MediaItemKind, PaneId, SplitId, TabId, ViewSessionId};
+use rust_state::{Context, Feature, Input};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use trove_core::library::views::{SidebarPinState, ViewAnchor, ViewLayout};
+
+/// Default preferred ratio for a view + media player horizontal split (35% / 65%).
+pub const DEFAULT_VIEW_PLAYER_RATIO: f64 = 0.35;
+/// Default equal split ratio (50% / 50%).
+pub const DEFAULT_EQUAL_RATIO: f64 = 0.5;
+/// Default minimum width for a library view pane in logical points.
+pub const DEFAULT_MIN_VIEW_WIDTH: f64 = 300.0;
+/// Default minimum width for a media stage pane in logical points.
+pub const DEFAULT_MIN_MEDIA_WIDTH: f64 = 360.0;
+/// Default minimum height for any pane in logical points.
+pub const DEFAULT_MIN_PANE_HEIGHT: f64 = 200.0;
+
+/// Built-in sidebar tab IDs matching §02 & A01 (strictly excluding `_objects` and `date-type`).
+pub const TAB_SUBSCRIPTIONS: &str = "subscriptions";
+pub const TAB_RECENT_IMPORTS: &str = "recent_imports";
+pub const TAB_RATED: &str = "rated";
+pub const TAB_NATIVE: &str = "native";
+pub const TAB_IMPORTED_FILE: &str = "imported-file";
+pub const TAB_STASH: &str = "stash";
+pub const TAB_SIMILAR: &str = "similar";
+
+/// Fixed bottom sidebar destinations that never participate in 3-state pin sorting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FixedBottomEntryKind {
+    Routes,
+    Jobs,
+}
+
+/// Badge state shown on the fixed bottom `Jobs` entry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct JobsBadge {
+    pub active_count: u64,
+    pub has_error: bool,
+}
+
+/// Fixed bottom sidebar entry descriptor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct FixedBottomEntry {
+    pub kind: FixedBottomEntryKind,
+    pub title: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub jobs_badge: Option<JobsBadge>,
+}
+
+/// Split orientation inside a `PaneNode`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SplitAxis {
+    Horizontal,
+    Vertical,
+}
+
+/// Target edge for drag-to-split pane reorganization.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DropEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+/// Lightweight inspector target pinned inside one source view pane on single-click.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaneInspectorSelection {
+    pub row_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_id: Option<String>,
+}
+
+/// Saved view context copied when spawning a split tab from an independent view (B01).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewPaneContext {
+    pub view_id: String,
+    pub layout: Option<ViewLayout>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub query_override_json: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub column_path: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub selection: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor: Option<ViewAnchor>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub search_query: Option<String>,
+}
+
+/// State of a library view leaf pane.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewPaneState {
+    pub session_id: ViewSessionId,
+    pub context: ViewPaneContext,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inspector: Option<PaneInspectorSelection>,
+    #[serde(default)]
+    pub search_input_expanded: bool,
+    /// Optional minimum width required by all wide list columns before compact collapse.
+    #[serde(default)]
+    pub list_columns_min_width: Option<u32>,
+    /// Depth of active column navigator path (used for narrow ancestor collapse reporting).
+    #[serde(default)]
+    pub column_depth: usize,
+}
+
+/// Durable reference to the media currently loaded in a media pane.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaPaneBinding {
+    pub title: String,
+    pub row_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding_id: Option<String>,
+    pub file_id: String,
+    pub expected_hash: String,
+    pub expected_size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alias_occurrence: Option<String>,
+    pub media_kind: MediaItemKind,
+}
+
+/// State of a media player leaf pane.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaPaneState {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub binding: Option<MediaPaneBinding>,
+    pub position_ms: u64,
+    pub is_playing: bool,
+    pub was_playing_before_leave: bool,
+    /// Independent from sidebar `SidebarPinState` (B07): controls reuse on double-click.
+    pub player_pinned: bool,
+    pub volume: f32,
+    /// Manual mute ALWAYS takes precedence over focus/active-audio switching (B04).
+    pub user_muted: bool,
+}
+
+impl MediaPaneState {
+    pub fn paused(binding: MediaPaneBinding) -> Self {
+        Self {
+            binding: Some(binding),
+            position_ms: 0,
+            is_playing: false,
+            was_playing_before_leave: false,
+            player_pinned: false,
+            volume: 1.0,
+            user_muted: false,
+        }
+    }
+
+    pub fn media_kind(&self) -> MediaItemKind {
+        self.binding
+            .as_ref()
+            .map_or(MediaItemKind::Other, |b| b.media_kind)
+    }
+}
+
+/// Discriminant for a leaf pane in the pane tree.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PaneKind {
+    View(ViewPaneState),
+    Media(MediaPaneState),
+}
+
+/// One leaf pane with a stable `pane_id`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Pane {
+    pub pane_id: PaneId,
+    pub kind: PaneKind,
+}
+
+impl Pane {
+    pub fn is_view(&self) -> bool {
+        matches!(self.kind, PaneKind::View(_))
+    }
+
+    pub fn is_media(&self) -> bool {
+        matches!(self.kind, PaneKind::Media(_))
+    }
+
+    pub fn as_view(&self) -> Option<&ViewPaneState> {
+        match &self.kind {
+            PaneKind::View(v) => Some(v),
+            PaneKind::Media(_) => None,
+        }
+    }
+
+    pub fn as_view_mut(&mut self) -> Option<&mut ViewPaneState> {
+        match &mut self.kind {
+            PaneKind::View(v) => Some(v),
+            PaneKind::Media(_) => None,
+        }
+    }
+
+    pub fn as_media(&self) -> Option<&MediaPaneState> {
+        match &self.kind {
+            PaneKind::Media(m) => Some(m),
+            PaneKind::View(_) => None,
+        }
+    }
+
+    pub fn as_media_mut(&mut self) -> Option<&mut MediaPaneState> {
+        match &mut self.kind {
+            PaneKind::Media(m) => Some(m),
+            PaneKind::View(_) => None,
+        }
+    }
+}
+
+/// Binary split tree representing one workspace tab's content layout.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "node", rename_all = "snake_case", deny_unknown_fields)]
+pub enum PaneNode {
+    Leaf(Pane),
+    Split {
+        id: SplitId,
+        axis: SplitAxis,
+        /// User-persisted preferred split ratio in `(0.0, 1.0)`.
+        /// NEVER overwritten by automatic narrow degradation.
+        ratio: f64,
+        first: Box<PaneNode>,
+        second: Box<PaneNode>,
+    },
+}
+
+impl PaneNode {
+    /// Two views side-by-side at default 50% / 50% split (§02 & B02).
+    pub fn two_views(split_id: impl Into<String>, first: Pane, second: Pane) -> Self {
+        Self::Split {
+            id: split_id.into(),
+            axis: SplitAxis::Horizontal,
+            ratio: DEFAULT_EQUAL_RATIO,
+            first: Box::new(Self::Leaf(first)),
+            second: Box::new(Self::Leaf(second)),
+        }
+    }
+
+    /// One view + one media player side-by-side at default 35% / 65% split (§02 & B02).
+    pub fn view_and_player(split_id: impl Into<String>, view: Pane, player: Pane) -> Self {
+        Self::Split {
+            id: split_id.into(),
+            axis: SplitAxis::Horizontal,
+            ratio: DEFAULT_VIEW_PLAYER_RATIO,
+            first: Box::new(Self::Leaf(view)),
+            second: Box::new(Self::Leaf(player)),
+        }
+    }
+
+    /// Two `(view + player)` pairs stacked in two rows, each row left-view right-media (§02 & B02).
+    #[allow(clippy::too_many_arguments)]
+    pub fn two_view_player_pairs(
+        outer_split_id: impl Into<String>,
+        top_split_id: impl Into<String>,
+        bottom_split_id: impl Into<String>,
+        top_view: Pane,
+        top_player: Pane,
+        bottom_view: Pane,
+        bottom_player: Pane,
+    ) -> Self {
+        Self::Split {
+            id: outer_split_id.into(),
+            axis: SplitAxis::Vertical,
+            ratio: DEFAULT_EQUAL_RATIO,
+            first: Box::new(Self::view_and_player(top_split_id, top_view, top_player)),
+            second: Box::new(Self::view_and_player(
+                bottom_split_id,
+                bottom_view,
+                bottom_player,
+            )),
+        }
+    }
+
+    pub fn pane_count(&self) -> usize {
+        match self {
+            Self::Leaf(_) => 1,
+            Self::Split { first, second, .. } => first.pane_count() + second.pane_count(),
+        }
+    }
+
+    pub fn is_split(&self) -> bool {
+        matches!(self, Self::Split { .. })
+    }
+
+    pub fn collect_pane_ids(&self, out: &mut Vec<PaneId>) {
+        match self {
+            Self::Leaf(pane) => out.push(pane.pane_id.clone()),
+            Self::Split { first, second, .. } => {
+                first.collect_pane_ids(out);
+                second.collect_pane_ids(out);
+            }
+        }
+    }
+
+    pub fn find_pane(&self, pane_id: &str) -> Option<&Pane> {
+        match self {
+            Self::Leaf(pane) => (pane.pane_id == pane_id).then_some(pane),
+            Self::Split { first, second, .. } => {
+                first.find_pane(pane_id).or_else(|| second.find_pane(pane_id))
+            }
+        }
+    }
+
+    pub fn find_pane_mut(&mut self, pane_id: &str) -> Option<&mut Pane> {
+        match self {
+            Self::Leaf(pane) => (pane.pane_id == pane_id).then_some(pane),
+            Self::Split { first, second, .. } => first
+                .find_pane_mut(pane_id)
+                .or_else(|| second.find_pane_mut(pane_id)),
+        }
+    }
+
+    pub fn for_each_pane_mut(&mut self, f: &mut impl FnMut(&mut Pane)) {
+        match self {
+            Self::Leaf(pane) => f(pane),
+            Self::Split { first, second, .. } => {
+                first.for_each_pane_mut(f);
+                second.for_each_pane_mut(f);
+            }
+        }
+    }
+
+    pub fn for_each_pane(&self, f: &mut impl FnMut(&Pane)) {
+        match self {
+            Self::Leaf(pane) => f(pane),
+            Self::Split { first, second, .. } => {
+                first.for_each_pane(f);
+                second.for_each_pane(f);
+            }
+        }
+    }
+
+    pub fn set_split_ratio(&mut self, split_id: &str, ratio: f64) -> bool {
+        if !ratio.is_finite() {
+            return false;
+        }
+        let clamped = ratio.clamp(0.1, 0.9);
+        match self {
+            Self::Leaf(_) => false,
+            Self::Split {
+                id,
+                ratio: cur,
+                first,
+                second,
+                ..
+            } => {
+                if id == split_id {
+                    *cur = clamped;
+                    true
+                } else {
+                    first.set_split_ratio(split_id, clamped)
+                        || second.set_split_ratio(split_id, clamped)
+                }
+            }
+        }
+    }
+
+    pub fn equalize(&mut self) {
+        if let Self::Split {
+            ratio,
+            first,
+            second,
+            ..
+        } = self
+        {
+            *ratio = DEFAULT_EQUAL_RATIO;
+            first.equalize();
+            second.equalize();
+        }
+    }
+
+    /// Remove a pane by `pane_id`, returning `(removed_pane, surviving_subtree)`.
+    pub fn remove_pane(self, pane_id: &str) -> (Option<Pane>, Option<Self>) {
+        match self {
+            Self::Leaf(pane) => {
+                if pane.pane_id == pane_id {
+                    (Some(pane), None)
+                } else {
+                    (None, Some(Self::Leaf(pane)))
+                }
+            }
+            Self::Split {
+                id,
+                axis,
+                ratio,
+                first,
+                second,
+            } => {
+                let (removed_first, remaining_first) = first.remove_pane(pane_id);
+                if let Some(removed) = removed_first {
+                    return match remaining_first {
+                        Some(rem) => (
+                            Some(removed),
+                            Some(Self::Split {
+                                id,
+                                axis,
+                                ratio,
+                                first: Box::new(rem),
+                                second,
+                            }),
+                        ),
+                        None => (Some(removed), Some(*second)),
+                    };
+                }
+                let (removed_second, remaining_second) = second.remove_pane(pane_id);
+                if let Some(removed) = removed_second {
+                    return match remaining_second {
+                        Some(rem) => (
+                            Some(removed),
+                            Some(Self::Split {
+                                id,
+                                axis,
+                                ratio,
+                                first: remaining_first.map(Box::new).expect("first intact"),
+                                second: Box::new(rem),
+                            }),
+                        ),
+                        None => (Some(removed), remaining_first),
+                    };
+                }
+                (
+                    None,
+                    Some(Self::Split {
+                        id,
+                        axis,
+                        ratio,
+                        first: Box::new(remaining_first.expect("first intact")),
+                        second: Box::new(remaining_second.expect("second intact")),
+                    }),
+                )
+            }
+        }
+    }
+
+    /// Insert `incoming` split relative to `target_pane_id` along `edge`, preserving all `pane_id`s.
+    pub fn split_at_edge(
+        self,
+        target_pane_id: &str,
+        incoming: Pane,
+        edge: DropEdge,
+        new_split_id: SplitId,
+    ) -> (Self, bool) {
+        match self {
+            Self::Leaf(target) => {
+                if target.pane_id != target_pane_id {
+                    return (Self::Leaf(target), false);
+                }
+                let axis = match edge {
+                    DropEdge::Left | DropEdge::Right => SplitAxis::Horizontal,
+                    DropEdge::Top | DropEdge::Bottom => SplitAxis::Vertical,
+                };
+                let (first, second) = match edge {
+                    DropEdge::Left | DropEdge::Top => (incoming, target),
+                    DropEdge::Right | DropEdge::Bottom => (target, incoming),
+                };
+                let ratio = if axis == SplitAxis::Horizontal && first.is_view() && second.is_media()
+                {
+                    DEFAULT_VIEW_PLAYER_RATIO
+                } else if axis == SplitAxis::Horizontal && first.is_media() && second.is_view() {
+                    1.0 - DEFAULT_VIEW_PLAYER_RATIO
+                } else {
+                    DEFAULT_EQUAL_RATIO
+                };
+                (
+                    Self::Split {
+                        id: new_split_id,
+                        axis,
+                        ratio,
+                        first: Box::new(Self::Leaf(first)),
+                        second: Box::new(Self::Leaf(second)),
+                    },
+                    true,
+                )
+            }
+            Self::Split {
+                id,
+                axis,
+                ratio,
+                first,
+                second,
+            } => {
+                let (new_first, inserted) =
+                    first.split_at_edge(target_pane_id, incoming.clone(), edge, new_split_id.clone());
+                if inserted {
+                    return (
+                        Self::Split {
+                            id,
+                            axis,
+                            ratio,
+                            first: Box::new(new_first),
+                            second,
+                        },
+                        true,
+                    );
+                }
+                let (new_second, inserted) =
+                    second.split_at_edge(target_pane_id, incoming, edge, new_split_id);
+                (
+                    Self::Split {
+                        id,
+                        axis,
+                        ratio,
+                        first: Box::new(new_first),
+                        second: Box::new(new_second),
+                    },
+                    inserted,
+                )
+            }
+        }
+    }
+}
+
+/// 2D rectangle in logical points.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl Rect {
+    pub const fn new(x: f64, y: f64, width: f64, height: f64) -> Self {
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+}
+
+/// Layout chrome dimensions and minimum pane budgets.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LayoutChrome {
+    pub sidebar_width: f64,
+    pub divider_thickness: f64,
+    pub outer_padding: f64,
+    pub pane_border: f64,
+    pub toolbar_height: f64,
+    pub section_header_height: f64,
+    pub list_row_height: f64,
+    pub min_view_width: f64,
+    pub min_media_width: f64,
+    pub min_pane_height: f64,
+    /// Width threshold below which search input and secondary toolbar actions collapse.
+    pub search_collapse_width: f64,
+    /// Width threshold below which distant ancestor columns collapse in Column mode.
+    pub column_ancestor_collapse_width: f64,
+}
+
+impl Default for LayoutChrome {
+    fn default() -> Self {
+        Self::mac_default()
+    }
+}
+
+impl LayoutChrome {
+    /// Standard Mac Catalyst workspace chrome metrics.
+    pub const fn mac_default() -> Self {
+        Self {
+            sidebar_width: 220.0,
+            divider_thickness: 1.0,
+            outer_padding: 0.0,
+            pane_border: 0.0,
+            toolbar_height: 36.0,
+            section_header_height: 24.0,
+            list_row_height: 36.0,
+            min_view_width: DEFAULT_MIN_VIEW_WIDTH,
+            min_media_width: DEFAULT_MIN_MEDIA_WIDTH,
+            min_pane_height: DEFAULT_MIN_PANE_HEIGHT,
+            search_collapse_width: 460.0,
+            column_ancestor_collapse_width: 560.0,
+        }
+    }
+
+    /// Zero-chrome metrics for evaluating pure net content bounds directly.
+    pub const fn net() -> Self {
+        Self {
+            sidebar_width: 0.0,
+            divider_thickness: 0.0,
+            outer_padding: 0.0,
+            pane_border: 0.0,
+            toolbar_height: 36.0,
+            section_header_height: 24.0,
+            list_row_height: 36.0,
+            min_view_width: DEFAULT_MIN_VIEW_WIDTH,
+            min_media_width: DEFAULT_MIN_MEDIA_WIDTH,
+            min_pane_height: DEFAULT_MIN_PANE_HEIGHT,
+            search_collapse_width: 460.0,
+            column_ancestor_collapse_width: 560.0,
+        }
+    }
+}
+
+/// Non-destructive narrow degradation flags applied during layout computation.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PaneDegradation {
+    pub collapsed_search_and_secondary_tools: bool,
+    pub collapsed_secondary_list_columns: bool,
+    pub collapsed_distant_ancestor_columns: bool,
+    pub stacked_hidden: bool,
+}
+
+/// Temporary stacked fallback for a split subtree that cannot satisfy minimum child sizes.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StackedSubtree {
+    pub split_id: SplitId,
+    pub pane_ids: Vec<PaneId>,
+    pub active_pane_id: PaneId,
+}
+
+/// Computed layout geometry for a single leaf pane.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComputedPaneLayout {
+    pub pane_id: PaneId,
+    pub frame: Rect,
+    /// Inner content rect below the single-row toolbar for View panes, or full frame for Media panes.
+    pub content_frame: Rect,
+    pub degradation: PaneDegradation,
+}
+
+/// Computed divider line geometry for an unstacked split.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComputedDivider {
+    pub split_id: SplitId,
+    pub axis: SplitAxis,
+    pub frame: Rect,
+}
+
+/// Aggregate degradation report across the computed layout tree.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DegradationState {
+    pub any_search_collapsed: bool,
+    pub any_list_columns_collapsed: bool,
+    pub any_ancestor_columns_collapsed: bool,
+    pub stacked_subtrees: Vec<StackedSubtree>,
+}
+
+/// Output of the deterministic workspace layout solver.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ComputedLayout {
+    pub content_bounds: Rect,
+    pub panes: BTreeMap<PaneId, ComputedPaneLayout>,
+    pub dividers: Vec<ComputedDivider>,
+    pub degradation: DegradationState,
+}
+
+impl ComputedLayout {
+    /// Estimate the number of complete visible rows in a single-day List view pane (B02: >= 14 at 1024x600).
+    pub fn visible_list_rows(&self, pane_id: &str, chrome: LayoutChrome) -> usize {
+        let Some(pane) = self.panes.get(pane_id) else {
+            return 0;
+        };
+        if chrome.list_row_height <= 0.0 {
+            return 0;
+        }
+        let usable = (pane.content_frame.height - chrome.section_header_height).max(0.0);
+        (usable / chrome.list_row_height).floor() as usize
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MinSize {
+    width: f64,
+    height: f64,
+}
+
+fn subtree_min_size(node: &PaneNode, chrome: LayoutChrome) -> MinSize {
+    match node {
+        PaneNode::Leaf(pane) => {
+            let w = match pane.kind {
+                PaneKind::View(_) => chrome.min_view_width,
+                PaneKind::Media(_) => chrome.min_media_width,
+            };
+            MinSize {
+                width: w + chrome.pane_border * 2.0,
+                height: chrome.min_pane_height + chrome.pane_border * 2.0,
+            }
+        }
+        PaneNode::Split {
+            axis,
+            first,
+            second,
+            ..
+        } => {
+            let a = subtree_min_size(first, chrome);
+            let b = subtree_min_size(second, chrome);
+            match axis {
+                SplitAxis::Horizontal => MinSize {
+                    width: a.width + b.width + chrome.divider_thickness,
+                    height: a.height.max(b.height),
+                },
+                SplitAxis::Vertical => MinSize {
+                    width: a.width.max(b.width),
+                    height: a.height + b.height + chrome.divider_thickness,
+                },
+            }
+        }
+    }
+}
+
+fn evaluate_pane_degradation(pane: &Pane, frame: Rect, chrome: LayoutChrome) -> PaneDegradation {
+    let mut deg = PaneDegradation::default();
+    if let PaneKind::View(view) = &pane.kind {
+        if frame.width < chrome.search_collapse_width {
+            deg.collapsed_search_and_secondary_tools = true;
+        }
+        let min_cols = f64::from(view.list_columns_min_width.unwrap_or(520));
+        if frame.width < min_cols {
+            deg.collapsed_secondary_list_columns = true;
+        }
+        if view.column_depth > 2 && frame.width < chrome.column_ancestor_collapse_width {
+            deg.collapsed_distant_ancestor_columns = true;
+        }
+    }
+    deg
+}
+
+fn insert_leaf_layout(
+    pane: &Pane,
+    frame: Rect,
+    chrome: LayoutChrome,
+    stacked_hidden: bool,
+    out: &mut ComputedLayout,
+) {
+    let mut deg = evaluate_pane_degradation(pane, frame, chrome);
+    deg.stacked_hidden = stacked_hidden;
+    if deg.collapsed_search_and_secondary_tools {
+        out.degradation.any_search_collapsed = true;
+    }
+    if deg.collapsed_secondary_list_columns {
+        out.degradation.any_list_columns_collapsed = true;
+    }
+    if deg.collapsed_distant_ancestor_columns {
+        out.degradation.any_ancestor_columns_collapsed = true;
+    }
+
+    // View panes have a single-row toolbar stopping at their own divider;
+    // Media panes begin flush at their top edge with floating controls (§02).
+    let content_frame = match pane.kind {
+        PaneKind::View(_) => Rect {
+            x: frame.x + chrome.pane_border,
+            y: frame.y + chrome.pane_border + chrome.toolbar_height,
+            width: (frame.width - chrome.pane_border * 2.0).max(0.0),
+            height: (frame.height - chrome.pane_border * 2.0 - chrome.toolbar_height).max(0.0),
+        },
+        PaneKind::Media(_) => Rect {
+            x: frame.x + chrome.pane_border,
+            y: frame.y + chrome.pane_border,
+            width: (frame.width - chrome.pane_border * 2.0).max(0.0),
+            height: (frame.height - chrome.pane_border * 2.0).max(0.0),
+        },
+    };
+    out.panes.insert(
+        pane.pane_id.clone(),
+        ComputedPaneLayout {
+            pane_id: pane.pane_id.clone(),
+            frame,
+            content_frame,
+            degradation: deg,
+        },
+    );
+}
+
+fn allocate_node(
+    node: &PaneNode,
+    frame: Rect,
+    chrome: LayoutChrome,
+    stacked_selections: &BTreeMap<SplitId, PaneId>,
+    out: &mut ComputedLayout,
+) {
+    match node {
+        PaneNode::Leaf(pane) => insert_leaf_layout(pane, frame, chrome, false, out),
+        PaneNode::Split {
+            id,
+            axis,
+            ratio,
+            first,
+            second,
+        } => {
+            let min_first = subtree_min_size(first, chrome);
+            let min_second = subtree_min_size(second, chrome);
+            let safe_ratio = if ratio.is_finite() {
+                ratio.clamp(0.05, 0.95)
+            } else {
+                DEFAULT_EQUAL_RATIO
+            };
+
+            match axis {
+                SplitAxis::Horizontal => {
+                    let net_w = (frame.width - chrome.divider_thickness).max(0.0);
+                    let required = min_first.width + min_second.width;
+                    if net_w + 1e-6 >= required {
+                        let first_w = (net_w * safe_ratio)
+                            .clamp(min_first.width, (net_w - min_second.width).max(min_first.width));
+                        let second_w = (net_w - first_w).max(0.0);
+                        let first_rect = Rect::new(frame.x, frame.y, first_w, frame.height);
+                        let div_rect = Rect::new(
+                            frame.x + first_w,
+                            frame.y,
+                            chrome.divider_thickness,
+                            frame.height,
+                        );
+                        let second_rect = Rect::new(
+                            frame.x + first_w + chrome.divider_thickness,
+                            frame.y,
+                            second_w,
+                            frame.height,
+                        );
+                        out.dividers.push(ComputedDivider {
+                            split_id: id.clone(),
+                            axis: *axis,
+                            frame: div_rect,
+                        });
+                        allocate_node(first, first_rect, chrome, stacked_selections, out);
+                        allocate_node(second, second_rect, chrome, stacked_selections, out);
+                    } else {
+                        degrade_to_stack(id, node, frame, chrome, stacked_selections, out);
+                    }
+                }
+                SplitAxis::Vertical => {
+                    let net_h = (frame.height - chrome.divider_thickness).max(0.0);
+                    let required = min_first.height + min_second.height;
+                    if net_h + 1e-6 >= required {
+                        let first_h = (net_h * safe_ratio).clamp(
+                            min_first.height,
+                            (net_h - min_second.height).max(min_first.height),
+                        );
+                        let second_h = (net_h - first_h).max(0.0);
+                        let first_rect = Rect::new(frame.x, frame.y, frame.width, first_h);
+                        let div_rect = Rect::new(
+                            frame.x,
+                            frame.y + first_h,
+                            frame.width,
+                            chrome.divider_thickness,
+                        );
+                        let second_rect = Rect::new(
+                            frame.x,
+                            frame.y + first_h + chrome.divider_thickness,
+                            frame.width,
+                            second_h,
+                        );
+                        out.dividers.push(ComputedDivider {
+                            split_id: id.clone(),
+                            axis: *axis,
+                            frame: div_rect,
+                        });
+                        allocate_node(first, first_rect, chrome, stacked_selections, out);
+                        allocate_node(second, second_rect, chrome, stacked_selections, out);
+                    } else {
+                        degrade_to_stack(id, node, frame, chrome, stacked_selections, out);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn degrade_to_stack(
+    split_id: &SplitId,
+    node: &PaneNode,
+    frame: Rect,
+    chrome: LayoutChrome,
+    stacked_selections: &BTreeMap<SplitId, PaneId>,
+    out: &mut ComputedLayout,
+) {
+    let mut pane_ids = Vec::new();
+    node.collect_pane_ids(&mut pane_ids);
+    let active_pane_id = stacked_selections
+        .get(split_id)
+        .filter(|chosen| pane_ids.contains(*chosen))
+        .cloned()
+        .or_else(|| pane_ids.first().cloned())
+        .unwrap_or_default();
+
+    out.degradation.stacked_subtrees.push(StackedSubtree {
+        split_id: split_id.clone(),
+        pane_ids,
+        active_pane_id: active_pane_id.clone(),
+    });
+
+    node.for_each_pane(&mut |pane| {
+        let hidden = pane.pane_id != active_pane_id;
+        insert_leaf_layout(pane, frame, chrome, hidden, out);
+    });
+}
+
+/// Compute exact pane frames, divider rects, and non-destructive narrow degradation
+/// for `tree` inside `bounds` (subtracting sidebar and outer padding from `chrome`).
+///
+/// For a horizontal View + Media split with net width `W >= 660.0`:
+/// `view_width = (W * ratio).clamp(300.0, W - 360.0)`
+/// yielding `350.0 / 650.0` at `W = 1000.0` and `300.0 / 540.0` at `W = 840.0`.
+pub fn compute_layout(tree: &PaneNode, bounds: Rect, chrome: LayoutChrome) -> ComputedLayout {
+    compute_layout_with_stacks(tree, bounds, chrome, &BTreeMap::new(), None)
+}
+
+/// Compute exact layout honoring any maximized pane override or active stacked-subtree switcher.
+pub fn compute_layout_with_stacks(
+    tree: &PaneNode,
+    bounds: Rect,
+    chrome: LayoutChrome,
+    stacked_selections: &BTreeMap<SplitId, PaneId>,
+    maximized_pane_id: Option<&str>,
+) -> ComputedLayout {
+    let content_x = bounds.x + chrome.sidebar_width + chrome.outer_padding;
+    let content_y = bounds.y + chrome.outer_padding;
+    let content_w = (bounds.width - chrome.sidebar_width - chrome.outer_padding * 2.0).max(0.0);
+    let content_h = (bounds.height - chrome.outer_padding * 2.0).max(0.0);
+    let content_bounds = Rect::new(content_x, content_y, content_w, content_h);
+
+    let mut out = ComputedLayout {
+        content_bounds,
+        panes: BTreeMap::new(),
+        dividers: Vec::new(),
+        degradation: DegradationState::default(),
+    };
+
+    if let Some(max_id) = maximized_pane_id
+        && let Some(max_pane) = tree.find_pane(max_id)
+    {
+        insert_leaf_layout(max_pane, content_bounds, chrome, false, &mut out);
+        tree.for_each_pane(&mut |pane| {
+            if pane.pane_id != max_id {
+                insert_leaf_layout(pane, content_bounds, chrome, true, &mut out);
+            }
+        });
+        return out;
+    }
+
+    allocate_node(tree, content_bounds, chrome, stacked_selections, &mut out);
+    out
+}
+
+/// Semantic tab origin distinguishing independent views from spawned split groups.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TabKind {
+    Independent {
+        view_id: String,
+    },
+    Split {
+        source_tab_id: TabId,
+        source_view_id: String,
+    },
+}
+
+/// One workspace tab entry in the sidebar.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceTab {
+    pub tab_id: TabId,
+    pub title: String,
+    pub pin_state: SidebarPinState,
+    pub kind: TabKind,
+    pub root: PaneNode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maximized_pane_id: Option<PaneId>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub stacked_selections: BTreeMap<SplitId, PaneId>,
+}
+
+impl WorkspaceTab {
+    pub fn is_split_tab(&self) -> bool {
+        matches!(self.kind, TabKind::Split { .. }) || self.root.is_split()
+    }
+}
+
+/// Serializable snapshot of the workspace suitable for both UI rendering and local persistence.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkspaceSnapshot {
+    pub workspace_id: String,
+    pub active_tab_id: TabId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_fixed_entry: Option<FixedBottomEntryKind>,
+    pub focused_pane_id: Option<PaneId>,
+    pub active_audio_pane_id: Option<PaneId>,
+    pub icon_only_tabs: Vec<TabId>,
+    pub normal_tabs: Vec<TabId>,
+    pub unpinned_tabs: Vec<TabId>,
+    pub fixed_bottom: Vec<FixedBottomEntry>,
+    pub tabs: BTreeMap<TabId, WorkspaceTab>,
+    pub closed: bool,
+}
+
+impl WorkspaceSnapshot {
+    /// Prepare a persisted snapshot for process restart recovery (B02, B05):
+    /// retains tabs, pin states, pane trees, user split ratios, media bindings,
+    /// and saved playback positions, while forcing EVERY media pane to stay paused!
+    pub fn for_restart_recovery(&self) -> Self {
+        let mut recovered = self.clone();
+        recovered.closed = false;
+        recovered.active_audio_pane_id = None;
+        for tab in recovered.tabs.values_mut() {
+            tab.root.for_each_pane_mut(&mut |pane| {
+                if let Some(media) = pane.as_media_mut() {
+                    media.is_playing = false;
+                    media.was_playing_before_leave = false;
+                }
+            });
+        }
+        recovered
+    }
+}
+
+/// Intents accepted by `WorkspaceSession`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WorkspaceIntent {
+    /// Select a sidebar tab (pausing playing media in leaving tab; restoring only
+    /// `was_playing_before_leave == true` in entering tab).
+    SelectTab {
+        tab_id: TabId,
+    },
+    /// Open one of the fixed bottom management pages (`Routes` or `Jobs`).
+    SelectFixedBottom {
+        entry: FixedBottomEntryKind,
+    },
+    /// Update badge counts on the fixed bottom `Jobs` entry.
+    UpdateJobsBadge {
+        badge: JobsBadge,
+    },
+    /// Add a newly created or Save-As view as an `Unpinned` independent tab and optionally select it.
+    AddViewTab {
+        tab_id: TabId,
+        view_id: String,
+        title: String,
+        layout: Option<ViewLayout>,
+        select: bool,
+    },
+    /// Move a tab across 3-state pin sections (`IconOnly | Normal | Unpinned`) or reorder within a section.
+    /// Preserves pane tree, session IDs, selection, playback progress, and `player_pinned`.
+    SetTabPinState {
+        tab_id: TabId,
+        pin_state: SidebarPinState,
+        target_index: Option<usize>,
+    },
+    /// Reorder a tab inside its current pin section.
+    ReorderTabInSection {
+        tab_id: TabId,
+        target_index: usize,
+    },
+    /// Single-click in a view pane: updates ONLY that pane's local inspector selection.
+    /// Never changes sidebar, active path, playing media, or `active_audio_pane_id`.
+    SingleClickRow {
+        tab_id: TabId,
+        pane_id: PaneId,
+        selection: PaneInspectorSelection,
+    },
+    /// Update a view pane's current browsing context (query/mode/column path/selection/anchor).
+    UpdateViewContext {
+        tab_id: TabId,
+        pane_id: PaneId,
+        context: ViewPaneContext,
+    },
+    /// Double-click media from any view pane (B01, B07):
+    /// - Independent tab -> spawns ONE `Unpinned` split tab cloning view context into a new session.
+    /// - Split tab -> reuses unpinned player, or spawns a new `Unpinned` split tab if pinned.
+    DoubleClickMedia {
+        tab_id: TabId,
+        pane_id: PaneId,
+        media: MediaPaneBinding,
+    },
+    /// Toggle a media pane's independent `player_pinned` flag (orthogonal to tab `SidebarPinState`).
+    SetPlayerPinned {
+        tab_id: TabId,
+        pane_id: PaneId,
+        pinned: bool,
+    },
+    /// Record latest media playback progress and state reported by a `MediaStageSession`.
+    UpdateMediaPlayback {
+        tab_id: TabId,
+        pane_id: PaneId,
+        position_ms: u64,
+        is_playing: bool,
+    },
+    /// Update media kind inside a media pane; switching to Image/non-audio immediately stops audio!
+    UpdateMediaKind {
+        tab_id: TabId,
+        pane_id: PaneId,
+        media_kind: MediaItemKind,
+    },
+    /// Focus a pane. Focusing a list/view pane NEVER transfers `active_audio_pane_id`.
+    FocusPane {
+        tab_id: TabId,
+        pane_id: PaneId,
+    },
+    /// User interacted with a media pane to own audio (B04):
+    /// strictly emits `MuteAudioPane(old)` BEFORE `ApplyAudioState(new)` and respects `user_muted`.
+    ActivateAudioPane {
+        tab_id: TabId,
+        pane_id: PaneId,
+    },
+    /// Set volume for a specific media pane.
+    SetMediaVolume {
+        tab_id: TabId,
+        pane_id: PaneId,
+        volume: f32,
+    },
+    /// Toggle manual mute on a specific media pane (manual mute always wins over focus).
+    SetMediaUserMuted {
+        tab_id: TabId,
+        pane_id: PaneId,
+        muted: bool,
+    },
+    /// Drag a pane to the center of another pane/tab to merge them into one group, keeping stable `pane_id`s.
+    MergePaneToCenter {
+        source_tab_id: TabId,
+        source_pane_id: PaneId,
+        target_tab_id: TabId,
+        target_pane_id: PaneId,
+    },
+    /// Drag a pane to one of the 4 edges of a target pane, keeping stable `pane_id`s.
+    SplitPaneAtEdge {
+        source_tab_id: TabId,
+        source_pane_id: PaneId,
+        target_tab_id: TabId,
+        target_pane_id: PaneId,
+        edge: DropEdge,
+    },
+    /// Resize a split divider. Persists workspace ONLY when `commit == true` (divider release).
+    ResizeSplit {
+        tab_id: TabId,
+        split_id: SplitId,
+        ratio: f64,
+        commit: bool,
+    },
+    /// Equalize all splits in a tab to 50/50 while keeping stable `pane_id`s.
+    EqualizeSplits {
+        tab_id: TabId,
+    },
+    /// Maximize one pane without altering the underlying `PaneNode` tree or `pane_id`s.
+    MaximizePane {
+        tab_id: TabId,
+        pane_id: PaneId,
+    },
+    /// Restore from maximized pane back to the exact saved `PaneNode` tree.
+    RestoreMaximizedPane {
+        tab_id: TabId,
+    },
+    /// Switch visible pane inside a narrow-degraded stacked subtree without altering persisted ratios.
+    SelectStackedPane {
+        tab_id: TabId,
+        split_id: SplitId,
+        pane_id: PaneId,
+    },
+    /// Close a tab (`×`), draining its resources and applying B06 focus rules.
+    CloseTab {
+        tab_id: TabId,
+    },
+    /// Graceful window exit / Cmd+Q: persist workspace and drain all child sessions.
+    CloseWorkspace,
+}
+
+/// Asynchronous / host-directed work emitted by `WorkspaceSession`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WorkspaceWork {
+    /// Persist workspace snapshot (emitted on committed layout/tab/pin changes and exit).
+    PersistWorkspace {
+        snapshot: Box<WorkspaceSnapshot>,
+    },
+    /// Clone view session state into a brand-new independent session for a spawned split tab.
+    CloneViewSession {
+        from_session_id: ViewSessionId,
+        to_session_id: ViewSessionId,
+        context: ViewPaneContext,
+    },
+    /// Open or reuse media in a specific stable `pane_id`.
+    OpenMediaInPane {
+        tab_id: TabId,
+        pane_id: PaneId,
+        media: MediaPaneBinding,
+    },
+    /// Pause a playing media pane when leaving its tab.
+    PauseMediaPane {
+        pane_id: PaneId,
+    },
+    /// Resume a media pane that was playing before leaving its tab.
+    ResumeMediaPane {
+        pane_id: PaneId,
+        position_ms: u64,
+    },
+    /// Mute the previously active audio pane (ALWAYS emitted BEFORE unmuting the next pane!).
+    MuteAudioPane {
+        pane_id: PaneId,
+    },
+    /// Apply volume & effective mute state to a media pane (`effective_muted` respects `user_muted`).
+    ApplyAudioState {
+        pane_id: PaneId,
+        volume: f32,
+        effective_muted: bool,
+    },
+    /// Immediately stop audio track when a media pane switches to an Image or closes.
+    StopAudioTrack {
+        pane_id: PaneId,
+    },
+    /// Drain all view sessions, media stages, and readers owned by a closed tab.
+    DrainTabResources {
+        tab_id: TabId,
+        pane_ids: Vec<PaneId>,
+        view_session_ids: Vec<ViewSessionId>,
+        media_pane_ids: Vec<PaneId>,
+    },
+    /// Drain all workspace child sessions before releasing the shared connection.
+    DrainAllSessions {
+        pane_ids: Vec<PaneId>,
+        view_session_ids: Vec<ViewSessionId>,
+        media_pane_ids: Vec<PaneId>,
+    },
+}
+
+/// Replies returned to `WorkspaceSession`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WorkspaceReply {
+    Persisted,
+    TabDrained { tab_id: TabId },
+    AllSessionsDrained,
+}
+
+/// Facts emitted by `WorkspaceSession`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum WorkspaceFact {
+    SplitTabSpawned {
+        tab_id: TabId,
+        source_tab_id: TabId,
+        view_pane_id: PaneId,
+        media_pane_id: PaneId,
+        reused_existing_player: bool,
+    },
+    PlayerReused {
+        tab_id: TabId,
+        media_pane_id: PaneId,
+    },
+    TabClosed {
+        closed_tab_id: TabId,
+        next_active_tab_id: TabId,
+        reopened_source_view: bool,
+    },
+    AudioOwnerChanged {
+        previous_pane_id: Option<PaneId>,
+        active_pane_id: Option<PaneId>,
+    },
+    PaneTreeReorganized {
+        tab_id: TabId,
+        preserved_pane_ids: Vec<PaneId>,
+    },
+    WorkspaceClosed,
+}
+
+/// Allowlisted metric categories for `WorkspaceSession`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceMetric {
+    TabSelected,
+    SplitTabCreated,
+    TabClosed,
+    AudioSwitched,
+    LayoutCommitted,
+}
+
+/// Portable `rust-state` feature owning workspace tabs, sidebar 3-state pinning,
+/// pane trees, recovery state, and dual-playback audio ownership.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WorkspaceSession {
+    workspace_id: String,
+    active_tab_id: TabId,
+    active_fixed_entry: Option<FixedBottomEntryKind>,
+    focused_pane_id: Option<PaneId>,
+    active_audio_pane_id: Option<PaneId>,
+    icon_only_tabs: Vec<TabId>,
+    normal_tabs: Vec<TabId>,
+    unpinned_tabs: Vec<TabId>,
+    jobs_badge: JobsBadge,
+    tabs: BTreeMap<TabId, WorkspaceTab>,
+    next_seq: u64,
+    closed: bool,
+}
+
+impl Default for WorkspaceSession {
+    fn default() -> Self {
+        Self::new("default")
+    }
+}
+
+impl WorkspaceSession {
+    /// Construct a fresh workspace with the exact §02 & A01 default sidebar layout.
+    pub fn new(workspace_id: impl Into<String>) -> Self {
+        let workspace_id = workspace_id.into();
+        let mut session = Self {
+            workspace_id,
+            active_tab_id: TAB_RECENT_IMPORTS.into(),
+            active_fixed_entry: None,
+            focused_pane_id: None,
+            active_audio_pane_id: None,
+            icon_only_tabs: Vec::new(),
+            normal_tabs: Vec::new(),
+            unpinned_tabs: Vec::new(),
+            jobs_badge: JobsBadge::default(),
+            tabs: BTreeMap::new(),
+            next_seq: 1,
+            closed: false,
+        };
+
+        let defaults: &[(&str, &str, SidebarPinState, ViewLayout)] = &[
+            (
+                TAB_SUBSCRIPTIONS,
+                "Subscriptions",
+                SidebarPinState::IconOnly,
+                ViewLayout::List,
+            ),
+            (
+                TAB_RECENT_IMPORTS,
+                "Recent Imports",
+                SidebarPinState::IconOnly,
+                ViewLayout::List,
+            ),
+            (
+                TAB_RATED,
+                "Rated",
+                SidebarPinState::IconOnly,
+                ViewLayout::List,
+            ),
+            (
+                TAB_NATIVE,
+                "native",
+                SidebarPinState::Normal,
+                ViewLayout::Column,
+            ),
+            (
+                TAB_IMPORTED_FILE,
+                "imported-file",
+                SidebarPinState::Normal,
+                ViewLayout::Column,
+            ),
+            (
+                TAB_STASH,
+                "stash",
+                SidebarPinState::Normal,
+                ViewLayout::Column,
+            ),
+            (
+                TAB_SIMILAR,
+                "similar",
+                SidebarPinState::Normal,
+                ViewLayout::List,
+            ),
+        ];
+
+        for &(id, title, pin_state, layout) in defaults {
+            let pane_id = session.alloc_id("pane");
+            let session_id = session.alloc_id("vs");
+            let pane = Pane {
+                pane_id: pane_id.clone(),
+                kind: PaneKind::View(ViewPaneState {
+                    session_id,
+                    context: ViewPaneContext {
+                        view_id: id.into(),
+                        layout: Some(layout),
+                        ..ViewPaneContext::default()
+                    },
+                    inspector: None,
+                    search_input_expanded: false,
+                    list_columns_min_width: None,
+                    column_depth: 0,
+                }),
+            };
+            let tab = WorkspaceTab {
+                tab_id: id.into(),
+                title: title.into(),
+                pin_state,
+                kind: TabKind::Independent { view_id: id.into() },
+                root: PaneNode::Leaf(pane),
+                maximized_pane_id: None,
+                stacked_selections: BTreeMap::new(),
+            };
+            if id == TAB_RECENT_IMPORTS {
+                session.focused_pane_id = Some(pane_id);
+            }
+            session.insert_tab_record(tab, None);
+        }
+
+        session
+    }
+
+    /// Restore a workspace from a persisted `WorkspaceSnapshot`, enforcing that every
+    /// restored media pane starts paused (`is_playing = false`, `was_playing_before_leave = false`).
+    pub fn from_persisted_snapshot(snapshot: WorkspaceSnapshot) -> Self {
+        let recovered = snapshot.for_restart_recovery();
+        let jobs_badge = recovered
+            .fixed_bottom
+            .iter()
+            .find_map(|entry| entry.jobs_badge)
+            .unwrap_or_default();
+        let next_seq = (recovered.tabs.len() as u64).saturating_mul(16).saturating_add(100);
+        Self {
+            workspace_id: recovered.workspace_id,
+            active_tab_id: recovered.active_tab_id,
+            active_fixed_entry: recovered.active_fixed_entry,
+            focused_pane_id: recovered.focused_pane_id,
+            active_audio_pane_id: None,
+            icon_only_tabs: recovered.icon_only_tabs,
+            normal_tabs: recovered.normal_tabs,
+            unpinned_tabs: recovered.unpinned_tabs,
+            jobs_badge,
+            tabs: recovered.tabs,
+            next_seq,
+            closed: false,
+        }
+    }
+
+    pub fn active_tab(&self) -> Option<&WorkspaceTab> {
+        self.tabs.get(&self.active_tab_id)
+    }
+
+    pub fn tab(&self, tab_id: &str) -> Option<&WorkspaceTab> {
+        self.tabs.get(tab_id)
+    }
+
+    pub fn active_audio_pane_id(&self) -> Option<&str> {
+        self.active_audio_pane_id.as_deref()
+    }
+
+    /// Compute layout for the currently active tab inside `bounds`.
+    pub fn compute_active_layout(&self, bounds: Rect, chrome: LayoutChrome) -> Option<ComputedLayout> {
+        let tab = self.active_tab()?;
+        Some(compute_layout_with_stacks(
+            &tab.root,
+            bounds,
+            chrome,
+            &tab.stacked_selections,
+            tab.maximized_pane_id.as_deref(),
+        ))
+    }
+
+    fn alloc_id(&mut self, prefix: &str) -> String {
+        let n = self.next_seq;
+        self.next_seq = self.next_seq.saturating_add(1);
+        format!("{prefix}-{n}")
+    }
+
+    fn section_vec_mut(&mut self, pin_state: SidebarPinState) -> &mut Vec<TabId> {
+        match pin_state {
+            SidebarPinState::IconOnly => &mut self.icon_only_tabs,
+            SidebarPinState::Normal => &mut self.normal_tabs,
+            SidebarPinState::Unpinned => &mut self.unpinned_tabs,
+        }
+    }
+
+    fn remove_from_sections(&mut self, tab_id: &str) {
+        self.icon_only_tabs.retain(|id| id != tab_id);
+        self.normal_tabs.retain(|id| id != tab_id);
+        self.unpinned_tabs.retain(|id| id != tab_id);
+    }
+
+    fn insert_tab_record(&mut self, tab: WorkspaceTab, target_index: Option<usize>) {
+        let tab_id = tab.tab_id.clone();
+        let pin_state = tab.pin_state;
+        self.remove_from_sections(&tab_id);
+        self.tabs.insert(tab_id.clone(), tab);
+        let section = self.section_vec_mut(pin_state);
+        match target_index {
+            Some(idx) => {
+                let clamped = idx.min(section.len());
+                section.insert(clamped, tab_id);
+            }
+            None => section.push(tab_id),
+        }
+    }
+
+    fn find_pane_global(&self, pane_id: &str) -> Option<(&TabId, &Pane)> {
+        for (tab_id, tab) in &self.tabs {
+            if let Some(pane) = tab.root.find_pane(pane_id) {
+                return Some((tab_id, pane));
+            }
+        }
+        None
+    }
+
+    fn leave_tab(
+        &mut self,
+        leaving_tab_id: &str,
+        cx: &mut Context<WorkspaceWork, WorkspaceFact>,
+    ) {
+        let mut to_pause = Vec::new();
+        if let Some(tab) = self.tabs.get_mut(leaving_tab_id) {
+            tab.root.for_each_pane_mut(&mut |pane| {
+                if let Some(media) = pane.as_media_mut() {
+                    media.was_playing_before_leave = media.is_playing;
+                    if media.is_playing {
+                        media.is_playing = false;
+                        to_pause.push(pane.pane_id.clone());
+                    }
+                }
+            });
+        }
+        for pane_id in to_pause {
+            cx.run(WorkspaceWork::PauseMediaPane { pane_id });
+        }
+    }
+
+    fn enter_tab(
+        &mut self,
+        entering_tab_id: &str,
+        cx: &mut Context<WorkspaceWork, WorkspaceFact>,
+    ) {
+        let mut to_resume = Vec::new();
+        let mut first_pane = None;
+        if let Some(tab) = self.tabs.get_mut(entering_tab_id) {
+            tab.root.for_each_pane_mut(&mut |pane| {
+                if first_pane.is_none() {
+                    first_pane = Some(pane.pane_id.clone());
+                }
+                if let Some(media) = pane.as_media_mut()
+                    && media.was_playing_before_leave
+                {
+                    media.is_playing = true;
+                    media.was_playing_before_leave = false;
+                    let pos = media.position_ms;
+                    to_resume.push((pane.pane_id.clone(), pos));
+                }
+            });
+        }
+        self.active_tab_id = entering_tab_id.to_owned();
+        self.active_fixed_entry = None;
+        self.focused_pane_id = first_pane;
+        for (pane_id, position_ms) in to_resume {
+            cx.run(WorkspaceWork::ResumeMediaPane {
+                pane_id,
+                position_ms,
+            });
+        }
+    }
+
+    fn activate_audio_inner(
+        &mut self,
+        tab_id: &str,
+        pane_id: &str,
+        cx: &mut Context<WorkspaceWork, WorkspaceFact>,
+    ) {
+        let Some(media) = self
+            .tabs
+            .get(tab_id)
+            .and_then(|t| t.root.find_pane(pane_id))
+            .and_then(Pane::as_media)
+            .cloned()
+        else {
+            return;
+        };
+
+        if !media.media_kind().supports_audio() {
+            cx.run(WorkspaceWork::StopAudioTrack {
+                pane_id: pane_id.to_owned(),
+            });
+            if self.active_audio_pane_id.as_deref() == Some(pane_id) {
+                let prev = self.active_audio_pane_id.take();
+                cx.fact(WorkspaceFact::AudioOwnerChanged {
+                    previous_pane_id: prev,
+                    active_pane_id: None,
+                });
+            }
+            return;
+        }
+
+        let previous = self.active_audio_pane_id.clone();
+        if previous.as_deref() != Some(pane_id) {
+            // Strict ordering (B04): ALWAYS mute old audio pane BEFORE applying audio to new pane.
+            if let Some(old_pane_id) = &previous {
+                cx.run(WorkspaceWork::MuteAudioPane {
+                    pane_id: old_pane_id.clone(),
+                });
+            }
+            self.active_audio_pane_id = Some(pane_id.to_owned());
+            cx.fact(WorkspaceFact::AudioOwnerChanged {
+                previous_pane_id: previous,
+                active_pane_id: Some(pane_id.to_owned()),
+            });
+        }
+
+        // Manual mute ALWAYS wins over focus!
+        cx.run(WorkspaceWork::ApplyAudioState {
+            pane_id: pane_id.to_owned(),
+            volume: media.volume,
+            effective_muted: media.user_muted,
+        });
+    }
+
+    fn persist_snapshot(&self, cx: &mut Context<WorkspaceWork, WorkspaceFact>) {
+        cx.run(WorkspaceWork::PersistWorkspace {
+            snapshot: Box::new(self.view()),
+        });
+    }
+
+    fn collect_tab_resources(tab: &WorkspaceTab) -> (Vec<PaneId>, Vec<ViewSessionId>, Vec<PaneId>) {
+        let mut pane_ids = Vec::new();
+        let mut view_session_ids = Vec::new();
+        let mut media_pane_ids = Vec::new();
+        tab.root.for_each_pane(&mut |pane| {
+            pane_ids.push(pane.pane_id.clone());
+            match &pane.kind {
+                PaneKind::View(v) => view_session_ids.push(v.session_id.clone()),
+                PaneKind::Media(_) => media_pane_ids.push(pane.pane_id.clone()),
+            }
+        });
+        (pane_ids, view_session_ids, media_pane_ids)
+    }
+
+    fn reopen_independent_tab(&mut self, view_id: &str) -> TabId {
+        let title = match view_id {
+            TAB_SUBSCRIPTIONS => "Subscriptions",
+            TAB_RECENT_IMPORTS => "Recent Imports",
+            TAB_RATED => "Rated",
+            TAB_NATIVE => "native",
+            TAB_IMPORTED_FILE => "imported-file",
+            TAB_STASH => "stash",
+            TAB_SIMILAR => "similar",
+            other => other,
+        };
+        let layout = match view_id {
+            TAB_NATIVE | TAB_IMPORTED_FILE | TAB_STASH => ViewLayout::Column,
+            _ => ViewLayout::List,
+        };
+        let tab_id = if self.tabs.contains_key(view_id) {
+            self.alloc_id("tab")
+        } else {
+            view_id.to_owned()
+        };
+        let pane_id = self.alloc_id("pane");
+        let session_id = self.alloc_id("vs");
+        let tab = WorkspaceTab {
+            tab_id: tab_id.clone(),
+            title: title.into(),
+            pin_state: SidebarPinState::Unpinned,
+            kind: TabKind::Independent {
+                view_id: view_id.to_owned(),
+            },
+            root: PaneNode::Leaf(Pane {
+                pane_id,
+                kind: PaneKind::View(ViewPaneState {
+                    session_id,
+                    context: ViewPaneContext {
+                        view_id: view_id.to_owned(),
+                        layout: Some(layout),
+                        ..ViewPaneContext::default()
+                    },
+                    inspector: None,
+                    search_input_expanded: false,
+                    list_columns_min_width: None,
+                    column_depth: 0,
+                }),
+            }),
+            maximized_pane_id: None,
+            stacked_selections: BTreeMap::new(),
+        };
+        self.insert_tab_record(tab, None);
+        tab_id
+    }
+
+    fn first_available_tab_id(&self) -> Option<TabId> {
+        self.icon_only_tabs
+            .first()
+            .or_else(|| self.normal_tabs.first())
+            .or_else(|| self.unpinned_tabs.first())
+            .cloned()
+    }
+}
+
+impl Feature for WorkspaceSession {
+    const SCHEMA: &'static str = "trove.ui.workspace/v1";
+
+    type Intent = WorkspaceIntent;
+    type Reply = WorkspaceReply;
+    type Work = WorkspaceWork;
+    type Fact = WorkspaceFact;
+    type View = WorkspaceSnapshot;
+    type Metric = WorkspaceMetric;
+
+    fn view(&self) -> Self::View {
+        WorkspaceSnapshot {
+            workspace_id: self.workspace_id.clone(),
+            active_tab_id: self.active_tab_id.clone(),
+            active_fixed_entry: self.active_fixed_entry,
+            focused_pane_id: self.focused_pane_id.clone(),
+            active_audio_pane_id: self.active_audio_pane_id.clone(),
+            icon_only_tabs: self.icon_only_tabs.clone(),
+            normal_tabs: self.normal_tabs.clone(),
+            unpinned_tabs: self.unpinned_tabs.clone(),
+            fixed_bottom: vec![
+                FixedBottomEntry {
+                    kind: FixedBottomEntryKind::Routes,
+                    title: "Routes".into(),
+                    jobs_badge: None,
+                },
+                FixedBottomEntry {
+                    kind: FixedBottomEntryKind::Jobs,
+                    title: "Jobs".into(),
+                    jobs_badge: Some(self.jobs_badge),
+                },
+            ],
+            tabs: self.tabs.clone(),
+            closed: self.closed,
+        }
+    }
+
+    fn metrics(
+        &self,
+        input: &Input<Self::Intent, Self::Reply>,
+        _step: &rust_state::Step<Self::Work, Self::Fact>,
+    ) -> Vec<Self::Metric> {
+        match input {
+            Input::Send(WorkspaceIntent::SelectTab { .. }) => vec![WorkspaceMetric::TabSelected],
+            Input::Send(WorkspaceIntent::DoubleClickMedia { .. }) => {
+                vec![WorkspaceMetric::SplitTabCreated]
+            }
+            Input::Send(WorkspaceIntent::CloseTab { .. }) => vec![WorkspaceMetric::TabClosed],
+            Input::Send(WorkspaceIntent::ActivateAudioPane { .. }) => {
+                vec![WorkspaceMetric::AudioSwitched]
+            }
+            Input::Send(WorkspaceIntent::ResizeSplit { commit: true, .. }) => {
+                vec![WorkspaceMetric::LayoutCommitted]
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    fn reduce(
+        &mut self,
+        input: &Input<Self::Intent, Self::Reply>,
+        cx: &mut Context<Self::Work, Self::Fact>,
+    ) {
+        if self.closed {
+            return;
+        }
+        match input {
+            Input::Send(intent) => match intent {
+                WorkspaceIntent::SelectTab { tab_id } => {
+                    if !self.tabs.contains_key(tab_id) {
+                        return;
+                    }
+                    if self.active_tab_id == *tab_id && self.active_fixed_entry.is_none() {
+                        return;
+                    }
+                    let prev = self.active_tab_id.clone();
+                    if self.active_fixed_entry.is_none() && prev != *tab_id {
+                        self.leave_tab(&prev, cx);
+                    }
+                    self.enter_tab(tab_id, cx);
+                }
+                WorkspaceIntent::SelectFixedBottom { entry } => {
+                    if self.active_fixed_entry.is_none() {
+                        let prev = self.active_tab_id.clone();
+                        self.leave_tab(&prev, cx);
+                    }
+                    self.active_fixed_entry = Some(*entry);
+                }
+                WorkspaceIntent::UpdateJobsBadge { badge } => {
+                    self.jobs_badge = *badge;
+                }
+                WorkspaceIntent::AddViewTab {
+                    tab_id,
+                    view_id,
+                    title,
+                    layout,
+                    select,
+                } => {
+                    let pane_id = self.alloc_id("pane");
+                    let session_id = self.alloc_id("vs");
+                    let tab = WorkspaceTab {
+                        tab_id: tab_id.clone(),
+                        title: title.clone(),
+                        pin_state: SidebarPinState::Unpinned,
+                        kind: TabKind::Independent {
+                            view_id: view_id.clone(),
+                        },
+                        root: PaneNode::Leaf(Pane {
+                            pane_id,
+                            kind: PaneKind::View(ViewPaneState {
+                                session_id,
+                                context: ViewPaneContext {
+                                    view_id: view_id.clone(),
+                                    layout: *layout,
+                                    ..ViewPaneContext::default()
+                                },
+                                inspector: None,
+                                search_input_expanded: false,
+                                list_columns_min_width: None,
+                                column_depth: 0,
+                            }),
+                        }),
+                        maximized_pane_id: None,
+                        stacked_selections: BTreeMap::new(),
+                    };
+                    self.insert_tab_record(tab, None);
+                    if *select {
+                        let prev = self.active_tab_id.clone();
+                        if self.active_fixed_entry.is_none() && prev != *tab_id {
+                            self.leave_tab(&prev, cx);
+                        }
+                        self.enter_tab(tab_id, cx);
+                    }
+                    self.persist_snapshot(cx);
+                }
+                WorkspaceIntent::SetTabPinState {
+                    tab_id,
+                    pin_state,
+                    target_index,
+                } => {
+                    let Some(mut tab) = self.tabs.remove(tab_id) else {
+                        return;
+                    };
+                    // Preserves tab pane tree, session IDs, selection, playback progress, and `player_pinned`!
+                    tab.pin_state = *pin_state;
+                    self.insert_tab_record(tab, *target_index);
+                    self.persist_snapshot(cx);
+                }
+                WorkspaceIntent::ReorderTabInSection {
+                    tab_id,
+                    target_index,
+                } => {
+                    let Some(pin_state) = self.tabs.get(tab_id).map(|t| t.pin_state) else {
+                        return;
+                    };
+                    let section = self.section_vec_mut(pin_state);
+                    let Some(pos) = section.iter().position(|id| id == tab_id) else {
+                        return;
+                    };
+                    let id = section.remove(pos);
+                    let clamped = (*target_index).min(section.len());
+                    section.insert(clamped, id);
+                    self.persist_snapshot(cx);
+                }
+                WorkspaceIntent::SingleClickRow {
+                    tab_id,
+                    pane_id,
+                    selection,
+                } => {
+                    // Single-click updates ONLY that source view pane's inspector selection.
+                    // Sidebar, path, playing media, and `active_audio_pane_id` stay untouched!
+                    if let Some(tab) = self.tabs.get_mut(tab_id)
+                        && let Some(view) =
+                            tab.root.find_pane_mut(pane_id).and_then(Pane::as_view_mut)
+                    {
+                        view.inspector = Some(selection.clone());
+                        view.context.selection = Some(selection.row_id.clone());
+                    }
+                }
+                WorkspaceIntent::UpdateViewContext {
+                    tab_id,
+                    pane_id,
+                    context,
+                } => {
+                    if let Some(tab) = self.tabs.get_mut(tab_id)
+                        && let Some(view) =
+                            tab.root.find_pane_mut(pane_id).and_then(Pane::as_view_mut)
+                    {
+                        view.column_depth = context.column_path.len();
+                        view.context = context.clone();
+                    }
+                }
+                WorkspaceIntent::DoubleClickMedia {
+                    tab_id,
+                    pane_id,
+                    media,
+                } => {
+                    let Some(source_tab) = self.tabs.get(tab_id).cloned() else {
+                        return;
+                    };
+                    let Some(source_view) = source_tab
+                        .root
+                        .find_pane(pane_id)
+                        .and_then(Pane::as_view)
+                        .cloned()
+                    else {
+                        return;
+                    };
+
+                    // Case B: inside an existing split tab -> reuse an unpinned player if available.
+                    if source_tab.is_split_tab() {
+                        let mut reusable_media_pane_id: Option<PaneId> = None;
+                        source_tab.root.for_each_pane(&mut |pane| {
+                            if reusable_media_pane_id.is_none()
+                                && let Some(m) = pane.as_media()
+                                && !m.player_pinned
+                            {
+                                reusable_media_pane_id = Some(pane.pane_id.clone());
+                            }
+                        });
+
+                        if let Some(target_media_pane_id) = reusable_media_pane_id {
+                            let source_prefix = match &source_tab.kind {
+                                TabKind::Split { source_tab_id, .. } => self
+                                    .tabs
+                                    .get(source_tab_id)
+                                    .map(|t| t.title.clone())
+                                    .unwrap_or_else(|| source_tab.title.clone()),
+                                TabKind::Independent { .. } => source_tab.title.clone(),
+                            };
+                            let mut stop_audio_for_image = false;
+                            if let Some(tab) = self.tabs.get_mut(tab_id) {
+                                tab.title = format!("{source_prefix} + {}", media.title);
+                                if let Some(m) = tab
+                                    .root
+                                    .find_pane_mut(&target_media_pane_id)
+                                    .and_then(Pane::as_media_mut)
+                                {
+                                    if !media.media_kind.supports_audio() {
+                                        stop_audio_for_image = true;
+                                    }
+                                    m.binding = Some(media.clone());
+                                    m.position_ms = 0;
+                                }
+                            }
+                            if stop_audio_for_image {
+                                cx.run(WorkspaceWork::StopAudioTrack {
+                                    pane_id: target_media_pane_id.clone(),
+                                });
+                                if self.active_audio_pane_id.as_deref()
+                                    == Some(target_media_pane_id.as_str())
+                                {
+                                    let prev = self.active_audio_pane_id.take();
+                                    cx.fact(WorkspaceFact::AudioOwnerChanged {
+                                        previous_pane_id: prev,
+                                        active_pane_id: None,
+                                    });
+                                }
+                            }
+                            cx.run(WorkspaceWork::OpenMediaInPane {
+                                tab_id: tab_id.clone(),
+                                pane_id: target_media_pane_id.clone(),
+                                media: media.clone(),
+                            });
+                            cx.fact(WorkspaceFact::PlayerReused {
+                                tab_id: tab_id.clone(),
+                                media_pane_id: target_media_pane_id,
+                            });
+                            self.persist_snapshot(cx);
+                            return;
+                        }
+                    }
+
+                    // Case A (independent tab) OR split tab whose player is pinned ->
+                    // spawn ONE new Unpinned split tab copying view context into a new ViewSessionId!
+                    let (origin_tab_id, origin_view_id, origin_title) = match &source_tab.kind {
+                        TabKind::Independent { view_id } => {
+                            (source_tab.tab_id.clone(), view_id.clone(), source_tab.title.clone())
+                        }
+                        TabKind::Split {
+                            source_tab_id,
+                            source_view_id,
+                        } => {
+                            let title = self
+                                .tabs
+                                .get(source_tab_id)
+                                .map(|t| t.title.clone())
+                                .unwrap_or_else(|| source_view_id.clone());
+                            (source_tab_id.clone(), source_view_id.clone(), title)
+                        }
+                    };
+
+                    let new_tab_id = self.alloc_id("split");
+                    let new_split_id = self.alloc_id("sp");
+                    let new_view_pane_id = self.alloc_id("pane");
+                    let new_media_pane_id = self.alloc_id("pane");
+                    let new_session_id = self.alloc_id("vs");
+
+                    let left_view_pane = Pane {
+                        pane_id: new_view_pane_id.clone(),
+                        kind: PaneKind::View(ViewPaneState {
+                            session_id: new_session_id.clone(),
+                            context: source_view.context.clone(),
+                            inspector: None,
+                            search_input_expanded: false,
+                            list_columns_min_width: source_view.list_columns_min_width,
+                            column_depth: source_view.column_depth,
+                        }),
+                    };
+                    let right_media_pane = Pane {
+                        pane_id: new_media_pane_id.clone(),
+                        kind: PaneKind::Media(MediaPaneState::paused(media.clone())),
+                    };
+                    let new_tab = WorkspaceTab {
+                        tab_id: new_tab_id.clone(),
+                        title: format!("{origin_title} + {}", media.title),
+                        pin_state: SidebarPinState::Unpinned,
+                        kind: TabKind::Split {
+                            source_tab_id: origin_tab_id.clone(),
+                            source_view_id: origin_view_id,
+                        },
+                        root: PaneNode::view_and_player(
+                            new_split_id,
+                            left_view_pane,
+                            right_media_pane,
+                        ),
+                        maximized_pane_id: None,
+                        stacked_selections: BTreeMap::new(),
+                    };
+
+                    let leaving = self.active_tab_id.clone();
+                    if self.active_fixed_entry.is_none() {
+                        self.leave_tab(&leaving, cx);
+                    }
+                    self.insert_tab_record(new_tab, None);
+                    self.active_tab_id = new_tab_id.clone();
+                    self.active_fixed_entry = None;
+                    self.focused_pane_id = Some(new_media_pane_id.clone());
+
+                    cx.run(WorkspaceWork::CloneViewSession {
+                        from_session_id: source_view.session_id,
+                        to_session_id: new_session_id,
+                        context: source_view.context,
+                    });
+                    cx.run(WorkspaceWork::OpenMediaInPane {
+                        tab_id: new_tab_id.clone(),
+                        pane_id: new_media_pane_id.clone(),
+                        media: media.clone(),
+                    });
+                    cx.fact(WorkspaceFact::SplitTabSpawned {
+                        tab_id: new_tab_id,
+                        source_tab_id: origin_tab_id,
+                        view_pane_id: new_view_pane_id,
+                        media_pane_id: new_media_pane_id,
+                        reused_existing_player: false,
+                    });
+                    self.persist_snapshot(cx);
+                }
+                WorkspaceIntent::SetPlayerPinned {
+                    tab_id,
+                    pane_id,
+                    pinned,
+                } => {
+                    if let Some(tab) = self.tabs.get_mut(tab_id)
+                        && let Some(media) =
+                            tab.root.find_pane_mut(pane_id).and_then(Pane::as_media_mut)
+                    {
+                        media.player_pinned = *pinned;
+                        self.persist_snapshot(cx);
+                    }
+                }
+                WorkspaceIntent::UpdateMediaPlayback {
+                    tab_id,
+                    pane_id,
+                    position_ms,
+                    is_playing,
+                } => {
+                    if let Some(tab) = self.tabs.get_mut(tab_id)
+                        && let Some(media) =
+                            tab.root.find_pane_mut(pane_id).and_then(Pane::as_media_mut)
+                    {
+                        media.position_ms = *position_ms;
+                        media.is_playing = *is_playing;
+                    }
+                }
+                WorkspaceIntent::UpdateMediaKind {
+                    tab_id,
+                    pane_id,
+                    media_kind,
+                } => {
+                    if let Some(tab) = self.tabs.get_mut(tab_id)
+                        && let Some(media) =
+                            tab.root.find_pane_mut(pane_id).and_then(Pane::as_media_mut)
+                        && let Some(binding) = &mut media.binding
+                    {
+                        binding.media_kind = *media_kind;
+                    }
+                    if !media_kind.supports_audio() {
+                        cx.run(WorkspaceWork::StopAudioTrack {
+                            pane_id: pane_id.clone(),
+                        });
+                        if self.active_audio_pane_id.as_deref() == Some(pane_id.as_str()) {
+                            let prev = self.active_audio_pane_id.take();
+                            cx.fact(WorkspaceFact::AudioOwnerChanged {
+                                previous_pane_id: prev,
+                                active_pane_id: None,
+                            });
+                        }
+                    }
+                }
+                WorkspaceIntent::FocusPane { tab_id, pane_id } => {
+                    // Focusing a pane NEVER changes `active_audio_pane_id` (§02 & B04)!
+                    if let Some(tab) = self.tabs.get(tab_id)
+                        && tab.root.find_pane(pane_id).is_some()
+                    {
+                        self.focused_pane_id = Some(pane_id.clone());
+                    }
+                }
+                WorkspaceIntent::ActivateAudioPane { tab_id, pane_id } => {
+                    self.activate_audio_inner(tab_id, pane_id, cx);
+                }
+                WorkspaceIntent::SetMediaVolume {
+                    tab_id,
+                    pane_id,
+                    volume,
+                } => {
+                    let clamped = if volume.is_finite() {
+                        volume.clamp(0.0, 1.0)
+                    } else {
+                        1.0
+                    };
+                    if let Some(tab) = self.tabs.get_mut(tab_id)
+                        && let Some(media) =
+                            tab.root.find_pane_mut(pane_id).and_then(Pane::as_media_mut)
+                    {
+                        media.volume = clamped;
+                        let effective_muted = media.user_muted
+                            || self.active_audio_pane_id.as_deref() != Some(pane_id.as_str());
+                        cx.run(WorkspaceWork::ApplyAudioState {
+                            pane_id: pane_id.clone(),
+                            volume: clamped,
+                            effective_muted,
+                        });
+                    }
+                }
+                WorkspaceIntent::SetMediaUserMuted {
+                    tab_id,
+                    pane_id,
+                    muted,
+                } => {
+                    let mut found = None;
+                    if let Some(tab) = self.tabs.get_mut(tab_id)
+                        && let Some(media) =
+                            tab.root.find_pane_mut(pane_id).and_then(Pane::as_media_mut)
+                    {
+                        media.user_muted = *muted;
+                        found = Some((media.volume, media.media_kind()));
+                    }
+                    let Some((volume, kind)) = found else {
+                        return;
+                    };
+                    if *muted {
+                        cx.run(WorkspaceWork::ApplyAudioState {
+                            pane_id: pane_id.clone(),
+                            volume,
+                            effective_muted: true,
+                        });
+                    } else if kind.supports_audio() {
+                        self.activate_audio_inner(tab_id, pane_id, cx);
+                    }
+                }
+                WorkspaceIntent::MergePaneToCenter {
+                    source_tab_id,
+                    source_pane_id,
+                    target_tab_id,
+                    target_pane_id,
+                } => {
+                    if source_pane_id == target_pane_id {
+                        return;
+                    }
+                    if self.find_pane_global(source_pane_id).is_none()
+                        || self.find_pane_global(target_pane_id).is_none()
+                    {
+                        return;
+                    }
+                    let Some(mut source_tab) = self.tabs.remove(source_tab_id) else {
+                        return;
+                    };
+                    let (removed, remaining) = source_tab.root.remove_pane(source_pane_id);
+                    let Some(moving_pane) = removed else {
+                        if let Some(restored) = remaining {
+                            source_tab.root = restored;
+                            self.tabs.insert(source_tab_id.clone(), source_tab);
+                        }
+                        return;
+                    };
+                    if let Some(rem_root) = remaining {
+                        source_tab.root = rem_root;
+                        self.tabs.insert(source_tab_id.clone(), source_tab);
+                    } else {
+                        self.remove_from_sections(source_tab_id);
+                    }
+
+                    let split_id = self.alloc_id("sp");
+                    if let Some(mut target_tab) = self.tabs.remove(target_tab_id) {
+                        let (new_root, inserted) = target_tab.root.split_at_edge(
+                            target_pane_id,
+                            moving_pane,
+                            DropEdge::Right,
+                            split_id,
+                        );
+                        target_tab.root = new_root;
+                        let mut preserved = Vec::new();
+                        target_tab.root.collect_pane_ids(&mut preserved);
+                        self.tabs.insert(target_tab_id.clone(), target_tab);
+                        if inserted {
+                            self.active_tab_id = target_tab_id.clone();
+                            cx.fact(WorkspaceFact::PaneTreeReorganized {
+                                tab_id: target_tab_id.clone(),
+                                preserved_pane_ids: preserved,
+                            });
+                            self.persist_snapshot(cx);
+                        }
+                    }
+                }
+                WorkspaceIntent::SplitPaneAtEdge {
+                    source_tab_id,
+                    source_pane_id,
+                    target_tab_id,
+                    target_pane_id,
+                    edge,
+                } => {
+                    if source_pane_id == target_pane_id {
+                        return;
+                    }
+                    if self.find_pane_global(source_pane_id).is_none()
+                        || self.find_pane_global(target_pane_id).is_none()
+                    {
+                        return;
+                    }
+                    let split_id = self.alloc_id("sp");
+                    if source_tab_id == target_tab_id {
+                        let Some(mut tab) = self.tabs.remove(source_tab_id) else {
+                            return;
+                        };
+                        let (removed, remaining) = tab.root.remove_pane(source_pane_id);
+                        let (Some(moving_pane), Some(rem_root)) = (removed, remaining) else {
+                            return;
+                        };
+                        let (new_root, _) = rem_root.split_at_edge(
+                            target_pane_id,
+                            moving_pane,
+                            *edge,
+                            split_id,
+                        );
+                        tab.root = new_root;
+                        let mut preserved = Vec::new();
+                        tab.root.collect_pane_ids(&mut preserved);
+                        self.tabs.insert(source_tab_id.clone(), tab);
+                        cx.fact(WorkspaceFact::PaneTreeReorganized {
+                            tab_id: source_tab_id.clone(),
+                            preserved_pane_ids: preserved,
+                        });
+                        self.persist_snapshot(cx);
+                    } else {
+                        let Some(mut source_tab) = self.tabs.remove(source_tab_id) else {
+                            return;
+                        };
+                        let (removed, remaining) = source_tab.root.remove_pane(source_pane_id);
+                        let Some(moving_pane) = removed else {
+                            if let Some(restored) = remaining {
+                                source_tab.root = restored;
+                                self.tabs.insert(source_tab_id.clone(), source_tab);
+                            }
+                            return;
+                        };
+                        if let Some(rem_root) = remaining {
+                            source_tab.root = rem_root;
+                            self.tabs.insert(source_tab_id.clone(), source_tab);
+                        } else {
+                            self.remove_from_sections(source_tab_id);
+                        }
+                        if let Some(mut target_tab) = self.tabs.remove(target_tab_id) {
+                            let (new_root, _) = target_tab.root.split_at_edge(
+                                target_pane_id,
+                                moving_pane,
+                                *edge,
+                                split_id,
+                            );
+                            target_tab.root = new_root;
+                            let mut preserved = Vec::new();
+                            target_tab.root.collect_pane_ids(&mut preserved);
+                            self.tabs.insert(target_tab_id.clone(), target_tab);
+                            self.active_tab_id = target_tab_id.clone();
+                            cx.fact(WorkspaceFact::PaneTreeReorganized {
+                                tab_id: target_tab_id.clone(),
+                                preserved_pane_ids: preserved,
+                            });
+                            self.persist_snapshot(cx);
+                        }
+                    }
+                }
+                WorkspaceIntent::ResizeSplit {
+                    tab_id,
+                    split_id,
+                    ratio,
+                    commit,
+                } => {
+                    if let Some(tab) = self.tabs.get_mut(tab_id)
+                        && tab.root.set_split_ratio(split_id, *ratio)
+                        && *commit
+                    {
+                        self.persist_snapshot(cx);
+                    }
+                }
+                WorkspaceIntent::EqualizeSplits { tab_id } => {
+                    if let Some(tab) = self.tabs.get_mut(tab_id) {
+                        tab.root.equalize();
+                        let mut preserved = Vec::new();
+                        tab.root.collect_pane_ids(&mut preserved);
+                        cx.fact(WorkspaceFact::PaneTreeReorganized {
+                            tab_id: tab_id.clone(),
+                            preserved_pane_ids: preserved,
+                        });
+                        self.persist_snapshot(cx);
+                    }
+                }
+                WorkspaceIntent::MaximizePane { tab_id, pane_id } => {
+                    if let Some(tab) = self.tabs.get_mut(tab_id)
+                        && tab.root.find_pane(pane_id).is_some()
+                    {
+                        tab.maximized_pane_id = Some(pane_id.clone());
+                    }
+                }
+                WorkspaceIntent::RestoreMaximizedPane { tab_id } => {
+                    if let Some(tab) = self.tabs.get_mut(tab_id) {
+                        tab.maximized_pane_id = None;
+                    }
+                }
+                WorkspaceIntent::SelectStackedPane {
+                    tab_id,
+                    split_id,
+                    pane_id,
+                } => {
+                    if let Some(tab) = self.tabs.get_mut(tab_id)
+                        && tab.root.find_pane(pane_id).is_some()
+                    {
+                        tab.stacked_selections
+                            .insert(split_id.clone(), pane_id.clone());
+                    }
+                }
+                WorkspaceIntent::CloseTab { tab_id } => {
+                    let Some(removed_tab) = self.tabs.remove(tab_id) else {
+                        return;
+                    };
+                    self.remove_from_sections(tab_id);
+                    let (pane_ids, view_session_ids, media_pane_ids) =
+                        Self::collect_tab_resources(&removed_tab);
+
+                    if let Some(audio_id) = &self.active_audio_pane_id
+                        && media_pane_ids.contains(audio_id)
+                    {
+                        let prev = self.active_audio_pane_id.take();
+                        cx.run(WorkspaceWork::StopAudioTrack {
+                            pane_id: prev.clone().expect("some"),
+                        });
+                        cx.fact(WorkspaceFact::AudioOwnerChanged {
+                            previous_pane_id: prev,
+                            active_pane_id: None,
+                        });
+                    }
+
+                    cx.run(WorkspaceWork::DrainTabResources {
+                        tab_id: tab_id.clone(),
+                        pane_ids,
+                        view_session_ids,
+                        media_pane_ids,
+                    });
+
+                    let was_active =
+                        self.active_tab_id == *tab_id && self.active_fixed_entry.is_none();
+                    let mut reopened_source_view = false;
+                    let next_active_tab_id = if was_active {
+                        match &removed_tab.kind {
+                            TabKind::Split {
+                                source_tab_id,
+                                source_view_id,
+                            } => {
+                                if self.tabs.contains_key(source_tab_id) {
+                                    self.enter_tab(source_tab_id, cx);
+                                    source_tab_id.clone()
+                                } else {
+                                    reopened_source_view = true;
+                                    let reopened = self.reopen_independent_tab(source_view_id);
+                                    self.enter_tab(&reopened, cx);
+                                    reopened
+                                }
+                            }
+                            TabKind::Independent { .. } => {
+                                let fallback = self
+                                    .first_available_tab_id()
+                                    .unwrap_or_else(|| self.reopen_independent_tab(TAB_RECENT_IMPORTS));
+                                self.enter_tab(&fallback, cx);
+                                fallback
+                            }
+                        }
+                    } else {
+                        // Closing a background tab preserves current focus (B06)!
+                        self.active_tab_id.clone()
+                    };
+
+                    cx.fact(WorkspaceFact::TabClosed {
+                        closed_tab_id: tab_id.clone(),
+                        next_active_tab_id,
+                        reopened_source_view,
+                    });
+                    self.persist_snapshot(cx);
+                }
+                WorkspaceIntent::CloseWorkspace => {
+                    // Save workspace first (with players paused on restart recovery), then drain all child sessions!
+                    self.persist_snapshot(cx);
+                    let mut all_panes = Vec::new();
+                    let mut all_views = Vec::new();
+                    let mut all_media = Vec::new();
+                    for tab in self.tabs.values() {
+                        let (p, v, m) = Self::collect_tab_resources(tab);
+                        all_panes.extend(p);
+                        all_views.extend(v);
+                        all_media.extend(m);
+                    }
+                    if let Some(audio_id) = self.active_audio_pane_id.take() {
+                        cx.run(WorkspaceWork::StopAudioTrack { pane_id: audio_id });
+                    }
+                    self.closed = true;
+                    cx.run(WorkspaceWork::DrainAllSessions {
+                        pane_ids: all_panes,
+                        view_session_ids: all_views,
+                        media_pane_ids: all_media,
+                    });
+                    cx.fact(WorkspaceFact::WorkspaceClosed);
+                }
+            },
+            Input::Receive { reply, .. } => match reply {
+                WorkspaceReply::Persisted
+                | WorkspaceReply::TabDrained { .. }
+                | WorkspaceReply::AllSessionsDrained => {}
+            },
+        }
+    }
+}

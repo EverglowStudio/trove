@@ -1,0 +1,1176 @@
+//! `ViewEditorSession` state machine: isolated draft editing of `trove:view`,
+//! source-change invalidation reporting, multi-level grouping & scoped ordering with
+//! persistent random seeds + `ReRandomize`, strict registry & permission validation,
+//! isolated preview queries, `mount_plan_digest` publish confirmation, OCC conflict
+//! resolution (Compare / Rebase-Retry / Save-As), and mount-stripped `SaveAs`.
+
+use crate::error::UiError;
+use crate::view_session::{SectionSnapshot, ViewRow};
+use rust_state::{Context, Feature, Input, TaskId};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use trove_core::library::{
+    ItemVersion,
+    views::{
+        ActionRegistry, AppPredicate, FieldOp, FieldRegistry, MountDiffPreview, OrderDirection,
+        OrderKind, ScopedOrder, TimeRangePredicate, ViewActionSpec, ViewFieldDisplay, ViewLayout,
+        ViewMountSpec, ViewPresentation, ViewRecord, ViewSource, ViewSourceKind, ViewSpec,
+        generate_random_seed, validate_view_spec,
+    },
+};
+
+/// Editor authorization flags used to reject unauthorized fields/actions before save (A05, F03).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EditorPermissions {
+    pub can_write_views: bool,
+    pub can_publish_mounts: bool,
+    pub granted_action_permissions: BTreeSet<String>,
+    pub denied_field_keys: BTreeSet<String>,
+}
+
+impl Default for EditorPermissions {
+    fn default() -> Self {
+        Self::full_local()
+    }
+}
+
+impl EditorPermissions {
+    pub fn full_local() -> Self {
+        Self {
+            can_write_views: true,
+            can_publish_mounts: true,
+            granted_action_permissions: [
+                "library.read",
+                "library.write",
+                "view.write",
+                "management.read",
+                "management.write",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+            denied_field_keys: BTreeSet::new(),
+        }
+    }
+
+    pub fn read_only() -> Self {
+        Self {
+            can_write_views: false,
+            can_publish_mounts: false,
+            granted_action_permissions: ["library.read"].into_iter().map(str::to_owned).collect(),
+            denied_field_keys: BTreeSet::new(),
+        }
+    }
+}
+
+/// Lists all parts of the draft invalidated by changing `ViewSource` (§03).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SourceChangeImpact {
+    pub invalid_predicate_fields: Vec<String>,
+    pub invalid_groups: Vec<String>,
+    pub invalid_order_indices: Vec<usize>,
+    pub invalid_presentation_fields: Vec<String>,
+    pub invalid_inspector_fields: Vec<String>,
+    pub invalid_actions: Vec<String>,
+}
+
+impl SourceChangeImpact {
+    pub fn is_empty(&self) -> bool {
+        self.invalid_predicate_fields.is_empty()
+            && self.invalid_groups.is_empty()
+            && self.invalid_order_indices.is_empty()
+            && self.invalid_presentation_fields.is_empty()
+            && self.invalid_inspector_fields.is_empty()
+            && self.invalid_actions.is_empty()
+    }
+}
+
+/// Human-readable description of what exact object a `ScopedOrder` sorts (§04).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrderTargetDescription {
+    pub order_index: usize,
+    pub scope: Vec<String>,
+    /// `Some(group_field)` when sorting direct child groups; `None` when sorting leaf rows.
+    pub sorts_group_field: Option<String>,
+    pub scope_valid: bool,
+}
+
+/// Describe what object each `ScopedOrder` in `groups` sorts (used by Editor UI & validation).
+pub fn describe_order_targets(
+    groups: &[String],
+    orders: &[ScopedOrder],
+) -> Vec<OrderTargetDescription> {
+    orders
+        .iter()
+        .enumerate()
+        .map(|(idx, order)| {
+            let scope_valid = groups.starts_with(&order.scope);
+            let sorts_group_field = if scope_valid {
+                groups.get(order.scope.len()).cloned()
+            } else {
+                None
+            };
+            OrderTargetDescription {
+                order_index: idx,
+                scope: order.scope.clone(),
+                sorts_group_field,
+                scope_valid,
+            }
+        })
+        .collect()
+}
+
+/// Isolated preview result (zero writes or mount publication).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewPreviewResult {
+    pub sections: Vec<SectionSnapshot>,
+    pub rows: Vec<ViewRow>,
+    pub total_rows: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mount_diff: Option<MountDiffPreview>,
+}
+
+/// Optimistic concurrency conflict surfaced on `Save` (never blind overwrite!).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ConflictResolution {
+    pub current_remote: Box<ViewRecord>,
+    pub remote_version: ItemVersion,
+    pub local_draft: Box<ViewSpec>,
+}
+
+/// Lifecycle phase of `ViewEditorSession`.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "phase", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ViewEditorPhase {
+    #[default]
+    Editing,
+    Previewing,
+    Saving,
+    Conflict {
+        resolution: Box<ConflictResolution>,
+    },
+    Saved,
+    Cancelled,
+    Error {
+        error: UiError,
+    },
+}
+
+/// Snapshot emitted by `ViewEditorSession`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ViewEditorSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_item_id: Option<String>,
+    pub phase: ViewEditorPhase,
+    pub draft: ViewSpec,
+    pub dirty: bool,
+    pub permissions: EditorPermissions,
+    pub validation_errors: Vec<String>,
+    pub source_change_impact: SourceChangeImpact,
+    pub invalidated_order_indices: Vec<usize>,
+    pub order_targets: Vec<OrderTargetDescription>,
+    pub mount_plan_changed: bool,
+    pub mount_confirmation_required: bool,
+    pub mount_changes_confirmed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview: Option<ViewPreviewResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_rerandomized_scope: Option<Vec<String>>,
+}
+
+/// Intents driving `ViewEditorSession`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ViewEditorIntent {
+    SetName {
+        name: String,
+    },
+    ChangeSource {
+        source: ViewSource,
+    },
+    /// Explicitly strip all predicates, groups, orders, fields, and actions invalidated by source change.
+    StripInvalidForSource,
+    SetPredicate {
+        predicate: Option<AppPredicate>,
+    },
+    /// Convenience typed predicate: append `work.rating100 >= 20 * min_stars` (A05).
+    AddMinStarsFilter {
+        min_stars: u8,
+    },
+    /// Convenience typed predicate: append `work.rating100 Missing` (Unrated, A05).
+    AddUnratedFilter,
+    /// Convenience typed predicate: append `work.hasVideo == value` or `work.hasImage == value`.
+    AddMediaPresenceFilter {
+        field: String,
+        required: bool,
+    },
+    /// Convenience typed predicate: append explicit timezone-aware half-open `[start, end)`.
+    AddTimeRangeFilter {
+        range: TimeRangePredicate,
+    },
+    SetGroups {
+        groups: Vec<String>,
+    },
+    ReorderGroup {
+        from_index: usize,
+        to_index: usize,
+    },
+    AddOrder {
+        order: ScopedOrder,
+    },
+    /// Add a persistent random order rule at `scope` (generates seed if `seed == None`).
+    AddRandomOrder {
+        scope: Vec<String>,
+        seed: Option<String>,
+    },
+    RemoveOrder {
+        index: usize,
+    },
+    ReorderOrder {
+        from_index: usize,
+        to_index: usize,
+    },
+    SetOrderDirection {
+        index: usize,
+        direction: OrderDirection,
+    },
+    SetOrderScope {
+        index: usize,
+        scope: Vec<String>,
+    },
+    /// Explicit "Re-Randomize" generating a fresh persistent seed ONLY for `order_index`
+    /// and launching an isolated preview (G02).
+    ReRandomize {
+        order_index: usize,
+        new_seed: Option<String>,
+    },
+    SetLayout {
+        layout: ViewLayout,
+    },
+    SetPresentation {
+        presentation: ViewPresentation,
+    },
+    ReorderPresentationField {
+        from_index: usize,
+        to_index: usize,
+    },
+    SetActions {
+        actions: Vec<ViewActionSpec>,
+    },
+    AddAction {
+        action: ViewActionSpec,
+    },
+    SetMount {
+        mount: Option<Box<ViewMountSpec>>,
+    },
+    /// Run isolated preview query + mount diff check (zero writes or mount publish).
+    RequestPreview,
+    /// Explicitly confirm mount publication changes after inspecting `MountDiffPreview`.
+    ConfirmMountChanges,
+    /// Save in place using OCC `expected_version`.
+    Save {
+        command_id: String,
+    },
+    /// After OCC conflict: rebase onto `remote_version` with `resolved_spec` and retry Save.
+    ResolveConflictRebaseRetry {
+        command_id: String,
+        resolved_spec: Box<ViewSpec>,
+    },
+    /// Save an independent copy under a new ID, stripping `mount`/publish and opening an Unpinned tab.
+    SaveAs {
+        new_name: String,
+    },
+    /// Discard isolated draft and cancel any in-flight preview cleanly.
+    Cancel,
+}
+
+/// Asynchronous work emitted by `ViewEditorSession`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ViewEditorWork {
+    RunIsolatedPreview {
+        original_item_id: Option<String>,
+        draft: Box<ViewSpec>,
+    },
+    SaveView {
+        command_id: String,
+        item_id: Option<String>,
+        expected_version: Option<ItemVersion>,
+        spec: Box<ViewSpec>,
+        enabled: bool,
+    },
+    SaveAsView {
+        source_item_id: Option<String>,
+        new_name: String,
+        spec: Box<ViewSpec>,
+    },
+}
+
+/// Asynchronous replies returned to `ViewEditorSession`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ViewEditorReply {
+    PreviewReady {
+        preview: Box<ViewPreviewResult>,
+    },
+    PreviewFailed {
+        error: UiError,
+    },
+    Saved {
+        record: Box<ViewRecord>,
+        new_version: ItemVersion,
+    },
+    SaveConflict {
+        current_remote: Box<ViewRecord>,
+        remote_version: ItemVersion,
+    },
+    SaveFailed {
+        error: UiError,
+    },
+    SavedAs {
+        record: Box<ViewRecord>,
+        new_version: ItemVersion,
+    },
+}
+
+/// Business facts emitted by `ViewEditorSession`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ViewEditorFact {
+    SavedInPlace {
+        item_id: String,
+        spec: Box<ViewSpec>,
+        new_version: ItemVersion,
+    },
+    SavedAsNewView {
+        item_id: String,
+        record: Box<ViewRecord>,
+        open_unpinned_tab: bool,
+    },
+    MountConfirmationRequired {
+        current_digest: Option<String>,
+        proposed_digest: Option<String>,
+    },
+    ValidationBlocked {
+        errors: Vec<String>,
+    },
+    Cancelled,
+}
+
+/// Allowlisted metric categories for `ViewEditorSession`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ViewEditorMetric {
+    Previewed,
+    Saved,
+    SavedAs,
+    ConflictEncountered,
+    ReRandomized,
+    Cancelled,
+}
+
+/// Portable `rust-state` feature owning isolated view draft editing and save lifecycle.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ViewEditorSession {
+    original_item_id: Option<String>,
+    original_spec: ViewSpec,
+    original_enabled: bool,
+    expected_version: Option<ItemVersion>,
+    draft: ViewSpec,
+    permissions: EditorPermissions,
+    phase: ViewEditorPhase,
+    validation_errors: Vec<String>,
+    source_change_impact: SourceChangeImpact,
+    invalidated_order_indices: Vec<usize>,
+    mount_plan_changed: bool,
+    mount_changes_confirmed: bool,
+    preview: Option<ViewPreviewResult>,
+    last_rerandomized_scope: Option<Vec<String>>,
+    preview_slot: Option<TaskId>,
+    save_slot: Option<TaskId>,
+}
+
+impl ViewEditorSession {
+    /// Open an isolated editor draft cloned from an existing persisted `ViewRecord`.
+    pub fn from_record(
+        record: &ViewRecord,
+        expected_version: Option<ItemVersion>,
+        permissions: EditorPermissions,
+    ) -> Self {
+        let mut session = Self {
+            original_item_id: Some(record.item_id.clone()),
+            original_spec: record.spec.clone(),
+            original_enabled: record.enabled,
+            expected_version,
+            draft: record.spec.clone(),
+            permissions,
+            phase: ViewEditorPhase::Editing,
+            validation_errors: Vec::new(),
+            source_change_impact: SourceChangeImpact::default(),
+            invalidated_order_indices: Vec::new(),
+            mount_plan_changed: false,
+            mount_changes_confirmed: false,
+            preview: None,
+            last_rerandomized_scope: None,
+            preview_slot: None,
+            save_slot: None,
+        };
+        session.recompute_validation();
+        session
+    }
+
+    /// Open an isolated editor draft for a brand-new `ViewSpec`.
+    pub fn for_new_spec(spec: ViewSpec, permissions: EditorPermissions) -> Self {
+        let mut session = Self {
+            original_item_id: None,
+            original_spec: spec.clone(),
+            original_enabled: true,
+            expected_version: None,
+            draft: spec,
+            permissions,
+            phase: ViewEditorPhase::Editing,
+            validation_errors: Vec::new(),
+            source_change_impact: SourceChangeImpact::default(),
+            invalidated_order_indices: Vec::new(),
+            mount_plan_changed: false,
+            mount_changes_confirmed: false,
+            preview: None,
+            last_rerandomized_scope: None,
+            preview_slot: None,
+            save_slot: None,
+        };
+        session.recompute_validation();
+        session
+    }
+
+    pub fn draft(&self) -> &ViewSpec {
+        &self.draft
+    }
+
+    pub fn validation_errors(&self) -> &[String] {
+        &self.validation_errors
+    }
+
+    fn append_predicate(&mut self, next: AppPredicate) {
+        self.draft.query.predicate = match self.draft.query.predicate.take() {
+            None => Some(next),
+            Some(AppPredicate::All(mut all)) => {
+                all.all.push(next);
+                Some(AppPredicate::All(all))
+            }
+            Some(existing) => Some(AppPredicate::all(vec![existing, next])),
+        };
+    }
+
+    fn compute_source_impact(&self) -> SourceChangeImpact {
+        let source = self.draft.source.kind();
+        let fields = FieldRegistry::builtin();
+        let actions = ActionRegistry::builtin();
+        let mut impact = SourceChangeImpact::default();
+
+        if let Some(pred) = &self.draft.query.predicate {
+            collect_invalid_predicate_fields(source, pred, &fields, &mut impact.invalid_predicate_fields);
+        }
+        for group in &self.draft.query.groups {
+            if !fields
+                .get(source, group)
+                .is_some_and(|d| d.capabilities.group)
+            {
+                impact.invalid_groups.push(group.clone());
+            }
+        }
+        for (idx, order) in self.draft.query.orders.iter().enumerate() {
+            let valid_scope = self.draft.query.groups.starts_with(&order.scope);
+            let valid_field = match &order.kind {
+                OrderKind::Field { field, .. } => fields
+                    .get(source, field)
+                    .is_some_and(|d| d.capabilities.sort),
+                OrderKind::Random { .. } => true,
+            };
+            if !valid_scope || !valid_field {
+                impact.invalid_order_indices.push(idx);
+            }
+        }
+        for f in &self.draft.presentation.fields {
+            if fields.get(source, &f.key).is_none() {
+                impact.invalid_presentation_fields.push(f.key.clone());
+            }
+        }
+        for key in &self.draft.presentation.inspector {
+            if fields.get(source, key).is_none() {
+                impact.invalid_inspector_fields.push(key.clone());
+            }
+        }
+        for act in &self.draft.actions {
+            if !actions
+                .get(&act.key)
+                .is_some_and(|d| d.allowed_sources.contains(&source))
+            {
+                impact.invalid_actions.push(act.key.clone());
+            }
+        }
+        impact
+    }
+
+    fn recompute_validation(&mut self) {
+        self.validation_errors.clear();
+        self.invalidated_order_indices = self
+            .draft
+            .query
+            .orders
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, order)| {
+                (!self.draft.query.groups.starts_with(&order.scope)).then_some(idx)
+            })
+            .collect();
+
+        if let Err(err) = validate_view_spec(&self.draft) {
+            self.validation_errors.push(err.to_string());
+        }
+
+        // Enforce permission checks on denied fields, actions, and mount publish (A05, F03).
+        let actions_reg = ActionRegistry::builtin();
+        for f in &self.draft.presentation.fields {
+            if self.permissions.denied_field_keys.contains(&f.key) {
+                self.validation_errors.push(format!(
+                    "permission denied for presentation field `{}`",
+                    f.key
+                ));
+            }
+        }
+        for key in &self.draft.presentation.inspector {
+            if self.permissions.denied_field_keys.contains(key) {
+                self.validation_errors.push(format!(
+                    "permission denied for inspector field `{key}`"
+                ));
+            }
+        }
+        if let Some(pred) = &self.draft.query.predicate {
+            let mut pred_fields = Vec::new();
+            collect_all_predicate_fields(pred, &mut pred_fields);
+            for key in pred_fields {
+                if self.permissions.denied_field_keys.contains(&key) {
+                    self.validation_errors.push(format!(
+                        "permission denied for filter field `{key}`"
+                    ));
+                }
+            }
+        }
+        for act in &self.draft.actions {
+            if let Some(desc) = actions_reg.get(&act.key) {
+                if !self
+                    .permissions
+                    .granted_action_permissions
+                    .contains(desc.required_permission)
+                {
+                    self.validation_errors.push(format!(
+                        "permission denied for action `{}` (requires `{}`)",
+                        act.key, desc.required_permission
+                    ));
+                }
+            } else {
+                self.validation_errors
+                    .push(format!("unregistered action `{}`", act.key));
+            }
+        }
+
+        let orig_digest = self.original_spec.mount_plan_digest().ok().flatten();
+        let draft_digest = self.draft.mount_plan_digest().ok().flatten();
+        let mount_changed = orig_digest != draft_digest;
+        if mount_changed != self.mount_plan_changed {
+            self.mount_changes_confirmed = false;
+        }
+        self.mount_plan_changed = mount_changed;
+
+        if self.mount_plan_changed
+            && self.draft.mount.as_ref().is_some_and(|m| m.publish)
+            && !self.permissions.can_publish_mounts
+        {
+            self.validation_errors
+                .push("permission denied: cannot publish directory mount changes".into());
+        }
+    }
+
+    fn mount_confirmation_required(&self) -> bool {
+        let preview_requires = self
+            .preview
+            .as_ref()
+            .and_then(|p| p.mount_diff.as_ref())
+            .is_some_and(|d| d.requires_confirmation);
+        (self.mount_plan_changed || preview_requires) && !self.mount_changes_confirmed
+    }
+
+    fn build_save_as_spec(&self, new_name: String) -> ViewSpec {
+        let mut copy = self.draft.clone();
+        copy.name = new_name;
+        // Preserve read-only directory reference when stripping self-mount (matching `ViewStore::save_as`).
+        if let ViewSource::Directory { view_id, subroot } = &mut copy.source
+            && view_id.is_none()
+            && self.original_spec.mount.is_some()
+            && let Some(orig_id) = &self.original_item_id
+        {
+            *view_id = Some(orig_id.clone());
+            if subroot.is_empty()
+                && let Some(mount) = &self.original_spec.mount
+                && !mount.subroot.is_empty()
+            {
+                *subroot = mount.subroot.clone();
+            }
+        }
+        // Always strip mount & publish authority on Save-As!
+        copy.mount = None;
+        copy
+    }
+}
+
+fn collect_invalid_predicate_fields(
+    source: ViewSourceKind,
+    pred: &AppPredicate,
+    fields: &FieldRegistry,
+    out: &mut Vec<String>,
+) {
+    match pred {
+        AppPredicate::All(a) => {
+            for child in &a.all {
+                collect_invalid_predicate_fields(source, child, fields, out);
+            }
+        }
+        AppPredicate::Any(a) => {
+            for child in &a.any {
+                collect_invalid_predicate_fields(source, child, fields, out);
+            }
+        }
+        AppPredicate::Not(n) => collect_invalid_predicate_fields(source, &n.not, fields, out),
+        AppPredicate::TimeRange(r) => {
+            if !fields
+                .get(source, &r.time_range.field)
+                .is_some_and(|d| d.capabilities.filter)
+            {
+                out.push(r.time_range.field.clone());
+            }
+        }
+        AppPredicate::Field(fp) => {
+            if !fields
+                .get(source, &fp.field)
+                .is_some_and(|d| d.capabilities.filter)
+            {
+                out.push(fp.field.clone());
+            }
+        }
+    }
+}
+
+fn collect_all_predicate_fields(pred: &AppPredicate, out: &mut Vec<String>) {
+    match pred {
+        AppPredicate::All(a) => {
+            for child in &a.all {
+                collect_all_predicate_fields(child, out);
+            }
+        }
+        AppPredicate::Any(a) => {
+            for child in &a.any {
+                collect_all_predicate_fields(child, out);
+            }
+        }
+        AppPredicate::Not(n) => collect_all_predicate_fields(&n.not, out),
+        AppPredicate::TimeRange(r) => out.push(r.time_range.field.clone()),
+        AppPredicate::Field(fp) => out.push(fp.field.clone()),
+    }
+}
+
+fn strip_invalid_predicates(
+    source: ViewSourceKind,
+    pred: AppPredicate,
+    fields: &FieldRegistry,
+) -> Option<AppPredicate> {
+    match pred {
+        AppPredicate::All(a) => {
+            let kept: Vec<_> = a
+                .all
+                .into_iter()
+                .filter_map(|c| strip_invalid_predicates(source, c, fields))
+                .collect();
+            (!kept.is_empty()).then(|| AppPredicate::all(kept))
+        }
+        AppPredicate::Any(a) => {
+            let kept: Vec<_> = a
+                .any
+                .into_iter()
+                .filter_map(|c| strip_invalid_predicates(source, c, fields))
+                .collect();
+            (!kept.is_empty()).then(|| AppPredicate::any(kept))
+        }
+        AppPredicate::Not(n) => strip_invalid_predicates(source, *n.not, fields).map(AppPredicate::negate),
+        AppPredicate::TimeRange(r) => fields
+            .get(source, &r.time_range.field)
+            .is_some_and(|d| d.capabilities.filter)
+            .then_some(AppPredicate::TimeRange(r)),
+        AppPredicate::Field(fp) => fields
+            .get(source, &fp.field)
+            .is_some_and(|d| d.capabilities.filter)
+            .then_some(AppPredicate::Field(fp)),
+    }
+}
+
+impl Feature for ViewEditorSession {
+    const SCHEMA: &'static str = "trove.ui.view_editor/v1";
+
+    type Intent = ViewEditorIntent;
+    type Reply = ViewEditorReply;
+    type Work = ViewEditorWork;
+    type Fact = ViewEditorFact;
+    type View = ViewEditorSnapshot;
+    type Metric = ViewEditorMetric;
+
+    fn view(&self) -> Self::View {
+        ViewEditorSnapshot {
+            original_item_id: self.original_item_id.clone(),
+            phase: self.phase.clone(),
+            draft: self.draft.clone(),
+            dirty: self.draft != self.original_spec,
+            permissions: self.permissions.clone(),
+            validation_errors: self.validation_errors.clone(),
+            source_change_impact: self.source_change_impact.clone(),
+            invalidated_order_indices: self.invalidated_order_indices.clone(),
+            order_targets: describe_order_targets(&self.draft.query.groups, &self.draft.query.orders),
+            mount_plan_changed: self.mount_plan_changed,
+            mount_confirmation_required: self.mount_confirmation_required(),
+            mount_changes_confirmed: self.mount_changes_confirmed,
+            preview: self.preview.clone(),
+            last_rerandomized_scope: self.last_rerandomized_scope.clone(),
+        }
+    }
+
+    fn metrics(
+        &self,
+        input: &Input<Self::Intent, Self::Reply>,
+        _step: &rust_state::Step<Self::Work, Self::Fact>,
+    ) -> Vec<Self::Metric> {
+        match input {
+            Input::Receive {
+                reply: ViewEditorReply::PreviewReady { .. },
+                ..
+            } => vec![ViewEditorMetric::Previewed],
+            Input::Receive {
+                reply: ViewEditorReply::Saved { .. },
+                ..
+            } => vec![ViewEditorMetric::Saved],
+            Input::Receive {
+                reply: ViewEditorReply::SavedAs { .. },
+                ..
+            } => vec![ViewEditorMetric::SavedAs],
+            Input::Receive {
+                reply: ViewEditorReply::SaveConflict { .. },
+                ..
+            } => vec![ViewEditorMetric::ConflictEncountered],
+            Input::Send(ViewEditorIntent::ReRandomize { .. }) => {
+                vec![ViewEditorMetric::ReRandomized]
+            }
+            Input::Send(ViewEditorIntent::Cancel) => vec![ViewEditorMetric::Cancelled],
+            _ => Vec::new(),
+        }
+    }
+
+    fn reduce(
+        &mut self,
+        input: &Input<Self::Intent, Self::Reply>,
+        cx: &mut Context<Self::Work, Self::Fact>,
+    ) {
+        if matches!(self.phase, ViewEditorPhase::Cancelled) {
+            return;
+        }
+        match input {
+            Input::Send(intent) => match intent {
+                ViewEditorIntent::SetName { name } => {
+                    self.draft.name = name.clone();
+                    self.recompute_validation();
+                }
+                ViewEditorIntent::ChangeSource { source } => {
+                    self.draft.source = source.clone();
+                    self.source_change_impact = self.compute_source_impact();
+                    self.recompute_validation();
+                }
+                ViewEditorIntent::StripInvalidForSource => {
+                    let source = self.draft.source.kind();
+                    let fields = FieldRegistry::builtin();
+                    let actions = ActionRegistry::builtin();
+                    if let Some(pred) = self.draft.query.predicate.take() {
+                        self.draft.query.predicate =
+                            strip_invalid_predicates(source, pred, &fields);
+                    }
+                    self.draft.query.groups.retain(|g| {
+                        fields.get(source, g).is_some_and(|d| d.capabilities.group)
+                    });
+                    let groups_snapshot = self.draft.query.groups.clone();
+                    self.draft.query.orders.retain(|order| {
+                        groups_snapshot.starts_with(&order.scope)
+                            && match &order.kind {
+                                OrderKind::Field { field, .. } => fields
+                                    .get(source, field)
+                                    .is_some_and(|d| d.capabilities.sort),
+                                OrderKind::Random { .. } => true,
+                            }
+                    });
+                    self.draft
+                        .presentation
+                        .fields
+                        .retain(|f| fields.get(source, &f.key).is_some());
+                    self.draft
+                        .presentation
+                        .inspector
+                        .retain(|k| fields.get(source, k).is_some());
+                    self.draft.actions.retain(|a| {
+                        actions
+                            .get(&a.key)
+                            .is_some_and(|d| d.allowed_sources.contains(&source))
+                    });
+                    self.source_change_impact = self.compute_source_impact();
+                    self.recompute_validation();
+                }
+                ViewEditorIntent::SetPredicate { predicate } => {
+                    self.draft.query.predicate = predicate.clone();
+                    self.recompute_validation();
+                }
+                ViewEditorIntent::AddMinStarsFilter { min_stars } => {
+                    let threshold = i64::from(*min_stars) * 20;
+                    self.append_predicate(AppPredicate::field(
+                        "work.rating100",
+                        FieldOp::Gte,
+                        serde_json::json!(threshold),
+                    ));
+                    self.recompute_validation();
+                }
+                ViewEditorIntent::AddUnratedFilter => {
+                    self.append_predicate(AppPredicate::missing("work.rating100"));
+                    self.recompute_validation();
+                }
+                ViewEditorIntent::AddMediaPresenceFilter { field, required } => {
+                    self.append_predicate(AppPredicate::field(
+                        field.clone(),
+                        FieldOp::Eq,
+                        serde_json::json!(*required),
+                    ));
+                    self.recompute_validation();
+                }
+                ViewEditorIntent::AddTimeRangeFilter { range } => {
+                    self.append_predicate(AppPredicate::time_range(range.clone()));
+                    self.recompute_validation();
+                }
+                ViewEditorIntent::SetGroups { groups } => {
+                    self.draft.query.groups = groups.clone();
+                    self.recompute_validation();
+                }
+                ViewEditorIntent::ReorderGroup {
+                    from_index,
+                    to_index,
+                } => {
+                    let len = self.draft.query.groups.len();
+                    if *from_index < len && *to_index < len && from_index != to_index {
+                        let g = self.draft.query.groups.remove(*from_index);
+                        self.draft.query.groups.insert(*to_index, g);
+                        self.recompute_validation();
+                    }
+                }
+                ViewEditorIntent::AddOrder { order } => {
+                    self.draft.query.orders.push(order.clone());
+                    self.recompute_validation();
+                }
+                ViewEditorIntent::AddRandomOrder { scope, seed } => {
+                    let chosen_seed = seed.clone().unwrap_or_else(generate_random_seed);
+                    self.draft
+                        .query
+                        .orders
+                        .push(ScopedOrder::random(scope.clone(), chosen_seed));
+                    self.recompute_validation();
+                }
+                ViewEditorIntent::RemoveOrder { index } => {
+                    if *index < self.draft.query.orders.len() {
+                        self.draft.query.orders.remove(*index);
+                        self.recompute_validation();
+                    }
+                }
+                ViewEditorIntent::ReorderOrder {
+                    from_index,
+                    to_index,
+                } => {
+                    let len = self.draft.query.orders.len();
+                    if *from_index < len && *to_index < len && from_index != to_index {
+                        let o = self.draft.query.orders.remove(*from_index);
+                        self.draft.query.orders.insert(*to_index, o);
+                        self.recompute_validation();
+                    }
+                }
+                ViewEditorIntent::SetOrderDirection { index, direction } => {
+                    if let Some(order) = self.draft.query.orders.get_mut(*index)
+                        && let OrderKind::Field { direction: dir, .. } = &mut order.kind
+                    {
+                        *dir = *direction;
+                        self.recompute_validation();
+                    }
+                }
+                ViewEditorIntent::SetOrderScope { index, scope } => {
+                    if let Some(order) = self.draft.query.orders.get_mut(*index) {
+                        order.scope = scope.clone();
+                        self.recompute_validation();
+                    }
+                }
+                ViewEditorIntent::ReRandomize {
+                    order_index,
+                    new_seed,
+                } => {
+                    let Some(order) = self.draft.query.orders.get_mut(*order_index) else {
+                        return;
+                    };
+                    let scope = order.scope.clone();
+                    if let OrderKind::Random { seed } = &mut order.kind {
+                        *seed = new_seed.clone().unwrap_or_else(generate_random_seed);
+                        self.last_rerandomized_scope = Some(scope);
+                        self.recompute_validation();
+                        if self.validation_errors.is_empty() {
+                            self.phase = ViewEditorPhase::Previewing;
+                            cx.run_latest(
+                                &mut self.preview_slot,
+                                ViewEditorWork::RunIsolatedPreview {
+                                    original_item_id: self.original_item_id.clone(),
+                                    draft: Box::new(self.draft.clone()),
+                                },
+                            );
+                        }
+                    }
+                }
+                ViewEditorIntent::SetLayout { layout } => {
+                    self.draft.presentation.layout = *layout;
+                    self.recompute_validation();
+                }
+                ViewEditorIntent::SetPresentation { presentation } => {
+                    self.draft.presentation = presentation.clone();
+                    self.recompute_validation();
+                }
+                ViewEditorIntent::ReorderPresentationField {
+                    from_index,
+                    to_index,
+                } => {
+                    let len = self.draft.presentation.fields.len();
+                    if *from_index < len && *to_index < len && from_index != to_index {
+                        let f: ViewFieldDisplay =
+                            self.draft.presentation.fields.remove(*from_index);
+                        self.draft.presentation.fields.insert(*to_index, f);
+                        self.recompute_validation();
+                    }
+                }
+                ViewEditorIntent::SetActions { actions } => {
+                    self.draft.actions = actions.clone();
+                    self.recompute_validation();
+                }
+                ViewEditorIntent::AddAction { action } => {
+                    self.draft.actions.push(action.clone());
+                    self.recompute_validation();
+                }
+                ViewEditorIntent::SetMount { mount } => {
+                    self.draft.mount = mount.as_deref().cloned();
+                    self.mount_changes_confirmed = false;
+                    self.recompute_validation();
+                }
+                ViewEditorIntent::RequestPreview => {
+                    self.recompute_validation();
+                    if !self.validation_errors.is_empty() {
+                        cx.fact(ViewEditorFact::ValidationBlocked {
+                            errors: self.validation_errors.clone(),
+                        });
+                        return;
+                    }
+                    self.phase = ViewEditorPhase::Previewing;
+                    cx.run_latest(
+                        &mut self.preview_slot,
+                        ViewEditorWork::RunIsolatedPreview {
+                            original_item_id: self.original_item_id.clone(),
+                            draft: Box::new(self.draft.clone()),
+                        },
+                    );
+                }
+                ViewEditorIntent::ConfirmMountChanges => {
+                    self.mount_changes_confirmed = true;
+                }
+                ViewEditorIntent::Save { command_id } => {
+                    self.recompute_validation();
+                    if !self.permissions.can_write_views {
+                        cx.fact(ViewEditorFact::ValidationBlocked {
+                            errors: vec!["permission denied: read-only user must use SaveAs".into()],
+                        });
+                        return;
+                    }
+                    if !self.validation_errors.is_empty() {
+                        cx.fact(ViewEditorFact::ValidationBlocked {
+                            errors: self.validation_errors.clone(),
+                        });
+                        return;
+                    }
+                    if self.mount_confirmation_required() {
+                        cx.fact(ViewEditorFact::MountConfirmationRequired {
+                            current_digest: self.original_spec.mount_plan_digest().ok().flatten(),
+                            proposed_digest: self.draft.mount_plan_digest().ok().flatten(),
+                        });
+                        return;
+                    }
+                    self.phase = ViewEditorPhase::Saving;
+                    cx.run_latest(
+                        &mut self.save_slot,
+                        ViewEditorWork::SaveView {
+                            command_id: command_id.clone(),
+                            item_id: self.original_item_id.clone(),
+                            expected_version: self.expected_version.clone(),
+                            spec: Box::new(self.draft.clone()),
+                            enabled: self.original_enabled,
+                        },
+                    );
+                }
+                ViewEditorIntent::ResolveConflictRebaseRetry {
+                    command_id,
+                    resolved_spec,
+                } => {
+                    let ViewEditorPhase::Conflict { resolution } = &self.phase else {
+                        return;
+                    };
+                    let next_expected = resolution.remote_version.clone();
+                    self.draft = (**resolved_spec).clone();
+                    self.expected_version = Some(next_expected.clone());
+                    self.recompute_validation();
+                    if !self.validation_errors.is_empty() {
+                        cx.fact(ViewEditorFact::ValidationBlocked {
+                            errors: self.validation_errors.clone(),
+                        });
+                        return;
+                    }
+                    self.phase = ViewEditorPhase::Saving;
+                    cx.run_latest(
+                        &mut self.save_slot,
+                        ViewEditorWork::SaveView {
+                            command_id: command_id.clone(),
+                            item_id: self.original_item_id.clone(),
+                            expected_version: Some(next_expected),
+                            spec: Box::new(self.draft.clone()),
+                            enabled: self.original_enabled,
+                        },
+                    );
+                }
+                ViewEditorIntent::SaveAs { new_name } => {
+                    let copy_spec = self.build_save_as_spec(new_name.clone());
+                    if let Err(err) = validate_view_spec(&copy_spec) {
+                        cx.fact(ViewEditorFact::ValidationBlocked {
+                            errors: vec![err.to_string()],
+                        });
+                        return;
+                    }
+                    self.phase = ViewEditorPhase::Saving;
+                    cx.run_latest(
+                        &mut self.save_slot,
+                        ViewEditorWork::SaveAsView {
+                            source_item_id: self.original_item_id.clone(),
+                            new_name: new_name.clone(),
+                            spec: Box::new(copy_spec),
+                        },
+                    );
+                }
+                ViewEditorIntent::Cancel => {
+                    cx.cancel_slot(&mut self.preview_slot);
+                    cx.cancel_slot(&mut self.save_slot);
+                    self.draft = self.original_spec.clone();
+                    self.preview = None;
+                    self.phase = ViewEditorPhase::Cancelled;
+                    cx.fact(ViewEditorFact::Cancelled);
+                }
+            },
+            Input::Receive { id, reply } => match reply {
+                ViewEditorReply::PreviewReady { preview } => {
+                    if self.preview_slot == Some(*id) {
+                        self.preview_slot = None;
+                    }
+                    let requires_confirm = preview
+                        .mount_diff
+                        .as_ref()
+                        .is_some_and(|d| d.requires_confirmation);
+                    if requires_confirm {
+                        self.mount_plan_changed = true;
+                        self.mount_changes_confirmed = false;
+                    }
+                    self.preview = Some((**preview).clone());
+                    if matches!(self.phase, ViewEditorPhase::Previewing) {
+                        self.phase = ViewEditorPhase::Editing;
+                    }
+                }
+                ViewEditorReply::PreviewFailed { error } => {
+                    if self.preview_slot == Some(*id) {
+                        self.preview_slot = None;
+                    }
+                    self.phase = ViewEditorPhase::Error {
+                        error: error.clone(),
+                    };
+                }
+                ViewEditorReply::Saved {
+                    record,
+                    new_version,
+                } => {
+                    if self.save_slot == Some(*id) {
+                        self.save_slot = None;
+                    }
+                    self.original_item_id = Some(record.item_id.clone());
+                    self.original_spec = record.spec.clone();
+                    self.draft = record.spec.clone();
+                    self.expected_version = Some(new_version.clone());
+                    self.mount_plan_changed = false;
+                    self.mount_changes_confirmed = false;
+                    self.phase = ViewEditorPhase::Saved;
+                    cx.fact(ViewEditorFact::SavedInPlace {
+                        item_id: record.item_id.clone(),
+                        spec: Box::new(record.spec.clone()),
+                        new_version: new_version.clone(),
+                    });
+                }
+                ViewEditorReply::SaveConflict {
+                    current_remote,
+                    remote_version,
+                } => {
+                    if self.save_slot == Some(*id) {
+                        self.save_slot = None;
+                    }
+                    self.phase = ViewEditorPhase::Conflict {
+                        resolution: Box::new(ConflictResolution {
+                            current_remote: current_remote.clone(),
+                            remote_version: remote_version.clone(),
+                            local_draft: Box::new(self.draft.clone()),
+                        }),
+                    };
+                }
+                ViewEditorReply::SaveFailed { error } => {
+                    if self.save_slot == Some(*id) {
+                        self.save_slot = None;
+                    }
+                    self.phase = ViewEditorPhase::Error {
+                        error: error.clone(),
+                    };
+                }
+                ViewEditorReply::SavedAs {
+                    record,
+                    new_version: _,
+                } => {
+                    if self.save_slot == Some(*id) {
+                        self.save_slot = None;
+                    }
+                    self.phase = ViewEditorPhase::Saved;
+                    cx.fact(ViewEditorFact::SavedAsNewView {
+                        item_id: record.item_id.clone(),
+                        record: record.clone(),
+                        open_unpinned_tab: true,
+                    });
+                }
+            },
+        }
+    }
+}

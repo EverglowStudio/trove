@@ -1,0 +1,790 @@
+//! `ThumbnailWindowSession` state machine & isolated `ResourceBudget`:
+//! deduplicates by `(file_hash, derivation_kind, pixel_tier)`, prioritizes visible items
+//! over prefetch, immediately cancels obsolete requests on empty/changed viewports,
+//! discards late completions and releases their leases, and enforces pressure reclamation
+//! (cancel prefetch -> evict off-screen leases -> reclaim rebuildable cache) while ALWAYS
+//! protecting foreground heavy media players (`max_active_players = 2`).
+
+use crate::error::UiError;
+use rust_state::{Context, Feature, Input, TaskId};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+/// Default maximum protected foreground heavy media players (§07).
+pub const DEFAULT_MAX_ACTIVE_PLAYERS: usize = 2;
+/// Default visible thumbnail output leases (List baseline from §07, tunable by measurement).
+pub const DEFAULT_VISIBLE_OUTPUT_LEASES: usize = 4;
+/// Default max concurrent thumbnail decodes.
+pub const DEFAULT_MAX_CONCURRENT_DECODES: usize = 4;
+/// Default decoded pixel byte budget (64 MiB).
+pub const DEFAULT_MAX_DECODED_PIXEL_BYTES: u64 = 64 * 1024 * 1024;
+/// Default rebuildable thumbnail cache budget (128 MiB).
+pub const DEFAULT_MAX_CACHE_BYTES: u64 = 128 * 1024 * 1024;
+/// Default low watermark after cache reclamation (64 MiB).
+pub const DEFAULT_CACHE_LOW_WATERMARK_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Derivation kind for thumbnail deduplication (§07).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThumbnailDerivationKind {
+    ImagePreview,
+    VideoPoster,
+    ComicCover,
+}
+
+/// Target pixel tier for thumbnail deduplication (§07).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThumbnailPixelTier {
+    Small,
+    Medium,
+    Large,
+}
+
+/// Canonical deduplication key: `(file_hash, derivation_kind, pixel_tier)`.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThumbnailKey {
+    pub file_hash: String,
+    pub derivation_kind: ThumbnailDerivationKind,
+    pub pixel_tier: ThumbnailPixelTier,
+}
+
+/// One requested thumbnail in a viewport update.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThumbnailRequest {
+    pub key: ThumbnailKey,
+    pub file_id: String,
+    pub expected_size: u64,
+}
+
+/// Scheduling priority (Visible ALWAYS precedes Prefetch).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThumbnailPriority {
+    Visible,
+    Prefetch,
+}
+
+/// Explicit resource budget isolating foreground heavy media players from thumbnail work (§07).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceBudget {
+    /// Protected foreground heavy media player slots (strictly isolated from thumbnail pressure!).
+    pub max_active_players: usize,
+    pub max_concurrent_decodes: usize,
+    pub max_visible_output_leases: usize,
+    pub max_decoded_pixel_bytes: u64,
+    pub max_cache_bytes: u64,
+    pub cache_low_watermark_bytes: u64,
+}
+
+impl Default for ResourceBudget {
+    fn default() -> Self {
+        Self {
+            max_active_players: DEFAULT_MAX_ACTIVE_PLAYERS,
+            max_concurrent_decodes: DEFAULT_MAX_CONCURRENT_DECODES,
+            max_visible_output_leases: DEFAULT_VISIBLE_OUTPUT_LEASES,
+            max_decoded_pixel_bytes: DEFAULT_MAX_DECODED_PIXEL_BYTES,
+            max_cache_bytes: DEFAULT_MAX_CACHE_BYTES,
+            cache_low_watermark_bytes: DEFAULT_CACHE_LOW_WATERMARK_BYTES,
+        }
+    }
+}
+
+/// Active output lease owned by a ready thumbnail.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OutputLease {
+    pub lease_id: String,
+    pub key: ThumbnailKey,
+    pub decoded_bytes: u64,
+    pub generation: u64,
+}
+
+/// Rebuildable cache entry tracked for watermark reclamation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CacheEntry {
+    pub key: ThumbnailKey,
+    pub cache_bytes: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InFlightDecode {
+    task_id: TaskId,
+    request: ThumbnailRequest,
+    priority: ThumbnailPriority,
+    generation: u64,
+}
+
+/// Snapshot emitted by `ThumbnailWindowSession`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThumbnailWindowSnapshot {
+    pub viewport_id: String,
+    pub generation: u64,
+    pub budget: ResourceBudget,
+    pub active_players: usize,
+    pub visible_keys: Vec<ThumbnailKey>,
+    pub prefetch_keys: Vec<ThumbnailKey>,
+    pub ready_leases: BTreeMap<ThumbnailKey, OutputLease>,
+    pub in_flight_visible: usize,
+    pub in_flight_prefetch: usize,
+    pub decoded_pixel_bytes: u64,
+    pub cache_bytes: u64,
+    pub cancelled_obsolete_count: u64,
+    pub late_discarded_count: u64,
+    pub closed: bool,
+}
+
+/// Intents driving `ThumbnailWindowSession`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ThumbnailIntent {
+    /// Submit a full viewport update (`visible` + `prefetch`) at monotonic `generation`.
+    SetViewport {
+        viewport_id: String,
+        generation: u64,
+        visible: Vec<ThumbnailRequest>,
+        prefetch: Vec<ThumbnailRequest>,
+    },
+    /// Update count of active foreground heavy media players (capped to `budget.max_active_players`).
+    SetActivePlayers {
+        active_players: usize,
+    },
+    /// Trigger explicit memory/resource pressure reclamation:
+    /// cancels prefetch first -> evicts off-screen leases -> reclaims rebuildable cache,
+    /// ALWAYS protecting foreground active players!
+    ApplyBudgetPressure,
+    /// Invalidate cached/leased thumbnails for specific file hashes (e.g., on version/permission change).
+    InvalidateHashes {
+        file_hashes: Vec<String>,
+    },
+    /// Update budget limits dynamically (e.g., after real scroll telemetry tuning).
+    UpdateBudget {
+        budget: ResourceBudget,
+    },
+    /// Register an already-known cache entry for watermark accounting.
+    TrackCacheEntry {
+        entry: CacheEntry,
+    },
+    Close,
+}
+
+/// Asynchronous work emitted by `ThumbnailWindowSession`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ThumbnailWork {
+    DecodeThumbnail {
+        viewport_id: String,
+        generation: u64,
+        priority: ThumbnailPriority,
+        request: ThumbnailRequest,
+    },
+    ReleaseLease {
+        lease_id: String,
+        key: ThumbnailKey,
+    },
+    EvictCacheEntry {
+        key: ThumbnailKey,
+    },
+}
+
+/// Replies returned to `ThumbnailWindowSession`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ThumbnailReply {
+    Decoded {
+        key: ThumbnailKey,
+        generation: u64,
+        lease_id: String,
+        decoded_bytes: u64,
+        cache_bytes: u64,
+    },
+    DecodeFailed {
+        key: ThumbnailKey,
+        generation: u64,
+        error: UiError,
+    },
+    LeaseReleased {
+        lease_id: String,
+    },
+    CacheEvicted {
+        key: ThumbnailKey,
+    },
+}
+
+/// Facts emitted by `ThumbnailWindowSession`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ThumbnailFact {
+    LateCompletionDiscarded {
+        key: ThumbnailKey,
+        observed_generation: u64,
+        current_generation: u64,
+        released_lease_id: String,
+    },
+    PressureReclaimed {
+        cancelled_prefetch: usize,
+        evicted_offscreen_leases: usize,
+        evicted_cache_entries: usize,
+        protected_active_players: usize,
+    },
+    Closed,
+}
+
+/// Allowlisted metric categories for `ThumbnailWindowSession`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThumbnailMetric {
+    Decoded,
+    LateDiscarded,
+    PressureReclaimed,
+}
+
+/// Portable `rust-state` feature owning thumbnail scheduling, leases, and budget isolation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ThumbnailWindowSession {
+    viewport_id: String,
+    generation: u64,
+    budget: ResourceBudget,
+    active_players: usize,
+    visible_order: Vec<ThumbnailRequest>,
+    prefetch_order: Vec<ThumbnailRequest>,
+    visible_set: BTreeSet<ThumbnailKey>,
+    prefetch_set: BTreeSet<ThumbnailKey>,
+    in_flight: BTreeMap<ThumbnailKey, InFlightDecode>,
+    ready_leases: BTreeMap<ThumbnailKey, OutputLease>,
+    lease_lru: VecDeque<ThumbnailKey>,
+    cache_entries: BTreeMap<ThumbnailKey, u64>,
+    cache_lru: VecDeque<ThumbnailKey>,
+    decoded_pixel_bytes: u64,
+    cache_bytes: u64,
+    cancelled_obsolete_count: u64,
+    late_discarded_count: u64,
+    closed: bool,
+}
+
+impl Default for ThumbnailWindowSession {
+    fn default() -> Self {
+        Self::new("default", ResourceBudget::default())
+    }
+}
+
+impl ThumbnailWindowSession {
+    pub fn new(viewport_id: impl Into<String>, budget: ResourceBudget) -> Self {
+        Self {
+            viewport_id: viewport_id.into(),
+            generation: 0,
+            budget,
+            active_players: 0,
+            visible_order: Vec::new(),
+            prefetch_order: Vec::new(),
+            visible_set: BTreeSet::new(),
+            prefetch_set: BTreeSet::new(),
+            in_flight: BTreeMap::new(),
+            ready_leases: BTreeMap::new(),
+            lease_lru: VecDeque::new(),
+            cache_entries: BTreeMap::new(),
+            cache_lru: VecDeque::new(),
+            decoded_pixel_bytes: 0,
+            cache_bytes: 0,
+            cancelled_obsolete_count: 0,
+            late_discarded_count: 0,
+            closed: false,
+        }
+    }
+
+    pub fn budget(&self) -> &ResourceBudget {
+        &self.budget
+    }
+
+    pub fn active_players(&self) -> usize {
+        self.active_players
+    }
+
+    fn touch_lease_lru(&mut self, key: &ThumbnailKey) {
+        self.lease_lru.retain(|k| k != key);
+        self.lease_lru.push_back(key.clone());
+    }
+
+    fn touch_cache_lru(&mut self, key: &ThumbnailKey) {
+        self.cache_lru.retain(|k| k != key);
+        self.cache_lru.push_back(key.clone());
+    }
+
+    fn release_lease_by_key(
+        &mut self,
+        key: &ThumbnailKey,
+        cx: &mut Context<ThumbnailWork, ThumbnailFact>,
+    ) -> bool {
+        if let Some(lease) = self.ready_leases.remove(key) {
+            self.decoded_pixel_bytes = self
+                .decoded_pixel_bytes
+                .saturating_sub(lease.decoded_bytes);
+            self.lease_lru.retain(|k| k != key);
+            cx.run(ThumbnailWork::ReleaseLease {
+                lease_id: lease.lease_id,
+                key: lease.key,
+            });
+            true
+        } else {
+            false
+        }
+    }
+
+    fn cancel_in_flight_prefetch(
+        &mut self,
+        cx: &mut Context<ThumbnailWork, ThumbnailFact>,
+    ) -> usize {
+        let prefetch_keys: Vec<ThumbnailKey> = self
+            .in_flight
+            .iter()
+            .filter(|(_, d)| d.priority == ThumbnailPriority::Prefetch)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut count = 0;
+        for key in prefetch_keys {
+            if let Some(dec) = self.in_flight.remove(&key) {
+                cx.cancel(dec.task_id);
+                self.cancelled_obsolete_count = self.cancelled_obsolete_count.saturating_add(1);
+                count += 1;
+            }
+        }
+        count
+    }
+
+    fn evict_offscreen_leases(
+        &mut self,
+        force_all_offscreen: bool,
+        cx: &mut Context<ThumbnailWork, ThumbnailFact>,
+    ) -> usize {
+        let mut evicted = 0;
+        let candidates: Vec<ThumbnailKey> = self
+            .lease_lru
+            .iter()
+            .filter(|k| !self.visible_set.contains(*k))
+            .cloned()
+            .collect();
+
+        for key in candidates {
+            let over_budget = self.ready_leases.len() > self.budget.max_visible_output_leases
+                || self.decoded_pixel_bytes > self.budget.max_decoded_pixel_bytes;
+            if !force_all_offscreen && !over_budget {
+                break;
+            }
+            if self.release_lease_by_key(&key, cx) {
+                evicted += 1;
+            }
+        }
+        evicted
+    }
+
+    fn reclaim_cache_to_watermark(
+        &mut self,
+        target_watermark: u64,
+        cx: &mut Context<ThumbnailWork, ThumbnailFact>,
+    ) -> usize {
+        let mut evicted = 0;
+        while self.cache_bytes > target_watermark {
+            let next_key = self
+                .cache_lru
+                .iter()
+                .find(|k| !self.visible_set.contains(*k))
+                .cloned()
+                .or_else(|| self.cache_lru.front().cloned());
+            let Some(key) = next_key else {
+                break;
+            };
+            self.cache_lru.retain(|k| *k != key);
+            if let Some(bytes) = self.cache_entries.remove(&key) {
+                self.cache_bytes = self.cache_bytes.saturating_sub(bytes);
+                cx.run(ThumbnailWork::EvictCacheEntry { key });
+                evicted += 1;
+            }
+        }
+        evicted
+    }
+
+    fn schedule_pending(&mut self, cx: &mut Context<ThumbnailWork, ThumbnailFact>) {
+        // Strict visible-first scheduling up to `max_concurrent_decodes`.
+        let mut capacity = self
+            .budget
+            .max_concurrent_decodes
+            .saturating_sub(self.in_flight.len());
+
+        // 1. Visible requests first!
+        for req in &self.visible_order {
+            if capacity == 0 {
+                break;
+            }
+            if self.ready_leases.contains_key(&req.key) || self.in_flight.contains_key(&req.key) {
+                continue;
+            }
+            let task_id = cx.run(ThumbnailWork::DecodeThumbnail {
+                viewport_id: self.viewport_id.clone(),
+                generation: self.generation,
+                priority: ThumbnailPriority::Visible,
+                request: req.clone(),
+            });
+            self.in_flight.insert(
+                req.key.clone(),
+                InFlightDecode {
+                    task_id,
+                    request: req.clone(),
+                    priority: ThumbnailPriority::Visible,
+                    generation: self.generation,
+                },
+            );
+            capacity -= 1;
+        }
+
+        // 2. Only schedule prefetch when there are NO unscheduled visible items AND visible set is non-empty!
+        let unscheduled_visible = self
+            .visible_order
+            .iter()
+            .any(|r| !self.ready_leases.contains_key(&r.key) && !self.in_flight.contains_key(&r.key));
+        if self.visible_order.is_empty() || unscheduled_visible || capacity == 0 {
+            return;
+        }
+
+        for req in &self.prefetch_order {
+            if capacity == 0 {
+                break;
+            }
+            if self.ready_leases.contains_key(&req.key) || self.in_flight.contains_key(&req.key) {
+                continue;
+            }
+            let task_id = cx.run(ThumbnailWork::DecodeThumbnail {
+                viewport_id: self.viewport_id.clone(),
+                generation: self.generation,
+                priority: ThumbnailPriority::Prefetch,
+                request: req.clone(),
+            });
+            self.in_flight.insert(
+                req.key.clone(),
+                InFlightDecode {
+                    task_id,
+                    request: req.clone(),
+                    priority: ThumbnailPriority::Prefetch,
+                    generation: self.generation,
+                },
+            );
+            capacity -= 1;
+        }
+    }
+}
+
+impl Feature for ThumbnailWindowSession {
+    const SCHEMA: &'static str = "trove.ui.thumbnails/v1";
+
+    type Intent = ThumbnailIntent;
+    type Reply = ThumbnailReply;
+    type Work = ThumbnailWork;
+    type Fact = ThumbnailFact;
+    type View = ThumbnailWindowSnapshot;
+    type Metric = ThumbnailMetric;
+
+    fn view(&self) -> Self::View {
+        let in_flight_visible = self
+            .in_flight
+            .values()
+            .filter(|d| d.priority == ThumbnailPriority::Visible)
+            .count();
+        let in_flight_prefetch = self.in_flight.len().saturating_sub(in_flight_visible);
+        ThumbnailWindowSnapshot {
+            viewport_id: self.viewport_id.clone(),
+            generation: self.generation,
+            budget: self.budget.clone(),
+            active_players: self.active_players,
+            visible_keys: self.visible_order.iter().map(|r| r.key.clone()).collect(),
+            prefetch_keys: self.prefetch_order.iter().map(|r| r.key.clone()).collect(),
+            ready_leases: self.ready_leases.clone(),
+            in_flight_visible,
+            in_flight_prefetch,
+            decoded_pixel_bytes: self.decoded_pixel_bytes,
+            cache_bytes: self.cache_bytes,
+            cancelled_obsolete_count: self.cancelled_obsolete_count,
+            late_discarded_count: self.late_discarded_count,
+            closed: self.closed,
+        }
+    }
+
+    fn metrics(
+        &self,
+        _input: &Input<Self::Intent, Self::Reply>,
+        step: &rust_state::Step<Self::Work, Self::Fact>,
+    ) -> Vec<Self::Metric> {
+        let mut out = Vec::new();
+        for fact in &step.facts {
+            match fact {
+                ThumbnailFact::LateCompletionDiscarded { .. } => {
+                    out.push(ThumbnailMetric::LateDiscarded);
+                }
+                ThumbnailFact::PressureReclaimed { .. } => {
+                    out.push(ThumbnailMetric::PressureReclaimed);
+                }
+                ThumbnailFact::Closed => {}
+            }
+        }
+        out
+    }
+
+    fn reduce(
+        &mut self,
+        input: &Input<Self::Intent, Self::Reply>,
+        cx: &mut Context<Self::Work, Self::Fact>,
+    ) {
+        if self.closed {
+            return;
+        }
+        match input {
+            Input::Send(intent) => match intent {
+                ThumbnailIntent::SetViewport {
+                    viewport_id,
+                    generation,
+                    visible,
+                    prefetch,
+                } => {
+                    if *generation < self.generation && *viewport_id == self.viewport_id {
+                        return;
+                    }
+                    self.viewport_id = viewport_id.clone();
+                    self.generation = *generation;
+
+                    // Deduplicate by `(file_hash, derivation_kind, pixel_tier)`:
+                    // Visible ALWAYS takes precedence over Prefetch!
+                    let mut new_visible_order = Vec::new();
+                    let mut new_visible_set = BTreeSet::new();
+                    for req in visible {
+                        if new_visible_set.insert(req.key.clone()) {
+                            new_visible_order.push(req.clone());
+                        }
+                    }
+                    let mut new_prefetch_order = Vec::new();
+                    let mut new_prefetch_set = BTreeSet::new();
+                    if !new_visible_set.is_empty() {
+                        for req in prefetch {
+                            if !new_visible_set.contains(&req.key)
+                                && new_prefetch_set.insert(req.key.clone())
+                            {
+                                new_prefetch_order.push(req.clone());
+                            }
+                        }
+                    }
+
+                    self.visible_order = new_visible_order;
+                    self.visible_set = new_visible_set;
+                    self.prefetch_order = new_prefetch_order;
+                    self.prefetch_set = new_prefetch_set;
+
+                    // Cancel any in-flight decode not wanted by the new viewport (and ALL on empty visible!).
+                    let obsolete_keys: Vec<ThumbnailKey> = self
+                        .in_flight
+                        .keys()
+                        .filter(|k| {
+                            self.visible_set.is_empty()
+                                || (!self.visible_set.contains(*k)
+                                    && !self.prefetch_set.contains(*k))
+                        })
+                        .cloned()
+                        .collect();
+                    for key in obsolete_keys {
+                        if let Some(dec) = self.in_flight.remove(&key) {
+                            cx.cancel(dec.task_id);
+                            self.cancelled_obsolete_count =
+                                self.cancelled_obsolete_count.saturating_add(1);
+                        }
+                    }
+
+                    // Promote any in-flight prefetch now visible.
+                    for (key, dec) in &mut self.in_flight {
+                        if self.visible_set.contains(key) {
+                            dec.priority = ThumbnailPriority::Visible;
+                            dec.generation = self.generation;
+                        }
+                    }
+
+                    // On empty visible set, immediately release off-screen leases too!
+                    let force_offscreen = self.visible_set.is_empty();
+                    let _ = self.evict_offscreen_leases(force_offscreen, cx);
+
+                    self.schedule_pending(cx);
+                }
+                ThumbnailIntent::SetActivePlayers { active_players } => {
+                    self.active_players = (*active_players).min(self.budget.max_active_players);
+                }
+                ThumbnailIntent::ApplyBudgetPressure => {
+                    // Strict reclamation priority protecting foreground active players:
+                    // 1) cancel in-flight prefetch -> 2) evict off-screen leases -> 3) reclaim rebuildable cache.
+                    let cancelled_prefetch = self.cancel_in_flight_prefetch(cx);
+                    let evicted_offscreen_leases = self.evict_offscreen_leases(true, cx);
+                    let evicted_cache_entries = self.reclaim_cache_to_watermark(
+                        self.budget.cache_low_watermark_bytes,
+                        cx,
+                    );
+                    cx.fact(ThumbnailFact::PressureReclaimed {
+                        cancelled_prefetch,
+                        evicted_offscreen_leases,
+                        evicted_cache_entries,
+                        protected_active_players: self.active_players,
+                    });
+                }
+                ThumbnailIntent::InvalidateHashes { file_hashes } => {
+                    let invalidated: BTreeSet<&str> =
+                        file_hashes.iter().map(String::as_str).collect();
+                    let in_flight_drop: Vec<ThumbnailKey> = self
+                        .in_flight
+                        .keys()
+                        .filter(|k| invalidated.contains(k.file_hash.as_str()))
+                        .cloned()
+                        .collect();
+                    for key in in_flight_drop {
+                        if let Some(dec) = self.in_flight.remove(&key) {
+                            cx.cancel(dec.task_id);
+                            self.cancelled_obsolete_count =
+                                self.cancelled_obsolete_count.saturating_add(1);
+                        }
+                    }
+                    let lease_drop: Vec<ThumbnailKey> = self
+                        .ready_leases
+                        .keys()
+                        .filter(|k| invalidated.contains(k.file_hash.as_str()))
+                        .cloned()
+                        .collect();
+                    for key in lease_drop {
+                        let _ = self.release_lease_by_key(&key, cx);
+                    }
+                    let cache_drop: Vec<ThumbnailKey> = self
+                        .cache_entries
+                        .keys()
+                        .filter(|k| invalidated.contains(k.file_hash.as_str()))
+                        .cloned()
+                        .collect();
+                    for key in cache_drop {
+                        if let Some(bytes) = self.cache_entries.remove(&key) {
+                            self.cache_bytes = self.cache_bytes.saturating_sub(bytes);
+                            self.cache_lru.retain(|k| *k != key);
+                            cx.run(ThumbnailWork::EvictCacheEntry { key });
+                        }
+                    }
+                }
+                ThumbnailIntent::UpdateBudget { budget } => {
+                    self.budget = budget.clone();
+                    self.active_players = self.active_players.min(self.budget.max_active_players);
+                    let _ = self.evict_offscreen_leases(false, cx);
+                    if self.cache_bytes > self.budget.max_cache_bytes {
+                        let _ = self.reclaim_cache_to_watermark(
+                            self.budget.cache_low_watermark_bytes,
+                            cx,
+                        );
+                    }
+                    self.schedule_pending(cx);
+                }
+                ThumbnailIntent::TrackCacheEntry { entry } => {
+                    if let Some(prev) = self.cache_entries.insert(entry.key.clone(), entry.cache_bytes) {
+                        self.cache_bytes = self.cache_bytes.saturating_sub(prev);
+                    }
+                    self.cache_bytes = self.cache_bytes.saturating_add(entry.cache_bytes);
+                    self.touch_cache_lru(&entry.key);
+                    if self.cache_bytes > self.budget.max_cache_bytes {
+                        let _ = self.reclaim_cache_to_watermark(
+                            self.budget.cache_low_watermark_bytes,
+                            cx,
+                        );
+                    }
+                }
+                ThumbnailIntent::Close => {
+                    self.closed = true;
+                    for dec in std::mem::take(&mut self.in_flight).into_values() {
+                        cx.cancel(dec.task_id);
+                    }
+                    let lease_keys: Vec<ThumbnailKey> =
+                        self.ready_leases.keys().cloned().collect();
+                    for key in lease_keys {
+                        let _ = self.release_lease_by_key(&key, cx);
+                    }
+                    self.visible_order.clear();
+                    self.visible_set.clear();
+                    self.prefetch_order.clear();
+                    self.prefetch_set.clear();
+                    cx.fact(ThumbnailFact::Closed);
+                }
+            },
+            Input::Receive { id, reply } => match reply {
+                ThumbnailReply::Decoded {
+                    key,
+                    generation,
+                    lease_id,
+                    decoded_bytes,
+                    cache_bytes,
+                } => {
+                    if self.in_flight.get(key).is_some_and(|d| d.task_id == *id) {
+                        self.in_flight.remove(key);
+                    }
+                    let still_wanted =
+                        self.visible_set.contains(key) || self.prefetch_set.contains(key);
+                    // Late completion from an older generation (or no longer wanted):
+                    // discard immediately AND release its lease!
+                    if *generation < self.generation || !still_wanted {
+                        self.late_discarded_count = self.late_discarded_count.saturating_add(1);
+                        cx.run(ThumbnailWork::ReleaseLease {
+                            lease_id: lease_id.clone(),
+                            key: key.clone(),
+                        });
+                        cx.fact(ThumbnailFact::LateCompletionDiscarded {
+                            key: key.clone(),
+                            observed_generation: *generation,
+                            current_generation: self.generation,
+                            released_lease_id: lease_id.clone(),
+                        });
+                        self.schedule_pending(cx);
+                        return;
+                    }
+
+                    // Replace any older lease for the same key.
+                    let _ = self.release_lease_by_key(key, cx);
+                    self.ready_leases.insert(
+                        key.clone(),
+                        OutputLease {
+                            lease_id: lease_id.clone(),
+                            key: key.clone(),
+                            decoded_bytes: *decoded_bytes,
+                            generation: *generation,
+                        },
+                    );
+                    self.decoded_pixel_bytes = self.decoded_pixel_bytes.saturating_add(*decoded_bytes);
+                    self.touch_lease_lru(key);
+
+                    if *cache_bytes > 0 {
+                        if let Some(prev) = self.cache_entries.insert(key.clone(), *cache_bytes) {
+                            self.cache_bytes = self.cache_bytes.saturating_sub(prev);
+                        }
+                        self.cache_bytes = self.cache_bytes.saturating_add(*cache_bytes);
+                        self.touch_cache_lru(key);
+                    }
+
+                    // Enforce output lease and pixel/cache watermarks without harming active players.
+                    let _ = self.evict_offscreen_leases(false, cx);
+                    if self.cache_bytes > self.budget.max_cache_bytes {
+                        let _ = self.reclaim_cache_to_watermark(
+                            self.budget.cache_low_watermark_bytes,
+                            cx,
+                        );
+                    }
+
+                    self.schedule_pending(cx);
+                }
+                ThumbnailReply::DecodeFailed { key, .. } => {
+                    if self.in_flight.get(key).is_some_and(|d| d.task_id == *id) {
+                        self.in_flight.remove(key);
+                    }
+                    self.schedule_pending(cx);
+                }
+                ThumbnailReply::LeaseReleased { .. } | ThumbnailReply::CacheEvicted { .. } => {}
+            },
+        }
+    }
+}
