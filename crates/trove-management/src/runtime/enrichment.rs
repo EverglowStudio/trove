@@ -852,6 +852,7 @@ impl Management {
             is_paid: request.is_paid,
             visibility: request.visibility,
             rating100: request.rating100,
+            clear_rating100: false,
             user_note: request.user_note,
             aliases: (!request.aliases.is_empty()).then_some(request.aliases),
             ext_set,

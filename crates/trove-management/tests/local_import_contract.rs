@@ -800,8 +800,8 @@ async fn local_date_view_excludes_observed_companions_and_preserves_attachment_b
                 let ViewTarget::File { item } = &leaf.target else {
                     panic!("leaf file required")
                 };
-                let lookup = saved
-                    .lookup(
+                let lookup = store
+                    .lookup_mount(
                         view_id.clone(),
                         ViewLookupRequest {
                             view: plan.definition.identity.clone(),
