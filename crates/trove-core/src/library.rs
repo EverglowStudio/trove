@@ -345,8 +345,17 @@ impl Library {
                         }
                         merged.touched_types.extend(s.touched_types);
                         merged.membership_types.extend(s.membership_types);
+                        merged
+                            .removed_membership_types
+                            .extend(s.removed_membership_types);
+                        merged.removed_membership_types_unknown |=
+                            s.removed_membership_types_unknown;
+                        merged.untyped_membership |= s.untyped_membership;
+                        merged.lifecycle_membership |= s.lifecycle_membership;
                         merged.title_types.extend(s.title_types);
+                        merged.untyped_titles |= s.untyped_titles;
                         merged.properties.extend(s.properties);
+                        merged.property_paths.extend(s.property_paths);
                         merged.relations.extend(s.relations);
                         merged.files_changed |= s.files_changed;
                         merged.touched_item_ids.extend(s.touched_item_ids);

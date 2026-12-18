@@ -818,6 +818,7 @@ pub(crate) async fn compute_similar_projection_delta(
 
     let mut changed_file_ids = BTreeSet::new();
     let mut changed_artifact_ids = BTreeSet::new();
+    let mut changed_work_ids = BTreeSet::new();
     for (id, (item_sum, _)) in &fetched_changed {
         if item_sum.types.iter().any(|t| t == SIMILARITY_CLUSTER_TYPE) {
             affected_cluster_ids.insert(id.clone());
@@ -827,6 +828,32 @@ pub(crate) async fn compute_similar_projection_delta(
         }
         if item_sum.types.iter().any(|t| t == ARTIFACT_TYPE) {
             changed_artifact_ids.insert(id.clone());
+        }
+        if item_sum.types.iter().any(|t| t == WORK_TYPE) {
+            changed_work_ids.insert(id.clone());
+        }
+    }
+
+    // If a changed/restored Work is attached to Artifacts -> Files -> Clusters, trace
+    // Work -> Artifact via live scoped edges so restored Works whose reverse-map entry
+    // was removed on deletion rediscover their clusters without editing edges.
+    if !changed_work_ids.is_empty() {
+        let w_list: Vec<String> = changed_work_ids.into_iter().collect();
+        let arts_by_work = batch::fetch_scoped_assertions_batched(
+            library,
+            scope,
+            &w_list,
+            WORK_ARTIFACT_RELATION,
+            ItemRelationDirection::Outgoing,
+            Some(ARTIFACT_TYPE),
+            Vec::new(),
+            read_version,
+        )
+        .await?;
+        for rows in arts_by_work.values() {
+            for row in rows {
+                changed_artifact_ids.insert(row.item.id.clone());
+            }
         }
     }
 

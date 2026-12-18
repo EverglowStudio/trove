@@ -56,16 +56,32 @@ pub async fn fetch_items_of_type(
         properties: Vec::new(),
     }
     .into();
-    let predicate = match &extra_predicate {
-        Some(extra) => ItemPredicate::And {
-            predicates: vec![type_predicate.clone(), extra.clone()],
-        },
-        None => type_predicate.clone(),
+    let (predicate, used_extra) = match &extra_predicate {
+        Some(extra) => {
+            let combined = ItemPredicate::And {
+                predicates: vec![type_predicate.clone(), extra.clone()],
+            };
+            // Defense-in-depth: never let an over-budget SQL pushdown predicate fail a valid
+            // query with `InvalidArgument`; fall back cleanly to `type_predicate` + Rust eval.
+            let budget_ok = ItemQuery {
+                scope: ItemQueryScope::All,
+                predicate: combined.clone(),
+                order: Vec::new(),
+            }
+            .normalized()
+            .is_ok();
+            if budget_ok {
+                (combined, true)
+            } else {
+                (type_predicate.clone(), false)
+            }
+        }
+        None => (type_predicate.clone(), false),
     };
 
     let summaries = match scan_item_summaries(library, scope, &predicate).await {
         Ok(rows) => rows,
-        Err(err) if extra_predicate.is_some() && is_property_not_indexed_error(&err) => {
+        Err(err) if used_extra && is_property_not_indexed_error(&err) => {
             scan_item_summaries(library, scope, &type_predicate).await?
         }
         Err(err) => return Err(err),

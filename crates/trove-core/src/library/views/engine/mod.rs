@@ -576,22 +576,34 @@ impl SharedViewProjectionCache {
 fn scope_touched_by_change(scope: &ItemQueryScope, summary: &ItemChangeSummary) -> bool {
     match scope {
         ItemQueryScope::All => false,
-        ItemQueryScope::Roots { relation } => summary.relations.contains(relation),
+        ItemQueryScope::Roots { relation } => {
+            summary.relations.contains(relation) || summary.lifecycle_membership
+        }
         ItemQueryScope::Children { parent, relation }
         | ItemQueryScope::Parents {
             child: parent,
             relation,
-        }
-        | ItemQueryScope::Reachable {
-            root: parent,
-            relation,
-            ..
         } => {
             summary.relations.contains(relation)
                 || summary.touched_item_ids.contains(parent)
                 || summary.edge_endpoint_ids.contains(parent)
         }
+        ItemQueryScope::Reachable {
+            root, relation, ..
+        } => {
+            summary.relations.contains(relation)
+                || summary.lifecycle_membership
+                || summary.touched_item_ids.contains(root)
+                || summary.edge_endpoint_ids.contains(root)
+        }
     }
+}
+
+enum PostWorkDelta {
+    Ready(Vec<Arc<works::ProjectedWorkFact>>),
+    NeedLayers(works::WorkProjectionLayers, Vec<String>),
+    RetryLayersChanged,
+    Fallthrough,
 }
 
 /// Short-lived execution handle borrowing a `Library`.
@@ -1004,7 +1016,7 @@ impl<'a> AppViewEngine<'a> {
             NeedsDelta {
                 key: WorkProjectionKey,
                 base_version: ItemReadVersion,
-                layers: works::WorkProjectionLayers,
+                base_applied_version: Vec<(u64, u32)>,
                 sql_filter: Option<works::PushedWorkPredicate>,
             },
             ColdBuild,
@@ -1061,7 +1073,7 @@ impl<'a> AppViewEngine<'a> {
                     WorkProbe::NeedsDelta {
                         key,
                         base_version: proj.read_version.clone(),
-                        layers: proj.layers,
+                        base_applied_version: proj.applied_version.clone(),
                         sql_filter: proj.sql_filter.clone(),
                     }
                 } else {
@@ -1100,7 +1112,7 @@ impl<'a> AppViewEngine<'a> {
             WorkProbe::NeedsDelta {
                 key,
                 base_version,
-                layers,
+                base_applied_version,
                 sql_filter: proj_sql_filter,
             } => {
                 if let Some(summary) = self
@@ -1117,36 +1129,46 @@ impl<'a> AppViewEngine<'a> {
                     let mut all_changed: BTreeSet<String> = summary.touched_item_ids.clone();
                     all_changed.extend(summary.edge_endpoint_ids.iter().cloned());
 
-                    // Look up reverse maps and existing facts ONLY for affected Work IDs under brief lock.
-                    let lookup = {
-                        let inner = self
-                            .projections
-                            .0
-                            .lock()
-                            .unwrap_or_else(|e| e.into_inner());
-                        inner.work_projections.get(&key).and_then(|proj| {
-                            if proj.read_version != base_version {
-                                return None;
-                            }
-                            let (affected, member_dirty) =
-                                proj.lookup_affected_works_from_reverse_maps(&all_changed);
-                            let mut existing_facts = BTreeMap::new();
-                            for wid in &affected {
-                                if let Some(f) = proj.works.get(wid) {
-                                    existing_facts.insert(wid.clone(), Arc::clone(f));
+                    // Bounded retry loop: at most 4 boolean layer flags can monotonically transition
+                    // from false -> true at a fixed `base_version`, so 5 attempts guarantee we never
+                    // commit a stale-layer delta over a concurrently backfilled projection.
+                    for _attempt in 0..5 {
+                        let lookup = {
+                            let inner = self
+                                .projections
+                                .0
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            inner.work_projections.get(&key).and_then(|proj| {
+                                if proj.read_version != base_version
+                                    || proj.applied_version != base_applied_version
+                                {
+                                    return None;
                                 }
-                            }
-                            Some((affected, member_dirty, existing_facts))
-                        })
-                    };
+                                let (affected, member_dirty) =
+                                    proj.lookup_affected_works_from_reverse_maps(&all_changed);
+                                let mut existing_facts = BTreeMap::new();
+                                for wid in &affected {
+                                    if let Some(f) = proj.works.get(wid) {
+                                        existing_facts.insert(wid.clone(), Arc::clone(f));
+                                    }
+                                }
+                                Some((proj.layers, affected, member_dirty, existing_facts))
+                            })
+                        };
 
-                    if let Some((affected, member_dirty, existing_facts)) = lookup {
+                        let Some((computed_layers, affected, member_dirty, existing_facts)) =
+                            lookup
+                        else {
+                            break;
+                        };
+
                         let delta = works::compute_work_projection_delta(
                             self.library,
                             scope,
                             &summary,
                             proj_sql_filter.as_ref(),
-                            layers,
+                            computed_layers,
                             affected,
                             member_dirty,
                             existing_facts,
@@ -1166,65 +1188,20 @@ impl<'a> AppViewEngine<'a> {
                             ));
                         }
 
-                        // Apply delta in place under brief lock.
-                        enum PostDelta {
-                            Ready(Vec<Arc<works::ProjectedWorkFact>>),
-                            NeedLayers(works::WorkProjectionLayers, Vec<String>),
-                            Fallthrough,
-                        }
-                        let post = {
-                            let mut inner = self
-                                .projections
-                                .0
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner());
-                            let mut result = PostDelta::Fallthrough;
-                            if let Some(proj) = inner.work_projections.get_mut(&key) {
-                                if proj.read_version == base_version {
-                                    for wid in &delta.removals {
-                                        proj.remove_work(wid);
-                                    }
-                                    for fact in delta.upserts {
-                                        proj.insert_work(fact);
-                                    }
-                                    proj.read_version = delta.read_version;
-                                    proj.applied_version = delta.applied_version;
-                                    let missing = proj.layers.missing_for(needed_layers);
-                                    result = if missing.any() {
-                                        PostDelta::NeedLayers(
-                                            missing,
-                                            proj.works.keys().cloned().collect(),
-                                        )
-                                    } else {
-                                        PostDelta::Ready(proj.snapshot_facts())
-                                    };
-                                    inner.stats.incremental_updates += 1;
-                                    inner.stats.incremental_entities_updated +=
-                                        delta.entities_touched;
-                                    inner.stats.last_incremental_entities_updated =
-                                        delta.entities_touched;
-                                } else if proj.read_version == *read_version
-                                    && proj.applied_version.as_slice() == applied_key
-                                {
-                                    let missing = proj.layers.missing_for(needed_layers);
-                                    result = if missing.any() {
-                                        PostDelta::NeedLayers(
-                                            missing,
-                                            proj.works.keys().cloned().collect(),
-                                        )
-                                    } else {
-                                        PostDelta::Ready(proj.snapshot_facts())
-                                    };
-                                }
-                            }
-                            result
-                        };
-
-                        match post {
-                            PostDelta::Ready(facts) => {
+                        match self.commit_work_projection_delta(
+                            &key,
+                            &base_version,
+                            &base_applied_version,
+                            computed_layers,
+                            delta,
+                            read_version,
+                            applied_key,
+                            needed_layers,
+                        ) {
+                            PostWorkDelta::Ready(facts) => {
                                 return works::index_works_from_facts(&facts, query);
                             }
-                            PostDelta::NeedLayers(missing, work_ids) => {
+                            PostWorkDelta::NeedLayers(missing, work_ids) => {
                                 let backfill = works::fetch_work_layers_for_ids(
                                     self.library,
                                     &work_ids,
@@ -1241,8 +1218,10 @@ impl<'a> AppViewEngine<'a> {
                                 ) {
                                     return works::index_works_from_facts(&facts, query);
                                 }
+                                break;
                             }
-                            PostDelta::Fallthrough => {}
+                            PostWorkDelta::RetryLayersChanged => continue,
+                            PostWorkDelta::Fallthrough => break,
                         }
                     }
                 }
@@ -1277,6 +1256,64 @@ impl<'a> AppViewEngine<'a> {
         works::index_works_from_facts(&facts, query)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn commit_work_projection_delta(
+        &self,
+        key: &WorkProjectionKey,
+        base_version: &ItemReadVersion,
+        base_applied_version: &[(u64, u32)],
+        computed_layers: works::WorkProjectionLayers,
+        delta: works::WorkProjectionDelta,
+        read_version: &ItemReadVersion,
+        applied_key: &[(u64, u32)],
+        needed_layers: works::WorkProjectionLayers,
+    ) -> PostWorkDelta {
+        let mut inner = self
+            .projections
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(proj) = inner.work_projections.get_mut(key) else {
+            return PostWorkDelta::Fallthrough;
+        };
+        if proj.read_version == *base_version
+            && proj.applied_version.as_slice() == base_applied_version
+        {
+            // Guard against concurrent same-version layer backfills: never commit
+            // upserts computed without a layer that `proj.layers` now claims is populated!
+            if proj.layers != computed_layers {
+                return PostWorkDelta::RetryLayersChanged;
+            }
+            for wid in &delta.removals {
+                proj.remove_work(wid);
+            }
+            for fact in delta.upserts {
+                proj.insert_work(fact);
+            }
+            proj.read_version = delta.read_version;
+            proj.applied_version = delta.applied_version;
+            let missing = proj.layers.missing_for(needed_layers);
+            let outcome = if missing.any() {
+                PostWorkDelta::NeedLayers(missing, proj.works.keys().cloned().collect())
+            } else {
+                PostWorkDelta::Ready(proj.snapshot_facts())
+            };
+            inner.stats.incremental_updates += 1;
+            inner.stats.incremental_entities_updated += delta.entities_touched;
+            inner.stats.last_incremental_entities_updated = delta.entities_touched;
+            return outcome;
+        }
+        if proj.read_version == *read_version && proj.applied_version.as_slice() == applied_key {
+            let missing = proj.layers.missing_for(needed_layers);
+            return if missing.any() {
+                PostWorkDelta::NeedLayers(missing, proj.works.keys().cloned().collect())
+            } else {
+                PostWorkDelta::Ready(proj.snapshot_facts())
+            };
+        }
+        PostWorkDelta::Fallthrough
+    }
+
     fn apply_work_layer_backfill(
         &self,
         key: &WorkProjectionKey,
@@ -1293,30 +1330,34 @@ impl<'a> AppViewEngine<'a> {
         if proj.read_version != *read_version || proj.applied_version.as_slice() != applied_key {
             return None;
         }
+        let to_apply = proj.layers.missing_for(backfill.added_layers);
+        if !to_apply.any() {
+            return Some(proj.snapshot_facts());
+        }
         let work_ids: Vec<String> = proj.works.keys().cloned().collect();
         for wid in work_ids {
             let Some(existing) = proj.works.get(&wid) else {
                 continue;
             };
             let mut updated = (**existing).clone();
-            if backfill.added_layers.members
+            if to_apply.members
                 && let Some(m) = backfill.members.remove(&wid)
             {
                 updated.member_summary = m;
             }
-            if backfill.added_layers.authors
+            if to_apply.authors
                 && let Some((titles, ids)) = backfill.authors.remove(&wid)
             {
                 updated.authors = titles;
                 updated.author_ids = ids;
             }
-            if backfill.added_layers.tags
+            if to_apply.tags
                 && let Some((titles, ids)) = backfill.tags.remove(&wid)
             {
                 updated.tags = titles;
                 updated.tag_ids = ids;
             }
-            if backfill.added_layers.collection
+            if to_apply.collection
                 && let Some((col, ids)) = backfill.collections.remove(&wid)
             {
                 updated.collection = col;
@@ -1324,7 +1365,7 @@ impl<'a> AppViewEngine<'a> {
             }
             proj.insert_work(updated);
         }
-        proj.layers = proj.layers.union(backfill.added_layers);
+        proj.layers = proj.layers.union(to_apply);
         Some(proj.snapshot_facts())
     }
 
@@ -1798,5 +1839,315 @@ mod tests {
         assert_eq!(final_stats.hits, 21);
         assert_eq!(final_stats.entries, 1);
         assert_eq!(final_stats.total_rows, ROW_COUNT);
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn concurrent_layer_backfill_does_not_corrupt_incremental_work_delta() {
+        use super::super::{
+            AppPredicate, AppViewQuery, FieldFormat, FieldOp, FieldPredicate, OrderDirection,
+            ScopedOrder, VIEW_SPEC_VERSION, ViewFieldDisplay, ViewLayout, ViewPresentation,
+            ViewSource, ViewSpec, presets,
+        };
+        use crate::library::{
+            ItemContentKind, ItemFile, ItemMutation, ItemOrderTarget, ItemRef,
+            catalog::{
+                self, ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, AUTHOR_TYPE, AUTHORED_RELATION,
+                CONFIRMED_PROPERTY, FILE_TYPE, WORK_ARTIFACT_RELATION, WORK_TYPE,
+                facts::{IS_PREFERRED, MEDIA_KIND, MEDIA_MIME, MEDIA_ROLE, TimeField},
+                projection::WorkMetadataPatch,
+            },
+        };
+        use weft_core::service::Owner;
+
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite:{}",
+            dir.path().join("concurrent-backfill-delta.db").display()
+        );
+        let owner = Owner::open(&url).await.unwrap();
+        let library = Library::local(owner.clone(), "backfill-race");
+        library.catalog().initialize().await.unwrap();
+        library.view_store().initialize().await.unwrap();
+
+        let seed = |title: &str, author: &str, hash_seed: &[u8]| {
+            vec![
+                ItemMutation::Create {
+                    temp_id: "w".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![catalog::CATALOG_TYPE.into(), WORK_TYPE.into()],
+                    title: title.into(),
+                    properties: Default::default(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "a".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![catalog::CATALOG_TYPE.into(), ARTIFACT_TYPE.into()],
+                    title: format!("art-{title}"),
+                    properties: [
+                        (MEDIA_KIND.into(), "image".into()),
+                        (MEDIA_MIME.into(), "image/jpeg".into()),
+                        (MEDIA_ROLE.into(), "primary".into()),
+                        (
+                            TimeField::LatestImport.property().into(),
+                            1_750_000_000_000i64.into(),
+                        ),
+                    ]
+                    .into(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "f".into(),
+                    kind: ItemContentKind::File,
+                    types: vec![FILE_TYPE.into()],
+                    title: format!("{title}.jpg"),
+                    properties: Default::default(),
+                    file: Some(ItemFile {
+                        hash: blake3::hash(hash_seed).to_hex().to_string(),
+                        size: 2048,
+                        media_type: "image/jpeg".into(),
+                    }),
+                },
+                ItemMutation::Create {
+                    temp_id: "au".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![AUTHOR_TYPE.into()],
+                    title: author.into(),
+                    properties: Default::default(),
+                    file: None,
+                },
+                ItemMutation::Link {
+                    temp_id: "wa".into(),
+                    parent: ItemRef::Temp("w".into()),
+                    child: ItemRef::Temp("a".into()),
+                    relation: WORK_ARTIFACT_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: [(CONFIRMED_PROPERTY.into(), true.into())].into(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "af".into(),
+                    parent: ItemRef::Temp("a".into()),
+                    child: ItemRef::Temp("f".into()),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: [
+                        (CONFIRMED_PROPERTY.into(), true.into()),
+                        (MEDIA_ROLE.into(), "primary".into()),
+                        (IS_PREFERRED.into(), true.into()),
+                    ]
+                    .into(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "auw".into(),
+                    parent: ItemRef::Temp("au".into()),
+                    child: ItemRef::Temp("w".into()),
+                    relation: AUTHORED_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+            ]
+        };
+
+        let r1 = library
+            .apply(
+                uuid::Uuid::now_v7().to_string(),
+                None,
+                seed("Work One", "Author One", b"race-1"),
+            )
+            .await
+            .unwrap();
+        let w1 = r1.created_items["w"].clone();
+        let _r2 = library
+            .apply(
+                uuid::Uuid::now_v7().to_string(),
+                None,
+                seed("Work Two", "Author Two", b"race-2"),
+            )
+            .await
+            .unwrap();
+
+        // 1. Cold build at v1 using `recent_imports` -> populates `members = true`, `authors = false`.
+        let recent_spec = presets::app_builtin_views()
+            .into_iter()
+            .find(|v| v.id == "recent_imports")
+            .unwrap()
+            .spec;
+        let p1 = library
+            .view_engine()
+            .query_spec(&recent_spec, ViewQueryRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(p1.rows.len(), 2);
+
+        let v1_state = library.state().await.unwrap();
+        let v1_rv = ItemReadVersion::from(&v1_state);
+        let v1_applied = canonical_applied_version_key(&v1_state.applied_version);
+        let scope_digest = scope_binding_digest(&library.space(), &ItemQueryScope::All).unwrap();
+        let key = WorkProjectionKey {
+            space: library.space(),
+            scope_digest,
+            sql_filter_digest: None,
+        };
+
+        // Capture `v1` layers (`authors == false`) and fetch the `authors` backfill payload at `v1`
+        // (simulating Task B reading `v1` before the write).
+        let stale_layers = {
+            let engine = library.view_engine();
+            let inner = engine.projections.0.lock().unwrap();
+            let proj = inner.work_projections.get(&key).unwrap();
+            assert!(!proj.layers.authors);
+            proj.layers
+        };
+        let work_ids_v1: Vec<String> = {
+            let engine = library.view_engine();
+            let inner = engine.projections.0.lock().unwrap();
+            inner
+                .work_projections
+                .get(&key)
+                .unwrap()
+                .works
+                .keys()
+                .cloned()
+                .collect()
+        };
+        let v1_authors_backfill = works::fetch_work_layers_for_ids(
+            &library,
+            &work_ids_v1,
+            &ItemQueryScope::All,
+            works::WorkProjectionLayers {
+                members: false,
+                authors: true,
+                tags: false,
+                collection: false,
+            },
+            &v1_rv,
+        )
+        .await
+        .unwrap();
+
+        // 2. Mutate `w1` -> advances library to `v2`.
+        library
+            .catalog()
+            .patch_work_metadata(&w1, &WorkMetadataPatch::for_stars(5).unwrap(), None, None)
+            .await
+            .unwrap();
+        let v2_state = library.state().await.unwrap();
+        let v2_rv = ItemReadVersion::from(&v2_state);
+        let v2_applied = canonical_applied_version_key(&v2_state.applied_version);
+
+        // 3. Task A computes an incremental delta from `v1 -> v2` using `stale_layers` (`authors == false`).
+        let summary = library
+            .change_summary_since(&v1_rv, &v2_rv, 16, 4096)
+            .await
+            .unwrap()
+            .expect("summary");
+        let existing_facts: BTreeMap<String, Arc<works::ProjectedWorkFact>> = {
+            let engine = library.view_engine();
+            let inner = engine.projections.0.lock().unwrap();
+            let proj = inner.work_projections.get(&key).unwrap();
+            [(w1.clone(), Arc::clone(proj.works.get(&w1).unwrap()))].into()
+        };
+        let stale_delta = works::compute_work_projection_delta(
+            &library,
+            &ItemQueryScope::All,
+            &summary,
+            None,
+            stale_layers,
+            BTreeSet::from([w1.clone()]),
+            BTreeSet::new(),
+            existing_facts,
+            &v2_rv,
+            v2_applied.clone(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            stale_delta.upserts[0].authors.is_empty(),
+            "delta computed with authors=false has empty authors"
+        );
+
+        // 4. Task B lands its `v1` authors backfill BEFORE Task A commits!
+        let engine = library.view_engine();
+        let after_backfill = engine
+            .apply_work_layer_backfill(&key, &v1_rv, &v1_applied, v1_authors_backfill)
+            .expect("v1 backfill must apply cleanly");
+        assert!(after_backfill.iter().all(|f| !f.authors.is_empty()));
+
+        // 5. Task A attempts to commit `stale_delta` -> MUST be rejected with `RetryLayersChanged`
+        //    and MUST NOT overwrite `w1.authors` with an empty list!
+        let outcome = engine.commit_work_projection_delta(
+            &key,
+            &v1_rv,
+            &v1_applied,
+            stale_layers,
+            stale_delta,
+            &v2_rv,
+            &v2_applied,
+            stale_layers,
+        );
+        assert!(
+            matches!(outcome, PostWorkDelta::RetryLayersChanged),
+            "stale-layer delta must be rejected when concurrent backfill widened proj.layers"
+        );
+        {
+            let inner = engine.projections.0.lock().unwrap();
+            let proj = inner.work_projections.get(&key).unwrap();
+            assert_eq!(proj.read_version, v1_rv);
+            assert!(proj.layers.authors);
+            assert_eq!(proj.works.get(&w1).unwrap().authors, vec!["Author One"]);
+        }
+
+        // 6. Now execute a real `AppViewEngine` query at `v2` filtering on `work.authors == "Author One"`:
+        //    recomputes delta WITH `authors = true` and preserves `Author One` on the mutated Work!
+        let author_spec = ViewSpec {
+            version: VIEW_SPEC_VERSION,
+            name: "By Author".into(),
+            source: ViewSource::Works,
+            query: AppViewQuery {
+                predicate: Some(AppPredicate::Field(FieldPredicate {
+                    field: "work.authors".into(),
+                    op: FieldOp::Contains,
+                    value: Some(serde_json::json!("Author One")),
+                })),
+                groups: Vec::new(),
+                orders: vec![ScopedOrder::field(
+                    std::iter::empty::<&str>(),
+                    "work.title",
+                    OrderDirection::Asc,
+                )],
+                group_tz: None,
+            },
+            presentation: ViewPresentation {
+                layout: ViewLayout::List,
+                fields: vec![ViewFieldDisplay::new("work.authors", FieldFormat::Text)],
+                inspector: Vec::new(),
+            },
+            actions: Vec::new(),
+            mount: None,
+        };
+        let page = engine
+            .query_spec(&author_spec, ViewQueryRequest::default())
+            .await
+            .unwrap();
+        assert_eq!(page.rows.len(), 1);
+        let ViewRowPayload::Work(w) = &page.rows[0].payload else {
+            panic!("expected Work row");
+        };
+        assert_eq!(w.work_id, w1);
+        assert_eq!(w.rating100, Some(100));
+        assert_eq!(w.authors, vec!["Author One"]);
+        let stats = engine.projection_stats();
+        assert_eq!(stats.full_builds, 1);
+        assert_eq!(stats.incremental_updates, 1);
+
+        drop(library);
+        owner.close().await.unwrap();
     }
 }

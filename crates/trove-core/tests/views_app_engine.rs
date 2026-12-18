@@ -26,11 +26,11 @@ use trove_core::library::{
         search::{ResolvedSearchHit, SearchField, SearchHit, SearchKind, SearchMatch},
     },
     views::{
-        ActionScope, AppPredicate, AppViewQuery, CREATED_VIEW, DEFAULT_PAGE_SIZE,
-        DEFAULT_VIEW_INDEX_CACHE_MAX_TOTAL_ROWS, FieldFormat, FieldOp, FieldPredicate,
-        OrderDirection, OrderKind, ScopedOrder, VIEW_QUERY_PATHS, VIEW_SPEC_VERSION,
-        ViewActionSpec, ViewFieldDisplay, ViewLayout, ViewPresentation, ViewQueryClient,
-        ViewQueryService, ViewSource, ViewSpec,
+        ActionScope, AllPredicate, AnyPredicate, AppPredicate, AppViewQuery, CREATED_VIEW,
+        DEFAULT_PAGE_SIZE, DEFAULT_VIEW_INDEX_CACHE_MAX_TOTAL_ROWS, FieldFormat, FieldOp,
+        FieldPredicate, OrderDirection, OrderKind, ScopedOrder, VIEW_QUERY_PATHS,
+        VIEW_SPEC_VERSION, ViewActionSpec, ViewFieldDisplay, ViewLayout, ViewPresentation,
+        ViewQueryClient, ViewQueryService, ViewSource, ViewSpec,
         engine::{
             AggregatedWork, SimilarMemberRow, ViewAnchor, ViewCursor, ViewQueryRequest,
             ViewRowPayload, canonical_random_key_hex, cursor_binding_digest, order_work_artifacts,
@@ -42,7 +42,10 @@ use trove_core::library::{
 use weft_core::{
     ErrorCode,
     client::Client,
-    items::{DIRECTORY_RELATION, DIRECTORY_TYPE, ItemQueryScope, ItemReadVersion},
+    items::{
+        DIRECTORY_RELATION, DIRECTORY_TYPE, ItemQueryDepth, ItemQueryScope, ItemReadVersion,
+        ItemRelationDirection,
+    },
     port::Endpoint,
     service::Owner,
 };
@@ -5532,5 +5535,909 @@ async fn index_cache_budget_exceeds_200k_rows_and_view_query_service_rpc_contrac
 
     node.close().await;
     drop(local_lib);
+    owner.close().await.unwrap();
+}
+
+// ============================================================================
+// Regression 1: Incremental scope invalidation handles intermediate item
+//               deletion & restoration in `Reachable` and `Roots` scopes
+// ============================================================================
+
+#[tokio::test]
+async fn incremental_scope_invalidation_handles_intermediate_delete_and_restore_in_reachable_and_roots()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", dir.path().join("scope-lifecycle.db").display());
+    let owner = Owner::open(&url).await.unwrap();
+    let space = "scope-lifecycle";
+    let library = Library::local(owner.clone(), space);
+    library.catalog().initialize().await.unwrap();
+    library.view_store().initialize().await.unwrap();
+
+    let ts = ts_shanghai("2025-08-01T10:00:00+08:00");
+    let (direct_work, direct_arts, direct_files) = seed_work_with_artifacts(
+        &library,
+        "Direct Work",
+        Some(80),
+        vec![SeededArtifactSpec {
+            title: "direct-img",
+            media_kind: "image",
+            media_mime: "image/jpeg",
+            page_ordinal: 1,
+            latest_import_ms: Some(ts),
+            first_import_ms: Some(ts),
+            representations: vec![("direct.jpg", "original", true, 1_000)],
+        }],
+    )
+    .await;
+    let (leaf_work, leaf_arts, leaf_files) = seed_work_with_artifacts(
+        &library,
+        "Leaf Under MidDir",
+        Some(100),
+        vec![SeededArtifactSpec {
+            title: "leaf-img",
+            media_kind: "image",
+            media_mime: "image/jpeg",
+            page_ordinal: 1,
+            latest_import_ms: Some(ts + 1_000),
+            first_import_ms: Some(ts + 1_000),
+            representations: vec![("leaf.jpg", "original", true, 2_000)],
+        }],
+    )
+    .await;
+    let (root_work, _, _) = seed_work_with_artifacts(
+        &library,
+        "Standalone Root Work",
+        Some(60),
+        vec![SeededArtifactSpec {
+            title: "root-img",
+            media_kind: "image",
+            media_mime: "image/jpeg",
+            page_ordinal: 1,
+            latest_import_ms: Some(ts + 2_000),
+            first_import_ms: Some(ts + 2_000),
+            representations: vec![("root.jpg", "original", true, 3_000)],
+        }],
+    )
+    .await;
+
+    // Hierarchy:
+    //   root_dir --(directory)--> direct_work (+ its art/file)
+    //   root_dir --(directory)--> mid_dir --(directory)--> leaf_work (+ its art/file)
+    //   parent_dir --(directory)--> child_work (for `Roots` scope testing)
+    let (child_work, _, _) = seed_work_with_artifacts(
+        &library,
+        "Child Under ParentDir",
+        Some(40),
+        vec![SeededArtifactSpec {
+            title: "child-img",
+            media_kind: "image",
+            media_mime: "image/jpeg",
+            page_ordinal: 1,
+            latest_import_ms: Some(ts + 3_000),
+            first_import_ms: Some(ts + 3_000),
+            representations: vec![("child.jpg", "original", true, 4_000)],
+        }],
+    )
+    .await;
+
+    let tree = library
+        .apply(
+            new_id(),
+            None,
+            vec![
+                ItemMutation::Create {
+                    temp_id: "root_dir".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![DIRECTORY_TYPE.into()],
+                    title: "Root Dir".into(),
+                    properties: Default::default(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "mid_dir".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![DIRECTORY_TYPE.into()],
+                    title: "Mid Dir".into(),
+                    properties: Default::default(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "parent_dir".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![DIRECTORY_TYPE.into()],
+                    title: "Parent Dir".into(),
+                    properties: Default::default(),
+                    file: None,
+                },
+                ItemMutation::Link {
+                    temp_id: "r_mid".into(),
+                    parent: ItemRef::Temp("root_dir".into()),
+                    child: ItemRef::Temp("mid_dir".into()),
+                    relation: DIRECTORY_RELATION.into(),
+                    types: Vec::new(),
+                    name: "mid".into(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "r_dw".into(),
+                    parent: ItemRef::Temp("root_dir".into()),
+                    child: ItemRef::Id(direct_work.clone()),
+                    relation: DIRECTORY_RELATION.into(),
+                    types: Vec::new(),
+                    name: "dw".into(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "r_da".into(),
+                    parent: ItemRef::Temp("root_dir".into()),
+                    child: ItemRef::Id(direct_arts[0].clone()),
+                    relation: DIRECTORY_RELATION.into(),
+                    types: Vec::new(),
+                    name: "da".into(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "r_df".into(),
+                    parent: ItemRef::Temp("root_dir".into()),
+                    child: ItemRef::Id(direct_files[0].clone()),
+                    relation: DIRECTORY_RELATION.into(),
+                    types: Vec::new(),
+                    name: "df".into(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "m_lw".into(),
+                    parent: ItemRef::Temp("mid_dir".into()),
+                    child: ItemRef::Id(leaf_work.clone()),
+                    relation: DIRECTORY_RELATION.into(),
+                    types: Vec::new(),
+                    name: "lw".into(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "m_la".into(),
+                    parent: ItemRef::Temp("mid_dir".into()),
+                    child: ItemRef::Id(leaf_arts[0].clone()),
+                    relation: DIRECTORY_RELATION.into(),
+                    types: Vec::new(),
+                    name: "la".into(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "m_lf".into(),
+                    parent: ItemRef::Temp("mid_dir".into()),
+                    child: ItemRef::Id(leaf_files[0].clone()),
+                    relation: DIRECTORY_RELATION.into(),
+                    types: Vec::new(),
+                    name: "lf".into(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "p_cw".into(),
+                    parent: ItemRef::Temp("parent_dir".into()),
+                    child: ItemRef::Id(child_work.clone()),
+                    relation: DIRECTORY_RELATION.into(),
+                    types: Vec::new(),
+                    name: "cw".into(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+    let root_dir = tree.created_items["root_dir"].clone();
+    let mid_dir = tree.created_items["mid_dir"].clone();
+    let parent_dir = tree.created_items["parent_dir"].clone();
+
+    let spec = ViewSpec {
+        version: VIEW_SPEC_VERSION,
+        name: "Scoped Works".into(),
+        source: ViewSource::Works,
+        query: AppViewQuery {
+            predicate: None,
+            groups: Vec::new(),
+            orders: vec![ScopedOrder::field(
+                std::iter::empty::<&str>(),
+                "work.title",
+                OrderDirection::Asc,
+            )],
+            group_tz: None,
+        },
+        presentation: ViewPresentation {
+            layout: ViewLayout::List,
+            fields: vec![ViewFieldDisplay::new("work.title", FieldFormat::Text)],
+            inspector: Vec::new(),
+        },
+        actions: Vec::new(),
+        mount: None,
+    };
+
+    let reachable_scope = ItemQueryScope::Reachable {
+        root: root_dir,
+        relation: DIRECTORY_RELATION.into(),
+        direction: ItemRelationDirection::Outgoing,
+        depth: ItemQueryDepth::All,
+        include_self: false,
+    };
+    let roots_scope = ItemQueryScope::Roots {
+        relation: DIRECTORY_RELATION.into(),
+    };
+
+    let assert_scope_parity = |scope: &ItemQueryScope| {
+        let owner = owner.clone();
+        let spec = spec.clone();
+        let scope = scope.clone();
+        let lib = &library;
+        async move {
+            let warm = collect_all_pages(lib, &spec, &scope, 16).await;
+            let cold_lib = Library::local(owner, space);
+            let cold = collect_all_pages(&cold_lib, &spec, &scope, 16).await;
+            assert_eq!(warm, cold, "warm projection MUST match fresh cold build");
+            warm.into_iter()
+                .map(|r| unwrap_work(&r.payload).work_id.clone())
+                .collect::<Vec<_>>()
+        }
+    };
+
+    // 1. Reachable scope initial: both `direct_work` and `leaf_work` visible.
+    let reach_init = assert_scope_parity(&reachable_scope).await;
+    assert_eq!(reach_init, vec![direct_work.clone(), leaf_work.clone()]);
+
+    // 2. Delete intermediate `mid_dir` WITHOUT editing any edges -> `leaf_work` MUST disappear!
+    library
+        .apply(
+            new_id(),
+            None,
+            vec![ItemMutation::Delete {
+                item: ItemRef::Id(mid_dir.clone()),
+            }],
+        )
+        .await
+        .unwrap();
+    let reach_deleted = assert_scope_parity(&reachable_scope).await;
+    assert_eq!(
+        reach_deleted,
+        vec![direct_work.clone()],
+        "deleting intermediate node in Reachable scope must exclude unreachable descendants"
+    );
+
+    // 3. Restore intermediate `mid_dir` WITHOUT editing any edges -> `leaf_work` MUST reappear!
+    library
+        .apply(
+            new_id(),
+            None,
+            vec![ItemMutation::Restore {
+                item: ItemRef::Id(mid_dir),
+            }],
+        )
+        .await
+        .unwrap();
+    let reach_restored = assert_scope_parity(&reachable_scope).await;
+    assert_eq!(
+        reach_restored,
+        vec![direct_work.clone(), leaf_work.clone()],
+        "restoring intermediate node in Reachable scope must restore descendants"
+    );
+
+    // 4. Roots scope initial: `root_work` is a root; `child_work` is NOT (its parent `parent_dir` is alive).
+    let roots_init = assert_scope_parity(&roots_scope).await;
+    assert_eq!(roots_init, vec![root_work.clone()]);
+
+    // 5. Delete `parent_dir` WITHOUT editing edges -> `child_work` becomes a root immediately!
+    library
+        .apply(
+            new_id(),
+            None,
+            vec![ItemMutation::Delete {
+                item: ItemRef::Id(parent_dir.clone()),
+            }],
+        )
+        .await
+        .unwrap();
+    let roots_after_del = assert_scope_parity(&roots_scope).await;
+    assert_eq!(
+        roots_after_del,
+        vec![child_work.clone(), root_work.clone()],
+        "deleting parent of a child must promote child into Roots scope"
+    );
+
+    // 6. Restore `parent_dir` WITHOUT editing edges -> `child_work` leaves Roots scope again!
+    library
+        .apply(
+            new_id(),
+            None,
+            vec![ItemMutation::Restore {
+                item: ItemRef::Id(parent_dir),
+            }],
+        )
+        .await
+        .unwrap();
+    let roots_after_restore = assert_scope_parity(&roots_scope).await;
+    assert_eq!(
+        roots_after_restore,
+        vec![root_work],
+        "restoring parent must remove child from Roots scope"
+    );
+
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+// ============================================================================
+// Regression 2: Incremental Similar projections rediscover clusters after
+//               Work deletion & restoration without editing edges
+// ============================================================================
+
+#[tokio::test]
+async fn incremental_similar_rediscovers_clusters_after_work_delete_and_restore_without_edge_edits()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite:{}",
+        dir.path().join("similar-work-restore.db").display()
+    );
+    let owner = Owner::open(&url).await.unwrap();
+    let space = "similar-work-restore";
+    let library = Library::local(owner.clone(), space);
+    library.catalog().initialize().await.unwrap();
+    library.view_store().initialize().await.unwrap();
+
+    let ts = ts_shanghai("2025-08-02T10:00:00+08:00");
+    let sf1 = seed_sim_file(
+        &library,
+        "RestoreA",
+        60 * MIB,
+        94,
+        "A",
+        2160,
+        9_000_000,
+        Some(ts),
+        Some(100),
+    )
+    .await;
+    let sf2 = seed_sim_file(
+        &library,
+        "RestoreB",
+        60 * MIB,
+        82,
+        "B",
+        1080,
+        5_000_000,
+        Some(ts + 1_000),
+        Some(60),
+    )
+    .await;
+    let _c1 = seed_cluster(
+        &library,
+        "G00001",
+        1,
+        SIM_TIER_EXACT,
+        GIB,
+        vec![
+            ClusterMemberSeed {
+                file_id: sf1.file_id.clone(),
+                rank: 1,
+                ordinal: 1,
+                clarity_score: 94,
+                clarity_grade: "A",
+                eff_res: 2160,
+            },
+            ClusterMemberSeed {
+                file_id: sf2.file_id.clone(),
+                rank: 2,
+                ordinal: 2,
+                clarity_score: 82,
+                clarity_grade: "B",
+                eff_res: 1080,
+            },
+        ],
+    )
+    .await;
+
+    let sim_spec = presets::app_builtin_views()
+        .into_iter()
+        .find(|v| v.id == "similar")
+        .unwrap()
+        .spec;
+
+    let assert_sim_parity = || {
+        let owner = owner.clone();
+        let spec = sim_spec.clone();
+        let lib = &library;
+        async move {
+            let warm = collect_all_pages(lib, &spec, &ItemQueryScope::All, 16).await;
+            let cold_lib = Library::local(owner, space);
+            let cold = collect_all_pages(&cold_lib, &spec, &ItemQueryScope::All, 16).await;
+            assert_eq!(
+                warm, cold,
+                "incremental Similar projection MUST match fresh cold build"
+            );
+            warm
+        }
+    };
+
+    // 1. Initial cold build -> 2 members visible.
+    let init = assert_sim_parity().await;
+    assert_eq!(init.len(), 2);
+    let s0 = library.view_engine().projection_stats();
+    assert_eq!(s0.full_builds, 1);
+    assert_eq!(s0.incremental_updates, 0);
+
+    // 2. Delete Work `sf1.work_id` (removes reverse-map entry for `sf1.work_id` -> cluster).
+    //    Cluster drops below 2 bound files -> 0 rows!
+    library
+        .apply(
+            new_id(),
+            None,
+            vec![ItemMutation::Delete {
+                item: ItemRef::Id(sf1.work_id.clone()),
+            }],
+        )
+        .await
+        .unwrap();
+    let after_delete = assert_sim_parity().await;
+    assert!(
+        after_delete.is_empty(),
+        "deleting one of two bound Works must drop cluster below 2 surviving members"
+    );
+    let s1 = library.view_engine().projection_stats();
+    assert_eq!(s1.full_builds, 1);
+    assert_eq!(s1.incremental_updates, 1);
+
+    // 3. Restore Work `sf1.work_id` WITHOUT modifying any edges ->
+    //    incremental delta MUST trace Work -> Artifact -> File -> Cluster and restore both members!
+    library
+        .apply(
+            new_id(),
+            None,
+            vec![ItemMutation::Restore {
+                item: ItemRef::Id(sf1.work_id.clone()),
+            }],
+        )
+        .await
+        .unwrap();
+    let after_restore = assert_sim_parity().await;
+    assert_eq!(
+        after_restore.len(),
+        2,
+        "restoring Work without edge edits must immediately rediscover its Similar cluster"
+    );
+    let s2 = library.view_engine().projection_stats();
+    assert_eq!(s2.full_builds, 1, "Work restore must update incrementally without full rebuild");
+    assert_eq!(s2.incremental_updates, 2);
+    assert_eq!(s2.last_incremental_entities_updated, 1);
+
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+// ============================================================================
+// Regression 3: SQL pushdown respects Weft's 256-node / 128-scalar AST budget
+//               for large `In` conjunctions/disjunctions and never fails cold queries
+// ============================================================================
+
+#[tokio::test]
+async fn sql_pushdown_respects_weft_ast_budget_for_large_in_predicates() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", dir.path().join("sql-budget.db").display());
+    let owner = Owner::open(&url).await.unwrap();
+    let space = "sql-budget";
+    let setup_lib = Library::local(owner.clone(), space);
+    setup_lib.catalog().initialize().await.unwrap();
+    setup_lib.view_store().initialize().await.unwrap();
+
+    let ts = ts_shanghai("2025-08-03T10:00:00+08:00");
+    let (w20, _, _) = seed_work_with_artifacts(
+        &setup_lib,
+        "Rated 20",
+        Some(20),
+        vec![SeededArtifactSpec {
+            title: "a20",
+            media_kind: "image",
+            media_mime: "image/jpeg",
+            page_ordinal: 1,
+            latest_import_ms: Some(ts),
+            first_import_ms: Some(ts),
+            representations: vec![("r20.jpg", "original", true, 1_000)],
+        }],
+    )
+    .await;
+    let (w60, _, _) = seed_work_with_artifacts(
+        &setup_lib,
+        "Rated 60",
+        Some(60),
+        vec![SeededArtifactSpec {
+            title: "a60",
+            media_kind: "image",
+            media_mime: "image/jpeg",
+            page_ordinal: 1,
+            latest_import_ms: Some(ts + 1_000),
+            first_import_ms: Some(ts + 1_000),
+            representations: vec![("r60.jpg", "original", true, 1_000)],
+        }],
+    )
+    .await;
+    let (w100, _, _) = seed_work_with_artifacts(
+        &setup_lib,
+        "Rated 100",
+        Some(100),
+        vec![SeededArtifactSpec {
+            title: "a100",
+            media_kind: "image",
+            media_mime: "image/jpeg",
+            page_ordinal: 1,
+            latest_import_ms: Some(ts + 2_000),
+            first_import_ms: Some(ts + 2_000),
+            representations: vec![("r100.jpg", "original", true, 1_000)],
+        }],
+    )
+    .await;
+    let (_w_none, _, _) = seed_work_with_artifacts(
+        &setup_lib,
+        "Unrated",
+        None,
+        vec![SeededArtifactSpec {
+            title: "anone",
+            media_kind: "image",
+            media_mime: "image/jpeg",
+            page_ordinal: 1,
+            latest_import_ms: Some(ts + 3_000),
+            first_import_ms: Some(ts + 3_000),
+            representations: vec![("none.jpg", "original", true, 1_000)],
+        }],
+    )
+    .await;
+
+    // Warm an unfiltered projection oracle on `setup_lib` to compare against cold pushed queries!
+    let recent_spec = presets::app_builtin_views()
+        .into_iter()
+        .find(|v| v.id == "recent_imports")
+        .unwrap()
+        .spec;
+    assert_eq!(
+        collect_all_pages(&setup_lib, &recent_spec, &ItemQueryScope::All, 16)
+            .await
+            .len(),
+        4
+    );
+
+    // 1. 8 valid 32-element `work.rating100 In [...]` predicates inside `All`:
+    //    Naive SQL expansion would produce 8 * 33 + 3 = 267 AST nodes (> 256) and 257 scalars (> 128).
+    //    Intersection of all 8 sets is `{60, 100}`.
+    let mut eight_in_all = Vec::new();
+    for group_idx in 0..8i64 {
+        let mut vals = vec![60i64, 100i64];
+        for offset in 0..30i64 {
+            vals.push(1000 + group_idx * 100 + offset);
+        }
+        assert_eq!(vals.len(), 32);
+        eight_in_all.push(AppPredicate::Field(FieldPredicate {
+            field: "work.rating100".into(),
+            op: FieldOp::In,
+            value: Some(json!(vals)),
+        }));
+    }
+    let all_spec = ViewSpec {
+        version: VIEW_SPEC_VERSION,
+        name: "Eight 32-Elem In All".into(),
+        source: ViewSource::Works,
+        query: AppViewQuery {
+            predicate: Some(AppPredicate::All(AllPredicate { all: eight_in_all })),
+            groups: Vec::new(),
+            orders: vec![ScopedOrder::field(
+                std::iter::empty::<&str>(),
+                "work.rating100",
+                OrderDirection::Asc,
+            )],
+            group_tz: None,
+        },
+        presentation: ViewPresentation {
+            layout: ViewLayout::List,
+            fields: vec![ViewFieldDisplay::new("work.rating100", FieldFormat::Rating)],
+            inspector: Vec::new(),
+        },
+        actions: Vec::new(),
+        mount: None,
+    };
+
+    // Cold query on a brand-new `Library::local` (no unfiltered cache!) MUST succeed & match oracle!
+    let cold_all_lib = Library::local(owner.clone(), space);
+    let cold_all_rows = collect_all_pages(&cold_all_lib, &all_spec, &ItemQueryScope::All, 16).await;
+    let warm_all_rows = collect_all_pages(&setup_lib, &all_spec, &ItemQueryScope::All, 16).await;
+    assert_eq!(cold_all_rows, warm_all_rows);
+    let all_ids: Vec<String> = cold_all_rows
+        .iter()
+        .map(|r| unwrap_work(&r.payload).work_id.clone())
+        .collect();
+    assert_eq!(all_ids, vec![w60.clone(), w100.clone()]);
+
+    // 2. 8 valid 32-element `work.rating100 In [...]` predicates inside `Any`:
+    //    Union covers `{20, 60, 100}`.
+    let mut eight_in_any = Vec::new();
+    for group_idx in 0..8i64 {
+        let mut vals = Vec::with_capacity(32);
+        match group_idx {
+            0 => vals.push(20i64),
+            1 => vals.push(60i64),
+            2 => vals.push(100i64),
+            _ => vals.push(2000 + group_idx),
+        }
+        for offset in 0..31i64 {
+            vals.push(3000 + group_idx * 100 + offset);
+        }
+        eight_in_any.push(AppPredicate::Field(FieldPredicate {
+            field: "work.rating100".into(),
+            op: FieldOp::In,
+            value: Some(json!(vals)),
+        }));
+    }
+    let any_spec = ViewSpec {
+        name: "Eight 32-Elem In Any".into(),
+        query: AppViewQuery {
+            predicate: Some(AppPredicate::Any(AnyPredicate { any: eight_in_any })),
+            ..all_spec.query.clone()
+        },
+        ..all_spec.clone()
+    };
+    let cold_any_lib = Library::local(owner.clone(), space);
+    let cold_any_rows = collect_all_pages(&cold_any_lib, &any_spec, &ItemQueryScope::All, 16).await;
+    let warm_any_rows = collect_all_pages(&setup_lib, &any_spec, &ItemQueryScope::All, 16).await;
+    assert_eq!(cold_any_rows, warm_any_rows);
+    let any_ids: Vec<String> = cold_any_rows
+        .iter()
+        .map(|r| unwrap_work(&r.payload).work_id.clone())
+        .collect();
+    assert_eq!(any_ids, vec![w20, w60, w100.clone()]);
+
+    // 3. Large flat `All` of 115 distinct scalar comparisons (exceeds Weft's 128-scalar budget even
+    //    without `In` predicates!) -> cold query MUST still succeed and match oracle!
+    let mut many_scalars = Vec::with_capacity(115);
+    for i in 0..115i64 {
+        many_scalars.push(AppPredicate::Field(FieldPredicate {
+            field: "work.rating100".into(),
+            op: FieldOp::Gte,
+            value: Some(json!(i.min(100))),
+        }));
+    }
+    let many_spec = ViewSpec {
+        name: "Many Scalar Conjuncts".into(),
+        query: AppViewQuery {
+            predicate: Some(AppPredicate::All(AllPredicate { all: many_scalars })),
+            ..all_spec.query.clone()
+        },
+        ..all_spec
+    };
+    let cold_many_lib = Library::local(owner.clone(), space);
+    let cold_many_rows =
+        collect_all_pages(&cold_many_lib, &many_spec, &ItemQueryScope::All, 16).await;
+    let warm_many_rows = collect_all_pages(&setup_lib, &many_spec, &ItemQueryScope::All, 16).await;
+    assert_eq!(cold_many_rows, warm_many_rows);
+    assert_eq!(cold_many_rows.len(), 1);
+    assert_eq!(unwrap_work(&cold_many_rows[0].payload).work_id, w100);
+
+    drop(cold_all_lib);
+    drop(cold_any_lib);
+    drop(cold_many_lib);
+    drop(setup_lib);
+    owner.close().await.unwrap();
+}
+
+// ============================================================================
+// Regression 4: Concurrent layer backfills & incremental updates never lose
+//               Work authors, tags, collections, or members
+// ============================================================================
+
+#[tokio::test]
+async fn concurrent_layer_backfills_and_incremental_updates_never_drop_work_relations() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!(
+        "sqlite:{}",
+        dir.path().join("concurrent-layers.db").display()
+    );
+    let owner = Owner::open(&url).await.unwrap();
+    let space = "concurrent-layers";
+    let library = Library::local(owner.clone(), space);
+    library.catalog().initialize().await.unwrap();
+    library.view_store().initialize().await.unwrap();
+
+    let ts = ts_shanghai("2025-08-04T10:00:00+08:00");
+    let mut work_ids = Vec::new();
+    for i in 0..4usize {
+        let (wid, _, _) = seed_work_with_artifacts(
+            &library,
+            &format!("Layered Work {i}"),
+            Some(40),
+            vec![SeededArtifactSpec {
+                title: "img",
+                media_kind: "image",
+                media_mime: "image/jpeg",
+                page_ordinal: 1,
+                latest_import_ms: Some(ts + (i as i64) * 1_000),
+                first_import_ms: Some(ts + (i as i64) * 1_000),
+                representations: vec![("img.jpg", "original", true, 2_000)],
+            }],
+        )
+        .await;
+        library
+            .apply(
+                new_id(),
+                None,
+                vec![
+                    ItemMutation::Create {
+                        temp_id: "au".into(),
+                        kind: ItemContentKind::Metadata,
+                        types: vec![AUTHOR_TYPE.into()],
+                        title: format!("Author {i}"),
+                        properties: Default::default(),
+                        file: None,
+                    },
+                    ItemMutation::Create {
+                        temp_id: "tg".into(),
+                        kind: ItemContentKind::Metadata,
+                        types: vec![TAG_TYPE.into()],
+                        title: format!("Tag {i}"),
+                        properties: Default::default(),
+                        file: None,
+                    },
+                    ItemMutation::Create {
+                        temp_id: "co".into(),
+                        kind: ItemContentKind::Metadata,
+                        types: vec![COLLECTION_TYPE.into()],
+                        title: format!("Collection {i}"),
+                        properties: Default::default(),
+                        file: None,
+                    },
+                    ItemMutation::Link {
+                        temp_id: "l_au".into(),
+                        parent: ItemRef::Temp("au".into()),
+                        child: ItemRef::Id(wid.clone()),
+                        relation: AUTHORED_RELATION.into(),
+                        types: Vec::new(),
+                        name: String::new(),
+                        properties: Default::default(),
+                        order: ItemOrderTarget::End,
+                    },
+                    ItemMutation::Link {
+                        temp_id: "l_tg".into(),
+                        parent: ItemRef::Id(wid.clone()),
+                        child: ItemRef::Temp("tg".into()),
+                        relation: WORK_TAG_RELATION.into(),
+                        types: Vec::new(),
+                        name: String::new(),
+                        properties: Default::default(),
+                        order: ItemOrderTarget::End,
+                    },
+                    ItemMutation::Link {
+                        temp_id: "l_co".into(),
+                        parent: ItemRef::Temp("co".into()),
+                        child: ItemRef::Id(wid.clone()),
+                        relation: IN_COLLECTION_RELATION.into(),
+                        types: Vec::new(),
+                        name: String::new(),
+                        properties: Default::default(),
+                        order: ItemOrderTarget::End,
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        work_ids.push(wid);
+    }
+
+    let make_filter_spec = |name: &str, field: &str, op: FieldOp, value: Option<serde_json::Value>| {
+        ViewSpec {
+            version: VIEW_SPEC_VERSION,
+            name: name.into(),
+            source: ViewSource::Works,
+            query: AppViewQuery {
+                predicate: Some(AppPredicate::Field(FieldPredicate {
+                    field: field.into(),
+                    op,
+                    value,
+                })),
+                groups: Vec::new(),
+                orders: vec![ScopedOrder::field(
+                    std::iter::empty::<&str>(),
+                    "work.title",
+                    OrderDirection::Asc,
+                )],
+                group_tz: None,
+            },
+            presentation: ViewPresentation {
+                layout: ViewLayout::List,
+                fields: vec![ViewFieldDisplay::new(field, FieldFormat::Text)],
+                inspector: Vec::new(),
+            },
+            actions: Vec::new(),
+            mount: None,
+        }
+    };
+
+    let recent_spec = presets::app_builtin_views()
+        .into_iter()
+        .find(|v| v.id == "recent_imports")
+        .unwrap()
+        .spec;
+    let authors_spec = make_filter_spec(
+        "By Authors",
+        "work.authors",
+        FieldOp::In,
+        Some(json!(["Author 0", "Author 1", "Author 2", "Author 3"])),
+    );
+    let tags_spec = make_filter_spec(
+        "By Tags",
+        "work.tags",
+        FieldOp::In,
+        Some(json!(["Tag 0", "Tag 1", "Tag 2", "Tag 3"])),
+    );
+    let col_spec = make_filter_spec(
+        "By Collection",
+        "work.collection",
+        FieldOp::Contains,
+        Some(json!("Collection ")),
+    );
+
+    // Start with `recent_imports` (only `members` layer populated).
+    assert_eq!(
+        collect_all_pages(&library, &recent_spec, &ItemQueryScope::All, 16)
+            .await
+            .len(),
+        4
+    );
+
+    // Repeatedly mutate a Work and immediately race concurrent readers requesting all 4 layers!
+    for (round, work_id) in work_ids.iter().enumerate() {
+        let stars = ((round % 5) + 1) as u8;
+        library
+            .catalog()
+            .patch_work_metadata(
+                work_id,
+                &WorkMetadataPatch::for_stars(stars).unwrap(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let (r_recent, r_authors, r_tags, r_cols) = tokio::join!(
+            collect_all_pages(&library, &recent_spec, &ItemQueryScope::All, 16),
+            collect_all_pages(&library, &authors_spec, &ItemQueryScope::All, 16),
+            collect_all_pages(&library, &tags_spec, &ItemQueryScope::All, 16),
+            collect_all_pages(&library, &col_spec, &ItemQueryScope::All, 16),
+        );
+
+        let cold = Library::local(owner.clone(), space);
+        assert_eq!(
+            r_recent,
+            collect_all_pages(&cold, &recent_spec, &ItemQueryScope::All, 16).await
+        );
+        assert_eq!(
+            r_authors,
+            collect_all_pages(&cold, &authors_spec, &ItemQueryScope::All, 16).await
+        );
+        assert_eq!(
+            r_tags,
+            collect_all_pages(&cold, &tags_spec, &ItemQueryScope::All, 16).await
+        );
+        assert_eq!(
+            r_cols,
+            collect_all_pages(&cold, &col_spec, &ItemQueryScope::All, 16).await
+        );
+        assert_eq!(r_authors.len(), 4);
+        assert_eq!(r_tags.len(), 4);
+        assert_eq!(r_cols.len(), 4);
+    }
+
+    drop(library);
     owner.close().await.unwrap();
 }

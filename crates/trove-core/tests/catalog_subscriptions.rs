@@ -1676,9 +1676,20 @@ async fn disconnected_crdt_merge_changes_cas_revision_and_blocks_pre_merge_write
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let token = uuid::Uuid::now_v7().to_string();
     let stop = CancellationToken::new();
+    let expected_space = lib_a.space();
+    let authorize: weft_core::rpc::ItemSpaceAuthorizer = std::sync::Arc::new(move |_ctx, space| {
+        if *space == expected_space {
+            Ok(())
+        } else {
+            Err(weft_core::ConnectError::permission_denied(
+                "unauthorized subscription sync space",
+            ))
+        }
+    });
     let server = tokio::spawn(lan::serve_ssh_loopback(
         listener,
         owner_a.clone(),
+        authorize,
         stop.clone(),
         lan::AccessConfig::new(&token).unwrap(),
     ));

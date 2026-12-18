@@ -17,8 +17,8 @@ use super::{
 };
 use crate::library::{
     ItemChangeSummary, ItemContentKind, ItemFile, ItemFilter, ItemPredicate, ItemProperties,
-    ItemPropertyFilter, ItemPropertyOperator, ItemPropertyState, ItemQueryScope, ItemReadVersion,
-    ItemRelationDirection, ItemScalar, ItemSummary, Library,
+    ItemPropertyFilter, ItemPropertyOperator, ItemPropertyState, ItemQuery, ItemQueryScope,
+    ItemReadVersion, ItemRelationDirection, ItemScalar, ItemSummary, Library,
     catalog::{
         ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, AUTHORED_RELATION, COLLECTION_TYPE, FILE_TYPE,
         IN_COLLECTION_RELATION, TAG_TYPE, WORK_ARTIFACT_RELATION, WORK_TAG_RELATION, WORK_TYPE,
@@ -41,6 +41,12 @@ use weft_core::{ConnectError, items::ItemAssertion};
 
 const UNKNOWN_DATE_GROUP_KEY: &str = "unknown-date";
 const MAX_SQL_IN_ELEMENTS: usize = 32;
+/// Conservative SQL pushdown AST caps leaving safe headroom under Weft's hard limits
+/// (256 AST nodes, 128 scalars, 128 targets, depth 8) after wrapping with `And([WORK_TYPE, ..])`.
+const MAX_PUSHED_SQL_NODES: usize = 200;
+const MAX_PUSHED_SQL_SCALARS: usize = 100;
+const MAX_PUSHED_SQL_TARGETS: usize = 100;
+const MAX_PUSHED_SQL_DEPTH: usize = 7;
 const WORK_SQL_FILTER_DIGEST_CONTEXT: &str = "trove.view.work-sql-filter.v1";
 
 const ALL_WORK_DISPLAY_PATHS: [&str; 10] = [
@@ -570,21 +576,24 @@ pub(crate) enum PushedWorkPredicate {
 }
 
 impl PushedWorkPredicate {
-    /// Extract the tightest sound SQL over-approximation of `pred` over Work-local fields.
+    /// Extract the tightest sound SQL over-approximation of `pred` over Work-local fields
+    /// that is guaranteed to fit within Weft's SQL predicate AST, scalar, target, and depth
+    /// budgets (coarsening `In` predicates or dropping conjuncts cleanly instead of ever
+    /// failing a valid `AppViewQuery` with `InvalidArgument`).
     pub(crate) fn from_app_predicate(pred: &AppPredicate) -> Option<Self> {
+        Self::from_app_predicate_raw(pred)?.fit_to_sql_budget()
+    }
+
+    fn from_app_predicate_raw(pred: &AppPredicate) -> Option<Self> {
         match pred {
             AppPredicate::All(all) => {
                 let mut parts = Vec::new();
                 for child in &all.all {
-                    if let Some(p) = Self::from_app_predicate(child) {
+                    if let Some(p) = Self::from_app_predicate_raw(child) {
                         parts.push(p);
                     }
                 }
-                match parts.len() {
-                    0 => None,
-                    1 => parts.pop(),
-                    _ => Some(Self::And(parts)),
-                }
+                Self::simplify_and(parts)
             }
             AppPredicate::Any(any) => {
                 if any.any.is_empty() {
@@ -592,17 +601,187 @@ impl PushedWorkPredicate {
                 }
                 let mut parts = Vec::with_capacity(any.any.len());
                 for child in &any.any {
-                    parts.push(Self::from_app_predicate(child)?);
+                    parts.push(Self::from_app_predicate_raw(child)?);
                 }
-                if parts.len() == 1 {
-                    parts.pop()
-                } else {
-                    Some(Self::Or(parts))
-                }
+                Self::simplify_or(parts)
             }
             AppPredicate::Not(_) | AppPredicate::TimeRange(_) => None,
             AppPredicate::Field(fp) => Self::from_field_predicate(fp),
         }
+    }
+
+    fn simplify_and(parts: Vec<Self>) -> Option<Self> {
+        let mut flat = Vec::new();
+        for part in parts {
+            match part {
+                Self::And(nested) => flat.extend(nested),
+                other => flat.push(other),
+            }
+        }
+        let mut deduped = Vec::with_capacity(flat.len());
+        for part in flat {
+            if !deduped.contains(&part) {
+                deduped.push(part);
+            }
+        }
+        match deduped.len() {
+            0 => None,
+            1 => deduped.pop(),
+            _ => Some(Self::And(deduped)),
+        }
+    }
+
+    fn simplify_or(parts: Vec<Self>) -> Option<Self> {
+        let mut flat = Vec::new();
+        for part in parts {
+            match part {
+                Self::Or(nested) => flat.extend(nested),
+                other => flat.push(other),
+            }
+        }
+        let mut deduped = Vec::with_capacity(flat.len());
+        for part in flat {
+            if !deduped.contains(&part) {
+                deduped.push(part);
+            }
+        }
+        match deduped.len() {
+            0 => None,
+            1 => deduped.pop(),
+            _ => Some(Self::Or(deduped)),
+        }
+    }
+
+    /// Returns `(ast_nodes, scalars, targets, depth)` for `self.to_item_predicate()`.
+    fn ast_budget(&self) -> (usize, usize, usize, usize) {
+        match self {
+            Self::And(parts) | Self::Or(parts) => {
+                let mut nodes = 1usize;
+                let mut scalars = 0usize;
+                let mut targets = 0usize;
+                let mut max_depth = 0usize;
+                for part in parts {
+                    let (n, s, t, d) = part.ast_budget();
+                    nodes = nodes.saturating_add(n);
+                    scalars = scalars.saturating_add(s);
+                    targets = targets.saturating_add(t);
+                    max_depth = max_depth.max(d);
+                }
+                (nodes, scalars, targets, 1usize.saturating_add(max_depth))
+            }
+            Self::Rating100In(vals) => (1 + vals.len(), vals.len(), 0, 2),
+            Self::SourceProviderIn(vals) | Self::VisibilityIn(vals) => {
+                (1 + vals.len(), vals.len(), 0, 2)
+            }
+            Self::WorkIdEq(_) => (1, 0, 1, 1),
+            Self::WorkIdIn(ids) => (1, 0, ids.len(), 1),
+            Self::Rating100Present
+            | Self::Rating100Missing
+            | Self::Rating100Cmp(_, _)
+            | Self::SourceProviderPresent
+            | Self::SourceProviderMissing
+            | Self::SourceProviderCmp(_, _)
+            | Self::IsPaidPresent
+            | Self::IsPaidMissing
+            | Self::IsPaidEq(_)
+            | Self::VisibilityPresent
+            | Self::VisibilityMissing
+            | Self::VisibilityCmp(_, _)
+            | Self::TitleEq(_) => (1, 1, 0, 1),
+        }
+    }
+
+    fn fits_sql_budget(&self) -> bool {
+        let (nodes, scalars, targets, depth) = self.ast_budget();
+        // Reserve room for the outer `And([WORK_TYPE, self])` wrapper added by `fetch_items_of_type`.
+        if nodes.saturating_add(2) > MAX_PUSHED_SQL_NODES
+            || scalars.saturating_add(1) > MAX_PUSHED_SQL_SCALARS
+            || targets > MAX_PUSHED_SQL_TARGETS
+            || depth.saturating_add(1) > MAX_PUSHED_SQL_DEPTH
+        {
+            return false;
+        }
+        let combined = ItemPredicate::And {
+            predicates: vec![
+                ItemFilter {
+                    types: vec![WORK_TYPE.into()],
+                    properties: Vec::new(),
+                }
+                .into(),
+                self.to_item_predicate(),
+            ],
+        };
+        ItemQuery {
+            scope: ItemQueryScope::All,
+            predicate: combined,
+            order: Vec::new(),
+        }
+        .normalized()
+        .is_ok()
+    }
+
+    /// Soundly coarsen multi-element `In` predicates to single-node `Present` checks so
+    /// large conjunctions stay within Weft's SQL AST/scalar budgets while preserving pushdown.
+    fn coarsen_for_sql_budget(self) -> Option<Self> {
+        match self {
+            Self::And(parts) => {
+                let mut kept = Vec::new();
+                for part in parts {
+                    if let Some(c) = part.coarsen_for_sql_budget() {
+                        kept.push(c);
+                    }
+                }
+                Self::simplify_and(kept)
+            }
+            Self::Or(parts) => {
+                let mut kept = Vec::with_capacity(parts.len());
+                for part in parts {
+                    kept.push(part.coarsen_for_sql_budget()?);
+                }
+                Self::simplify_or(kept)
+            }
+            Self::Rating100In(_) => Some(Self::Rating100Present),
+            Self::SourceProviderIn(_) => Some(Self::SourceProviderPresent),
+            Self::VisibilityIn(_) => Some(Self::VisibilityPresent),
+            Self::WorkIdIn(_) => None,
+            other => Some(other),
+        }
+    }
+
+    fn fit_to_sql_budget(self) -> Option<Self> {
+        if self.fits_sql_budget() {
+            return Some(self);
+        }
+        // Step 1: Try coarsening multi-value `In` leaves to `Present` and deduplicating.
+        let coarsened = self.clone().coarsen_for_sql_budget();
+        if let Some(ref c) = coarsened
+            && c.fits_sql_budget()
+        {
+            return coarsened;
+        }
+        // Step 2: For a top-level conjunction (`And`), greedily keep as many budget-fitting
+        // conjuncts as possible and leave the remainder to exact Rust evaluation.
+        let parts = match coarsened.unwrap_or(self) {
+            Self::And(parts) => parts,
+            other => {
+                return if other.fits_sql_budget() {
+                    Some(other)
+                } else {
+                    None
+                };
+            }
+        };
+        let mut kept: Vec<Self> = Vec::new();
+        for part in parts {
+            let mut trial = kept.clone();
+            trial.push(part.clone());
+            if let Some(candidate) = Self::simplify_and(trial)
+                && candidate.fits_sql_budget()
+            {
+                kept.push(part);
+            }
+        }
+        Self::simplify_and(kept).filter(Self::fits_sql_budget)
     }
 
     fn from_field_predicate(fp: &FieldPredicate) -> Option<Self> {
@@ -1049,7 +1228,7 @@ impl ProjectedWorkFact {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct WorkProjectionLayers {
     pub members: bool,
     pub authors: bool,
