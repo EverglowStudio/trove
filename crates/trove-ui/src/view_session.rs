@@ -1647,16 +1647,27 @@ impl Feature for ViewSession {
                         for row in &mut page.rows {
                             if row.work_id.as_deref() == Some(work_id.as_str()) {
                                 touched = true;
+                                let mut updated_rating = false;
                                 for field in &mut row.fields {
                                     if field.key == "work.rating100"
                                         || field.key == "dir.rating100"
                                         || field.key == "search.rating100"
                                     {
+                                        updated_rating = true;
                                         field.value = match new_rating100 {
                                             Some(v) => FieldDisplayValue::Rating100 { value: *v },
                                             None => FieldDisplayValue::Empty,
                                         };
                                     }
+                                }
+                                if !updated_rating
+                                    && let Some(v) = new_rating100
+                                {
+                                    row.fields.push(RowFieldValue {
+                                        key: "work.rating100".into(),
+                                        format: FieldFormat::Rating,
+                                        value: FieldDisplayValue::Rating100 { value: *v },
+                                    });
                                 }
                             }
                         }
@@ -2006,7 +2017,7 @@ mod test_store_tests {
             id
         });
 
-        let _t2 = s.send(ViewIntent::UpdateSearchText { text: "ab".into() }, |e| {
+        let t2 = s.send(ViewIntent::UpdateSearchText { text: "ab".into() }, |e| {
             e.state.search.query_text = "ab".into();
             e.state.generation = 3;
             e.state.revision = 3;
@@ -2041,6 +2052,34 @@ mod test_store_tests {
                     has_previous: false,
                 },
                 total_rows: 0,
+            },
+        );
+
+        s.receive(
+            t2,
+            ViewReply::SearchLoaded {
+                generation: 3,
+                readiness: SearchReadinessPhase::Ready,
+                read_version: None,
+                page: ResidentPage {
+                    sections: Vec::new(),
+                    rows: Vec::new(),
+                    next_cursor: None,
+                    prev_cursor: None,
+                    has_more: false,
+                    has_previous: false,
+                },
+                total_rows: 0,
+            },
+            |e| {
+                e.state.primary_query_slot = None;
+                e.state.pages.clear();
+                e.state.phase = ViewPhase::Empty;
+                e.state.search.readiness = SearchReadinessPhase::Ready;
+                e.state.total_rows = 0;
+                e.state.revision = 4;
+                e.metric(ViewMetric::SearchCompleted);
+                *e.view = e.state.view();
             },
         );
 

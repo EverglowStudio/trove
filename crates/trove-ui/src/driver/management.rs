@@ -1682,6 +1682,8 @@ pub async fn execute_route_work<B: ManagementBackend>(
     }
 }
 
+type ActiveJobWatches = Arc<Mutex<BTreeMap<JobObservationKey, (CancellationToken, TaskHandle<()>)>>>;
+
 /// Live driver coordinating `SubscriptionOps`, `RouteOps`, and `ActivitySession` against
 /// any `ManagementBackend` (local direct `Arc<Management>` or Connect IPC/HTTPS client).
 pub struct ManagementOpsDriver<B: ManagementBackend> {
@@ -1690,7 +1692,7 @@ pub struct ManagementOpsDriver<B: ManagementBackend> {
     subscriptions: Engine<SubscriptionOps>,
     routes: Engine<RouteOps>,
     activity: Arc<Engine<ActivitySession>>,
-    watches: Arc<Mutex<BTreeMap<JobObservationKey, (CancellationToken, TaskHandle<()>)>>>,
+    watches: ActiveJobWatches,
 }
 
 impl<B: ManagementBackend> ManagementOpsDriver<B> {
@@ -1718,8 +1720,7 @@ impl<B: ManagementBackend> ManagementOpsDriver<B> {
             async move { execute_route_work(&*b, work).await }
         })?;
 
-        let watches: Arc<Mutex<BTreeMap<JobObservationKey, (CancellationToken, TaskHandle<()>)>>> =
-            Arc::new(Mutex::new(BTreeMap::new()));
+        let watches: ActiveJobWatches = Arc::new(Mutex::new(BTreeMap::new()));
         let act_backend = backend.clone();
         let act_library = library.clone();
         let act_node_id = node_id.clone();

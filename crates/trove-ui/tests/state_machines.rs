@@ -221,7 +221,17 @@ fn sample_provider_group(provider: &str, accounts: Vec<(&str, bool)>) -> Provide
 fn connection_watermark_invalidation_and_revocation() {
     let mut store = Store::new(ConnectionSession::new("node-a", "ws-1"));
 
-    // Local write MUST stay LocalSaved (never RemoteConfirmed), even when remote sync configured!
+    // Local write stays LocalSaved when no remote sync is configured, and PendingSync when configured (never RemoteConfirmed!).
+    let t0 = store.send(ConnectionIntent::RecordLocalWrite {
+        commit_id: "c-0".into(),
+        local_version: ver(1),
+        remote_sync_configured: false,
+    });
+    assert!(matches!(
+        t0.view.sync_commits["c-0"].state,
+        SyncCommitState::LocalSaved { .. }
+    ));
+
     let t1 = store.send(ConnectionIntent::RecordLocalWrite {
         commit_id: "c-1".into(),
         local_version: ver(1),
@@ -229,7 +239,7 @@ fn connection_watermark_invalidation_and_revocation() {
     });
     assert!(matches!(
         t1.view.sync_commits["c-1"].state,
-        SyncCommitState::LocalSaved { .. }
+        SyncCommitState::PendingSync { .. }
     ));
 
     // Connect & verify route: network Connected MUST NOT promote c-1 to RemoteConfirmed!
@@ -256,8 +266,15 @@ fn connection_watermark_invalidation_and_revocation() {
     assert_eq!(t3.view.phase, ConnectionPhase::Connected);
     assert!(
         matches!(
-            t3.view.sync_commits["c-1"].state,
+            t3.view.sync_commits["c-0"].state,
             SyncCommitState::LocalSaved { .. }
+        ),
+        "connecting network must NEVER fabricate RemoteConfirmed for LocalSaved commit"
+    );
+    assert!(
+        matches!(
+            t3.view.sync_commits["c-1"].state,
+            SyncCommitState::PendingSync { .. }
         ),
         "connecting network must NEVER fabricate RemoteConfirmed"
     );
@@ -269,7 +286,7 @@ fn connection_watermark_invalidation_and_revocation() {
     });
     assert!(matches!(
         t_bad.view.sync_commits["c-1"].state,
-        SyncCommitState::LocalSaved { .. }
+        SyncCommitState::PendingSync { .. }
     ));
     assert!(
         t_bad
@@ -863,8 +880,9 @@ fn view_session_column_navigator_and_list_narrow_collapse() {
         .iter()
         .map(|c| c.field_key.clone())
         .collect();
+    let resized_key = saved_order[0].clone();
     let _ = store.send(ViewIntent::ResizeListColumn {
-        field_key: "title".into(),
+        field_key: resized_key.clone(),
         width: 310.0,
     });
 
@@ -884,14 +902,14 @@ fn view_session_column_navigator_and_list_narrow_collapse() {
         restored_order, saved_order,
         "narrow collapse MUST NOT overwrite persisted column order!"
     );
-    let title_col = restored_wide
+    let resized_col = restored_wide
         .view
         .list_columns
         .visible_columns
         .iter()
-        .find(|c| c.field_key == "title")
+        .find(|c| c.field_key == resized_key)
         .unwrap();
-    assert!((title_col.width - 310.0).abs() < 1e-6);
+    assert!((resized_col.width - 310.0).abs() < 1e-6);
 }
 
 // ============================================================================
@@ -1242,6 +1260,8 @@ fn action_center_rating_stars_clear_historical_undo_and_reconcile() {
     )));
 
     // Dropped command receipt & restart recovery (F03):
+    // Non-idempotent commands MUST NOT auto-retry or auto-reconcile without explicit user handling;
+    // idempotent reconcilable commands MUST reconcile by original command_id on restart.
     let disp = store.send(ActionIntent::Dispatch {
         command_id: "cmd-non-idem".into(),
         category: ActionCategory::TaskControl,
@@ -1258,6 +1278,22 @@ fn action_center_rating_stars_clear_historical_undo_and_reconcile() {
     });
     assert!(!disp.step.effects.is_empty());
 
+    let disp_idem = store.send(ActionIntent::Dispatch {
+        command_id: "cmd-idem".into(),
+        category: ActionCategory::TaskControl,
+        action_key: "subscription.run_now".into(),
+        frozen: FrozenActionTarget {
+            target_entity_id: "sub-2".into(),
+            binding_id: None,
+            expected_version: None,
+            params: json!({}),
+            previous_rating100: None,
+            active_filter_may_exclude: false,
+        },
+        idempotent_reconcilable: true,
+    });
+    assert!(!disp_idem.step.effects.is_empty());
+
     let interrupted = store.send(ActionIntent::ConnectionInterrupted {
         reason: "socket closed".into(),
     });
@@ -1267,19 +1303,26 @@ fn action_center_rating_stars_clear_historical_undo_and_reconcile() {
             reason: "socket closed".into()
         }
     );
+    assert_eq!(
+        interrupted.view.commands["cmd-idem"].status,
+        CommandStatus::UnknownAwaitingReconcile {
+            reason: "socket closed".into()
+        }
+    );
 
     // Persisting unresolved commands across process restart & reconciling by original command_id:
     let persisted = store.state().unresolved_commands();
-    assert_eq!(persisted.len(), 1);
+    assert_eq!(persisted.len(), 2);
     let mut restored = Store::new(ActionCenter::from_persisted(persisted));
     let rec = restored.send(ActionIntent::ReconcilePending);
-    assert!(rec.step.effects.iter().all(|e| matches!(
-        e,
+    assert_eq!(rec.step.effects.len(), 1);
+    assert!(matches!(
+        &rec.step.effects[0],
         Effect::Run {
             work: ActionWork::ReconcileCommand { command_id, .. },
             ..
-        } if command_id == "cmd-non-idem"
-    )));
+        } if command_id == "cmd-idem"
+    ));
     let rec_tid = match &rec.step.effects[0] {
         Effect::Run { id, .. } => *id,
         _ => panic!("expected ReconcileCommand"),
@@ -1287,10 +1330,10 @@ fn action_center_rating_stars_clear_historical_undo_and_reconcile() {
     let settled = restored.receive(
         rec_tid,
         ActionReply::Reconciled {
-            command_id: "cmd-non-idem".into(),
+            command_id: "cmd-idem".into(),
             outcome: ReconcileOutcome::ConfirmedSucceeded {
                 receipt: Box::new(CommandReceipt {
-                    command_id: "cmd-non-idem".into(),
+                    command_id: "cmd-idem".into(),
                     confirmed_version: None,
                     new_rating100: None,
                     rating_cleared: false,
@@ -1302,8 +1345,12 @@ fn action_center_rating_stars_clear_historical_undo_and_reconcile() {
         },
     );
     assert!(matches!(
-        settled.view.commands["cmd-non-idem"].status,
+        settled.view.commands["cmd-idem"].status,
         CommandStatus::Succeeded { .. }
+    ));
+    assert!(matches!(
+        settled.view.commands["cmd-non-idem"].status,
+        CommandStatus::UnknownAwaitingReconcile { .. }
     ));
 }
 
@@ -1354,10 +1401,7 @@ fn workspace_layout_math_and_non_destructive_narrow_degradation() {
         first: Box::new(PaneNode::Leaf(view_pane)),
         second: Box::new(PaneNode::Leaf(media_pane)),
     };
-    let zero_chrome = LayoutChrome {
-        divider_thickness: 0.0,
-        ..LayoutChrome::default()
-    };
+    let zero_chrome = LayoutChrome::net();
 
     // Exact §02 / B02 math: W = 1000 -> 350 / 650; W = 840 -> 300 / 540!
     let l1000 = compute_layout(
@@ -2138,13 +2182,18 @@ fn media_stage_navigation_rerandomize_stale_rejection_retry_and_close_drain() {
     // Strict multi-phase idempotent close drain!
     let c1 = store.send(MediaStageIntent::Close);
     assert_eq!(c1.view.close_phase, MediaStageClosePhase::DrainingReads);
-    let drain_id = match &c1.step.effects[0] {
-        Effect::Run {
-            id,
-            work: MediaStageWork::DrainReads { .. },
-        } => *id,
-        other => panic!("expected DrainReads, got {other:?}"),
-    };
+    let drain_id = c1
+        .step
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Run {
+                id,
+                work: MediaStageWork::DrainReads { .. },
+            } => Some(*id),
+            _ => None,
+        })
+        .expect("expected DrainReads effect");
     let c2 = store.send(MediaStageIntent::Close);
     assert!(c2.step.effects.is_empty());
     assert!(c2.step.facts.iter().any(|f| matches!(
@@ -2362,6 +2411,9 @@ fn thumbnails_dedup_priority_empty_cancel_late_lease_and_pressure_budget() {
 fn management_subscription_ops_groups_run_now_and_paid_sync() {
     let mut store = Store::new(SubscriptionOps::new("node-1", "ws-1"));
 
+    let acct_a1 = "01950000-0000-7000-8000-0000000000a1";
+    let acct_b1 = "01950000-0000-7000-8000-0000000000b1";
+
     let lg = store.send(SubscriptionOpsIntent::LoadProviderGroups);
     let lg_tid = match &lg.step.effects[0] {
         Effect::Run { id, .. } => *id,
@@ -2371,14 +2423,14 @@ fn management_subscription_ops_groups_run_now_and_paid_sync() {
         lg_tid,
         SubscriptionOpsReply::ProviderGroupsLoaded {
             groups: vec![
-                sample_provider_group("provider-a", vec![("acct-a1", true)]),
-                sample_provider_group("provider-b", vec![("acct-b1", true)]),
+                sample_provider_group("provider-a", vec![(acct_a1, true)]),
+                sample_provider_group("provider-b", vec![(acct_b1, true)]),
             ],
         },
     );
 
     // Cross-group account leak MUST be rejected by capability-driven validation!
-    let bad_draft = sample_subscription_draft("provider-a", "acct-b1", "creator-1");
+    let bad_draft = sample_subscription_draft("provider-a", acct_b1, "creator-1");
     let bad = store.send(SubscriptionOpsIntent::CreateSubscription {
         command_id: "cmd-bad".into(),
         provider_id: "provider-a".into(),
@@ -2391,7 +2443,7 @@ fn management_subscription_ops_groups_run_now_and_paid_sync() {
     )));
 
     // Valid draft in empty group dispatches EnsureSubscription!
-    let good_draft = sample_subscription_draft("provider-a", "acct-a1", "creator-1");
+    let good_draft = sample_subscription_draft("provider-a", acct_a1, "creator-1");
     let good = store.send(SubscriptionOpsIntent::CreateSubscription {
         command_id: "cmd-good".into(),
         provider_id: "provider-a".into(),
@@ -2469,6 +2521,21 @@ fn management_subscription_ops_groups_run_now_and_paid_sync() {
         } if existing_request_id == "req-1"
     )));
 
+    // Withdrawing while still Pending MUST succeed with `cancel: true` (C02)!
+    let wd_pending = store.send(SubscriptionOpsIntent::WithdrawPendingRunNow {
+        subscription_id: "sub-1".into(),
+        request_id: "req-1".into(),
+        expected_revision: 1,
+    });
+    assert!(wd_pending.step.effects.iter().any(|e| matches!(
+        e,
+        Effect::Run {
+            work: SubscriptionOpsWork::RunSubscriptionNow { cancel: true, .. },
+            ..
+        }
+    )));
+
+    // Once Accepted and linked to a job, WithdrawPendingRunNow MUST be rejected (never cancels a running job)!
     let rn_ok = store.receive(
         rn_tid,
         SubscriptionOpsReply::RunNowReceipt {
@@ -2488,24 +2555,21 @@ fn management_subscription_ops_groups_run_now_and_paid_sync() {
         } if request_id == "req-1" && run_command_id == "job-run-77"
     )));
 
-    // Separate WithdrawPendingRunNow vs ToggleEnabled (disable schedule)!
-    let wd = store.send(SubscriptionOpsIntent::WithdrawPendingRunNow {
+    let wd_accepted = store.send(SubscriptionOpsIntent::WithdrawPendingRunNow {
         subscription_id: "sub-1".into(),
         request_id: "req-1".into(),
         expected_revision: 1,
     });
-    assert!(wd.step.effects.iter().any(|e| matches!(
-        e,
-        Effect::Run {
-            work: SubscriptionOpsWork::RunSubscriptionNow { cancel: true, .. },
-            ..
-        }
+    assert!(wd_accepted.step.effects.is_empty());
+    assert!(wd_accepted.step.facts.iter().any(|f| matches!(
+        f,
+        SubscriptionOpsFact::ValidationRejected { .. }
     )));
 
     // PaidSync safety: incomplete preview FORBIDS pause_missing == true, and expired preview is rejected!
     let pv = store.send(SubscriptionOpsIntent::RequestPaidSyncPreview {
         provider_id: "provider-a".into(),
-        account_id: "acct-a1".into(),
+        account_id: acct_a1.into(),
         route: RouteChoiceValue::Direct,
     });
     let pv_tid = match &pv.step.effects[0] {
@@ -2522,7 +2586,7 @@ fn management_subscription_ops_groups_run_now_and_paid_sync() {
                     node_id: "node-1".into(),
                     workspace_id: "ws-1".into(),
                     provider: "provider-a".into(),
-                    account_id: "acct-a1".into(),
+                    account_id: acct_a1.into(),
                     batch_id: "batch-1".into(),
                     rule_version: 1,
                     created_at_ms: 1000,

@@ -233,6 +233,7 @@ impl Pane {
 /// Binary split tree representing one workspace tab's content layout.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "node", rename_all = "snake_case", deny_unknown_fields)]
+#[allow(clippy::large_enum_variant)]
 pub enum PaneNode {
     Leaf(Pane),
     Split {

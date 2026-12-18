@@ -294,7 +294,7 @@ pub struct Failure {
     pub cause: Error,
 }
 impl Failure {
-    pub(crate) fn record(cause: Error, operation: &'static str) -> Self {
+    pub fn record(cause: Error, operation: &'static str) -> Self {
         Self::record_for(
             cause,
             operation,

@@ -338,6 +338,7 @@ impl ConnectionSession {
         if clear_auth_state {
             self.capabilities = Capabilities::none();
             self.remote_confirmed_watermark = None;
+            self.sync_commits.clear();
             cx.fact(ConnectionFact::AuthorizationRevoked {
                 route_generation: self.route_generation,
             });
