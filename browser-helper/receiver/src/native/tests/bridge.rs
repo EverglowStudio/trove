@@ -1,12 +1,14 @@
 use super::*;
 use crate::native::{
-    BridgeAction, BridgeErrorCode, BridgeJobAction, BridgeJobState, BridgeJobStatus, BridgeNode,
-    BridgeNodeKind, BridgePluginCapability, BridgeReadyAccount, BridgeRequestFrame,
-    BridgeRequestKind, BridgeResponseFrame, BridgeResponseKind, BridgeResult, BridgeStateFrame,
-    BridgeStateSnapshot, BridgeSubscriptionEntry, BridgeTargetPreferences, CatalogDedupResult,
-    ExternalOperationAction, ExternalOperationResult, ExternalOperationState, ExternalQuoteField,
-    ExternalQuoteSummary, InitialWindow, SubscriptionBlockReason, SubscriptionState, TagMatchMode,
-    evaluate_subscription_eligibility, validate_local_date_type_path,
+    BridgeAction, BridgeErrorCode, BridgeEtaKind, BridgeJobAction, BridgeJobState, BridgeJobStatus,
+    BridgeJobTarget, BridgeNode, BridgeNodeKind, BridgeObservationWatermark,
+    BridgePluginCapability, BridgeProgress, BridgeReadyAccount, BridgeRequestFrame,
+    BridgeRequestKind, BridgeResponseFrame, BridgeResponseKind, BridgeResult, BridgeStageMeter,
+    BridgeStateFrame, BridgeStateSnapshot, BridgeSubscriptionEntry, BridgeTargetPreferences,
+    BridgeTotalKind, CatalogDedupResult, ExternalOperationAction, ExternalOperationResult,
+    ExternalOperationState, ExternalQuoteField, ExternalQuoteSummary, InitialWindow,
+    SubscriptionBlockReason, SubscriptionState, TagMatchMode, evaluate_subscription_eligibility,
+    validate_local_date_type_path,
 };
 use tokio::sync::watch;
 
@@ -452,13 +454,18 @@ async fn native_bridge_publishes_multi_node_state_persists_separate_targets_and_
             bytes_done: 450_000,
             bytes_total: Some(1_000_000),
             speed_bps: Some(120_000),
+            eta_seconds: Some(5),
+            eta_kind: Some(BridgeEtaKind::Exact),
             items_done: 1,
             items_total: 2,
             error_code: None,
             can_retry: false,
             can_cancel: true,
+            can_pause: true,
+            can_resume: false,
             local_date_type_path: None,
             updated_at_ms: wire::now().unwrap(),
+            ..Default::default()
         }],
     };
     let (state_tx, mut state_rx) = watch::channel(initial_snapshot);
@@ -639,6 +646,7 @@ async fn native_bridge_publishes_multi_node_state_persists_separate_targets_and_
                                 can_cancel: false,
                                 local_date_type_path: None,
                                 updated_at_ms: wire::now().unwrap(),
+                                ..Default::default()
                             },
                         },
                         _ => BridgeResult::Error {
@@ -863,6 +871,7 @@ async fn bridge_rejects_competing_controller_unknown_nodes_unverified_locate_and
                 can_cancel: false,
                 local_date_type_path: Some(verified_file.to_string_lossy().into_owned()),
                 updated_at_ms: wire::now().unwrap(),
+                ..Default::default()
             },
             BridgeJobStatus {
                 progress: Default::default(),
@@ -883,6 +892,7 @@ async fn bridge_rejects_competing_controller_unknown_nodes_unverified_locate_and
                 can_cancel: false,
                 local_date_type_path: Some(unverified_file.to_string_lossy().into_owned()),
                 updated_at_ms: wire::now().unwrap(),
+                ..Default::default()
             },
         ],
     };
@@ -1925,4 +1935,341 @@ async fn import_query_cannot_fall_through_to_an_unbound_controller() {
     assert_eq!(result["type"], "error");
     assert_eq!(result["code"], "host_unavailable");
     browser.close(Ok(())).await;
+}
+
+/// P5 / D01 two-level native bridge wire contract:
+/// A 3-target running job (total 400 MiB, completed 100 MiB => 25%, 12 MiB/s combined rate,
+/// ~25s ETA with `eta_kind = exact`, plus 3 child target rows covering two parallel active
+/// targets with distinct `stage_instance` values and one queued target) serializes cleanly
+/// with all wire fields intact and crosses the native bridge UDS stream untouched.
+#[tokio::test]
+async fn d01_three_target_job_progress_eta_and_targets_serialize_through_native_bridge() {
+    const MIB: u64 = 1024 * 1024;
+    let now = wire::now().unwrap();
+    let command_id = Uuid::now_v7().to_string();
+
+    let job = BridgeJobStatus {
+        command_id: command_id.clone(),
+        node_id: "nas-remote-1".into(),
+        provider: "trove.site-alpha".into(),
+        title: "Creator D01 Batch".into(),
+        state: BridgeJobState::Running,
+        phase: "source_download".into(),
+        percent: Some(25),
+        bytes_done: 100 * MIB,
+        bytes_total: Some(400 * MIB),
+        speed_bps: Some(12 * MIB),
+        eta_seconds: Some(25),
+        eta_kind: Some(BridgeEtaKind::Exact),
+        items_done: 0,
+        items_total: 3,
+        error_code: None,
+        can_retry: false,
+        can_cancel: true,
+        can_pause: true,
+        can_resume: false,
+        local_date_type_path: None,
+        updated_at_ms: now,
+        progress: BridgeProgress {
+            attempt: Some(1),
+            sequence: Some(14),
+            targets_final: true,
+            estimated: false,
+            source_bytes: Some(100 * MIB),
+            source_total: Some(400 * MIB),
+            source_estimated: false,
+            error_id: None,
+            generation: Some(1),
+            stage_instance: Some(20),
+            observation_id: Some("obs-d01-1".into()),
+            watermark: Some(BridgeObservationWatermark {
+                attempt: 1,
+                generation: 1,
+                sequence: 14,
+                stage_instance: 20,
+                observation_id: "obs-d01-1".into(),
+            }),
+            total_kind: Some(BridgeTotalKind::Exact),
+            exact_percent: Some(25.0),
+            display_percent: Some(25),
+            rate_per_sec: Some(12.0 * MIB as f64),
+            eta_seconds: Some(25),
+            eta_kind: Some(BridgeEtaKind::Exact),
+            eta_basis: Some("source_download:bytes".into()),
+            waiting_reason: Some("none".into()),
+            bytes_retried: 4 * MIB,
+            observation_stale: false,
+            targets_known: Some(3),
+            targets_done: Some(0),
+            last_sample_at_ms: Some(now),
+            stage_meters: vec![BridgeStageMeter {
+                phase: "source_download".into(),
+                unit: "bytes".into(),
+                stage_instance: 20,
+                completed: 100 * MIB,
+                total: Some(400 * MIB),
+                total_kind: BridgeTotalKind::Exact,
+                percent: Some(25.0),
+                rate_per_sec: Some(12.0 * MIB as f64),
+                eta_seconds: Some(25),
+                eta_kind: Some(BridgeEtaKind::Exact),
+                eta_basis: "source_download:bytes".into(),
+                waiting_reason: Some("none".into()),
+                bytes_retried: 4 * MIB,
+            }],
+        },
+        targets: vec![
+            BridgeJobTarget {
+                target_key: "target-1".into(),
+                name: "episode-01.mp4".into(),
+                media_kind: "video".into(),
+                directory: false,
+                phase: "source_download".into(),
+                stage_instance: 10,
+                unit: "bytes".into(),
+                completed: 60 * MIB,
+                total: Some(150 * MIB),
+                total_kind: BridgeTotalKind::Exact,
+                percent: Some(40.0),
+                rate_per_sec: Some(8.0 * MIB as f64),
+                eta_seconds: Some(12),
+                eta_kind: Some(BridgeEtaKind::Exact),
+                eta_basis: Some("source_download:bytes".into()),
+                status: BridgeJobState::Running,
+                waiting_reason: Some("none".into()),
+                bytes_retried: 0,
+                sealed: false,
+                projected: false,
+                excluded: false,
+                observation_stale: false,
+                failure_label: None,
+                watermark: Some(BridgeObservationWatermark {
+                    attempt: 1,
+                    generation: 1,
+                    sequence: 14,
+                    stage_instance: 10,
+                    observation_id: "obs-d01-1".into(),
+                }),
+                stage_meters: vec![BridgeStageMeter {
+                    phase: "source_download".into(),
+                    unit: "bytes".into(),
+                    stage_instance: 10,
+                    completed: 60 * MIB,
+                    total: Some(150 * MIB),
+                    total_kind: BridgeTotalKind::Exact,
+                    percent: Some(40.0),
+                    rate_per_sec: Some(8.0 * MIB as f64),
+                    eta_seconds: Some(12),
+                    eta_kind: Some(BridgeEtaKind::Exact),
+                    eta_basis: "source_download:bytes".into(),
+                    waiting_reason: Some("none".into()),
+                    bytes_retried: 0,
+                }],
+            },
+            BridgeJobTarget {
+                target_key: "target-2".into(),
+                name: "episode-02.mp4".into(),
+                media_kind: "video".into(),
+                directory: false,
+                phase: "source_download".into(),
+                stage_instance: 20,
+                unit: "bytes".into(),
+                completed: 40 * MIB,
+                total: Some(150 * MIB),
+                total_kind: BridgeTotalKind::Exact,
+                percent: Some(26.67),
+                rate_per_sec: Some(4.0 * MIB as f64),
+                eta_seconds: Some(28),
+                eta_kind: Some(BridgeEtaKind::Exact),
+                eta_basis: Some("source_download:bytes".into()),
+                status: BridgeJobState::Running,
+                waiting_reason: Some("none".into()),
+                bytes_retried: 4 * MIB,
+                sealed: false,
+                projected: false,
+                excluded: false,
+                observation_stale: false,
+                failure_label: None,
+                watermark: Some(BridgeObservationWatermark {
+                    attempt: 1,
+                    generation: 1,
+                    sequence: 14,
+                    stage_instance: 20,
+                    observation_id: "obs-d01-1".into(),
+                }),
+                stage_meters: Vec::new(),
+            },
+            BridgeJobTarget {
+                target_key: "target-3".into(),
+                name: "episode-03.mp4".into(),
+                media_kind: "video".into(),
+                directory: false,
+                phase: "queued".into(),
+                stage_instance: 0,
+                unit: "bytes".into(),
+                completed: 0,
+                total: Some(100 * MIB),
+                total_kind: BridgeTotalKind::Exact,
+                percent: Some(0.0),
+                rate_per_sec: None,
+                eta_seconds: None,
+                eta_kind: Some(BridgeEtaKind::Queued),
+                eta_basis: Some("queued".into()),
+                status: BridgeJobState::Pending,
+                waiting_reason: Some("queued".into()),
+                bytes_retried: 0,
+                sealed: false,
+                projected: false,
+                excluded: false,
+                observation_stale: false,
+                failure_label: None,
+                watermark: None,
+                stage_meters: Vec::new(),
+            },
+        ],
+        has_more_targets: false,
+        next_target_cursor: None,
+    };
+
+    let snapshot = BridgeStateSnapshot {
+        host_connected: true,
+        nodes: vec![local_node(), remote_node(true, true, 1)],
+        preferences: BridgeTargetPreferences::default(),
+        jobs: vec![job.clone()],
+    };
+    snapshot.validate().expect("valid 3-target D01 snapshot");
+
+    // Verify exact JSON wire shape matches Chrome extension `panel-bridge.js` expectations.
+    let wire_json = serde_json::to_value(&job).unwrap();
+    assert_eq!(wire_json["percent"], 25);
+    assert_eq!(wire_json["speed_bps"], 12 * MIB);
+    assert_eq!(wire_json["eta_seconds"], 25);
+    assert_eq!(wire_json["eta_kind"], "exact");
+    assert_eq!(wire_json["can_pause"], true);
+    assert_eq!(wire_json["can_resume"], false);
+    assert_eq!(wire_json["progress"]["exact_percent"], 25.0);
+    assert_eq!(wire_json["progress"]["eta_seconds"], 25);
+    assert_eq!(wire_json["progress"]["eta_kind"], "exact");
+    assert_eq!(wire_json["progress"]["bytes_retried"], 4 * MIB);
+    let targets = wire_json["targets"].as_array().expect("targets array");
+    assert_eq!(targets.len(), 3);
+    assert_eq!(targets[0]["target_key"], "target-1");
+    assert_eq!(targets[0]["name"], "episode-01.mp4");
+    assert_eq!(targets[0]["phase"], "source_download");
+    assert_eq!(targets[0]["stage_instance"], 10);
+    assert_eq!(targets[0]["unit"], "bytes");
+    assert_eq!(targets[0]["completed"], 60 * MIB);
+    assert_eq!(targets[0]["total"], 150 * MIB);
+    assert_eq!(targets[0]["rate_per_sec"], 8.0 * MIB as f64);
+    assert_eq!(targets[0]["eta_seconds"], 12);
+    assert_eq!(targets[0]["eta_kind"], "exact");
+    assert_eq!(targets[0]["status"], "running");
+    assert_eq!(targets[0]["bytes_retried"], 0);
+    assert_eq!(targets[1]["stage_instance"], 20);
+    assert_eq!(targets[1]["bytes_retried"], 4 * MIB);
+    assert_eq!(targets[2]["status"], "pending");
+    assert_eq!(targets[2]["eta_kind"], "queued");
+    assert!(targets[2].get("eta_seconds").is_none());
+
+    // Reject duplicate target keys, non-finite rates, and out-of-range percentages.
+    let mut dup_targets = snapshot.clone();
+    dup_targets.jobs[0].targets[1].target_key = "target-1".into();
+    assert!(dup_targets.validate().is_err());
+    let mut bad_rate = snapshot.clone();
+    bad_rate.jobs[0].targets[0].rate_per_sec = Some(-1.0);
+    assert!(bad_rate.validate().is_err());
+    let mut bad_pct = snapshot.clone();
+    bad_pct.jobs[0].progress.exact_percent = Some(101.0);
+    assert!(bad_pct.validate().is_err());
+
+    // Verify Pause & Resume job actions validate cleanly on the wire.
+    for action in [BridgeJobAction::Pause, BridgeJobAction::Resume] {
+        let req = BridgeRequestFrame {
+            version: 1,
+            kind: BridgeRequestKind::BridgeRequest,
+            request_id: Uuid::now_v7().to_string(),
+            action: BridgeAction::JobAction {
+                node_id: "nas-remote-1".into(),
+                command_id: command_id.clone(),
+                job_action: action,
+            },
+        };
+        let encoded = serde_json::to_vec(&req).unwrap();
+        let decoded: BridgeRequestFrame = serde_json::from_slice(&encoded).unwrap();
+        decoded.validate(now).unwrap();
+    }
+
+    // End-to-end live native bridge UDS push: host publishes 3-target snapshot, browser receives
+    // complete BridgeStateFrame with all 3 targets + ETA + eta_kind preserved byte-for-byte.
+    let dir = Directory::new();
+    let config = dir.config();
+    let browser_id = Uuid::now_v7().to_string();
+    let (mut browser_read, host_write) = tokio::io::duplex(64 * 1024);
+    let (host_read, mut browser_write) = tokio::io::duplex(64 * 1024);
+    let host_config = config.clone();
+    let host_task = tokio::spawn(async move { run_host(host_config, host_read, host_write).await });
+
+    framing::write(
+        &mut browser_write,
+        &Hello {
+            version: 1,
+            kind: HelloKind::Hello,
+            browser_id: browser_id.clone(),
+        },
+        MAX_CONTROL_BYTES,
+    )
+    .await
+    .unwrap();
+    let _initial_status: Value = framing::read(&mut browser_read, MAX_CONTROL_BYTES)
+        .await
+        .unwrap()
+        .unwrap();
+    let socket = dir.0.join(format!("{browser_id}.sock"));
+    tokio::time::timeout(WAIT, async {
+        while !socket.exists() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let (state_tx, mut state_rx) = watch::channel(snapshot.clone());
+    let state_stop = CancellationToken::new();
+    let state_client = Client::new(config).unwrap();
+    let state_bid = browser_id.clone();
+    let state_stop_task = state_stop.clone();
+    let publisher = tokio::spawn(async move {
+        state_client
+            .publish_bridge_state(&state_bid, &mut state_rx, &state_stop_task)
+            .await
+    });
+
+    let pushed: BridgeStateFrame = framing::read(&mut browser_read, MAX_CONTROL_BYTES)
+        .await
+        .unwrap()
+        .expect("bridge_state frame pushed to browser");
+    assert_eq!(pushed.state.jobs.len(), 1);
+    let pushed_job = &pushed.state.jobs[0];
+    assert_eq!(pushed_job.command_id, command_id);
+    assert_eq!(pushed_job.percent, Some(25));
+    assert_eq!(pushed_job.speed_bps, Some(12 * MIB));
+    assert_eq!(pushed_job.eta_seconds, Some(25));
+    assert_eq!(pushed_job.eta_kind, Some(BridgeEtaKind::Exact));
+    assert!(pushed_job.can_pause);
+    assert!(!pushed_job.can_resume);
+    assert_eq!(pushed_job.targets.len(), 3);
+    assert_eq!(pushed_job.targets[0].target_key, "target-1");
+    assert_eq!(pushed_job.targets[0].stage_instance, 10);
+    assert_eq!(pushed_job.targets[1].target_key, "target-2");
+    assert_eq!(pushed_job.targets[1].stage_instance, 20);
+    assert_eq!(pushed_job.targets[1].bytes_retried, 4 * MIB);
+    assert_eq!(pushed_job.targets[2].target_key, "target-3");
+    assert_eq!(pushed_job.targets[2].eta_kind, Some(BridgeEtaKind::Queued));
+
+    drop(state_tx);
+    state_stop.cancel();
+    let _ = tokio::time::timeout(WAIT, publisher).await;
+    drop(browser_write);
+    drop(browser_read);
+    let _ = tokio::time::timeout(WAIT, host_task).await;
 }

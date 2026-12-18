@@ -3376,6 +3376,160 @@ impl ManagementStore {
         self.inventory_wake.notify_one();
         Ok(())
     }
+
+    pub(crate) async fn subscription_run_by_command(
+        &self,
+        command_id: &str,
+    ) -> Result<Option<runs::Model>> {
+        Ok(runs::Entity::find_by_id(command_id.to_owned())
+            .one(&self.connection)
+            .await?)
+    }
+
+    pub(crate) async fn is_active_subscription_run(
+        &self,
+        subscription_item_id: &str,
+        command_id: &str,
+    ) -> Result<bool> {
+        let Some(state) = states::Entity::find_by_id(subscription_item_id.to_owned())
+            .one(&self.connection)
+            .await?
+        else {
+            return Ok(false);
+        };
+        if state.active_command_id.as_deref() != Some(command_id) {
+            return Ok(false);
+        }
+        let Some(run) = runs::Entity::find_by_id(command_id.to_owned())
+            .one(&self.connection)
+            .await?
+        else {
+            return Ok(false);
+        };
+        Ok(run.finished_at_ms.is_none())
+    }
+
+    /// Atomically resume a paused subscription run by its original `command_id`.
+    /// Returns `Ok(true)` when the subscription scheduler should be woken to claim/continue it,
+    /// `Ok(false)` when it is already actively running.
+    pub(crate) async fn resume_paused_subscription_run(
+        &self,
+        key: &weft_ingest::JobKey,
+        subscription_item_id: &str,
+        now: i64,
+    ) -> Result<bool> {
+        let command_id = key.command_id.as_str();
+        let failed_precondition = |msg: &'static str| {
+            Error::Catalog(std::sync::Arc::new(
+                weft_core::ConnectError::failed_precondition(msg),
+            ))
+        };
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            let current = runs::Entity::find_by_id(command_id.to_owned())
+                .one(&tx)
+                .await?
+                .ok_or(Error::NotFound)?;
+            if current.subscription_item_id != subscription_item_id {
+                return Err(Error::NotFound);
+            }
+            if current.dry_request.is_some() {
+                return Err(failed_precondition(
+                    "dry-run subscription preview cannot be resumed",
+                ));
+            }
+            let state = states::Entity::find_by_id(subscription_item_id.to_owned())
+                .one(&tx)
+                .await?
+                .ok_or(Error::Schema)?;
+            let record = JobStore::query_connection(&tx, key).await?;
+            match record {
+                weft_ingest::jobs::JobRecord::Compacting(_)
+                | weft_ingest::jobs::JobRecord::Compacted(_) => {
+                    return Err(failed_precondition("completed job cannot be resumed"));
+                }
+                weft_ingest::jobs::JobRecord::Full(snapshot) => match snapshot.state {
+                    JobState::Completed | JobState::Cancelled | JobState::Failed => {
+                        return Err(failed_precondition("terminal job cannot be resumed"));
+                    }
+                    JobState::Running => {
+                        if state.active_command_id.as_deref() == Some(command_id) {
+                            return Ok(false);
+                        }
+                        return Err(Error::Conflict);
+                    }
+                    JobState::Pending => {
+                        if state.active_command_id.as_deref() == Some(command_id)
+                            && current.finished_at_ms.is_none()
+                        {
+                            return Ok(true);
+                        }
+                        return Err(failed_precondition("job is not paused"));
+                    }
+                    JobState::Paused => {
+                        if !snapshot.paused_by_user
+                            && state.active_command_id.as_deref() == Some(command_id)
+                            && current.finished_at_ms.is_none()
+                        {
+                            return Ok(true);
+                        }
+                    }
+                },
+            }
+
+            if state.paused_reason.is_some() {
+                return Err(failed_precondition(
+                    "subscription is paused pending credential update",
+                ));
+            }
+            if state
+                .active_command_id
+                .as_deref()
+                .is_some_and(|active| active != command_id)
+            {
+                return Err(Error::Conflict);
+            }
+            if current.window_id.is_none() && state.checkpoint_bytes != current.committed_checkpoint
+            {
+                return Err(failed_precondition(
+                    "subscription checkpoint advanced past paused run",
+                ));
+            }
+            if let Some(window_id) = &current.window_id {
+                let queue = windows(&state)?;
+                let Some(window) = queue.iter().find(|w| &w.window_id == window_id) else {
+                    return Err(failed_precondition(
+                        "backfill window for paused run no longer exists",
+                    ));
+                };
+                if window.completed {
+                    return Err(failed_precondition(
+                        "backfill window for paused run already completed",
+                    ));
+                }
+            }
+
+            JobStore::retain_details_in_transaction(&tx, key).await?;
+            JobStore::resume_by_user_in_transaction(&tx, key).await?;
+
+            let mut runtime = state.into_active_model();
+            runtime.active_command_id = Set(Some(command_id.to_owned()));
+            runtime.next_check_at_ms = Set(Some(now));
+            runtime.update(&tx).await?;
+
+            let mut history = current.into_active_model();
+            history.state = Set("running".into());
+            history.finished_at_ms = Set(None);
+            history.compact_pending = Set(false);
+            history.error = Set(None);
+            history.diagnostic_label = Set(None);
+            history.update(&tx).await?;
+            Ok(true)
+        }
+        .await;
+        finish(tx, result).await
+    }
 }
 
 mod history_settlement;

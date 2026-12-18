@@ -559,8 +559,12 @@ pub(super) async fn prepare_publication<'a>(
     let mut desired: BTreeMap<String, DesiredTarget> = BTreeMap::new();
     // Track targets still present in the UNFILTERED complete upstream inventory so Mirror
     // distinguishes rule filter exclusion (`include_targets` / `exclude_targets` / `paid_only`)
-    // from genuine upstream removal.
+    // from genuine upstream removal. Any indeterminate membership row (`state == Unknown` or
+    // `paid_only && paid.is_none()`) makes the snapshot incomplete for mirror removal/pause and
+    // explicitly protects matching local subscriptions.
     let mut upstream_present_targets: BTreeSet<String> = BTreeSet::new();
+    let mut indeterminate_targets: BTreeSet<String> = BTreeSet::new();
+    let mut has_indeterminate = false;
     for observation in observed {
         let target = observation.target();
         let target_hash = p::digest(&(
@@ -570,13 +574,24 @@ pub(super) async fn prepare_publication<'a>(
             target,
         ))?
         .to_hex();
+        let is_indeterminate = match observation {
+            p::InventoryObservation::Follow { .. } => false,
+            p::InventoryObservation::Membership { membership } => {
+                membership.state == p::MembershipState::Unknown
+                    || (rule.paid_only && membership.paid.is_none())
+            }
+        };
+        if is_indeterminate {
+            has_indeterminate = true;
+            indeterminate_targets.insert(target_hash.clone());
+        }
         let still_active_upstream = match observation {
             p::InventoryObservation::Follow { .. } => true,
             p::InventoryObservation::Membership { membership } => {
                 membership.state != p::MembershipState::Ended
             }
         };
-        if still_active_upstream {
+        if still_active_upstream || is_indeterminate {
             upstream_present_targets.insert(target_hash.clone());
         }
         if rule.selects(&target.key)
@@ -605,7 +620,8 @@ pub(super) async fn prepare_publication<'a>(
     if previous.len() > MAX_INVENTORY_ROWS {
         return Err(Error::Capacity);
     }
-    let mirror = batch.complete && rule.mode == ReconciliationMode::Mirror;
+    let mirror =
+        batch.complete && !has_indeterminate && rule.mode == ReconciliationMode::Mirror;
     let mut pause_candidates = Vec::new();
     for row in previous {
         if let Some(existing) = desired.remove(&row.target) {
@@ -636,7 +652,10 @@ pub(super) async fn prepare_publication<'a>(
                     records::upsert_inventory_association_meta_in(tx, &meta).await?;
                 }
             }
-        } else if mirror && rule.workspace_id == row.workspace_id {
+        } else if mirror
+            && rule.workspace_id == row.workspace_id
+            && !indeterminate_targets.contains(&row.target)
+        {
             let prior_meta = records::read_inventory_association_meta_in(
                 tx,
                 &row.workspace_id,

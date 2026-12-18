@@ -1791,6 +1791,28 @@ impl Management {
                 duration_ms=wait_started.elapsed().as_millis() as u64, "subscription settlement gate wait");
         }
         let current = current_subscription(library, id).await?;
+        if outcome.state == "paused"
+            && run.dry_request.is_none()
+            && let Ok(JobRecord::Full(latest)) = self
+                .ingest
+                .jobs()
+                .query(&store::job_key(&run.command_id)?)
+                .await
+            && !latest.paused_by_user
+        {
+            drop(_gate);
+            self.admission
+                .lock()
+                .expect("management admission")
+                .executions
+                .remove(&run.command_id);
+            if let Some(mut guard) = account_guard {
+                guard.suppress_wake();
+                guard.release();
+            }
+            self.wake_subscription_scheduler();
+            return Ok(CheckOutcome::Pending);
+        }
         let stage = match outcome.state {
             "failed" => TaskPhase::Failed,
             "cancelled" => TaskPhase::Cancelled,

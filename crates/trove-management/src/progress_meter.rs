@@ -483,7 +483,9 @@ impl TargetStageState {
             let fresh_high = completed.saturating_sub(self.high_water);
             self.high_water = self.high_water.max(completed);
             self.last_observed = completed;
-            self.stage_instance = stage_instance;
+            if stage_instance != 0 {
+                self.stage_instance = stage_instance;
+            }
             self.waiting = ProgressWaitingReason::Reused;
             self.window.reset_baseline(now, self.high_water);
             self.initialized = true;
@@ -493,7 +495,9 @@ impl TargetStageState {
         }
 
         if waiting == ProgressWaitingReason::Queued {
-            self.stage_instance = stage_instance;
+            if stage_instance != 0 {
+                self.stage_instance = stage_instance;
+            }
             if !self.initialized {
                 self.high_water = completed;
                 self.last_observed = completed;
@@ -506,7 +510,9 @@ impl TargetStageState {
         // First active observation establishes the baseline (no speed spike from resumed bytes).
         if !self.initialized {
             self.initialized = true;
-            self.stage_instance = stage_instance;
+            if stage_instance != 0 {
+                self.stage_instance = stage_instance;
+            }
             self.high_water = completed;
             self.last_observed = completed;
             self.window.reset_baseline(now, self.high_water);
@@ -515,7 +521,9 @@ impl TargetStageState {
 
         // If previously queued (empty window), establish fresh active baseline on first active frame.
         if self.window.samples.is_empty() {
-            self.stage_instance = stage_instance;
+            if stage_instance != 0 {
+                self.stage_instance = stage_instance;
+            }
             if completed < self.last_observed {
                 self.last_observed = completed;
                 self.window.reset_baseline(now, self.high_water);
@@ -532,10 +540,14 @@ impl TargetStageState {
         }
 
         // Stage instance reset/retry establishes a fresh rate baseline while preserving high-water.
+        // Non-focused target frames may omit a stage_instance (0); preserve this stage's known
+        // instance rather than zeroing it or borrowing another target's instance.
         let instance_changed = stage_instance != 0
             && self.stage_instance != 0
             && stage_instance != self.stage_instance;
-        self.stage_instance = stage_instance;
+        if stage_instance != 0 {
+            self.stage_instance = stage_instance;
+        }
 
         if completed < self.last_observed {
             // Regression (e.g., 40 MiB -> 30 MiB on retry): high-water stays at 40 MiB,
@@ -792,7 +804,10 @@ impl TargetState {
         TargetMeterSnapshot {
             target_key: self.target_key.clone(),
             attempt: self.attempt,
-            stage_instance: self.stage_instance,
+            stage_instance: primary
+                .map(|p| p.stage_instance)
+                .filter(|&n| n != 0)
+                .unwrap_or(self.stage_instance),
             observation_id: self.observation_id.clone(),
             sequence: self.sequence,
             generation: self.generation,
@@ -991,6 +1006,19 @@ impl ProgressMeter {
         self.phase = phase;
     }
 
+    /// Return the last known non-zero stage instance for a specific target and `(phase, unit)`.
+    pub fn target_stage_instance(
+        &self,
+        target_key: &str,
+        phase: TaskPhase,
+        unit: TaskUnit,
+    ) -> u64 {
+        self.targets
+            .get(target_key)
+            .and_then(|target| target.stages.get(&StageKey::new(phase, unit)))
+            .map_or(0, |stage| stage.stage_instance)
+    }
+
     /// Observe one target update, rejecting stale/out-of-order observations strictly.
     /// Returns `true` if accepted, `false` if rejected as stale/duplicate/out-of-order.
     pub fn observe_target(&mut self, obs: TargetObservation) -> bool {
@@ -1042,11 +1070,9 @@ impl ProgressMeter {
                 } else {
                     self.attempt
                 },
-                stage_instance: if obs.meta.stage_instance != 0 {
-                    obs.meta.stage_instance
-                } else {
-                    meta.stage_instance
-                },
+                // Never substitute the frame's focused stage_instance into another target/stage:
+                // each `(target_key, phase, unit)` owns its own stage_instance lifecycle.
+                stage_instance: obs.meta.stage_instance,
                 observation_id: if !obs.meta.observation_id.is_empty() {
                     obs.meta.observation_id.clone()
                 } else {
@@ -1075,7 +1101,9 @@ impl ProgressMeter {
                     && eff_meta.observation_id != target.observation_id);
             target.generation = eff_meta.generation;
             target.attempt = eff_meta.attempt;
-            target.stage_instance = eff_meta.stage_instance;
+            if eff_meta.stage_instance != 0 {
+                target.stage_instance = eff_meta.stage_instance;
+            }
             target.observation_id.clone_from(&eff_meta.observation_id);
             target.sequence = eff_meta.sequence;
             target.active_phase = obs.phase;

@@ -22,6 +22,8 @@ pub const MAX_BRIDGE_NODES: usize = 32;
 pub const MAX_BRIDGE_PLUGINS: usize = 64;
 pub const MAX_BRIDGE_ACCOUNTS: usize = 64;
 pub const MAX_BRIDGE_JOBS: usize = 64;
+pub const MAX_BRIDGE_JOB_TARGETS: usize = 64;
+pub const MAX_BRIDGE_STAGE_METERS: usize = 8;
 pub const MAX_BRIDGE_DEDUP_IDS: usize = 128;
 pub const MAX_SUBSCRIPTION_TAGS: usize = 64;
 pub const MAX_EXTERNAL_INPUT_BYTES: usize = 16 * 1024;
@@ -134,9 +136,10 @@ pub struct BridgeTargetPreferences {
     pub subscription_target_node_id: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum BridgeJobState {
+    #[default]
     Unknown,
     Pending,
     Running,
@@ -144,6 +147,138 @@ pub enum BridgeJobState {
     Failed,
     Cancelled,
     Paused,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BridgeTotalKind {
+    #[default]
+    Unknown,
+    Exact,
+    Estimated,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BridgeEtaKind {
+    Exact,
+    Estimated,
+    Unknown,
+    Estimating,
+    Stalled,
+    Paused,
+    Queued,
+    Backoff,
+    Disconnected,
+    Reused,
+    Done,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BridgeObservationWatermark {
+    #[serde(default)]
+    pub attempt: u64,
+    #[serde(default)]
+    pub generation: u64,
+    #[serde(default)]
+    pub sequence: u64,
+    #[serde(default)]
+    pub stage_instance: u64,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub observation_id: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BridgeStageMeter {
+    pub phase: String,
+    pub unit: String,
+    #[serde(default)]
+    pub stage_instance: u64,
+    #[serde(default)]
+    pub completed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+    #[serde(default)]
+    pub total_kind: BridgeTotalKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_per_sec: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eta_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eta_kind: Option<BridgeEtaKind>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub eta_basis: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_reason: Option<String>,
+    #[serde(default)]
+    pub bytes_retried: u64,
+}
+
+fn default_media_kind() -> String {
+    "other".to_owned()
+}
+
+fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BridgeJobTarget {
+    pub target_key: String,
+    pub name: String,
+    #[serde(default = "default_media_kind")]
+    pub media_kind: String,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub directory: bool,
+    pub phase: String,
+    #[serde(default)]
+    pub stage_instance: u64,
+    pub unit: String,
+    #[serde(default)]
+    pub completed: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total: Option<u64>,
+    #[serde(default)]
+    pub total_kind: BridgeTotalKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_per_sec: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eta_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eta_kind: Option<BridgeEtaKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eta_basis: Option<String>,
+    #[serde(default)]
+    pub status: BridgeJobState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_reason: Option<String>,
+    #[serde(default)]
+    pub bytes_retried: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub sealed: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub projected: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub excluded: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub observation_stale: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub failure_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watermark: Option<BridgeObservationWatermark>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stage_meters: Vec<BridgeStageMeter>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,7 +315,7 @@ pub struct CaptureCommand {
     pub error_id: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BridgeProgress {
     pub attempt: Option<u64>,
@@ -191,9 +326,45 @@ pub struct BridgeProgress {
     pub source_total: Option<u64>,
     pub source_estimated: bool,
     pub error_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generation: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stage_instance: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub watermark: Option<BridgeObservationWatermark>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub total_kind: Option<BridgeTotalKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_percent: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_per_sec: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eta_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eta_kind: Option<BridgeEtaKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eta_basis: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub waiting_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub bytes_retried: u64,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub observation_stale: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub targets_known: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub targets_done: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_sample_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stage_meters: Vec<BridgeStageMeter>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BridgeJobStatus {
     pub command_id: String,
@@ -210,6 +381,10 @@ pub struct BridgeJobStatus {
     pub bytes_total: Option<u64>,
     #[serde(default)]
     pub speed_bps: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eta_seconds: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub eta_kind: Option<BridgeEtaKind>,
     #[serde(default)]
     pub items_done: u32,
     #[serde(default)]
@@ -220,15 +395,25 @@ pub struct BridgeJobStatus {
     pub can_retry: bool,
     #[serde(default)]
     pub can_cancel: bool,
+    #[serde(default)]
+    pub can_pause: bool,
+    #[serde(default)]
+    pub can_resume: bool,
     /// Optional local `date-type` filesystem path for completed local items.
     #[serde(default)]
     pub local_date_type_path: Option<String>,
     /// When the bridge first observed this revision, not a server write timestamp.
     pub updated_at_ms: u64,
     pub progress: BridgeProgress,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub targets: Vec<BridgeJobTarget>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub has_more_targets: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_target_cursor: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BridgeStateSnapshot {
     #[serde(default)]
@@ -241,7 +426,7 @@ pub struct BridgeStateSnapshot {
     pub jobs: Vec<BridgeJobStatus>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BridgeStateFrame {
     pub version: u32,
@@ -266,6 +451,8 @@ pub enum BridgeStateKind {
 pub enum BridgeJobAction {
     Cancel,
     Retry,
+    Pause,
+    Resume,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -678,7 +865,7 @@ pub enum BridgeRequestKind {
     BridgeRequest,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum BridgeResult {
     CaptureMetricsConsent {
@@ -749,7 +936,7 @@ pub enum BridgeResult {
     },
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct BridgeResponseFrame {
     pub version: u32,
@@ -992,17 +1179,7 @@ impl BridgeStateSnapshot {
         }
         self.preferences.validate()?;
         for job in &self.jobs {
-            validate_id(&job.command_id)?;
-            validate_id(&job.node_id)?;
-            validate_provider(&job.provider)?;
-            text(&job.title, 512).map_err(|_| Error::InvalidRequest)?;
-            text(&job.phase, 128).map_err(|_| Error::InvalidRequest)?;
-            if job.percent.is_some_and(|p| p > 100) || job.updated_at_ms > wire::JS_MAX {
-                return Err(Error::InvalidRequest);
-            }
-            if let Some(path) = &job.local_date_type_path {
-                validate_local_date_type_path(path)?;
-            }
+            validate_bridge_job(job)?;
         }
         Ok(())
     }
@@ -1683,4 +1860,159 @@ fn validate_external_operation_action(action: &ExternalOperationAction) -> Resul
             validate_optional_route_mode(route_mode.as_deref())
         }
     }
+}
+
+fn validate_percent_f64(value: Option<f64>) -> Result<(), Error> {
+    if let Some(pct) = value
+        && (!pct.is_finite() || !(0.0..=100.0).contains(&pct))
+    {
+        return Err(Error::InvalidRequest);
+    }
+    Ok(())
+}
+
+fn validate_rate_f64(value: Option<f64>) -> Result<(), Error> {
+    if let Some(rate) = value
+        && (!rate.is_finite() || rate < 0.0)
+    {
+        return Err(Error::InvalidRequest);
+    }
+    Ok(())
+}
+
+fn validate_bridge_watermark(wm: &BridgeObservationWatermark) -> Result<(), Error> {
+    if wm.attempt > wire::JS_MAX
+        || wm.generation > wire::JS_MAX
+        || wm.sequence > wire::JS_MAX
+        || wm.stage_instance > wire::JS_MAX
+    {
+        return Err(Error::InvalidRequest);
+    }
+    if !wm.observation_id.is_empty() {
+        text(&wm.observation_id, 128).map_err(|_| Error::InvalidRequest)?;
+    }
+    Ok(())
+}
+
+fn validate_bridge_stage_meter(meter: &BridgeStageMeter) -> Result<(), Error> {
+    text(&meter.phase, 64).map_err(|_| Error::InvalidRequest)?;
+    text(&meter.unit, 64).map_err(|_| Error::InvalidRequest)?;
+    if meter.stage_instance > wire::JS_MAX
+        || meter.eta_seconds.is_some_and(|v| v > wire::JS_MAX)
+    {
+        return Err(Error::InvalidRequest);
+    }
+    validate_percent_f64(meter.percent)?;
+    validate_rate_f64(meter.rate_per_sec)?;
+    if !meter.eta_basis.is_empty() {
+        text(&meter.eta_basis, 128).map_err(|_| Error::InvalidRequest)?;
+    }
+    if let Some(reason) = &meter.waiting_reason {
+        text(reason, 64).map_err(|_| Error::InvalidRequest)?;
+    }
+    Ok(())
+}
+
+fn validate_bridge_progress(progress: &BridgeProgress) -> Result<(), Error> {
+    if progress.display_percent.is_some_and(|p| p > 100)
+        || progress.eta_seconds.is_some_and(|v| v > wire::JS_MAX)
+        || progress.generation.is_some_and(|v| v > wire::JS_MAX)
+        || progress.stage_instance.is_some_and(|v| v > wire::JS_MAX)
+        || progress.last_sample_at_ms.is_some_and(|v| v > wire::JS_MAX)
+    {
+        return Err(Error::InvalidRequest);
+    }
+    validate_percent_f64(progress.exact_percent)?;
+    validate_rate_f64(progress.rate_per_sec)?;
+    if let Some(obs_id) = &progress.observation_id
+        && !obs_id.is_empty()
+    {
+        text(obs_id, 128).map_err(|_| Error::InvalidRequest)?;
+    }
+    if let Some(wm) = &progress.watermark {
+        validate_bridge_watermark(wm)?;
+    }
+    if let Some(basis) = &progress.eta_basis
+        && !basis.is_empty()
+    {
+        text(basis, 128).map_err(|_| Error::InvalidRequest)?;
+    }
+    if let Some(reason) = &progress.waiting_reason {
+        text(reason, 64).map_err(|_| Error::InvalidRequest)?;
+    }
+    if progress.stage_meters.len() > MAX_BRIDGE_STAGE_METERS {
+        return Err(Error::ResourceExhausted);
+    }
+    for meter in &progress.stage_meters {
+        validate_bridge_stage_meter(meter)?;
+    }
+    Ok(())
+}
+
+fn validate_bridge_target(target: &BridgeJobTarget) -> Result<(), Error> {
+    text(&target.target_key, 512).map_err(|_| Error::InvalidRequest)?;
+    text(&target.name, 512).map_err(|_| Error::InvalidRequest)?;
+    text(&target.media_kind, 64).map_err(|_| Error::InvalidRequest)?;
+    text(&target.phase, 64).map_err(|_| Error::InvalidRequest)?;
+    text(&target.unit, 64).map_err(|_| Error::InvalidRequest)?;
+    if target.stage_instance > wire::JS_MAX
+        || target.eta_seconds.is_some_and(|v| v > wire::JS_MAX)
+    {
+        return Err(Error::InvalidRequest);
+    }
+    validate_percent_f64(target.percent)?;
+    validate_rate_f64(target.rate_per_sec)?;
+    if let Some(basis) = &target.eta_basis
+        && !basis.is_empty()
+    {
+        text(basis, 128).map_err(|_| Error::InvalidRequest)?;
+    }
+    if let Some(reason) = &target.waiting_reason {
+        text(reason, 64).map_err(|_| Error::InvalidRequest)?;
+    }
+    if let Some(label) = &target.failure_label {
+        text(label, 256).map_err(|_| Error::InvalidRequest)?;
+    }
+    if let Some(wm) = &target.watermark {
+        validate_bridge_watermark(wm)?;
+    }
+    if target.stage_meters.len() > MAX_BRIDGE_STAGE_METERS {
+        return Err(Error::ResourceExhausted);
+    }
+    for meter in &target.stage_meters {
+        validate_bridge_stage_meter(meter)?;
+    }
+    Ok(())
+}
+
+fn validate_bridge_job(job: &BridgeJobStatus) -> Result<(), Error> {
+    validate_id(&job.command_id)?;
+    validate_id(&job.node_id)?;
+    validate_provider(&job.provider)?;
+    text(&job.title, 512).map_err(|_| Error::InvalidRequest)?;
+    text(&job.phase, 128).map_err(|_| Error::InvalidRequest)?;
+    if job.percent.is_some_and(|p| p > 100)
+        || job.updated_at_ms > wire::JS_MAX
+        || job.eta_seconds.is_some_and(|v| v > wire::JS_MAX)
+    {
+        return Err(Error::InvalidRequest);
+    }
+    if let Some(path) = &job.local_date_type_path {
+        validate_local_date_type_path(path)?;
+    }
+    if let Some(cursor) = &job.next_target_cursor {
+        text(cursor, 512).map_err(|_| Error::InvalidRequest)?;
+    }
+    validate_bridge_progress(&job.progress)?;
+    if job.targets.len() > MAX_BRIDGE_JOB_TARGETS {
+        return Err(Error::ResourceExhausted);
+    }
+    let mut target_keys = HashSet::with_capacity(job.targets.len());
+    for target in &job.targets {
+        if !target_keys.insert(target.target_key.as_str()) {
+            return Err(Error::InvalidRequest);
+        }
+        validate_bridge_target(target)?;
+    }
+    Ok(())
 }

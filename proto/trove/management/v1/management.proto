@@ -209,6 +209,8 @@ message PaidSubscriptionPreview {
   uint64 may_pause_count = 19;
   uint64 observed_pages = 20;
   uint64 observed_rows = 21;
+  uint64 indeterminate_count = 22;
+  repeated string warnings = 23;
 }
 message ApplyPaidSubscriptionSyncRequest {
   string command_id = 1;
@@ -1444,6 +1446,7 @@ service ManagementService {
   rpc SubmitJob(Submit) returns (Job);
   rpc StartJob(Start) returns (Job);
   rpc PauseJob(JobKey) returns (Job);
+  rpc ResumeJob(JobKey) returns (Job);
   rpc WaitJob(JobKey) returns (Job);
   rpc CancelJob(JobKey) returns (Job);
   rpc GetJob(JobKey) returns (Job);

@@ -573,3 +573,275 @@ async fn observation_status_distinguishes_live_completed_and_inactive_unobserved
         assert!(stream.message().await.is_none());
     }
 }
+
+/// D02/D03 end-to-end projection test:
+/// `feed_meter` and `apply_target_meter_to_active` preserve each target's `(phase, stage_instance, unit)`
+/// when `ProgressSnapshot` alternates focus across concurrent targets with distinct `stage_instance` values
+/// and concurrent writer `received_bytes`.
+#[tokio::test(start_paused = true)]
+async fn parallel_projection_preserves_each_targets_stage_instance_across_focus_alternation() {
+    const MIB: u64 = 1024 * 1024;
+    let job = weft_ingest::JobKey {
+        namespace: "trove".into(),
+        command_id: uuid::Uuid::now_v7().to_string(),
+    };
+    let state = ProgressState::new(&job, "node");
+
+    let make_frame = |seq: u64,
+                      focused_target: &str,
+                      focused_instance: u64,
+                      a_done: u64,
+                      b_done: u64| {
+        let mut snap = ProgressSnapshot::unobserved(job.clone(), "node".into());
+        snap.attempt = Some(1);
+        snap.sequence = seq;
+        snap.durable_state = Some(JobState::Running);
+        snap.outcome = ProgressOutcome::Running;
+        snap.target_key = Some(focused_target.into());
+        snap.targets_known = 2;
+        snap.targets_done = 0;
+        snap.targets_final = true;
+        snap.bytes_done_total = a_done + b_done;
+        snap.bytes_total = Some(300 * MIB);
+        snap.total_kind = ProgressTotalKind::Exact;
+        let focused_completed = if focused_target == "target-a" {
+            a_done
+        } else {
+            b_done
+        };
+        let focused_total = if focused_target == "target-a" {
+            100 * MIB
+        } else {
+            200 * MIB
+        };
+        snap.stage = Some(Progress {
+            phase: ProgressPhase::SourceDownload.into(),
+            unit: ProgressUnit::Bytes.into(),
+            total_kind: ProgressTotalKind::Exact.into(),
+            stage_state: ProgressStageState::Running.into(),
+            completed: focused_completed,
+            total: Some(focused_total),
+            stage_instance: focused_instance,
+            ..Default::default()
+        });
+        snap.active_targets = vec![
+            weft_ingest::ActiveTargetProgress {
+                target_key: "target-a".into(),
+                phase: ProgressPhase::SourceDownload,
+                stage_state: ProgressStageState::Running,
+                unit: ProgressUnit::Bytes,
+                total_kind: ProgressTotalKind::Exact,
+                completed: a_done,
+                total: Some(100 * MIB),
+                received_bytes: a_done / 2,
+                received_total: Some(100 * MIB),
+                duration_ms: seq * 1000,
+            },
+            weft_ingest::ActiveTargetProgress {
+                target_key: "target-b".into(),
+                phase: ProgressPhase::SourceDownload,
+                stage_state: ProgressStageState::Running,
+                unit: ProgressUnit::Bytes,
+                total_kind: ProgressTotalKind::Exact,
+                completed: b_done,
+                total: Some(200 * MIB),
+                received_bytes: b_done / 2,
+                received_total: Some(200 * MIB),
+                duration_ms: seq * 1000,
+            },
+        ];
+        snap
+    };
+
+    let mut a_done = 10 * MIB;
+    let mut b_done = 20 * MIB;
+    for sec in 0u64..=5 {
+        if sec > 0 {
+            tokio::time::advance(Duration::from_secs(1)).await;
+            a_done += 4 * MIB;
+            b_done += 8 * MIB;
+        }
+        let focus_a = sec % 2 == 0;
+        let (focused_key, focused_inst) = if focus_a {
+            ("target-a", 11)
+        } else {
+            ("target-b", 22)
+        };
+        state.ingest(make_frame(sec + 1, focused_key, focused_inst, a_done, b_done));
+
+        if sec >= 2 {
+            let value = state.consumer().latest();
+            let active_a = value
+                .active_targets
+                .iter()
+                .find(|t| t.target_key == "target-a")
+                .expect("target-a");
+            let active_b = value
+                .active_targets
+                .iter()
+                .find(|t| t.target_key == "target-b")
+                .expect("target-b");
+            assert_eq!(active_a.stage_instance, 11, "sec={sec}: target-a wire stage_instance");
+            assert_eq!(active_a.stage.stage_instance, 11, "sec={sec}: target-a stage.stage_instance");
+            assert_eq!(active_b.stage_instance, 22, "sec={sec}: target-b wire stage_instance");
+            assert_eq!(active_b.stage.stage_instance, 22, "sec={sec}: target-b stage.stage_instance");
+
+            let a_download = active_a
+                .stage_meters
+                .iter()
+                .find(|s| s.phase == TaskPhase::SourceDownload && s.unit == TaskUnit::Bytes)
+                .expect("target-a source_download meter");
+            let b_download = active_b
+                .stage_meters
+                .iter()
+                .find(|s| s.phase == TaskPhase::SourceDownload && s.unit == TaskUnit::Bytes)
+                .expect("target-b source_download meter");
+            assert_eq!(a_download.stage_instance, 11);
+            assert_eq!(b_download.stage_instance, 22);
+            assert!(
+                (a_download.rate_per_sec.expect("target-a rate") - 4.0 * MIB as f64).abs() <= 1e-3,
+                "sec={sec}: target-a rate must stay steady across focus alternation"
+            );
+            assert!(
+                (b_download.rate_per_sec.expect("target-b rate") - 8.0 * MIB as f64).abs() <= 1e-3,
+                "sec={sec}: target-b rate must stay steady across focus alternation"
+            );
+            // Concurrent writer Transfer stage must stay isolated from SourceDownload's stage_instance.
+            let a_transfer = active_a
+                .stage_meters
+                .iter()
+                .find(|s| s.phase == TaskPhase::Transfer && s.unit == TaskUnit::Bytes)
+                .expect("target-a transfer meter");
+            assert_eq!(a_transfer.stage_instance, 0);
+            assert!(
+                (a_transfer.rate_per_sec.expect("target-a transfer rate") - 2.0 * MIB as f64).abs()
+                    <= 1e-3
+            );
+            assert_eq!(active_a.bytes_retried, 0);
+            assert_eq!(active_b.bytes_retried, 0);
+        }
+    }
+}
+
+/// D04 live zero-speed stall heartbeat contract:
+/// An active run sitting unchanged at 0 B/s (`WaitingReason::Stalled`) must keep emitting
+/// periodic liveness heartbeat frames at `<= LIVE_HEARTBEAT_INTERVAL` cadence (strictly increasing
+/// `sequence`, advancing `sampled_at_ms`, `observation_status == Live`, `observation_stale == false`)
+/// without fabricating completed bytes or resetting retry/progress counters.
+#[tokio::test(start_paused = true)]
+async fn stalled_zero_speed_live_run_emits_periodic_heartbeats_without_fabricating_bytes() {
+    const MIB: u64 = 1024 * 1024;
+    let job = weft_ingest::JobKey {
+        namespace: "trove".into(),
+        command_id: uuid::Uuid::now_v7().to_string(),
+    };
+    let make_snapshot = |sequence: u64, completed_mib: u64| {
+        let mut snap = ProgressSnapshot::unobserved(job.clone(), "node".into());
+        snap.attempt = Some(1);
+        snap.sequence = sequence;
+        snap.durable_state = Some(JobState::Running);
+        snap.outcome = ProgressOutcome::Running;
+        snap.target_key = Some("file-1".into());
+        snap.targets_known = 1;
+        snap.targets_done = 0;
+        snap.targets_final = true;
+        snap.bytes_done_total = completed_mib * MIB;
+        snap.bytes_retried = 2 * MIB;
+        snap.bytes_total = Some(100 * MIB);
+        snap.total_kind = ProgressTotalKind::Exact;
+        snap.active_targets = vec![weft_ingest::ActiveTargetProgress {
+            target_key: "file-1".into(),
+            phase: ProgressPhase::Transfer,
+            stage_state: ProgressStageState::Running,
+            unit: ProgressUnit::Bytes,
+            total_kind: ProgressTotalKind::Exact,
+            completed: completed_mib * MIB,
+            total: Some(100 * MIB),
+            received_bytes: completed_mib * MIB,
+            received_total: Some(100 * MIB),
+            duration_ms: sequence * 1000,
+        }];
+        snap
+    };
+
+    let (tx, rx) = watch::channel(make_snapshot(1, 10));
+    let progress = ProgressState::new(&job, "node");
+    let mut consumer = progress.consumer();
+    let (finish_work, work_done) = tokio::sync::oneshot::channel::<()>();
+
+    let observer_progress = progress.clone();
+    let driver = tokio::spawn(async move {
+        observer_progress
+            .observe_source(WatchProgressSource(rx), async move {
+                let _ = work_done.await;
+            })
+            .await
+    });
+    tokio::task::yield_now().await;
+
+    // Drain initial frame and advance +10 MiB at t=1s so rate window becomes active.
+    let _ = consumer.message().await.unwrap();
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tx.send(make_snapshot(2, 20)).unwrap();
+    tokio::task::yield_now().await;
+    let mut current = consumer.message().await.unwrap();
+    while current.bytes_done_total < 20 * MIB {
+        current = consumer.message().await.unwrap();
+    }
+
+    // Advance without sending any further ingest updates until the run is solidly in Stalled (0 B/s).
+    for _ in 0..14 {
+        tokio::time::advance(LIVE_HEARTBEAT_INTERVAL).await;
+        tokio::task::yield_now().await;
+        current = consumer.message().await.unwrap();
+        if current.waiting_reason == ProgressWaitingReason::Stalled {
+            break;
+        }
+    }
+    assert_eq!(current.waiting_reason, ProgressWaitingReason::Stalled);
+    assert_eq!(current.rate_per_sec, Some(0.0));
+    assert_eq!(current.eta_seconds, None);
+    assert_eq!(current.bytes_done_total, 20 * MIB);
+    assert_eq!(current.bytes_retried, 2 * MIB);
+    assert_eq!(current.observation_status, ProgressObservationStatus::Live);
+    assert!(!current.observation_stale);
+
+    // Now the meter snapshot is completely unchanged across subsequent ticks (steady 0 B/s stall).
+    // The live server stream MUST keep emitting periodic liveness heartbeats well under 1s so
+    // clients never confuse a healthy zero-speed stall with stream disconnect.
+    let mut prev_seq = current.sequence;
+    let mut prev_sampled_at_ms = current.sampled_at_ms.expect("sampled_at_ms");
+    for tick in 0..4 {
+        tokio::time::advance(LIVE_HEARTBEAT_INTERVAL).await;
+        tokio::task::yield_now().await;
+        let hb = tokio::time::timeout(Duration::from_millis(50), consumer.message())
+            .await
+            .expect("heartbeat must arrive within LIVE_HEARTBEAT_INTERVAL")
+            .expect("live stream must stay open");
+        assert!(
+            hb.sequence > prev_seq,
+            "tick={tick}: heartbeat must advance sequence ({prev_seq} -> {})",
+            hb.sequence
+        );
+        let sampled_at = hb.sampled_at_ms.expect("heartbeat sampled_at_ms");
+        assert!(
+            sampled_at > prev_sampled_at_ms,
+            "tick={tick}: heartbeat must advance sampled_at_ms ({prev_sampled_at_ms} -> {sampled_at})"
+        );
+        assert_eq!(hb.observation_status, ProgressObservationStatus::Live);
+        assert!(!hb.observation_stale);
+        assert_eq!(hb.waiting_reason, ProgressWaitingReason::Stalled);
+        assert_eq!(hb.rate_per_sec, Some(0.0));
+        assert_eq!(hb.eta_seconds, None);
+        // Zero fabricated progress bytes and preserved retry counters.
+        assert_eq!(hb.bytes_done_total, 20 * MIB);
+        assert_eq!(hb.bytes_retried, 2 * MIB);
+        assert_eq!(hb.active_targets.len(), 1);
+        assert_eq!(hb.active_targets[0].stage.completed, 20 * MIB);
+        prev_seq = hb.sequence;
+        prev_sampled_at_ms = sampled_at;
+    }
+
+    let _ = finish_work.send(());
+    driver.await.unwrap();
+}

@@ -1191,3 +1191,212 @@ fn p1_11_retired_observation_ids_generation_binding_and_sequence_gap_baseline_re
     )));
     assert_eq!(meter.snapshot().completed, 90 * MIB);
 }
+
+/// D02/D03:
+/// Parallel targets with distinct `stage_instance` values (including frames where the non-focused
+/// target omits `stage_instance == 0`) remain completely isolated in `(phase, stage_instance, unit)`:
+/// - Alternating focus across targets with different `stage_instance` values produces ZERO spurious
+///   baseline resets on either target's 5-second sliding window.
+/// - Each target retains its own 5-second rate, ETA, `stage_instance`, and `bytes_retried`.
+/// - A real stage retry (`stage_instance` bump + byte regression) on target B resets ONLY target B's
+///   baseline and attributes retry bytes ONLY to target B while target A stays unaffected.
+#[test]
+fn parallel_targets_isolate_stage_instances_rates_etas_and_retry_bytes() {
+    let clock = Arc::new(TestMonotonicClock::new());
+    let mut meter = ProgressMeter::new(clock.clone(), ExecutionPath::NasDownload);
+
+    let frame_meta = |seq: u64, focused_instance: u64| ObservationMeta {
+        attempt: 1,
+        stage_instance: focused_instance,
+        observation_id: "obs-parallel-iso".into(),
+        sequence: seq,
+        generation: 1,
+    };
+
+    // Total sizes: target-a = 100 MiB (running at 4 MiB/s, stage_instance = 10),
+    //              target-b = 200 MiB (running at 8 MiB/s, stage_instance = 20).
+    let mut a_done = 0u64;
+    let mut b_done = 0u64;
+
+    // t = 0..5s: alternate focus every second between target-a (instance 10) and target-b (instance 20),
+    // passing `stage_instance = 0` for whichever target is not focused in that frame.
+    for sec in 0u64..=5 {
+        if sec > 0 {
+            clock.advance_secs(1);
+            a_done += 4 * MIB;
+            b_done += 8 * MIB;
+        }
+        let seq = sec + 1;
+        let focus_a = sec % 2 == 0;
+        let focused_instance = if focus_a { 10 } else { 20 };
+        let a_instance = if focus_a { 10 } else { 0 };
+        let b_instance = if focus_a { 0 } else { 20 };
+
+        assert!(meter.observe_frame(
+            frame_meta(seq, focused_instance),
+            vec![
+                TargetObservation::running(
+                    "target-a",
+                    TaskPhase::SourceDownload,
+                    TaskUnit::Bytes,
+                    a_done,
+                    Some(100 * MIB),
+                    TaskTotalKind::Exact,
+                    frame_meta(seq, a_instance),
+                ),
+                TargetObservation::running(
+                    "target-b",
+                    TaskPhase::SourceDownload,
+                    TaskUnit::Bytes,
+                    b_done,
+                    Some(200 * MIB),
+                    TaskTotalKind::Exact,
+                    frame_meta(seq, b_instance),
+                ),
+            ],
+        ));
+
+        let snap = meter.snapshot();
+        let ta = &snap.targets["target-a"];
+        let tb = &snap.targets["target-b"];
+        if sec >= 1 {
+            // Once 1s has elapsed, BOTH targets must report steady non-None rates on EVERY tick —
+            // never dropping back to Estimating due to the other target's stage_instance!
+            assert_eq!(ta.stage_instance, 10, "sec={sec}: target-a stage_instance");
+            assert_eq!(tb.stage_instance, 20, "sec={sec}: target-b stage_instance");
+            assert_eq!(ta.waiting_reason, ProgressWaitingReason::None, "sec={sec}");
+            assert_eq!(tb.waiting_reason, ProgressWaitingReason::None, "sec={sec}");
+            assert_approx(
+                ta.rate_per_sec,
+                4.0 * MIB as f64,
+                1e-3,
+                "target-a isolated 5s rate",
+            );
+            assert_approx(
+                tb.rate_per_sec,
+                8.0 * MIB as f64,
+                1e-3,
+                "target-b isolated 5s rate",
+            );
+            assert_eq!(ta.bytes_retried, 0);
+            assert_eq!(tb.bytes_retried, 0);
+        }
+    }
+
+    // At t = 5s:
+    // target-a: 20/100 MiB @ 4 MiB/s => ETA = (100 - 20) / 4 = 20s
+    // target-b: 40/200 MiB @ 8 MiB/s => ETA = (200 - 40) / 8 = 20s
+    // Whole job: 60/300 MiB @ 12 MiB/s => ETA = (300 - 60) / 12 = 20s
+    let at_5s = meter.snapshot();
+    assert_eq!(at_5s.targets["target-a"].eta_seconds, Some(20));
+    assert_eq!(at_5s.targets["target-b"].eta_seconds, Some(20));
+    assert_approx(
+        at_5s.rate_per_sec,
+        12.0 * MIB as f64,
+        1e-3,
+        "whole-job combined rate",
+    );
+    assert_eq!(at_5s.eta_seconds, Some(20));
+
+    // t = 6s: target-b retries its stage (`stage_instance` 20 -> 21) and regresses 40 -> 30 MiB,
+    // while target-a continues smoothly (20 -> 24 MiB) with non-focused `stage_instance = 0`.
+    clock.advance_secs(1);
+    a_done += 4 * MIB; // 24 MiB
+    assert!(meter.observe_frame(
+        frame_meta(7, 21),
+        vec![
+            TargetObservation::running(
+                "target-a",
+                TaskPhase::SourceDownload,
+                TaskUnit::Bytes,
+                a_done,
+                Some(100 * MIB),
+                TaskTotalKind::Exact,
+                frame_meta(7, 0),
+            ),
+            TargetObservation::running(
+                "target-b",
+                TaskPhase::SourceDownload,
+                TaskUnit::Bytes,
+                30 * MIB,
+                Some(200 * MIB),
+                TaskTotalKind::Exact,
+                frame_meta(7, 21),
+            ),
+        ],
+    ));
+    let at_6s = meter.snapshot();
+    // target-a must stay completely undisturbed: stage_instance=10, rate=4 MiB/s, ETA=(100-24)/4=19s.
+    assert_eq!(at_6s.targets["target-a"].stage_instance, 10);
+    assert_eq!(
+        at_6s.targets["target-a"].waiting_reason,
+        ProgressWaitingReason::None
+    );
+    assert_approx(
+        at_6s.targets["target-a"].rate_per_sec,
+        4.0 * MIB as f64,
+        1e-3,
+        "target-a unaffected by target-b retry",
+    );
+    assert_eq!(at_6s.targets["target-a"].eta_seconds, Some(19));
+    assert_eq!(at_6s.targets["target-a"].bytes_retried, 0);
+
+    // target-b resets ONLY its own baseline on stage_instance 20 -> 21 + regression, keeping high-water 40 MiB.
+    assert_eq!(at_6s.targets["target-b"].stage_instance, 21);
+    assert_eq!(at_6s.targets["target-b"].completed, 40 * MIB);
+    assert_eq!(
+        at_6s.targets["target-b"].waiting_reason,
+        ProgressWaitingReason::Estimating
+    );
+    assert_eq!(at_6s.targets["target-b"].rate_per_sec, None);
+
+    // t = 7s: target-b re-downloads 30 -> 40 MiB (+10 MiB retry bytes) + 4 MiB fresh -> 44 MiB;
+    // target-a advances 24 -> 28 MiB with focus back on target-a (stage_instance=10) and target-b omitting it (0).
+    clock.advance_secs(1);
+    a_done += 4 * MIB; // 28 MiB
+    assert!(meter.observe_frame(
+        frame_meta(8, 10),
+        vec![
+            TargetObservation::running(
+                "target-a",
+                TaskPhase::SourceDownload,
+                TaskUnit::Bytes,
+                a_done,
+                Some(100 * MIB),
+                TaskTotalKind::Exact,
+                frame_meta(8, 10),
+            ),
+            TargetObservation::running(
+                "target-b",
+                TaskPhase::SourceDownload,
+                TaskUnit::Bytes,
+                44 * MIB,
+                Some(200 * MIB),
+                TaskTotalKind::Exact,
+                frame_meta(8, 0),
+            ),
+        ],
+    ));
+    let at_7s = meter.snapshot();
+    assert_eq!(at_7s.targets["target-a"].stage_instance, 10);
+    assert_approx(
+        at_7s.targets["target-a"].rate_per_sec,
+        4.0 * MIB as f64,
+        1e-3,
+        "target-a rate remains exact 4 MiB/s",
+    );
+    assert_eq!(at_7s.targets["target-a"].eta_seconds, Some(18));
+    assert_eq!(at_7s.targets["target-a"].bytes_retried, 0);
+
+    assert_eq!(at_7s.targets["target-b"].stage_instance, 21);
+    assert_eq!(at_7s.targets["target-b"].completed, 44 * MIB);
+    assert_eq!(at_7s.targets["target-b"].bytes_retried, 10 * MIB);
+    // Effective throughput on target-b is 4 MiB fresh / 1s = 4 MiB/s; ETA = (200 - 44) / 4 = 39s.
+    assert_approx(
+        at_7s.targets["target-b"].rate_per_sec,
+        4.0 * MIB as f64,
+        1e-3,
+        "target-b effective post-retry rate",
+    );
+    assert_eq!(at_7s.targets["target-b"].eta_seconds, Some(39));
+}

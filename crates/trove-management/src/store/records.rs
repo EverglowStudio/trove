@@ -2656,6 +2656,12 @@ pub(crate) struct PersistedPaidSyncPreview {
     pub complete: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incomplete_reason: Option<String>,
+    #[serde(default)]
+    pub indeterminate_count: u64,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub protected_target_keys: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub items: Vec<PersistedPaidSyncPreviewItem>,
 }
 

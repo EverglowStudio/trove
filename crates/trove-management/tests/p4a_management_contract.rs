@@ -1620,6 +1620,17 @@ async fn e01_server_side_workspace_authorization_and_sql_pagination() {
     );
     assert_eq!(
         scoped_alpha
+            .resume_job(JobKey {
+                command_id: beta_cmd.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code,
+        connectrpc::ErrorCode::NotFound
+    );
+    assert_eq!(
+        scoped_alpha
             .wait_job(JobKey {
                 command_id: beta_cmd.clone(),
                 ..Default::default()
@@ -4043,6 +4054,563 @@ async fn p1_09_paid_sync_concurrent_replay_conflict_and_deterministic_partial_re
     assert_eq!(pause_receipts.iter().filter(|r| !r.duplicate).count(), 1);
     assert_eq!(pause_receipts.iter().filter(|r| r.duplicate).count(), 3);
     assert!(pause_receipts.iter().all(|r| r.paused_count == 1));
+
+    host.shutdown().await;
+}
+
+/// C03:
+/// When an upstream paid-membership snapshot finishes pagination (`batch.complete == true`) but
+/// contains rows with `paid: None` or `MembershipState::Unknown`:
+/// - `preview_paid_subscriptions` marks `complete == false`, sets `indeterminate_count > 0`,
+///   populates `incomplete_reason` and `warnings` explaining why pause-missing is withheld, and
+///   NEVER classifies the matching (or any) local managed subscription as `MayPause`.
+/// - `apply_paid_subscription_sync` rejects `pause_missing: true` with `FailedPrecondition` even
+///   when `expect_complete: false`.
+/// - `apply_paid_subscription_sync` with `pause_missing: false, expect_complete: false` still adds
+///   confirmed paid targets safely while keeping the indeterminate local subscription enabled and
+///   triggering ZERO upstream unsubscribes.
+/// - Account-inventory `Mirror` publication also withholds mirror unlink/auto-pause when any
+///   indeterminate membership row is present.
+#[tokio::test]
+async fn c03_indeterminate_paid_rows_mark_preview_incomplete_and_protect_local_subscriptions() {
+    let mut host = TestHost::open(&["ws-c03"]).await;
+    let paid_state = Arc::new(Mutex::new(SyntheticPluginState::default()));
+    let cancel_calls = host
+        .attach_plugin(PAID_PROVIDER, true, paid_state.clone())
+        .await;
+    let client = host.mount_local_admin().await;
+    let acct = host.create_account(PAID_PROVIDER, "remote-c03").await;
+    let future_exp = 1_900_000_000_000i64;
+
+    // 1) Initial complete paid snapshot creates two managed subscriptions (`c03-keep`, `c03-indet`).
+    {
+        let mut st = paid_state.lock().await;
+        st.inventory_pages.insert(
+            (COLLECTION_MEMBERSHIPS.into(), None),
+            PageResponse::Rows {
+                rows: vec![
+                    paid_membership("c03-keep", "Keep Creator", "gold", true, Some(future_exp)),
+                    paid_membership("c03-indet", "Indet Creator", "gold", true, Some(future_exp)),
+                    paid_membership("c03-unknown", "Unknown Creator", "gold", true, Some(future_exp)),
+                ],
+                next: None,
+            },
+        );
+    }
+    let initial_preview = client
+        .preview_paid_subscriptions(PaidSubscriptionPreviewRequest {
+            workspace_id: "ws-c03".into(),
+            provider: PAID_PROVIDER.into(),
+            account_id: acct.clone(),
+            route: Some(direct_route()).into(),
+            preview_ttl_ms: Some(60_000),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(initial_preview.complete);
+    assert_eq!(initial_preview.indeterminate_count, 0);
+    assert!(initial_preview.warnings.is_empty());
+    assert_eq!(initial_preview.added_count, 3);
+
+    let initial_receipt = client
+        .apply_paid_subscription_sync(ApplyPaidSubscriptionSyncRequest {
+            command_id: id(),
+            preview_id: initial_preview.preview_id,
+            node_id: initial_preview.node_id,
+            workspace_id: "ws-c03".into(),
+            provider: PAID_PROVIDER.into(),
+            account_id: acct.clone(),
+            batch_id: initial_preview.batch_id,
+            rule_version: initial_preview.rule_version,
+            pause_missing: true,
+            expect_complete: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(initial_receipt.created_count, 3);
+
+    // 2) Next snapshot finishes all pages (`next: None`, so batch.complete == true), but:
+    //    - `c03-keep` is confirmed active paid,
+    //    - `c03-indet` has `paid: None` (unknown paid flag),
+    //    - `c03-unknown` has `state: MembershipState::Unknown`,
+    //    - `c03-new` is a newly observed active paid creator.
+    let mut indet_paid_none = paid_membership("c03-indet", "Indet Creator", "gold", true, Some(future_exp));
+    if let p::InventoryObservation::Membership { ref mut membership } = indet_paid_none {
+        membership.paid = None;
+    }
+    let mut indet_state_unknown =
+        paid_membership("c03-unknown", "Unknown Creator", "gold", true, Some(future_exp));
+    if let p::InventoryObservation::Membership { ref mut membership } = indet_state_unknown {
+        membership.state = p::MembershipState::Unknown;
+    }
+    {
+        let mut st = paid_state.lock().await;
+        st.inventory_pages.clear();
+        st.inventory_pages.insert(
+            (COLLECTION_MEMBERSHIPS.into(), None),
+            PageResponse::Rows {
+                rows: vec![
+                    paid_membership("c03-keep", "Keep Creator", "gold", true, Some(future_exp)),
+                    indet_paid_none,
+                    indet_state_unknown,
+                    paid_membership("c03-new", "New Creator", "gold", true, Some(future_exp)),
+                ],
+                next: None,
+            },
+        );
+    }
+
+    let indet_preview = client
+        .preview_paid_subscriptions(PaidSubscriptionPreviewRequest {
+            workspace_id: "ws-c03".into(),
+            provider: PAID_PROVIDER.into(),
+            account_id: acct.clone(),
+            route: Some(direct_route()).into(),
+            preview_ttl_ms: Some(60_000),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+
+    assert!(
+        !indet_preview.complete,
+        "indeterminate membership rows must mark preview incomplete"
+    );
+    assert_eq!(indet_preview.indeterminate_count, 2);
+    assert_eq!(
+        indet_preview.incomplete_reason.as_deref(),
+        Some("indeterminate_membership_rows")
+    );
+    assert!(
+        !indet_preview.warnings.is_empty(),
+        "preview must expose warning explaining why pause_missing is withheld"
+    );
+    assert!(
+        indet_preview
+            .warnings
+            .iter()
+            .any(|w| w.contains("pause_missing withheld") && w.contains("2 indeterminate")),
+        "unexpected warnings: {:?}",
+        indet_preview.warnings
+    );
+    assert_eq!(
+        indet_preview.may_pause_count, 0,
+        "indeterminate rows must protect local subscriptions from MayPause classification"
+    );
+    assert_eq!(indet_preview.existing_count, 1);
+    assert_eq!(indet_preview.added_count, 1);
+
+    // 3) Attempting apply with `pause_missing: true` MUST be rejected with FailedPrecondition,
+    //    even if caller sets `expect_complete: false`.
+    let pause_err = client
+        .apply_paid_subscription_sync(ApplyPaidSubscriptionSyncRequest {
+            command_id: id(),
+            preview_id: indet_preview.preview_id.clone(),
+            node_id: indet_preview.node_id.clone(),
+            workspace_id: "ws-c03".into(),
+            provider: PAID_PROVIDER.into(),
+            account_id: acct.clone(),
+            batch_id: indet_preview.batch_id.clone(),
+            rule_version: indet_preview.rule_version,
+            pause_missing: true,
+            expect_complete: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(pause_err.code, connectrpc::ErrorCode::FailedPrecondition);
+
+    // 4) Applying with `pause_missing: false, expect_complete: false` succeeds cleanly:
+    //    adds confirmed `c03-new`, reuses `c03-keep`, pauses ZERO subscriptions, and never unsubscribes.
+    let safe_apply = client
+        .apply_paid_subscription_sync(ApplyPaidSubscriptionSyncRequest {
+            command_id: id(),
+            preview_id: indet_preview.preview_id,
+            node_id: indet_preview.node_id,
+            workspace_id: "ws-c03".into(),
+            provider: PAID_PROVIDER.into(),
+            account_id: acct.clone(),
+            batch_id: indet_preview.batch_id,
+            rule_version: indet_preview.rule_version,
+            pause_missing: false,
+            expect_complete: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(!safe_apply.complete);
+    assert!(!safe_apply.pause_missing);
+    assert_eq!(safe_apply.created_count, 1);
+    assert_eq!(safe_apply.reused_count, 1);
+    assert_eq!(safe_apply.paused_count, 0);
+
+    // All 4 local subscriptions (including `c03-indet` and `c03-unknown`) remain enabled.
+    let subs = client
+        .list_subscriptions(ListSubscriptionsRequest {
+            workspace_id: "ws-c03".into(),
+            provider: Some(PAID_PROVIDER.into()),
+            limit: 20,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(subs.entries.len(), 4);
+    for entry in &subs.entries {
+        let draft: SubscriptionDraft = serde_json::from_slice(&entry.draft_json).unwrap();
+        assert!(
+            draft.config.enabled,
+            "subscription {} must stay enabled when upstream membership is indeterminate",
+            draft.external_id.value
+        );
+    }
+
+    // 5) Account-inventory Mirror reconciliation must also protect RuleCreated local subscriptions
+    //    when any row in the batch is indeterminate (`paid: None` or `state: Unknown`).
+    let acct_uuid = Uuid::parse_str(&acct).unwrap();
+    host.management
+        .account_inventory(InvCommand {
+            command_id: Uuid::now_v7(),
+            action: InvAction::SetRule {
+                account_id: acct_uuid,
+                collection: COLLECTION_MEMBERSHIPS.into(),
+                expected_revision: 0,
+                rule: Box::new(PublicationRule {
+                    enabled: true,
+                    mode: ReconciliationMode::Mirror,
+                    workspace_id: "ws-c03".into(),
+                    kind: SubscriptionKind::PublicIdentity,
+                    identity_namespace: "creator".into(),
+                    subscription: SubscriptionConfig {
+                        enabled: true,
+                        interval_secs: 3600,
+                        filters: Default::default(),
+                        route_policy: SubscriptionRoute::Inherit,
+                        execution_node_id: host.node_id.clone(),
+                        parent_item_id: None,
+                        account_ref: Some(acct.clone()),
+                        initial_window: None,
+                    },
+                    paid_only: true,
+                    include_targets: BTreeSet::new(),
+                    exclude_targets: BTreeSet::new(),
+                    pull: None,
+                    auto_cancel: None,
+                }),
+            },
+        })
+        .await
+        .unwrap();
+    // First apply a complete paid snapshot with `c03-mirror-owned` so Mirror creates a RuleCreated link.
+    {
+        let mut st = paid_state.lock().await;
+        st.inventory_pages.clear();
+        st.inventory_pages.insert(
+            (COLLECTION_MEMBERSHIPS.into(), None),
+            PageResponse::Rows {
+                rows: vec![
+                    paid_membership("c03-keep", "Keep Creator", "gold", true, Some(future_exp)),
+                    paid_membership("c03-mirror-owned", "Mirror Owned", "gold", true, Some(future_exp)),
+                ],
+                next: None,
+            },
+        );
+    }
+    let batch1_id = Uuid::now_v7();
+    let reply1 = host
+        .management
+        .account_inventory(InvCommand {
+            command_id: batch1_id,
+            action: InvAction::Refresh {
+                account_id: acct_uuid,
+                collection: COLLECTION_MEMBERSHIPS.into(),
+                page_size: 20,
+                route: direct_route(),
+            },
+        })
+        .await
+        .unwrap();
+    let trove_management::account_inventory::Reply::Batch(batch1) = reply1 else {
+        panic!("expected batch receipt");
+    };
+    assert!(batch1.complete);
+    let applied1 = host
+        .management
+        .account_inventory(InvCommand {
+            command_id: Uuid::now_v7(),
+            action: InvAction::Apply {
+                batch_id: batch1_id,
+                base_revision: 0,
+            },
+        })
+        .await
+        .unwrap();
+    let trove_management::account_inventory::Reply::Batch(apply1) = applied1 else {
+        panic!("expected batch apply receipt");
+    };
+
+    // Now send a batch where `c03-mirror-owned` is indeterminate (`paid: None`).
+    let mut mirror_indet = paid_membership(
+        "c03-mirror-owned",
+        "Mirror Owned",
+        "gold",
+        true,
+        Some(future_exp),
+    );
+    if let p::InventoryObservation::Membership { ref mut membership } = mirror_indet {
+        membership.paid = None;
+    }
+    {
+        let mut st = paid_state.lock().await;
+        st.inventory_pages.clear();
+        st.inventory_pages.insert(
+            (COLLECTION_MEMBERSHIPS.into(), None),
+            PageResponse::Rows {
+                rows: vec![
+                    paid_membership("c03-keep", "Keep Creator", "gold", true, Some(future_exp)),
+                    mirror_indet,
+                ],
+                next: None,
+            },
+        );
+    }
+    let batch2_id = Uuid::now_v7();
+    let reply2 = host
+        .management
+        .account_inventory(InvCommand {
+            command_id: batch2_id,
+            action: InvAction::Refresh {
+                account_id: acct_uuid,
+                collection: COLLECTION_MEMBERSHIPS.into(),
+                page_size: 20,
+                route: direct_route(),
+            },
+        })
+        .await
+        .unwrap();
+    let trove_management::account_inventory::Reply::Batch(batch2) = reply2 else {
+        panic!("expected batch receipt");
+    };
+    assert!(batch2.complete);
+    host.management
+        .account_inventory(InvCommand {
+            command_id: Uuid::now_v7(),
+            action: InvAction::Apply {
+                batch_id: batch2_id,
+                base_revision: apply1.applied_revision.unwrap(),
+            },
+        })
+        .await
+        .unwrap();
+
+    let subs_after_mirror = client
+        .list_subscriptions(ListSubscriptionsRequest {
+            workspace_id: "ws-c03".into(),
+            provider: Some(PAID_PROVIDER.into()),
+            limit: 20,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    let mirror_sub = subs_after_mirror
+        .entries
+        .iter()
+        .map(|e| serde_json::from_slice::<SubscriptionDraft>(&e.draft_json).unwrap())
+        .find(|d| d.external_id.value == "c03-mirror-owned")
+        .expect("mirror-owned subscription exists");
+    assert!(
+        mirror_sub.config.enabled,
+        "mirror sync with indeterminate rows must NEVER auto-pause RuleCreated subscription"
+    );
+    assert_eq!(
+        cancel_calls.load(Ordering::SeqCst),
+        0,
+        "indeterminate paid sync must NEVER trigger upstream unsubscribe"
+    );
+
+    host.shutdown().await;
+}
+
+/// D05:
+/// `ResumeJob` resumes a paused regular file job by its original `command_id`, preserving prior
+/// progress and completing cleanly, while rejecting unstarted pending, terminal (completed /
+/// cancelled), and unknown jobs cleanly.
+#[tokio::test]
+async fn d05_resume_job_restarts_paused_regular_job_and_rejects_invalid_states() {
+    let mut host = TestHost::open(&["ws-d05"]).await;
+    let basic_state = Arc::new(Mutex::new(SyntheticPluginState::default()));
+    host.attach_plugin(BASIC_PROVIDER, false, basic_state.clone())
+        .await;
+    let client = host.mount_local_admin().await;
+
+    let source_id = host.create_source("ws-d05", BASIC_PROVIDER, "d05-gallery").await;
+    let cmd_id = id();
+    client
+        .submit_job(Submit {
+            command_id: cmd_id.clone(),
+            source_id: source_id.clone(),
+            artifact: "v1-synthetic".into(),
+            max_file_bytes: 1024 * 1024,
+            start: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // Unstarted pending job cannot be resumed before initial StartJob.
+    let pending_err = client
+        .resume_job(JobKey {
+            command_id: cmd_id.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(pending_err.code, connectrpc::ErrorCode::FailedPrecondition);
+
+    // Hold the first attempt mid-flight via `discover_gate`, then pause it.
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    {
+        let mut st = basic_state.lock().await;
+        st.discover_gate = Some((entered.clone(), release.clone()));
+    }
+    let started = client
+        .start_job(Start {
+            command_id: cmd_id.clone(),
+            anonymous: true,
+            route: Some(direct_route()).into(),
+            return_on_admission: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(started.command_id, cmd_id);
+    tokio::time::timeout(Duration::from_secs(5), entered.notified())
+        .await
+        .expect("job entered discover_gate");
+
+    let paused = client
+        .pause_job(JobKey {
+            command_id: cmd_id.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(paused.command_id, cmd_id);
+    assert_eq!(paused.state, "paused");
+    assert!(paused.paused_by_user);
+    let paused_revision = paused.revision.unwrap_or(0);
+
+    // Queue files for the resumed attempt and resume by the ORIGINAL `command_id`.
+    {
+        let mut st = basic_state.lock().await;
+        st.discover_steps.push_back((
+            vec![
+                SyntheticTargetFile {
+                    id: "d05/a.bin".into(),
+                    name: "a.bin".into(),
+                    bytes: b"alpha-payload".to_vec(),
+                },
+                SyntheticTargetFile {
+                    id: "d05/b.bin".into(),
+                    name: "b.bin".into(),
+                    bytes: b"beta-payload".to_vec(),
+                },
+            ],
+            b"cp-d05".to_vec(),
+        ));
+    }
+    let resumed = client
+        .resume_job(JobKey {
+            command_id: cmd_id.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(resumed.command_id, cmd_id);
+    assert!(
+        matches!(resumed.state.as_str(), "pending" | "running" | "completed"),
+        "expected active or completed durable receipt after resume, got {}",
+        resumed.state
+    );
+    assert!(!resumed.paused_by_user);
+    assert!(
+        resumed.revision.unwrap_or(0) > paused_revision,
+        "resume must commit a durable revision bump"
+    );
+
+    let finished = client
+        .wait_job(JobKey {
+            command_id: cmd_id.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(finished.command_id, cmd_id);
+    assert_eq!(finished.state, "completed");
+    assert_eq!(finished.published_files, 2);
+
+    // Terminal completed job rejects ResumeJob cleanly.
+    let completed_err = client
+        .resume_job(JobKey {
+            command_id: cmd_id,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(completed_err.code, connectrpc::ErrorCode::FailedPrecondition);
+
+    // Cancelled job also rejects ResumeJob cleanly.
+    let cancelled_cmd = id();
+    client
+        .submit_job(Submit {
+            command_id: cancelled_cmd.clone(),
+            source_id,
+            artifact: "v1-synthetic".into(),
+            max_file_bytes: 1024 * 1024,
+            start: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let cancelled = client
+        .cancel_job(JobKey {
+            command_id: cancelled_cmd.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(cancelled.state, "cancelled");
+    let cancelled_err = client
+        .resume_job(JobKey {
+            command_id: cancelled_cmd,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(cancelled_err.code, connectrpc::ErrorCode::FailedPrecondition);
+
+    // Unknown job rejects ResumeJob with NotFound.
+    let missing_err = client
+        .resume_job(JobKey {
+            command_id: id(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(missing_err.code, connectrpc::ErrorCode::NotFound);
 
     host.shutdown().await;
 }

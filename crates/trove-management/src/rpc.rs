@@ -1088,6 +1088,21 @@ impl ManagementService for Rpc {
         )
         .await
     }
+    async fn resume_job<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, JobKey>,
+    ) -> ServiceResult<impl Encodable<Job> + Send + use<'a>> {
+        (self.authorize)(&context)?;
+        let key = request.to_owned_message();
+        let workspace = self.resolve_workspace_filter(key.workspace_id.as_deref())?;
+        self.finish(
+            "resume_job",
+            self.management
+                .resume_in_workspace(&key.command_id, workspace.as_deref()),
+        )
+        .await
+    }
     async fn wait_job<'a>(
         &'a self,
         context: RequestContext,

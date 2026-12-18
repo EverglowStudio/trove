@@ -492,6 +492,161 @@ async fn projection_retry_after_restart_preserves_the_failed_read() {
     assert!(h.finish().await.is_none());
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn pause_and_resume_subscription_run_by_original_command_id_preserves_progress_and_completes()
+{
+    let h = Harness::open().await;
+    let (key, read, job) = partial_publication(&h, "resume-sub").await;
+    until(async || {
+        let targets = h.ingest.jobs().targets(&job, "", 3).await.unwrap();
+        targets
+            .iter()
+            .any(|t| t.source.id == "subscription-attachment" && t.projected)
+            .then_some(())
+    })
+    .await;
+    let client = rpc::connect(&h.socket).await.unwrap();
+    let command = job.command_id.clone();
+
+    let paused = client
+        .pause_job(JobKey {
+            command_id: command.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(paused.command_id, command);
+    assert_eq!(paused.state, "paused");
+    assert!(paused.paused_by_user);
+    assert_eq!(paused.published_files, 1);
+    let paused_bytes = paused.bytes_done_total;
+    assert!(paused_bytes > 0);
+    drop(read);
+
+    // Wait for subscription run settlement to commit `paused`.
+    let settled_paused = until(async || {
+        client
+            .list_subscription_runs(SubscriptionHistoryRequest {
+                key: Some(key.clone()).into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_owned()
+            .runs
+            .into_iter()
+            .find(|r| r.command_id == command && r.finished_at_ms.is_some())
+    })
+    .await;
+    assert_eq!(settled_paused.state, "paused");
+    assert_eq!(settled_paused.published, 1);
+
+    // Resume by the EXACT original `run_command_id`.
+    let resumed = client
+        .resume_job(JobKey {
+            command_id: command.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(resumed.command_id, command);
+    assert!(
+        matches!(resumed.state.as_str(), "pending" | "running"),
+        "resumed durable receipt must transition out of paused, got {}",
+        resumed.state
+    );
+    assert!(!resumed.paused_by_user);
+    assert_eq!(resumed.published_files, 1);
+    assert_eq!(resumed.bytes_done_total, paused_bytes);
+
+    // Idempotent second ResumeJob call on the same active/queued run succeeds cleanly.
+    let replay = client
+        .resume_job(JobKey {
+            command_id: command.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(replay.command_id, command);
+    assert!(!replay.paused_by_user);
+
+    // Wrong workspace filter rejects cleanly with NotFound.
+    let wrong_ws = client
+        .resume_job(JobKey {
+            command_id: command.clone(),
+            workspace_id: Some("other-workspace".into()),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(wrong_ws.code, connectrpc::ErrorCode::NotFound);
+
+    // Release the resumed second-target read so the original run completes cleanly.
+    let (mut resumed_read, _) = tokio::time::timeout(Duration::from_secs(10), h.events.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resumed_read.read_u8().await.unwrap(), b's');
+    resumed_read.write_u8(b'r').await.unwrap();
+    drop(resumed_read);
+
+    let completed = until(async || {
+        client
+            .list_subscription_runs(SubscriptionHistoryRequest {
+                key: Some(key.clone()).into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_owned()
+            .runs
+            .into_iter()
+            .find(|r| r.command_id == command && r.state == "completed" && r.finished_at_ms.is_some())
+    })
+    .await;
+    assert_eq!(completed.published, 2);
+    assert_eq!(completed.failed, 0);
+    assert_eq!(completed.committed_checkpoint, b"head-2");
+
+    // Verify no second run was minted — the original run_command_id completed.
+    let all_runs = client
+        .list_subscription_runs(SubscriptionHistoryRequest {
+            key: Some(key.clone()).into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned()
+        .runs;
+    assert_eq!(all_runs.len(), 1);
+    assert_eq!(all_runs[0].command_id, command);
+
+    // Terminal completed run rejects ResumeJob with FailedPrecondition.
+    let terminal_err = client
+        .resume_job(JobKey {
+            command_id: command,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(terminal_err.code, connectrpc::ErrorCode::FailedPrecondition);
+
+    // Unknown run rejects ResumeJob with NotFound.
+    let unknown_err = client
+        .resume_job(JobKey {
+            command_id: id(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(unknown_err.code, connectrpc::ErrorCode::NotFound);
+
+    assert!(h.finish().await.is_none());
+}
+
 #[cfg(feature = "postgres")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "requires a fresh isolated PostgreSQL database"]

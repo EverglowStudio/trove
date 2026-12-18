@@ -10,11 +10,18 @@ use tokio::sync::watch;
 use weft_ingest::jobs::JobTransfer;
 use weft_ingest::{ProgressOutcome, ProgressSnapshot};
 
+/// Periodic server-side sampling & liveness heartbeat cadence while an active run is alive.
+/// Keeps healthy 0 B/s stalls clearly live under the 1s client disconnect budget while
+/// genuine stream silence/disconnect is still detected within 1s.
+pub(super) const LIVE_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(500);
+const LIVE_HEARTBEAT_MIN_GAP: Duration = Duration::from_millis(250);
+
 struct Projection {
     value: JobProgress,
     ingest_sequence: Option<u64>,
     observed_at: Instant,
     focused_since: Instant,
+    last_emitted_at: tokio::time::Instant,
     stages: super::operations::StageLog,
     meter: ProgressMeter,
     last_meter_snapshot: Option<JobMeterSnapshot>,
@@ -207,6 +214,24 @@ fn apply_target_meter_to_active(active: &mut ActiveTargetProgress, target: &Targ
     active.eta_basis.clone_from(&target.eta_basis);
     active.waiting_reason = target.waiting_reason.into();
     active.observation_stale = target.observation_stale;
+    if let Some(active_stage) = active.stage.as_option_mut() {
+        let active_phase = active_stage
+            .phase
+            .as_known()
+            .unwrap_or(TaskPhase::Unspecified);
+        let active_unit = active_stage.unit.as_known().unwrap_or(TaskUnit::Unspecified);
+        if let Some(matched) = target
+            .stage_meters
+            .iter()
+            .find(|stage| stage.phase == active_phase && stage.unit == active_unit)
+        {
+            if matched.stage_instance != 0 {
+                active_stage.stage_instance = matched.stage_instance;
+            }
+        } else if active_stage.stage_instance == 0 && target.stage_instance != 0 {
+            active_stage.stage_instance = target.stage_instance;
+        }
+    }
     active.stage_meters = target
         .stage_meters
         .iter()
@@ -296,6 +321,7 @@ impl ProgressState {
         self.0.send_modify(|projection| {
             projection.value.durable_state = Some(durable(record.state()).into());
             projection.value.sequence += 1;
+            projection.last_emitted_at = tokio::time::Instant::now();
             let restored = ProgressSnapshot::restored(
                 record,
                 projection.value.execution_node_id.clone(),
@@ -332,6 +358,7 @@ impl ProgressState {
 
                 observed_at: Instant::now(),
                 focused_since: Instant::now(),
+                last_emitted_at: tokio::time::Instant::now(),
 
                 stages: Default::default(),
                 meter: ProgressMeter::tokio(ExecutionPath::LocalImport),
@@ -345,6 +372,7 @@ impl ProgressState {
         self.0.send_modify(|projection| {
             projection.value.durable_state = Some(durable(record.state()).into());
             projection.value.sequence += 1;
+            projection.last_emitted_at = tokio::time::Instant::now();
         });
     }
 
@@ -357,6 +385,7 @@ impl ProgressState {
             projection.value.observation_id = None;
             projection.value.sequence_gap = None;
             projection.value.sampled_at_ms = None;
+            projection.last_emitted_at = tokio::time::Instant::now();
             projection.stages.interrupt();
             projection
                 .meter
@@ -373,16 +402,29 @@ impl ProgressState {
 
     pub(super) fn sample_tick(&self) {
         self.0.send_if_modified(|projection| {
-            if projection.value.state != TaskState::Running {
+            let state = projection.value.state.as_known();
+            if !matches!(state, Some(TaskState::Running | TaskState::Draining)) {
                 return false;
             }
-            projection.meter.sample_tick();
+            if state == Some(TaskState::Running) {
+                projection.meter.sample_tick();
+            }
             let after = projection.meter.snapshot();
-            if projection.last_meter_snapshot.as_ref() == Some(&after) {
+            let now = tokio::time::Instant::now();
+            let elapsed = now.saturating_duration_since(projection.last_emitted_at);
+            let meter_changed = projection.last_meter_snapshot.as_ref() != Some(&after);
+            let heartbeat_due = elapsed >= LIVE_HEARTBEAT_MIN_GAP;
+            if !meter_changed && !heartbeat_due {
                 return false;
             }
             projection.value.sequence += 1;
-            projection.value.sampled_at_ms = Some(scheduler::now_ms());
+            let wall_ms = scheduler::now_ms();
+            let elapsed_ms = i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX);
+            projection.value.sampled_at_ms = Some(match projection.value.sampled_at_ms {
+                Some(prev) => wall_ms.max(prev.saturating_add(elapsed_ms.max(1))),
+                None => wall_ms,
+            });
+            projection.last_emitted_at = now;
             apply_meter_to_progress(&mut projection.value, &after);
             projection.last_meter_snapshot = Some(after);
             true
@@ -396,6 +438,7 @@ impl ProgressState {
             }
             projection.value.state = TaskState::Draining.into();
             projection.value.sequence += 1;
+            projection.last_emitted_at = tokio::time::Instant::now();
             true
         });
     }
@@ -426,9 +469,20 @@ impl ProgressState {
                 );
                 return false;
             }
+            let now = tokio::time::Instant::now();
+            let wall_ms = scheduler::now_ms();
+            let elapsed_ms = i64::try_from(
+                now.saturating_duration_since(projection.last_emitted_at)
+                    .as_millis(),
+            )
+            .unwrap_or(i64::MAX);
             current.observation_id = Some(projection.stages.observation_id.to_string());
             current.ingest_sequence = Some(input.sequence);
-            current.sampled_at_ms = Some(scheduler::now_ms());
+            current.sampled_at_ms = Some(match current.sampled_at_ms {
+                Some(prev) => wall_ms.max(prev.saturating_add(elapsed_ms)),
+                None => wall_ms,
+            });
+            projection.last_emitted_at = now;
             current.sequence_gap =
                 previous.map(|n| input.sequence.saturating_sub(n).saturating_sub(1));
             projection.observed_at = Instant::now();
@@ -516,9 +570,9 @@ impl ProgressState {
         self.ingest(stream.latest());
         tokio::pin!(work);
         let mut open = true;
-        let mut sampler = tokio::time::interval(crate::progress_meter::SAMPLE_INTERVAL);
+        let mut sampler = tokio::time::interval(LIVE_HEARTBEAT_INTERVAL);
         sampler.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        // Consume the immediate t=0 tick so periodic sampling runs at 1 Hz intervals.
+        // Consume the immediate t=0 tick so periodic sampling and liveness heartbeats run on cadence.
         sampler.tick().await;
         loop {
             tokio::select! { biased;
@@ -773,7 +827,14 @@ fn feed_meter(meter: &mut ProgressMeter, input: &ProgressSnapshot, observation_i
     meter.sync_durable_totals(durable_totals_from_snapshot(input));
     let generation = meter.snapshot().generation;
     let attempt = u32::try_from(input.attempt.unwrap_or(1)).unwrap_or(u32::MAX);
-    let focused_stage_instance = input.stage.as_ref().map_or(0, |s| s.stage_instance);
+    let focused_stage = input.stage.as_ref().map(|s| {
+        (
+            task_phase_from_proto(s.phase.to_i32()),
+            task_unit_from_proto(s.unit.to_i32()),
+            s.stage_instance,
+        )
+    });
+    let focused_stage_instance = focused_stage.map_or(0, |(_, _, instance)| instance);
     let meta = ObservationMeta {
         attempt,
         stage_instance: focused_stage_instance,
@@ -789,10 +850,14 @@ fn feed_meter(meter: &mut ProgressMeter, input: &ProgressSnapshot, observation_i
             let unit = task_unit_from_proto(slot.unit.to_i32());
             let total_kind = task_total_kind_from_proto(slot.total_kind.to_i32());
             let stage_state = task_stage_state_from_proto(slot.stage_state.to_i32());
-            let stage_instance = if input.target_key.as_deref() == Some(slot.target_key.as_str()) {
+            // Each `(target_key, phase, unit)` preserves its own stage_instance independently.
+            // Never borrow another target's focused stage_instance when focus moves away.
+            let stage_instance = if input.target_key.as_deref() == Some(slot.target_key.as_str())
+                && focused_stage.is_some_and(|(fp, fu, _)| fp == phase && fu == unit)
+            {
                 focused_stage_instance
             } else {
-                0
+                meter.target_stage_instance(&slot.target_key, phase, unit)
             };
             let target_meta = ObservationMeta {
                 stage_instance,
@@ -806,7 +871,7 @@ fn feed_meter(meter: &mut ProgressMeter, input: &ProgressSnapshot, observation_i
                 completed: slot.completed,
                 total: slot.total,
                 total_kind,
-                meta: target_meta.clone(),
+                meta: target_meta,
                 waiting: if stage_state == TaskStageState::Reused {
                     ProgressWaitingReason::Reused
                 } else {
@@ -814,13 +879,28 @@ fn feed_meter(meter: &mut ProgressMeter, input: &ProgressSnapshot, observation_i
                 },
             });
             // Track concurrent writer receipts separately from provider download stages so
-            // identical bytes are never summed across parallel stages.
+            // identical bytes are never summed across parallel stages and stage instances stay
+            // isolated per `(phase, unit)`.
             if slot.received_bytes > 0 && phase != TaskPhase::Transfer {
                 let recv_kind = if slot.received_total.is_some() {
                     TaskTotalKind::Exact
                 } else {
                     TaskTotalKind::Unknown
                 };
+                let transfer_stage_instance =
+                    if input.target_key.as_deref() == Some(slot.target_key.as_str())
+                        && focused_stage.is_some_and(|(fp, fu, _)| {
+                            fp == TaskPhase::Transfer && fu == TaskUnit::Bytes
+                        })
+                    {
+                        focused_stage_instance
+                    } else {
+                        meter.target_stage_instance(
+                            &slot.target_key,
+                            TaskPhase::Transfer,
+                            TaskUnit::Bytes,
+                        )
+                    };
                 observations.push(TargetObservation {
                     target_key: slot.target_key.clone(),
                     phase: TaskPhase::Transfer,
@@ -829,7 +909,10 @@ fn feed_meter(meter: &mut ProgressMeter, input: &ProgressSnapshot, observation_i
                     completed: slot.received_bytes,
                     total: slot.received_total,
                     total_kind: recv_kind,
-                    meta: target_meta,
+                    meta: ObservationMeta {
+                        stage_instance: transfer_stage_instance,
+                        ..meta.clone()
+                    },
                     waiting: ProgressWaitingReason::None,
                 });
             }
@@ -865,6 +948,11 @@ fn feed_meter(meter: &mut ProgressMeter, input: &ProgressSnapshot, observation_i
                 } else {
                     TaskTotalKind::Unknown
                 };
+                let transfer_stage_instance = meter.target_stage_instance(
+                    target_key,
+                    TaskPhase::Transfer,
+                    TaskUnit::Bytes,
+                );
                 observations.push(TargetObservation {
                     target_key: target_key.clone(),
                     phase: TaskPhase::Transfer,
@@ -873,7 +961,10 @@ fn feed_meter(meter: &mut ProgressMeter, input: &ProgressSnapshot, observation_i
                     completed: input.received_bytes,
                     total: input.received_total,
                     total_kind: recv_kind,
-                    meta: meta.clone(),
+                    meta: ObservationMeta {
+                        stage_instance: transfer_stage_instance,
+                        ..meta.clone()
+                    },
                     waiting: ProgressWaitingReason::None,
                 });
             }

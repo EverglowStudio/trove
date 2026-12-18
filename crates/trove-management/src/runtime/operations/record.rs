@@ -174,6 +174,7 @@ pub(super) fn project(
                             | "cancel_job"
                             | "wait_job"
                             | "pause_job"
+                            | "resume_job"
                             | "get_job_progress"
                             | "watch_job_progress"
                             | "list_job_results"

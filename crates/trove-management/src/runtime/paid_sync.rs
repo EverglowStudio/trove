@@ -338,13 +338,23 @@ impl Management {
         // Extract active paid memberships observed in this batch.
         // Reject any follow-only / non-membership observation so a misclassified collection
         // can never look like an empty paid-membership snapshot.
+        // Any row with unknown paid status (`paid == None`) or indeterminate membership state
+        // (`state == Unknown`) makes mirror completeness indeterminate: record it, protect
+        // matching local subscriptions from auto-pause, and surface warnings in the preview.
         let mut paid_targets: BTreeMap<String, ObservedPaidTarget> = BTreeMap::new();
+        let mut indeterminate_count = 0u64;
+        let mut protected_target_keys: BTreeSet<String> = BTreeSet::new();
         for obs in &observations {
             let p::InventoryObservation::Membership { membership } = obs else {
                 return Err(failed_precondition(
                     "inventory collection returned non-membership observations",
                 ));
             };
+            if membership.paid.is_none() || membership.state == p::MembershipState::Unknown {
+                indeterminate_count = indeterminate_count.saturating_add(1);
+                protected_target_keys.insert(membership.key.target.key.clone());
+                continue;
+            }
             if membership.paid != Some(true) || membership.state != p::MembershipState::Active {
                 continue;
             }
@@ -478,14 +488,16 @@ impl Management {
             }
         }
 
-        // Only a COMPLETE paid-membership snapshot can classify missing subscriptions as MayPause,
-        // and ONLY for subscriptions demonstrably managed by the confirmed paid-mirror policy
-        // within the exact `(provider, kind, namespace)` identity scope — never manually created,
-        // reused, conservative-rule, or foreign-namespace/kind subscriptions.
+        // Only a COMPLETE paid-membership snapshot with zero indeterminate rows can classify
+        // missing subscriptions as MayPause, and ONLY for subscriptions demonstrably managed by
+        // the confirmed paid-mirror policy within the exact `(provider, kind, namespace)` identity
+        // scope — never manually created, reused, indeterminate-protected, conservative-rule, or
+        // foreign-namespace/kind subscriptions.
+        let snapshot_complete = batch.complete && indeterminate_count == 0;
         let mirror_policy_allows_pause = existing_rule
             .as_ref()
             .is_none_or(|r| r.rule.mode == ReconciliationMode::Mirror && r.rule.paid_only);
-        if batch.complete && mirror_policy_allows_pause {
+        if snapshot_complete && mirror_policy_allows_pause {
             let managed_items: BTreeSet<(String, String)> = self
                 .store
                 .list_paid_sync_managed(
@@ -543,7 +555,9 @@ impl Management {
                 {
                     continue;
                 }
-                if paid_targets.contains_key(&identity_key.value) {
+                if paid_targets.contains_key(&identity_key.value)
+                    || protected_target_keys.contains(&identity_key.value)
+                {
                     continue;
                 }
                 if !existing.subscription.config.enabled {
@@ -580,11 +594,35 @@ impl Management {
         }
 
         let preview_id = Uuid::now_v7().to_string();
-        let incomplete_reason = (!batch.complete).then(|| {
-            batch
+        let mut warnings = Vec::new();
+        if !batch.complete {
+            let reason = batch
                 .failure
                 .clone()
-                .unwrap_or_else(|| "inventory_snapshot_incomplete".to_owned())
+                .unwrap_or_else(|| "inventory_snapshot_incomplete".to_owned());
+            warnings.push(format!(
+                "pause_missing withheld: incomplete inventory snapshot ({reason})"
+            ));
+        }
+        if indeterminate_count > 0 {
+            warnings.push(format!(
+                "pause_missing withheld: {indeterminate_count} indeterminate membership row(s) skipped (unknown paid status or membership state)"
+            ));
+        }
+        let incomplete_reason = (!snapshot_complete).then(|| match (batch.complete, indeterminate_count > 0) {
+            (false, true) => {
+                let batch_reason = batch
+                    .failure
+                    .clone()
+                    .unwrap_or_else(|| "inventory_snapshot_incomplete".to_owned());
+                format!("{batch_reason};indeterminate_membership_rows")
+            }
+            (false, false) => batch
+                .failure
+                .clone()
+                .unwrap_or_else(|| "inventory_snapshot_incomplete".to_owned()),
+            (true, true) => "indeterminate_membership_rows".to_owned(),
+            (true, false) => unreachable!(),
         });
 
         let persisted = PersistedPaidSyncPreview {
@@ -605,8 +643,11 @@ impl Management {
             route_policy,
             created_at_ms: now_ms,
             expires_at_ms,
-            complete: batch.complete,
+            complete: snapshot_complete,
             incomplete_reason: incomplete_reason.clone(),
+            indeterminate_count,
+            protected_target_keys,
+            warnings: warnings.clone(),
             items: items.clone(),
         };
         self.store.save_paid_sync_preview(&persisted).await?;
@@ -624,7 +665,7 @@ impl Management {
             credential_revision: credentials.credential_revision,
             created_at_ms: now_ms,
             expires_at_ms,
-            complete: batch.complete,
+            complete: snapshot_complete,
             incomplete_reason,
             items: items.iter().map(preview_item_to_wire).collect(),
             added_count,
@@ -633,6 +674,8 @@ impl Management {
             may_pause_count,
             observed_pages: u64::from(batch.pages),
             observed_rows: batch.observed,
+            indeterminate_count,
+            warnings,
             ..Default::default()
         })
     }
@@ -732,10 +775,11 @@ impl Management {
             ));
         }
 
-        // CRITICAL safety guard: incomplete snapshots can NEVER pause/disable missing subscriptions.
-        if !preview.complete && request.pause_missing {
+        // CRITICAL safety guard: incomplete or indeterminate snapshots can NEVER pause/disable
+        // missing subscriptions.
+        if (!preview.complete || preview.indeterminate_count > 0) && request.pause_missing {
             return Err(failed_precondition(
-                "cannot pause missing subscriptions from an incomplete inventory snapshot",
+                "cannot pause missing subscriptions from an incomplete or indeterminate inventory snapshot",
             ));
         }
 
@@ -771,9 +815,10 @@ impl Management {
                 ));
             }
             let batch = self.store.inventory_batch(batch_uuid).await?;
+            let expected_complete = batch.complete && preview.indeterminate_count == 0;
             if batch.account_id != account_uuid
                 || batch.collection != preview.collection
-                || batch.complete != preview.complete
+                || expected_complete != preview.complete
             {
                 return Err(failed_precondition("inventory batch mismatch"));
             }
@@ -971,12 +1016,23 @@ impl Management {
                         ..Default::default()
                     },
                     PaidSyncItemStatus::MayPause => {
-                        if !preview.complete {
+                        if !preview.complete
+                            || preview.indeterminate_count > 0
+                            || preview.protected_target_keys.contains(&item.target_key)
+                        {
                             PaidSyncReconcileItem {
                                 target_key: item.target_key.clone(),
                                 outcome: PaidSyncReconcileOutcome::SkippedIncomplete.into(),
                                 subscription_id: item.existing_subscription_id.clone(),
-                                reason: Some("incomplete_snapshot".into()),
+                                reason: Some(
+                                    if preview.protected_target_keys.contains(&item.target_key) {
+                                        "indeterminate_membership_protected".into()
+                                    } else if preview.indeterminate_count > 0 {
+                                        "indeterminate_snapshot".into()
+                                    } else {
+                                        "incomplete_snapshot".into()
+                                    },
+                                ),
                                 ..Default::default()
                             }
                         } else if !request.pause_missing {
@@ -1596,6 +1652,9 @@ mod tests {
             expires_at_ms: now_ms - 1_000,
             complete: true,
             incomplete_reason: None,
+            indeterminate_count: 0,
+            protected_target_keys: BTreeSet::new(),
+            warnings: Vec::new(),
             items: vec![
                 PersistedPaidSyncPreviewItem {
                     target_key: "item-0-recorded".into(),

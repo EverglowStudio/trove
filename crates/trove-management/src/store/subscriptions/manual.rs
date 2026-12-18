@@ -407,10 +407,16 @@ impl ManagementStore {
                 item,
                 artifact: "",
             };
+            let paused_by_user = run.dry_request.is_none()
+                && matches!(
+                    JobStore::query_connection(tx, &job_key(command)?).await,
+                    Ok(weft_ingest::jobs::JobRecord::Full(job)) if job.paused_by_user
+                );
             if run.subscription_item_id == key.item_id
                 && run.window_id.is_none()
                 && run.dry_request.is_none()
                 && run.finished_at_ms.is_none()
+                && !paused_by_user
                 && run.execution_node_id == config.execution_node_id
                 && selectors(&run)?.account_id == config.account_ref
                 && offered_filters(&run)?.normalized() == config.filters.normalized()

@@ -1045,6 +1045,161 @@ impl Management {
         job_wire(&binding, &record, Some(&transfer))
     }
 
+    pub async fn resume(&self, id: &str) -> Result<Job> {
+        self.resume_in_workspace(id, None).await
+    }
+
+    /// Resume a paused job or subscription run by its original `command_id`, preserving
+    /// durable transfer progress and retry counters. Terminal, unstarted, unknown, or
+    /// non-restartable runs are rejected cleanly.
+    pub async fn resume_in_workspace(&self, id: &str, workspace_id: Option<&str>) -> Result<Job> {
+        let _work = self.admit_work()?;
+        store::uuid(id)?;
+        let binding = self.binding_in_workspace(id, workspace_id).await?;
+        let failed_precondition = |msg: &'static str| {
+            Error::Catalog(Arc::new(weft_core::ConnectError::failed_precondition(msg)))
+        };
+
+        if binding.request.incremental.is_some() {
+            let wake = {
+                let _gate = self.store.subscription_gate.lock().await;
+                let run = self
+                    .store
+                    .subscription_run_by_command(id)
+                    .await?
+                    .ok_or(Error::NotFound)?;
+                if run.dry_request.is_some() {
+                    return Err(failed_precondition(
+                        "dry-run subscription preview cannot be resumed",
+                    ));
+                }
+                let library = self.store.library(&binding.request.space.workspace_id)?;
+                let item = match library
+                    .catalog()
+                    .subscription(run.subscription_item_id.clone())
+                    .await
+                {
+                    Ok(item) => item,
+                    Err(err) if err.code == connectrpc::ErrorCode::NotFound => {
+                        return Err(Error::NotFound);
+                    }
+                    Err(err) => return Err(subscriptions::catalog_error(err)),
+                };
+                if run.window_id.is_none() && !item.subscription.config.enabled {
+                    return Err(Error::Disabled);
+                }
+                self.store
+                    .resume_paused_subscription_run(
+                        &binding.request.key,
+                        &run.subscription_item_id,
+                        self.store.now_ms(),
+                    )
+                    .await?
+            };
+            if wake {
+                self.wake_subscription_scheduler();
+            }
+            let (record, transfer) = self
+                .ingest
+                .jobs()
+                .query_with_transfer(&binding.request.key)
+                .await?;
+            return self.job_receipt(&binding, &record, Some(&transfer)).await;
+        }
+
+        let (record, transfer) = self
+            .ingest
+            .jobs()
+            .query_with_transfer(&binding.request.key)
+            .await?;
+        let active_execution = self
+            .admission
+            .lock()
+            .expect("management admission")
+            .executions
+            .get(id)
+            .is_some_and(|execution| execution.done.completed().is_none());
+
+        match &record {
+            JobRecord::Compacting(_) | JobRecord::Compacted(_) => {
+                return Err(failed_precondition("completed job cannot be resumed"));
+            }
+            JobRecord::Full(snapshot) => match snapshot.state {
+                JobState::Completed | JobState::Cancelled | JobState::Failed => {
+                    return Err(failed_precondition("terminal job cannot be resumed"));
+                }
+                JobState::Running => {
+                    return self.job_receipt(&binding, &record, Some(&transfer)).await;
+                }
+                JobState::Pending if active_execution => {
+                    return self.job_receipt(&binding, &record, Some(&transfer)).await;
+                }
+                JobState::Pending => {
+                    return Err(failed_precondition(
+                        "unstarted pending job cannot be resumed; start it first",
+                    ));
+                }
+                JobState::Paused => {
+                    if active_execution && !snapshot.paused_by_user {
+                        return self.job_receipt(&binding, &record, Some(&transfer)).await;
+                    }
+                }
+            },
+        }
+
+        if binding.capture_writeback.is_some() {
+            return Err(failed_precondition(
+                "one-shot browser capture job cannot be resumed without fresh capture material",
+            ));
+        }
+        let Some(start) = binding.recovery_start.clone() else {
+            return Err(failed_precondition(
+                "job has no restartable selectors to resume",
+            ));
+        };
+        let processor = if let Some(placement) = &binding.placement {
+            let ready = self
+                .placement_recovery
+                .lock()
+                .expect("placement recovery")
+                .as_ref()
+                .and_then(|prepare| prepare(placement));
+            let Some((processor, files)) = ready else {
+                return Err(failed_precondition(
+                    "placement recovery is unavailable for this job",
+                ));
+            };
+            let guard = files
+                .acquire_use()
+                .await
+                .map_err(|error| Error::Ingest(weft_ingest::Error::Cas(Arc::new(error))))?;
+            Some((processor, guard))
+        } else {
+            None
+        };
+        match self
+            .start_file(start, processor, Some(binding.clone()), None)
+            .await
+        {
+            Ok(_) => {}
+            Err(Error::Conflict)
+                if self
+                    .admission
+                    .lock()
+                    .expect("management admission")
+                    .executions
+                    .get(id)
+                    .is_some_and(|execution| execution.done.completed().is_none()) => {}
+            Err(error) => return Err(error),
+        }
+        let (record, transfer) = self
+            .ingest
+            .jobs()
+            .query_with_transfer(&binding.request.key)
+            .await?;
+        self.job_receipt(&binding, &record, Some(&transfer)).await
+    }
+
     pub async fn job(&self, command_id: &str) -> Result<Job> {
         self.job_in_workspace(command_id, None).await
     }
@@ -1104,15 +1259,33 @@ impl Management {
             )
             .await?;
         }
-        if let Some(execution) = self
-            .admission
-            .lock()
-            .expect("management admission")
-            .executions
-            .get(&binding.request.key.command_id)
-            && let Some(Err(failure)) = execution.done.completed()
-        {
-            value.error_id = Some(failure.id);
+        let (active_execution, completed_error_id) = {
+            let admission = self.admission.lock().expect("management admission");
+            match admission.executions.get(&binding.request.key.command_id) {
+                Some(execution) => match execution.done.completed() {
+                    None => (true, None),
+                    Some(Err(failure)) => (false, Some(failure.id)),
+                    Some(Ok(_)) => (false, None),
+                },
+                None => (false, None),
+            }
+        };
+        if let Some(error_id) = completed_error_id {
+            value.error_id = Some(error_id);
+        }
+        if value.state == "paused" && !value.paused_by_user {
+            let queued_resume = active_execution
+                || (binding.request.incremental.is_some()
+                    && self
+                        .store
+                        .is_active_subscription_run(
+                            &binding.source_id,
+                            &binding.request.key.command_id,
+                        )
+                        .await?);
+            if queued_resume {
+                value.state = "pending".into();
+            }
         }
         Ok(value)
     }

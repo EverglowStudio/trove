@@ -401,6 +401,10 @@ enum JobCommand {
     Pause {
         command_id: String,
     },
+    #[command(about = "按原 command_id 恢复已暂停的任务并保留已下载进度")]
+    Resume {
+        command_id: String,
+    },
     Cancel {
         command_id: String,
     },
@@ -1327,6 +1331,13 @@ where
         ),
         Command::Job(JobCommand::Pause { command_id }) => call!(
             pause_job,
+            JobKey {
+                command_id,
+                ..Default::default()
+            }
+        ),
+        Command::Job(JobCommand::Resume { command_id }) => call!(
+            resume_job,
             JobKey {
                 command_id,
                 ..Default::default()

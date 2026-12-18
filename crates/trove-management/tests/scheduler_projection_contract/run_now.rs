@@ -409,3 +409,220 @@ async fn run_now_due_schedule_keeps_waiting_for_a_usable_route() {
     assert_eq!(replay.run_command_id, admitted.run_command_id);
     assert!(h.finish().await.is_none());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn run_now_deferred_when_busy_wakes_on_completion_and_withdraw_preserves_active_run() {
+    let h = Harness::open().await;
+    let (key, mut config) = ensure_disabled(&h, "manual-defer-wakeup").await;
+    let parents = Library::local(h.route_owner.clone(), SPACE)
+        .apply(
+            id(),
+            None,
+            ["dir-a", "dir-b", "dir-c"]
+                .into_iter()
+                .map(|name| ItemMutation::Create {
+                    temp_id: name.into(),
+                    kind: weft_core::items::ItemContentKind::Metadata,
+                    types: vec![weft_core::items::DIRECTORY_TYPE.into()],
+                    title: name.into(),
+                    properties: Default::default(),
+                    file: None,
+                })
+                .collect(),
+        )
+        .await
+        .unwrap()
+        .created_items;
+    config.enabled = true;
+    let set_parent = async |name: &str| {
+        let entry = h.management.get_subscription(key.clone()).await.unwrap();
+        h.management
+            .update_subscription(UpdateSubscriptionRequest {
+                command_id: id(),
+                expected_revision: entry.revision,
+                key: Some(key.clone()).into(),
+                config_json: serde_json::to_vec(&SubscriptionConfig {
+                    parent_item_id: Some(parents[name].clone()),
+                    ..config.clone()
+                })
+                .unwrap(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .revision
+    };
+
+    // Part A: Start active run #1 (`dir-a`), change config to `dir-b`, submit deferred manual check
+    // (`defer: true`) -> queued pending (`conflicting_run`), then complete run #1 and verify
+    // scheduler automatically wakes up and admits run #2 for the deferred manual check.
+    let _rev_a = set_parent("dir-a").await;
+    h.management.start_scheduler(SPACE);
+    let (claim1, root1) = claim_root(&h, &key).await;
+    let blocking_cmd_1 = claim1.snapshot().request.key.command_id.clone();
+
+    let rev_b = set_parent("dir-b").await;
+    let deferred_cmd_id = id();
+    let deferred = h
+        .management
+        .run_subscription_now(RunSubscriptionNowRequest {
+            command_id: deferred_cmd_id.clone(),
+            key: Some(key.clone()).into(),
+            expected_revision: rev_b,
+            defer: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(deferred.status, "deferred");
+    assert_eq!(deferred.reason, "conflicting_run");
+    assert!(deferred.pending);
+    assert!(deferred.run_command_id.is_empty());
+    assert_eq!(
+        deferred.blocking_run_command_id.as_deref(),
+        Some(blocking_cmd_1.as_str())
+    );
+
+    // Complete blocking run #1 -> scheduler wakes automatically and admits the pending manual check.
+    h.ingest
+        .jobs()
+        .record_page(
+            &claim1,
+            &root1.key,
+            &[],
+            DiscoveryPage {
+                next_cursor: &[],
+                candidate_checkpoint: b"cp-after-1",
+                confirmed_skips: 0,
+                skip_counts: Default::default(),
+                targets: &[],
+                checkpoints: &[],
+            },
+        )
+        .await
+        .unwrap();
+    h.ingest.jobs().complete(&claim1).await.unwrap();
+    h.management.wake_subscription_scheduler();
+
+    let woken = until(async || {
+        let receipt = h
+            .management
+            .run_subscription_now(RunSubscriptionNowRequest {
+                command_id: deferred_cmd_id.clone(),
+                key: Some(key.clone()).into(),
+                expected_revision: rev_b,
+                query: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        (!receipt.pending && !receipt.run_command_id.is_empty()).then_some(receipt)
+    })
+    .await;
+    assert_ne!(woken.run_command_id, blocking_cmd_1);
+    assert!(
+        matches!(woken.status.as_str(), "accepted" | "reused"),
+        "expected woken receipt accepted/reused, got {}",
+        woken.status
+    );
+    assert_eq!(
+        woken.deferred_reason.as_deref(),
+        Some("conflicting_run")
+    );
+
+    // Part B: While run #2 is actively running, change config to `dir-c`, enqueue a new deferred
+    // manual check (`defer: true`), then withdraw it (`cancel: true`) and prove run #2 stays
+    // active and completes without being cancelled!
+    let (claim2, root2) = claim_root(&h, &key).await;
+    assert_eq!(claim2.snapshot().request.key.command_id, woken.run_command_id);
+
+    let rev_c = set_parent("dir-c").await;
+    let withdraw_cmd_id = id();
+    let queued_pending = h
+        .management
+        .run_subscription_now(RunSubscriptionNowRequest {
+            command_id: withdraw_cmd_id.clone(),
+            key: Some(key.clone()).into(),
+            expected_revision: rev_c,
+            defer: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(queued_pending.status, "deferred");
+    assert!(queued_pending.pending);
+    assert_eq!(
+        queued_pending.blocking_run_command_id.as_deref(),
+        Some(woken.run_command_id.as_str())
+    );
+
+    let withdrawn = h
+        .management
+        .run_subscription_now(RunSubscriptionNowRequest {
+            command_id: withdraw_cmd_id,
+            key: Some(key.clone()).into(),
+            expected_revision: rev_c,
+            cancel: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(withdrawn.status, "cancelled");
+    assert_eq!(withdrawn.reason, "operator_cancelled");
+    assert!(!withdrawn.pending);
+
+    // Active run #2 MUST still be active (NOT cancelled by withdrawing the pending manual check).
+    let sub_state = h.management.get_subscription(key.clone()).await.unwrap();
+    assert_eq!(
+        sub_state.runtime.active_command_id.as_deref(),
+        Some(woken.run_command_id.as_str())
+    );
+    h.ingest
+        .jobs()
+        .record_page(
+            &claim2,
+            &root2.key,
+            &[],
+            DiscoveryPage {
+                next_cursor: &[],
+                candidate_checkpoint: b"cp-after-2",
+                confirmed_skips: 0,
+                skip_counts: Default::default(),
+                targets: &[],
+                checkpoints: &[],
+            },
+        )
+        .await
+        .unwrap();
+    h.ingest.jobs().complete(&claim2).await.unwrap();
+    h.management.wake_subscription_scheduler();
+    until(async || {
+        h.management
+            .list_subscription_runs(SubscriptionHistoryRequest {
+                key: Some(key.clone()).into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .runs
+            .into_iter()
+            .any(|r| r.command_id == woken.run_command_id && r.state == "completed")
+            .then_some(())
+    })
+    .await;
+
+    // Confirm no 3rd run was admitted after withdrawing the pending manual check.
+    let final_runs = h
+        .management
+        .list_subscription_runs(SubscriptionHistoryRequest {
+            key: Some(key).into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .runs;
+    assert_eq!(final_runs.len(), 2);
+    assert!(final_runs.iter().all(|r| r.state == "completed"));
+
+    assert!(h.finish().await.is_none());
+}
