@@ -3,11 +3,13 @@
   "private": true,
   "type": "module",
   "packageManager": "bun@1.4.0",
-  "workspaces": ["apps/web", "packages/media-ui"],
+  "workspaces": ["apps/web", "packages/components", "packages/panels", "packages/media-ui"],
   "scripts": {
     "web:dev": "bun run --cwd apps/web dev",
     "web:build": "bun run --cwd apps/web build",
     "web:typecheck": "bun run --cwd apps/web typecheck",
-    "web:test": "bun run --cwd apps/web test:browser"
+    "web:test": "bun run --cwd apps/web test:browser",
+    "packages:typecheck": "bun run --cwd packages/components typecheck && bun run --cwd packages/panels typecheck && bun run --cwd packages/media-ui typecheck",
+    "packages:test": "bun test packages/components packages/panels packages/media-ui"
   }
 }

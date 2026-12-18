@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ReactNode, RefObject } from "react";
 import { ComicControls, ImageControls } from "./VisualControls.tsx";
 import type { VisualProps } from "./VisualControls.tsx";
-import type { FileThumbnailPage, MediaCommand, MediaState } from "./bindings.ts";
+import type { FileThumbnailPage, MediaCommand, MediaState } from "./types.ts";
 
 export interface OpenItem { id: string; name: string; size: number; location: "This device" | "Media channel" }
 export interface RemoteDraft { path: string; version: string; size: string; name: string }

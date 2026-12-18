@@ -1,5 +1,5 @@
 import { useState } from "react";
-import type { ImageState, ImageViewport, ComicCursor, ComicError, ComicInfo, ComicIndexPage, ComicReaderState, ComicMode, ComicDirection, ComicTurn } from "./bindings.ts";
+import type { ImageState, ImageViewport, ComicCursor, ComicError, ComicInfo, ComicIndexPage, ComicReaderState, ComicMode, ComicDirection, ComicTurn } from "./types.ts";
 
 export interface ComicViewState {
   info: ComicInfo | null;
