@@ -13,8 +13,8 @@ use trove_core::library::{
         projection::{PublicationMetadata, PublishedFile},
     },
     views::{
-        CREATED_VIEW, DateSourceLabel, MountPresetKind, NativeViewLayout, ProviderViewSpec,
-        ScopedOrder, ViewFieldDisplay, ViewLayout, ViewRecord, ViewSpec,
+        CREATED_VIEW, DateSourceLabel, NativeViewLayout, ProviderViewSpec, ScopedOrder,
+        ViewFieldDisplay, ViewLayout, ViewRecord, ViewSpec,
     },
 };
 use weft_mount_bridge::{self as wire, MountService};
@@ -1438,11 +1438,11 @@ async fn exercise_restart_drops_removed_runtime_provider() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn preset_tree_upgrade_migrates_old_native_generation_with_branch_cow_and_orphan_cleanup() {
-    Box::pin(exercise_preset_tree_upgrade_migration()).await;
+async fn incompatible_legacy_plan_rejected_and_current_view_rebuilds_cleanly() {
+    Box::pin(exercise_incompatible_legacy_plan_and_current_view_rebuild()).await;
 }
 
-async fn exercise_preset_tree_upgrade_migration() {
+async fn exercise_incompatible_legacy_plan_and_current_view_rebuild() {
     let tmp = tempfile::tempdir().unwrap();
     let host = crate::TroveHost::initialize(mount_tests::library(&tmp.path().join("library")))
         .await
@@ -1530,11 +1530,6 @@ async fn exercise_preset_tree_upgrade_migration() {
         make_spec("alpha", "Alpha", NativeViewLayout::CreatorMediaHybrid),
         make_spec("beta", "Beta", NativeViewLayout::CreatorWorks),
     ];
-    let runtime_v2 = vec![
-        make_spec("alpha", "Alpha", NativeViewLayout::CreatorMediaHybrid),
-        make_spec("beta", "Beta", NativeViewLayout::CreatorWorks),
-        make_spec("gamma", "Gamma", NativeViewLayout::FlatWorks),
-    ];
 
     let views = library.view_store();
     let registry = presets::registry().unwrap();
@@ -1561,139 +1556,34 @@ async fn exercise_preset_tree_upgrade_migration() {
         .await
         .unwrap();
 
-    // Simulate a persisted `native` plan compiled by an older binary where
-    // `alpha`'s compiled `Branch` differed (e.g. pre-upgrade `CreatorMediaHybrid`
-    // tree) while its `generation.plan` and `DerivedPlan.digest` carry the REAL
-    // pre-upgrade legacy `"preset"` hashes (without `definition.tree`), with
-    // UNCHANGED `runtime_v1` providers (`[alpha, beta]`).
-    let mut legacy_plan = native_plan_v1.clone();
-    if let trove_core::library::views::Operation::Branch { branches, .. } =
-        &mut legacy_plan.definition.tree.operation
-        && let Some(registered) = branches.iter_mut().find(|b| b.id == "registered")
-        && let trove_core::library::views::Operation::Branch {
-            branches: providers,
-            ..
-        } = &mut registered.next.operation
-        && let Some(alpha_branch) = providers.iter_mut().find(|b| b.id == "alpha")
-    {
-        alpha_branch.label = "AlphaLegacyTree".into();
-    }
-    let legacy_def_bytes = serde_json::to_vec(&(
-        "preset",
-        MountPresetKind::Native,
-        &legacy_plan.definition.identity,
-        &legacy_plan.definition.query,
-        &legacy_plan.definition.unit,
-        &legacy_plan.definition.dates,
-        &legacy_plan.definition.minimum_date,
-        &legacy_plan.definition.order,
-        &legacy_plan.matching,
-    ))
-    .unwrap();
-    let legacy_components: Vec<(String, Vec<u8>)> = {
-        let mut sorted = legacy_plan.definition.providers.clone();
-        sorted.sort_by(|a, b| a.id.cmp(&b.id));
-        sorted
-            .iter()
-            .map(|spec| {
-                (
-                    format!("provider:{}", spec.id),
-                    serde_json::to_vec(spec).unwrap(),
-                )
-            })
-            .collect()
-    };
-    let legacy_comp_refs: Vec<(&str, &[u8])> = legacy_components
-        .iter()
-        .map(|(id, bytes)| (id.as_str(), bytes.as_slice()))
-        .collect();
-    let renderer_ver = trove_core::library::views::renderer_version_tag();
-    let legacy_root_key = encode(&legacy_plan.root, MAX_DERIVED_KEY_BYTES).unwrap();
-    legacy_plan.generation.plan = compute_derived_plan_digest(
-        1,
-        &DerivedDirectory {
-            key: b"trove:plan".to_vec(),
-        },
-        &legacy_def_bytes,
-        &renderer_ver,
-        &legacy_comp_refs,
-    )
-    .unwrap();
-    let legacy_digest = compute_derived_plan_digest(
-        FORMAT,
-        &DerivedDirectory {
-            key: legacy_root_key.clone(),
-        },
-        &legacy_def_bytes,
-        &renderer_ver,
-        &legacy_comp_refs,
-    )
-    .unwrap();
-    let legacy_encoded_plan = DerivedPlan {
+    // 1. Legacy raw-`ViewPlan` format (pre-StoredMountPlan, or legacy preset digest)
+    //    MUST be rejected everywhere in runtime mount execution (P0-08).
+    let legacy_root_key = encode(&native_plan_v1.root, MAX_DERIVED_KEY_BYTES).unwrap();
+    let legacy_raw_plan = DerivedPlan {
         format: FORMAT,
-        bytes: encode(&legacy_plan, MAX_DERIVED_PLAN_BYTES).unwrap(),
-        digest: legacy_digest,
+        bytes: encode(&native_plan_v1, MAX_DERIVED_PLAN_BYTES).unwrap(),
+        digest: "a".repeat(64),
         root: DerivedDirectory {
             key: legacy_root_key.clone(),
         },
     };
-    let new_encoded_v1 = mount_plan(&native_plan_v1, &native_plan_v1.root).unwrap();
-    assert_ne!(
-        legacy_encoded_plan.digest, new_encoded_v1.digest,
-        "built-in preset tree upgrade must produce a distinct DerivedPlan::digest even with unchanged providers"
+    assert!(
+        decode_plan(&legacy_raw_plan).is_err(),
+        "legacy raw ViewPlan payload must fail strict decode_plan"
+    );
+    let namespace = Arc::new(Namespace::for_mount(owner.clone(), host.management(), None));
+    assert!(
+        !namespace.live_directories(&legacy_raw_plan),
+        "legacy raw ViewPlan must never report live_directories"
     );
     assert!(
-        decode_plan(&legacy_encoded_plan).is_err(),
-        "pre-upgrade preset tree must fail strict decode_plan"
-    );
-    let (migrated_decoded, migrated_root, migrated_kind) =
-        decode_stored_plan_for_migration(&legacy_encoded_plan).unwrap();
-    assert_eq!(migrated_root, legacy_plan.root);
-    assert_eq!(
-        migrated_kind,
-        MountPresetKind::Native
+        !rule_switch::can_defer_startup_rule_switch(&legacy_raw_plan, &native_plan_v1),
+        "legacy raw ViewPlan must never defer startup rule switch"
     );
 
-    // Tampered digest must be rejected by migration fallback and live_directories.
-    let mut tampered_legacy = legacy_encoded_plan.clone();
-    tampered_legacy.digest = "a".repeat(64);
-    assert!(decode_stored_plan_for_migration(&tampered_legacy).is_err());
-
-    // `can_defer_startup_rule_switch` defers preset-tree/provider switches, but
-    // refuses to defer when user overrides (e.g. `minimum_date`) changed.
-    assert!(rule_switch::can_defer_startup_rule_switch(
-        &legacy_encoded_plan,
-        &native_plan_v1
-    ));
-    let mut override_changed_plan = native_plan_v1.clone();
-    override_changed_plan.definition.identity.version += 1;
-    assert!(!rule_switch::can_defer_startup_rule_switch(
-        &legacy_encoded_plan,
-        &override_changed_plan
-    ));
-
-    // Even with identical ProviderViewSpecs, branch diff detects `alpha` changed
-    // and leaves untouched `beta` eligible for CoW reuse!
-    let reuse_same_specs = rule_switch::native_rule_switch_reuse(
-        &migrated_decoded,
-        &native_plan_v1,
-        &native_plan_v1.root,
-        &legacy_encoded_plan.root.key,
-    )
-    .unwrap()
-    .expect("branch tree upgrade must produce CoW reuse sets");
-    let has_provider = |set: &BTreeSet<Vec<u8>>, name: &str| {
-        set.iter()
-            .any(|raw| std::str::from_utf8(raw).is_ok_and(|s| s.contains(name)))
-    };
-    assert!(has_provider(&reuse_same_specs.dirty_subtrees, "alpha"));
-    assert!(!has_provider(&reuse_same_specs.dirty_subtrees, "beta"));
-
-    // Install current v1 generation, then patch its persisted `plan` column in
-    // SQLite to the legacy pre-upgrade plan AND seed an orphaned `preparing` row!
-    let namespace = Arc::new(Namespace::for_mount(owner.clone(), host.management(), None));
-    assert!(namespace.live_directories(&legacy_encoded_plan));
-    assert!(!namespace.live_directories(&tampered_legacy));
+    let new_encoded_v1 =
+        mount_plan_for_view(&native_plan_v1, &native_plan_v1.root, &native_view_id, &[], &[])
+            .unwrap();
     let mut options = config.options();
     options.derived_namespace = Some(namespace.clone());
     let mount = host.files().initialize_mount(options).await.unwrap();
@@ -1716,9 +1606,31 @@ async fn exercise_preset_tree_upgrade_migration() {
     )
     .await;
 
-    // Persist the pre-upgrade plan JSON onto the current row (exact on-disk state
-    // after upgrading the binary without changing any runtime plugin manifests).
-    let legacy_plan_json = serde_json::to_string(&legacy_encoded_plan).unwrap();
+    let current = catalog
+        .current_derived_generation(mount_id, &native_boundary_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut legacy_generation = current.clone();
+    legacy_generation.binding.plan = legacy_raw_plan;
+    assert!(
+        rule_switch::plan_rule_switch(&host.files(), &legacy_generation, &runtime_v1)
+            .await
+            .is_err(),
+        "plan_rule_switch must reject incompatible legacy retained plan without fallback decoding"
+    );
+
+    // 2. A current-format `StoredMountPlan` bound to `native_view_id` whose digest
+    //    became stale (e.g. renderer version bump) rebuilds strictly from the current
+    //    `trove:view` record with zero CRDT writes and reclaims orphaned preparing rows.
+    let mut stale_current_plan = new_encoded_v1.clone();
+    stale_current_plan.digest = "b".repeat(64);
+    assert!(decode_plan(&stale_current_plan).is_err());
+    assert!(!rule_switch::can_defer_startup_rule_switch(
+        &stale_current_plan,
+        &native_plan_v1
+    ));
+    let stale_plan_json = serde_json::to_string(&stale_current_plan).unwrap();
     {
         use weft_storage::sea_orm::{ConnectionTrait, Statement};
         let db = host.files().platform().connection().clone();
@@ -1726,7 +1638,7 @@ async fn exercise_preset_tree_upgrade_migration() {
             db.get_database_backend(),
             "UPDATE weft_mount_derived SET plan = ? WHERE mount_id = ? AND boundary_id = ? AND phase = 'current'",
             vec![
-                legacy_plan_json.into(),
+                stale_plan_json.into(),
                 mount_id.clone().into(),
                 native_boundary_id.clone().into(),
             ],
@@ -1748,34 +1660,34 @@ async fn exercise_preset_tree_upgrade_migration() {
         .unwrap();
     assert_eq!(orphan.phase, DerivedPhase::Preparing);
 
-    // Reconcile with UNCHANGED `runtime_v1` providers!
     let crdt_before = ItemReadVersion::from(&library.state().await.unwrap());
-    let mat_before = namespace.materialization_count();
-    let switched = rule_switch::reconcile_mounted_rules_with_providers(
-        &host.files(),
-        &mount,
-        &namespace,
-        mount_id,
-        &runtime_v1,
-        &CancellationToken::new(),
-    )
-    .await
-    .unwrap();
-    let mat_after = namespace.materialization_count();
-    assert_eq!(
-        switched, 1,
-        "legacy native preset must hot-switch cleanly even with unchanged runtime providers"
-    );
+    let stale_current = catalog
+        .current_derived_generation(mount_id, &native_boundary_id)
+        .await
+        .unwrap()
+        .unwrap();
+    let old_root = catalog
+        .applied_lookup(mount_id, OccurrenceId::ROOT, "native")
+        .await
+        .unwrap()
+        .unwrap();
+    let rule_switch::RuleSwitchDecision::Replace(switch) =
+        rule_switch::plan_rule_switch(&host.files(), &stale_current, &runtime_v1)
+            .await
+            .unwrap()
+    else {
+        panic!("current-format stale-digest boundary must plan Replace from current trove:view");
+    };
+    let candidate = mount
+        .prepare_derived_rule_switch(switch.desired, None, CancellationToken::new())
+        .await
+        .unwrap()
+        .expect("prepare_derived_rule_switch must compile candidate and reclaim orphan");
+    let _ = generation::install_generation(&catalog, candidate, Some(old_root.stamp())).await;
     assert_eq!(
         crdt_before,
         ItemReadVersion::from(&library.state().await.unwrap()),
-        "preset migration must perform zero CRDT writes"
-    );
-    // Root + Alpha + Alpha/Creator Alpha — untouched Beta MUST NOT rematerialize!
-    let rematerialized = mat_after - mat_before;
-    assert!(
-        rematerialized <= 4,
-        "expected CoW reuse of untouched Beta branch (<= 4 dir materializations), got {rematerialized}"
+        "rebuilding from current trove:view must perform zero CRDT writes"
     );
 
     let rows = catalog.derived_generations(mount_id).await.unwrap();
@@ -1789,8 +1701,12 @@ async fn exercise_preset_tree_upgrade_migration() {
         .unwrap()
         .unwrap();
     let upgraded_plan = decode_plan(&upgraded.binding.plan)
-        .expect("upgraded native generation must pass strict decode_plan");
+        .expect("rebuilt native generation must pass strict decode_plan");
     assert_eq!(upgraded.binding.plan.digest, new_encoded_v1.digest);
+    assert_eq!(
+        stored_view_item_id(&upgraded.binding.plan).as_deref(),
+        Some(native_view_id.as_str())
+    );
     assert_eq!(
         upgraded_plan
             .definition
@@ -1800,7 +1716,6 @@ async fn exercise_preset_tree_upgrade_migration() {
             .collect::<Vec<_>>(),
         vec!["alpha", "beta"]
     );
-    let _ = runtime_v2;
 
     mount.close().await.unwrap();
     host.close().await.unwrap();
@@ -1901,7 +1816,7 @@ async fn app_level_edits_and_save_as_never_trigger_mount_rebuild_and_enforce_pub
         boundary_id: boundary_id.clone(),
         parent: OccurrenceId::ROOT,
         name: "date-type".into(),
-        plan: mount_plan(&plan_v1, &plan_v1.root).unwrap(),
+        plan: mount_plan_for_view(&plan_v1, &plan_v1.root, &mount_id_item, &[], &[]).unwrap(),
     };
     let _ = generation::install_generation(
         &catalog,
@@ -1931,17 +1846,19 @@ async fn app_level_edits_and_save_as_never_trigger_mount_rebuild_and_enforce_pub
     let reloaded = views.get(mount_id_item).await.unwrap();
     assert_eq!(reloaded.mount_plan_digest().unwrap().unwrap(), initial_digest);
 
-    // Rule reconciliation must see ZERO mount change (`Ok(None)` / `0` switches).
+    // Rule reconciliation must see ZERO mount change (`Keep` / `0` switches).
     let current = catalog
         .current_derived_generation(&config.mount_id, &boundary_id)
         .await
         .unwrap()
         .unwrap();
     assert!(
-        rule_switch::plan_rule_switch(&host.files(), &current, &[])
-            .await
-            .unwrap()
-            .is_none(),
+        matches!(
+            rule_switch::plan_rule_switch(&host.files(), &current, &[])
+                .await
+                .unwrap(),
+            rule_switch::RuleSwitchDecision::Keep
+        ),
         "app-level presentation/name/query/random-seed edits must NEVER trigger a mount rebuild"
     );
     let switched = rule_switch::reconcile_mounted_rules_with_providers(
@@ -1955,6 +1872,460 @@ async fn app_level_edits_and_save_as_never_trigger_mount_rebuild_and_enforce_pub
     .await
     .unwrap();
     assert_eq!(switched, 0);
+
+    mount.close().await.unwrap();
+    host.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn disabled_unpublished_deleted_views_withdraw_and_subroot_change_rebinds() {
+    Box::pin(exercise_withdraw_and_subroot_rebind()).await;
+}
+
+async fn exercise_withdraw_and_subroot_rebind() {
+    let tmp = tempfile::tempdir().unwrap();
+    let host = crate::TroveHost::initialize(mount_tests::library(&tmp.path().join("library")))
+        .await
+        .unwrap();
+    let config = mount_tests::config(&host, tmp.path().join("unused")).await;
+    let owner = host.files().owner();
+    let library = Library::local(owner.clone(), &config.workspace_id);
+    library.catalog().initialize().await.unwrap();
+    let views = library.view_store();
+    views.initialize().await.unwrap();
+
+    for (provider, creator, work, filename, rating) in [
+        ("alpha", "Creator Alpha", "Alpha Video", "alpha.mp4", Some(90)),
+        ("beta", "Creator Beta", "Beta Video", "beta.mp4", None),
+    ] {
+        let input = tmp.path().join(filename);
+        std::fs::write(&input, PAYLOAD).unwrap();
+        let manifest = owner.files().unwrap().import_file(&input).await.unwrap();
+        let file_meta = ItemFile {
+            hash: manifest.hash,
+            size: manifest.size,
+            media_type: "video/mp4".into(),
+        };
+        let file_id = library
+            .apply(
+                id(),
+                None,
+                vec![ItemMutation::Create {
+                    temp_id: "file".into(),
+                    kind: ItemContentKind::File,
+                    types: vec![],
+                    title: filename.into(),
+                    properties: Default::default(),
+                    file: Some(file_meta.clone()),
+                }],
+            )
+            .await
+            .unwrap()
+            .created_items["file"]
+            .clone();
+        let payload = serde_json::json!({
+            "author": {
+                "external_id": { "namespace": provider, "value": format!("creator-{provider}") },
+                "title": creator,
+                "role": "creator"
+            },
+            "work": {
+                "external_id": { "namespace": provider, "value": format!("work-{provider}") },
+                "title": work
+            },
+            "media": {
+                "external_id": { "namespace": provider, "value": format!("media-{provider}") },
+                "name": filename,
+                "kind": "video"
+            }
+        });
+        let facts = PublicationMetadata::parse(&serde_json::to_vec(&payload).unwrap()).unwrap();
+        library
+            .catalog()
+            .project_metadata(
+                provider,
+                PublishedFile {
+                    item_id: &file_id,
+                    file: Some(&file_meta),
+                    first_published_at_ms: Some(JULY_01),
+                    ..Default::default()
+                },
+                &facts,
+            )
+            .await
+            .unwrap();
+        if let Some(score) = rating {
+            let artifacts = library
+                .query(
+                    ItemQuery {
+                        scope: ItemQueryScope::All,
+                        predicate: ItemFilter {
+                            types: vec![ARTIFACT_TYPE.into()],
+                            properties: Vec::new(),
+                        }
+                        .into(),
+                        order: Vec::new(),
+                    },
+                    String::new(),
+                    16,
+                )
+                .await
+                .unwrap();
+            let artifact_id = artifacts
+                .entries
+                .iter()
+                .find(|entry| entry.item.title == filename)
+                .map(|entry| entry.item.id.clone())
+                .expect("projected artifact");
+            library
+                .apply(
+                    id(),
+                    None,
+                    vec![ItemMutation::SetProperty {
+                        item: ItemRef::Id(artifact_id),
+                        key: trove_core::library::catalog::facts::RATING100.into(),
+                        value: Some(serde_json::json!(score)),
+                    }],
+                )
+                .await
+                .unwrap();
+        }
+    }
+
+    let make_spec = |prov_id: &str, label: &str| ProviderViewSpec {
+        id: prov_id.into(),
+        label: label.into(),
+        short_code: Some(prov_id[..2].into()),
+        layout: NativeViewLayout::CreatorWorks,
+        creator_role: None,
+        group_as_work_in_date_type: false,
+        date_keep_videos_flat: false,
+        date_source_label: None,
+        date_creator_split_at: None,
+    };
+    let runtime = vec![make_spec("alpha", "Alpha"), make_spec("beta", "Beta")];
+
+    let registry = presets::registry().unwrap();
+    let date_def = presets::date_type();
+    let date_view_id = views
+        .create(
+            id(),
+            None,
+            ViewSpec::for_mount(
+                "date-type",
+                date_def.clone(),
+                registry.compile(&date_def.query).unwrap(),
+                Vec::new(),
+                true,
+            ),
+            true,
+        )
+        .await
+        .unwrap()
+        .created_items[CREATED_VIEW]
+        .clone();
+
+    let native_def = presets::native();
+    let native_view_id = views
+        .create(
+            id(),
+            None,
+            ViewSpec::for_mount(
+                "native",
+                native_def.clone(),
+                registry.compile(&native_def.query).unwrap(),
+                Vec::new(),
+                true,
+            ),
+            true,
+        )
+        .await
+        .unwrap()
+        .created_items[CREATED_VIEW]
+        .clone();
+
+    let (rated_def, rated_matching) = presets::rated_program().unwrap();
+    let rated_view_id = views
+        .create(
+            id(),
+            None,
+            ViewSpec::for_mount("rated", rated_def, rated_matching, Vec::new(), true),
+            true,
+        )
+        .await
+        .unwrap()
+        .created_items[CREATED_VIEW]
+        .clone();
+
+    let namespace = Arc::new(Namespace::for_mount(owner.clone(), host.management(), None));
+    let mut options = config.options();
+    options.derived_namespace = Some(namespace.clone());
+    let mount = host.files().initialize_mount(options).await.unwrap();
+    let catalog = CatalogStore::open(&host.files().platform())
+        .await
+        .unwrap()
+        .with_derived_namespace(Some(namespace.clone()));
+    let mount_id = &config.mount_id;
+
+    let date_boundary = id();
+    let native_boundary = id();
+    let rated_boundary = id();
+
+    let (date_plan, date_root) = views
+        .open_mount_effective_root(date_view_id.clone(), Some(&runtime))
+        .await
+        .unwrap();
+    let (native_plan, native_root) = views
+        .open_mount_effective_root(native_view_id.clone(), Some(&runtime))
+        .await
+        .unwrap();
+    let (rated_plan, rated_root) = views
+        .open_mount_effective_root(rated_view_id.clone(), None)
+        .await
+        .unwrap();
+
+    for (boundary_id, name, view_item_id, plan, root) in [
+        (&date_boundary, "date-type", &date_view_id, &date_plan, &date_root),
+        (&native_boundary, "native", &native_view_id, &native_plan, &native_root),
+        (&rated_boundary, "rated", &rated_view_id, &rated_plan, &rated_root),
+    ] {
+        let req = DerivedMount {
+            boundary_id: boundary_id.clone(),
+            parent: OccurrenceId::ROOT,
+            name: name.into(),
+            plan: mount_plan_for_view(plan, root, view_item_id, &[], &[]).unwrap(),
+        };
+        let _ = generation::install_generation(
+            &catalog,
+            mount.prepare_derived(req).await.unwrap(),
+            None,
+        )
+        .await;
+    }
+
+    // 1. Disabling (`enabled = false`) a preset mount (`date-type`) MUST withdraw its
+    //    retained boundary rather than falling back to a standalone verified preset.
+    views
+        .set_enabled(id(), None, date_view_id.clone(), false)
+        .await
+        .unwrap();
+    let date_current = catalog
+        .current_derived_generation(mount_id, &date_boundary)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        rule_switch::plan_rule_switch(&host.files(), &date_current, &runtime)
+            .await
+            .unwrap(),
+        rule_switch::RuleSwitchDecision::Withdraw {
+            reason: "view_disabled"
+        }
+    ));
+
+    // 2. Setting `mount.publish = false` on an inline view (`rated`) MUST withdraw its
+    //    retained boundary too.
+    let mut rated_rec = views.get(rated_view_id.clone()).await.unwrap();
+    rated_rec.spec.mount.as_mut().unwrap().publish = false;
+    views.replace(id(), None, rated_rec).await.unwrap();
+    let rated_current = catalog
+        .current_derived_generation(mount_id, &rated_boundary)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        rule_switch::plan_rule_switch(&host.files(), &rated_current, &runtime)
+            .await
+            .unwrap(),
+        rule_switch::RuleSwitchDecision::Withdraw {
+            reason: "view_unpublished"
+        }
+    ));
+
+    let reconciled = rule_switch::reconcile_mounted_rules_with_providers(
+        &host.files(),
+        &mount,
+        &namespace,
+        mount_id,
+        &runtime,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(reconciled, 2, "disabled date-type and unpublished rated must both withdraw");
+    assert!(
+        catalog
+            .current_derived_generation(mount_id, &date_boundary)
+            .await
+            .unwrap()
+            .is_none(),
+        "disabled date-type boundary must no longer have a Current generation"
+    );
+    assert!(
+        catalog
+            .applied_lookup(mount_id, OccurrenceId::ROOT, "date-type")
+            .await
+            .unwrap()
+            .is_none(),
+        "disabled date-type anchor directory must be removed"
+    );
+    assert!(
+        catalog
+            .current_derived_generation(mount_id, &rated_boundary)
+            .await
+            .unwrap()
+            .is_none(),
+        "unpublished rated boundary must no longer have a Current generation"
+    );
+    assert!(
+        catalog
+            .applied_lookup(mount_id, OccurrenceId::ROOT, "rated")
+            .await
+            .unwrap()
+            .is_none(),
+        "unpublished rated anchor directory must be removed"
+    );
+    // `native` remains active and untouched.
+    assert!(
+        catalog
+            .current_derived_generation(mount_id, &native_boundary)
+            .await
+            .unwrap()
+            .is_some()
+    );
+
+    // 3. Subroot-only edit (`[]` -> `["Alpha"]`) on `native` MUST trigger `RebindRoot`
+    //    (NEVER treated as unchanged by constructing current_mount with proposed subroot!).
+    let mut native_rec = views.get(native_view_id.clone()).await.unwrap();
+    native_rec.spec.mount.as_mut().unwrap().subroot = vec!["Alpha".into()];
+    native_rec.spec.source = trove_core::library::views::ViewSource::Directory {
+        view_id: None,
+        subroot: vec!["Alpha".into()],
+    };
+    views.replace(id(), None, native_rec.clone()).await.unwrap();
+
+    let native_before_subroot = catalog
+        .current_derived_generation(mount_id, &native_boundary)
+        .await
+        .unwrap()
+        .unwrap();
+    let rule_switch::RuleSwitchDecision::RebindRoot(alpha_rebind) =
+        rule_switch::plan_rule_switch(&host.files(), &native_before_subroot, &runtime)
+            .await
+            .unwrap()
+    else {
+        panic!("subroot-only edit must trigger RuleSwitchDecision::RebindRoot");
+    };
+    assert_ne!(
+        alpha_rebind.desired.plan.root,
+        native_before_subroot.binding.plan.root,
+        "rebound plan root must advance to the Alpha subroot key"
+    );
+    assert_ne!(
+        alpha_rebind.desired.plan.digest,
+        native_before_subroot.binding.plan.digest
+    );
+
+    // Withdraw the stale unrestricted root (exact first step of RebindRoot) and
+    // install the rebound candidate on this unmounted test catalog.
+    assert!(
+        mount
+            .unpublish_derived(native_boundary.clone())
+            .await
+            .unwrap(),
+        "stale unrestricted native root must unpublish cleanly before rebinding"
+    );
+    assert!(
+        catalog
+            .current_derived_generation(mount_id, &native_boundary)
+            .await
+            .unwrap()
+            .is_none(),
+        "stale unrestricted native root must be withdrawn before rebinding"
+    );
+
+    let alpha_root_entry = generation::install_generation(
+        &catalog,
+        mount.prepare_derived(alpha_rebind.desired.clone()).await.unwrap(),
+        None,
+    )
+    .await;
+    let alpha_children = catalog
+        .page(mount_id, alpha_root_entry.occurrence_id, "", 32)
+        .await
+        .unwrap();
+    let alpha_names: Vec<String> = alpha_children.entries.into_iter().map(|e| e.name).collect();
+    assert_eq!(
+        alpha_names,
+        vec!["Creator Alpha".to_owned()],
+        "rebound native mount must expose only Alpha subroot children"
+    );
+
+    // Steady-state after rebinding to `["Alpha"]` reports `Keep` (zero churn).
+    let native_alpha_current = catalog
+        .current_derived_generation(mount_id, &native_boundary)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        rule_switch::plan_rule_switch(&host.files(), &native_alpha_current, &runtime)
+            .await
+            .unwrap(),
+        rule_switch::RuleSwitchDecision::Keep
+    ));
+
+    // Subroot-only edit `["Alpha"]` -> `["Beta"]` also triggers `RebindRoot`.
+    let mut beta_rec = views.get(native_view_id.clone()).await.unwrap();
+    beta_rec.spec.mount.as_mut().unwrap().subroot = vec!["Beta".into()];
+    beta_rec.spec.source = trove_core::library::views::ViewSource::Directory {
+        view_id: None,
+        subroot: vec!["Beta".into()],
+    };
+    views.replace(id(), None, beta_rec).await.unwrap();
+    let rule_switch::RuleSwitchDecision::RebindRoot(beta_rebind) =
+        rule_switch::plan_rule_switch(&host.files(), &native_alpha_current, &runtime)
+            .await
+            .unwrap()
+    else {
+        panic!("changing subroot from Alpha to Beta must trigger RuleSwitchDecision::RebindRoot");
+    };
+    assert_ne!(
+        beta_rebind.desired.plan.root,
+        native_alpha_current.binding.plan.root
+    );
+
+    // 4. Deleting the `trove:view` Item withdraws the mounted boundary.
+    views
+        .remove(id(), None, native_view_id.clone())
+        .await
+        .unwrap();
+    assert!(matches!(
+        rule_switch::plan_rule_switch(&host.files(), &native_alpha_current, &runtime)
+            .await
+            .unwrap(),
+        rule_switch::RuleSwitchDecision::Withdraw {
+            reason: "view_deleted"
+        }
+    ));
+    let deleted_withdrawn = rule_switch::reconcile_mounted_rules_with_providers(
+        &host.files(),
+        &mount,
+        &namespace,
+        mount_id,
+        &runtime,
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(deleted_withdrawn, 1);
+    assert!(
+        catalog
+            .current_derived_generation(mount_id, &native_boundary)
+            .await
+            .unwrap()
+            .is_none(),
+        "deleted native view must be withdrawn cleanly"
+    );
 
     mount.close().await.unwrap();
     host.close().await.unwrap();

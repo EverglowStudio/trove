@@ -148,6 +148,9 @@ pub async fn publish(
             plan: selection.plan.clone(),
             directory: selection.directory.clone(),
             expected: None,
+            view_item_id: None,
+            subroot: Vec::new(),
+            selection_path: Vec::new(),
         },
     )
     .await?;
@@ -827,6 +830,9 @@ async fn first_conflict_and_version(
         plan,
         directory: selection.directory.clone(),
         expected: None,
+        view_item_id: None,
+        subroot: Vec::new(),
+        selection_path: Vec::new(),
     };
     let collision = native.path.join("versioned");
     tokio::task::spawn_blocking(move || std::fs::create_dir(collision)).await??;

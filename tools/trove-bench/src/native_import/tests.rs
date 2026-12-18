@@ -8218,3 +8218,294 @@ async fn cas_backfill_verification_binds_target_root_and_clears_before_different
     );
     state_after_c.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn save_daily_views_preserves_user_controls_rejects_ambiguous_matches_and_enforces_occ() {
+    Box::pin(exercise_save_daily_views_safety()).await;
+}
+
+async fn exercise_save_daily_views_safety() {
+    use super::views::{
+        apply_daily_views_from_snapshot, date_type_program, read_daily_views_snapshot,
+        save_daily_views,
+    };
+    use trove_core::library::views::{
+        CREATED_VIEW, NativeViewLayout, ProviderViewSpec, ViewLayout, ViewSource, ViewSpec,
+    };
+
+    let fx = SyntheticFixture::build().await;
+    let initial = importer::run(fx.import_args(true)).await.unwrap();
+    let date_item_id = initial
+        .views
+        .iter()
+        .find(|v| v.view_id == presets::DATE_TYPE_VIEW)
+        .and_then(|v| v.item_id.clone())
+        .expect("date-type item_id recorded");
+    let native_item_id = initial
+        .views
+        .iter()
+        .find(|v| v.view_id == presets::NATIVE_VIEW)
+        .and_then(|v| v.item_id.clone())
+        .expect("native item_id recorded");
+
+    // 1. User customizes `date-type` (disabled, unpublished, subroot-restricted, renamed, Gallery layout)
+    //    and `native` (unpublished, subroot-restricted).
+    let sqlite_url = importer::sqlite_rwc_url(&fx.sqlite_path).unwrap();
+    let owner = Owner::open_existing(&sqlite_url).await.unwrap();
+    let library = Library::local(owner.clone(), "native-import-test");
+    let views = library.view_store();
+
+    let mut custom_date = views.get(date_item_id.clone()).await.unwrap();
+    custom_date.enabled = false;
+    custom_date.spec.name = "My Custom Date View".into();
+    custom_date.spec.presentation.layout = ViewLayout::Gallery;
+    custom_date.spec.source = ViewSource::Directory {
+        view_id: None,
+        subroot: vec!["2026-12-03".into()],
+    };
+    {
+        let mount = custom_date.spec.mount.as_mut().unwrap();
+        mount.publish = false;
+        mount.subroot = vec!["2026-12-03".into()];
+    }
+    views
+        .replace("user:customize-date-type".into(), None, custom_date.clone())
+        .await
+        .unwrap();
+
+    let mut custom_native = views.get(native_item_id.clone()).await.unwrap();
+    custom_native.spec.source = ViewSource::Directory {
+        view_id: None,
+        subroot: vec!["Provider A".into()],
+    };
+    {
+        let mount = custom_native.spec.mount.as_mut().unwrap();
+        mount.publish = false;
+        mount.subroot = vec!["Provider A".into()];
+    }
+    views
+        .replace("user:customize-native".into(), None, custom_native.clone())
+        .await
+        .unwrap();
+    owner.close().await.unwrap();
+
+    // 2. Re-running import with identical bundle must report `unchanged` and preserve every user setting.
+    let replay = importer::run(fx.import_args(true)).await.unwrap();
+    assert_eq!(
+        replay
+            .views
+            .iter()
+            .find(|v| v.view_id == presets::DATE_TYPE_VIEW)
+            .unwrap()
+            .action,
+        "unchanged"
+    );
+    assert_eq!(
+        replay
+            .views
+            .iter()
+            .find(|v| v.view_id == presets::NATIVE_VIEW)
+            .unwrap()
+            .action,
+        "unchanged"
+    );
+
+    // 3. Updating provider specs in the bundle so `--views-only` actually replaces `date-type` and
+    //    `native` MUST still preserve `enabled`, `mount.publish`, `subroot`, `name`, and `layout`!
+    {
+        let bundle_url = importer::sqlite_rwc_url(&fx.bundle_path).unwrap();
+        let bdb = Database::connect(bundle_url).await.unwrap();
+        let spec_c = serde_json::json!({
+            "id": "provider-c",
+            "label": "Provider C",
+            "short_code": "pc",
+            "layout": "flat_works"
+        })
+        .to_string();
+        bdb.execute_raw(Statement::from_sql_and_values(
+            DbBackend::Sqlite,
+            "INSERT INTO provider_specs (provider_id, spec_json) VALUES (?, ?)",
+            vec!["provider-c".into(), spec_c.into()],
+        ))
+        .await
+        .unwrap();
+        bdb.close().await.unwrap();
+    }
+    let mut views_only = fx.import_args(false);
+    views_only.views_only = true;
+    let updated_report = importer::run(views_only.clone()).await.unwrap();
+    assert_eq!(
+        updated_report
+            .views
+            .iter()
+            .find(|v| v.view_id == presets::DATE_TYPE_VIEW)
+            .unwrap()
+            .action,
+        "replaced"
+    );
+    assert_eq!(
+        updated_report
+            .views
+            .iter()
+            .find(|v| v.view_id == presets::NATIVE_VIEW)
+            .unwrap()
+            .action,
+        "replaced"
+    );
+
+    let owner = Owner::open_existing(&sqlite_url).await.unwrap();
+    let library = Library::local(owner.clone(), "native-import-test");
+    let views = library.view_store();
+    let after_date = views.get(date_item_id.clone()).await.unwrap();
+    assert!(!after_date.enabled, "user disabled state must be preserved");
+    assert_eq!(after_date.spec.name, "My Custom Date View");
+    assert_eq!(after_date.spec.presentation.layout, ViewLayout::Gallery);
+    let after_date_mount = after_date.spec.mount.as_ref().unwrap();
+    assert!(
+        !after_date_mount.publish,
+        "user publish=false must be preserved across view replacement"
+    );
+    assert_eq!(
+        after_date_mount.subroot,
+        vec!["2026-12-03".to_owned()],
+        "user subroot must be preserved across view replacement"
+    );
+    assert!(
+        after_date_mount
+            .definition
+            .providers
+            .iter()
+            .any(|p| p.id == "provider-c"),
+        "updated provider spec must be applied to definition"
+    );
+
+    let after_native = views.get(native_item_id.clone()).await.unwrap();
+    assert!(after_native.enabled);
+    let after_native_mount = after_native.spec.mount.as_ref().unwrap();
+    assert!(!after_native_mount.publish);
+    assert_eq!(after_native_mount.subroot, vec!["Provider A".to_owned()]);
+    assert!(
+        after_native_mount
+            .definition
+            .providers
+            .iter()
+            .any(|p| p.id == "provider-c")
+    );
+
+    // 4. Create a second user-owned View sharing `trove:date_type`:
+    //    - Without persisted Item IDs, `save_daily_views` MUST reject the ambiguous match.
+    //    - With persisted Item IDs (`--views-only` + `--state-db`), the importer targets ONLY
+    //      its persisted Item ID and leaves the duplicate user View completely untouched.
+    let (dup_def, dup_match) = date_type_program(&[]).unwrap();
+    let dup_spec = ViewSpec::for_mount(
+        "User Duplicate Date View",
+        dup_def,
+        dup_match,
+        vec!["2026-12-01".into()],
+        false,
+    );
+    let dup_item_id = views
+        .create("user:duplicate-date-view".into(), None, dup_spec, false)
+        .await
+        .unwrap()
+        .created_items[CREATED_VIEW]
+        .clone();
+    let dup_before = views.get(dup_item_id.clone()).await.unwrap();
+
+    let extra_providers = vec![ProviderViewSpec {
+        id: "provider-d".into(),
+        label: "Provider D".into(),
+        short_code: Some("pd".into()),
+        layout: NativeViewLayout::FlatWorks,
+        creator_role: None,
+        group_as_work_in_date_type: false,
+        date_keep_videos_flat: false,
+        date_source_label: None,
+        date_creator_split_at: None,
+    }];
+    let ambig_err = save_daily_views(&library, &extra_providers)
+        .await
+        .expect_err("ambiguous matches without persisted Item IDs must fail closed");
+    assert!(
+        ambig_err.to_string().contains("ambiguous"),
+        "expected ambiguous error message, got: {ambig_err}"
+    );
+    assert_eq!(
+        views.get(dup_item_id.clone()).await.unwrap(),
+        dup_before,
+        "ambiguous failure must not mutate duplicate user view"
+    );
+
+    // 5. Concurrent version edit between snapshot and replace MUST fail with OCC conflict
+    //    and NEVER silently overwrite the concurrent edit.
+    let snapshot = read_daily_views_snapshot(&library).await.unwrap();
+    let mut owned_ids = BTreeMap::from([
+        (presets::DATE_TYPE_VIEW.to_owned(), date_item_id.clone()),
+        (presets::NATIVE_VIEW.to_owned(), native_item_id.clone()),
+    ]);
+
+    let mut concurrent_edit = views.get(date_item_id.clone()).await.unwrap();
+    concurrent_edit.spec.name = "Concurrent User Edit".into();
+    concurrent_edit.spec.mount.as_mut().unwrap().subroot = vec!["2026-12-01".into()];
+    concurrent_edit.spec.source = ViewSource::Directory {
+        view_id: None,
+        subroot: vec!["2026-12-01".into()],
+    };
+    views
+        .replace("user:concurrent-edit".into(), None, concurrent_edit.clone())
+        .await
+        .unwrap();
+
+    let occ_err = apply_daily_views_from_snapshot(
+        &library,
+        snapshot,
+        &extra_providers,
+        Some(&mut owned_ids),
+    )
+    .await
+    .expect_err("stale expected_version must be rejected on concurrent edit");
+    assert!(
+        !occ_err.to_string().is_empty(),
+        "expected non-empty OCC error"
+    );
+    let after_occ = views.get(date_item_id.clone()).await.unwrap();
+    assert_eq!(
+        after_occ.spec.name, "Concurrent User Edit",
+        "concurrent user edit must remain intact after OCC rejection"
+    );
+    assert_eq!(
+        after_occ.spec.mount.as_ref().unwrap().subroot,
+        vec!["2026-12-01".to_owned()]
+    );
+    owner.close().await.unwrap();
+
+    // 6. `--views-only` with persisted `--state-db` resolves cleanly by Item ID even with the
+    //    duplicate user view present, leaving the duplicate untouched and preserving the latest
+    //    user-controlled settings on the importer-owned view.
+    let disambiguated = importer::run(views_only).await.unwrap();
+    assert_eq!(
+        disambiguated
+            .views
+            .iter()
+            .find(|v| v.view_id == presets::DATE_TYPE_VIEW)
+            .and_then(|v| v.item_id.as_deref()),
+        Some(date_item_id.as_str())
+    );
+    let owner = Owner::open_existing(&sqlite_url).await.unwrap();
+    let library = Library::local(owner.clone(), "native-import-test");
+    let views = library.view_store();
+    assert_eq!(
+        views.get(dup_item_id).await.unwrap(),
+        dup_before,
+        "persisted Item ID resolution must leave duplicate user view untouched"
+    );
+    let final_date = views.get(date_item_id).await.unwrap();
+    assert!(!final_date.enabled);
+    assert!(!final_date.spec.mount.as_ref().unwrap().publish);
+    assert_eq!(
+        final_date.spec.mount.as_ref().unwrap().subroot,
+        vec!["2026-12-01".to_owned()]
+    );
+    assert_eq!(final_date.spec.name, "Concurrent User Edit");
+    owner.close().await.unwrap();
+}

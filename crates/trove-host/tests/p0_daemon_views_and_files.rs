@@ -36,7 +36,7 @@ use trove_core::library::{
         presets,
     },
 };
-use trove_host::{Config, TroveHost};
+use trove_host::{Config, FILE_GRANT_HEADER, TroveHost, WORKSPACE_HEADER, file_grant_headers};
 use weft_core::{
     CancellationToken, ErrorCode,
     client::Client,
@@ -51,6 +51,7 @@ const CONTAINS_RELATION: &str = "contains";
 
 const DEADLINE: Duration = Duration::from_secs(15);
 const WORKSPACE: &str = "p0-f01-workspace";
+const OTHER_WORKSPACE: &str = "p0-f01-workspace-b";
 
 fn host_config(data_root: PathBuf) -> Config {
     Config {
@@ -502,15 +503,23 @@ async fn f01_views_isolation_cross_dir_search_and_authorized_uds_file_http() {
     let image_bytes = deterministic_bytes(24 * 1024 + 19, 0x11);
     let video_bytes = deterministic_bytes(CHUNK_SIZE * 2 + 137, 0x5A);
     let orphan_bytes = deterministic_bytes(4 * 1024 + 7, 0xCC);
+    let ws_b_bytes = deterministic_bytes(8 * 1024 + 31, 0x77);
+    let replaceable_v1_bytes = deterministic_bytes(6 * 1024 + 13, 0x33);
+    let replaceable_v2_bytes = deterministic_bytes(6 * 1024 + 29, 0x44);
 
     // 1. Initialize host, import image + multi-chunk video into two distinct catalog directories,
-    //    plus an unlinked orphan CAS blob that has no File Item in SQLite.
+    //    plus an unlinked orphan CAS blob, a separate workspace's Ready blob, and a replaceable blob.
     let host = TroveHost::initialize(host_config(host_root.clone()))
         .await
         .expect("initialize host");
     let image_manifest = import_blob(&host, &staging_dir, "sunset.jpg", &image_bytes).await;
     let video_manifest = import_blob(&host, &staging_dir, "ocean.mp4", &video_bytes).await;
     let orphan_manifest = import_blob(&host, &staging_dir, "orphan.bin", &orphan_bytes).await;
+    let ws_b_manifest = import_blob(&host, &staging_dir, "ws-b-secret.bin", &ws_b_bytes).await;
+    let replaceable_v1_manifest =
+        import_blob(&host, &staging_dir, "replaceable-v1.bin", &replaceable_v1_bytes).await;
+    let replaceable_v2_manifest =
+        import_blob(&host, &staging_dir, "replaceable-v2.bin", &replaceable_v2_bytes).await;
 
     let library = Library::local(host.files().owner(), WORKSPACE);
     library
@@ -609,6 +618,18 @@ async fn f01_views_isolation_cross_dir_search_and_authorized_uds_file_http() {
                         media_type: "video/mp4".into(),
                     }),
                 },
+                ItemMutation::Create {
+                    temp_id: "replaceable_file".into(),
+                    kind: ItemContentKind::File,
+                    types: vec![FILE_TYPE.into()],
+                    title: "replaceable.bin".into(),
+                    properties: ItemProperties::new(),
+                    file: Some(ItemFile {
+                        hash: replaceable_v1_manifest.hash.clone(),
+                        size: replaceable_v1_manifest.size,
+                        media_type: "application/octet-stream".into(),
+                    }),
+                },
             ],
         )
         .await
@@ -619,6 +640,7 @@ async fn f01_views_isolation_cross_dir_search_and_authorized_uds_file_http() {
     let root_item_id = items["root"].clone();
     let image_file_id = items["image_file"].clone();
     let video_file_id = items["video_file"].clone();
+    let replaceable_file_id = items["replaceable_file"].clone();
     let image_work_id = items["image_work"].clone();
     let video_work_id = items["video_work"].clone();
     let photos_dir_id = items["photos_dir"].clone();
@@ -735,6 +757,46 @@ async fn f01_views_isolation_cross_dir_search_and_authorized_uds_file_http() {
         .item_mark_local_ready(space.clone(), video_file_id.clone())
         .await
         .expect("mark video ready");
+    host.files()
+        .owner()
+        .item_mark_local_ready(space.clone(), replaceable_file_id.clone())
+        .await
+        .expect("mark replaceable v1 ready");
+
+    // Seed an independent second workspace with its own Ready blob to prove strict cross-workspace isolation.
+    let other_library = Library::local(host.files().owner(), OTHER_WORKSPACE);
+    other_library
+        .catalog()
+        .initialize()
+        .await
+        .expect("other workspace catalog initialize");
+    let other_items = other_library
+        .apply(
+            "p0:seed-ws-b".into(),
+            None,
+            vec![ItemMutation::Create {
+                temp_id: "ws_b_file".into(),
+                kind: ItemContentKind::File,
+                types: vec![FILE_TYPE.into()],
+                title: "ws-b-secret.bin".into(),
+                properties: ItemProperties::new(),
+                file: Some(ItemFile {
+                    hash: ws_b_manifest.hash.clone(),
+                    size: ws_b_manifest.size,
+                    media_type: "application/octet-stream".into(),
+                }),
+            }],
+        )
+        .await
+        .expect("seed ws-b file")
+        .created_items;
+    let ws_b_file_id = other_items["ws_b_file"].clone();
+    host.files()
+        .owner()
+        .item_mark_local_ready(other_library.space(), ws_b_file_id)
+        .await
+        .expect("mark ws-b blob ready");
+    drop(other_library);
 
     // 2. Create published mount `trove:view`, Save-As two independent app display views,
     //    edit View A (layout, columns, random seed) and app-only metadata on the mount view,
@@ -1032,12 +1094,41 @@ async fn f01_views_isolation_cross_dir_search_and_authorized_uds_file_http() {
     assert_eq!(photos_only.hits.len(), 1);
     assert_eq!(photos_only.hits[0].item_id, image_work_id);
 
-    // 5. Verify fixed-version Range reads of BOTH image and video blobs over UDS via FileCache::open_remote.
+    // 5. Verify fixed-version Range reads of BOTH image and video blobs over UDS via
+    //    `Client::unix_with_headers` + `file_grant_headers` + `FileCache::open_remote`,
+    //    and strict fail-closed workspace-grant authorization (P0-02).
+    let socket_path = endpoints.platform.to_str().expect("utf8 socket path");
+    let ws_a_grant = host
+        .grant_file_workspace(WORKSPACE)
+        .expect("mint ws-a file grant");
+    let ws_b_grant_1 = host
+        .grant_file_workspace(OTHER_WORKSPACE)
+        .expect("mint ws-b file grant 1");
+    let ws_b_grant_2 = host
+        .grant_file_workspace(OTHER_WORKSPACE)
+        .expect("mint ws-b file grant 2");
+
+    let file_client_a = Client::unix_with_headers(
+        socket_path,
+        file_grant_headers(WORKSPACE, &ws_a_grant).expect("ws-a file grant headers"),
+    )
+    .expect("connect granted Client::unix_with_headers for ws-a");
+    let file_client_b1 = Client::unix_with_headers(
+        socket_path,
+        file_grant_headers(OTHER_WORKSPACE, &ws_b_grant_1).expect("ws-b grant 1 headers"),
+    )
+    .expect("connect granted Client::unix_with_headers for ws-b #1");
+    let file_client_b2 = Client::unix_with_headers(
+        socket_path,
+        file_grant_headers(OTHER_WORKSPACE, &ws_b_grant_2).expect("ws-b grant 2 headers"),
+    )
+    .expect("connect granted Client::unix_with_headers for ws-b #2");
+
     let cache = FileCache::open(&cache_dir, CacheLimits::default()).expect("open FileCache");
 
     let img_reader = cache
-        .open_remote(image_manifest.clone(), client.clone(), 60)
-        .expect("open_remote image");
+        .open_remote(image_manifest.clone(), file_client_a.clone(), 60)
+        .expect("open_remote image with ws-a grant");
     let (img_slice, img_obs) = tokio::time::timeout(
         DEADLINE,
         img_reader
@@ -1060,8 +1151,8 @@ async fn f01_views_isolation_cross_dir_search_and_authorized_uds_file_http() {
     assert_eq!(img_obs.block.status, Some(206));
 
     let vid_reader = cache
-        .open_remote(video_manifest.clone(), client.clone(), 60)
-        .expect("open_remote video");
+        .open_remote(video_manifest.clone(), file_client_a.clone(), 60)
+        .expect("open_remote video with ws-a grant");
     let cross_start = (CHUNK_SIZE - 29) as u64;
     let cross_end = (CHUNK_SIZE + 83) as u64;
     let mut vid_cross_bytes = Vec::new();
@@ -1114,18 +1205,161 @@ async fn f01_views_isolation_cross_dir_search_and_authorized_uds_file_http() {
         &video_bytes[tail_start as usize..tail_end as usize]
     );
 
-    // 6. Verify explicit x-trove-workspace scoping, unauthorized/unlinked CAS blob rejection,
-    //    and x-weft-pair / x-weft-remote proxy header rejection on UDS file endpoints.
-    let ws_ok_client =
-        uds_file_client_with_headers(&client, &[("x-trove-workspace", WORKSPACE)]).await;
-    let video_ticket = ws_ok_client
+    // 6. P0-02 authorization checks:
+    //    (a) Missing grant/workspace header MUST fail closed with PermissionDenied (never fail open!).
+    //    (b) Unverified `x-trove-workspace` alone without a grant MUST fail closed with PermissionDenied.
+    //    (c) Unknown grant token MUST fail closed with PermissionDenied.
+    //    (d) Valid grant for `ws-a` CANNOT read a Ready blob belonging only to `ws-b` (and vice versa).
+    //    (e) Mismatched or empty `x-trove-workspace` header against a valid grant MUST fail closed.
+    //    (f) Valid grant alone (without `x-trove-workspace`) derives workspace strictly from grant.
+    //    (g) Unlinked CAS blob and proxy headers (`x-weft-pair` / `x-weft-remote`) are rejected.
+    let unauth_file_client = uds_file_client_with_headers(&client, &[]).await;
+    for (label, hdrs) in [
+        ("missing grant and workspace", Vec::new()),
+        (
+            "unverified workspace header without grant",
+            vec![(WORKSPACE_HEADER, WORKSPACE)],
+        ),
+        (
+            "forged unknown grant token",
+            vec![
+                (FILE_GRANT_HEADER, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"),
+                (WORKSPACE_HEADER, WORKSPACE),
+            ],
+        ),
+        (
+            "valid grant with mismatched x-trove-workspace",
+            vec![
+                (FILE_GRANT_HEADER, ws_a_grant.as_str()),
+                (WORKSPACE_HEADER, OTHER_WORKSPACE),
+            ],
+        ),
+        (
+            "valid grant with empty x-trove-workspace",
+            vec![
+                (FILE_GRANT_HEADER, ws_a_grant.as_str()),
+                (WORKSPACE_HEADER, ""),
+            ],
+        ),
+    ] {
+        let fc = uds_file_client_with_headers(&client, &hdrs).await;
+        let err = fc
+            .open_read(&video_manifest.hash, 60)
+            .await
+            .err()
+            .unwrap_or_else(|| panic!("{label} must be denied on open_read"));
+        assert!(
+            matches!(err, FileError::Remote(ref e) if e.code == ErrorCode::PermissionDenied),
+            "expected PermissionDenied for {label}, got: {err:?}"
+        );
+    }
+
+    // Missing headers on FileCache::open_remote must also fail closed without caching bytes.
+    let unauth_cache = FileCache::open(
+        cache_dir.parent().unwrap().join("unauth-media-cache"),
+        CacheLimits::default(),
+    )
+    .expect("open unauth FileCache");
+    let unauth_reader = unauth_cache
+        .open_remote(video_manifest.clone(), client.clone(), 60)
+        .expect("open_remote unauth reader");
+    let unauth_read_err = tokio::time::timeout(
+        DEADLINE,
+        unauth_reader
+            .read_at(0, 64, Priority::Foreground, CancellationToken::new())
+            .expect("unauth read_at")
+            .wait_observed(),
+    )
+    .await
+    .expect("unauth read timeout")
+    .0
+    .err()
+    .expect("missing file grant must fail FileCache read");
+    assert!(matches!(unauth_read_err, CacheError::Source(_)));
+    assert_eq!(unauth_cache.coverage(&video_manifest).unwrap().cached_blocks, 0);
+    let _ = tokio::time::timeout(DEADLINE, unauth_reader.close())
+        .await
+        .expect("unauth reader close");
+    let _ = tokio::time::timeout(DEADLINE, unauth_cache.close())
+        .await
+        .expect("unauth cache close");
+
+    // Cross-workspace isolation: ws-a grant CANNOT read ws-b's Ready blob, and ws-b grant CANNOT read ws-a's blob!
+    let ws_a_rpc = uds_file_client_with_headers(
+        &client,
+        &[
+            (FILE_GRANT_HEADER, ws_a_grant.as_str()),
+            (WORKSPACE_HEADER, WORKSPACE),
+        ],
+    )
+    .await;
+    let ws_a_grant_only_rpc =
+        uds_file_client_with_headers(&client, &[(FILE_GRANT_HEADER, ws_a_grant.as_str())]).await;
+    let ws_b1_rpc = uds_file_client_with_headers(
+        &client,
+        &[
+            (FILE_GRANT_HEADER, ws_b_grant_1.as_str()),
+            (WORKSPACE_HEADER, OTHER_WORKSPACE),
+        ],
+    )
+    .await;
+    let ws_b2_rpc = uds_file_client_with_headers(
+        &client,
+        &[
+            (FILE_GRANT_HEADER, ws_b_grant_2.as_str()),
+            (WORKSPACE_HEADER, OTHER_WORKSPACE),
+        ],
+    )
+    .await;
+
+    let cross_ws_a_to_b = ws_a_rpc
+        .open_read(&ws_b_manifest.hash, 60)
+        .await
+        .err()
+        .expect("ws-a grant must NOT read ws-b Ready blob");
+    assert!(
+        matches!(cross_ws_a_to_b, FileError::Remote(ref e) if e.code == ErrorCode::PermissionDenied),
+        "expected PermissionDenied for cross-workspace ws-a -> ws-b, got: {cross_ws_a_to_b:?}"
+    );
+    let cross_ws_a_only_to_b = ws_a_grant_only_rpc
+        .open_read(&ws_b_manifest.hash, 60)
+        .await
+        .err()
+        .expect("ws-a grant-only must NOT read ws-b Ready blob");
+    assert!(
+        matches!(cross_ws_a_only_to_b, FileError::Remote(ref e) if e.code == ErrorCode::PermissionDenied),
+    );
+    let cross_ws_b_to_a = ws_b1_rpc
         .open_read(&video_manifest.hash, 60)
         .await
-        .expect("open_read with matching x-trove-workspace");
+        .err()
+        .expect("ws-b grant must NOT read ws-a Ready blob");
+    assert!(
+        matches!(cross_ws_b_to_a, FileError::Remote(ref e) if e.code == ErrorCode::PermissionDenied),
+        "expected PermissionDenied for cross-workspace ws-b -> ws-a, got: {cross_ws_b_to_a:?}"
+    );
+
+    // Grant-only header (omitting x-trove-workspace) succeeds strictly for the bound workspace.
+    let grant_only_ticket = ws_a_grant_only_rpc
+        .open_read(&video_manifest.hash, 60)
+        .await
+        .expect("grant-only header must authorize bound ws-a blob");
+    let (grant_only_status, grant_only_body) = uds_http_get(
+        &file_client_a,
+        &grant_only_ticket.path,
+        &[("range", "bytes=0-15"), ("if-match", &grant_only_ticket.etag)],
+    )
+    .await;
+    assert_eq!(grant_only_status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(grant_only_body.as_ref(), &video_bytes[..16]);
 
     // Verify Range + If-Match semantics directly on FILE_HTTP_PREFIX over UDS.
+    let video_ticket = ws_a_rpc
+        .open_read(&video_manifest.hash, 60)
+        .await
+        .expect("open_read with ws-a grant + matching x-trove-workspace");
     let (status, range_body) = uds_http_get(
-        &client,
+        &file_client_a,
         &video_ticket.path,
         &[("range", "bytes=10-49"), ("if-match", &video_ticket.etag)],
     )
@@ -1134,7 +1368,7 @@ async fn f01_views_isolation_cross_dir_search_and_authorized_uds_file_http() {
     assert_eq!(range_body.as_ref(), &video_bytes[10..50]);
 
     let (mismatch_status, _) = uds_http_get(
-        &client,
+        &file_client_a,
         &video_ticket.path,
         &[
             ("range", "bytes=0-15"),
@@ -1144,31 +1378,17 @@ async fn f01_views_isolation_cross_dir_search_and_authorized_uds_file_http() {
     .await;
     assert_eq!(mismatch_status, StatusCode::PRECONDITION_FAILED);
 
-    // Wrong workspace header must be rejected with PermissionDenied.
-    let ws_wrong_client =
-        uds_file_client_with_headers(&client, &[("x-trove-workspace", "other-workspace")]).await;
-    let ws_wrong_err = ws_wrong_client
-        .open_read(&video_manifest.hash, 60)
-        .await
-        .err()
-        .expect("wrong x-trove-workspace must be denied");
-    assert!(
-        matches!(ws_wrong_err, FileError::Remote(ref e) if e.code == ErrorCode::PermissionDenied),
-        "expected PermissionDenied for wrong workspace, got: {ws_wrong_err:?}"
-    );
-
-    // Unlinked CAS blob exists on disk in CAS, yet is NOT bound to any alive File Item -> PermissionDenied!
-    let base_file_client = uds_file_client_with_headers(&client, &[]).await;
-    let orphan_open_err = base_file_client
+    // Unlinked CAS blob exists on disk in CAS, yet is NOT bound to any alive File Item in ws-a -> PermissionDenied!
+    let orphan_open_err = ws_a_rpc
         .open_read(&orphan_manifest.hash, 60)
         .await
         .err()
-        .expect("unlinked CAS blob open_read must be denied");
+        .expect("unlinked CAS blob open_read must be denied even with valid grant");
     assert!(
         matches!(orphan_open_err, FileError::Remote(ref e) if e.code == ErrorCode::PermissionDenied),
         "expected PermissionDenied for unlinked CAS blob open_read, got: {orphan_open_err:?}"
     );
-    let orphan_remote = fixed_file_remote(client.clone(), orphan_manifest.clone())
+    let orphan_remote = fixed_file_remote(file_client_a.clone(), orphan_manifest.clone())
         .expect("fixed_file_remote for orphan");
     let orphan_manifest_err = orphan_remote
         .manifest(&orphan_manifest.hash)
@@ -1200,7 +1420,7 @@ async fn f01_views_isolation_cross_dir_search_and_authorized_uds_file_http() {
     )
     .expect("open denied FileCache");
     let orphan_reader = denied_cache
-        .open_remote(orphan_manifest.clone(), client.clone(), 60)
+        .open_remote(orphan_manifest.clone(), file_client_a.clone(), 60)
         .expect("open_remote orphan reader");
     let orphan_read_err = tokio::time::timeout(
         DEADLINE,
@@ -1229,16 +1449,17 @@ async fn f01_views_isolation_cross_dir_search_and_authorized_uds_file_http() {
     let _ = tokio::time::timeout(DEADLINE, denied_cache.close())
         .await
         .expect("denied cache close");
+    let _ = unauth_file_client;
 
     // Proxy headers (`x-weft-pair` / `x-weft-remote`) MUST be rejected on UDS FileCache, FileHttp, and FileService.
-    let paired = client.via_pair("trove", WORKSPACE, "nas").await.unwrap();
+    let paired = file_client_a.via_pair("trove", WORKSPACE, "nas").await.unwrap();
     assert!(matches!(
         cache.open_remote(video_manifest.clone(), paired.clone(), 60),
         Err(CacheError::Invalid(_))
     ));
     paired.close().await;
 
-    let proxied = client.via_remote("http://127.0.0.1:1").unwrap();
+    let proxied = file_client_a.via_remote("http://127.0.0.1:1").unwrap();
     assert!(matches!(
         cache.open_remote(video_manifest.clone(), proxied.clone(), 60),
         Err(CacheError::Invalid(_))
@@ -1250,7 +1471,7 @@ async fn f01_views_isolation_cross_dir_search_and_authorized_uds_file_http() {
         ("x-weft-remote", "https://remote.invalid"),
     ] {
         let (proxy_http_status, _) = uds_http_get(
-            &client,
+            &file_client_a,
             &video_ticket.path,
             &[("range", "bytes=0-15"), (hdr, val)],
         )
@@ -1261,7 +1482,11 @@ async fn f01_views_isolation_cross_dir_search_and_authorized_uds_file_http() {
             "FILE_HTTP_PREFIX must reject {hdr}"
         );
 
-        let proxy_rpc_client = uds_file_client_with_headers(&client, &[(hdr, val)]).await;
+        let proxy_rpc_client = uds_file_client_with_headers(
+            &client,
+            &[(FILE_GRANT_HEADER, ws_a_grant.as_str()), (hdr, val)],
+        )
+        .await;
         let proxy_rpc_err = proxy_rpc_client
             .open_read(&video_manifest.hash, 60)
             .await
@@ -1273,14 +1498,17 @@ async fn f01_views_isolation_cross_dir_search_and_authorized_uds_file_http() {
         );
     }
 
-    // 7. Immediate ticket revocation upon deletion + revoke_file_hash:
-    //    existing ticket -> 403 Forbidden; new OpenRead / Manifest -> PermissionDenied.
-    let image_ticket = base_file_client
+    // 7. P0-03 live ticket revalidation WITHOUT calling `host.revoke_file_hash()`:
+    //    (a) Item deletion immediately rejects already-issued HTTP tickets with 403 Forbidden.
+    //    (b) Item File hash replacement immediately rejects already-issued HTTP tickets for the old hash.
+    //    (c) Grant revocation immediately rejects tickets bound to that grant while preserving sibling grants,
+    //        and workspace revocation immediately rejects all remaining tickets for that workspace.
+    let image_ticket = ws_a_rpc
         .open_read(&image_manifest.hash, 60)
         .await
         .expect("issue image read ticket before delete");
     let (pre_delete_status, pre_delete_body) = uds_http_get(
-        &client,
+        &file_client_a,
         &image_ticket.path,
         &[("range", "bytes=0-31"), ("if-match", &image_ticket.etag)],
     )
@@ -1298,10 +1526,9 @@ async fn f01_views_isolation_cross_dir_search_and_authorized_uds_file_http() {
         )
         .await
         .expect("delete image File Item");
-    host.revoke_file_hash(&image_manifest.hash);
-
+    // NOTE: intentionally NO `host.revoke_file_hash()` call — TicketAuthorizer must reject live!
     let (revoked_status, _) = uds_http_get(
-        &client,
+        &file_client_a,
         &image_ticket.path,
         &[("range", "bytes=0-31"), ("if-match", &image_ticket.etag)],
     )
@@ -1309,9 +1536,9 @@ async fn f01_views_isolation_cross_dir_search_and_authorized_uds_file_http() {
     assert_eq!(
         revoked_status,
         StatusCode::FORBIDDEN,
-        "previously issued ticket must return 403 immediately after revocation"
+        "previously issued ticket must return 403 immediately after Item deletion without revoke_file_hash"
     );
-    let post_delete_open = base_file_client
+    let post_delete_open = ws_a_rpc
         .open_read(&image_manifest.hash, 60)
         .await
         .err()
@@ -1320,7 +1547,7 @@ async fn f01_views_isolation_cross_dir_search_and_authorized_uds_file_http() {
         matches!(post_delete_open, FileError::Remote(ref e) if e.code == ErrorCode::PermissionDenied),
         "expected PermissionDenied for deleted File Item open_read, got: {post_delete_open:?}"
     );
-    let deleted_remote = fixed_file_remote(client.clone(), image_manifest.clone())
+    let deleted_remote = fixed_file_remote(file_client_a.clone(), image_manifest.clone())
         .expect("fixed_file_remote for deleted image");
     let post_delete_manifest = deleted_remote
         .manifest(&image_manifest.hash)
@@ -1331,13 +1558,119 @@ async fn f01_views_isolation_cross_dir_search_and_authorized_uds_file_http() {
         "expected PermissionDenied for deleted File Item manifest, got: {post_delete_manifest:?}"
     );
 
+    // (b) File hash replacement via `ItemMutation::SetFile` invalidates old-hash ticket live.
+    let replace_ticket = ws_a_rpc
+        .open_read(&replaceable_v1_manifest.hash, 60)
+        .await
+        .expect("issue read ticket for replaceable v1");
+    let (pre_replace_status, pre_replace_body) = uds_http_get(
+        &file_client_a,
+        &replace_ticket.path,
+        &[("range", "bytes=0-31"), ("if-match", &replace_ticket.etag)],
+    )
+    .await;
+    assert_eq!(pre_replace_status, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(pre_replace_body.as_ref(), &replaceable_v1_bytes[..32]);
+
+    remote_lib
+        .apply(
+            "p0:replace-file-hash".into(),
+            None,
+            vec![ItemMutation::SetFile {
+                item: ItemRef::Id(replaceable_file_id.clone()),
+                file: ItemFile {
+                    hash: replaceable_v2_manifest.hash.clone(),
+                    size: replaceable_v2_manifest.size,
+                    media_type: "application/octet-stream".into(),
+                },
+            }],
+        )
+        .await
+        .expect("replace File Item hash to v2");
+    // NOTE: intentionally NO `host.revoke_file_hash()` call!
+    let (post_replace_status, _) = uds_http_get(
+        &file_client_a,
+        &replace_ticket.path,
+        &[("range", "bytes=0-31"), ("if-match", &replace_ticket.etag)],
+    )
+    .await;
+    assert_eq!(
+        post_replace_status,
+        StatusCode::FORBIDDEN,
+        "previously issued ticket for replaced file hash must return 403 immediately"
+    );
+
+    // (c) Single grant revocation invalidates ONLY that grant's tickets; workspace revocation invalidates all.
+    let ws_b_ticket_1 = ws_b1_rpc
+        .open_read(&ws_b_manifest.hash, 60)
+        .await
+        .expect("issue ws-b ticket 1");
+    let ws_b_ticket_2 = ws_b2_rpc
+        .open_read(&ws_b_manifest.hash, 60)
+        .await
+        .expect("issue ws-b ticket 2");
+    let (b1_ok, b1_bytes) = uds_http_get(
+        &file_client_b1,
+        &ws_b_ticket_1.path,
+        &[("range", "bytes=0-15"), ("if-match", &ws_b_ticket_1.etag)],
+    )
+    .await;
+    assert_eq!(b1_ok, StatusCode::PARTIAL_CONTENT);
+    assert_eq!(b1_bytes.as_ref(), &ws_b_bytes[..16]);
+
+    assert!(host.revoke_file_grant(&ws_b_grant_1));
+    let (b1_revoked, _) = uds_http_get(
+        &file_client_b1,
+        &ws_b_ticket_1.path,
+        &[("range", "bytes=0-15"), ("if-match", &ws_b_ticket_1.etag)],
+    )
+    .await;
+    assert_eq!(
+        b1_revoked,
+        StatusCode::FORBIDDEN,
+        "revoking grant 1 must immediately invalidate tickets bound to grant 1"
+    );
+    let (b2_still_ok, b2_bytes) = uds_http_get(
+        &file_client_b2,
+        &ws_b_ticket_2.path,
+        &[("range", "bytes=0-15"), ("if-match", &ws_b_ticket_2.etag)],
+    )
+    .await;
+    assert_eq!(
+        b2_still_ok,
+        StatusCode::PARTIAL_CONTENT,
+        "sibling grant 2 for ws-b must survive revoking grant 1"
+    );
+    assert_eq!(b2_bytes.as_ref(), &ws_b_bytes[..16]);
+
+    assert_eq!(host.revoke_file_workspace(OTHER_WORKSPACE), 1);
+    let (b2_revoked, _) = uds_http_get(
+        &file_client_b2,
+        &ws_b_ticket_2.path,
+        &[("range", "bytes=0-15"), ("if-match", &ws_b_ticket_2.etag)],
+    )
+    .await;
+    assert_eq!(
+        b2_revoked,
+        StatusCode::FORBIDDEN,
+        "revoking workspace must immediately invalidate all remaining tickets for that workspace"
+    );
+    let b2_reopen_err = ws_b2_rpc
+        .open_read(&ws_b_manifest.hash, 60)
+        .await
+        .err()
+        .expect("revoked workspace grant must fail new open_read");
+    assert!(
+        matches!(b2_reopen_err, FileError::Remote(ref e) if e.code == ErrorCode::PermissionDenied)
+    );
+
     // 8. Clean shutdown with zero leaked CAS reader pins and full FileHttp reader capacity restored.
     let cas_store = host.files().files().store();
     let file_http = host.file_http().expect("listening FileHttp handle");
 
     // Exercise a full streaming read right before shutdown and ensure clean drain.
     let (full_status, full_video_body) =
-        uds_http_get(&client, &video_ticket.path, &[("if-match", &video_ticket.etag)]).await;
+        uds_http_get(&file_client_a, &video_ticket.path, &[("if-match", &video_ticket.etag)]).await;
     assert_eq!(full_status, StatusCode::OK);
     assert_eq!(full_video_body.as_ref(), video_bytes.as_slice());
 
@@ -1354,6 +1687,9 @@ async fn f01_views_isolation_cross_dir_search_and_authorized_uds_file_http() {
         .expect("close cache")
         .expect("cache clean close");
     drop(remote_lib);
+    file_client_a.close().await;
+    file_client_b1.close().await;
+    file_client_b2.close().await;
     client.close().await;
 
     let close_host: Arc<TroveHost> = host;
@@ -1362,21 +1698,20 @@ async fn f01_views_isolation_cross_dir_search_and_authorized_uds_file_http() {
         .expect("host close timeout")
         .expect("host clean close");
 
-    assert_eq!(
-        cas_store.pin_count(&image_manifest.hash).unwrap(),
-        0,
-        "image CAS blob leaked a pin"
-    );
-    assert_eq!(
-        cas_store.pin_count(&video_manifest.hash).unwrap(),
-        0,
-        "video CAS blob leaked a pin"
-    );
-    assert_eq!(
-        cas_store.pin_count(&orphan_manifest.hash).unwrap(),
-        0,
-        "orphan CAS blob leaked a pin"
-    );
+    for (label, hash) in [
+        ("image", &image_manifest.hash),
+        ("video", &video_manifest.hash),
+        ("orphan", &orphan_manifest.hash),
+        ("ws-b", &ws_b_manifest.hash),
+        ("replaceable-v1", &replaceable_v1_manifest.hash),
+        ("replaceable-v2", &replaceable_v2_manifest.hash),
+    ] {
+        assert_eq!(
+            cas_store.pin_count(hash).unwrap(),
+            0,
+            "{label} CAS blob leaked a pin"
+        );
+    }
     assert_eq!(
         file_http.available_readers(),
         MAX_HTTP_READERS,

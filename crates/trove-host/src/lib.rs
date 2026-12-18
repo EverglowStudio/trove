@@ -32,8 +32,9 @@ use std::{
     path::PathBuf,
     sync::{Arc, Mutex},
 };
-pub use transport::Endpoints;
-pub use transport::platform_router;
+pub use transport::{
+    Endpoints, FILE_GRANT_HEADER, WORKSPACE_HEADER, file_grant_headers, platform_router,
+};
 use trove_management::{Management, ManagementStore};
 use weft_file_host::FileHost;
 pub use weft_ingest::jobs::JobBudget;
@@ -64,6 +65,7 @@ pub struct TroveHost {
     cas_origin: execution_placement::CasOrigin,
     derived_activity: Arc<search_warmup::DerivedActivity>,
     file_http: Arc<Mutex<Option<weft_core::file_http::FileHttp>>>,
+    file_grants: Arc<transport::FileWorkspaceGrants>,
     #[cfg(target_os = "macos")]
     startup_views: tokio::sync::watch::Sender<bool>,
     local_stop: tokio_util::sync::CancellationToken,
@@ -322,6 +324,7 @@ impl TroveHost {
                         cas_origin,
                         derived_activity,
                         file_http: Arc::new(Mutex::new(None)),
+                        file_grants: Arc::new(transport::FileWorkspaceGrants::default()),
                         #[cfg(target_os = "macos")]
                         startup_views: tokio::sync::watch::channel(false).0,
                         local_stop: tokio_util::sync::CancellationToken::new(),
@@ -341,6 +344,54 @@ impl TroveHost {
     }
     pub fn management(&self) -> Arc<Management> {
         self.management.clone()
+    }
+
+    /// Issue a 64-lowercase-hex local UDS file-read capability token bound strictly
+    /// to `workspace_id`. Callers pass it in `x-trove-file-grant` (optionally with
+    /// matching `x-trove-workspace`), e.g. via `file_grant_headers` and
+    /// `weft_core::client::Client::unix_with_headers`.
+    pub fn grant_file_workspace(&self, workspace_id: &str) -> Result<String> {
+        let admission = self.admission.lock().expect("Trove host admission");
+        if admission.close.is_some() {
+            return Err(Error::Invalid("host closing"));
+        }
+        drop(admission);
+        self.file_grants.issue(workspace_id)
+    }
+
+    /// Immediately revoke one previously issued UDS file workspace grant token and
+    /// invalidate every `FileHttp` read ticket bound to that grant.
+    pub fn revoke_file_grant(&self, token: &str) -> bool {
+        let Some(scope) = self.file_grants.revoke_token(token) else {
+            return false;
+        };
+        if let Some(file_http) = self
+            .file_http
+            .lock()
+            .expect("Trove host file_http")
+            .as_ref()
+        {
+            file_http.revoke_scope(&scope);
+        }
+        true
+    }
+
+    /// Immediately revoke all UDS file grants for `workspace_id` and invalidate
+    /// every `FileHttp` read ticket bound to those grants.
+    pub fn revoke_file_workspace(&self, workspace_id: &str) -> usize {
+        let scopes = self.file_grants.revoke_workspace(workspace_id);
+        if let Some(file_http) = self
+            .file_http
+            .lock()
+            .expect("Trove host file_http")
+            .as_ref()
+        {
+            for scope in &scopes {
+                file_http.revoke_scope(scope);
+            }
+            file_http.revoke_scope(workspace_id);
+        }
+        scopes.len()
     }
 
     /// Immediately invalidate all issued UDS `FileHttp` read tickets for `hash`
@@ -648,6 +699,7 @@ impl TroveHost {
         let local_stop = self.local_stop.clone();
         let platform_stop = self.platform_stop.clone();
         let file_http = self.file_http.clone();
+        let file_grants = self.file_grants.clone();
         let transport = admission.transport.clone();
         let management = self.management.clone();
         let files = self.files.clone();
@@ -689,6 +741,7 @@ impl TroveHost {
             };
             local_stop.cancel();
             platform_stop.cancel();
+            file_grants.clear();
             if let Some(http) = file_http.lock().expect("Trove host file_http").as_ref() {
                 http.begin_close();
             }
@@ -788,6 +841,7 @@ impl Drop for TroveHost {
             }
             self.local_stop.cancel();
             self.platform_stop.cancel();
+            self.file_grants.clear();
             if let Some(http) = self.file_http.lock().expect("Trove host file_http").as_ref() {
                 http.begin_close();
             }

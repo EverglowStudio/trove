@@ -25,13 +25,20 @@ Connect API and `trove --socket …` CLI.
 
 The platform socket serves existing Item/route/relay controls, `CatalogSearch`
 (including `CatalogSearch/Readiness`), and authorized local `FileHttp` / `FileService`
-blob reads (`weft_core::server::serve_unix_service_with_files`). The UDS file
-authorizer verifies on the local `Owner` that the requested BLAKE3 blob hash belongs
-to an alive, `Ready` `File` Item in an authorized workspace (or the explicit
-`x-trove-workspace` header) and rejects forwarded `x-weft-pair` / `x-weft-remote`
-headers. `TroveHost::revoke_file_hash(&hash)` immediately invalidates previously
-issued `FileHttp` read tickets (also invoked when managed trash deletes a file).
-Same-instance callers may also use `read_file` directly. macOS mounting is an
+blob reads (`weft_core::server::serve_unix_service_with_files`). Callers must
+present a host-issued workspace grant in `x-trove-file-grant` (minted via
+`TroveHost::grant_file_workspace`, with optional matching `x-trove-workspace`;
+missing, unknown, revoked, or mismatched headers fail closed with
+`PermissionDenied`), and forwarded `x-weft-pair` / `x-weft-remote` headers are
+rejected. The UDS file authorizer derives the workspace exclusively from the
+trusted grant, verifies on the local `Owner` that the requested BLAKE3 blob hash
+belongs to an alive, `Ready` `File` Item in that exact `"trove"` workspace, and
+binds the grant scope onto every issued `FileHttp` read ticket. Every `FileHttp`
+GET/HEAD Range read revalidates both grant liveness and the live `Ready` File
+Item binding in SQLite, so Item deletion, hash replacement, sync removal, or
+`TroveHost::revoke_file_grant` / `TroveHost::revoke_file_workspace` immediately
+invalidates already-issued tickets without requiring manual `revoke_file_hash`
+calls. Same-instance callers may also use `read_file` directly. macOS mounting is an
 explicit additional lifetime, described below; no HTTP player listener is added.
 
 Account-private RPCs use the same platform socket with an explicit host

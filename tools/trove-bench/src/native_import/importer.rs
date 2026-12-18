@@ -11,7 +11,7 @@ use super::{
     snapshot::is_valid_cas_hash,
     state::{ImportState, ResumeFingerprint, TRANSFORM_VERSION},
     version_pins::{build_scope_context, register_offline_version_pins},
-    views::{DailyViewEntry, save_daily_views},
+    views::{DailyViewEntry, save_daily_views, save_daily_views_with_owned_ids},
 };
 use clap::{ArgAction, Args};
 use sea_orm::{
@@ -2911,7 +2911,35 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
     if args.views_only {
         progress.emit_transition("views", None, 0, 0, Some("views_only"));
         let views_start = Instant::now();
-        let views = save_daily_views(&library, &provider_specs).await?;
+        let views_state_path = args
+            .state_db
+            .as_deref()
+            .filter(|path| path.to_str() != Some(":memory:"));
+        let views = if let Some(path) = views_state_path {
+            let mut owned_view_ids = if path.is_file() {
+                ImportState::load_view_item_ids_for_space(path, &target_epoch, &space_id).await?
+            } else {
+                BTreeMap::new()
+            };
+            let saved = save_daily_views_with_owned_ids(
+                &library,
+                &provider_specs,
+                Some(&mut owned_view_ids),
+            )
+            .await?;
+            if path.is_file() {
+                ImportState::save_view_item_ids_for_space(
+                    path,
+                    &target_epoch,
+                    &space_id,
+                    &owned_view_ids,
+                )
+                .await?;
+            }
+            saved
+        } else {
+            save_daily_views(&library, &provider_specs).await?
+        };
         timings.views_ms = elapsed_ms(views_start);
         timings.total_ms = elapsed_ms(total_start);
         bundle.close().await?;
@@ -3424,7 +3452,15 @@ async fn run_inner(args: ImportArgs) -> Result<ImportReport, BoxError> {
             apply.batches_applied as u64,
             Some("saving_daily_views"),
         );
-        Box::pin(save_daily_views(&library, &provider_specs)).await?
+        let mut owned_view_ids = state.view_item_ids().clone();
+        let saved = Box::pin(save_daily_views_with_owned_ids(
+            &library,
+            &provider_specs,
+            Some(&mut owned_view_ids),
+        ))
+        .await?;
+        state.record_view_item_ids(&owned_view_ids).await?;
+        saved
     } else {
         Vec::new()
     };

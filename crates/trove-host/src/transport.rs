@@ -1,13 +1,176 @@
 use crate::{Error, Result, TroveHost};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use http::{HeaderName, HeaderValue};
+use std::{
+    collections::HashMap,
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use subtle::ConstantTimeEq;
 use tracing::instrument::WithSubscriber;
 use weft_core::{
-    ConnectError, file_http::FileHttp, files::FileAuthorizer, server::UnixFileAccess,
+    ConnectError,
+    file_http::{FileHttp, TicketAuthorizer},
+    files::FileScopeAuthorizer,
+    server::UnixFileAccess,
     service::Owner,
 };
 use weft_file_host::FileHost;
 
 const MAX_LOCAL_FILE_AUTH_BATCH: u64 = 64;
+const MAX_FILE_WORKSPACE_GRANTS: usize = 1024;
+
+/// Mandatory capability-token header authorizing local UDS `FileService` RPCs
+/// for the single `"trove"` workspace bound to that grant.
+pub const FILE_GRANT_HEADER: &str = "x-trove-file-grant";
+/// Optional client-asserted workspace header. When supplied on UDS `FileService`
+/// requests, it MUST exactly match the workspace bound to `FILE_GRANT_HEADER`.
+pub const WORKSPACE_HEADER: &str = "x-trove-workspace";
+
+/// Construct the UDS default headers (`x-trove-file-grant` + `x-trove-workspace`)
+/// for `weft_core::client::Client::unix_with_headers`.
+pub fn file_grant_headers(
+    workspace_id: &str,
+    grant_token: &str,
+) -> Result<Vec<(HeaderName, HeaderValue)>> {
+    validate_workspace_id(workspace_id)?;
+    if !is_hex_64(grant_token) {
+        return Err(Error::Invalid(
+            "file grant token must be 64 lowercase hexadecimal characters",
+        ));
+    }
+    let mut grant_value = HeaderValue::from_str(grant_token)
+        .map_err(|_| Error::Invalid("invalid file grant header value"))?;
+    grant_value.set_sensitive(true);
+    let workspace_value = HeaderValue::from_str(workspace_id)
+        .map_err(|_| Error::Invalid("invalid workspace header value"))?;
+    Ok(vec![
+        (HeaderName::from_static(FILE_GRANT_HEADER), grant_value),
+        (HeaderName::from_static(WORKSPACE_HEADER), workspace_value),
+    ])
+}
+
+#[derive(Clone)]
+struct GrantEntry {
+    token_digest: [u8; 32],
+    workspace_id: String,
+    scope: String,
+}
+
+#[derive(Default)]
+struct GrantsState {
+    by_token_digest: HashMap<[u8; 32], GrantEntry>,
+    by_scope: HashMap<String, [u8; 32]>,
+}
+
+/// Host-owned registry of workspace-scoped local UDS file read capability grants.
+#[derive(Default)]
+pub(crate) struct FileWorkspaceGrants {
+    state: Mutex<GrantsState>,
+}
+
+impl FileWorkspaceGrants {
+    pub(crate) fn issue(&self, workspace_id: &str) -> Result<String> {
+        validate_workspace_id(workspace_id)?;
+        let mut state = self.state.lock().expect("Trove host file grants");
+        if state.by_token_digest.len() >= MAX_FILE_WORKSPACE_GRANTS {
+            return Err(Error::Invalid("file workspace grant capacity reached"));
+        }
+        let (token, token_digest) = loop {
+            let token = weft_storage::random_secret_hex()
+                .map_err(|_| Error::Invalid("file workspace grant randomness unavailable"))?;
+            let token_digest = *blake3::hash(token.as_bytes()).as_bytes();
+            if !state.by_token_digest.contains_key(&token_digest) {
+                break (token, token_digest);
+            }
+        };
+        let grant_id = uuid::Uuid::now_v7().to_string();
+        let scope = format!("{workspace_id}:{grant_id}");
+        state.by_scope.insert(scope.clone(), token_digest);
+        state.by_token_digest.insert(
+            token_digest,
+            GrantEntry {
+                token_digest,
+                workspace_id: workspace_id.to_owned(),
+                scope,
+            },
+        );
+        Ok(token)
+    }
+
+    fn resolve_token(&self, token: &str) -> Option<(String, String)> {
+        if !is_hex_64(token) {
+            return None;
+        }
+        let digest = *blake3::hash(token.as_bytes()).as_bytes();
+        let state = self.state.lock().ok()?;
+        let entry = state.by_token_digest.get(&digest)?;
+        if !bool::from(entry.token_digest.ct_eq(&digest)) {
+            return None;
+        }
+        Some((entry.workspace_id.clone(), entry.scope.clone()))
+    }
+
+    fn workspace_for_scope(&self, scope: &str) -> Option<String> {
+        let state = self.state.lock().ok()?;
+        let digest = state.by_scope.get(scope)?;
+        let entry = state.by_token_digest.get(digest)?;
+        Some(entry.workspace_id.clone())
+    }
+
+    pub(crate) fn revoke_token(&self, token: &str) -> Option<String> {
+        if !is_hex_64(token) {
+            return None;
+        }
+        let digest = *blake3::hash(token.as_bytes()).as_bytes();
+        let mut state = self.state.lock().expect("Trove host file grants");
+        let entry = state.by_token_digest.remove(&digest)?;
+        state.by_scope.remove(&entry.scope);
+        Some(entry.scope)
+    }
+
+    pub(crate) fn revoke_workspace(&self, workspace_id: &str) -> Vec<String> {
+        let mut state = self.state.lock().expect("Trove host file grants");
+        let targets: Vec<([u8; 32], String)> = state
+            .by_token_digest
+            .iter()
+            .filter(|(_, entry)| entry.workspace_id == workspace_id)
+            .map(|(digest, entry)| (*digest, entry.scope.clone()))
+            .collect();
+        let mut scopes = Vec::with_capacity(targets.len());
+        for (digest, scope) in targets {
+            state.by_token_digest.remove(&digest);
+            state.by_scope.remove(&scope);
+            scopes.push(scope);
+        }
+        scopes
+    }
+
+    pub(crate) fn clear(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.by_token_digest.clear();
+            state.by_scope.clear();
+        }
+    }
+}
+
+fn validate_workspace_id(workspace_id: &str) -> Result<()> {
+    if workspace_id.is_empty()
+        || workspace_id.len() > 128
+        || workspace_id.contains('\0')
+        || HeaderValue::from_str(workspace_id).is_err()
+    {
+        return Err(Error::Invalid("invalid workspace identifier"));
+    }
+    Ok(())
+}
+
+fn is_hex_64(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
 
 #[derive(Clone, Debug)]
 pub struct Endpoints {
@@ -68,14 +231,17 @@ impl TroveHost {
             Some(remux) => remux.register(router),
             None => router,
         };
-        let file_http = FileHttp::new(self.files.files().store());
+        let ticket_authorizer =
+            local_ticket_authorizer(self.files.owner(), self.file_grants.clone());
+        let file_http =
+            FileHttp::with_ticket_authorizer(self.files.files().store(), ticket_authorizer);
         *self.file_http.lock().expect("Trove host file_http") = Some(file_http.clone());
-        let file_authorizer = local_file_authorizer(self.files.owner());
+        let file_authorizer = local_file_authorizer(self.files.owner(), self.file_grants.clone());
         let core = tokio::spawn(
             weft_core::server::serve_unix_service_with_files(
                 platform,
                 weft_core::rpc::configured_service(router),
-                Some(UnixFileAccess::new(file_http, file_authorizer)),
+                Some(UnixFileAccess::scoped(file_http, file_authorizer)),
                 platform_stop.clone(),
             )
             .with_subscriber(self.files.logging().dispatch()),
@@ -207,105 +373,144 @@ pub fn platform_router(
     }
 }
 
-fn parse_workspace_header(
+fn authorize_workspace_grant(
     ctx: &connectrpc::RequestContext,
-) -> std::result::Result<Option<String>, ConnectError> {
+    grants: &FileWorkspaceGrants,
+) -> std::result::Result<(String, String), ConnectError> {
     let headers = ctx.headers();
     if headers.contains_key("x-weft-remote") || headers.contains_key("x-weft-pair") {
         return Err(ConnectError::permission_denied(
             "remote routing requires a local endpoint",
         ));
     }
-    let mut values = headers.get_all("x-trove-workspace").iter();
-    let Some(raw) = values.next() else {
-        return Ok(None);
-    };
-    if values.next().is_some() {
+    let mut grant_values = headers.get_all(FILE_GRANT_HEADER).iter();
+    let Some(raw_grant) = grant_values.next() else {
         return Err(ConnectError::permission_denied(
-            "ambiguous x-trove-workspace header",
+            "missing x-trove-file-grant header",
+        ));
+    };
+    if grant_values.next().is_some() {
+        return Err(ConnectError::permission_denied(
+            "ambiguous x-trove-file-grant header",
         ));
     }
-    let workspace = raw.to_str().map_err(|_| {
-        ConnectError::invalid_argument("x-trove-workspace must be valid UTF-8")
-    })?;
-    if workspace.is_empty() || workspace.len() > 128 || workspace.contains('\0') {
-        return Err(ConnectError::invalid_argument(
-            "invalid x-trove-workspace header",
-        ));
+    let grant_token = raw_grant
+        .to_str()
+        .map_err(|_| ConnectError::permission_denied("invalid x-trove-file-grant header"))?;
+    let (trusted_workspace, bound_scope) = grants
+        .resolve_token(grant_token)
+        .ok_or_else(|| ConnectError::permission_denied("unknown or revoked file workspace grant"))?;
+
+    let mut workspace_values = headers.get_all(WORKSPACE_HEADER).iter();
+    if let Some(raw_workspace) = workspace_values.next() {
+        if workspace_values.next().is_some() {
+            return Err(ConnectError::permission_denied(
+                "ambiguous x-trove-workspace header",
+            ));
+        }
+        let asserted_workspace = raw_workspace
+            .to_str()
+            .map_err(|_| ConnectError::permission_denied("invalid x-trove-workspace header"))?;
+        if asserted_workspace.is_empty()
+            || asserted_workspace.len() > 128
+            || asserted_workspace.contains('\0')
+            || asserted_workspace != trusted_workspace
+        {
+            return Err(ConnectError::permission_denied(
+                "x-trove-workspace does not match file grant",
+            ));
+        }
     }
-    Ok(Some(workspace.to_owned()))
+    Ok((trusted_workspace, bound_scope))
 }
 
-/// Per-blob UDS file authorizer verifying that `hash` is currently bound to an alive,
-/// locally Ready `File` Item in an authorized `"trove"` workspace on the local `Owner`.
-fn local_file_authorizer(owner: Arc<Owner>) -> FileAuthorizer {
+/// Per-blob UDS file authorizer verifying that the caller presents an active
+/// host-issued workspace grant (`x-trove-file-grant`, with optional matching
+/// `x-trove-workspace`) and that `hash` is currently bound to an alive, locally
+/// Ready `File` Item in that exact `"trove"` workspace on the local `Owner`.
+/// Returns `Ok(Some(bound_scope))` so `UnixFileAccess::scoped` binds the grant
+/// scope onto every issued `FileHttp` read ticket.
+fn local_file_authorizer(
+    owner: Arc<Owner>,
+    grants: Arc<FileWorkspaceGrants>,
+) -> FileScopeAuthorizer {
     Arc::new(move |ctx, hash| {
         let owner = owner.clone();
         let hash = hash.to_owned();
-        let header_result = parse_workspace_header(ctx);
+        let auth_result = authorize_workspace_grant(ctx, &grants);
         Box::pin(async move {
-            let workspace = header_result?;
-            authorize_local_file_hash(&owner, workspace.as_deref(), &hash).await
+            let (trusted_workspace, bound_scope) = auth_result?;
+            if is_local_file_hash_authorized(&owner, &trusted_workspace, &hash).await? {
+                Ok(Some(bound_scope))
+            } else {
+                Err(ConnectError::permission_denied(
+                    "blob is not bound to an authorized ready file item",
+                ))
+            }
         })
     })
 }
 
-async fn authorize_local_file_hash(
+/// Live per-request `FileHttp` ticket revalidator. Fails closed (`false`) if the
+/// bound workspace grant was revoked OR if `hash` is no longer bound to an alive,
+/// locally Ready `File` Item in that exact bound `"trove"` workspace.
+fn local_ticket_authorizer(
+    owner: Arc<Owner>,
+    grants: Arc<FileWorkspaceGrants>,
+) -> TicketAuthorizer {
+    Arc::new(move |hash, bound_scope| {
+        let owner = owner.clone();
+        let hash = hash.to_owned();
+        let trusted_workspace = bound_scope.and_then(|scope| grants.workspace_for_scope(scope));
+        Box::pin(async move {
+            let Some(workspace) = trusted_workspace else {
+                return false;
+            };
+            is_local_file_hash_authorized(&owner, &workspace, &hash)
+                .await
+                .unwrap_or(false)
+        })
+    })
+}
+
+async fn is_local_file_hash_authorized(
     owner: &Arc<Owner>,
-    workspace: Option<&str>,
+    workspace: &str,
     hash: &str,
-) -> std::result::Result<(), ConnectError> {
+) -> std::result::Result<bool, ConnectError> {
     use weft_storage::sea_orm::{
         ConnectionTrait,
-        sea_query::{Alias, Cond, Expr, ExprTrait, JoinType, Order, Query},
+        sea_query::{Alias, Expr, ExprTrait, JoinType, Order, Query},
     };
-    if hash.len() != 64
-        || !hash
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
+    if !is_hex_64(hash) {
         return Err(ConnectError::invalid_argument(
             "hash must be 64 lowercase hexadecimal characters",
         ));
     }
+    if workspace.is_empty() || workspace.len() > 128 || workspace.contains('\0') {
+        return Ok(false);
+    }
     let hash = hash.to_owned();
-    let workspace = workspace.map(str::to_owned);
-    let authorized = owner
+    let workspace = workspace.to_owned();
+    owner
         .storage(move |store| {
             Box::pin(async move {
                 let conn = store.connection();
-                let mut cursor: Option<(String, String)> = None;
+                let mut cursor: Option<String> = None;
                 loop {
                     let mut ready_query = Query::select();
                     ready_query
-                        .column(Alias::new("workspace_id"))
                         .column(Alias::new("item_id"))
                         .column(Alias::new("verified_bytes"))
                         .from(Alias::new("weft_item_local_file"))
                         .and_where(Expr::col(Alias::new("hash")).eq(hash.as_str()))
                         .and_where(Expr::col(Alias::new("app_id")).eq("trove"))
+                        .and_where(Expr::col(Alias::new("workspace_id")).eq(workspace.as_str()))
                         .and_where(Expr::col(Alias::new("status")).eq("ready"))
-                        .order_by(Alias::new("workspace_id"), Order::Asc)
                         .order_by(Alias::new("item_id"), Order::Asc)
                         .limit(MAX_LOCAL_FILE_AUTH_BATCH);
-                    if let Some(ws) = workspace.as_deref() {
-                        ready_query.and_where(Expr::col(Alias::new("workspace_id")).eq(ws));
-                    }
-                    if let Some((after_ws, after_id)) = cursor.as_ref() {
-                        ready_query.cond_where(
-                            Cond::any()
-                                .add(Expr::col(Alias::new("workspace_id")).gt(after_ws.as_str()))
-                                .add(
-                                    Cond::all()
-                                        .add(
-                                            Expr::col(Alias::new("workspace_id"))
-                                                .eq(after_ws.as_str()),
-                                        )
-                                        .add(
-                                            Expr::col(Alias::new("item_id")).gt(after_id.as_str()),
-                                        ),
-                                ),
-                        );
+                    if let Some(after_id) = cursor.as_deref() {
+                        ready_query.and_where(Expr::col(Alias::new("item_id")).gt(after_id));
                     }
                     let rows = conn
                         .query_all(&ready_query)
@@ -315,18 +520,15 @@ async fn authorize_local_file_hash(
                         return Ok(false);
                     }
                     let batch_len = rows.len();
-                    let mut last_key = None;
+                    let mut last_id = None;
                     for row in rows {
-                        let ws: String = row
-                            .try_get("", "workspace_id")
-                            .map_err(|error| Owner::storage_error(weft_storage::StoreError::from(error)))?;
                         let item_id: String = row
                             .try_get("", "item_id")
                             .map_err(|error| Owner::storage_error(weft_storage::StoreError::from(error)))?;
                         let verified_bytes: i64 = row
                             .try_get("", "verified_bytes")
                             .map_err(|error| Owner::storage_error(weft_storage::StoreError::from(error)))?;
-                        last_key = Some((ws.clone(), item_id.clone()));
+                        last_id = Some(item_id.clone());
                         let Ok(uuid) = uuid::Uuid::parse_str(&item_id) else {
                             continue;
                         };
@@ -346,7 +548,7 @@ async fn authorize_local_file_hash(
                             )
                             .and_where(
                                 Expr::col((Alias::new("k"), Alias::new("workspace_id")))
-                                    .eq(ws.as_str()),
+                                    .eq(workspace.as_str()),
                             )
                             .and_where(
                                 Expr::col((Alias::new("i"), Alias::new("item_id")))
@@ -374,16 +576,9 @@ async fn authorize_local_file_hash(
                     if (batch_len as u64) < MAX_LOCAL_FILE_AUTH_BATCH {
                         return Ok(false);
                     }
-                    cursor = last_key;
+                    cursor = last_id;
                 }
             })
         })
-        .await?;
-    if authorized {
-        Ok(())
-    } else {
-        Err(ConnectError::permission_denied(
-            "blob is not bound to an authorized ready file item",
-        ))
-    }
+        .await
 }

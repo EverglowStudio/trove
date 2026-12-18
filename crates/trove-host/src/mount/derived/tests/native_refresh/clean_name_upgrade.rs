@@ -4,9 +4,14 @@ use super::*;
 use unicode_normalization::UnicodeNormalization;
 
 // Before the dual budget, only provider components participated in the digest.
-fn previous_plan(plan: &ViewPlan, root: &DirectoryKey) -> DerivedPlan {
+fn previous_plan(
+    plan: &ViewPlan,
+    root: &DirectoryKey,
+    view_item_id: &str,
+    selection_path: &[String],
+) -> DerivedPlan {
     let mut plan = plan.clone();
-    let mut encoded = mount_plan(&plan, root).unwrap();
+    let mut encoded = mount_plan_for_view(&plan, root, view_item_id, &[], selection_path).unwrap();
     let inputs = plan.digest_inputs().unwrap();
     let mut providers = inputs.component_refs();
     providers.retain(|(id, _)| id.starts_with("provider:"));
@@ -23,7 +28,13 @@ fn previous_plan(plan: &ViewPlan, root: &DirectoryKey) -> DerivedPlan {
     plan.generation.plan = digest(&DerivedDirectory {
         key: b"trove:plan".to_vec(),
     });
-    encoded.bytes = serde_json::to_vec(&plan).unwrap();
+    let stored = StoredMountPlan {
+        plan,
+        view_item_id: Some(view_item_id.to_owned()),
+        subroot: Vec::new(),
+        selection_path: selection_path.to_vec(),
+    };
+    encoded.bytes = serde_json::to_vec(&stored).unwrap();
     encoded.digest = digest(&encoded.root);
     encoded
 }
@@ -149,29 +160,6 @@ async fn exercise_upgrade() {
             .clone();
         selections.push((item_id, name, path));
     }
-    let before = ItemReadVersion::from(&library.state().await.unwrap());
-    let mut previous = PreviousNames {
-        reader: Namespace::new(host.files().owner()),
-        plans: BTreeMap::new(),
-        title,
-    };
-    let mut requests = Vec::new();
-    for (item_id, name, path) in selections {
-        let plan = views.open_mount(item_id.clone()).await.unwrap();
-        let encoded = mount_plan(&plan, &plan.root).unwrap();
-        let old = previous_plan(&plan, &plan.root);
-        previous.plans.insert(old.digest.clone(), encoded);
-        requests.push((
-            item_id,
-            path,
-            DerivedMount {
-                boundary_id: id(),
-                parent: OccurrenceId::ROOT,
-                name: name.into(),
-                plan: old,
-            },
-        ));
-    }
     let query = QueryRef {
         id: "test:files".into(),
         version: 1,
@@ -186,40 +174,76 @@ async fn exercise_upgrade() {
         result_unit: ResultUnit::Work,
     }])
     .unwrap();
-    let hash_plan = ViewPlan::new(
-        ViewDefinition {
-            identity: ViewRef {
-                id: "trove:objects".into(),
-                version: 1,
-            },
-            query,
-            unit: DateUnitSelector::Identity,
-            dates: presets::default_dates(),
-            minimum_date: None,
-            order: vec![],
-            providers: vec![],
-            tree: Node {
-                id: "files".into(),
-                operation: Operation::Members {
-                    name: NameTemplate {
-                        tokens: vec![NameToken::FileHash],
-                        separator: String::new(),
-                    },
-                    open: MemberOpen::File,
+    let hash_def = ViewDefinition {
+        identity: ViewRef {
+            id: "trove:objects".into(),
+            version: 1,
+        },
+        query: query.clone(),
+        unit: DateUnitSelector::Identity,
+        dates: presets::default_dates(),
+        minimum_date: None,
+        order: vec![],
+        providers: vec![],
+        tree: Node {
+            id: "files".into(),
+            operation: Operation::Members {
+                name: NameTemplate {
+                    tokens: vec![NameToken::FileHash],
+                    separator: String::new(),
                 },
+                open: MemberOpen::File,
             },
         },
-        &registry,
-        &library.state().await.unwrap(),
-    )
-    .unwrap();
+    };
+    let hash_view_id = views
+        .create(
+            id(),
+            None,
+            ViewSpec::for_mount(
+                "_objects",
+                hash_def,
+                registry.compile(&query).unwrap(),
+                Vec::new(),
+                true,
+            ),
+            true,
+        )
+        .await
+        .unwrap()
+        .created_items[CREATED_VIEW]
+        .clone();
+    let before = ItemReadVersion::from(&library.state().await.unwrap());
+    let mut previous = PreviousNames {
+        reader: Namespace::new(host.files().owner()),
+        plans: BTreeMap::new(),
+        title,
+    };
+    let mut requests = Vec::new();
+    for (item_id, name, path) in selections {
+        let plan = views.open_mount(item_id.clone()).await.unwrap();
+        let encoded = mount_plan_for_view(&plan, &plan.root, &item_id, &[], &[]).unwrap();
+        let old = previous_plan(&plan, &plan.root, &item_id, &[]);
+        previous.plans.insert(old.digest.clone(), encoded);
+        requests.push((
+            item_id,
+            path,
+            DerivedMount {
+                boundary_id: id(),
+                parent: OccurrenceId::ROOT,
+                name: name.into(),
+                plan: old,
+            },
+        ));
+    }
+    let hash_plan = views.open_mount(hash_view_id.clone()).await.unwrap();
     let hash_request = DerivedMount {
         boundary_id: id(),
         parent: OccurrenceId::ROOT,
         name: "_objects".into(),
-        plan: previous_plan(&hash_plan, &hash_plan.root),
+        plan: previous_plan(&hash_plan, &hash_plan.root, &hash_view_id, &[]),
     };
-    let encoded = mount_plan(&hash_plan, &hash_plan.root).unwrap();
+    let encoded = mount_plan_for_view(&hash_plan, &hash_plan.root, &hash_view_id, &[], &[]).unwrap();
     assert_eq!(hash_request.plan, encoded);
     previous.plans.insert(encoded.digest.clone(), encoded);
     let mut options = config.options();
@@ -261,12 +285,12 @@ async fn exercise_upgrade() {
         .await
         .unwrap()
         .unwrap();
-    assert!(
+    assert!(matches!(
         rule_switch::plan_rule_switch(&host.files(), &hash_current, &providers)
             .await
-            .unwrap()
-            .is_none()
-    );
+            .unwrap(),
+        rule_switch::RuleSwitchDecision::Keep
+    ));
     assert_eq!(
         hash_current.binding.generation_id,
         hash_root.canonical_item_id
@@ -280,19 +304,20 @@ async fn exercise_upgrade() {
         assert_eq!(current.binding.plan, desired.plan);
         let plan = library.view_store().open_mount(item_id.clone()).await.unwrap();
         assert!(!can_defer_startup_rule_switch(&current.binding.plan, &plan));
-        desired.plan = mount_plan(&plan, &plan.root).unwrap();
+        desired.plan = mount_plan_for_view(&plan, &plan.root, &item_id, &[], &[]).unwrap();
         assert_eq!(desired.plan.root, current.binding.plan.root);
         // A selection may have published only a child directory. Rechecking
         // the same program must preserve that exact key across a digest change.
+        let first_component = path.split('/').next().unwrap().to_owned();
         let child = library
             .view_store()
             .lookup_mount(
-                item_id,
+                item_id.clone(),
                 ViewLookupRequest {
                     view: plan.definition.identity.clone(),
                     directory: plan.root.clone(),
                     generation: plan.generation.clone(),
-                    name: path.split('/').next().unwrap().to_owned(),
+                    name: first_component.clone(),
                 },
             )
             .await
@@ -302,13 +327,20 @@ async fn exercise_upgrade() {
         let ViewTarget::Directory { key } = child.target else {
             panic!("expected a selectable subdirectory");
         };
+        let selection_path = vec![first_component];
         let mut nested = current.clone();
-        nested.binding.plan = previous_plan(&plan, &key);
-        let switch = rule_switch::plan_rule_switch(&host.files(), &nested, &providers)
-            .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(switch.desired.plan, mount_plan(&plan, &key).unwrap());
+        nested.binding.plan = previous_plan(&plan, &key, &item_id, &selection_path);
+        let rule_switch::RuleSwitchDecision::Replace(switch) =
+            rule_switch::plan_rule_switch(&host.files(), &nested, &providers)
+                .await
+                .unwrap()
+        else {
+            panic!("expected Replace decision for nested stale renderer digest");
+        };
+        assert_eq!(
+            switch.desired.plan,
+            mount_plan_for_view(&plan, &key, &item_id, &[], &selection_path).unwrap()
+        );
         assert!(
             catalog
                 .derived_rule_switch_needed(mount_id, &desired)
@@ -326,10 +358,13 @@ async fn exercise_upgrade() {
         // No --view selections. The startup reconciler sees only the retained
         // boundary, saved programs and live provider rules. Drive the native
         // publisher callbacks directly on this unmounted test catalog.
-        let switch = rule_switch::plan_rule_switch(&host.files(), &current, &providers)
-            .await
-            .unwrap()
-            .unwrap();
+        let rule_switch::RuleSwitchDecision::Replace(switch) =
+            rule_switch::plan_rule_switch(&host.files(), &current, &providers)
+                .await
+                .unwrap()
+        else {
+            panic!("expected Replace decision for stale renderer digest");
+        };
         assert_eq!(switch.desired, desired);
         let candidate = mount
             .prepare_derived_rule_switch(

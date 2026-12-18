@@ -120,7 +120,8 @@ impl Namespace {
     ) -> CatalogResult<(DerivedRefresh, &'static str)> {
         let current = window.current;
         let target = window.target;
-        let plan = decode_plan(&current.plan)?;
+        let stored = decode_stored_plan(&current.plan)?;
+        let plan = stored.plan;
         let root: DirectoryKey = decode(&current.plan.root.key, MAX_DERIVED_KEY_BYTES)?;
         let key = target.space.clone();
         let expected = target.version.clone();
@@ -177,7 +178,13 @@ impl Namespace {
                 .with_input_version(&target.space, &target.version)
                 .map_err(catalog_error)?;
             return Ok((
-                DerivedRefresh::Unchanged(mount_plan(&rebound, &root)?),
+                DerivedRefresh::Unchanged(encode_stored_plan(
+                    &rebound,
+                    &root,
+                    stored.view_item_id.as_deref(),
+                    &stored.subroot,
+                    &stored.selection_path,
+                )?),
                 "unaffected",
             ));
         }

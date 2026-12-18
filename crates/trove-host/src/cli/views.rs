@@ -19,8 +19,6 @@ use sha2::{Digest, Sha256};
 #[cfg(target_os = "macos")]
 use std::{collections::BTreeSet, future::Future, time::Instant};
 #[cfg(target_os = "macos")]
-use trove_core::library::views::{ViewLookupRequest, ViewTarget};
-#[cfg(target_os = "macos")]
 use trove_host::{
     mount::{Mounted, derived},
     progress::{ProgressCursor, ProgressEmitter, ProgressUpdate},
@@ -628,55 +626,52 @@ pub(super) async fn publish(
         let mount_digest = mount.mount_plan_digest()?;
         let merged_providers =
             derived::overlay_runtime_providers(&mount.definition.providers, &runtime_providers);
-        let mut effective_path = mount.subroot.clone();
-        if !selection.path.is_empty() && selection.path != effective_path {
-            effective_path.extend(selection.path.iter().cloned());
-        }
+        let effective_path = derived::compose_effective_path(&mount.subroot, &selection.path);
         let (plan, directory) = retry_stale_view(
             STALE_VIEW_OPEN_MAX_ATTEMPTS,
             Duration::from_millis(50),
             || {
                 let library = &library;
                 let effective_path = &effective_path;
+                let mount_subroot = &mount.subroot;
                 let merged_providers = &merged_providers;
                 async move {
-                    let plan = library
-                        .view_store()
-                        .open_mount_with_runtime_providers(
+                    let views = library.view_store();
+                    let map_subroot_err = |err: ConnectError| {
+                        if err.code == ErrorCode::NotFound {
+                            StaleViewError::Invalid("--view path does not exist")
+                        } else if err.code == ErrorCode::FailedPrecondition {
+                            StaleViewError::Invalid("--view path is not a directory")
+                        } else {
+                            StaleViewError::Connect(err)
+                        }
+                    };
+                    let (plan, mut directory) = views
+                        .open_mount_effective_root(
                             selection.item_id.clone(),
-                            merged_providers,
+                            Some(merged_providers.as_slice()),
                         )
-                        .await?;
-                    let mut directory = plan.root.clone();
-                    for name in effective_path {
-                        let result = library
-                            .view_store()
-                            .lookup_mount_with_runtime_providers(
-                                selection.item_id.clone(),
-                                merged_providers,
-                                ViewLookupRequest {
-                                    view: plan.definition.identity.clone(),
-                                    directory,
-                                    generation: plan.generation.clone(),
-                                    name: name.clone(),
-                                },
-                            )
-                            .await?;
-                        let Some(entry) = result.entry else {
-                            return Err(StaleViewError::Invalid("--view path does not exist"));
-                        };
-                        let ViewTarget::Directory { key } = entry.target else {
-                            return Err(StaleViewError::Invalid("--view path is not a directory"));
-                        };
-                        directory = key;
+                        .await
+                        .map_err(map_subroot_err)?;
+                    if effective_path != mount_subroot {
+                        directory = views
+                            .resolve_subroot(&plan, effective_path)
+                            .await
+                            .map_err(map_subroot_err)?;
                     }
                     Ok((plan, directory))
                 }
             },
         )
         .await?;
-        let encoded =
-            derived::mount_plan(&plan, &directory).map_err(weft_file_host::Error::from)?;
+        let encoded = derived::mount_plan_for_view(
+            &plan,
+            &directory,
+            &selection.item_id,
+            &mount.subroot,
+            &selection.path,
+        )
+        .map_err(weft_file_host::Error::from)?;
         let boundary_id = host
             .management()
             .store
@@ -698,6 +693,28 @@ pub(super) async fn publish(
                 .derived_generations(mount_id)
                 .await
                 .map_err(weft_file_host::Error::from)?;
+        }
+        // If this exact persisted `trove:view` boundary changed its effective subroot,
+        // withdraw the old root first so a fresh generation with the new root can publish.
+        let mut rebind_previous_gen = None;
+        if let Some(previous_root_row) = generations.iter().find(|row| {
+            row.boundary_id == boundary_id
+                && row.phase == DerivedPhase::Current
+                && row.parent == parent
+                && row.name == selection.name
+                && row.binding.plan.format == derived::FORMAT
+                && row.binding.plan.root != encoded.root
+                && derived::stored_view_item_id(&row.binding.plan).as_deref()
+                    == Some(selection.item_id.as_str())
+        }) {
+            let prev_gen_id = previous_root_row.binding.generation_id.clone();
+            if host.unpublish_view(boundary_id.clone()).await? {
+                rebind_previous_gen = Some(prev_gen_id);
+                generations = catalog
+                    .derived_generations(mount_id)
+                    .await
+                    .map_err(weft_file_host::Error::from)?;
+            }
         }
         let desired_mount = weft_mount_catalog::DerivedMount {
             boundary_id: boundary_id.clone(),
@@ -753,6 +770,9 @@ pub(super) async fn publish(
                             plan,
                             directory,
                             expected: Some(stamp),
+                            view_item_id: Some(selection.item_id.clone()),
+                            subroot: mount.subroot.clone(),
+                            selection_path: selection.path.clone(),
                         })
                         .await?;
                         "hot_swap"
@@ -760,16 +780,21 @@ pub(super) async fn publish(
                 }
             }
             BoundaryAction::InitialPublish => {
+                let operation_key = match &rebind_previous_gen {
+                    Some(prev_gen_id) => swap_operation_key(
+                        mount_id,
+                        parent,
+                        &boundary_id,
+                        prev_gen_id,
+                        &encoded.digest,
+                    ),
+                    None => identity_key(b"publication", mount_id, parent, &selection.item_id),
+                };
                 host.publish_view(derived::Publication {
                     operation_id: host
                         .management()
                         .store
-                        .reserve_named_uuid(identity_key(
-                            b"publication",
-                            mount_id,
-                            parent,
-                            &selection.item_id,
-                        ))
+                        .reserve_named_uuid(operation_key)
                         .await?,
                     boundary_id,
                     parent,
@@ -777,9 +802,16 @@ pub(super) async fn publish(
                     plan,
                     directory,
                     expected: None,
+                    view_item_id: Some(selection.item_id.clone()),
+                    subroot: mount.subroot.clone(),
+                    selection_path: selection.path.clone(),
                 })
                 .await?;
-                "initial_publish"
+                if rebind_previous_gen.is_some() {
+                    "rebind_subroot"
+                } else {
+                    "initial_publish"
+                }
             }
         };
         tracing::info!(

@@ -81,16 +81,30 @@ pub fn overlay_runtime_providers(
     merged.into_values().collect()
 }
 
+/// Compose a `trove:view`'s `mount.subroot` with an optional CLI `--view ID/PATH=NAME`
+/// path suffix without duplicating a matching prefix.
+pub fn compose_effective_path(subroot: &[String], selection_path: &[String]) -> Vec<String> {
+    let mut effective = subroot.to_vec();
+    if selection_path.is_empty() || selection_path == effective.as_slice() {
+        return effective;
+    }
+    if !effective.is_empty() && selection_path.starts_with(&effective) {
+        return selection_path.to_vec();
+    }
+    effective.extend(selection_path.iter().cloned());
+    effective
+}
+
 /// Decide whether a startup `BoundaryAction::HotSwap` on a preset mount view
 /// can be safely deferred to background `rule_switch::maintain` (which keeps
 /// the live `Current` generation readable and uses CoW reuse).
 ///
-/// Only returns `true` when the active `Current` generation decodes as a
-/// preset (current or cryptographically verified legacy preset) whose user
-/// overrides (`identity`, `query`, `unit`, `dates`, `minimum_date`, `order`)
-/// and compiled `matching` query are identical to the newly opened `plan`.
-/// Any CRDT user-override or matching edit stays on the synchronous hot-swap
-/// path so edits are never stranded.
+/// Only returns `true` when the active `Current` generation passes strict
+/// current-format `decode_stored_plan` as a preset whose user overrides
+/// (`identity`, `query`, `unit`, `dates`, `minimum_date`, `order`) and
+/// compiled `matching` query are identical to the newly opened `plan`.
+/// Incompatible plans and CRDT user-override or matching edits stay on the
+/// synchronous hot-swap path so edits are never stranded.
 pub fn can_defer_startup_rule_switch(
     current_encoded: &DerivedPlan,
     opened_plan: &ViewPlan,
@@ -104,23 +118,18 @@ pub fn can_defer_startup_rule_switch(
     let Some(opened_kind) = opened_mount.preset_kind() else {
         return false;
     };
-    let (old_plan, old_kind) = match decode_plan(current_encoded) {
-        Ok(plan) => {
-            let mount = ViewMountSpec {
-                definition: plan.definition.clone(),
-                matching: plan.matching.clone(),
-                subroot: Vec::new(),
-                publish: true,
-            };
-            let Some(kind) = mount.preset_kind() else {
-                return false;
-            };
-            (plan, kind)
-        }
-        Err(_) => match decode_stored_plan_for_migration(current_encoded) {
-            Ok((plan, _, kind)) => (plan, kind),
-            Err(_) => return false,
-        },
+    let Ok(stored) = decode_stored_plan(current_encoded) else {
+        return false;
+    };
+    let old_plan = stored.plan;
+    let old_mount = ViewMountSpec {
+        definition: old_plan.definition.clone(),
+        matching: old_plan.matching.clone(),
+        subroot: stored.subroot,
+        publish: true,
+    };
+    let Some(old_kind) = old_mount.preset_kind() else {
+        return false;
     };
     old_kind == opened_kind
         && old_plan.definition.identity == opened_plan.definition.identity
@@ -132,50 +141,77 @@ pub fn can_defer_startup_rule_switch(
         && old_plan.matching == opened_plan.matching
 }
 
-/// Resolve a retained boundary to one authoritative publishable `trove:view` mount.
-/// Only enabled views with `spec.mount.as_ref().is_some_and(|m| m.publish)` are matched;
-/// app-only views and Save-As display copies are ignored. The mounted plan only identifies
-/// the program; its provider overlay may be stale, and two distinct matching mount
-/// definitions are ambiguous.
-async fn resolve_view_record(
+enum ResolvedViewRecord {
+    Publishable(Box<ViewRecord>),
+    Withdraw(&'static str),
+}
+
+/// Resolve a retained boundary to its authoritative `trove:view` record.
+///
+/// When a persisted `view_item_id` is present on the boundary's `StoredMountPlan`,
+/// resolution looks up that exact Item UUID directly. When disabled (`enabled == false`),
+/// unpublished (`mount.publish == false`), stripped of `mount`, or deleted (`NotFound`),
+/// returns `Withdraw` so the retained mount boundary is explicitly removed.
+async fn resolve_view_record_for_boundary(
     files: &FileHost,
-    old_plan: &ViewPlan,
+    stored: &StoredMountPlan,
     kind: Option<MountPresetKind>,
-) -> std::result::Result<Option<ViewRecord>, ConnectError> {
+) -> crate::Result<ResolvedViewRecord> {
     let library =
-        trove_core::library::Library::local(files.owner(), &old_plan.root.library.workspace_id);
+        trove_core::library::Library::local(files.owner(), &stored.plan.root.library.workspace_id);
     let views = library.view_store();
+    if let Some(view_item_id) = stored.view_item_id.as_deref() {
+        for attempt in 0..3usize {
+            match views.get(view_item_id.to_owned()).await {
+                Ok(record) => {
+                    if !record.enabled {
+                        return Ok(ResolvedViewRecord::Withdraw("view_disabled"));
+                    }
+                    let Some(mount) = record.spec.mount.as_ref() else {
+                        return Ok(ResolvedViewRecord::Withdraw("view_mount_removed"));
+                    };
+                    if !mount.publish {
+                        return Ok(ResolvedViewRecord::Withdraw("view_unpublished"));
+                    }
+                    return Ok(ResolvedViewRecord::Publishable(Box::new(record)));
+                }
+                Err(error) if error.code == ErrorCode::NotFound => {
+                    return Ok(ResolvedViewRecord::Withdraw("view_deleted"));
+                }
+                Err(error) if error.code == ErrorCode::Aborted && attempt + 1 < 3 => {
+                    tokio::task::yield_now().await;
+                }
+                Err(error) => return Err(error.into()),
+            }
+        }
+        return Err(ConnectError::aborted(
+            "trove:view lookup contended during rule reconciliation",
+        )
+        .into());
+    }
+
     for attempt in 0..3usize {
         let mut after = String::new();
-        let mut found: Option<ViewRecord> = None;
+        let mut matched: Vec<ViewRecord> = Vec::new();
         let mut retry = false;
         loop {
             match views.list(after, 128).await {
                 Ok(page) => {
                     for record in page.entries {
-                        if !is_publishable_mount(&record) {
-                            continue;
-                        }
                         let Some(mount) = record.spec.mount.as_ref() else {
                             continue;
                         };
                         if mount.preset_kind() == kind
-                            && (kind.is_some() || mount.definition == old_plan.definition)
-                            && mount.definition.identity == old_plan.definition.identity
-                            && mount.definition.query == old_plan.definition.query
-                            && mount.definition.unit == old_plan.definition.unit
-                            && mount.definition.dates == old_plan.definition.dates
-                            && mount.definition.minimum_date == old_plan.definition.minimum_date
-                            && mount.definition.order == old_plan.definition.order
-                            && mount.matching == old_plan.matching
+                            && (kind.is_some() || mount.definition == stored.plan.definition)
+                            && mount.definition.identity == stored.plan.definition.identity
+                            && mount.definition.query == stored.plan.definition.query
+                            && mount.definition.unit == stored.plan.definition.unit
+                            && mount.definition.dates == stored.plan.definition.dates
+                            && mount.definition.minimum_date == stored.plan.definition.minimum_date
+                            && mount.definition.order == stored.plan.definition.order
+                            && mount.matching == stored.plan.matching
                         {
-                            if found.as_ref().is_some_and(|other| {
-                                other.spec.mount.as_ref().map(|m| &m.definition)
-                                    != Some(&mount.definition)
-                            }) {
-                                return Ok(None);
-                            }
-                            found = Some(record);
+                            matched.push(record);
                         }
                     }
                     if !page.has_more || page.through.is_empty() {
@@ -188,20 +224,36 @@ async fn resolve_view_record(
                     break;
                 }
                 Err(error) if error.code == ErrorCode::NotFound => {
-                    return Ok(None);
+                    return Ok(ResolvedViewRecord::Withdraw("view_missing"));
                 }
-                Err(error) => return Err(error),
+                Err(error) => return Err(error.into()),
             }
         }
         if retry {
             tokio::task::yield_now().await;
             continue;
         }
-        return Ok(found);
+        if matched.is_empty() {
+            return Ok(ResolvedViewRecord::Withdraw("view_missing"));
+        }
+        let publishable: Vec<ViewRecord> = matched
+            .into_iter()
+            .filter(is_publishable_mount)
+            .collect();
+        return match publishable.len() {
+            0 => Ok(ResolvedViewRecord::Withdraw("view_unpublished")),
+            1 => Ok(ResolvedViewRecord::Publishable(Box::new(
+                publishable.into_iter().next().expect("single match"),
+            ))),
+            _ => Err(crate::Error::Invalid(
+                "ambiguous mounted view record without persisted view item id",
+            )),
+        };
     }
     Err(ConnectError::aborted(
         "trove:view listing contended during rule reconciliation",
-    ))
+    )
+    .into())
 }
 
 /// Rebuild a `ViewPlan` against runtime plugin manifest specs via
@@ -426,10 +478,6 @@ fn branch_non_predicate_headers_equal(
         && a.omit_if_empty == b.omit_if_empty
 }
 
-pub(super) fn has_native_branch_layout(plan: &ViewPlan) -> bool {
-    native_branch_layout(plan).is_some()
-}
-
 fn native_branch_layout(plan: &ViewPlan) -> Option<NativeBranchLayout<'_>> {
     native_branch_layout_from_tree(&plan.definition.tree)
 }
@@ -598,16 +646,9 @@ pub(crate) async fn prepare_rule_switch_candidate(
         return Ok(None);
     }
 
-    let (old_plan, root) = match decode_plan(&current.binding.plan) {
-        Ok(plan) => (
-            plan,
-            decode::<DirectoryKey>(&current.binding.plan.root.key, MAX_DERIVED_KEY_BYTES)?,
-        ),
-        Err(_) => {
-            let (plan, root, _) = decode_stored_plan_for_migration(&current.binding.plan)?;
-            (plan, root)
-        }
-    };
+    let stored = decode_stored_plan(&current.binding.plan)?;
+    let old_plan = stored.plan;
+    let root = decode::<DirectoryKey>(&current.binding.plan.root.key, MAX_DERIVED_KEY_BYTES)?;
     let reuse_sets = native_rule_switch_reuse(&old_plan, new_plan, &root, &desired.plan.root.key)?;
 
     let _use = files
@@ -629,13 +670,20 @@ pub(crate) async fn prepare_rule_switch_candidate(
     let active_guard = namespace.track_active_generation(gen_id.clone());
 
     let completion = async {
+        let desired_stored = decode_stored_plan(&desired.plan)?;
         let rebound = new_plan
             .with_input_version(
                 &preparing.binding.input.space,
                 &preparing.binding.input.version,
             )
             .map_err(catalog_error)?;
-        let prepared_plan = mount_plan(&rebound, &root)?;
+        let prepared_plan = encode_stored_plan(
+            &rebound,
+            &root,
+            desired_stored.view_item_id.as_deref(),
+            &desired_stored.subroot,
+            &desired_stored.selection_path,
+        )?;
         if prepared_plan.digest != desired.plan.digest || prepared_plan.root != desired.plan.root {
             return Err(CatalogError::Conflict);
         }
@@ -739,110 +787,192 @@ pub(super) struct RuleSwitchPlan {
     new_plan: ViewPlan,
     root: DirectoryKey,
     reuse_sets: Option<RuleSwitchReuse>,
-    migrated: bool,
 }
 
-/// Recheck the current renderer for a retained boundary, even when startup
-/// supplies no selections. A stale digest is never sufficient authority to
-/// execute a stored plan or share its rendered subtrees.
+pub(super) enum RuleSwitchDecision {
+    /// Active generation matches the authoritative publishable `trove:view` and runtime providers.
+    Keep,
+    /// The authoritative `trove:view` became disabled, unpublished, mount-stripped, deleted,
+    /// or its configured subroot no longer exists; explicitly withdraw the retained mount boundary.
+    Withdraw { reason: &'static str },
+    /// Same effective root (`plan.root`), changed compiled `plan.digest`.
+    Replace(RuleSwitchPlan),
+    /// Effective root changed (e.g. `mount.subroot` edited); withdraw old root and republish new root.
+    RebindRoot(RuleSwitchPlan),
+}
+
+async fn resolve_target_plan_and_root(
+    files: &FileHost,
+    workspace_id: &str,
+    view_item_id: &str,
+    effective_providers: &[ProviderViewSpec],
+    target_subroot: &[String],
+    selection_path: &[String],
+) -> std::result::Result<Option<(ViewPlan, DirectoryKey)>, ConnectError> {
+    let library = trove_core::library::Library::local(files.owner(), workspace_id);
+    let views = library.view_store();
+    let effective_path = compose_effective_path(target_subroot, selection_path);
+    for attempt in 0..3usize {
+        match views
+            .open_mount_effective_root(view_item_id.to_owned(), Some(effective_providers))
+            .await
+        {
+            Ok((plan, mut target_root)) => {
+                if effective_path != target_subroot {
+                    match views.resolve_subroot(&plan, &effective_path).await {
+                        Ok(resolved) => target_root = resolved,
+                        Err(error) if error.code == ErrorCode::NotFound => return Ok(None),
+                        Err(error) if error.code == ErrorCode::Aborted && attempt + 1 < 3 => {
+                            tokio::task::yield_now().await;
+                            continue;
+                        }
+                        Err(error) => return Err(error),
+                    }
+                }
+                return Ok(Some((plan, target_root)));
+            }
+            Err(error) if error.code == ErrorCode::NotFound => return Ok(None),
+            Err(error) if error.code == ErrorCode::Aborted && attempt + 1 < 3 => {
+                tokio::task::yield_now().await;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Err(ConnectError::aborted(
+        "trove:view effective root resolution contended during rule reconciliation",
+    ))
+}
+
+/// Recheck the authoritative `trove:view` record, subroot boundary, and current
+/// runtime plugin rules for a retained mount boundary — even when startup supplies
+/// no `--view` selections.
+///
+/// Incompatible legacy plans are strictly rejected; disabled, unpublished,
+/// mount-stripped, or deleted views explicitly withdraw the retained boundary.
 pub(super) async fn plan_rule_switch(
     files: &FileHost,
     current: &DerivedGeneration,
     runtime_providers: &[ProviderViewSpec],
-) -> crate::Result<Option<RuleSwitchPlan>> {
+) -> crate::Result<RuleSwitchDecision> {
     let encoded = &current.binding.plan;
     if encoded.format != FORMAT {
-        return Ok(None);
+        return Ok(RuleSwitchDecision::Keep);
     }
     encoded.validate().map_err(weft_file_host::Error::from)?;
-    let root = decode::<DirectoryKey>(&encoded.root.key, MAX_DERIVED_KEY_BYTES)
+    let current_root = decode::<DirectoryKey>(&encoded.root.key, MAX_DERIVED_KEY_BYTES)
         .map_err(weft_file_host::Error::from)?;
-    let (old_plan, verified) = match decode_plan(encoded) {
-        Ok(plan) => (plan, true),
-        Err(_) => (
-            decode::<ViewPlan>(&encoded.bytes, MAX_DERIVED_PLAN_BYTES)
-                .map_err(weft_file_host::Error::from)?,
-            false,
-        ),
+    let (stored, verified) = match decode_stored_plan(encoded) {
+        Ok(stored) => (stored, true),
+        Err(_) => {
+            // Only current-format `StoredMountPlan` payloads carrying a persisted
+            // `view_item_id` may rebuild from the current `trove:view` record (for
+            // example after a renderer version digest bump). Legacy/unrecognized
+            // formats are rejected with zero fallback recovery.
+            let stored: StoredMountPlan = decode(&encoded.bytes, MAX_DERIVED_PLAN_BYTES)
+                .map_err(|_| crate::Error::Invalid("incompatible retained view plan"))?;
+            let Some(item_id) = stored.view_item_id.as_deref() else {
+                return Err(crate::Error::Invalid(
+                    "incompatible retained view plan without view item id",
+                ));
+            };
+            canonical_uuid(item_id)
+                .map_err(|_| crate::Error::Invalid("invalid retained view item id"))?;
+            (stored, false)
+        }
     };
+    let old_plan = &stored.plan;
     let input = &current.binding.input;
-    if old_plan.root.library != input.space || old_plan.node(&root).is_err() {
+    if old_plan.root.library != input.space || old_plan.node(&current_root).is_err() {
         return Err(crate::Error::Invalid("invalid retained view root"));
     }
-    let mounted = ViewMountSpec {
+    let current_mount = ViewMountSpec {
         definition: old_plan.definition.clone(),
         matching: old_plan.matching.clone(),
-        subroot: Vec::new(),
+        subroot: stored.subroot.clone(),
         publish: true,
     };
-    let migrated = (!verified)
-        .then(|| old_plan.legacy_preset_kind_for_migration(FORMAT, &root, &encoded.digest))
-        .flatten();
-    let kind = migrated.or_else(|| mounted.preset_kind());
-    if verified && kind.is_none() {
-        // Inline programs, including pure FileHash, have no runtime rules.
-        return Ok(None);
-    }
-    let (base_mount, effective) = match resolve_view_record(files, &old_plan, kind).await? {
-        Some(record) => {
-            let Some(mount) = record
-                .spec
-                .mount
-                .filter(|m| record.enabled && m.publish)
-            else {
-                return Ok(None);
-            };
-            let effective = overlay_runtime_providers(&mount.definition.providers, runtime_providers);
-            (mount, effective)
+    let kind = current_mount.preset_kind();
+    let record = match resolve_view_record_for_boundary(files, &stored, kind).await? {
+        ResolvedViewRecord::Withdraw(reason) => {
+            return Ok(RuleSwitchDecision::Withdraw { reason });
         }
-        // A verified standalone preset has no persisted base providers.
-        None if verified => (mounted.clone(), overlay_runtime_providers(&[], runtime_providers)),
-        None => return Ok(None),
+        ResolvedViewRecord::Publishable(record) => record,
     };
+    let base_mount = record
+        .spec
+        .mount
+        .as_ref()
+        .ok_or(crate::Error::Invalid("resolved view missing mount spec"))?;
+    let effective = overlay_runtime_providers(&base_mount.definition.providers, runtime_providers);
     let target_mount = base_mount.with_runtime_providers(&effective)?;
-    if verified {
-        let current_mount = ViewMountSpec {
-            definition: old_plan.definition.clone(),
-            matching: old_plan.matching.clone(),
-            subroot: base_mount.subroot.clone(),
-            publish: true,
-        };
-        // Use the dedicated mount-only digest (§05) so app-level edits to `name`,
-        // `presentation`, `actions`, or app `query`/random seeds NEVER trigger a mount rebuild.
-        if current_mount.mount_plan_digest()? == target_mount.mount_plan_digest()? {
-            return Ok(None);
-        }
-    }
-    let state = ViewReadState {
-        space: input.space.clone(),
-        version: input.version.clone(),
+
+    let Some((new_plan, target_root)) = resolve_target_plan_and_root(
+        files,
+        &input.space.workspace_id,
+        &record.item_id,
+        &effective,
+        &target_mount.subroot,
+        &stored.selection_path,
+    )
+    .await?
+    else {
+        return Ok(RuleSwitchDecision::Withdraw {
+            reason: "subroot_not_found",
+        });
     };
-    let new_plan = target_mount.compile_with_runtime_providers(&effective, &state)?;
-    let plan = mount_plan(&new_plan, &root).map_err(weft_file_host::Error::from)?;
-    if plan.root != encoded.root {
-        return Err(crate::Error::Invalid("retained view root changed"));
+
+    let plan = encode_stored_plan(
+        &new_plan,
+        &target_root,
+        Some(&record.item_id),
+        &target_mount.subroot,
+        &stored.selection_path,
+    )
+    .map_err(weft_file_host::Error::from)?;
+
+    let root_changed = plan.root != encoded.root;
+    let subroot_changed = stored.subroot != target_mount.subroot;
+    let mount_digest_changed =
+        current_mount.mount_plan_digest()? != target_mount.mount_plan_digest()?;
+    let plan_digest_changed = plan.digest != encoded.digest;
+
+    // App-level edits to `name`, `presentation`, `actions`, or app `query`/random
+    // seeds leave `mount_plan_digest`, `root`, and `plan.digest` identical and
+    // NEVER trigger a mount rebuild.
+    if verified && !root_changed && !subroot_changed && !mount_digest_changed && !plan_digest_changed
+    {
+        return Ok(RuleSwitchDecision::Keep);
     }
-    if plan.digest == encoded.digest {
-        return Ok(None);
+
+    let desired = DerivedMount {
+        boundary_id: current.boundary_id.clone(),
+        parent: current.parent,
+        name: current.name.clone(),
+        plan,
+    };
+    if root_changed {
+        return Ok(RuleSwitchDecision::RebindRoot(RuleSwitchPlan {
+            desired,
+            new_plan,
+            root: target_root,
+            reuse_sets: None,
+        }));
     }
-    let reuse_sets = if verified || migrated.is_some() {
-        native_rule_switch_reuse(&old_plan, &new_plan, &root, &plan.root.key)
+    if !plan_digest_changed && verified {
+        return Ok(RuleSwitchDecision::Keep);
+    }
+    let reuse_sets = if verified {
+        native_rule_switch_reuse(old_plan, &new_plan, &target_root, &desired.plan.root.key)
             .ok()
             .flatten()
     } else {
         None
     };
-    Ok(Some(RuleSwitchPlan {
-        desired: DerivedMount {
-            boundary_id: current.boundary_id.clone(),
-            parent: current.parent,
-            name: current.name.clone(),
-            plan,
-        },
+    Ok(RuleSwitchDecision::Replace(RuleSwitchPlan {
+        desired,
         new_plan,
-        root,
+        root: target_root,
         reuse_sets,
-        migrated: migrated.is_some(),
     }))
 }
 
@@ -928,8 +1058,100 @@ pub(crate) async fn reconcile_mounted_rules_with_providers(
                 break;
             };
             let switch = match plan_rule_switch(files, &current, runtime_providers).await {
-                Ok(Some(switch)) => switch,
-                Ok(None) => break,
+                Ok(RuleSwitchDecision::Keep) => break,
+                Ok(RuleSwitchDecision::Withdraw { reason }) => {
+                    match mounted.unpublish_derived(current.boundary_id.clone()).await {
+                        Ok(true) => {
+                            tracing::info!(
+                                target: "trove::views",
+                                operation = "derived_unpublish",
+                                reason,
+                                view_key = observation_key(&current.boundary_id),
+                                boundary_id = %current.boundary_id,
+                                generation_key = observation_key(&current.binding.generation_id),
+                                "withdrew retained mount boundary for disabled, unpublished, or removed view"
+                            );
+                            switched_this = true;
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            tracing::warn!(
+                                target: "trove::views",
+                                category = "derived_candidate_failed",
+                                view_key = observation_key(&current.boundary_id),
+                                boundary_id = %current.boundary_id,
+                                generation = %current.binding.generation_id,
+                                stage = "rule_switch_withdraw",
+                                error = crate::mount::file_error_kind(&error),
+                                "failed to withdraw unpublishable mount boundary"
+                            );
+                        }
+                    }
+                    break;
+                }
+                Ok(RuleSwitchDecision::RebindRoot(switch)) => {
+                    // `weft_mount_catalog` requires `plan.root` to remain immutable while a
+                    // `Current` generation exists. Withdraw the stale root first (fail closed
+                    // so out-of-subroot items are never exposed) before publishing the new root.
+                    let withdrew = match mounted
+                        .unpublish_derived(current.boundary_id.clone())
+                        .await
+                    {
+                        Ok(removed) => removed,
+                        Err(error) => {
+                            tracing::warn!(
+                                target: "trove::views",
+                                category = "derived_candidate_failed",
+                                view_key = observation_key(&current.boundary_id),
+                                boundary_id = %current.boundary_id,
+                                generation = %current.binding.generation_id,
+                                stage = "rule_switch_rebind_withdraw",
+                                error = crate::mount::file_error_kind(&error),
+                                "failed to withdraw old root before subroot rebind"
+                            );
+                            break;
+                        }
+                    };
+                    let op_id = rule_switch_operation_id(
+                        mount_id,
+                        current.parent,
+                        &current.boundary_id,
+                        &current.binding.generation_id,
+                        &switch.desired.plan.digest,
+                    );
+                    match observation::publish(mounted, op_id, switch.desired.clone(), None).await {
+                        Ok(_) => {
+                            switched_this = true;
+                            tracing::info!(
+                                target: "trove::views",
+                                view_key = observation_key(&current.boundary_id),
+                                boundary_id = %current.boundary_id,
+                                operation = "derived_rule_switch",
+                                stage = "rebind_root",
+                                plan_key = observation_key(&switch.desired.plan.digest),
+                                "rebound derived view boundary to updated subroot"
+                            );
+                        }
+                        Err(error) => {
+                            tracing::warn!(
+                                target: "trove::views",
+                                category = "derived_candidate_failed",
+                                view_key = observation_key(&current.boundary_id),
+                                boundary_id = %current.boundary_id,
+                                generation = %current.binding.generation_id,
+                                stage = "rule_switch_rebind_publish",
+                                withdrew,
+                                error = crate::mount::file_error_kind(&error),
+                                "failed to republish boundary after subroot change; stale root remains withdrawn"
+                            );
+                            if withdrew {
+                                switched_this = true;
+                            }
+                        }
+                    }
+                    break;
+                }
+                Ok(RuleSwitchDecision::Replace(switch)) => switch,
                 Err(error) => {
                     tracing::warn!(
                         target: "trove::views",
@@ -949,7 +1171,6 @@ pub(crate) async fn reconcile_mounted_rules_with_providers(
                 new_plan,
                 root,
                 reuse_sets,
-                migrated,
             } = switch;
             match catalog.derived_rule_switch_needed(mount_id, &desired).await {
                 Ok(false) => break,
@@ -1029,7 +1250,6 @@ pub(crate) async fn reconcile_mounted_rules_with_providers(
                             candidate_key = observation_key(&candidate.generation_id),
                             plan_key = observation_key(&desired.plan.digest),
                             elapsed_ms = started.elapsed().as_millis(),
-                            migrated,
                             "hot-switched derived view rules with zero CRDT writes"
                         );
                     }
@@ -1123,9 +1343,64 @@ fn canonical_provider_specs(mut specs: Vec<ProviderViewSpec>) -> Vec<ProviderVie
     specs
 }
 
+/// Lightweight fingerprint of all mounted boundaries' authoritative `trove:view`
+/// mount state (`enabled`, `mount_plan_digest`) so live disabling, unpublishing,
+/// deletion, or subroot changes wake rule reconciliation without thrashing on
+/// unrelated media item writes.
+async fn mounted_views_fingerprint(
+    files: &FileHost,
+    mount_id: &str,
+) -> Option<Vec<(String, Option<(bool, Option<String>)>)>> {
+    let catalog = CatalogStore::open(&files.platform()).await.ok()?;
+    let generations = catalog.derived_generations(mount_id).await.ok()?;
+    let mut rows: Vec<(String, String, Option<String>)> = generations
+        .into_iter()
+        .filter(|row| row.phase == DerivedPhase::Current && row.binding.plan.format == FORMAT)
+        .map(|row| {
+            let item_id = stored_view_item_id(&row.binding.plan);
+            (
+                row.boundary_id,
+                row.binding.input.space.workspace_id,
+                item_id,
+            )
+        })
+        .collect();
+    rows.sort();
+    let mut out = Vec::with_capacity(rows.len());
+    for (boundary_id, workspace_id, item_id) in rows {
+        let library = trove_core::library::Library::local(files.owner(), &workspace_id);
+        let views = library.view_store();
+        let state = match item_id {
+            Some(id) => match views.get(id).await {
+                Ok(record) => Some((
+                    record.enabled,
+                    record.mount_plan_digest().ok().flatten(),
+                )),
+                Err(error) if error.code == ErrorCode::NotFound => None,
+                Err(_) => return None,
+            },
+            None => {
+                // Unbound boundary: hash all views in the workspace so any change wakes reconcile.
+                let page = views.list(String::new(), 128).await.ok()?;
+                let mut hasher = blake3::Hasher::new();
+                for record in page.entries {
+                    hasher.update(record.item_id.as_bytes());
+                    hasher.update(&[u8::from(record.enabled)]);
+                    if let Ok(Some(digest)) = record.mount_plan_digest() {
+                        hasher.update(digest.as_bytes());
+                    }
+                }
+                Some((true, Some(hasher.finalize().to_hex().to_string())))
+            }
+        };
+        out.push((boundary_id, state));
+    }
+    Some(out)
+}
+
 /// Long-running mount maintenance loop watching runtime plugin manifest updates
-/// (`owner.changes()` + `namespace.rule_changes`) and hot-switching mounted
-/// derived views with ZERO CRDT writes.
+/// and mounted `trove:view` state changes (`owner.changes()` + `namespace.rule_changes`)
+/// to hot-switch, rebind, or withdraw mounted derived views.
 pub(crate) async fn maintain(
     files: &FileHost,
     management: &trove_management::Management,
@@ -1157,6 +1432,7 @@ pub(crate) async fn maintain(
         &stop,
     )
     .await;
+    let mut last_views = mounted_views_fingerprint(files, mount_id).await;
 
     loop {
         let forced = tokio::select! {
@@ -1174,7 +1450,12 @@ pub(crate) async fn maintain(
             }
         };
         let current_providers = canonical_provider_specs(management.provider_views().await);
-        if !forced && current_providers == last_providers {
+        let current_views = mounted_views_fingerprint(files, mount_id).await;
+        if !forced
+            && current_providers == last_providers
+            && current_views.is_some()
+            && current_views == last_views
+        {
             continue;
         }
         last_providers = current_providers;
@@ -1197,5 +1478,6 @@ pub(crate) async fn maintain(
                 "runtime rule hot-switch reconciliation failed; active generations preserved"
             );
         }
+        last_views = mounted_views_fingerprint(files, mount_id).await;
     }
 }

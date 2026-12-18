@@ -12,8 +12,8 @@ use std::{
 };
 use trove_core::library::views::{
     DEFAULT_MATERIALIZE_MEMORY_BUDGET_BYTES, DirectoryKey, EntryIdentity, MaterializeBudget,
-    MaterializedDirectory, MountPresetKind, ViewCompilationCache, ViewCompiler, ViewEntry,
-    ViewGeneration, ViewPlan, ViewReadSnapshot, ViewTarget,
+    MaterializedDirectory, ViewCompilationCache, ViewCompiler, ViewEntry, ViewGeneration, ViewPlan,
+    ViewReadSnapshot, ViewTarget,
     presets::{DATE_TYPE_VIEW, SIMILAR_MEDIA_VIEW},
 };
 use weft_core::{ConnectError, ErrorCode, service::Owner};
@@ -40,8 +40,8 @@ pub(super) mod startup;
 mod tests;
 
 pub use rule_switch::{
-    can_defer_startup_rule_switch, is_publishable_mount, overlay_runtime_providers,
-    publishable_mount, with_runtime_providers,
+    can_defer_startup_rule_switch, compose_effective_path, is_publishable_mount,
+    overlay_runtime_providers, publishable_mount, with_runtime_providers,
 };
 
 pub const FORMAT: u32 = 1;
@@ -910,7 +910,9 @@ impl Namespace {
     ) -> CatalogResult<DerivedPlan> {
         let _activity = self.begin_derived_activity();
         let result = async {
-            let plan = decode_plan(encoded)?
+            let stored = decode_stored_plan(encoded)?;
+            let plan = stored
+                .plan
                 .with_input_version(&input.space, &input.version)
                 .map_err(catalog_error)?;
             let root: DirectoryKey = decode(&encoded.root.key, MAX_DERIVED_KEY_BYTES)?;
@@ -920,7 +922,13 @@ impl Namespace {
                 .validate_directory(&plan.definition.identity, &root)
                 .await
                 .map_err(catalog_error)?;
-            let prepared = mount_plan(&plan, &root)?;
+            let prepared = encode_stored_plan(
+                &plan,
+                &root,
+                stored.view_item_id.as_deref(),
+                &stored.subroot,
+                &stored.selection_path,
+            )?;
             if prepared.digest != encoded.digest || prepared.root != encoded.root {
                 return Err(CatalogError::Conflict);
             }
@@ -1270,6 +1278,18 @@ pub(super) fn view_refresh_priority(encoded: &DerivedPlan) -> pacing::ViewRefres
     })
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct StoredMountPlan {
+    pub(super) plan: ViewPlan,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) view_item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) subroot: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(super) selection_path: Vec<String>,
+}
+
 pub(super) fn plan_view_id(encoded: &DerivedPlan) -> Option<String> {
     if encoded.format == recent::FORMAT {
         return Some(recent::NAME.to_owned());
@@ -1277,27 +1297,69 @@ pub(super) fn plan_view_id(encoded: &DerivedPlan) -> Option<String> {
     if encoded.format != FORMAT {
         return None;
     }
-    serde_json::from_slice::<ViewPlan>(&encoded.bytes)
+    serde_json::from_slice::<StoredMountPlan>(&encoded.bytes)
         .ok()
-        .map(|plan| plan.definition.identity.id)
+        .map(|stored| stored.plan.definition.identity.id)
 }
 
-/// Encode the exact compiled definition, including all QueryRef expansions.
-/// `root` may select an affected child group; its key stays stable across inputs.
-pub fn mount_plan(plan: &ViewPlan, root: &DirectoryKey) -> CatalogResult<DerivedPlan> {
+/// Extract the persisted authoritative `trove:view` Item UUID from a current-format
+/// derived mount plan, if present.
+pub fn stored_view_item_id(encoded: &DerivedPlan) -> Option<String> {
+    if encoded.format != FORMAT {
+        return None;
+    }
+    serde_json::from_slice::<StoredMountPlan>(&encoded.bytes)
+        .ok()
+        .and_then(|stored| stored.view_item_id)
+}
+
+pub(super) fn encode_stored_plan(
+    plan: &ViewPlan,
+    root: &DirectoryKey,
+    view_item_id: Option<&str>,
+    subroot: &[String],
+    selection_path: &[String],
+) -> CatalogResult<DerivedPlan> {
+    if let Some(id) = view_item_id {
+        canonical_uuid(id)?;
+    }
     plan.node(root).map_err(catalog_error)?;
     let root_dir = DerivedDirectory {
         key: encode(root, MAX_DERIVED_KEY_BYTES)?,
     };
     let digest = compute_view_plan_digest(plan, root)?;
+    let stored = StoredMountPlan {
+        plan: plan.clone(),
+        view_item_id: view_item_id.map(str::to_owned),
+        subroot: subroot.to_vec(),
+        selection_path: selection_path.to_vec(),
+    };
     let encoded = DerivedPlan {
         format: FORMAT,
-        bytes: encode(plan, MAX_DERIVED_PLAN_BYTES)?,
+        bytes: encode(&stored, MAX_DERIVED_PLAN_BYTES)?,
         digest,
         root: root_dir,
     };
-    decode_plan(&encoded)?;
+    decode_stored_plan(&encoded)?;
     Ok(encoded)
+}
+
+/// Encode the exact compiled definition, including all QueryRef expansions.
+/// `root` may select an affected child group; its key stays stable across inputs.
+pub fn mount_plan(plan: &ViewPlan, root: &DirectoryKey) -> CatalogResult<DerivedPlan> {
+    encode_stored_plan(plan, root, None, &[], &[])
+}
+
+/// Encode a compiled `ViewPlan` bound to its authoritative `trove:view` Item UUID,
+/// persisted `mount.subroot`, and any optional CLI selection path suffix.
+pub fn mount_plan_for_view(
+    plan: &ViewPlan,
+    root: &DirectoryKey,
+    view_item_id: &str,
+    subroot: &[String],
+    selection_path: &[String],
+) -> CatalogResult<DerivedPlan> {
+    encode_stored_plan(plan, root, Some(view_item_id), subroot, selection_path)
 }
 
 impl DerivedNamespace for Namespace {
@@ -1310,16 +1372,7 @@ impl DerivedNamespace for Namespace {
     }
 
     fn live_directories(&self, encoded: &DerivedPlan) -> bool {
-        if let Some(hints) = cached_plan_hints(encoded) {
-            return hints.live_directories;
-        }
-        decode_stored_plan_for_migration(encoded).is_ok_and(|(plan, root, kind)| {
-            root == plan.root
-                && match kind {
-                    MountPresetKind::Native => rule_switch::has_native_branch_layout(&plan),
-                    MountPresetKind::DateType => true,
-                }
-        })
+        cached_plan_hints(encoded).is_some_and(|hints| hints.live_directories)
     }
 
     fn foreground_refresh(&self, encoded: &DerivedPlan) -> bool {
@@ -1584,7 +1637,13 @@ pub async fn publish(
             boundary_id: request.boundary_id,
             parent: request.parent,
             name: request.name,
-            plan: mount_plan(&request.plan, &request.directory)?,
+            plan: encode_stored_plan(
+                &request.plan,
+                &request.directory,
+                request.view_item_id.as_deref(),
+                &request.subroot,
+                &request.selection_path,
+            )?,
         },
         request.expected,
     )
@@ -1599,50 +1658,42 @@ pub struct Publication {
     pub plan: ViewPlan,
     pub directory: DirectoryKey,
     pub expected: Option<EntryStamp>,
+    pub view_item_id: Option<String>,
+    pub subroot: Vec<String>,
+    pub selection_path: Vec<String>,
 }
 
-fn decode_plan(encoded: &DerivedPlan) -> CatalogResult<ViewPlan> {
+pub(super) fn decode_stored_plan(encoded: &DerivedPlan) -> CatalogResult<StoredMountPlan> {
     encoded.validate()?;
     if encoded.format != FORMAT {
         return Err(CatalogError::Unsupported);
     }
-    let plan: ViewPlan = decode(&encoded.bytes, MAX_DERIVED_PLAN_BYTES)?;
+    let stored: StoredMountPlan = decode(&encoded.bytes, MAX_DERIVED_PLAN_BYTES)?;
+    if let Some(id) = stored.view_item_id.as_deref() {
+        canonical_uuid(id)?;
+    }
     // Pure validation; with_input_version never reads the current library.
-    plan.with_input_version(
-        &plan.root.library,
-        &weft_storage::items::ItemReadVersion {
-            epoch: plan.generation.epoch.clone(),
-            change_head: plan.generation.change_head,
-        },
-    )
-    .map_err(catalog_error)?;
+    stored
+        .plan
+        .with_input_version(
+            &stored.plan.root.library,
+            &weft_storage::items::ItemReadVersion {
+                epoch: stored.plan.generation.epoch.clone(),
+                change_head: stored.plan.generation.change_head,
+            },
+        )
+        .map_err(catalog_error)?;
     let root: DirectoryKey = decode(&encoded.root.key, MAX_DERIVED_KEY_BYTES)?;
-    plan.node(&root).map_err(catalog_error)?;
-    let expected_digest = compute_view_plan_digest(&plan, &root)?;
+    stored.plan.node(&root).map_err(catalog_error)?;
+    let expected_digest = compute_view_plan_digest(&stored.plan, &root)?;
     if encoded.digest != expected_digest {
         return Err(CatalogError::Conflict);
     }
-    Ok(plan)
+    Ok(stored)
 }
 
-/// Decode a previously persisted `Current` generation's `ViewPlan` for
-/// cross-upgrade preset migration when a newer binary evolved a built-in
-/// preset's compiled tree. Cryptographically verifies that both the persisted
-/// `generation.plan` and `encoded.digest` match the exact legacy built-in
-/// `"preset"` hash formula so inline views and tampered bytes are rejected.
-pub(super) fn decode_stored_plan_for_migration(
-    encoded: &DerivedPlan,
-) -> CatalogResult<(ViewPlan, DirectoryKey, MountPresetKind)> {
-    encoded.validate()?;
-    if encoded.format != FORMAT {
-        return Err(CatalogError::Unsupported);
-    }
-    let plan: ViewPlan = decode(&encoded.bytes, MAX_DERIVED_PLAN_BYTES)?;
-    let root: DirectoryKey = decode(&encoded.root.key, MAX_DERIVED_KEY_BYTES)?;
-    let kind = plan
-        .legacy_preset_kind_for_migration(FORMAT, &root, &encoded.digest)
-        .ok_or(CatalogError::Invalid)?;
-    Ok((plan, root, kind))
+fn decode_plan(encoded: &DerivedPlan) -> CatalogResult<ViewPlan> {
+    decode_stored_plan(encoded).map(|stored| stored.plan)
 }
 
 fn directory_key(

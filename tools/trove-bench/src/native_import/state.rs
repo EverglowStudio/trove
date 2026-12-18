@@ -82,6 +82,7 @@ pub struct ImportState {
     internal_edges: BTreeMap<(String, i64), String>,
     edges: BTreeMap<i64, String>,
     bodies_written: BTreeMap<i64, String>,
+    views: BTreeMap<String, String>,
 }
 
 fn sqlite_rwc_url(path: &Path) -> Result<String, BoxError> {
@@ -98,7 +99,7 @@ fn sqlite_rwc_url(path: &Path) -> Result<String, BoxError> {
     Ok(format!("sqlite://{}?mode=rwc", url.path()))
 }
 
-fn schema_tables() -> [TableCreateStatement; 5] {
+fn schema_tables() -> [TableCreateStatement; 6] {
     let import_meta = Table::create()
         .table(Alias::new("import_meta"))
         .if_not_exists()
@@ -169,7 +170,26 @@ fn schema_tables() -> [TableCreateStatement; 5] {
         .col(ColumnDef::new(Alias::new("content_hash")).text().not_null())
         .to_owned();
 
-    [import_meta, item_map, internal_edge_map, edge_map, body_map]
+    let view_map = Table::create()
+        .table(Alias::new("view_map"))
+        .if_not_exists()
+        .col(
+            ColumnDef::new(Alias::new("view_id"))
+                .text()
+                .not_null()
+                .primary_key(),
+        )
+        .col(ColumnDef::new(Alias::new("item_id")).text().not_null())
+        .to_owned();
+
+    [
+        import_meta,
+        item_map,
+        internal_edge_map,
+        edge_map,
+        body_map,
+        view_map,
+    ]
 }
 
 impl ImportState {
@@ -320,6 +340,17 @@ impl ImportState {
             bodies_written.insert(work_id, content_hash);
         }
 
+        let mut views = BTreeMap::new();
+        let views_query = Query::select()
+            .columns([Alias::new("view_id"), Alias::new("item_id")])
+            .from(Alias::new("view_map"))
+            .to_owned();
+        for row in db.query_all(&views_query).await? {
+            let view_id: String = row.try_get("", "view_id")?;
+            let item_id: String = row.try_get("", "item_id")?;
+            views.insert(view_id, item_id);
+        }
+
         Ok(Self {
             db,
             phase_state,
@@ -327,6 +358,7 @@ impl ImportState {
             internal_edges,
             edges,
             bodies_written,
+            views,
         })
     }
 
@@ -464,6 +496,174 @@ impl ImportState {
 
     pub fn body_hash(&self, work_id: i64) -> Option<&str> {
         self.bodies_written.get(&work_id).map(String::as_str)
+    }
+
+    pub fn view_item_ids(&self) -> &BTreeMap<String, String> {
+        &self.views
+    }
+
+    pub async fn record_view_item_ids(
+        &mut self,
+        entries: &BTreeMap<String, String>,
+    ) -> Result<(), BoxError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let tx = self
+            .db
+            .begin_with_options(TransactionOptions {
+                sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                ..Default::default()
+            })
+            .await?;
+        for (view_id, item_id) in entries {
+            let upsert = Query::insert()
+                .into_table(Alias::new("view_map"))
+                .columns([Alias::new("view_id"), Alias::new("item_id")])
+                .values_panic([view_id.as_str().into(), item_id.as_str().into()])
+                .on_conflict(
+                    OnConflict::column(Alias::new("view_id"))
+                        .update_column(Alias::new("item_id"))
+                        .to_owned(),
+                )
+                .to_owned();
+            tx.execute(&upsert).await?;
+        }
+        tx.commit().await?;
+        for (view_id, item_id) in entries {
+            self.views.insert(view_id.clone(), item_id.clone());
+        }
+        Ok(())
+    }
+
+    /// Read persisted importer-owned View Item IDs from an existing sidecar DB for
+    /// `--views-only` updates, verifying strict `(space_id, target_epoch)` binding
+    /// while permitting updated bundle provider specs.
+    pub async fn load_view_item_ids_for_space(
+        path: &Path,
+        target_epoch: &str,
+        space_id: &str,
+    ) -> Result<BTreeMap<String, String>, BoxError> {
+        let url = sqlite_rwc_url(path)?;
+        let mut opts = ConnectOptions::new(url);
+        opts.max_connections(1).min_connections(1);
+        let db = Database::connect(opts).await?;
+        let result = async {
+            for ddl in schema_tables() {
+                db.execute(&ddl).await?;
+            }
+            let meta_query = Query::select()
+                .columns([Alias::new("k"), Alias::new("v")])
+                .from(Alias::new("import_meta"))
+                .to_owned();
+            let mut stored = BTreeMap::new();
+            for row in db.query_all(&meta_query).await? {
+                let k: String = row.try_get("", "k")?;
+                let v: String = row.try_get("", "v")?;
+                stored.insert(k, v);
+            }
+            if !stored.is_empty() {
+                for (k, expected) in [(META_SPACE_ID, space_id), (META_TARGET_EPOCH, target_epoch)]
+                {
+                    match stored.get(k).map(String::as_str) {
+                        Some(actual) if actual == expected => {}
+                        Some(actual) => {
+                            return Err(format!(
+                                "state db space binding mismatch for --views-only: {k} (stored={actual}, expected={expected})"
+                            )
+                            .into());
+                        }
+                        None => {
+                            return Err(format!(
+                                "state db missing {k} binding for --views-only"
+                            )
+                            .into());
+                        }
+                    }
+                }
+            }
+            let mut views = BTreeMap::new();
+            let views_query = Query::select()
+                .columns([Alias::new("view_id"), Alias::new("item_id")])
+                .from(Alias::new("view_map"))
+                .to_owned();
+            for row in db.query_all(&views_query).await? {
+                let view_id: String = row.try_get("", "view_id")?;
+                let item_id: String = row.try_get("", "item_id")?;
+                views.insert(view_id, item_id);
+            }
+            Ok::<_, BoxError>(views)
+        }
+        .await;
+        let _ = db.close().await;
+        result
+    }
+
+    /// Persist importer-owned View Item IDs back to an existing sidecar DB after
+    /// `--views-only` commits.
+    pub async fn save_view_item_ids_for_space(
+        path: &Path,
+        target_epoch: &str,
+        space_id: &str,
+        entries: &BTreeMap<String, String>,
+    ) -> Result<(), BoxError> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+        let url = sqlite_rwc_url(path)?;
+        let mut opts = ConnectOptions::new(url);
+        opts.max_connections(1).min_connections(1);
+        let db = Database::connect(opts).await?;
+        let result = async {
+            for ddl in schema_tables() {
+                db.execute(&ddl).await?;
+            }
+            let meta_query = Query::select()
+                .columns([Alias::new("k"), Alias::new("v")])
+                .from(Alias::new("import_meta"))
+                .to_owned();
+            let mut stored = BTreeMap::new();
+            for row in db.query_all(&meta_query).await? {
+                let k: String = row.try_get("", "k")?;
+                let v: String = row.try_get("", "v")?;
+                stored.insert(k, v);
+            }
+            if !stored.is_empty() {
+                for (k, expected) in [(META_SPACE_ID, space_id), (META_TARGET_EPOCH, target_epoch)]
+                {
+                    if stored.get(k).map(String::as_str) != Some(expected) {
+                        return Err(format!(
+                            "state db space binding mismatch while saving view_map: {k}"
+                        )
+                        .into());
+                    }
+                }
+            }
+            let tx = db
+                .begin_with_options(TransactionOptions {
+                    sqlite_transaction_mode: Some(SqliteTransactionMode::Immediate),
+                    ..Default::default()
+                })
+                .await?;
+            for (view_id, item_id) in entries {
+                let upsert = Query::insert()
+                    .into_table(Alias::new("view_map"))
+                    .columns([Alias::new("view_id"), Alias::new("item_id")])
+                    .values_panic([view_id.as_str().into(), item_id.as_str().into()])
+                    .on_conflict(
+                        OnConflict::column(Alias::new("view_id"))
+                            .update_column(Alias::new("item_id"))
+                            .to_owned(),
+                    )
+                    .to_owned();
+                tx.execute(&upsert).await?;
+            }
+            tx.commit().await?;
+            Ok::<_, BoxError>(())
+        }
+        .await;
+        let _ = db.close().await;
+        result
     }
 
     pub async fn record_items(
