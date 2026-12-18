@@ -54,6 +54,12 @@ const BRIDGE_RPC_TIMEOUT_MS = 30_000;
 const HLS_PROBE_TIMEOUT_MS = 10_000;
 const MAX_HLS_REDIRECT_HOPS = 5;
 const MAX_UNCONFIRMED_OPS = 64;
+const VALID_BRIDGE_JOB_ACTIONS = new Set([
+  "pause",
+  "resume",
+  "cancel",
+  "retry"
+]);
 const MUTATING_BRIDGE_ACTIONS = new Set([
   "create_subscription",
   "update_subscription",
@@ -645,6 +651,7 @@ function resolveJobIdentityForControl(message, nativeAction) {
       const only = matchingJobs[0];
       return {
         ok: true,
+        matchedJob: only,
         identity: {
           node_id: only.node_id,
           workspace_id: explicitWorkspaceId ?? nonEmptyString(only.workspace_id) ?? nonEmptyString(bridgeState?.workspace_id) ?? "default",
@@ -666,6 +673,7 @@ function resolveJobIdentityForControl(message, nativeAction) {
   const matched = matchingJobs.find((j) => j.node_id === explicitNodeId) ?? null;
   return {
     ok: true,
+    matchedJob: matched,
     identity: {
       node_id: explicitNodeId,
       workspace_id: explicitWorkspaceId ?? nonEmptyString(matched?.workspace_id) ?? nonEmptyString(bridgeState?.workspace_id) ?? "default",
@@ -709,6 +717,18 @@ async function handlePanelCommand(message) {
   const isJobAction = message.category === "task_control" || actionKey.startsWith("job.") || nativeAction.kind === "job_action";
   let jobIdentity = null;
   if (isJobAction) {
+    if (nativeAction.kind === "job_action" && !VALID_BRIDGE_JOB_ACTIONS.has(nativeAction.job_action)) {
+      return {
+        ok: false,
+        command_id: commandId,
+        status: "failed",
+        error: {
+          code: "invalid_argument",
+          message: `Unsupported job_action "${String(nativeAction.job_action ?? "")}"`,
+          retryable: false
+        }
+      };
+    }
     const resolved = resolveJobIdentityForControl(message, nativeAction);
     if (!resolved.ok) {
       return {
@@ -717,6 +737,33 @@ async function handlePanelCommand(message) {
         status: "failed",
         error: resolved.error
       };
+    }
+    if (nativeAction.kind === "job_action" && resolved.matchedJob) {
+      const mj = resolved.matchedJob;
+      if (nativeAction.job_action === "pause" && !(mj.can_pause ?? mj.supports_pause)) {
+        return {
+          ok: false,
+          command_id: commandId,
+          status: "failed",
+          error: {
+            code: "capability_disabled",
+            message: "Pause is not supported for this job",
+            retryable: false
+          }
+        };
+      }
+      if (nativeAction.job_action === "resume" && !(mj.can_resume ?? mj.supports_resume)) {
+        return {
+          ok: false,
+          command_id: commandId,
+          status: "failed",
+          error: {
+            code: "capability_disabled",
+            message: "Resume is not supported for this job",
+            retryable: false
+          }
+        };
+      }
     }
     jobIdentity = resolved.identity;
   }

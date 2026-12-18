@@ -54,6 +54,19 @@ export function resolveNativeRpcCapabilities(state, helloCapabilities = null) {
 const TERMINAL_JOB_STATES = new Set(["completed", "succeeded", "failed", "cancelled"]);
 const ACTIVE_JOB_STATES = new Set(["pending", "running", "draining"]);
 const VALID_TOTAL_KINDS = new Set(["unknown", "exact", "estimated"]);
+const VALID_ETA_KINDS = new Set([
+  "exact",
+  "estimated",
+  "unknown",
+  "estimating",
+  "stalled",
+  "paused",
+  "queued",
+  "backoff",
+  "disconnected",
+  "reused",
+  "done",
+]);
 const VALID_WAITING_REASONS = new Set([
   "none",
   "queued",
@@ -172,15 +185,82 @@ function isTerminalState(state) {
   return TERMINAL_JOB_STATES.has(state);
 }
 
-function normalizeWaitingReason(rawReason, state, stale, disconnected) {
-  if (disconnected && !isTerminalState(state)) return "disconnected";
+function normalizeRawEtaKind(rawEtaKind) {
+  return typeof rawEtaKind === "string" && VALID_ETA_KINDS.has(rawEtaKind) ? rawEtaKind : null;
+}
+
+function normalizeWaitingReason(rawReason, rawEtaKind, state, stale, disconnected) {
+  if (isTerminalState(state)) return "none";
+  if (disconnected) return "disconnected";
+  if (typeof rawReason === "string" && VALID_WAITING_REASONS.has(rawReason) && rawReason !== "none") {
+    if (stale && rawReason !== "disconnected") return "disconnected";
+    return rawReason;
+  }
+  if (stale) return "disconnected";
+  const etaKind = normalizeRawEtaKind(rawEtaKind);
+  if (etaKind && VALID_WAITING_REASONS.has(etaKind) && etaKind !== "none") {
+    return etaKind;
+  }
   if (typeof rawReason === "string" && VALID_WAITING_REASONS.has(rawReason)) {
     return rawReason;
   }
-  if (stale && !isTerminalState(state)) return "disconnected";
   if (state === "paused") return "paused";
   if (state === "pending") return "queued";
   return "none";
+}
+
+function normalizeEtaKind(rawEtaKind, { state, waitingReason, stale, disconnected, totalKind, etaSeconds }) {
+  const validRaw = normalizeRawEtaKind(rawEtaKind);
+  if (isTerminalState(state)) {
+    if (state === "succeeded" || validRaw === "done") return "done";
+    return "unknown";
+  }
+  if (disconnected || stale || waitingReason === "disconnected") {
+    return "disconnected";
+  }
+  if (validRaw) {
+    return validRaw;
+  }
+  if (waitingReason === "stalled") return "stalled";
+  if (waitingReason === "paused" || state === "paused") return "paused";
+  if (waitingReason === "queued" || state === "pending") return "queued";
+  if (waitingReason === "backoff") return "backoff";
+  if (waitingReason === "reused") return "reused";
+  if (waitingReason === "estimating") return "estimating";
+  if (etaSeconds !== null && etaSeconds !== undefined) {
+    return totalKind === "estimated" ? "estimated" : "exact";
+  }
+  return "unknown";
+}
+
+function isRateStopped({ stale, disconnected, terminal, waitingReason, etaKind }) {
+  return Boolean(
+    stale
+    || disconnected
+    || terminal
+    || waitingReason === "disconnected"
+    || waitingReason === "paused"
+    || waitingReason === "queued"
+    || waitingReason === "backoff"
+    || waitingReason === "reused"
+    || etaKind === "disconnected"
+    || etaKind === "paused"
+    || etaKind === "queued"
+    || etaKind === "backoff"
+    || etaKind === "reused"
+    || etaKind === "done",
+  );
+}
+
+function isEtaStopped({ stopRate, waitingReason, etaKind }) {
+  return Boolean(
+    stopRate
+    || waitingReason === "stalled"
+    || waitingReason === "estimating"
+    || etaKind === "stalled"
+    || etaKind === "estimating"
+    || etaKind === "unknown",
+  );
 }
 
 function normalizeTotalKind(rawKind, total, estimatedFlag) {
@@ -191,16 +271,46 @@ function normalizeTotalKind(rawKind, total, estimatedFlag) {
   return estimatedFlag ? "estimated" : "exact";
 }
 
+function isTargetTerminal(target) {
+  if (!target || typeof target !== "object") return false;
+  const status = normalizeJobState(target.status);
+  return isTerminalState(status)
+    || target.sealed === true
+    || target.eta_kind === "done"
+    || target.phase === "done"
+    || target.phase === "failed"
+    || target.phase === "cancelled";
+}
+
+function isTargetQueued(target) {
+  if (!target || typeof target !== "object") return false;
+  const status = normalizeJobState(target.status);
+  return status === "pending"
+    || target.phase === "queued"
+    || target.waiting_reason === "queued"
+    || target.eta_kind === "queued";
+}
+
+function isTargetActive(target) {
+  return Boolean(target && typeof target === "object" && !isTargetTerminal(target) && !isTargetQueued(target));
+}
+
 function markStageMeterStale(meter, reason) {
+  const etaKind = reason === "disconnected" ? "disconnected" : (normalizeRawEtaKind(reason) ?? "disconnected");
   return Object.freeze({
     ...meter,
     waiting_reason: reason,
+    eta_kind: etaKind,
     rate_per_sec: null,
     eta_seconds: null,
   });
 }
 
 function markTargetStale(target, reason) {
+  if (isTargetTerminal(target)) {
+    return target;
+  }
+  const etaKind = reason === "disconnected" ? "disconnected" : (normalizeRawEtaKind(reason) ?? "disconnected");
   const stageMeters = Array.isArray(target.stage_meters)
     ? target.stage_meters.map((m) => markStageMeterStale(m, reason))
     : [];
@@ -208,20 +318,117 @@ function markTargetStale(target, reason) {
     ...target,
     observation_stale: true,
     waiting_reason: reason,
+    eta_kind: etaKind,
     rate_per_sec: null,
     eta_seconds: null,
-    stage_meters: stageMeters,
+    stage_meters: Object.freeze(stageMeters),
+  });
+}
+
+function reconcileStageMeterTerminal(meter, terminalState) {
+  const isSuccess = terminalState === "succeeded";
+  const total = finiteNonNegative(meter?.total);
+  const completed = isSuccess && total !== null
+    ? Math.max(finiteNonNegative(meter?.completed) ?? 0, total)
+    : (finiteNonNegative(meter?.completed) ?? 0);
+  const totalKind = meter?.total_kind ?? "unknown";
+  return Object.freeze({
+    ...meter,
+    completed,
+    percent: totalKind === "unknown"
+      ? null
+      : (isSuccess ? 100 : finiteNonNegative(meter?.percent)),
+    rate_per_sec: null,
+    eta_seconds: null,
+    eta_kind: isSuccess ? "done" : "unknown",
+    waiting_reason: "none",
+  });
+}
+
+function reconcileTargetToTerminal(target, terminalState = "succeeded") {
+  const resolvedState = isTerminalState(terminalState) ? terminalState : "succeeded";
+  const isSuccess = resolvedState === "succeeded";
+  const total = finiteNonNegative(target?.total);
+  const completed = isSuccess && total !== null
+    ? Math.max(finiteNonNegative(target?.completed) ?? 0, total)
+    : (finiteNonNegative(target?.completed) ?? 0);
+  const totalKind = target?.total_kind ?? "unknown";
+  const stageMeters = Array.isArray(target?.stage_meters)
+    ? target.stage_meters.map((m) => reconcileStageMeterTerminal(m, resolvedState))
+    : [];
+  return Object.freeze({
+    ...target,
+    status: resolvedState,
+    phase: isSuccess ? "done" : resolvedState,
+    completed,
+    percent: totalKind === "unknown"
+      ? null
+      : (isSuccess ? 100 : finiteNonNegative(target?.percent)),
+    rate_per_sec: null,
+    eta_seconds: null,
+    eta_kind: isSuccess ? "done" : "unknown",
+    waiting_reason: "none",
+    sealed: isSuccess ? true : Boolean(target?.sealed),
+    observation_stale: false,
+    stage_meters: Object.freeze(stageMeters),
+  });
+}
+
+function reconcileTargetToPaused(target, stale) {
+  const waitingReason = stale ? "disconnected" : "paused";
+  const etaKind = stale ? "disconnected" : "paused";
+  const stageMeters = Array.isArray(target?.stage_meters)
+    ? target.stage_meters.map((m) => Object.freeze({
+      ...m,
+      rate_per_sec: null,
+      eta_seconds: null,
+      eta_kind: etaKind,
+      waiting_reason: waitingReason,
+    }))
+    : [];
+  return Object.freeze({
+    ...target,
+    status: "paused",
+    phase: target?.phase === "queued" ? "queued" : "paused",
+    rate_per_sec: null,
+    eta_seconds: null,
+    eta_kind: etaKind,
+    waiting_reason: waitingReason,
+    observation_stale: Boolean(stale),
+    stage_meters: Object.freeze(stageMeters),
+  });
+}
+
+function reconcileTargetToStalled(target, zeroRate = null) {
+  const stageMeters = Array.isArray(target?.stage_meters)
+    ? target.stage_meters.map((m) => Object.freeze({
+      ...m,
+      rate_per_sec: zeroRate,
+      eta_seconds: null,
+      eta_kind: "stalled",
+      waiting_reason: "stalled",
+    }))
+    : [];
+  return Object.freeze({
+    ...target,
+    rate_per_sec: zeroRate,
+    eta_seconds: null,
+    eta_kind: "stalled",
+    waiting_reason: "stalled",
+    observation_stale: false,
+    stage_meters: Object.freeze(stageMeters),
   });
 }
 
 /**
- * Synchronously mark all non-terminal jobs (and their nested targets/stage meters)
+ * Synchronously mark all non-terminal jobs (and their nested non-terminal targets/stage meters)
  * in a native bridge state snapshot as stale on disconnect — immediately stopping
- * ETA countdowns while keeping terminal job outcomes intact.
+ * ETA countdowns while keeping terminal job and target outcomes intact.
  */
 export function markBridgeStateJobsStale(state, reason = "disconnected", atMs = Date.now()) {
   const base = state && typeof state === "object" ? state : {};
   const rawJobs = Array.isArray(base.jobs) ? base.jobs : [];
+  const staleEtaKind = reason === "disconnected" ? "disconnected" : (normalizeRawEtaKind(reason) ?? "disconnected");
   const nextJobs = rawJobs.map((job) => {
     if (!job || typeof job !== "object") return job;
     const stateValue = normalizeJobState(job.state ?? job.progress?.state);
@@ -251,6 +458,7 @@ export function markBridgeStateJobsStale(state, reason = "disconnected", atMs = 
       speed_bps: null,
       rate_per_sec: null,
       eta_seconds: null,
+      eta_kind: staleEtaKind,
       ...(targets !== undefined ? { targets } : {}),
       progress: {
         ...rawProgress,
@@ -258,6 +466,7 @@ export function markBridgeStateJobsStale(state, reason = "disconnected", atMs = 
         waiting_reason: reason,
         rate_per_sec: null,
         eta_seconds: null,
+        eta_kind: staleEtaKind,
         ...(stageMeters !== undefined ? { stage_meters: stageMeters } : {}),
       },
     };
@@ -275,17 +484,46 @@ export function markBridgeStateJobsStale(state, reason = "disconnected", atMs = 
   };
 }
 
-function projectStageMeter(rawMeter, { stale, disconnected, terminal }) {
+function projectStageMeter(rawMeter, { stale, disconnected, terminal, parentState = "running" }) {
   const total = finiteNonNegative(rawMeter?.total);
   const totalKind = normalizeTotalKind(rawMeter?.total_kind, total, Boolean(rawMeter?.estimated));
+  const rawEtaKind = normalizeRawEtaKind(rawMeter?.eta_kind);
+  const effectiveState = terminal ? parentState : "running";
+  const meterDisconnected = !terminal && (
+    disconnected
+    || rawEtaKind === "disconnected"
+    || rawMeter?.waiting_reason === "disconnected"
+  );
+  const meterStale = !terminal && (stale || meterDisconnected);
   const waitingReason = normalizeWaitingReason(
     rawMeter?.waiting_reason,
-    terminal ? "succeeded" : "running",
-    stale,
-    disconnected,
+    rawEtaKind,
+    effectiveState,
+    meterStale,
+    meterDisconnected,
   );
-  const stopRateAndEta = stale || disconnected || terminal || waitingReason === "disconnected"
-    || waitingReason === "paused" || waitingReason === "queued" || waitingReason === "backoff";
+  const stopRate = isRateStopped({
+    stale: meterStale,
+    disconnected: meterDisconnected,
+    terminal,
+    waitingReason,
+    etaKind: rawEtaKind,
+  });
+  const stopEta = isEtaStopped({
+    stopRate,
+    waitingReason,
+    etaKind: rawEtaKind,
+  });
+  const ratePerSec = stopRate ? null : finiteNonNegative(rawMeter?.rate_per_sec);
+  const etaSeconds = stopEta ? null : finiteNonNegative(rawMeter?.eta_seconds);
+  const etaKind = normalizeEtaKind(rawEtaKind, {
+    state: effectiveState,
+    waitingReason,
+    stale: meterStale,
+    disconnected: meterDisconnected,
+    totalKind,
+    etaSeconds,
+  });
 
   return Object.freeze({
     phase: typeof rawMeter?.phase === "string" && rawMeter.phase ? rawMeter.phase : "transfer",
@@ -295,15 +533,16 @@ function projectStageMeter(rawMeter, { stale, disconnected, terminal }) {
     total,
     total_kind: totalKind,
     percent: totalKind === "unknown" ? null : finiteNonNegative(rawMeter?.percent),
-    rate_per_sec: stopRateAndEta ? null : finiteNonNegative(rawMeter?.rate_per_sec),
-    eta_seconds: stopRateAndEta ? null : finiteNonNegative(rawMeter?.eta_seconds),
-    eta_basis: typeof rawMeter?.eta_basis === "string" ? rawMeter.eta_basis : "stage",
+    rate_per_sec: ratePerSec,
+    eta_seconds: etaSeconds,
+    eta_kind: etaKind,
+    eta_basis: typeof rawMeter?.eta_basis === "string" && rawMeter.eta_basis ? rawMeter.eta_basis : "stage",
     waiting_reason: waitingReason,
     bytes_retried: finiteNonNegative(rawMeter?.bytes_retried) ?? 0,
   });
 }
 
-function projectTargetRow(rawTarget, fallbackKey, { parentStale, disconnected, parentTerminal }) {
+function projectTargetRow(rawTarget, fallbackKey, { parentStale, disconnected, parentTerminal, parentState = "running" }) {
   const targetKey = typeof rawTarget?.target_key === "string" && rawTarget.target_key
     ? rawTarget.target_key
     : fallbackKey;
@@ -313,57 +552,146 @@ function projectTargetRow(rawTarget, fallbackKey, { parentStale, disconnected, p
     total,
     Boolean(rawTarget?.estimated),
   );
+  const rawEtaKind = normalizeRawEtaKind(rawTarget?.eta_kind);
+  const rawStatus = normalizeJobState(rawTarget?.status);
   const targetTerminal = parentTerminal
+    || isTerminalState(rawStatus)
     || rawTarget?.sealed === true
+    || rawEtaKind === "done"
     || rawTarget?.phase === "done"
     || rawTarget?.phase === "failed"
     || rawTarget?.phase === "cancelled";
-  const effectiveStale = !targetTerminal && (parentStale || disconnected || Boolean(rawTarget?.observation_stale));
+
+  let targetStatus;
+  if (targetTerminal) {
+    if (isTerminalState(rawStatus)) {
+      targetStatus = rawStatus;
+    } else if (rawTarget?.phase === "failed" || rawTarget?.failure_label) {
+      targetStatus = "failed";
+    } else if (rawTarget?.phase === "cancelled") {
+      targetStatus = "cancelled";
+    } else if (parentTerminal && isTerminalState(parentState)) {
+      targetStatus = parentState;
+    } else {
+      targetStatus = "succeeded";
+    }
+  } else if (rawStatus !== "unobserved") {
+    targetStatus = rawStatus;
+  } else if (rawTarget?.phase === "queued" || rawTarget?.waiting_reason === "queued" || rawEtaKind === "queued") {
+    targetStatus = "pending";
+  } else if (rawTarget?.phase === "paused" || rawTarget?.waiting_reason === "paused" || rawEtaKind === "paused") {
+    targetStatus = "paused";
+  } else {
+    targetStatus = parentState === "paused" ? "paused" : "running";
+  }
+
+  const targetDisconnected = !targetTerminal && (
+    disconnected
+    || rawEtaKind === "disconnected"
+    || rawTarget?.waiting_reason === "disconnected"
+  );
+  const effectiveStale = !targetTerminal && (
+    parentStale
+    || targetDisconnected
+    || Boolean(rawTarget?.observation_stale)
+  );
   const waitingReason = normalizeWaitingReason(
     rawTarget?.waiting_reason,
-    targetTerminal ? "succeeded" : "running",
+    rawEtaKind,
+    targetStatus,
     effectiveStale,
-    disconnected && !targetTerminal,
+    targetDisconnected,
   );
-  const stopRateAndEta = effectiveStale || targetTerminal || waitingReason === "disconnected"
-    || waitingReason === "paused" || waitingReason === "queued" || waitingReason === "backoff";
+  const stopRate = isRateStopped({
+    stale: effectiveStale,
+    disconnected: targetDisconnected,
+    terminal: targetTerminal,
+    waitingReason,
+    etaKind: rawEtaKind,
+  });
+  const stopEta = isEtaStopped({
+    stopRate,
+    waitingReason,
+    etaKind: rawEtaKind,
+  });
+  const ratePerSec = stopRate ? null : finiteNonNegative(rawTarget?.rate_per_sec ?? rawTarget?.speed_bps);
+  const etaSeconds = stopEta ? null : finiteNonNegative(rawTarget?.eta_seconds);
+  const etaKind = normalizeEtaKind(rawEtaKind, {
+    state: targetStatus,
+    waitingReason,
+    stale: effectiveStale,
+    disconnected: targetDisconnected,
+    totalKind,
+    etaSeconds,
+  });
   const rawMeters = Array.isArray(rawTarget?.stage_meters) ? rawTarget.stage_meters : [];
-  const watermark = rawTarget?.watermark && typeof rawTarget.watermark === "object"
+  const rawWatermark = rawTarget?.watermark && typeof rawTarget.watermark === "object"
     ? rawTarget.watermark
     : {};
+  const targetStageInstance = Number.isSafeInteger(rawTarget?.stage_instance)
+    ? rawTarget.stage_instance
+    : (Number.isSafeInteger(rawWatermark.stage_instance) ? rawWatermark.stage_instance : 0);
+  const watermarkStageInstance = Number.isSafeInteger(rawWatermark.stage_instance) && rawWatermark.stage_instance > 0
+    ? rawWatermark.stage_instance
+    : targetStageInstance;
+  const rawPhase = typeof rawTarget?.phase === "string" && rawTarget.phase ? rawTarget.phase : "";
+  let phase;
+  if (targetTerminal) {
+    if (rawPhase === "done" || rawPhase === "failed" || rawPhase === "cancelled") {
+      phase = rawPhase;
+    } else {
+      phase = targetStatus === "succeeded" ? "done" : targetStatus;
+    }
+  } else {
+    phase = rawPhase || (targetStatus === "pending" ? "queued" : targetStatus === "paused" ? "paused" : "transfer");
+  }
+  const rawPercent = totalKind === "unknown"
+    ? null
+    : finiteNonNegative(rawTarget?.percent);
+  const percent = totalKind === "unknown"
+    ? null
+    : (rawPercent !== null ? rawPercent : (targetStatus === "succeeded" ? 100 : null));
 
   return Object.freeze({
     target_key: targetKey,
     name: typeof rawTarget?.name === "string" && rawTarget.name ? rawTarget.name : targetKey,
-    media_kind: typeof rawTarget?.media_kind === "string" ? rawTarget.media_kind : "other",
+    media_kind: typeof rawTarget?.media_kind === "string" && rawTarget.media_kind ? rawTarget.media_kind : "other",
     directory: Boolean(rawTarget?.directory),
+    stage_instance: targetStageInstance,
+    status: targetStatus,
     watermark: Object.freeze({
-      attempt: Number.isSafeInteger(watermark.attempt) ? watermark.attempt : 1,
-      generation: Number.isSafeInteger(watermark.generation) ? watermark.generation : 1,
-      sequence: Number.isSafeInteger(watermark.sequence) ? watermark.sequence : 0,
-      stage_instance: Number.isSafeInteger(watermark.stage_instance) ? watermark.stage_instance : 0,
-      observation_id: typeof watermark.observation_id === "string" ? watermark.observation_id : "",
+      attempt: Number.isSafeInteger(rawWatermark.attempt) ? rawWatermark.attempt : 1,
+      generation: Number.isSafeInteger(rawWatermark.generation) ? rawWatermark.generation : 1,
+      sequence: Number.isSafeInteger(rawWatermark.sequence) ? rawWatermark.sequence : 0,
+      stage_instance: watermarkStageInstance,
+      observation_id: typeof rawWatermark.observation_id === "string" ? rawWatermark.observation_id : "",
     }),
-    phase: typeof rawTarget?.phase === "string" && rawTarget.phase ? rawTarget.phase : "transfer",
+    phase,
     unit: typeof rawTarget?.unit === "string" && rawTarget.unit ? rawTarget.unit : "bytes",
     completed: finiteNonNegative(rawTarget?.completed ?? rawTarget?.bytes_done) ?? 0,
     total,
     total_kind: totalKind,
     // Strictly Rust-supplied percent; NEVER compute percent/rate/ETA in JS.
-    percent: totalKind === "unknown" ? null : finiteNonNegative(rawTarget?.percent),
-    rate_per_sec: stopRateAndEta ? null : finiteNonNegative(rawTarget?.rate_per_sec ?? rawTarget?.speed_bps),
-    eta_seconds: stopRateAndEta ? null : finiteNonNegative(rawTarget?.eta_seconds),
-    eta_basis: typeof rawTarget?.eta_basis === "string" ? rawTarget.eta_basis : "target",
+    percent,
+    rate_per_sec: ratePerSec,
+    eta_seconds: etaSeconds,
+    eta_kind: etaKind,
+    eta_basis: typeof rawTarget?.eta_basis === "string" && rawTarget.eta_basis ? rawTarget.eta_basis : "target",
     waiting_reason: waitingReason,
     bytes_retried: finiteNonNegative(rawTarget?.bytes_retried) ?? 0,
-    sealed: Boolean(rawTarget?.sealed),
+    sealed: targetStatus === "succeeded" ? true : Boolean(rawTarget?.sealed),
     projected: Boolean(rawTarget?.projected),
     excluded: Boolean(rawTarget?.excluded),
     observation_stale: effectiveStale,
     failure_label: typeof rawTarget?.failure_label === "string" ? rawTarget.failure_label : null,
     stage_meters: Object.freeze(
       rawMeters.map((m) =>
-        projectStageMeter(m, { stale: effectiveStale, disconnected: disconnected && !targetTerminal, terminal: targetTerminal }),
+        projectStageMeter(m, {
+          stale: effectiveStale,
+          disconnected: targetDisconnected,
+          terminal: targetTerminal,
+          parentState: targetStatus,
+        }),
       ),
     ),
   });
@@ -371,8 +699,14 @@ function projectTargetRow(rawTarget, fallbackKey, { parentStale, disconnected, p
 
 function isOlderWatermark(incoming, previous) {
   if (!incoming || !previous) return false;
-  if (incoming.attempt !== previous.attempt) return incoming.attempt < previous.attempt;
   if (incoming.generation !== previous.generation) return incoming.generation < previous.generation;
+  if (incoming.attempt !== previous.attempt) return incoming.attempt < previous.attempt;
+  if (incoming.observation_id && previous.observation_id && incoming.observation_id !== previous.observation_id) {
+    return false;
+  }
+  if (!incoming.observation_id && previous.observation_id && incoming.sequence < previous.sequence) {
+    return true;
+  }
   if (incoming.sequence !== previous.sequence) return incoming.sequence < previous.sequence;
   return false;
 }
@@ -394,7 +728,20 @@ export function projectBridgeJobToJobRowState(
   const rawWm = rawProgress.watermark && typeof rawProgress.watermark === "object"
     ? rawProgress.watermark
     : {};
-  const watermark = Object.freeze({
+  const hasLiveSequence =
+    Number.isSafeInteger(rawWm.sequence)
+    || Number.isSafeInteger(rawProgress.sequence)
+    || Number.isSafeInteger(rawJob.sequence);
+  const stageInstance = Number.isSafeInteger(rawWm.stage_instance)
+    ? rawWm.stage_instance
+    : (Number.isSafeInteger(rawProgress.stage_instance)
+      ? rawProgress.stage_instance
+      : (Number.isSafeInteger(rawJob.stage_instance) ? rawJob.stage_instance : 0));
+  const observationId = typeof rawWm.observation_id === "string" && rawWm.observation_id
+    ? rawWm.observation_id
+    : (typeof rawProgress.observation_id === "string" ? rawProgress.observation_id : "");
+
+  const incomingWatermark = {
     attempt: Number.isSafeInteger(rawWm.attempt)
       ? rawWm.attempt
       : (Number.isSafeInteger(rawProgress.attempt)
@@ -402,30 +749,21 @@ export function projectBridgeJobToJobRowState(
         : (Number.isSafeInteger(rawJob.attempt) ? rawJob.attempt : 1)),
     generation: Number.isSafeInteger(rawWm.generation)
       ? rawWm.generation
-      : (Number.isSafeInteger(rawProgress.observation_generation)
-        ? rawProgress.observation_generation
-        : (Number.isSafeInteger(rawProgress.generation)
-          ? rawProgress.generation
-          : (Number.isSafeInteger(rawJob.observation_generation) ? rawJob.observation_generation : 1))),
+      : (Number.isSafeInteger(rawProgress.generation)
+        ? rawProgress.generation
+        : (Number.isSafeInteger(rawProgress.observation_generation)
+          ? rawProgress.observation_generation
+          : (Number.isSafeInteger(rawJob.generation)
+            ? rawJob.generation
+            : (Number.isSafeInteger(rawJob.observation_generation) ? rawJob.observation_generation : 1)))),
     sequence: Number.isSafeInteger(rawWm.sequence)
       ? rawWm.sequence
       : (Number.isSafeInteger(rawProgress.sequence)
         ? rawProgress.sequence
         : (Number.isSafeInteger(rawJob.sequence) ? rawJob.sequence : 0)),
-    stage_instance: Number.isSafeInteger(rawWm.stage_instance) ? rawWm.stage_instance : 0,
-    observation_id: typeof rawWm.observation_id === "string" ? rawWm.observation_id : "",
-  });
-
-  // D05 anti-regression guard: reject stale/out-of-order observations unless this is
-  // an authoritative initial/new-incarnation handshake or a disconnect transition.
-  if (
-    !authoritativeReset &&
-    !disconnected &&
-    previousRow &&
-    isOlderWatermark(watermark, previousRow.progress.watermark)
-  ) {
-    return previousRow;
-  }
+    stage_instance: stageInstance,
+    observation_id: observationId,
+  };
 
   // Never regress an already-observed terminal job back to a non-terminal state
   // on the same attempt.
@@ -435,24 +773,86 @@ export function projectBridgeJobToJobRowState(
     previousRow &&
     isTerminalState(previousRow.progress.state) &&
     !terminal &&
-    watermark.attempt <= previousRow.progress.watermark.attempt
+    incomingWatermark.attempt <= previousRow.progress.watermark.attempt
   ) {
     return previousRow;
   }
 
-  const observationStale = !terminal && (
+  // Durable state transitions (`running -> paused`, `paused -> running/pending`, or
+  // `active -> terminal`) emitted by `BridgeJobStatus` when live progress is absent
+  // (`progress.sequence == null`) MUST supersede the prior live frame while keeping
+  // the prior watermark sequence so delayed older frames are still rejected.
+  const prevWm = previousRow?.progress?.watermark ?? null;
+  const durableLifecycleTransition = Boolean(
+    previousRow
+    && !hasLiveSequence
+    && prevWm
+    && incomingWatermark.generation >= prevWm.generation
+    && incomingWatermark.attempt >= prevWm.attempt
+    && (
+      (!isTerminalState(previousRow.progress.state) && terminal)
+      || (!isTerminalState(previousRow.progress.state) && previousRow.progress.state !== "paused" && state === "paused")
+      || (previousRow.progress.state === "paused" && (state === "running" || state === "pending" || state === "draining"))
+    ),
+  );
+
+  // D05 anti-regression guard: reject stale/out-of-order observations unless this is
+  // an authoritative initial/new-incarnation handshake, a disconnect transition, or
+  // an authoritative durable lifecycle transition without live sequence.
+  if (
+    !authoritativeReset &&
+    !disconnected &&
+    !durableLifecycleTransition &&
+    previousRow &&
+    isOlderWatermark(incomingWatermark, prevWm)
+  ) {
+    return previousRow;
+  }
+
+  const watermark = Object.freeze({
+    attempt: incomingWatermark.attempt,
+    generation: incomingWatermark.generation,
+    sequence: durableLifecycleTransition && prevWm
+      ? Math.max(incomingWatermark.sequence, prevWm.sequence)
+      : incomingWatermark.sequence,
+    stage_instance: incomingWatermark.stage_instance,
+    observation_id: incomingWatermark.observation_id
+      || (durableLifecycleTransition && prevWm ? prevWm.observation_id : ""),
+  });
+
+  const rawEtaKind = normalizeRawEtaKind(rawProgress.eta_kind ?? rawJob.eta_kind);
+  const rawWaitingReason = rawProgress.waiting_reason ?? rawJob.waiting_reason;
+  const wireDisconnected = !terminal && (
     disconnected
+    || rawEtaKind === "disconnected"
+    || rawWaitingReason === "disconnected"
+  );
+  // Distinguish live zero-speed heartbeat (`observation_stale: false`, `eta_kind: "stalled"`)
+  // from genuine disconnect (`observation_stale: true`, `eta_kind: "disconnected"`).
+  const observationStale = !terminal && (
+    wireDisconnected
     || Boolean(rawJob.observation_stale)
     || Boolean(rawProgress.observation_stale)
   );
   const waitingReason = normalizeWaitingReason(
-    rawProgress.waiting_reason ?? rawJob.waiting_reason,
+    rawWaitingReason,
+    rawEtaKind,
     state,
     observationStale,
-    disconnected,
+    wireDisconnected,
   );
-  const stopRateAndEta = observationStale || terminal || waitingReason === "disconnected"
-    || waitingReason === "paused" || waitingReason === "queued" || waitingReason === "backoff";
+  const stopRate = isRateStopped({
+    stale: observationStale,
+    disconnected: wireDisconnected,
+    terminal,
+    waitingReason,
+    etaKind: rawEtaKind,
+  });
+  const stopEta = isEtaStopped({
+    stopRate,
+    waitingReason,
+    etaKind: rawEtaKind,
+  });
 
   const completed = finiteNonNegative(rawProgress.completed ?? rawJob.bytes_done) ?? 0;
   const total = finiteNonNegative(rawProgress.total ?? rawJob.bytes_total);
@@ -464,7 +864,7 @@ export function projectBridgeJobToJobRowState(
 
   // Strictly relay Rust-supplied percent; enforce §09 invariants (unknown -> null,
   // non-terminal -> max 99%).
-  const rawDisplayPercent = totalKind === "unknown"
+  const rawDisplayPercent = totalKind === "unknown" && state !== "succeeded"
     ? null
     : finiteNonNegative(
       rawProgress.display_percent
@@ -473,26 +873,39 @@ export function projectBridgeJobToJobRowState(
         ?? rawProgress.exact_percent
         ?? rawJob.exact_percent,
     );
-  const rawExactPercent = totalKind === "unknown"
+  const rawExactPercent = totalKind === "unknown" && state !== "succeeded"
     ? null
     : finiteNonNegative(rawProgress.exact_percent ?? rawJob.exact_percent ?? rawJob.percent);
   const clampedDisplayPercent = rawDisplayPercent === null
     ? null
     : (state === "succeeded" ? Math.min(100, Math.floor(rawDisplayPercent)) : Math.min(99, Math.floor(rawDisplayPercent)));
 
-  // Strictly relay Rust-supplied rate and ETA; ZERO JS derivation!
-  const ratePerSec = stopRateAndEta
+  // Strictly relay Rust-supplied rate, ETA, and eta_kind; ZERO JS derivation!
+  const ratePerSec = stopRate
     ? null
     : finiteNonNegative(rawProgress.rate_per_sec ?? rawJob.rate_per_sec ?? rawJob.speed_bps);
-  const etaSeconds = stopRateAndEta
+  const etaSeconds = stopEta
     ? null
     : finiteNonNegative(rawProgress.eta_seconds ?? rawJob.eta_seconds);
+  const etaKind = normalizeEtaKind(rawEtaKind, {
+    state,
+    waitingReason,
+    stale: observationStale,
+    disconnected: wireDisconnected,
+    totalKind,
+    etaSeconds,
+  });
 
   // Build stage meters cleanly; keep source_download and transfer strictly separate (D03).
   let stageMeters;
   if (Array.isArray(rawProgress.stage_meters) && rawProgress.stage_meters.length > 0) {
     stageMeters = rawProgress.stage_meters.map((m) =>
-      projectStageMeter(m, { stale: observationStale, disconnected, terminal }),
+      projectStageMeter(m, {
+        stale: observationStale,
+        disconnected: wireDisconnected,
+        terminal,
+        parentState: state,
+      }),
     );
   } else {
     stageMeters = [];
@@ -503,17 +916,18 @@ export function projectBridgeJobToJobRowState(
           {
             phase: "source_download",
             unit: "bytes",
-            stage_instance: 0,
+            stage_instance: stageInstance,
             completed: rawProgress.source_bytes,
             total: sourceTotal,
             total_kind: normalizeTotalKind(null, sourceTotal, Boolean(rawProgress.source_estimated)),
             rate_per_sec: ratePerSec,
             eta_seconds: null,
+            eta_kind: etaKind,
             eta_basis: "source_download",
             waiting_reason: waitingReason,
             bytes_retried: finiteNonNegative(rawProgress.source_bytes_retried) ?? 0,
           },
-          { stale: observationStale, disconnected, terminal },
+          { stale: observationStale, disconnected: wireDisconnected, terminal, parentState: state },
         ),
       );
     }
@@ -523,63 +937,147 @@ export function projectBridgeJobToJobRowState(
           {
             phase: rawJob.phase,
             unit: typeof rawJob.unit === "string" ? rawJob.unit : "bytes",
-            stage_instance: 0,
+            stage_instance: stageInstance,
             completed,
             total,
             total_kind: totalKind,
             percent: rawExactPercent,
             rate_per_sec: finiteNonNegative(rawProgress.source_bytes) !== null ? null : ratePerSec,
             eta_seconds: etaSeconds,
-            eta_basis: typeof rawProgress.eta_basis === "string" ? rawProgress.eta_basis : "overall",
+            eta_kind: etaKind,
+            eta_basis: typeof rawProgress.eta_basis === "string" && rawProgress.eta_basis ? rawProgress.eta_basis : "overall",
             waiting_reason: waitingReason,
             bytes_retried: finiteNonNegative(rawProgress.bytes_retried ?? rawJob.bytes_retried) ?? 0,
           },
-          { stale: observationStale, disconnected, terminal },
+          { stale: observationStale, disconnected: wireDisconnected, terminal, parentState: state },
         ),
       );
     }
   }
 
   // Project two-level JobTarget rows without flattening or losing per-target state.
-  const targetsMap = {};
+  // Reconcile targets that complete and leave the active set (D02) cleanly to terminal
+  // state instead of dropping them or retaining stale speed/ETA.
+  const incomingTargets = new Map();
   const rawTargets = rawJob.targets;
+  const prevTargets = previousRow?.targets && typeof previousRow.targets === "object"
+    ? previousRow.targets
+    : null;
+  const sameAttemptAsPrevious = Boolean(
+    previousRow && !authoritativeReset && watermark.attempt === previousRow.progress.watermark.attempt,
+  );
+
+  const registerIncomingTarget = (rawTarget, fallbackKey) => {
+    if (!rawTarget || typeof rawTarget !== "object") return;
+    const projected = projectTargetRow(rawTarget, fallbackKey, {
+      parentStale: observationStale,
+      disconnected: wireDisconnected,
+      parentTerminal: terminal,
+      parentState: state,
+    });
+    const prevTarget = sameAttemptAsPrevious ? prevTargets?.[projected.target_key] ?? null : null;
+    if (prevTarget && !disconnected) {
+      // Never regress an already-terminal target back to non-terminal on the same attempt.
+      if (isTargetTerminal(prevTarget) && !isTargetTerminal(projected)) {
+        incomingTargets.set(projected.target_key, prevTarget);
+        return;
+      }
+      const hasTargetSeq = Boolean(
+        rawTarget.watermark && typeof rawTarget.watermark === "object" && Number.isSafeInteger(rawTarget.watermark.sequence),
+      );
+      if (hasTargetSeq && isOlderWatermark(projected.watermark, prevTarget.watermark)) {
+        incomingTargets.set(projected.target_key, prevTarget);
+        return;
+      }
+    }
+    incomingTargets.set(projected.target_key, projected);
+  };
+
   if (Array.isArray(rawTargets)) {
     for (let i = 0; i < rawTargets.length; i += 1) {
-      const target = rawTargets[i];
-      if (!target || typeof target !== "object") continue;
-      const projected = projectTargetRow(target, `target-${i}`, {
-        parentStale: observationStale,
-        disconnected,
-        parentTerminal: terminal,
-      });
-      targetsMap[projected.target_key] = projected;
+      registerIncomingTarget(rawTargets[i], `target-${i}`);
     }
   } else if (rawTargets && typeof rawTargets === "object") {
     for (const [key, target] of Object.entries(rawTargets)) {
-      if (!target || typeof target !== "object") continue;
-      const projected = projectTargetRow(target, key, {
-        parentStale: observationStale,
-        disconnected,
-        parentTerminal: terminal,
-      });
-      targetsMap[projected.target_key] = projected;
-    }
-  } else if (previousRow && previousRow.targets && Object.keys(previousRow.targets).length > 0) {
-    // Retain known targets across incremental job updates, propagating staleness immediately.
-    for (const [key, prevTarget] of Object.entries(previousRow.targets)) {
-      targetsMap[key] = observationStale ? markTargetStale(prevTarget, waitingReason) : prevTarget;
+      registerIncomingTarget(target, key);
     }
   }
 
+  const hasIncomingTargets = incomingTargets.size > 0;
   const targetsKnown = Number.isSafeInteger(rawProgress.targets_known)
     ? rawProgress.targets_known
-    : (Number.isSafeInteger(rawJob.items_total) ? rawJob.items_total : Object.keys(targetsMap).length);
+    : (Number.isSafeInteger(rawJob.items_total) ? rawJob.items_total : incomingTargets.size);
   const targetsDone = Number.isSafeInteger(rawProgress.targets_done)
     ? rawProgress.targets_done
     : (Number.isSafeInteger(rawJob.items_done) ? rawJob.items_done : 0);
   const targetsFinal = Boolean(
     rawProgress.targets_final !== undefined ? rawProgress.targets_final : terminal,
   );
+  const prevTargetsDone = previousRow?.progress?.targets_done ?? 0;
+
+  const targetsMap = {};
+  if (sameAttemptAsPrevious && prevTargets && Object.keys(prevTargets).length > 0) {
+    for (const [key, prevTarget] of Object.entries(prevTargets)) {
+      if (incomingTargets.has(key)) {
+        targetsMap[key] = incomingTargets.get(key);
+        continue;
+      }
+      if (isTargetTerminal(prevTarget)) {
+        targetsMap[key] = prevTarget;
+      } else if (terminal) {
+        targetsMap[key] = reconcileTargetToTerminal(prevTarget, state);
+      } else if (state === "paused") {
+        targetsMap[key] = reconcileTargetToPaused(prevTarget, observationStale);
+      } else if (observationStale) {
+        targetsMap[key] = markTargetStale(prevTarget, waitingReason);
+      } else if (hasIncomingTargets) {
+        if (isTargetQueued(prevTarget)) {
+          targetsMap[key] = targetsFinal && targetsKnown > 0 && targetsDone >= targetsKnown
+            ? reconcileTargetToTerminal(prevTarget, "succeeded")
+            : prevTarget;
+        } else if (targetsDone > prevTargetsDone || !rawJob.has_more_targets) {
+          // D02: active target finished and left the active target set while another target continues.
+          targetsMap[key] = reconcileTargetToTerminal(prevTarget, "succeeded");
+        } else {
+          // Paginated out without confirmation of completion: still never retain stale speed/ETA.
+          const clearedMeters = Array.isArray(prevTarget.stage_meters)
+            ? prevTarget.stage_meters.map((m) => Object.freeze({
+              ...m,
+              rate_per_sec: null,
+              eta_seconds: null,
+              eta_kind: "unknown",
+            }))
+            : [];
+          targetsMap[key] = Object.freeze({
+            ...prevTarget,
+            rate_per_sec: null,
+            eta_seconds: null,
+            eta_kind: "unknown",
+            stage_meters: Object.freeze(clearedMeters),
+          });
+        }
+      } else if (targetsDone > prevTargetsDone && isTargetActive(prevTarget)) {
+        targetsMap[key] = reconcileTargetToTerminal(prevTarget, "succeeded");
+      } else if (waitingReason === "stalled" && isTargetActive(prevTarget)) {
+        targetsMap[key] = reconcileTargetToStalled(prevTarget, ratePerSec === 0 ? 0 : null);
+      } else {
+        targetsMap[key] = prevTarget;
+      }
+    }
+    for (const [key, target] of incomingTargets.entries()) {
+      if (!Object.hasOwn(targetsMap, key)) {
+        targetsMap[key] = target;
+      }
+    }
+  } else {
+    for (const [key, target] of incomingTargets.entries()) {
+      targetsMap[key] = target;
+    }
+  }
+
+  const effectiveTargetsKnown = Number.isSafeInteger(rawProgress.targets_known)
+    ? rawProgress.targets_known
+    : (Number.isSafeInteger(rawJob.items_total) ? rawJob.items_total : Object.keys(targetsMap).length);
 
   const phase = typeof rawProgress.phase === "string" && rawProgress.phase
     ? rawProgress.phase
@@ -599,6 +1097,7 @@ export function projectBridgeJobToJobRowState(
     durable_revision: Number.isSafeInteger(rawJob.durable_revision) ? rawJob.durable_revision : null,
     progress: Object.freeze({
       watermark,
+      stage_instance: stageInstance,
       observation_status: terminal ? "completed" : (observationStale ? "inactive_unobserved" : "live"),
       state,
       phase,
@@ -610,10 +1109,11 @@ export function projectBridgeJobToJobRowState(
       bytes_retried: finiteNonNegative(rawProgress.bytes_retried ?? rawJob.bytes_retried) ?? 0,
       rate_per_sec: ratePerSec,
       eta_seconds: etaSeconds,
-      eta_basis: typeof rawProgress.eta_basis === "string" ? rawProgress.eta_basis : "overall",
+      eta_kind: etaKind,
+      eta_basis: typeof rawProgress.eta_basis === "string" && rawProgress.eta_basis ? rawProgress.eta_basis : "overall",
       waiting_reason: waitingReason,
       observation_stale: observationStale,
-      targets_known: targetsKnown,
+      targets_known: effectiveTargetsKnown,
       targets_done: targetsDone,
       targets_final: targetsFinal,
       last_sample_at_ms: finiteNonNegative(rawProgress.last_sample_at_ms ?? rawJob.updated_at_ms) ?? 0,
@@ -621,12 +1121,16 @@ export function projectBridgeJobToJobRowState(
     }),
     expanded: previousRow ? Boolean(previousRow.expanded) : Boolean(rawJob.expanded),
     targets: Object.freeze(targetsMap),
-    next_target_cursor: typeof rawJob.next_target_cursor === "string" ? rawJob.next_target_cursor : null,
+    next_target_cursor: typeof rawJob.next_target_cursor === "string" && rawJob.next_target_cursor
+      ? rawJob.next_target_cursor
+      : null,
     has_more_targets: Boolean(rawJob.has_more_targets),
-    supports_pause: Boolean(rawJob.supports_pause ?? rawJob.can_pause),
-    supports_resume: Boolean(rawJob.supports_resume ?? rawJob.can_resume),
-    supports_cancel: Boolean(rawJob.supports_cancel ?? rawJob.can_cancel),
+    supports_pause: !terminal && Boolean(rawJob.supports_pause ?? rawJob.can_pause),
+    supports_resume: !terminal && Boolean(rawJob.supports_resume ?? rawJob.can_resume),
+    supports_cancel: !terminal && Boolean(rawJob.supports_cancel ?? rawJob.can_cancel),
     supports_retry: Boolean(rawJob.supports_retry ?? rawJob.can_retry),
+    local_date_type_path: typeof rawJob.local_date_type_path === "string" ? rawJob.local_date_type_path : null,
+    error_code: typeof rawJob.error_code === "string" ? rawJob.error_code : null,
     error_id: typeof rawProgress.error_id === "string"
       ? rawProgress.error_id
       : (typeof rawJob.error_id === "string" ? rawJob.error_id : null),
@@ -2981,6 +3485,7 @@ export function createExtensionPanelBridge({
       if (exact) {
         return {
           ok: true,
+          matchedRow: exact,
           job: {
             node_id: exact.node_id,
             workspace_id: explicitWorkspaceId ?? exact.workspace_id,
@@ -2991,6 +3496,7 @@ export function createExtensionPanelBridge({
       }
       return {
         ok: true,
+        matchedRow: null,
         job: {
           node_id: explicitNodeId,
           workspace_id: explicitWorkspaceId ?? current.workspace_id,
@@ -3017,6 +3523,7 @@ export function createExtensionPanelBridge({
       const only = matches[0];
       return {
         ok: true,
+        matchedRow: only,
         job: {
           node_id: only.node_id,
           workspace_id: explicitWorkspaceId ?? only.workspace_id,
@@ -3083,6 +3590,29 @@ export function createExtensionPanelBridge({
         }
         const targetJob = resolved.job;
         const jobAction = intent.kind === "pause_job" ? "pause" : intent.kind === "resume_job" ? "resume" : "cancel";
+        if (resolved.matchedRow) {
+          if (jobAction === "pause" && !resolved.matchedRow.supports_pause) {
+            return {
+              ok: false,
+              error: "capability_disabled",
+              reason: "Pause is not supported for this job",
+            };
+          }
+          if (jobAction === "resume" && !resolved.matchedRow.supports_resume) {
+            return {
+              ok: false,
+              error: "capability_disabled",
+              reason: "Resume is not supported for this job",
+            };
+          }
+          if (jobAction === "cancel" && !resolved.matchedRow.supports_cancel) {
+            return {
+              ok: false,
+              error: "capability_disabled",
+              reason: "Cancel is not supported for this job",
+            };
+          }
+        }
         return dispatchPanelCommand({
           ...(typeof intent.command_id === "string" && intent.command_id ? { commandId: intent.command_id } : {}),
           category: "task_control",

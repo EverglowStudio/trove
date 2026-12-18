@@ -14,6 +14,7 @@ import {
 } from "../panel-bridge.js";
 import { sessionArea } from "./background-fixture.mjs";
 import { resetSiteAdapters } from "../adapters/registry.js";
+import { createImportTasks } from "../popup-tasks.js";
 
 let cachedBundle = null;
 async function loadSharedPanelsBundle() {
@@ -122,6 +123,19 @@ class MockNode {
       child.parentNode = null;
     }
     return child;
+  }
+  append(...nodes) {
+    for (const node of nodes) {
+      if (typeof node === "string") {
+        this.appendChild(this.ownerDocument.createTextNode(node));
+      } else if (node) {
+        this.appendChild(node);
+      }
+    }
+  }
+  replaceChildren(...nodes) {
+    for (const c of [...this.childNodes]) this.removeChild(c);
+    this.append(...nodes);
   }
   contains(other) {
     let cursor = other;
@@ -760,10 +774,432 @@ async function bootServiceWorkerInstance(t, { localStore, sessionStore, onNative
   };
 }
 
-function makeD01BridgeState({ disconnected = false, extendedCapabilities = true } = {}) {
+const WIRE_JOB_STATES = new Set([
+  "unknown",
+  "pending",
+  "running",
+  "completed",
+  "failed",
+  "cancelled",
+  "paused",
+]);
+const WIRE_TOTAL_KINDS = new Set(["unknown", "exact", "estimated"]);
+const WIRE_ETA_KINDS = new Set([
+  "exact",
+  "estimated",
+  "unknown",
+  "estimating",
+  "stalled",
+  "paused",
+  "queued",
+  "backoff",
+  "disconnected",
+  "reused",
+  "done",
+]);
+const WIRE_WATERMARK_KEYS = new Set([
+  "attempt",
+  "generation",
+  "sequence",
+  "stage_instance",
+  "observation_id",
+]);
+const WIRE_STAGE_METER_KEYS = new Set([
+  "phase",
+  "unit",
+  "stage_instance",
+  "completed",
+  "total",
+  "total_kind",
+  "percent",
+  "rate_per_sec",
+  "eta_seconds",
+  "eta_kind",
+  "eta_basis",
+  "waiting_reason",
+  "bytes_retried",
+]);
+const WIRE_TARGET_KEYS = new Set([
+  "target_key",
+  "name",
+  "media_kind",
+  "directory",
+  "phase",
+  "stage_instance",
+  "unit",
+  "completed",
+  "total",
+  "total_kind",
+  "percent",
+  "rate_per_sec",
+  "eta_seconds",
+  "eta_kind",
+  "eta_basis",
+  "status",
+  "waiting_reason",
+  "bytes_retried",
+  "sealed",
+  "projected",
+  "excluded",
+  "observation_stale",
+  "failure_label",
+  "watermark",
+  "stage_meters",
+]);
+const WIRE_PROGRESS_KEYS = new Set([
+  "attempt",
+  "sequence",
+  "targets_final",
+  "estimated",
+  "source_bytes",
+  "source_total",
+  "source_estimated",
+  "error_id",
+  "generation",
+  "stage_instance",
+  "observation_id",
+  "watermark",
+  "total_kind",
+  "exact_percent",
+  "display_percent",
+  "rate_per_sec",
+  "eta_seconds",
+  "eta_kind",
+  "eta_basis",
+  "waiting_reason",
+  "bytes_retried",
+  "observation_stale",
+  "targets_known",
+  "targets_done",
+  "last_sample_at_ms",
+  "stage_meters",
+]);
+const WIRE_JOB_STATUS_KEYS = new Set([
+  "command_id",
+  "node_id",
+  "provider",
+  "title",
+  "state",
+  "phase",
+  "percent",
+  "bytes_done",
+  "bytes_total",
+  "speed_bps",
+  "eta_seconds",
+  "eta_kind",
+  "items_done",
+  "items_total",
+  "error_code",
+  "can_retry",
+  "can_cancel",
+  "can_pause",
+  "can_resume",
+  "local_date_type_path",
+  "updated_at_ms",
+  "progress",
+  "targets",
+  "has_more_targets",
+  "next_target_cursor",
+]);
+const WIRE_STATE_SNAPSHOT_KEYS = new Set([
+  "host_connected",
+  "nodes",
+  "preferences",
+  "jobs",
+]);
+
+function assertOnlyAllowedKeys(obj, allowedKeys, label) {
+  assert.ok(obj && typeof obj === "object" && !Array.isArray(obj), `${label} must be an object`);
+  for (const key of Object.keys(obj)) {
+    assert.ok(
+      allowedKeys.has(key),
+      `${label} contains unknown wire field "${key}" rejected by Rust #[serde(deny_unknown_fields)]`,
+    );
+  }
+}
+
+/**
+ * Strictly validate a serialized `BridgeJobStatus` object against
+ * `browser-helper/receiver/src/native/bridge.rs` (`#[serde(deny_unknown_fields)]`).
+ */
+function assertExactBridgeJobStatusWire(job) {
+  assertOnlyAllowedKeys(job, WIRE_JOB_STATUS_KEYS, "BridgeJobStatus");
+  assert.equal(typeof job.command_id, "string");
+  assert.equal(typeof job.node_id, "string");
+  assert.equal(typeof job.provider, "string");
+  assert.equal(typeof job.title, "string");
+  assert.ok(WIRE_JOB_STATES.has(job.state), `Invalid BridgeJobState: ${job.state}`);
+  assert.equal(typeof job.phase, "string");
+  assert.equal(typeof job.bytes_done, "number");
+  assert.equal(typeof job.items_done, "number");
+  assert.equal(typeof job.items_total, "number");
+  assert.equal(typeof job.can_retry, "boolean");
+  assert.equal(typeof job.can_cancel, "boolean");
+  assert.equal(typeof job.can_pause, "boolean");
+  assert.equal(typeof job.can_resume, "boolean");
+  assert.equal(typeof job.updated_at_ms, "number");
+  if (job.eta_kind !== undefined) {
+    assert.ok(WIRE_ETA_KINDS.has(job.eta_kind), `Invalid BridgeJobStatus.eta_kind: ${job.eta_kind}`);
+  }
+
+  const p = job.progress;
+  assertOnlyAllowedKeys(p, WIRE_PROGRESS_KEYS, "BridgeProgress");
+  assert.equal(typeof p.targets_final, "boolean");
+  assert.equal(typeof p.estimated, "boolean");
+  assert.equal(typeof p.source_estimated, "boolean");
+  if (p.total_kind !== undefined) {
+    assert.ok(WIRE_TOTAL_KINDS.has(p.total_kind), `Invalid BridgeProgress.total_kind: ${p.total_kind}`);
+  }
+  if (p.eta_kind !== undefined) {
+    assert.ok(WIRE_ETA_KINDS.has(p.eta_kind), `Invalid BridgeProgress.eta_kind: ${p.eta_kind}`);
+  }
+  if (p.watermark !== undefined) {
+    assertOnlyAllowedKeys(p.watermark, WIRE_WATERMARK_KEYS, "BridgeProgress.watermark");
+  }
+  if (p.stage_meters !== undefined) {
+    assert.ok(Array.isArray(p.stage_meters));
+    for (const meter of p.stage_meters) {
+      assertOnlyAllowedKeys(meter, WIRE_STAGE_METER_KEYS, "BridgeStageMeter");
+      assert.ok(WIRE_TOTAL_KINDS.has(meter.total_kind), `Invalid BridgeStageMeter.total_kind: ${meter.total_kind}`);
+      if (meter.eta_kind !== undefined) {
+        assert.ok(WIRE_ETA_KINDS.has(meter.eta_kind), `Invalid BridgeStageMeter.eta_kind: ${meter.eta_kind}`);
+      }
+    }
+  }
+  if (job.targets !== undefined) {
+    assert.ok(Array.isArray(job.targets));
+    const seen = new Set();
+    for (const target of job.targets) {
+      assertOnlyAllowedKeys(target, WIRE_TARGET_KEYS, "BridgeJobTarget");
+      assert.equal(seen.has(target.target_key), false, `Duplicate target_key: ${target.target_key}`);
+      seen.add(target.target_key);
+      assert.ok(WIRE_TOTAL_KINDS.has(target.total_kind), `Invalid BridgeJobTarget.total_kind: ${target.total_kind}`);
+      assert.ok(WIRE_JOB_STATES.has(target.status), `Invalid BridgeJobTarget.status: ${target.status}`);
+      if (target.eta_kind !== undefined) {
+        assert.ok(WIRE_ETA_KINDS.has(target.eta_kind), `Invalid BridgeJobTarget.eta_kind: ${target.eta_kind}`);
+      }
+      if (target.watermark !== undefined) {
+        assertOnlyAllowedKeys(target.watermark, WIRE_WATERMARK_KEYS, "BridgeJobTarget.watermark");
+      }
+      if (target.stage_meters !== undefined) {
+        for (const meter of target.stage_meters) {
+          assertOnlyAllowedKeys(meter, WIRE_STAGE_METER_KEYS, "BridgeJobTarget.stage_meters[]");
+        }
+      }
+    }
+  }
+}
+
+function assertExactBridgeStateSnapshotWire(snapshot) {
+  assertOnlyAllowedKeys(snapshot, WIRE_STATE_SNAPSHOT_KEYS, "BridgeStateSnapshot");
+  assert.equal(typeof snapshot.host_connected, "boolean");
+  assert.ok(Array.isArray(snapshot.nodes));
+  assert.ok(snapshot.preferences && typeof snapshot.preferences === "object");
+  assert.ok(Array.isArray(snapshot.jobs));
+  for (const job of snapshot.jobs) {
+    assertExactBridgeJobStatusWire(job);
+  }
+}
+
+/**
+ * Construct an EXACT serialized `BridgeJobStatus` matching `bridge.rs` (ZERO synthetic fields)
+ * for D01: A 40%/4 MiB/s/15s, B 27%/8 MiB/s/20s, C queued 0/80 -> overall 25%, 12 MiB/s, 25s.
+ */
+function makeExactD01BridgeJob() {
   const MiB = 1024 * 1024;
-  return {
+  const job = {
+    command_id: "job-d01",
+    node_id: "nas-remote-1",
+    provider: "trove.browser",
+    title: "Album batch D01",
+    state: "running",
+    phase: "transfer",
+    percent: 25,
+    bytes_done: 100 * MiB,
+    bytes_total: 400 * MiB,
+    speed_bps: 12 * MiB,
+    eta_seconds: 25,
+    eta_kind: "exact",
+    items_done: 0,
+    items_total: 3,
+    error_code: null,
+    can_retry: false,
+    can_cancel: true,
+    can_pause: true,
+    can_resume: false,
+    local_date_type_path: null,
+    updated_at_ms: 1_700_000_005_000,
+    progress: {
+      attempt: 1,
+      sequence: 5,
+      targets_final: true,
+      estimated: false,
+      source_bytes: 140 * MiB,
+      source_total: 400 * MiB,
+      source_estimated: false,
+      error_id: null,
+      generation: 1,
+      stage_instance: 1,
+      observation_id: "obs-d01-1",
+      watermark: {
+        attempt: 1,
+        generation: 1,
+        sequence: 5,
+        stage_instance: 1,
+        observation_id: "obs-d01-1",
+      },
+      total_kind: "exact",
+      exact_percent: 25.0,
+      display_percent: 25,
+      rate_per_sec: 12 * MiB,
+      eta_seconds: 25,
+      eta_kind: "exact",
+      eta_basis: "overall",
+      waiting_reason: "none",
+      bytes_retried: 10 * MiB,
+      targets_known: 3,
+      targets_done: 0,
+      last_sample_at_ms: 1_700_000_005_000,
+      stage_meters: [
+        {
+          phase: "source_download",
+          unit: "bytes",
+          stage_instance: 0,
+          completed: 140 * MiB,
+          total: 400 * MiB,
+          total_kind: "exact",
+          percent: 35.0,
+          rate_per_sec: 15 * MiB,
+          eta_seconds: 18,
+          eta_kind: "exact",
+          eta_basis: "source_download",
+          waiting_reason: "none",
+          bytes_retried: 0,
+        },
+        {
+          phase: "transfer",
+          unit: "bytes",
+          stage_instance: 1,
+          completed: 100 * MiB,
+          total: 400 * MiB,
+          total_kind: "exact",
+          percent: 25.0,
+          rate_per_sec: 12 * MiB,
+          eta_seconds: 25,
+          eta_kind: "exact",
+          eta_basis: "transfer",
+          waiting_reason: "none",
+          bytes_retried: 10 * MiB,
+        },
+      ],
+    },
+    targets: [
+      {
+        target_key: "target-a",
+        name: "File A.jpg",
+        media_kind: "image",
+        phase: "transfer",
+        stage_instance: 10,
+        unit: "bytes",
+        completed: 40 * MiB,
+        total: 100 * MiB,
+        total_kind: "exact",
+        percent: 40.0,
+        rate_per_sec: 4 * MiB,
+        eta_seconds: 15,
+        eta_kind: "exact",
+        eta_basis: "target",
+        status: "running",
+        waiting_reason: "none",
+        bytes_retried: 10 * MiB,
+        watermark: {
+          attempt: 1,
+          generation: 1,
+          sequence: 5,
+          stage_instance: 10,
+          observation_id: "obs-d01-1",
+        },
+      },
+      {
+        target_key: "target-b",
+        name: "Video B.mp4",
+        media_kind: "video",
+        phase: "transfer",
+        stage_instance: 20,
+        unit: "bytes",
+        completed: 60 * MiB,
+        total: 220 * MiB,
+        total_kind: "estimated",
+        percent: 27.0,
+        rate_per_sec: 8 * MiB,
+        eta_seconds: 20,
+        eta_kind: "estimated",
+        eta_basis: "target",
+        status: "running",
+        waiting_reason: "none",
+        bytes_retried: 0,
+        watermark: {
+          attempt: 1,
+          generation: 1,
+          sequence: 5,
+          stage_instance: 20,
+          observation_id: "obs-d01-1",
+        },
+      },
+      {
+        target_key: "target-c",
+        name: "File C.png",
+        media_kind: "image",
+        phase: "queued",
+        stage_instance: 0,
+        unit: "bytes",
+        completed: 0,
+        total: 80 * MiB,
+        total_kind: "exact",
+        percent: 0.0,
+        eta_kind: "queued",
+        eta_basis: "queued",
+        status: "pending",
+        waiting_reason: "queued",
+        bytes_retried: 0,
+      },
+    ],
+  };
+  assertExactBridgeJobStatusWire(job);
+  return job;
+}
+
+/**
+ * Pure serialized `BridgeStateSnapshot` strictly complying with `bridge.rs`
+ * (NO synthetic `connection`, `library`, or `batch_summary` injections).
+ */
+function makeExactNativeD01BridgeSnapshot({ disconnected = false, jobs = [makeExactD01BridgeJob()] } = {}) {
+  const snapshot = {
     host_connected: !disconnected,
+    nodes: [
+      {
+        node_id: "nas-remote-1",
+        label: "Home NAS",
+        kind: "remote",
+        online: !disconnected,
+        has_scheduler: true,
+        route_modes: ["direct"],
+        default_route_mode: "direct",
+        plugins: [],
+        ready_accounts: [],
+      },
+    ],
+    preferences: { capture_target_node_id: "nas-remote-1", subscription_target_node_id: null },
+    jobs,
+  };
+  assertExactBridgeStateSnapshotWire(snapshot);
+  return snapshot;
+}
+
+function makeD01BridgeState({ disconnected = false, extendedCapabilities = true } = {}) {
+  const exactSnapshot = makeExactNativeD01BridgeSnapshot({ disconnected });
+  return {
+    ...exactSnapshot,
     workspace_id: "ws-main",
     connection: {
       node_id: "nas-remote-1",
@@ -784,129 +1220,9 @@ function makeD01BridgeState({ disconnected = false, extendedCapabilities = true 
           : {}),
       },
     },
-    nodes: [
-      {
-        node_id: "nas-remote-1",
-        label: "Home NAS",
-        kind: "remote",
-        online: !disconnected,
-        has_scheduler: true,
-        route_modes: ["direct"],
-        default_route_mode: "direct",
-        plugins: [],
-        ready_accounts: [],
-      },
-    ],
-    preferences: { capture_target_node_id: "nas-remote-1" },
     jobs: [
       {
-        command_id: "job-d01",
-        node_id: "nas-remote-1",
-        provider: "trove.browser",
-        title: "Album batch D01",
-        state: "running",
-        phase: "transfer",
-        percent: 25,
-        bytes_done: 100 * MiB,
-        bytes_total: 400 * MiB,
-        speed_bps: 12 * MiB,
-        items_done: 0,
-        items_total: 3,
-        can_cancel: true,
-        can_pause: true,
-        can_resume: false,
-        can_retry: false,
-        updated_at_ms: 1_700_000_005_000,
-        progress: {
-          attempt: 1,
-          sequence: 5,
-          total_kind: "exact",
-          display_percent: 25,
-          exact_percent: 25,
-          rate_per_sec: 12 * MiB,
-          eta_seconds: 25,
-          eta_basis: "overall",
-          waiting_reason: "none",
-          bytes_retried: 10 * MiB,
-          targets_known: 3,
-          targets_done: 0,
-          targets_final: true,
-          stage_meters: [
-            {
-              phase: "source_download",
-              unit: "bytes",
-              stage_instance: 0,
-              completed: 140 * MiB,
-              total: 400 * MiB,
-              total_kind: "exact",
-              rate_per_sec: 15 * MiB,
-              eta_seconds: 18,
-              eta_basis: "source_download",
-              waiting_reason: "none",
-              bytes_retried: 0,
-            },
-            {
-              phase: "transfer",
-              unit: "bytes",
-              stage_instance: 1,
-              completed: 100 * MiB,
-              total: 400 * MiB,
-              total_kind: "exact",
-              rate_per_sec: 12 * MiB,
-              eta_seconds: 25,
-              eta_basis: "transfer",
-              waiting_reason: "none",
-              bytes_retried: 10 * MiB,
-            },
-          ],
-        },
-        targets: [
-          {
-            target_key: "target-a",
-            name: "File A.jpg",
-            media_kind: "image",
-            phase: "transfer",
-            unit: "bytes",
-            completed: 40 * MiB,
-            total: 100 * MiB,
-            total_kind: "exact",
-            percent: 40,
-            rate_per_sec: 4 * MiB,
-            eta_seconds: 15,
-            eta_basis: "target",
-            waiting_reason: "none",
-            bytes_retried: 10 * MiB,
-          },
-          {
-            target_key: "target-b",
-            name: "Video B.mp4",
-            media_kind: "video",
-            phase: "transfer",
-            unit: "bytes",
-            completed: 60 * MiB,
-            total: 220 * MiB,
-            total_kind: "estimated",
-            percent: 27,
-            rate_per_sec: 8 * MiB,
-            eta_seconds: 20,
-            eta_basis: "target",
-            waiting_reason: "none",
-          },
-          {
-            target_key: "target-c",
-            name: "File C.png",
-            media_kind: "image",
-            phase: "queued",
-            unit: "bytes",
-            completed: 0,
-            total: 80 * MiB,
-            total_kind: "exact",
-            percent: 0,
-            rate_per_sec: null,
-            eta_seconds: null,
-            waiting_reason: "queued",
-          },
-        ],
+        ...exactSnapshot.jobs[0],
         batch_summary: {
           run_command_id: "job-d01",
           coverage: "complete",
@@ -1313,7 +1629,9 @@ test("Popup renders shared ProgressRow/JobsActivityPanel/StatusBadge via StoreAd
   const callsBeforeReconnect = getBridgeStateCalls;
   const reconnectedPort = await sw.triggerReconnectAlarm();
   currentBridgeState = makeD01BridgeState();
+  currentBridgeState.jobs[0].eta_seconds = 20;
   currentBridgeState.jobs[0].progress.sequence = 6;
+  currentBridgeState.jobs[0].progress.watermark.sequence = 6;
   currentBridgeState.jobs[0].progress.eta_seconds = 20;
   reconnectedPort.onMessage.emit({
     version: 1,
@@ -2747,6 +3065,7 @@ test("P1 #4: surviving panel at route_generation 4 automatically reconnects port
     const reconnectedPort = await sw1.triggerReconnectAlarm();
     const gen4State = makeD01BridgeState({ extendedCapabilities: true });
     gen4State.jobs[0].progress.sequence = 7;
+    gen4State.jobs[0].progress.watermark.sequence = 7;
     reconnectedPort.onMessage.emit({ version: 1, type: "bridge_state", state: gen4State });
     await flushMicrotasks();
 
@@ -2771,7 +3090,9 @@ test("P1 #4: surviving panel at route_generation 4 automatically reconnects port
     // Boot fresh Service Worker #2 (new worker_incarnation_id, starting at route_generation = 2)!
     const state2 = makeD01BridgeState({ extendedCapabilities: true });
     state2.jobs[0].title = "Recovered from restarted SW #2";
+    state2.jobs[0].eta_seconds = 14;
     state2.jobs[0].progress.sequence = 2;
+    state2.jobs[0].progress.watermark.sequence = 2;
     state2.jobs[0].progress.eta_seconds = 14;
     const sw2 = await bootServiceWorkerInstance(t, {
       localStore,
@@ -2822,14 +3143,22 @@ test("P1 #4: surviving panel at route_generation 4 automatically reconnects port
 test("P1 #5: drops stale revision/route_generation frames and preserves monotonic per-job sequence (seq 9 never regresses to seq 8)", async () => {
   const bridge = createExtensionPanelBridge({ api: {}, isSidePanel: false });
   const incId = "inc-monotonic-1";
-  const makeJobState = (seq, bytesDone, percent, obsGen = 1) => {
-    const st = makeD01BridgeState({ extendedCapabilities: true });
+  const makeJobState = (seq, bytesDone, percent, gen = 1) => {
+    const st = makeExactNativeD01BridgeSnapshot();
     st.jobs[0].bytes_done = bytesDone;
     st.jobs[0].percent = percent;
     st.jobs[0].progress.sequence = seq;
-    st.jobs[0].progress.observation_generation = obsGen;
+    st.jobs[0].progress.generation = gen;
+    st.jobs[0].progress.watermark = {
+      attempt: 1,
+      generation: gen,
+      sequence: seq,
+      stage_instance: 1,
+      observation_id: "obs-d01-1",
+    };
     st.jobs[0].progress.display_percent = percent;
     st.jobs[0].progress.exact_percent = percent;
+    assertExactBridgeStateSnapshotWire(st);
     return st;
   };
 
@@ -3205,4 +3534,871 @@ test("P1 #7: unconfirmed cancel is NOT marked Succeeded when job reaches complet
   assert.equal(jobsById["job-will-fail"].progress.state, "failed");
   assert.equal(jobsById["job-attributed-cancel"].progress.state, "cancelled");
   bridge2.destroy();
+});
+
+// ===========================================================================
+// 15. Exact Native Wire Protocol Contract (`bridge.rs` deny_unknown_fields)
+// ===========================================================================
+
+test("exact serialized BridgeJobStatus wire payload with 3 targets (D01) projects full progress, ETA, eta_kind, stage_meters, and 3 child rows without synthetic fields", async (t) => {
+  const MiB = 1024 * 1024;
+  const { doc, win } = installDomEnv(t, { search: "" });
+  const { flushSync, mountExtensionSharedPanels } = await loadSharedPanelsBundle();
+  const connRoot = doc.createElement("div");
+  connRoot.id = "shared-popup-connection-root";
+  const jobsRoot = doc.createElement("div");
+  jobsRoot.id = "shared-jobs-activity-root";
+  doc.body.appendChild(connRoot);
+  doc.body.appendChild(jobsRoot);
+
+  // Pure BridgeStateSnapshot strictly matching browser-helper/receiver/src/native/bridge.rs:
+  // NO synthetic `connection`, `library`, or `batch_summary` injected!
+  const exactSnapshot = makeExactNativeD01BridgeSnapshot();
+  const wireJsonSnapshot = JSON.parse(JSON.stringify(exactSnapshot));
+  assertExactBridgeStateSnapshotWire(wireJsonSnapshot);
+
+  const localStore = { nativeBrowserId: "01941234-5678-7abc-8def-0123456789a1" };
+  const sw = await bootServiceWorkerInstance(t, {
+    localStore,
+    sessionStore: {},
+    onNativeFrame(frame, port) {
+      if (frame.type === "bridge_request" && frame.action?.kind === "get_bridge_state") {
+        port.onMessage.emit({
+          version: 1,
+          type: "bridge_response",
+          request_id: frame.request_id,
+          result: { type: "bridge_state", state: structuredClone(wireJsonSnapshot) },
+        });
+      }
+    },
+  });
+
+  // Push exact native BridgeStateFrame payload from receiver.
+  sw.initialPort.onMessage.emit({
+    version: 1,
+    type: "bridge_state",
+    browser_id: localStore.nativeBrowserId,
+    host_instance_id: "01941234-5678-7abc-8def-0123456789ff",
+    sequence: 1,
+    issued_at_ms: 1_700_000_005_000,
+    expires_at_ms: 1_700_000_035_000,
+    state: structuredClone(wireJsonSnapshot),
+  });
+
+  const uiApi = sw.createUiApi({ senderUrl: `chrome-extension://${sw.extId}/popup.html` });
+  let mounted;
+  flushSync(() => {
+    mounted = mountExtensionSharedPanels({ doc, win, api: uiApi, isSidePanel: false, syncInitial: false });
+  });
+  try {
+    await mounted.bridge.resync({ reconnect: false });
+    await flushMicrotasks();
+
+    // 1) Verify exact JobRowState projection directly from real native wire fields.
+    const activity = mounted.bridge.stores.activity.getSnapshot();
+    assert.equal(activity.jobs.length, 1);
+    const job = activity.jobs[0];
+    assert.equal(job.run_command_id, "job-d01");
+    assert.equal(job.progress.state, "running");
+    assert.equal(job.progress.phase, "transfer");
+    assert.equal(job.progress.display_percent, 25);
+    assert.equal(job.progress.exact_percent, 25);
+    assert.equal(job.progress.total_kind, "exact");
+    assert.equal(job.progress.rate_per_sec, 12 * MiB);
+    assert.equal(job.progress.eta_seconds, 25);
+    assert.equal(job.progress.eta_kind, "exact");
+    assert.equal(job.progress.eta_basis, "overall");
+    assert.equal(job.progress.waiting_reason, "none");
+    assert.equal(job.progress.stage_instance, 1);
+    assert.equal(job.progress.watermark.generation, 1);
+    assert.equal(job.progress.watermark.sequence, 5);
+    assert.equal(job.progress.watermark.stage_instance, 1);
+    assert.equal(job.progress.watermark.observation_id, "obs-d01-1");
+    assert.equal(job.progress.bytes_retried, 10 * MiB);
+    assert.equal(job.progress.observation_stale, false);
+    assert.equal(job.progress.targets_known, 3);
+    assert.equal(job.progress.targets_done, 0);
+    assert.equal(job.progress.targets_final, true);
+    assert.equal(job.progress.stage_meters.length, 2);
+    assert.equal(job.progress.stage_meters[0].phase, "source_download");
+    assert.equal(job.progress.stage_meters[0].eta_kind, "exact");
+    assert.equal(job.progress.stage_meters[1].phase, "transfer");
+    assert.equal(job.progress.stage_meters[1].stage_instance, 1);
+    assert.equal(job.progress.stage_meters[1].eta_seconds, 25);
+    assert.equal(job.progress.stage_meters[1].eta_kind, "exact");
+    assert.equal(job.supports_pause, true);
+    assert.equal(job.supports_resume, false);
+    assert.equal(job.supports_cancel, true);
+    assert.equal(job.has_more_targets, false);
+    assert.equal(job.next_target_cursor, null);
+
+    // Verify all 3 child targets preserved with exact wire fields.
+    assert.deepEqual(Object.keys(job.targets), ["target-a", "target-b", "target-c"]);
+    assert.equal(job.targets["target-a"].status, "running");
+    assert.equal(job.targets["target-a"].stage_instance, 10);
+    assert.equal(job.targets["target-a"].percent, 40);
+    assert.equal(job.targets["target-a"].rate_per_sec, 4 * MiB);
+    assert.equal(job.targets["target-a"].eta_seconds, 15);
+    assert.equal(job.targets["target-a"].eta_kind, "exact");
+    assert.equal(job.targets["target-a"].bytes_retried, 10 * MiB);
+    assert.equal(job.targets["target-b"].status, "running");
+    assert.equal(job.targets["target-b"].stage_instance, 20);
+    assert.equal(job.targets["target-b"].total_kind, "estimated");
+    assert.equal(job.targets["target-b"].percent, 27);
+    assert.equal(job.targets["target-b"].rate_per_sec, 8 * MiB);
+    assert.equal(job.targets["target-b"].eta_seconds, 20);
+    assert.equal(job.targets["target-b"].eta_kind, "estimated");
+    assert.equal(job.targets["target-c"].status, "pending");
+    assert.equal(job.targets["target-c"].percent, 0);
+    assert.equal(job.targets["target-c"].rate_per_sec, null);
+    assert.equal(job.targets["target-c"].eta_seconds, null);
+    assert.equal(job.targets["target-c"].eta_kind, "queued");
+    assert.equal(job.targets["target-c"].waiting_reason, "queued");
+
+    // 2) Verify exact rendered UI state in ProgressRow without any synthetic fields.
+    const progressRow = jobsRoot.querySelector('[data-testid="progress-row"]');
+    assert.ok(progressRow);
+    assert.equal(progressRow.getAttribute("data-stale"), "false");
+    assert.equal(progressRow.querySelector('[data-testid="progress-percent"]').textContent, "25%");
+    assert.equal(progressRow.querySelector('[data-testid="progress-rate"]').textContent, "12.0 MiB/s");
+    assert.equal(progressRow.querySelector('[data-testid="progress-eta"]').textContent, "ETA ~25s");
+    assert.equal(progressRow.querySelector('[data-testid="progress-retried"]').textContent, "Retried 10.0 MiB");
+
+    clickElement(flushSync, progressRow.querySelector('[data-testid="progress-expand-toggle"]'));
+    const targetRows = jobsRoot.querySelectorAll('[data-testid="progress-target-row"]');
+    assert.equal(targetRows.length, 3, "Pure native wire payload must render all 3 child target rows");
+    assert.match(targetRows[0].textContent, /File A\.jpg.*40%.*4\.0 MiB\/s.*~15s/);
+    assert.match(targetRows[1].textContent, /Video B\.mp4.*~27%.*8\.0 MiB\/s.*~20s/);
+    assert.match(targetRows[2].textContent, /File C\.png.*0%.*queued/);
+    assert.equal(targetRows[2].querySelector('[data-testid="target-rate"]'), null);
+    assert.equal(targetRows[2].querySelector('[data-testid="target-eta"]'), null);
+
+    // 3) Verify top-level BridgeJobStatus wire fields (when progress omits nested watermark/eta/rate)
+    //    and target pagination cursor (`has_more_targets` + `next_target_cursor`).
+    const topLevelOnlyWireJob = {
+      command_id: "job-top-wire",
+      node_id: "nas-remote-1",
+      provider: "trove.browser",
+      title: "Top-level wire projection",
+      state: "running",
+      phase: "source_download",
+      percent: 45,
+      bytes_done: 90 * MiB,
+      bytes_total: 200 * MiB,
+      speed_bps: 6 * MiB,
+      eta_seconds: 19,
+      eta_kind: "estimated",
+      items_done: 1,
+      items_total: 10,
+      error_code: null,
+      can_retry: false,
+      can_cancel: true,
+      can_pause: true,
+      can_resume: false,
+      local_date_type_path: null,
+      updated_at_ms: 1_700_000_009_000,
+      progress: {
+        attempt: 1,
+        sequence: 9,
+        targets_final: false,
+        estimated: true,
+        source_bytes: 90 * MiB,
+        source_total: 200 * MiB,
+        source_estimated: true,
+        error_id: null,
+        generation: 2,
+        stage_instance: 7,
+        observation_id: "obs-top-9",
+      },
+      has_more_targets: true,
+      next_target_cursor: "cursor-target-65",
+    };
+    assertExactBridgeJobStatusWire(topLevelOnlyWireJob);
+    const projectedTop = projectBridgeJobToJobRowState(topLevelOnlyWireJob);
+    assert.equal(projectedTop.progress.eta_seconds, 19);
+    assert.equal(projectedTop.progress.eta_kind, "estimated");
+    assert.equal(projectedTop.progress.rate_per_sec, 6 * MiB);
+    assert.equal(projectedTop.progress.total_kind, "estimated");
+    assert.equal(projectedTop.progress.stage_instance, 7);
+    assert.equal(projectedTop.progress.watermark.generation, 2);
+    assert.equal(projectedTop.progress.watermark.stage_instance, 7);
+    assert.equal(projectedTop.progress.watermark.observation_id, "obs-top-9");
+    assert.equal(projectedTop.has_more_targets, true);
+    assert.equal(projectedTop.next_target_cursor, "cursor-target-65");
+  } finally {
+    flushSync(() => {
+      mounted?.unmount();
+    });
+  }
+});
+
+// ===========================================================================
+// 16. D02 Target Completion & Leaving Active Set Reconciliation
+// ===========================================================================
+
+test("D02: when target A completes and leaves active targets while B continues, A reconciles cleanly to terminal without stale speed/ETA", async (t) => {
+  const MiB = 1024 * 1024;
+  const { doc, win } = installDomEnv(t, { search: "" });
+  const { flushSync, mountExtensionSharedPanels } = await loadSharedPanelsBundle();
+  const jobsRoot = doc.createElement("div");
+  jobsRoot.id = "shared-jobs-activity-root";
+  doc.body.appendChild(jobsRoot);
+
+  let currentSnapshot = makeExactNativeD01BridgeSnapshot();
+  const localStore = { nativeBrowserId: "01941234-5678-7abc-8def-0123456789a2" };
+  const sw = await bootServiceWorkerInstance(t, {
+    localStore,
+    sessionStore: {},
+    onNativeFrame(frame, port) {
+      if (frame.type === "bridge_request" && frame.action?.kind === "get_bridge_state") {
+        port.onMessage.emit({
+          version: 1,
+          type: "bridge_response",
+          request_id: frame.request_id,
+          result: { type: "bridge_state", state: structuredClone(currentSnapshot) },
+        });
+      }
+    },
+  });
+  sw.initialPort.onMessage.emit({ version: 1, type: "bridge_state", state: structuredClone(currentSnapshot) });
+
+  const uiApi = sw.createUiApi({ senderUrl: `chrome-extension://${sw.extId}/popup.html` });
+  let mounted;
+  flushSync(() => {
+    mounted = mountExtensionSharedPanels({ doc, win, api: uiApi, isSidePanel: false, syncInitial: false });
+  });
+  try {
+    await mounted.bridge.resync({ reconnect: false });
+    await flushMicrotasks();
+
+    // Expand targets initially: A (40%, 4 MiB/s, 15s), B (27%, 8 MiB/s, 20s), C (queued).
+    clickElement(flushSync, jobsRoot.querySelector('[data-testid="progress-expand-toggle"]'));
+    assert.equal(jobsRoot.querySelectorAll('[data-testid="progress-target-row"]').length, 3);
+
+    // Frame 2 (D02): Target A finishes and leaves `targets` while Target B continues
+    // (active-targets-only wire delta omitting finished A and still-queued C!).
+    const frame2Job = makeExactD01BridgeJob();
+    frame2Job.percent = 63;
+    frame2Job.bytes_done = 250 * MiB;
+    frame2Job.speed_bps = 8 * MiB;
+    frame2Job.eta_seconds = 19;
+    frame2Job.eta_kind = "estimated";
+    frame2Job.items_done = 1;
+    frame2Job.updated_at_ms = 1_700_000_020_000;
+    frame2Job.progress.sequence = 20;
+    frame2Job.progress.watermark.sequence = 20;
+    frame2Job.progress.display_percent = 63;
+    frame2Job.progress.exact_percent = 62.5;
+    frame2Job.progress.rate_per_sec = 8 * MiB;
+    frame2Job.progress.eta_seconds = 19;
+    frame2Job.progress.eta_kind = "estimated";
+    frame2Job.progress.targets_done = 1;
+    frame2Job.progress.last_sample_at_ms = 1_700_000_020_000;
+    frame2Job.targets = [
+      {
+        target_key: "target-b",
+        name: "Video B.mp4",
+        media_kind: "video",
+        phase: "transfer",
+        stage_instance: 20,
+        unit: "bytes",
+        completed: 150 * MiB,
+        total: 220 * MiB,
+        total_kind: "estimated",
+        percent: 68.0,
+        rate_per_sec: 8 * MiB,
+        eta_seconds: 9,
+        eta_kind: "estimated",
+        eta_basis: "target",
+        status: "running",
+        waiting_reason: "none",
+        bytes_retried: 0,
+        watermark: {
+          attempt: 1,
+          generation: 1,
+          sequence: 20,
+          stage_instance: 20,
+          observation_id: "obs-d01-1",
+        },
+      },
+    ];
+    currentSnapshot = makeExactNativeD01BridgeSnapshot({ jobs: [frame2Job] });
+    sw.initialPort.onMessage.emit({ version: 1, type: "bridge_state", state: structuredClone(currentSnapshot) });
+    await flushMicrotasks();
+
+    const jobAfterAFinished = mounted.bridge.stores.activity.getSnapshot().jobs[0];
+    const targetA = jobAfterAFinished.targets["target-a"];
+    const targetB = jobAfterAFinished.targets["target-b"];
+    const targetC = jobAfterAFinished.targets["target-c"];
+
+    // Target A cleanly reconciled to terminal — ZERO stale speed or ETA!
+    assert.equal(targetA.status, "succeeded");
+    assert.equal(targetA.phase, "done");
+    assert.equal(targetA.sealed, true);
+    assert.equal(targetA.completed, 100 * MiB);
+    assert.equal(targetA.percent, 100);
+    assert.equal(targetA.rate_per_sec, null, "Completed target A MUST NOT retain stale speed");
+    assert.equal(targetA.eta_seconds, null, "Completed target A MUST NOT retain stale ETA");
+    assert.equal(targetA.eta_kind, "done");
+    assert.equal(targetA.waiting_reason, "none");
+    assert.equal(targetA.observation_stale, false);
+
+    // Target B continues live!
+    assert.equal(targetB.status, "running");
+    assert.equal(targetB.percent, 68);
+    assert.equal(targetB.rate_per_sec, 8 * MiB);
+    assert.equal(targetB.eta_seconds, 9);
+    assert.equal(targetB.eta_kind, "estimated");
+
+    // Target C (previously queued, omitted from active-targets delta) stays queued, NOT completed!
+    assert.equal(targetC.status, "pending");
+    assert.equal(targetC.phase, "queued");
+    assert.equal(targetC.waiting_reason, "queued");
+    assert.equal(targetC.eta_kind, "queued");
+    assert.equal(targetC.rate_per_sec, null);
+    assert.equal(targetC.eta_seconds, null);
+
+    // Verify rendered DOM target rows: A shows done/100% with NO rate/ETA; B continues live; C stays queued!
+    const rowsAfterA = jobsRoot.querySelectorAll('[data-testid="progress-target-row"]');
+    assert.equal(rowsAfterA.length, 3);
+    assert.equal(rowsAfterA[0].getAttribute("data-target-key"), "target-a");
+    assert.match(rowsAfterA[0].textContent, /File A\.jpg.*done.*100%/);
+    assert.equal(rowsAfterA[0].querySelector('[data-testid="target-rate"]'), null);
+    assert.equal(rowsAfterA[0].querySelector('[data-testid="target-eta"]'), null);
+    assert.equal(rowsAfterA[1].getAttribute("data-target-key"), "target-b");
+    assert.match(rowsAfterA[1].textContent, /Video B\.mp4.*~68%.*8\.0 MiB\/s.*~9s/);
+    assert.equal(rowsAfterA[2].getAttribute("data-target-key"), "target-c");
+    assert.match(rowsAfterA[2].textContent, /File C\.png.*queued/);
+
+    // Frame 3: Whole job completes (`state: "completed"`, `progress.sequence: null`, `targets` omitted).
+    // Must NOT be discarded by watermark anti-regression, and B + C must reconcile to terminal!
+    const completedJob = {
+      command_id: "job-d01",
+      node_id: "nas-remote-1",
+      provider: "trove.browser",
+      title: "Album batch D01",
+      state: "completed",
+      phase: "done",
+      percent: 100,
+      bytes_done: 400 * MiB,
+      bytes_total: 400 * MiB,
+      speed_bps: null,
+      eta_kind: "done",
+      items_done: 3,
+      items_total: 3,
+      error_code: null,
+      can_retry: false,
+      can_cancel: false,
+      can_pause: false,
+      can_resume: false,
+      local_date_type_path: null,
+      updated_at_ms: 1_700_000_040_000,
+      progress: {
+        attempt: 1,
+        sequence: null,
+        targets_final: true,
+        estimated: false,
+        source_bytes: null,
+        source_total: null,
+        source_estimated: false,
+        error_id: null,
+        generation: 1,
+        total_kind: "exact",
+        display_percent: 100,
+        exact_percent: 100,
+        eta_kind: "done",
+        targets_known: 3,
+        targets_done: 3,
+      },
+    };
+    currentSnapshot = makeExactNativeD01BridgeSnapshot({ jobs: [completedJob] });
+    sw.initialPort.onMessage.emit({ version: 1, type: "bridge_state", state: structuredClone(currentSnapshot) });
+    await flushMicrotasks();
+
+    const doneJob = mounted.bridge.stores.activity.getSnapshot().jobs[0];
+    assert.equal(doneJob.progress.state, "succeeded");
+    assert.equal(doneJob.progress.display_percent, 100);
+    assert.equal(doneJob.progress.eta_kind, "done");
+    assert.equal(doneJob.progress.rate_per_sec, null);
+    assert.equal(doneJob.progress.eta_seconds, null);
+    for (const key of ["target-a", "target-b", "target-c"]) {
+      assert.equal(doneJob.targets[key].status, "succeeded", `${key} reconciled to succeeded`);
+      assert.equal(doneJob.targets[key].phase, "done");
+      assert.equal(doneJob.targets[key].rate_per_sec, null);
+      assert.equal(doneJob.targets[key].eta_seconds, null);
+      assert.equal(doneJob.targets[key].eta_kind, "done");
+    }
+  } finally {
+    flushSync(() => {
+      mounted?.unmount();
+    });
+  }
+});
+
+// ===========================================================================
+// 17. Live Zero-Speed Heartbeat (`stalled`) vs Genuine Disconnect (`disconnected`)
+// ===========================================================================
+
+test("distinguishes live zero-speed heartbeat (observation_stale: false, eta_kind: stalled) from genuine disconnect (observation_stale: true, eta_kind: disconnected)", async (t) => {
+  const MiB = 1024 * 1024;
+  const { doc, win } = installDomEnv(t, { search: "" });
+  const { flushSync, mountExtensionSharedPanels } = await loadSharedPanelsBundle();
+  const connRoot = doc.createElement("div");
+  connRoot.id = "shared-popup-connection-root";
+  const jobsRoot = doc.createElement("div");
+  jobsRoot.id = "shared-jobs-activity-root";
+  doc.body.appendChild(connRoot);
+  doc.body.appendChild(jobsRoot);
+
+  // Start with target A already completed and target B stalled at live 0 B/s heartbeat.
+  const stalledJob = makeExactD01BridgeJob();
+  stalledJob.speed_bps = 0;
+  delete stalledJob.eta_seconds;
+  stalledJob.eta_kind = "stalled";
+  stalledJob.items_done = 1;
+  stalledJob.progress.sequence = 11;
+  stalledJob.progress.watermark.sequence = 11;
+  stalledJob.progress.rate_per_sec = 0;
+  delete stalledJob.progress.eta_seconds;
+  stalledJob.progress.eta_kind = "stalled";
+  delete stalledJob.progress.waiting_reason; // Prove eta_kind="stalled" drives waiting_reason="stalled"!
+  stalledJob.progress.targets_done = 1;
+  stalledJob.progress.stage_meters = [
+    {
+      phase: "transfer",
+      unit: "bytes",
+      stage_instance: 1,
+      completed: 100 * MiB,
+      total: 400 * MiB,
+      total_kind: "exact",
+      percent: 25.0,
+      rate_per_sec: 0,
+      eta_kind: "stalled",
+      eta_basis: "transfer",
+      bytes_retried: 10 * MiB,
+    },
+  ];
+  stalledJob.targets = [
+    {
+      target_key: "target-a",
+      name: "File A.jpg",
+      media_kind: "image",
+      phase: "done",
+      stage_instance: 10,
+      unit: "bytes",
+      completed: 100 * MiB,
+      total: 100 * MiB,
+      total_kind: "exact",
+      percent: 100.0,
+      eta_kind: "done",
+      status: "completed",
+      bytes_retried: 0,
+      sealed: true,
+    },
+    {
+      target_key: "target-b",
+      name: "Video B.mp4",
+      media_kind: "video",
+      phase: "transfer",
+      stage_instance: 20,
+      unit: "bytes",
+      completed: 60 * MiB,
+      total: 220 * MiB,
+      total_kind: "estimated",
+      percent: 27.0,
+      rate_per_sec: 0,
+      eta_kind: "stalled",
+      eta_basis: "target",
+      status: "running",
+      bytes_retried: 0,
+    },
+  ];
+
+  let currentSnapshot = makeExactNativeD01BridgeSnapshot({ jobs: [stalledJob] });
+  const localStore = { nativeBrowserId: "01941234-5678-7abc-8def-0123456789a3" };
+  const sw = await bootServiceWorkerInstance(t, {
+    localStore,
+    sessionStore: {},
+    onNativeFrame(frame, port) {
+      if (frame.type === "bridge_request" && frame.action?.kind === "get_bridge_state") {
+        port.onMessage.emit({
+          version: 1,
+          type: "bridge_response",
+          request_id: frame.request_id,
+          result: { type: "bridge_state", state: structuredClone(currentSnapshot) },
+        });
+      }
+    },
+  });
+  sw.initialPort.onMessage.emit({ version: 1, type: "bridge_state", state: structuredClone(currentSnapshot) });
+
+  const uiApi = sw.createUiApi({ senderUrl: `chrome-extension://${sw.extId}/popup.html` });
+  let mounted;
+  flushSync(() => {
+    mounted = mountExtensionSharedPanels({ doc, win, api: uiApi, isSidePanel: false, syncInitial: false });
+  });
+  try {
+    await mounted.bridge.resync({ reconnect: false });
+    await flushMicrotasks();
+
+    // 1) Live zero-speed heartbeat: LIVE (`observation_stale: false`), `eta_kind: "stalled"`,
+    //    `waiting_reason: "stalled"`, `rate_per_sec: 0`, `eta_seconds: null`, NO disconnect banner!
+    const liveStallJob = mounted.bridge.stores.activity.getSnapshot().jobs[0];
+    assert.equal(liveStallJob.progress.observation_stale, false, "Live zero-speed heartbeat is NOT stale");
+    assert.equal(liveStallJob.progress.observation_status, "live");
+    assert.equal(liveStallJob.progress.eta_kind, "stalled");
+    assert.equal(liveStallJob.progress.waiting_reason, "stalled");
+    assert.equal(liveStallJob.progress.rate_per_sec, 0);
+    assert.equal(liveStallJob.progress.eta_seconds, null);
+    assert.equal(liveStallJob.progress.stage_meters[0].eta_kind, "stalled");
+    assert.equal(liveStallJob.progress.stage_meters[0].waiting_reason, "stalled");
+    assert.equal(liveStallJob.targets["target-b"].observation_stale, false);
+    assert.equal(liveStallJob.targets["target-b"].eta_kind, "stalled");
+    assert.equal(liveStallJob.targets["target-b"].waiting_reason, "stalled");
+    assert.equal(liveStallJob.targets["target-b"].rate_per_sec, 0);
+    assert.equal(liveStallJob.targets["target-b"].eta_seconds, null);
+
+    const rowStall = jobsRoot.querySelector('[data-testid="progress-row"]');
+    assert.equal(rowStall.getAttribute("data-stale"), "false");
+    assert.equal(rowStall.getAttribute("data-waiting-reason"), "stalled");
+    assert.equal(rowStall.querySelector('[data-testid="progress-status-badge"]').textContent, "Stalled");
+    assert.equal(rowStall.querySelector('[data-testid="progress-rate"]').textContent, "0 B/s");
+    assert.equal(rowStall.querySelector('[data-testid="progress-eta"]'), null);
+    assert.equal(jobsRoot.querySelector('[data-testid="activity-disconnect-banner"]'), null);
+    assert.equal(connRoot.querySelector('[data-testid="ext-stale-indicator"]'), null);
+
+    // 2) Genuine disconnect on the wire (`observation_stale: true`, `eta_kind: "disconnected"`):
+    //    MUST mark observation stale, drop rate & ETA to null, show disconnect banner & stale badge,
+    //    while keeping already-completed target A non-stale!
+    const disconnectedWireJob = structuredClone(stalledJob);
+    disconnectedWireJob.speed_bps = null;
+    disconnectedWireJob.eta_kind = "disconnected";
+    disconnectedWireJob.progress.sequence = 12;
+    disconnectedWireJob.progress.watermark.sequence = 12;
+    disconnectedWireJob.progress.observation_stale = true;
+    disconnectedWireJob.progress.eta_kind = "disconnected";
+    disconnectedWireJob.progress.waiting_reason = "disconnected";
+    delete disconnectedWireJob.progress.rate_per_sec;
+    disconnectedWireJob.progress.stage_meters[0].eta_kind = "disconnected";
+    disconnectedWireJob.progress.stage_meters[0].waiting_reason = "disconnected";
+    delete disconnectedWireJob.progress.stage_meters[0].rate_per_sec;
+    disconnectedWireJob.targets[1].observation_stale = true;
+    disconnectedWireJob.targets[1].eta_kind = "disconnected";
+    disconnectedWireJob.targets[1].waiting_reason = "disconnected";
+    delete disconnectedWireJob.targets[1].rate_per_sec;
+
+    currentSnapshot = makeExactNativeD01BridgeSnapshot({ jobs: [disconnectedWireJob] });
+    sw.initialPort.onMessage.emit({ version: 1, type: "bridge_state", state: structuredClone(currentSnapshot) });
+    await flushMicrotasks();
+
+    const discJob = mounted.bridge.stores.activity.getSnapshot().jobs[0];
+    assert.equal(discJob.progress.observation_stale, true);
+    assert.equal(discJob.progress.observation_status, "inactive_unobserved");
+    assert.equal(discJob.progress.eta_kind, "disconnected");
+    assert.equal(discJob.progress.waiting_reason, "disconnected");
+    assert.equal(discJob.progress.rate_per_sec, null);
+    assert.equal(discJob.progress.eta_seconds, null);
+    assert.equal(discJob.targets["target-a"].observation_stale, false, "Completed target A stays non-stale on disconnect");
+    assert.equal(discJob.targets["target-a"].eta_kind, "done");
+    assert.equal(discJob.targets["target-b"].observation_stale, true);
+    assert.equal(discJob.targets["target-b"].eta_kind, "disconnected");
+    assert.equal(discJob.targets["target-b"].waiting_reason, "disconnected");
+    assert.equal(discJob.targets["target-b"].rate_per_sec, null);
+    assert.equal(discJob.targets["target-b"].eta_seconds, null);
+
+    const rowDisc = jobsRoot.querySelector('[data-testid="progress-row"]');
+    assert.equal(rowDisc.getAttribute("data-stale"), "true");
+    assert.equal(rowDisc.getAttribute("data-waiting-reason"), "disconnected");
+    assert.equal(rowDisc.querySelector('[data-testid="progress-status-badge"]').textContent, "Observation stale");
+    assert.equal(rowDisc.querySelector('[data-testid="progress-rate"]'), null);
+    assert.equal(rowDisc.querySelector('[data-testid="progress-eta"]'), null);
+    assert.ok(jobsRoot.querySelector('[data-testid="activity-disconnect-banner"]'));
+    assert.ok(connRoot.querySelector('[data-testid="ext-stale-indicator"]'));
+  } finally {
+    flushSync(() => {
+      mounted?.unmount();
+    });
+  }
+});
+
+// ===========================================================================
+// 18. Pause & Resume Native Action Dispatch & Capability Gating
+// ===========================================================================
+
+test("Pause and Resume native actions respect can_pause/can_resume gating, dispatch exact BridgeJobAction frames, and update UI state across durable transitions", async (t) => {
+  const MiB = 1024 * 1024;
+  const { doc, win } = installDomEnv(t, { search: "" });
+  const { flushSync, mountExtensionSharedPanels } = await loadSharedPanelsBundle();
+  const jobsRoot = doc.createElement("div");
+  jobsRoot.id = "shared-jobs-activity-root";
+  doc.body.appendChild(jobsRoot);
+
+  const runningJob = makeExactD01BridgeJob();
+  let currentSnapshot = makeExactNativeD01BridgeSnapshot({ jobs: [runningJob] });
+  const dispatchedJobActions = [];
+
+  const localStore = { nativeBrowserId: "01941234-5678-7abc-8def-0123456789a4" };
+  const sw = await bootServiceWorkerInstance(t, {
+    localStore,
+    sessionStore: {},
+    onNativeFrame(frame, port) {
+      if (frame.type !== "bridge_request") return;
+      if (frame.action?.kind === "get_bridge_state") {
+        port.onMessage.emit({
+          version: 1,
+          type: "bridge_response",
+          request_id: frame.request_id,
+          result: { type: "bridge_state", state: structuredClone(currentSnapshot) },
+        });
+        return;
+      }
+      if (frame.action?.kind === "job_action") {
+        dispatchedJobActions.push(structuredClone(frame.action));
+        if (frame.action.job_action === "pause") {
+          // Real durable BridgeJobStatus on pause: progress.sequence is null & targets omitted!
+          const pausedWireJob = {
+            command_id: "job-d01",
+            node_id: "nas-remote-1",
+            provider: "trove.browser",
+            title: "Album batch D01",
+            state: "paused",
+            phase: "paused",
+            percent: 25,
+            bytes_done: 100 * MiB,
+            bytes_total: 400 * MiB,
+            speed_bps: null,
+            eta_kind: "paused",
+            items_done: 0,
+            items_total: 3,
+            error_code: null,
+            can_retry: false,
+            can_cancel: true,
+            can_pause: false,
+            can_resume: true,
+            local_date_type_path: null,
+            updated_at_ms: 1_700_000_010_000,
+            progress: {
+              attempt: 1,
+              sequence: null,
+              targets_final: true,
+              estimated: false,
+              source_bytes: null,
+              source_total: null,
+              source_estimated: false,
+              error_id: null,
+              generation: 1,
+              total_kind: "exact",
+              display_percent: 25,
+              exact_percent: 25,
+              eta_kind: "paused",
+              waiting_reason: "paused",
+              targets_known: 3,
+              targets_done: 0,
+            },
+          };
+          assertExactBridgeJobStatusWire(pausedWireJob);
+          currentSnapshot = makeExactNativeD01BridgeSnapshot({ jobs: [pausedWireJob] });
+          port.onMessage.emit({
+            version: 1,
+            type: "bridge_response",
+            request_id: frame.request_id,
+            result: { type: "job_updated", job: structuredClone(pausedWireJob) },
+          });
+          return;
+        }
+        if (frame.action.job_action === "resume") {
+          const resumedWireJob = makeExactD01BridgeJob();
+          resumedWireJob.eta_seconds = 18;
+          resumedWireJob.speed_bps = 10 * MiB;
+          resumedWireJob.updated_at_ms = 1_700_000_015_000;
+          resumedWireJob.progress.generation = 2;
+          resumedWireJob.progress.sequence = 1;
+          resumedWireJob.progress.watermark = {
+            attempt: 1,
+            generation: 2,
+            sequence: 1,
+            stage_instance: 1,
+            observation_id: "obs-d01-resumed-2",
+          };
+          resumedWireJob.progress.rate_per_sec = 10 * MiB;
+          resumedWireJob.progress.eta_seconds = 18;
+          resumedWireJob.progress.eta_kind = "exact";
+          assertExactBridgeJobStatusWire(resumedWireJob);
+          currentSnapshot = makeExactNativeD01BridgeSnapshot({ jobs: [resumedWireJob] });
+          port.onMessage.emit({
+            version: 1,
+            type: "bridge_response",
+            request_id: frame.request_id,
+            result: { type: "job_updated", job: structuredClone(resumedWireJob) },
+          });
+        }
+      }
+    },
+  });
+  sw.initialPort.onMessage.emit({ version: 1, type: "bridge_state", state: structuredClone(currentSnapshot) });
+
+  const uiApi = sw.createUiApi({ senderUrl: `chrome-extension://${sw.extId}/popup.html` });
+  let mounted;
+  flushSync(() => {
+    mounted = mountExtensionSharedPanels({ doc, win, api: uiApi, isSidePanel: false, syncInitial: false });
+  });
+  try {
+    await mounted.bridge.resync({ reconnect: false });
+    await flushMicrotasks();
+
+    // 1) While running (can_pause: true, can_resume: false): Resume is absent in UI and rejected fail-closed!
+    assert.ok(jobsRoot.querySelector('[data-testid="progress-action-pause"]'));
+    assert.equal(jobsRoot.querySelector('[data-testid="progress-action-resume"]'), null);
+    const blockedResume = await mounted.bridge.controlJob("resume", {
+      node_id: "nas-remote-1",
+      run_command_id: "job-d01",
+    });
+    assert.equal(blockedResume.ok, false);
+    assert.equal(blockedResume.error, "capability_disabled");
+    assert.equal(dispatchedJobActions.length, 0);
+
+    // Direct SW panel_command for unsupported resume also fails closed!
+    const blockedSwResume = await uiApi.runtime.sendMessage({
+      type: "panel_command",
+      command_id: "cmd-resume-blocked",
+      category: "task_control",
+      action_key: "job.resume",
+      target_entity_id: "job-d01",
+      node_id: "nas-remote-1",
+      native_action: { kind: "job_action", node_id: "nas-remote-1", command_id: "job-d01", job_action: "resume" },
+    });
+    assert.equal(blockedSwResume.ok, false);
+    assert.equal(blockedSwResume.error.code, "capability_disabled");
+    assert.equal(dispatchedJobActions.length, 0);
+
+    // 2) Click Pause -> exact 4-key BridgeAction::JobAction dispatched -> durable paused transition adopted!
+    clickElement(flushSync, jobsRoot.querySelector('[data-testid="progress-action-pause"]'));
+    await flushMicrotasks();
+
+    assert.equal(dispatchedJobActions.length, 1);
+    assert.deepEqual(dispatchedJobActions[0], {
+      kind: "job_action",
+      node_id: "nas-remote-1",
+      command_id: "job-d01",
+      job_action: "pause",
+    });
+
+    const pausedJob = mounted.bridge.stores.activity.getSnapshot().jobs[0];
+    assert.equal(pausedJob.progress.state, "paused");
+    assert.equal(pausedJob.progress.eta_kind, "paused");
+    assert.equal(pausedJob.progress.waiting_reason, "paused");
+    assert.equal(pausedJob.progress.rate_per_sec, null);
+    assert.equal(pausedJob.progress.eta_seconds, null);
+    assert.equal(pausedJob.supports_pause, false);
+    assert.equal(pausedJob.supports_resume, true);
+    assert.equal(pausedJob.targets["target-a"].status, "paused");
+    assert.equal(pausedJob.targets["target-a"].rate_per_sec, null);
+    assert.equal(pausedJob.targets["target-a"].eta_seconds, null);
+    assert.equal(jobsRoot.querySelector('[data-testid="progress-action-pause"]'), null);
+    const resumeBtn = jobsRoot.querySelector('[data-testid="progress-action-resume"]');
+    assert.ok(resumeBtn);
+    assert.equal(resumeBtn.disabled, false);
+
+    // Attempting Pause while already paused (can_pause: false) fails closed without hitting native!
+    const blockedPause = await mounted.bridge.controlJob("pause", {
+      node_id: "nas-remote-1",
+      run_command_id: "job-d01",
+    });
+    assert.equal(blockedPause.ok, false);
+    assert.equal(blockedPause.error, "capability_disabled");
+    assert.equal(dispatchedJobActions.length, 1);
+
+    // 3) Click Resume -> exact 4-key BridgeAction::JobAction dispatched -> live running restored!
+    clickElement(flushSync, resumeBtn);
+    await flushMicrotasks();
+
+    assert.equal(dispatchedJobActions.length, 2);
+    assert.deepEqual(dispatchedJobActions[1], {
+      kind: "job_action",
+      node_id: "nas-remote-1",
+      command_id: "job-d01",
+      job_action: "resume",
+    });
+
+    const resumedJob = mounted.bridge.stores.activity.getSnapshot().jobs[0];
+    assert.equal(resumedJob.progress.state, "running");
+    assert.equal(resumedJob.progress.watermark.generation, 2);
+    assert.equal(resumedJob.progress.rate_per_sec, 10 * MiB);
+    assert.equal(resumedJob.progress.eta_seconds, 18);
+    assert.equal(resumedJob.progress.eta_kind, "exact");
+    assert.equal(resumedJob.supports_pause, true);
+    assert.equal(resumedJob.supports_resume, false);
+    assert.ok(jobsRoot.querySelector('[data-testid="progress-action-pause"]'));
+    assert.equal(jobsRoot.querySelector('[data-testid="progress-action-resume"]'), null);
+    assert.equal(jobsRoot.querySelector('[data-testid="progress-eta"]').textContent, "ETA ~18s");
+  } finally {
+    flushSync(() => {
+      mounted?.unmount();
+    });
+  }
+
+  // 4) Legacy popup-tasks.js also surfaces Pause / Resume buttons when can_pause / can_resume allow!
+  const tasksList = doc.createElement("ul");
+  tasksList.id = "tasks-list";
+  doc.body.appendChild(tasksList);
+  const popupActions = [];
+  const popupApi = {
+    runtime: {
+      async sendMessage(msg) {
+        if (msg.type === "bridge_rpc") popupActions.push(msg.action);
+        return { ok: true };
+      },
+    },
+  };
+  const tasks = createImportTasks({
+    doc,
+    api: popupApi,
+    formatBytes: (n) => `${Math.round(n / MiB)} MiB`,
+    refreshBridgeState: async () => {},
+  });
+  const captureBatch = {
+    target_node_id: "nas-remote-1",
+    clicked_at_ms: 1_700_000_000_000,
+    entries: [{ commands: [{ command_id: "job-d01", ordinals: [1], admission: "admitted" }] }],
+  };
+  tasks.update({
+    connected: true,
+    state: makeExactNativeD01BridgeSnapshot({ jobs: [makeExactD01BridgeJob()] }),
+    captures: [captureBatch],
+    relays: [],
+  });
+  const pauseTaskBtn = tasksList.querySelectorAll("button").find((b) => b.textContent === "暂停");
+  assert.ok(pauseTaskBtn, "popup-tasks renders Pause button when can_pause is true");
+  pauseTaskBtn.click();
+  await flushMicrotasks();
+  assert.deepEqual(popupActions[0], {
+    kind: "job_action",
+    node_id: "nas-remote-1",
+    command_id: "job-d01",
+    job_action: "pause",
+  });
+
+  const pausedJobForPopup = makeExactD01BridgeJob();
+  pausedJobForPopup.state = "paused";
+  pausedJobForPopup.phase = "paused";
+  pausedJobForPopup.can_pause = false;
+  pausedJobForPopup.can_resume = true;
+  pausedJobForPopup.updated_at_ms += 1000;
+  tasks.update({
+    connected: true,
+    state: makeExactNativeD01BridgeSnapshot({ jobs: [pausedJobForPopup] }),
+    captures: [captureBatch],
+    relays: [],
+  });
+  const resumeTaskBtn = tasksList.querySelectorAll("button").find((b) => b.textContent === "继续");
+  assert.ok(resumeTaskBtn, "popup-tasks renders Resume button when can_resume is true");
+  resumeTaskBtn.click();
+  await flushMicrotasks();
+  assert.deepEqual(popupActions[1], {
+    kind: "job_action",
+    node_id: "nas-remote-1",
+    command_id: "job-d01",
+    job_action: "resume",
+  });
+  tasks.close();
 });

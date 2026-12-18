@@ -76,16 +76,42 @@ function captureStatus({ command, entry, job }) {
   return [ADMISSIONS[command.admission], command.error || command.admission === "unknown" ? "attention" : "neutral"];
 }
 
+function formatEta(seconds) {
+  if (typeof seconds !== "number" || !Number.isFinite(seconds) || seconds < 0) return "";
+  const rounded = Math.ceil(seconds);
+  if (rounded < 60) return `剩余约 ${rounded}s`;
+  const mins = Math.floor(rounded / 60);
+  const secs = rounded % 60;
+  if (mins < 60) return secs > 0 ? `剩余约 ${mins}m ${secs}s` : `剩余约 ${mins}m`;
+  const hours = Math.floor(mins / 60);
+  const remMins = mins % 60;
+  return remMins > 0 ? `剩余约 ${hours}h ${remMins}m` : `剩余约 ${hours}h`;
+}
+
 function jobProgress(job, formatBytes) {
   const bytes = (n) => n === 0 ? "0 B" : formatBytes(n);
   const size = (done, total, estimated) => done == null ? "" :
     bytes(done) + " / " + (total == null ? "总量未知" : (estimated ? "约 " : "") + bytes(total));
   const progress = job.progress;
+  const etaKind = progress?.eta_kind ?? job.eta_kind ?? null;
+  const stale = Boolean(job.observation_stale || progress?.observation_stale || etaKind === "disconnected");
+  const stalled = !stale && (etaKind === "stalled" || progress?.waiting_reason === "stalled");
+  const active = activeJob(job);
+  const rate = !stale && active ? (progress?.rate_per_sec ?? job.speed_bps) : null;
+  const etaBlocked = stale || stalled || !active
+    || ["paused", "queued", "backoff", "reused", "done", "unknown", "estimating"].includes(etaKind);
+  const etaSeconds = etaBlocked ? null : (progress?.eta_seconds ?? job.eta_seconds);
+  const estimatedTotal = progress?.total_kind === "estimated" || Boolean(progress?.estimated);
+  const percent = progress?.total_kind === "unknown"
+    ? null
+    : (progress?.display_percent ?? job.percent);
   return join(
-    job.percent != null && job.percent + "%",
-    job.state === "completed" ? "已发布 " + bytes(job.bytes_done) : size(job.bytes_done, job.bytes_total, progress?.estimated),
+    percent != null && (estimatedTotal ? "~" : "") + percent + "%",
+    job.state === "completed" ? "已发布 " + bytes(job.bytes_done) : size(job.bytes_done, job.bytes_total, estimatedTotal),
     progress?.source_bytes != null && "源下载 " + size(progress.source_bytes, progress.source_total, progress.source_estimated),
-    job.speed_bps != null && bytes(job.speed_bps) + "/s",
+    rate != null && bytes(rate) + "/s",
+    etaSeconds != null && formatEta(etaSeconds),
+    stalled && "已停滞",
     job.items_total > 0 && job.items_done + "/" + job.items_total + " 项" + (progress?.targets_final ? "" : "（已知）"),
     job.error_code
   );
@@ -298,6 +324,8 @@ export function createImportTasks({ doc, api, formatBytes, refreshBridgeState })
         } });
         await refreshBridgeState();
       };
+      if (job.can_pause) button("暂停", () => act("pause"));
+      if (job.can_resume) button("继续", () => act("resume"));
       if (job.can_cancel) button("取消", () => act("cancel"));
       if (job.can_retry) button("重试", () => act("retry"));
       if (job.state === "completed" && job.local_date_type_path) {
