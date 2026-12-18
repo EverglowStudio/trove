@@ -683,8 +683,8 @@ class Ownership(unittest.TestCase):
             self.assertIsNone(self.active)
         elif command == "up":
             self.assertIsNone(self.active, "compose replaced a running host")
-            self.assertEqual(args, ("--wait", "--wait-timeout", "90"))
-            self.assertEqual(deadline, self.clock + 90)
+            self.assertEqual(args, ("--wait", "--wait-timeout", "150"))
+            self.assertEqual(deadline, self.clock + self.ns["STARTUP_TIMEOUT"])
             self.startup_deadline = deadline
             if not self.ns["pointer"]("current"):
                 self.assertFalse(replacement)
@@ -754,7 +754,7 @@ class Ownership(unittest.TestCase):
         docker.chmod(0o700)
         self.ns["docker"] = self.real_docker
         base = ["compose", "--project-name", "test", "--env-file", str(env), "-f", str(compose), "-f", str(override)]
-        up = ["up", "--wait", "--wait-timeout", "90"]
+        up = ["up", "--wait", "--wait-timeout", "150"]
         with patch.dict(os.environ, PATH=str(self.root)):
             self.assertEqual(json.loads(self.real_compose("r1", *up, replacement=True)),
                              [base + ["-f", "-", *up, "--force-recreate", "nas"], 'services: {nas: {restart: "no"}}\n'])
@@ -832,7 +832,7 @@ class Ownership(unittest.TestCase):
             reply = self.docker(*args, **kwargs)
             if args[0] == "update" and self.active == "r2":
                 self.assertEqual(self.ns["pointer"]("current"), "r1")
-                self.assertEqual(kwargs["timeout"], 90 - self.clock)
+                self.assertEqual(kwargs["timeout"], self.ns["STARTUP_TIMEOUT"] - self.clock)
                 raise subprocess.CalledProcessError(1, args)
             return reply
 
@@ -876,23 +876,33 @@ class Ownership(unittest.TestCase):
             self.assertEqual(self.policy, "unless-stopped")
             self.assert_release("r1", self.host)
 
+    def test_large_library_replacement_can_finish_after_ninety_seconds(self):
+        self.stage()
+        self.up_exit = 1
+        self.healthy_at = 105
+        self.ns["activate"]("r2")
+        self.assertGreaterEqual(self.ns["facts"]["handshake_elapsed_s"], self.healthy_at)
+        self.assertLess(self.clock, self.ns["STARTUP_TIMEOUT"])
+        self.assert_release("r2", self.next)
+        self.assertEqual(self.policy, self.configured_policy)
+
     def test_slow_first_start_commits_only_after_health_and_plugin_handshake(self):
         self.first_start()
         self.ns["activate"]("r1")
         self.assert_release("r1", self.host)
         self.assertTrue(self.ns["facts"]["startup_unhealthy"])
         self.assertGreaterEqual(self.ns["facts"]["handshake_elapsed_s"], self.healthy_at)
-        self.assertLess(self.clock, 90)
+        self.assertLess(self.clock, self.ns["STARTUP_TIMEOUT"])
         self.assertNotIn("cleanup_deferred", self.ns["facts"])
         self.assertEqual(self.events, [("r1", "up")])
         self.assertNotIn("private diagnostic", json.dumps(self.ns["facts"]))
 
     def test_unhealthy_first_start_does_not_reset_the_timeout_or_discard_work(self):
         self.first_start()
-        self.healthy_at = 91
+        self.healthy_at = self.ns["STARTUP_TIMEOUT"] + 1
         with self.assertRaisesRegex(self.refused, "startup_timeout"):
             self.ns["activate"]("r1")
-        self.assertEqual(self.clock, 90)
+        self.assertEqual(self.clock, self.ns["STARTUP_TIMEOUT"])
         self.assert_first_start_preserved()
 
     def test_compose_failure_without_observed_unhealthy_nas_is_fatal(self):
@@ -915,7 +925,7 @@ class Ownership(unittest.TestCase):
         self.ns["list_cli"] = stalled
         with self.assertRaisesRegex(self.refused, "startup_timeout"):
             self.ns["activate"]("r1")
-        self.assertEqual(self.clock, 90)
+        self.assertEqual(self.clock, self.ns["STARTUP_TIMEOUT"])
         self.assert_first_start_preserved()
 
     def test_recovery_rejects_changed_or_unverifiable_service_state(self):
@@ -969,12 +979,12 @@ class Ownership(unittest.TestCase):
     def test_unhealthy_timeout_preserves_busy_replacement_for_drained_rollback(self):
         self.stage()
         self.up_exit = 1
-        self.healthy_at = 91
+        self.healthy_at = self.ns["STARTUP_TIMEOUT"] + 1
         self.pending = [{}, {}]
         self.status = {"queued": 1, "ready": False}
         with self.assertRaisesRegex(self.refused, "drain_timeout"):
             self.ns["activate"]("r2", drain_timeout=1)
-        self.assertEqual(self.ns["facts"]["handshake_elapsed_s"], 90)
+        self.assertEqual(self.ns["facts"]["handshake_elapsed_s"], self.ns["STARTUP_TIMEOUT"])
         self.assertEqual(self.ns["pending_rollback"]()["candidate"], "r2")
         self.assertEqual(self.ns["pointer"]("current"), "r1")
         self.assertTrue(self.accepting)

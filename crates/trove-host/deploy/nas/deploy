@@ -36,7 +36,9 @@ BINDS = ("pg", "volume", "scratch", "config", "plugins", "input", "releases")
 SCRATCH_DIR_NAME = "remux-scratch"
 SCRATCH_MIN_FREE_BYTES = 64 * 1024**3
 DEFAULT_DRAIN_TIMEOUT = 30
-STARTUP_TIMEOUT = 90
+# Large libraries can need 90 seconds just to open. Keep one deadline for
+# readiness and the plugin handshake, leaving room for a drained rollback.
+STARTUP_TIMEOUT = 150
 SHUTDOWN_GRACE = 30
 PENDING_ROLLBACK = "pending-rollback.json"
 SCRIPT = Path(sys.argv[1]).resolve()
