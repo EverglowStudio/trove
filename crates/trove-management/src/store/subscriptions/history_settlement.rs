@@ -744,6 +744,141 @@ mod tests {
         platform.close().await.unwrap();
     }
 
+    async fn scheduled_at(
+        store: &ManagementStore,
+        item: &SubscriptionItem,
+        now: i64,
+    ) -> Option<runs::Model> {
+        store
+            .admit_subscription("space", item, "fixture", None, None, now)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn outage_retries_survive_restart_and_resume_history_only_after_head_success() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", dir.path().join("db").display());
+        let mut platform = weft_storage::Store::open(&url).await.unwrap();
+        let mut store = ManagementStore::open(&platform).await.unwrap();
+        let (item, caps) = checked_head(&store, 4 * 3600).await;
+        let key = request(&item).key.into_option().unwrap();
+        let first = history_at(&store, &item, &caps, NOW - 1).await.unwrap();
+        let page_one = page(br#"{"cursor":"resume","scanned":3}"#);
+        store
+            .finish_subscription(Some(&item), &first, page_one, NOW)
+            .await
+            .unwrap();
+        let before = state_in(&store.connection, &key).await.unwrap();
+        let head_due = before.next_check_at_ms.unwrap();
+        assert_eq!(head_due, NOW - 2 + 4 * HOUR);
+        let original = windows(&before).unwrap().remove(0);
+
+        // Leave a failed page due when the ordinary check starts its own retry sequence.
+        let mut now = NOW;
+        let mut history_due = NOW;
+        for automatic in [true, false] {
+            if !automatic {
+                assert!(now < head_due);
+                now = head_due;
+            }
+            for attempt in 1..=11 {
+                let run = if automatic {
+                    history_at(&store, &item, &caps, now).await.unwrap()
+                } else {
+                    assert!(history_at(&store, &item, &caps, now).await.is_none());
+                    scheduled_at(&store, &item, now).await.unwrap()
+                };
+                assert_eq!(run.window_id.is_some(), automatic);
+                assert_eq!(run.previous_checkpoint, b"head");
+                let (expected, retry_after_ms, diagnostic_label) = match attempt {
+                    1..=5 => {
+                        let base = 2_000_i64 << (attempt - 1);
+                        (base..=base * 3 / 2, 0, None)
+                    }
+                    6 => (300_000..=450_000, 0, None),
+                    7 | 8 => (600_000..=900_000, 0, None),
+                    9 => (1_200_000..=1_200_000, 1_200_000, None),
+                    10 => (300_000..=300_000, 60_000, Some("fixture.http_429".into())),
+                    // The limit broke the streak. This failure must not count against the head.
+                    _ => (2_000..=3_000, 0, None),
+                };
+                let failure = RunOutcome {
+                    state: "failed",
+                    error: Some(ErrorCode::Unavailable),
+                    files: FileSettlement::default(),
+                    retry_after_ms,
+                    diagnostic_label,
+                    ..empty_page(b"")
+                };
+                store
+                    .finish_subscription(Some(&item), &run, failure, now)
+                    .await
+                    .unwrap();
+                let state = state_in(&store.connection, &key).await.unwrap();
+                let saved = windows(&state).unwrap().remove(0);
+                assert!(state.active_command_id.is_none());
+                assert_eq!(state.checkpoint_bytes, b"head");
+                assert_eq!(saved.through, original.through);
+                assert_eq!(saved.history.batches, 1);
+                let next = if automatic {
+                    assert_eq!(state.next_check_at_ms, Some(head_due));
+                    assert_eq!(saved.history.failures, attempt);
+                    history_due = saved.history.next_at_ms;
+                    history_due
+                } else {
+                    assert_eq!(saved.history.failures, 11);
+                    assert_eq!(saved.history.next_at_ms, history_due);
+                    state.next_check_at_ms.unwrap()
+                };
+                let wait = next - now;
+                assert!(
+                    expected.contains(&wait),
+                    "automatic={automatic} attempt={attempt} wait={wait}"
+                );
+                if attempt == 6 {
+                    drop(store);
+                    platform.close().await.unwrap();
+                    platform = weft_storage::Store::open(&url).await.unwrap();
+                    store = ManagementStore::open(&platform).await.unwrap();
+                    assert_eq!(state_in(&store.connection, &key).await.unwrap(), state);
+                }
+                assert!(scheduled_at(&store, &item, next - 1).await.is_none());
+                assert!(history_at(&store, &item, &caps, next - 1).await.is_none());
+                now = next;
+            }
+        }
+        let head = scheduled_at(&store, &item, now).await.unwrap();
+        assert!(head.window_id.is_none());
+        store
+            .finish_subscription(Some(&item), &head, page(b"new-head"), now)
+            .await
+            .unwrap();
+        let resumed = history_at(&store, &item, &caps, now).await.unwrap();
+        assert_eq!(resumed.window_id, first.window_id);
+        assert_eq!(resumed.previous_checkpoint, b"new-head");
+        let binding = store.binding(&resumed.command_id).await.unwrap();
+        assert_eq!(
+            binding.request.incremental,
+            Some(IncrementalDiscovery::Backfill {
+                after: original.after,
+                through: original.through,
+            })
+        );
+        let last = page(br#"{"cursor":null,"scanned":3}"#);
+        store
+            .finish_subscription(Some(&item), &resumed, last, now + 1)
+            .await
+            .unwrap();
+        let state = state_in(&store.connection, &key).await.unwrap();
+        let saved = windows(&state).unwrap().remove(0);
+        assert!(saved.completed);
+        assert_eq!(saved.history.batches, 2);
+        assert_eq!(state.checkpoint_bytes, b"new-head");
+        drop(store);
+        platform.close().await.unwrap();
+    }
+
     #[tokio::test]
     async fn history_throttle_allows_one_retry_and_an_ordinary_check_keeps_priority() {
         let platform = weft_storage::Store::open("sqlite::memory:").await.unwrap();
