@@ -1,18 +1,16 @@
-#!/usr/bin/env bun
+#!/usr/bin/env node
 // Offline reproducible bundler for Chrome MV3 Popup & SidePanel shared UI
 // (`@trove/components` + `@trove/panels` -> browser ESM + CSS, zero external network).
+// Supports both Bun (`Bun.build`) and Node (`rolldown` from workspace node_modules).
 import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
-
-if (typeof globalThis.Bun?.build !== "function") {
-  throw new Error("Run this script with Bun (e.g. `bun build-shared-panels.mjs`).");
-}
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const EXT_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(EXT_DIR, "../..");
 const WORKSPACE_ROOT = resolve(REPO_ROOT, "..");
 const ALT_TROVE_ROOT = resolve(WORKSPACE_ROOT, "../trove");
+const ALT_WEFT_DEMO_ROOT = resolve(WORKSPACE_ROOT, "../weft-demo");
 
 const ENTRY_PATH = join(EXT_DIR, "panel-app.tsx");
 const OUT_BUNDLE_JS = join(EXT_DIR, "shared-panels-bundle.js");
@@ -36,12 +34,13 @@ function findPackageDir(pkgName) {
     join(ALT_TROVE_ROOT, "apps/web/node_modules", pkgName),
     join(ALT_TROVE_ROOT, "packages/media-ui/node_modules", pkgName),
     join(ALT_TROVE_ROOT, "node_modules", pkgName),
+    join(ALT_WEFT_DEMO_ROOT, "node_modules", pkgName),
   ];
   for (const dir of candidates) {
     if (existsSync(join(dir, "package.json"))) return dir;
   }
 
-  for (const root of [REPO_ROOT, ALT_TROVE_ROOT]) {
+  for (const root of [REPO_ROOT, ALT_TROVE_ROOT, ALT_WEFT_DEMO_ROOT]) {
     const bunStore = join(root, "node_modules/.bun");
     if (!existsSync(bunStore)) continue;
     const prefix = `${pkgName.replace("/", "+")}@`;
@@ -70,39 +69,84 @@ const STATIC_SPECIFIERS = new Map([
   ["scheduler", join(SCHEDULER_DIR, "index.js")],
 ]);
 
-const offlineWorkspacePlugin = {
-  name: "trove-offline-workspace-resolver",
-  setup(build) {
-    build.onResolve({ filter: /^(@trove\/(components|panels)|react(-dom)?(\/.*)?|scheduler)$/ }, (args) => {
-      const target = STATIC_SPECIFIERS.get(args.path);
-      if (target) {
-        return { path: target };
-      }
-      return undefined;
-    });
-  },
-};
+if (typeof globalThis.Bun?.build === "function") {
+  const offlineWorkspacePlugin = {
+    name: "trove-offline-workspace-resolver",
+    setup(build) {
+      build.onResolve({ filter: /^(@trove\/(components|panels)|react(-dom)?(\/.*)?|scheduler)$/ }, (args) => {
+        const target = STATIC_SPECIFIERS.get(args.path);
+        if (target) {
+          return { path: target };
+        }
+        return undefined;
+      });
+    },
+  };
 
-const result = await Bun.build({
-  entrypoints: [ENTRY_PATH],
-  outdir: EXT_DIR,
-  naming: "shared-panels-bundle.js",
-  target: "browser",
-  format: "esm",
-  minify: false,
-  sourcemap: "none",
-  external: ["./panel-bridge.js"],
-  define: {
-    "process.env.NODE_ENV": '"production"',
-  },
-  plugins: [offlineWorkspacePlugin],
-});
+  const result = await globalThis.Bun.build({
+    entrypoints: [ENTRY_PATH],
+    outdir: EXT_DIR,
+    naming: "shared-panels-bundle.js",
+    target: "browser",
+    format: "esm",
+    minify: false,
+    sourcemap: "none",
+    external: ["./panel-bridge.js"],
+    define: {
+      "process.env.NODE_ENV": '"production"',
+    },
+    plugins: [offlineWorkspacePlugin],
+  });
 
-if (!result.success) {
-  for (const log of result.logs) {
-    console.error(log);
+  if (!result.success) {
+    for (const log of result.logs) {
+      console.error(log);
+    }
+    throw new Error("Bundling shared-panels-bundle.js failed.");
   }
-  throw new Error("Bundling shared-panels-bundle.js failed.");
+} else {
+  const rolldownDir = findPackageDir("rolldown");
+  const rolldownEntry = join(rolldownDir, "dist/index.mjs");
+  const { rolldown } = await import(pathToFileURL(rolldownEntry).href);
+
+  const rolldownOfflinePlugin = {
+    name: "trove-offline-workspace-resolver",
+    resolveId(source) {
+      if (source === "./panel-bridge.js") {
+        return { id: "./panel-bridge.js", external: true };
+      }
+      const target = STATIC_SPECIFIERS.get(source);
+      if (target) {
+        return target;
+      }
+      return null;
+    },
+  };
+
+  const bundle = await rolldown({
+    input: ENTRY_PATH,
+    platform: "browser",
+    external: ["./panel-bridge.js"],
+    transform: {
+      define: {
+        "process.env.NODE_ENV": '"production"',
+      },
+      jsx: {
+        runtime: "automatic",
+      },
+    },
+    plugins: [rolldownOfflinePlugin],
+  });
+
+  try {
+    await bundle.write({
+      file: OUT_BUNDLE_JS,
+      format: "esm",
+      sourcemap: false,
+    });
+  } finally {
+    await bundle.close();
+  }
 }
 
 const bundleText = readFileSync(OUT_BUNDLE_JS, "utf8");

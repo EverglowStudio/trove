@@ -2,9 +2,12 @@ import assert from "node:assert/strict";
 import { readdir, readFile } from "node:fs/promises";
 import test from "node:test";
 import {
+  MAX_PENDING_UI_RECEIPTS,
   PENDING_UI_RECEIPTS_STORAGE_KEY,
   PANEL_SYNC_PORT_NAME,
+  PendingReceiptJournal,
   createExtensionPanelBridge,
+  formatJobTargetKey,
   markBridgeStateJobsStale,
   projectBatchSummaryToViewThisBatch,
   projectBridgeJobToJobRowState,
@@ -567,7 +570,7 @@ function createEventBus() {
   };
 }
 
-async function bootServiceWorkerInstance(t, { localStore, sessionStore, onNativeFrame }) {
+async function bootServiceWorkerInstance(t, { localStore, sessionStore, onNativeFrame, onStorageSet = null }) {
   const prevChrome = globalThis.chrome;
   const extId = "b".repeat(32);
   const onInstalled = createEventBus();
@@ -576,6 +579,7 @@ async function bootServiceWorkerInstance(t, { localStore, sessionStore, onNative
   const onMessage = createEventBus();
   const onConnect = createEventBus();
   const uiBroadcastListeners = createEventBus();
+  const connectedSwPorts = new Set();
 
   const nativePorts = [];
   const postedToNative = [];
@@ -633,6 +637,9 @@ async function bootServiceWorkerInstance(t, { localStore, sessionStore, onNative
           return Object.hasOwn(localStore, key) ? { [key]: structuredClone(localStore[key]) } : {};
         },
         set: async (obj) => {
+          if (onStorageSet) {
+            await onStorageSet(obj);
+          }
           Object.assign(localStore, structuredClone(obj));
         },
       },
@@ -706,6 +713,7 @@ async function bootServiceWorkerInstance(t, { localStore, sessionStore, onNative
               uiOnMessage.emit(structuredClone(frame));
             },
             disconnect() {
+              connectedSwPorts.delete(swPort);
               uiOnDisconnect.emit();
             },
           };
@@ -717,9 +725,11 @@ async function bootServiceWorkerInstance(t, { localStore, sessionStore, onNative
               swOnMessage.emit(structuredClone(frame));
             },
             disconnect() {
+              connectedSwPorts.delete(swPort);
               swOnDisconnect.emit();
             },
           };
+          connectedSwPorts.add(swPort);
           onConnect.emit(swPort);
           return uiPort;
         },
@@ -737,6 +747,11 @@ async function bootServiceWorkerInstance(t, { localStore, sessionStore, onNative
     onAlarm,
     initialPort,
     createUiApi,
+    disconnectAllUiPorts() {
+      for (const swPort of [...connectedSwPorts]) {
+        swPort.disconnect();
+      }
+    },
     async triggerReconnectAlarm() {
       helloResolvers = Promise.withResolvers();
       onAlarm.emit({ name: "trove-native-reconnect" });
@@ -745,7 +760,7 @@ async function bootServiceWorkerInstance(t, { localStore, sessionStore, onNative
   };
 }
 
-function makeD01BridgeState({ disconnected = false } = {}) {
+function makeD01BridgeState({ disconnected = false, extendedCapabilities = true } = {}) {
   const MiB = 1024 * 1024;
   return {
     host_connected: !disconnected,
@@ -760,6 +775,13 @@ function makeD01BridgeState({ disconnected = false } = {}) {
         remote_media: true,
         remote_management: true,
         search_ready: true,
+        ...(extendedCapabilities
+          ? {
+            library_panel: true,
+            command_receipts: true,
+            job_results: true,
+          }
+          : {}),
       },
     },
     nodes: [
@@ -1935,5 +1957,1252 @@ test("JobsActivityPanel renders D06 SyncLag and ResultsExpired notices and recon
   assert.equal(jobActionsSent, 1, "Reconcile MUST NEVER duplicate job_action");
   assert.equal(getJobLookups, 1, "Reconcile verifies job control via read-only get_job");
   assert.equal(localStore[PENDING_UI_RECEIPTS_STORAGE_KEY].length, 0, "Confirmed job pause cleared from chrome.storage.local");
+  bridge2.destroy();
+});
+
+// ===========================================================================
+// 8. Finding #1 (P0): Authoritative SW-only Journal, Prepared vs Dispatched,
+//    No Silent Eviction at 64, and Fail-Closed Storage Persistence Errors
+// ===========================================================================
+
+test("P0 #1: panel never overwrites storage directly, cold worker distinguishes prepared vs dispatched, journal rejects #65 without evicting #1, and storage failure aborts native dispatch", async (t) => {
+  // (a) Panel NEVER writes directly to chrome.storage.local; background.js is the sole writer.
+  const localStore = { nativeBrowserId: "01941234-5678-7abc-8def-0123456789f1" };
+  const baseState = makeD01BridgeState({ extendedCapabilities: true });
+  let failStorageWrite = false;
+  const swWriteLog = [];
+  const nativeRatingFrames = [];
+
+  const sw1 = await bootServiceWorkerInstance(t, {
+    localStore,
+    sessionStore: {},
+    onStorageSet(obj) {
+      swWriteLog.push(structuredClone(obj));
+      if (failStorageWrite && Object.hasOwn(obj, PENDING_UI_RECEIPTS_STORAGE_KEY)) {
+        throw new Error("QUOTA_BYTES quota exceeded");
+      }
+    },
+    onNativeFrame(frame, port) {
+      if (frame.type !== "bridge_request") return;
+      if (frame.action?.kind === "get_bridge_state") {
+        port.onMessage.emit({
+          version: 1,
+          type: "bridge_response",
+          request_id: frame.request_id,
+          result: { type: "bridge_state", state: structuredClone(baseState) },
+        });
+      } else if (frame.action?.kind === "set_work_rating") {
+        nativeRatingFrames.push(structuredClone(frame));
+        port.onMessage.emit({
+          version: 1,
+          type: "bridge_response",
+          request_id: frame.request_id,
+          result: {
+            type: "work_rating_updated",
+            confirmed_version: [{ peer_id: "18446744073709551615", counter: 12 }],
+            new_rating100: frame.action.rating100,
+            rating_cleared: false,
+          },
+        });
+      }
+    },
+  });
+  sw1.initialPort.onMessage.emit({ version: 1, type: "bridge_state", state: structuredClone(baseState) });
+
+  let panelDirectStorageWrites = 0;
+  const rawUiApi = sw1.createUiApi();
+  const guardedUiApi = {
+    ...rawUiApi,
+    storage: {
+      ...rawUiApi.storage,
+      local: {
+        ...rawUiApi.storage.local,
+        set: async () => {
+          panelDirectStorageWrites += 1;
+          throw new Error("Panel must NEVER write directly to chrome.storage.local");
+        },
+      },
+    },
+  };
+
+  const bridge1 = createExtensionPanelBridge({ api: guardedUiApi, isSidePanel: true });
+  await bridge1.resync({ reconnect: false });
+
+  const okRate = await bridge1.rateWork("work-1", 5, null, { commandId: "cmd-p01-ok" });
+  assert.equal(okRate.ok, true);
+  assert.equal(panelDirectStorageWrites, 0, "Panel MUST NEVER call chrome.storage.local.set directly");
+  assert.equal(nativeRatingFrames.length, 1);
+
+  // Verify background.js wrote "prepared" -> "dispatched" -> cleared in sequence!
+  const journalWrites = swWriteLog.filter((w) => Object.hasOwn(w, PENDING_UI_RECEIPTS_STORAGE_KEY));
+  assert.ok(
+    journalWrites.some((w) => w[PENDING_UI_RECEIPTS_STORAGE_KEY].some((r) => r.command_id === "cmd-p01-ok" && r.status.status === "prepared")),
+    "SW persists status: prepared BEFORE native dispatch",
+  );
+  assert.ok(
+    journalWrites.some((w) => w[PENDING_UI_RECEIPTS_STORAGE_KEY].some((r) => r.command_id === "cmd-p01-ok" && r.status.status === "dispatched")),
+    "SW transitions status: prepared -> dispatched after posting to Native Messaging",
+  );
+
+  // (d) Storage write failure MUST abort native dispatch and surface explicit error to panel!
+  failStorageWrite = true;
+  const nativeCountBeforeFail = nativeRatingFrames.length;
+  const failedPersist = await bridge1.rateWork("work-2", 4, null, { commandId: "cmd-p01-storage-fail" });
+  assert.equal(failedPersist.ok, false);
+  assert.equal(failedPersist.error.code, "storage_write_failed");
+  assert.equal(nativeRatingFrames.length, nativeCountBeforeFail, "Storage write failure MUST abort native dispatch");
+  assert.equal(
+    bridge1.stores.actions.getSnapshot().commands["cmd-p01-storage-fail"].status.status,
+    "failed",
+    "Panel surfaces storage persistence error in ActionCenterSnapshot",
+  );
+  failStorageWrite = false;
+  bridge1.destroy();
+
+  // (b) Cold worker start distinguishes "prepared" (never sent) from "dispatched" (sent, awaiting reconcile)!
+  const coldLocalStore = {
+    nativeBrowserId: "01941234-5678-7abc-8def-0123456789f2",
+    [PENDING_UI_RECEIPTS_STORAGE_KEY]: [
+      {
+        command_id: "cmd-cold-prepared",
+        category: "work_write",
+        action_key: "work.rate",
+        target_entity_id: "work-1",
+        node_id: "nas-remote-1",
+        frozen: { target_entity_id: "work-1", params: { kind: "stars", stars: 4, rating100: 80 } },
+        idempotent_reconcilable: true,
+        status: { status: "prepared" },
+        submitted_at_ms: 1_700_000_001_000,
+        updated_at_ms: 1_700_000_001_000,
+      },
+      {
+        command_id: "cmd-cold-dispatched",
+        category: "work_write",
+        action_key: "work.rate",
+        target_entity_id: "work-2",
+        node_id: "nas-remote-1",
+        frozen: { target_entity_id: "work-2", params: { kind: "stars", stars: 5, rating100: 100 } },
+        idempotent_reconcilable: true,
+        status: { status: "dispatched" },
+        submitted_at_ms: 1_700_000_002_000,
+        updated_at_ms: 1_700_000_002_000,
+      },
+    ],
+  };
+  const coldReceiptQueries = [];
+  const coldWrites = [];
+
+  const swCold = await bootServiceWorkerInstance(t, {
+    localStore: coldLocalStore,
+    sessionStore: {},
+    onNativeFrame(frame, port) {
+      if (frame.type !== "bridge_request") return;
+      if (frame.action?.kind === "get_bridge_state") {
+        port.onMessage.emit({
+          version: 1,
+          type: "bridge_response",
+          request_id: frame.request_id,
+          result: { type: "bridge_state", state: structuredClone(baseState) },
+        });
+      } else if (frame.action?.kind === "get_command_receipt") {
+        coldReceiptQueries.push(frame.action.command_id);
+        port.onMessage.emit({
+          version: 1,
+          type: "bridge_response",
+          request_id: frame.request_id,
+          result: { type: "error", code: "not_found" },
+        });
+      } else if (frame.action?.kind === "set_work_rating") {
+        coldWrites.push(structuredClone(frame.action));
+        port.onMessage.emit({
+          version: 1,
+          type: "bridge_response",
+          request_id: frame.request_id,
+          result: {
+            type: "work_rating_updated",
+            confirmed_version: [{ peer_id: "42", counter: 9 }],
+            new_rating100: frame.action.rating100,
+            rating_cleared: false,
+          },
+        });
+      }
+    },
+  });
+  const coldBridge = createExtensionPanelBridge({ api: swCold.createUiApi(), isSidePanel: true });
+  await coldBridge.resync({ reconnect: false });
+  await flushMicrotasks();
+
+  // Only "dispatched" was queried via get_command_receipt; "prepared" was NEVER queried as sent!
+  assert.deepEqual(coldReceiptQueries, ["cmd-cold-dispatched"]);
+  const coldById = Object.fromEntries(
+    coldLocalStore[PENDING_UI_RECEIPTS_STORAGE_KEY].map((r) => [r.command_id, r]),
+  );
+  assert.equal(coldById["cmd-cold-prepared"].status.status, "prepared", "Cold worker preserves prepared status (never sent)");
+  assert.equal(
+    coldById["cmd-cold-dispatched"].status.status,
+    "unknown_awaiting_reconcile",
+    "Cold worker promotes dispatched to unknown_awaiting_reconcile",
+  );
+
+  // Re-submitting the "dispatched" command MUST be deduplicated (0 native writes);
+  // submitting the unsent "prepared" command MUST NOT be falsely deduplicated and MUST dispatch!
+  const dupDispatched = await coldBridge.rateWork("work-2", 5, null, { commandId: "cmd-cold-dispatched" });
+  assert.equal(dupDispatched.deduplicated, true);
+  assert.equal(coldWrites.length, 0);
+
+  const retryPrepared = await coldBridge.rateWork("work-1", 4, null, { commandId: "cmd-cold-prepared" });
+  assert.equal(retryPrepared.ok, true, "Unsent prepared command MUST dispatch instead of false deduplication");
+  assert.equal(retryPrepared.deduplicated, undefined);
+  assert.equal(coldWrites.length, 1);
+  assert.equal(coldWrites[0].command_id, "cmd-cold-prepared");
+  coldBridge.destroy();
+
+  // (c) Journal rejects entry #65 with `journal_full` instead of silently evicting unresolved entry #1!
+  const fullEntries = Array.from({ length: MAX_PENDING_UI_RECEIPTS }, (_, i) => ({
+    command_id: `cmd-unresolved-${i + 1}`,
+    category: "work_write",
+    action_key: "work.rate",
+    target_entity_id: `work-pending-${i + 1}`,
+    node_id: "nas-remote-1",
+    frozen: { target_entity_id: `work-pending-${i + 1}`, params: {} },
+    idempotent_reconcilable: true,
+    status: { status: "unknown_awaiting_reconcile", reason: "transport_disconnected" },
+    submitted_at_ms: 1_700_000_000_000 + i,
+    updated_at_ms: 1_700_000_000_000 + i,
+  }));
+  const fullLocalStore = {
+    nativeBrowserId: "01941234-5678-7abc-8def-0123456789f3",
+    [PENDING_UI_RECEIPTS_STORAGE_KEY]: structuredClone(fullEntries),
+  };
+
+  // Direct unit check on PendingReceiptJournal too:
+  const directJournal = new PendingReceiptJournal({
+    async get(k) {
+      return { [k]: structuredClone(fullLocalStore[k]) };
+    },
+    async set(obj) {
+      Object.assign(fullLocalStore, structuredClone(obj));
+    },
+  });
+  await directJournal.hydrate();
+  assert.equal(directJournal.size, MAX_PENDING_UI_RECEIPTS);
+  await assert.rejects(
+    () =>
+      directJournal.upsert({
+        command_id: "cmd-65-direct",
+        category: "work_write",
+        action_key: "work.rate",
+        target_entity_id: "work-65",
+        status: { status: "prepared" },
+      }),
+    (err) => err.code === "journal_full",
+  );
+  assert.equal(directJournal.has("cmd-unresolved-1"), true, "Entry #1 MUST NEVER be evicted");
+  assert.equal(directJournal.size, MAX_PENDING_UI_RECEIPTS);
+
+  // End-to-end check through background.js + panel-bridge.js:
+  let fullNativeWrites = 0;
+  const swFull = await bootServiceWorkerInstance(t, {
+    localStore: fullLocalStore,
+    sessionStore: {},
+    onNativeFrame(frame, port) {
+      if (frame.type !== "bridge_request") return;
+      if (frame.action?.kind === "get_bridge_state") {
+        port.onMessage.emit({
+          version: 1,
+          type: "bridge_response",
+          request_id: frame.request_id,
+          result: { type: "bridge_state", state: structuredClone(baseState) },
+        });
+      } else if (frame.action?.kind === "get_command_receipt") {
+        port.onMessage.emit({
+          version: 1,
+          type: "bridge_response",
+          request_id: frame.request_id,
+          result: { type: "error", code: "not_found" },
+        });
+      } else if (frame.action?.kind === "set_work_rating") {
+        fullNativeWrites += 1;
+      }
+    },
+  });
+  const fullBridge = createExtensionPanelBridge({ api: swFull.createUiApi(), isSidePanel: true });
+  await fullBridge.resync({ reconnect: false });
+
+  const rejected65 = await fullBridge.rateWork("work-1", 3, null, { commandId: "cmd-entry-65" });
+  assert.equal(rejected65.ok, false);
+  assert.equal(rejected65.error.code, "journal_full");
+  assert.equal(fullNativeWrites, 0, "Rejected entry #65 MUST NEVER reach Native Messaging");
+  assert.equal(fullLocalStore[PENDING_UI_RECEIPTS_STORAGE_KEY].length, MAX_PENDING_UI_RECEIPTS);
+  assert.equal(
+    fullLocalStore[PENDING_UI_RECEIPTS_STORAGE_KEY].some((r) => r.command_id === "cmd-unresolved-1"),
+    true,
+    "Unresolved entry #1 remains intact in chrome.storage.local",
+  );
+  fullBridge.destroy();
+});
+
+// ===========================================================================
+// 9. Finding #2 (P0): Complete Job Identity & Ambiguous Cancel Rejection
+// ===========================================================================
+
+test("P0 #2: cancel carries complete job identity (node_id, workspace_id, namespace, run_command_id), targets ONLY node-b, and rejects untargeted ambiguous cancel", async (t) => {
+  const { doc, win } = installDomEnv(t, { search: "" });
+  const { flushSync, mountExtensionSharedPanels } = await loadSharedPanelsBundle();
+  const jobsRoot = doc.createElement("div");
+  jobsRoot.id = "shared-jobs-activity-root";
+  doc.body.appendChild(jobsRoot);
+
+  const localStore = { nativeBrowserId: "01941234-5678-7abc-8def-0123456789f4" };
+  const sharedRunId = "cmd-shared-42";
+  const multiNodeState = {
+    host_connected: true,
+    workspace_id: "ws-multi",
+    connection: {
+      node_id: "node-a",
+      workspace_id: "ws-multi",
+      phase: "connected",
+      capabilities: {
+        local_library: true,
+        local_management: true,
+        remote_media: true,
+        remote_management: true,
+        search_ready: false,
+      },
+    },
+    nodes: [
+      { node_id: "node-a", label: "Node A", kind: "local", online: true, has_scheduler: false, route_modes: ["direct"], plugins: [], ready_accounts: [] },
+      { node_id: "node-b", label: "Node B", kind: "remote", online: true, has_scheduler: true, route_modes: ["direct"], plugins: [], ready_accounts: [] },
+    ],
+    preferences: { capture_target_node_id: "node-a" },
+    jobs: [
+      {
+        command_id: sharedRunId,
+        node_id: "node-a",
+        workspace_id: "ws-multi",
+        namespace: "import",
+        provider: "trove.browser",
+        title: "Job on Node A",
+        state: "running",
+        phase: "transfer",
+        percent: 30,
+        bytes_done: 300,
+        bytes_total: 1000,
+        can_cancel: true,
+        can_pause: false,
+        can_resume: false,
+        can_retry: false,
+        progress: { attempt: 1, sequence: 3 },
+      },
+      {
+        command_id: sharedRunId,
+        node_id: "node-b",
+        workspace_id: "ws-multi",
+        namespace: "subscription",
+        provider: "trove.browser",
+        title: "Job on Node B",
+        state: "running",
+        phase: "transfer",
+        percent: 60,
+        bytes_done: 600,
+        bytes_total: 1000,
+        can_cancel: true,
+        can_pause: false,
+        can_resume: false,
+        can_retry: false,
+        progress: { attempt: 1, sequence: 6 },
+      },
+    ],
+  };
+
+  const cancelDispatches = [];
+  const sw = await bootServiceWorkerInstance(t, {
+    localStore,
+    sessionStore: {},
+    onNativeFrame(frame, port) {
+      if (frame.type !== "bridge_request") return;
+      if (frame.action?.kind === "get_bridge_state") {
+        port.onMessage.emit({
+          version: 1,
+          type: "bridge_response",
+          request_id: frame.request_id,
+          result: { type: "bridge_state", state: structuredClone(multiNodeState) },
+        });
+      } else if (frame.action?.kind === "job_action") {
+        cancelDispatches.push(structuredClone(frame));
+        // Hold without reply first so we can inspect the persisted journal key too!
+      }
+    },
+  });
+  sw.initialPort.onMessage.emit({ version: 1, type: "bridge_state", state: structuredClone(multiNodeState) });
+
+  const uiApi = sw.createUiApi({ senderUrl: `chrome-extension://${sw.extId}/popup.html` });
+  let mounted;
+  flushSync(() => {
+    mounted = mountExtensionSharedPanels({ doc, win, api: uiApi, isSidePanel: false, syncInitial: false });
+  });
+
+  try {
+    await mounted.bridge.resync({ reconnect: false });
+    await flushMicrotasks();
+
+    // Both nodes' rows render independently despite sharing run_command_id!
+    const jobWrappers = jobsRoot.querySelectorAll('[data-testid="ext-job-item"]');
+    assert.equal(jobWrappers.length, 2);
+    const nodeBWrapper = jobWrappers.find((el) => el.getAttribute("data-node-id") === "node-b");
+    assert.ok(nodeBWrapper, "node-b row must be rendered with explicit data-node-id");
+    assert.equal(nodeBWrapper.getAttribute("data-namespace"), "subscription");
+
+    // 1) Untargeted ambiguous cancel (omitting node_id) at bridge level MUST be rejected!
+    const ambiguousPanelRes = await mounted.bridge.handleActivityIntent({
+      kind: "cancel_job",
+      run_command_id: sharedRunId,
+    });
+    assert.equal(ambiguousPanelRes.ok, false);
+    assert.equal(ambiguousPanelRes.error.code, "ambiguous_job_target");
+    assert.equal(cancelDispatches.length, 0, "Ambiguous untargeted cancel MUST NOT hit Native Messaging");
+
+    // 2) Untargeted ambiguous cancel sent directly to background.js MUST ALSO be rejected!
+    const ambiguousSwRes = await uiApi.runtime.sendMessage({
+      type: "panel_command",
+      command_id: "cmd-cancel-ambiguous-sw",
+      category: "task_control",
+      action_key: "job.cancel",
+      target_entity_id: sharedRunId,
+      native_action: {
+        kind: "job_action",
+        command_id: sharedRunId,
+        job_action: "cancel",
+      },
+    });
+    assert.equal(ambiguousSwRes.ok, false);
+    assert.equal(ambiguousSwRes.error.code, "ambiguous_job_target");
+    assert.equal(cancelDispatches.length, 0, "SW MUST reject untargeted ambiguous cancel");
+
+    // 3) Click Cancel on node-b's UI row -> ONLY node-b receives cancel, and journal carries full identity!
+    clickElement(flushSync, nodeBWrapper.querySelector('[data-testid="progress-action-cancel"]'));
+    await flushMicrotasks();
+
+    assert.equal(cancelDispatches.length, 1, "Exactly one cancel dispatched");
+    assert.equal(cancelDispatches[0].action.node_id, "node-b", "ONLY node-b receives cancel");
+    assert.equal(cancelDispatches[0].action.command_id, sharedRunId);
+    assert.equal(cancelDispatches[0].action.job_action, "cancel");
+    assert.deepEqual(
+      Object.keys(cancelDispatches[0].action).sort(),
+      ["command_id", "job_action", "kind", "node_id"],
+      "Wire BridgeAction::JobAction stays strictly compliant with Rust deny_unknown_fields",
+    );
+
+    const persisted = localStore[PENDING_UI_RECEIPTS_STORAGE_KEY];
+    assert.equal(persisted.length, 1);
+    assert.equal(persisted[0].node_id, "node-b");
+    assert.equal(persisted[0].workspace_id, "ws-multi");
+    assert.equal(persisted[0].namespace, "subscription");
+    assert.equal(persisted[0].run_command_id, sharedRunId);
+    assert.equal(persisted[0].target_key, formatJobTargetKey("node-b", sharedRunId));
+
+    // Confirm node-b cancel reply so node-b becomes cancelled while node-a remains running (and RPC timer clears).
+    sw.initialPort.onMessage.emit({
+      version: 1,
+      type: "bridge_response",
+      request_id: cancelDispatches[0].request_id,
+      result: {
+        type: "job_updated",
+        job: {
+          ...multiNodeState.jobs[1],
+          state: "cancelled",
+          phase: "cancelled",
+          cancelled_by_command_id: cancelDispatches[0].request_id,
+        },
+      },
+    });
+    await flushMicrotasks();
+    const afterJobs = mounted.bridge.stores.activity.getSnapshot().jobs;
+    const nodeAJob = afterJobs.find((j) => j.node_id === "node-a" && j.run_command_id === sharedRunId);
+    const nodeBJob = afterJobs.find((j) => j.node_id === "node-b" && j.run_command_id === sharedRunId);
+    assert.equal(nodeAJob.progress.state, "running", "node-a job MUST stay running");
+    assert.equal(nodeBJob.progress.state, "cancelled", "node-b job is cancelled");
+  } finally {
+    flushSync(() => {
+      mounted?.unmount();
+    });
+  }
+});
+
+// ===========================================================================
+// 10. Finding #3 (P1): Strict Native Capability Gating for Extended RPCs
+// ===========================================================================
+
+test("P1 #3: standard native bridge lacking library_panel/command_receipts/job_results disables controls and NEVER sends unsupported frames; advertising capabilities enables full flows", async (t) => {
+  const { doc, win } = installDomEnv(t, { search: "?view=sidepanel" });
+  const { flushSync, mountExtensionSharedPanels } = await loadSharedPanelsBundle();
+  const connRoot = doc.createElement("div");
+  connRoot.id = "shared-popup-connection-root";
+  const jobsRoot = doc.createElement("div");
+  jobsRoot.id = "shared-jobs-activity-root";
+  const sideRoot = doc.createElement("div");
+  sideRoot.id = "shared-rating-workspace-root";
+  doc.body.appendChild(connRoot);
+  doc.body.appendChild(jobsRoot);
+  doc.body.appendChild(sideRoot);
+
+  const UNSUPPORTED_KINDS = new Set([
+    "query_library_works",
+    "set_work_rating",
+    "clear_work_rating",
+    "get_command_receipt",
+    "get_job_results",
+    "recheck_batch_visibility",
+  ]);
+
+  // (a) Standard capture/live-jobs native bridge snapshot (NO extended capabilities advertised!)
+  const standardState = makeD01BridgeState({ extendedCapabilities: false });
+  // Seed a pre-existing pending work_write receipt to prove reconnect reconciliation ALSO
+  // never emits `get_command_receipt` when `command_receipts` is not advertised!
+  const localStore = {
+    nativeBrowserId: "01941234-5678-7abc-8def-0123456789f5",
+    [PENDING_UI_RECEIPTS_STORAGE_KEY]: [
+      {
+        command_id: "cmd-legacy-unreconciled",
+        category: "work_write",
+        action_key: "work.rate",
+        target_entity_id: "work-1",
+        node_id: "nas-remote-1",
+        frozen: { target_entity_id: "work-1", params: {} },
+        idempotent_reconcilable: true,
+        status: { status: "dispatched" },
+        submitted_at_ms: 1_700_000_000_000,
+        updated_at_ms: 1_700_000_000_000,
+      },
+    ],
+  };
+  const unsupportedSent = [];
+
+  const swStandard = await bootServiceWorkerInstance(t, {
+    localStore,
+    sessionStore: {},
+    onNativeFrame(frame, port) {
+      if (frame.type !== "bridge_request") return;
+      if (UNSUPPORTED_KINDS.has(frame.action?.kind)) {
+        unsupportedSent.push(frame.action.kind);
+        return;
+      }
+      if (frame.action?.kind === "get_bridge_state") {
+        port.onMessage.emit({
+          version: 1,
+          type: "bridge_response",
+          request_id: frame.request_id,
+          result: { type: "bridge_state", state: structuredClone(standardState) },
+        });
+      }
+    },
+  });
+  swStandard.initialPort.onMessage.emit({ version: 1, type: "bridge_state", state: structuredClone(standardState) });
+
+  const uiApi = swStandard.createUiApi({ senderUrl: `chrome-extension://${swStandard.extId}/popup.html?view=sidepanel` });
+  let mounted;
+  flushSync(() => {
+    mounted = mountExtensionSharedPanels({ doc, win, api: uiApi, isSidePanel: true, syncInitial: false });
+  });
+
+  try {
+    await mounted.bridge.resync({ reconnect: false });
+    await flushMicrotasks();
+
+    // SidePanel capability banner + disabled rating/filter/search/batch-results controls!
+    const capBanner = sideRoot.querySelector('[data-testid="ext-library-capability-banner"]');
+    assert.ok(capBanner, "SidePanel displays explicit library_panel capability banner");
+    assert.match(capBanner.textContent, /library_panel/);
+
+    const filterTab = sideRoot.querySelector('[data-rating-filter="unrated"]');
+    assert.equal(filterTab.disabled, true, "Rating filter tabs disabled without library_panel");
+    assert.equal(sideRoot.querySelector('[data-testid="view-search-trigger"]'), null, "Search trigger hidden without library_panel");
+
+    clickElement(flushSync, sideRoot.querySelector('[data-row-id="row-work-1"]'));
+    const starBtn = sideRoot.querySelector('[data-testid="inspector-panel"] [data-star="4"]');
+    assert.equal(starBtn.disabled, true, "Rating stars disabled without library_panel");
+    assert.match(
+      sideRoot.querySelector('[data-testid="workspace-readonly-reason"]').textContent,
+      /library_panel/,
+    );
+
+    const viewBatchBtn = sideRoot.querySelector('[data-testid="progress-action-view-batch"]');
+    assert.equal(viewBatchBtn.disabled, true, "View batch button disabled without job_results");
+    assert.match(viewBatchBtn.getAttribute("data-disabled-reason"), /job_results/);
+
+    // Programmatic bridge attempts & direct SW IPC attempts MUST all fail closed BEFORE touching native port!
+    const rateBlocked = await mounted.bridge.rateWork("work-1", 4);
+    assert.equal(rateBlocked.ok, false);
+    assert.equal(rateBlocked.error, "capability_disabled");
+
+    const clearBlocked = await mounted.bridge.clearWorkRating("work-1");
+    assert.equal(clearBlocked.ok, false);
+    assert.equal(clearBlocked.error, "capability_disabled");
+
+    const queryBlocked = await mounted.bridge.handleViewIntent({ kind: "submit_search" });
+    assert.equal(queryBlocked.ok, false);
+    assert.equal(queryBlocked.error, "capability_disabled");
+
+    const batchBlocked = await mounted.bridge.handleActivityIntent({
+      kind: "open_view_this_batch",
+      node_id: "nas-remote-1",
+      run_command_id: "job-d01",
+    });
+    assert.equal(batchBlocked.ok, false);
+    assert.equal(batchBlocked.error, "capability_disabled");
+
+    const directViewQuery = await uiApi.runtime.sendMessage({ type: "panel_view_query", query_text: "test" });
+    assert.equal(directViewQuery.ok, false);
+    assert.equal(directViewQuery.error.code, "unsupported");
+
+    const directRateCmd = await uiApi.runtime.sendMessage({
+      type: "panel_command",
+      command_id: "cmd-blocked-direct",
+      action_key: "work.rate",
+      target_entity_id: "work-1",
+      native_action: { kind: "set_work_rating", work_id: "work-1", rating100: 80 },
+    });
+    assert.equal(directRateCmd.ok, false);
+    assert.equal(directRateCmd.error.code, "unsupported");
+
+    for (const kind of ["get_job_results", "recheck_batch_visibility", "get_command_receipt"]) {
+      const rpcRes = await uiApi.runtime.sendMessage({
+        type: "bridge_rpc",
+        action: { kind, node_id: "nas-remote-1", command_id: "job-d01", run_command_id: "job-d01" },
+      });
+      assert.equal(rpcRes.result.type, "error");
+      assert.equal(rpcRes.result.code, "unsupported");
+    }
+
+    assert.deepEqual(
+      unsupportedSent,
+      [],
+      "ZERO unsupported Native Messaging frames may ever be sent to standard native port",
+    );
+
+    // (b) When host advertises capabilities via hello_ack/snapshot, full flows work end-to-end!
+    const extendedExecuted = [];
+    swStandard.initialPort.onMessage.emit({
+      version: 1,
+      type: "hello_ack",
+      capabilities: {
+        library_panel: true,
+        command_receipts: true,
+        job_results: true,
+      },
+    });
+    await flushMicrotasks();
+
+    assert.equal(sideRoot.querySelector('[data-testid="ext-library-capability-banner"]'), null);
+    assert.equal(sideRoot.querySelector('[data-rating-filter="unrated"]').disabled, false);
+    assert.equal(sideRoot.querySelector('[data-testid="progress-action-view-batch"]').disabled, false);
+    assert.equal(sideRoot.querySelector('[data-testid="inspector-panel"] [data-star="4"]').disabled, false);
+
+    // Boot a dedicated full-capability SW proving get_job_results + recheck_batch_visibility + query_library_works execute end-to-end.
+    const capState = makeD01BridgeState({ extendedCapabilities: true });
+    delete capState.jobs[0].batch_summary; // Force RPC path for get_job_results!
+    const swFullCap = await bootServiceWorkerInstance(t, {
+      localStore: { nativeBrowserId: "01941234-5678-7abc-8def-0123456789f6" },
+      sessionStore: {},
+      onNativeFrame(frame, port) {
+        if (frame.type !== "bridge_request") return;
+        extendedExecuted.push(frame.action.kind);
+        if (frame.action.kind === "get_bridge_state") {
+          port.onMessage.emit({
+            version: 1,
+            type: "bridge_response",
+            request_id: frame.request_id,
+            result: { type: "bridge_state", state: structuredClone(capState) },
+          });
+        } else if (frame.action.kind === "query_library_works") {
+          port.onMessage.emit({
+            version: 1,
+            type: "bridge_response",
+            request_id: frame.request_id,
+            result: { type: "library_works", library: structuredClone(capState.library) },
+          });
+        } else if (frame.action.kind === "get_job_results") {
+          port.onMessage.emit({
+            version: 1,
+            type: "bridge_response",
+            request_id: frame.request_id,
+            result: {
+              type: "job_results",
+              batch_summary: {
+                run_command_id: "job-d01",
+                coverage: "complete",
+                status: "sync_lag",
+                processed_count: 2,
+                added_projected_files: 2,
+                imported_file_total: 2,
+                imported_work_total: 1,
+                imported_file_ids: ["f1", "f2"],
+                imported_work_ids: ["work-1"],
+                sync_lag_file_ids: ["f2"],
+              },
+            },
+          });
+        } else if (frame.action.kind === "recheck_batch_visibility") {
+          port.onMessage.emit({
+            version: 1,
+            type: "bridge_response",
+            request_id: frame.request_id,
+            result: {
+              type: "job_results",
+              batch_summary: {
+                run_command_id: "job-d01",
+                coverage: "complete",
+                status: "ready",
+                processed_count: 2,
+                added_projected_files: 2,
+                imported_file_total: 2,
+                imported_work_total: 1,
+                imported_file_ids: ["f1", "f2"],
+                imported_work_ids: ["work-1"],
+                sync_lag_file_ids: [],
+              },
+            },
+          });
+        }
+      },
+    });
+    const fullBridge = createExtensionPanelBridge({ api: swFullCap.createUiApi(), isSidePanel: true });
+    await fullBridge.resync({ reconnect: false });
+    await fullBridge.handleViewIntent({ kind: "enter_search" });
+    await fullBridge.handleViewIntent({ kind: "update_search_text", text: "Alpine" });
+    await fullBridge.handleViewIntent({ kind: "submit_search" });
+    await fullBridge.handleActivityIntent({
+      kind: "open_view_this_batch",
+      node_id: "nas-remote-1",
+      run_command_id: "job-d01",
+    });
+    assert.equal(fullBridge.stores.activity.getSnapshot().view_this_batch.status, "sync_lag");
+    await fullBridge.handleActivityIntent({ kind: "recheck_batch_local_visibility" });
+    assert.equal(fullBridge.stores.activity.getSnapshot().view_this_batch.status, "ready");
+    assert.ok(extendedExecuted.includes("query_library_works"));
+    assert.ok(extendedExecuted.includes("get_job_results"));
+    assert.ok(extendedExecuted.includes("recheck_batch_visibility"));
+    fullBridge.destroy();
+  } finally {
+    flushSync(() => {
+      mounted?.unmount();
+    });
+  }
+});
+
+// ===========================================================================
+// 11. Finding #4 (P1): SW Restart Automatic Port Reconnect + Handshake Adoption
+// ===========================================================================
+
+test("P1 #4: surviving panel at route_generation 4 automatically reconnects port and adopts restarted worker (new worker_incarnation_id, route_generation 2) via panel_handshake", async (t) => {
+  const localStore = { nativeBrowserId: "01941234-5678-7abc-8def-0123456789f7" };
+  const state1 = makeD01BridgeState({ extendedCapabilities: true });
+  const sw1 = await bootServiceWorkerInstance(t, {
+    localStore,
+    sessionStore: {},
+    onNativeFrame(frame, port) {
+      if (frame.type === "bridge_request" && frame.action?.kind === "get_bridge_state") {
+        port.onMessage.emit({
+          version: 1,
+          type: "bridge_response",
+          request_id: frame.request_id,
+          result: { type: "bridge_state", state: structuredClone(state1) },
+        });
+      }
+    },
+  });
+  sw1.initialPort.onMessage.emit({ version: 1, type: "bridge_state", state: structuredClone(state1) });
+
+  // Switchable Chrome UI proxy simulating a surviving SidePanel across SW #1 -> SW #2 restart!
+  let activeSw = sw1;
+  const uiMessageBus = createEventBus();
+  const proxyUiApi = {
+    storage: sw1.chromeMock.storage,
+    runtime: {
+      id: sw1.extId,
+      onMessage: uiMessageBus,
+      sendMessage(message) {
+        return activeSw.createUiApi().runtime.sendMessage(message);
+      },
+      connect(info) {
+        return activeSw.createUiApi().runtime.connect(info);
+      },
+    },
+  };
+
+  const bridge = createExtensionPanelBridge({
+    api: proxyUiApi,
+    isSidePanel: true,
+    reconnectBaseDelayMs: 20,
+    reconnectMaxDelayMs: 80,
+    maxReconnectAttempts: 5,
+  });
+
+  try {
+    await flushMicrotasks();
+    // Trigger one native disconnect + reconnect on SW #1 so panel advances to route_generation === 4!
+    // (Initial open = gen 2; disconnect = gen 3; reconnect open = gen 4.)
+    sw1.initialPort.onDisconnect.emit();
+    await flushMicrotasks();
+    const reconnectedPort = await sw1.triggerReconnectAlarm();
+    const gen4State = makeD01BridgeState({ extendedCapabilities: true });
+    gen4State.jobs[0].progress.sequence = 7;
+    reconnectedPort.onMessage.emit({ version: 1, type: "bridge_state", state: gen4State });
+    await flushMicrotasks();
+
+    const syncBeforeRestart = bridge.getSyncState();
+    assert.ok(syncBeforeRestart.worker_incarnation_id, "SW #1 incarnation id recorded");
+    assert.equal(syncBeforeRestart.route_generation, 4, "Surviving panel is at route_generation 4");
+    assert.equal(bridge.stores.connection.getSnapshot().phase, "connected");
+
+    // Verify a non-handshake frame carrying a DIFFERENT worker_incarnation_id CANNOT reset the baseline!
+    const rejectedStray = await bridge.applyFullSnapshot({
+      type: "panel_snapshot",
+      worker_incarnation_id: "fake-unhandshaked-incarnation",
+      route_generation: 2,
+      revision: 1,
+      connected: true,
+      state: makeD01BridgeState(),
+    });
+    assert.equal(rejectedStray, false, "Non-handshake frame from different incarnation MUST be dropped");
+    assert.equal(bridge.getSyncState().worker_incarnation_id, syncBeforeRestart.worker_incarnation_id);
+    assert.equal(bridge.getSyncState().route_generation, 4);
+
+    // Boot fresh Service Worker #2 (new worker_incarnation_id, starting at route_generation = 2)!
+    const state2 = makeD01BridgeState({ extendedCapabilities: true });
+    state2.jobs[0].title = "Recovered from restarted SW #2";
+    state2.jobs[0].progress.sequence = 2;
+    state2.jobs[0].progress.eta_seconds = 14;
+    const sw2 = await bootServiceWorkerInstance(t, {
+      localStore,
+      sessionStore: {},
+      onNativeFrame(frame, port) {
+        if (frame.type === "bridge_request" && frame.action?.kind === "get_bridge_state") {
+          port.onMessage.emit({
+            version: 1,
+            type: "bridge_response",
+            request_id: frame.request_id,
+            result: { type: "bridge_state", state: structuredClone(state2) },
+          });
+        }
+      },
+    });
+    sw2.initialPort.onMessage.emit({ version: 1, type: "bridge_state", state: structuredClone(state2) });
+
+    // Switch Chrome routing to SW #2 and simulate SW #1 termination disconnecting the old port!
+    activeSw = sw2;
+    sw1.disconnectAllUiPorts();
+    await flushMicrotasks();
+
+    // Immediately marked stale on port disconnect; then automatic bounded reconnect fires!
+    assert.equal(bridge.stores.connection.getSnapshot().phase, "offline");
+    await new Promise((r) => setTimeout(r, 80));
+
+    const syncAfterRestart = bridge.getSyncState();
+    assert.notEqual(
+      syncAfterRestart.worker_incarnation_id,
+      syncBeforeRestart.worker_incarnation_id,
+      "Panel MUST adopt new worker_incarnation_id from panel_handshake",
+    );
+    assert.equal(syncAfterRestart.route_generation, 2, "Panel cleanly adopts lower route_generation 2 of restarted SW");
+    assert.equal(syncAfterRestart.port_connected, true, "Port automatically reconnected");
+    assert.equal(bridge.stores.connection.getSnapshot().phase, "connected");
+    assert.equal(bridge.stores.activity.getSnapshot().jobs[0].name, "Recovered from restarted SW #2");
+    assert.equal(bridge.stores.activity.getSnapshot().jobs[0].progress.observation_stale, false);
+    assert.equal(bridge.stores.activity.getSnapshot().jobs[0].progress.eta_seconds, 14);
+  } finally {
+    bridge.destroy();
+  }
+});
+
+// ===========================================================================
+// 12. Finding #5 (P1): Strict Revision/Generation & Per-Job Watermark Guards
+// ===========================================================================
+
+test("P1 #5: drops stale revision/route_generation frames and preserves monotonic per-job sequence (seq 9 never regresses to seq 8)", async () => {
+  const bridge = createExtensionPanelBridge({ api: {}, isSidePanel: false });
+  const incId = "inc-monotonic-1";
+  const makeJobState = (seq, bytesDone, percent, obsGen = 1) => {
+    const st = makeD01BridgeState({ extendedCapabilities: true });
+    st.jobs[0].bytes_done = bytesDone;
+    st.jobs[0].percent = percent;
+    st.jobs[0].progress.sequence = seq;
+    st.jobs[0].progress.observation_generation = obsGen;
+    st.jobs[0].progress.display_percent = percent;
+    st.jobs[0].progress.exact_percent = percent;
+    return st;
+  };
+
+  try {
+    // Initial explicit handshake establishes incarnation + generation 2 + revision 5 at seq 9.
+    const adopted = await bridge.applyFullSnapshot({
+      type: "panel_handshake",
+      worker_incarnation_id: incId,
+      route_generation: 2,
+      revision: 5,
+      connected: true,
+      state: makeJobState(9, 900, 90),
+    });
+    assert.equal(adopted, true);
+    assert.equal(bridge.stores.activity.getSnapshot().jobs[0].progress.watermark.sequence, 9);
+    assert.equal(bridge.stores.activity.getSnapshot().jobs[0].progress.completed, 900);
+
+    // 1) Stale revision <= lastAppliedRevision (rev 5 or rev 4) MUST be dropped!
+    const droppedSameRev = await bridge.applyFullSnapshot({
+      type: "panel_snapshot",
+      worker_incarnation_id: incId,
+      route_generation: 2,
+      revision: 5,
+      connected: true,
+      state: makeJobState(8, 800, 80),
+    });
+    assert.equal(droppedSameRev, false);
+
+    const droppedOldRev = await bridge.applyFullSnapshot({
+      type: "panel_full_snapshot",
+      worker_incarnation_id: incId,
+      route_generation: 2,
+      revision: 4,
+      connected: true,
+      state: makeJobState(8, 800, 80),
+    });
+    assert.equal(droppedOldRev, false);
+
+    // 2) Stale lower route_generation within same incarnation MUST be dropped!
+    const droppedOldGen = await bridge.applyFullSnapshot({
+      type: "panel_snapshot",
+      worker_incarnation_id: incId,
+      route_generation: 1,
+      revision: 99,
+      connected: true,
+      state: makeJobState(8, 800, 80),
+    });
+    assert.equal(droppedOldGen, false);
+
+    // 3) Same-generation HIGHER revision broadcast carrying older per-job sequence 8
+    //    MUST preserve sequence 9 (authoritativeReset is NEVER true on incremental broadcasts)!
+    const acceptedNewRev = await bridge.applyFullSnapshot({
+      type: "panel_full_snapshot",
+      worker_incarnation_id: incId,
+      route_generation: 2,
+      revision: 6,
+      connected: true,
+      state: makeJobState(8, 800, 80),
+    });
+    assert.equal(acceptedNewRev, true);
+    assert.equal(
+      bridge.stores.activity.getSnapshot().jobs[0].progress.watermark.sequence,
+      9,
+      "Sequence 9 MUST NEVER regress to sequence 8 on incremental broadcast",
+    );
+    assert.equal(bridge.stores.activity.getSnapshot().jobs[0].progress.completed, 900);
+
+    // 4) Even a same-incarnation panel_handshake with higher revision and older seq 8 MUST NOT regress seq 9!
+    await bridge.applyFullSnapshot({
+      type: "panel_handshake",
+      worker_incarnation_id: incId,
+      route_generation: 2,
+      revision: 7,
+      connected: true,
+      state: makeJobState(8, 800, 80),
+    });
+    assert.equal(bridge.stores.activity.getSnapshot().jobs[0].progress.watermark.sequence, 9);
+
+    // 5) Newer sequence 10 advances normally!
+    await bridge.applyFullSnapshot({
+      type: "panel_snapshot",
+      worker_incarnation_id: incId,
+      route_generation: 2,
+      revision: 8,
+      connected: true,
+      state: makeJobState(10, 950, 95),
+    });
+    assert.equal(bridge.stores.activity.getSnapshot().jobs[0].progress.watermark.sequence, 10);
+    assert.equal(bridge.stores.activity.getSnapshot().jobs[0].progress.completed, 950);
+  } finally {
+    bridge.destroy();
+  }
+});
+
+// ===========================================================================
+// 13. Finding #6 (P1): Completed Captures Never Revert to Queued/Pending
+// ===========================================================================
+
+test("P1 #6: completed capture job stays succeeded when omitted from subsequent 32-job native window while capture admission still lists it", async () => {
+  const bridge = createExtensionPanelBridge({ api: {}, isSidePanel: false });
+  const incId = "inc-terminal-cache-1";
+  const captureBatches = [
+    {
+      id: "batch-1",
+      target_node_id: "nas-remote-1",
+      clicked_at_ms: 1_700_000_000_000,
+      entries: [
+        {
+          request_id: "req-cap-1",
+          commands: [
+            { command_id: "cap-completed-1", admission: "admitted", ordinals: [1] },
+            { command_id: "cap-still-queued-2", admission: "admitted", ordinals: [2] },
+          ],
+        },
+      ],
+    },
+  ];
+
+  try {
+    // Snapshot 1: observe cap-completed-1 as terminal `completed` (-> `succeeded`).
+    await bridge.applyFullSnapshot({
+      type: "panel_handshake",
+      worker_incarnation_id: incId,
+      route_generation: 2,
+      revision: 1,
+      connected: true,
+      capture_batches: captureBatches,
+      state: {
+        host_connected: true,
+        workspace_id: "ws-main",
+        nodes: [{ node_id: "nas-remote-1", kind: "remote", online: true }],
+        jobs: [
+          {
+            command_id: "cap-completed-1",
+            node_id: "nas-remote-1",
+            workspace_id: "ws-main",
+            namespace: "import",
+            provider: "trove.browser",
+            title: "Completed Browser Capture",
+            state: "completed",
+            phase: "done",
+            percent: 100,
+            bytes_done: 1024,
+            bytes_total: 1024,
+            progress: { attempt: 1, sequence: 5, display_percent: 100 },
+          },
+        ],
+      },
+    });
+
+    const job1AfterSnap1 = bridge.stores.activity.getSnapshot().jobs.find((j) => j.run_command_id === "cap-completed-1");
+    assert.equal(job1AfterSnap1.progress.state, "succeeded");
+
+    // Snapshot 2: 32 newer jobs fill the bounded native window, omitting cap-completed-1,
+    // while capture_batches STILL lists cap-completed-1 as admitted!
+    const thirtyTwoNewerJobs = Array.from({ length: 32 }, (_, i) => ({
+      command_id: `newer-job-${i + 1}`,
+      node_id: "nas-remote-1",
+      workspace_id: "ws-main",
+      namespace: "import",
+      provider: "trove.browser",
+      title: `Newer Job ${i + 1}`,
+      state: "running",
+      phase: "transfer",
+      percent: 10,
+      bytes_done: 100,
+      bytes_total: 1000,
+      progress: { attempt: 1, sequence: 1 },
+    }));
+
+    await bridge.applyFullSnapshot({
+      type: "panel_snapshot",
+      worker_incarnation_id: incId,
+      route_generation: 2,
+      revision: 2,
+      connected: true,
+      capture_batches: captureBatches,
+      state: {
+        host_connected: true,
+        workspace_id: "ws-main",
+        nodes: [{ node_id: "nas-remote-1", kind: "remote", online: true }],
+        jobs: thirtyTwoNewerJobs,
+      },
+    });
+
+    const jobsAfterRollOff = bridge.stores.activity.getSnapshot().jobs;
+    const cap1 = jobsAfterRollOff.find((j) => j.run_command_id === "cap-completed-1");
+    const cap2 = jobsAfterRollOff.find((j) => j.run_command_id === "cap-still-queued-2");
+    assert.ok(cap1, "Completed capture remains visible");
+    assert.equal(cap1.progress.state, "succeeded", "Completed capture MUST stay succeeded and NEVER revert to pending");
+    assert.equal(cap1.progress.waiting_reason, "none");
+    assert.equal(cap2.progress.state, "pending", "Never-completed capture still synthesizes pending");
+
+    // Even after a restarted worker handshake (authoritativeReset: true), terminal cache MUST prevent regression!
+    await bridge.applyFullSnapshot({
+      type: "panel_handshake",
+      worker_incarnation_id: "inc-terminal-cache-2",
+      route_generation: 2,
+      revision: 1,
+      connected: true,
+      capture_batches: captureBatches,
+      state: {
+        host_connected: true,
+        workspace_id: "ws-main",
+        nodes: [{ node_id: "nas-remote-1", kind: "remote", online: true }],
+        jobs: thirtyTwoNewerJobs,
+      },
+    });
+    const cap1AfterRestart = bridge.stores.activity.getSnapshot().jobs.find((j) => j.run_command_id === "cap-completed-1");
+    assert.equal(cap1AfterRestart.progress.state, "succeeded", "Terminal cache survives handshake and never reverts to pending");
+  } finally {
+    bridge.destroy();
+  }
+});
+
+// ===========================================================================
+// 14. Finding #7 (P1): Unconfirmed Cancel Never Falsely Reconciled as Succeeded
+// ===========================================================================
+
+test("P1 #7: unconfirmed cancel is NOT marked Succeeded when job reaches completed/failed/unattributed-cancelled without explicit cancel receipt", async (t) => {
+  const localStore = { nativeBrowserId: "01941234-5678-7abc-8def-0123456789f8" };
+  const initialJobsState = {
+    host_connected: true,
+    workspace_id: "ws-cancel",
+    connection: {
+      node_id: "node-a",
+      workspace_id: "ws-cancel",
+      phase: "connected",
+      capabilities: {
+        local_library: true,
+        local_management: true,
+        remote_media: true,
+        remote_management: true,
+        search_ready: false,
+        command_receipts: true,
+      },
+    },
+    nodes: [{ node_id: "node-a", label: "Node A", kind: "local", online: true, has_scheduler: false, route_modes: ["direct"], plugins: [], ready_accounts: [] }],
+    preferences: { capture_target_node_id: "node-a" },
+    jobs: [
+      { command_id: "job-will-complete", node_id: "node-a", workspace_id: "ws-cancel", namespace: "import", title: "Completes on own", state: "running", phase: "transfer", can_cancel: true },
+      { command_id: "job-will-fail", node_id: "node-a", workspace_id: "ws-cancel", namespace: "import", title: "Fails on own", state: "running", phase: "transfer", can_cancel: true },
+      { command_id: "job-unattributed-cancel", node_id: "node-a", workspace_id: "ws-cancel", namespace: "import", title: "Cancelled without attribution", state: "running", phase: "transfer", can_cancel: true },
+      { command_id: "job-attributed-cancel", node_id: "node-a", workspace_id: "ws-cancel", namespace: "import", title: "Cancelled by this command", state: "running", phase: "transfer", can_cancel: true },
+      { command_id: "job-receipt-cancel", node_id: "node-a", workspace_id: "ws-cancel", namespace: "import", title: "Confirmed via control receipt", state: "running", phase: "transfer", can_cancel: true },
+    ],
+  };
+
+  // Phase 1: submit 5 cancels, drop native connection before ANY reply!
+  const sw1 = await bootServiceWorkerInstance(t, {
+    localStore,
+    sessionStore: {},
+    onNativeFrame(frame, port) {
+      if (frame.type === "bridge_request" && frame.action?.kind === "get_bridge_state") {
+        port.onMessage.emit({
+          version: 1,
+          type: "bridge_response",
+          request_id: frame.request_id,
+          result: { type: "bridge_state", state: structuredClone(initialJobsState) },
+        });
+      }
+      // Deliberately drop all `job_action` replies to simulate mid-cancel disconnect!
+    },
+  });
+  sw1.initialPort.onMessage.emit({ version: 1, type: "bridge_state", state: structuredClone(initialJobsState) });
+
+  const bridge1 = createExtensionPanelBridge({ api: sw1.createUiApi(), isSidePanel: false });
+  await bridge1.resync({ reconnect: false });
+
+  const p1 = bridge1.controlJob("cancel", { node_id: "node-a", workspace_id: "ws-cancel", namespace: "import", run_command_id: "job-will-complete" }, { commandId: "cancel-cmd-complete" });
+  const p2 = bridge1.controlJob("cancel", { node_id: "node-a", workspace_id: "ws-cancel", namespace: "import", run_command_id: "job-will-fail" }, { commandId: "cancel-cmd-fail" });
+  const p3 = bridge1.controlJob("cancel", { node_id: "node-a", workspace_id: "ws-cancel", namespace: "import", run_command_id: "job-unattributed-cancel" }, { commandId: "cancel-cmd-unattributed" });
+  const p4 = bridge1.controlJob("cancel", { node_id: "node-a", workspace_id: "ws-cancel", namespace: "import", run_command_id: "job-attributed-cancel" }, { commandId: "cancel-cmd-attributed" });
+  const p5 = bridge1.controlJob("cancel", { node_id: "node-a", workspace_id: "ws-cancel", namespace: "import", run_command_id: "job-receipt-cancel" }, { commandId: "cancel-cmd-receipt" });
+  await flushMicrotasks();
+
+  sw1.initialPort.onDisconnect.emit();
+  await Promise.all([p1, p2, p3, p4, p5]);
+  bridge1.destroy();
+
+  // Phase 2: restart/reconnect and observe terminal job outcomes!
+  const postReconnectJobs = {
+    "job-will-complete": { command_id: "job-will-complete", node_id: "node-a", workspace_id: "ws-cancel", namespace: "import", title: "Completes on own", state: "completed", phase: "done" },
+    "job-will-fail": { command_id: "job-will-fail", node_id: "node-a", workspace_id: "ws-cancel", namespace: "import", title: "Fails on own", state: "failed", phase: "failed", error_id: "err-io-9" },
+    "job-unattributed-cancel": { command_id: "job-unattributed-cancel", node_id: "node-a", workspace_id: "ws-cancel", namespace: "import", title: "Cancelled without attribution", state: "cancelled", phase: "cancelled" },
+    "job-attributed-cancel": { command_id: "job-attributed-cancel", node_id: "node-a", workspace_id: "ws-cancel", namespace: "import", title: "Cancelled by this command", state: "cancelled", phase: "cancelled", cancelled_by_command_id: "cancel-cmd-attributed" },
+    "job-receipt-cancel": { command_id: "job-receipt-cancel", node_id: "node-a", workspace_id: "ws-cancel", namespace: "import", title: "Confirmed via control receipt", state: "cancelled", phase: "cancelled" },
+  };
+  const reconnectState = {
+    ...structuredClone(initialJobsState),
+    jobs: Object.values(postReconnectJobs),
+  };
+
+  const sw2 = await bootServiceWorkerInstance(t, {
+    localStore,
+    sessionStore: {},
+    onNativeFrame(frame, port) {
+      if (frame.type !== "bridge_request") return;
+      if (frame.action?.kind === "get_bridge_state") {
+        port.onMessage.emit({
+          version: 1,
+          type: "bridge_response",
+          request_id: frame.request_id,
+          result: { type: "bridge_state", state: structuredClone(reconnectState) },
+        });
+      } else if (frame.action?.kind === "get_job") {
+        const job = postReconnectJobs[frame.action.command_id];
+        port.onMessage.emit({
+          version: 1,
+          type: "bridge_response",
+          request_id: frame.request_id,
+          result: { type: "job_updated", job: structuredClone(job) },
+        });
+      } else if (frame.action?.kind === "get_command_receipt") {
+        if (frame.action.command_id === "cancel-cmd-receipt") {
+          port.onMessage.emit({
+            version: 1,
+            type: "bridge_response",
+            request_id: frame.request_id,
+            result: {
+              type: "command_receipt",
+              command_id: "cancel-cmd-receipt",
+              status: "succeeded",
+              receipt: { command_id: "cancel-cmd-receipt", detail: { state: "cancelled" } },
+            },
+          });
+        } else {
+          port.onMessage.emit({
+            version: 1,
+            type: "bridge_response",
+            request_id: frame.request_id,
+            result: { type: "error", code: "not_found" },
+          });
+        }
+      }
+    },
+  });
+
+  const bridge2 = createExtensionPanelBridge({ api: sw2.createUiApi(), isSidePanel: false });
+  await bridge2.resync({ reconnect: false });
+  await flushMicrotasks();
+
+  const actions = bridge2.stores.actions.getSnapshot();
+  // 1) Completed job without cancel receipt -> cancel MUST NOT be marked Succeeded!
+  assert.equal(actions.commands["cancel-cmd-complete"].status.status, "unknown_awaiting_reconcile");
+  assert.equal(actions.commands["cancel-cmd-complete"].status.reason, "superseded_by_terminal_job");
+  assert.equal(actions.commands["cancel-cmd-complete"].status.observed_job_state, "completed");
+
+  // 2) Failed job without cancel receipt -> cancel MUST NOT be marked Succeeded!
+  assert.equal(actions.commands["cancel-cmd-fail"].status.status, "unknown_awaiting_reconcile");
+  assert.equal(actions.commands["cancel-cmd-fail"].status.reason, "superseded_by_terminal_job");
+  assert.equal(actions.commands["cancel-cmd-fail"].status.observed_job_state, "failed");
+
+  // 3) Cancelled job WITHOUT cancelled_by_command_id or control receipt -> MUST NOT be falsely Succeeded!
+  assert.equal(actions.commands["cancel-cmd-unattributed"].status.status, "unknown_awaiting_reconcile");
+  assert.equal(actions.commands["cancel-cmd-unattributed"].status.reason, "cancel_receipt_unconfirmed");
+
+  // 4) Explicitly attributed cancelled_by_command_id AND explicit control receipt -> reconciled Succeeded!
+  assert.equal(actions.commands["cancel-cmd-attributed"].status.status, "succeeded");
+  assert.equal(actions.commands["cancel-cmd-receipt"].status.status, "succeeded");
+
+  // Unconfirmed cancels stay durably in chrome.storage.local; confirmed ones are cleared!
+  assert.deepEqual(
+    localStore[PENDING_UI_RECEIPTS_STORAGE_KEY].map((r) => r.command_id).sort(),
+    ["cancel-cmd-complete", "cancel-cmd-fail", "cancel-cmd-unattributed"],
+  );
+
+  // Independently observed job states are STILL accurately displayed in ActivitySnapshot!
+  const jobsById = Object.fromEntries(
+    bridge2.stores.activity.getSnapshot().jobs.map((j) => [j.run_command_id, j]),
+  );
+  assert.equal(jobsById["job-will-complete"].progress.state, "succeeded");
+  assert.equal(jobsById["job-will-fail"].progress.state, "failed");
+  assert.equal(jobsById["job-attributed-cancel"].progress.state, "cancelled");
   bridge2.destroy();
 });

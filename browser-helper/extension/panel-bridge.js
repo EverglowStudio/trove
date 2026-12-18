@@ -6,6 +6,50 @@ import { uuidv7 } from "./uuidv7.js";
 export const PANEL_SYNC_PORT_NAME = "trove-panel-sync";
 export const PENDING_UI_RECEIPTS_STORAGE_KEY = "trovePendingUiReceiptsV1";
 export const MAX_PENDING_UI_RECEIPTS = 64;
+export const MAX_TERMINAL_JOB_CACHE = 256;
+
+export const NATIVE_ACTION_REQUIRED_CAPABILITY = Object.freeze({
+  query_library_works: "library_panel",
+  set_work_rating: "library_panel",
+  clear_work_rating: "library_panel",
+  get_command_receipt: "command_receipts",
+  get_job_results: "job_results",
+  recheck_batch_visibility: "job_results",
+});
+
+export function formatJobTargetKey(nodeId, runCommandId) {
+  return `${String(nodeId ?? "")}::${String(runCommandId ?? "")}`;
+}
+
+export function formatJobIdentityKey({
+  node_id = "local",
+  workspace_id = "default",
+  namespace = "import",
+  run_command_id = "",
+} = {}) {
+  return `${String(node_id || "local")}::${String(workspace_id || "default")}::${String(namespace || "import")}::${String(run_command_id ?? "")}`;
+}
+
+export function resolveNativeRpcCapabilities(state, helloCapabilities = null) {
+  const sources = [
+    state?.connection?.capabilities,
+    state?.capabilities,
+    helloCapabilities,
+  ];
+  const resolveFlag = (flag) => {
+    for (const src of sources) {
+      if (src && typeof src === "object" && Object.hasOwn(src, flag) && typeof src[flag] === "boolean") {
+        return src[flag] === true;
+      }
+    }
+    return false;
+  };
+  return Object.freeze({
+    library_panel: resolveFlag("library_panel"),
+    command_receipts: resolveFlag("command_receipts"),
+    job_results: resolveFlag("job_results"),
+  });
+}
 
 const TERMINAL_JOB_STATES = new Set(["completed", "succeeded", "failed", "cancelled"]);
 const ACTIVE_JOB_STATES = new Set(["pending", "running", "draining"]);
@@ -353,23 +397,45 @@ export function projectBridgeJobToJobRowState(
   const watermark = Object.freeze({
     attempt: Number.isSafeInteger(rawWm.attempt)
       ? rawWm.attempt
-      : (Number.isSafeInteger(rawProgress.attempt) ? rawProgress.attempt : 1),
-    generation: Number.isSafeInteger(rawWm.generation) ? rawWm.generation : 1,
+      : (Number.isSafeInteger(rawProgress.attempt)
+        ? rawProgress.attempt
+        : (Number.isSafeInteger(rawJob.attempt) ? rawJob.attempt : 1)),
+    generation: Number.isSafeInteger(rawWm.generation)
+      ? rawWm.generation
+      : (Number.isSafeInteger(rawProgress.observation_generation)
+        ? rawProgress.observation_generation
+        : (Number.isSafeInteger(rawProgress.generation)
+          ? rawProgress.generation
+          : (Number.isSafeInteger(rawJob.observation_generation) ? rawJob.observation_generation : 1))),
     sequence: Number.isSafeInteger(rawWm.sequence)
       ? rawWm.sequence
-      : (Number.isSafeInteger(rawProgress.sequence) ? rawProgress.sequence : 0),
+      : (Number.isSafeInteger(rawProgress.sequence)
+        ? rawProgress.sequence
+        : (Number.isSafeInteger(rawJob.sequence) ? rawJob.sequence : 0)),
     stage_instance: Number.isSafeInteger(rawWm.stage_instance) ? rawWm.stage_instance : 0,
     observation_id: typeof rawWm.observation_id === "string" ? rawWm.observation_id : "",
   });
 
   // D05 anti-regression guard: reject stale/out-of-order observations unless this is
-  // an authoritative full-snapshot resync or a disconnect transition.
+  // an authoritative initial/new-incarnation handshake or a disconnect transition.
   if (
     !authoritativeReset &&
     !disconnected &&
     previousRow &&
-    !previousRow.progress.observation_stale &&
     isOlderWatermark(watermark, previousRow.progress.watermark)
+  ) {
+    return previousRow;
+  }
+
+  // Never regress an already-observed terminal job back to a non-terminal state
+  // on the same attempt.
+  if (
+    !authoritativeReset &&
+    !disconnected &&
+    previousRow &&
+    isTerminalState(previousRow.progress.state) &&
+    !terminal &&
+    watermark.attempt <= previousRow.progress.watermark.attempt
   ) {
     return previousRow;
   }
@@ -679,6 +745,10 @@ export function projectBridgeStateToConnectionSnapshot(payload, previous = null)
   const rawCaps = rawConn?.capabilities && typeof rawConn.capabilities === "object"
     ? rawConn.capabilities
     : null;
+  const nativeRpcCaps = resolveNativeRpcCapabilities(
+    state,
+    payload?.native_capabilities ?? payload?.capabilities ?? null,
+  );
   const readOnly = Boolean(rawConn?.read_only || state.library?.read_only);
 
   const capabilities = Object.freeze({
@@ -695,8 +765,11 @@ export function projectBridgeStateToConnectionSnapshot(payload, previous = null)
       ? Boolean(rawCaps.remote_management) && connected && phase === "connected"
       : (connected && phase === "connected" && hasRemoteOnline),
     search_ready: rawCaps?.search_ready !== undefined
-      ? Boolean(rawCaps.search_ready) && connected && phase === "connected"
-      : (connected && phase === "connected"),
+      ? Boolean(rawCaps.search_ready) && nativeRpcCaps.library_panel && connected && phase === "connected"
+      : (nativeRpcCaps.library_panel && connected && phase === "connected"),
+    library_panel: nativeRpcCaps.library_panel && connected && phase === "connected",
+    command_receipts: nativeRpcCaps.command_receipts && connected && phase === "connected",
+    job_results: nativeRpcCaps.job_results && connected && phase === "connected",
   });
 
   const routeGeneration = Number.isSafeInteger(payload?.route_generation)
@@ -738,7 +811,26 @@ export function describeHostCapabilities(connection, { readOnly = false } = {}) 
     remote_media: false,
     remote_management: false,
     search_ready: false,
+    library_panel: false,
+    command_receipts: false,
+    job_results: false,
   };
+
+  let canQueryLibrary = true;
+  let libraryDisabledReason = null;
+  if (phase === "unauthorized") {
+    canQueryLibrary = false;
+    libraryDisabledReason = "Unauthorized — grant workspace access in Trove to browse library";
+  } else if (phase === "daemon_unavailable") {
+    canQueryLibrary = false;
+    libraryDisabledReason = "Trove local daemon is unavailable — start Trove to browse library";
+  } else if (phase !== "connected") {
+    canQueryLibrary = false;
+    libraryDisabledReason = "Disconnected from Trove native host — reconnect to browse library";
+  } else if (caps.library_panel !== true) {
+    canQueryLibrary = false;
+    libraryDisabledReason = "Library rating via Native Messaging requires a host version supporting library_panel";
+  }
 
   let canWriteRating = true;
   let writeDisabledReason = null;
@@ -751,6 +843,9 @@ export function describeHostCapabilities(connection, { readOnly = false } = {}) 
   } else if (phase !== "connected") {
     canWriteRating = false;
     writeDisabledReason = "Disconnected from Trove native host — reconnect to rate works";
+  } else if (caps.library_panel !== true) {
+    canWriteRating = false;
+    writeDisabledReason = "Library rating via Native Messaging requires a host version supporting library_panel";
   } else if (readOnly || !caps.local_library) {
     canWriteRating = false;
     writeDisabledReason = "Read-only connection — rating writes are disabled";
@@ -772,18 +867,75 @@ export function describeHostCapabilities(connection, { readOnly = false } = {}) 
     controlDisabledReason = "Host lacks management capability to control jobs";
   }
 
+  let canViewJobResults = true;
+  let jobResultsDisabledReason = null;
+  if (phase === "unauthorized") {
+    canViewJobResults = false;
+    jobResultsDisabledReason = "Unauthorized — workspace access is required to view batch results";
+  } else if (phase === "daemon_unavailable") {
+    canViewJobResults = false;
+    jobResultsDisabledReason = "Trove local daemon is unavailable — batch results unavailable";
+  } else if (phase !== "connected") {
+    canViewJobResults = false;
+    jobResultsDisabledReason = "Disconnected from Trove native host — batch results unavailable";
+  } else if (caps.job_results !== true) {
+    canViewJobResults = false;
+    jobResultsDisabledReason = "Batch results via Native Messaging requires a host version supporting job_results";
+  }
+
+  const canReconcileReceipts = phase === "connected" && caps.command_receipts === true;
+  const commandReceiptsDisabledReason = canReconcileReceipts
+    ? null
+    : (phase !== "connected"
+      ? "Disconnected from Trove native host — command receipt queries unavailable"
+      : "Command receipt queries via Native Messaging require a host version supporting command_receipts");
+
   return Object.freeze({
+    canQueryLibrary,
+    libraryDisabledReason,
     canWriteRating,
     writeDisabledReason,
     canControlJobs,
     controlDisabledReason,
+    canViewJobResults,
+    jobResultsDisabledReason,
+    canReconcileReceipts,
+    commandReceiptsDisabledReason,
   });
+}
+
+function recordTerminalJobInCache(cache, row) {
+  if (!cache || !row || !isTerminalState(row.progress?.state)) return;
+  const key = formatJobIdentityKey(row);
+  cache.delete(key);
+  cache.set(key, row);
+  while (cache.size > MAX_TERMINAL_JOB_CACHE) {
+    const oldest = cache.keys().next().value;
+    cache.delete(oldest);
+  }
+}
+
+function lookupTerminalJobInCache(cache, { node_id, workspace_id, namespace, run_command_id }) {
+  if (!cache || !run_command_id) return null;
+  const exactKey = formatJobIdentityKey({ node_id, workspace_id, namespace, run_command_id });
+  const exact = cache.get(exactKey);
+  if (exact) return exact;
+  for (const row of cache.values()) {
+    if (row.node_id === node_id && row.run_command_id === run_command_id) {
+      if (!workspace_id || row.workspace_id === workspace_id) return row;
+    }
+  }
+  return null;
 }
 
 /**
  * Project native bridge state & capture/relay receipts into `@trove/panels` `ActivitySnapshot`.
  */
-export function projectBridgeStateToActivitySnapshot(payload, previous = null, { authoritativeReset = false } = {}) {
+export function projectBridgeStateToActivitySnapshot(
+  payload,
+  previous = null,
+  { authoritativeReset = false, terminalJobCache = null } = {},
+) {
   const state = payload?.state && typeof payload.state === "object" ? payload.state : {};
   const primaryNode = resolvePrimaryNode(state);
   const disconnected = !Boolean(payload?.connected) || state.host_connected === false || Boolean(payload?.stale);
@@ -791,64 +943,119 @@ export function projectBridgeStateToActivitySnapshot(payload, previous = null, {
   const nodeId = String(primaryNode?.node_id ?? previous?.node_id ?? "local");
 
   const previousById = new Map();
+  const previousByNodeCmd = new Map();
   for (const row of previous?.jobs ?? []) {
-    previousById.set(`${row.node_id}/${row.run_command_id}`, row);
+    previousById.set(formatJobIdentityKey(row), row);
+    previousByNodeCmd.set(formatJobTargetKey(row.node_id, row.run_command_id), row);
+    if (terminalJobCache && isTerminalState(row.progress?.state)) {
+      recordTerminalJobInCache(terminalJobCache, row);
+    }
   }
 
   const projectedJobs = [];
   const seenKeys = new Set();
+  const seenNodeCmdKeys = new Set();
   const rawJobs = Array.isArray(state.jobs) ? state.jobs : [];
   for (const rawJob of rawJobs) {
     if (!rawJob || typeof rawJob !== "object") continue;
     const id = String(rawJob.run_command_id ?? rawJob.command_id ?? "");
     if (!id) continue;
-    const key = `${rawJob.node_id ?? nodeId}/${id}`;
-    if (seenKeys.has(key)) continue;
-    seenKeys.add(key);
-    projectedJobs.push(
-      projectBridgeJobToJobRowState(rawJob, {
-        disconnected,
-        workspaceId,
-        previousRow: previousById.get(key) ?? null,
-        authoritativeReset,
-      }),
-    );
+    const jobNodeId = String(rawJob.node_id ?? nodeId);
+    const jobWorkspaceId = typeof rawJob.workspace_id === "string" && rawJob.workspace_id
+      ? rawJob.workspace_id
+      : workspaceId;
+    const jobNamespace = typeof rawJob.namespace === "string" && rawJob.namespace
+      ? rawJob.namespace
+      : "import";
+    const fullKey = formatJobIdentityKey({
+      node_id: jobNodeId,
+      workspace_id: jobWorkspaceId,
+      namespace: jobNamespace,
+      run_command_id: id,
+    });
+    if (seenKeys.has(fullKey)) continue;
+    seenKeys.add(fullKey);
+    seenNodeCmdKeys.add(formatJobTargetKey(jobNodeId, id));
+    const projected = projectBridgeJobToJobRowState(rawJob, {
+      disconnected,
+      workspaceId: jobWorkspaceId,
+      previousRow: previousById.get(fullKey) ?? null,
+      authoritativeReset,
+    });
+    if (terminalJobCache && isTerminalState(projected.progress.state)) {
+      recordTerminalJobInCache(terminalJobCache, projected);
+    }
+    projectedJobs.push(projected);
   }
 
   // Surface active capture batch commands not yet present in `state.jobs` so user-submitted
-  // captures remain observable without inventing rates or ETAs.
+  // captures remain observable without inventing rates or ETAs. NEVER synthesize `pending`
+  // when a terminal receipt (`succeeded`/`failed`/`cancelled`) was already observed!
   const captureBatches = Array.isArray(payload?.capture_batches) ? payload.capture_batches : [];
   for (const batch of captureBatches) {
     for (const entry of batch?.entries ?? []) {
       for (const command of entry?.commands ?? []) {
         if (!command?.command_id) continue;
-        const key = `${batch.target_node_id ?? nodeId}/${command.command_id}`;
-        if (seenKeys.has(key)) continue;
-        seenKeys.add(key);
+        const targetNodeId = String(batch.target_node_id ?? nodeId);
+        const batchWorkspaceId = typeof batch.workspace_id === "string" && batch.workspace_id
+          ? batch.workspace_id
+          : workspaceId;
+        const batchNamespace = typeof batch.namespace === "string" && batch.namespace
+          ? batch.namespace
+          : "import";
+        const fullKey = formatJobIdentityKey({
+          node_id: targetNodeId,
+          workspace_id: batchWorkspaceId,
+          namespace: batchNamespace,
+          run_command_id: command.command_id,
+        });
+        const nodeCmdKey = formatJobTargetKey(targetNodeId, command.command_id);
+        if (seenKeys.has(fullKey) || seenNodeCmdKeys.has(nodeCmdKey)) continue;
+        seenKeys.add(fullKey);
+        seenNodeCmdKeys.add(nodeCmdKey);
+
+        const prevRow = previousById.get(fullKey) ?? previousByNodeCmd.get(nodeCmdKey) ?? null;
+        const cachedTerminal = lookupTerminalJobInCache(terminalJobCache, {
+          node_id: targetNodeId,
+          workspace_id: batchWorkspaceId,
+          namespace: batchNamespace,
+          run_command_id: command.command_id,
+        }) ?? (prevRow && isTerminalState(prevRow.progress?.state) ? prevRow : null);
+
+        if (cachedTerminal) {
+          recordTerminalJobInCache(terminalJobCache, cachedTerminal);
+          projectedJobs.push(cachedTerminal);
+          continue;
+        }
+
         const stateTag = command.admission === "rejected"
           ? "failed"
           : (command.cancellation === "cancelled" ? "cancelled" : "pending");
-        projectedJobs.push(
-          projectBridgeJobToJobRowState(
-            {
-              command_id: command.command_id,
-              node_id: batch.target_node_id ?? nodeId,
-              provider: "trove.browser",
-              title: `Browser import · #${(command.ordinals ?? []).join(",") || "1"}`,
-              state: stateTag,
-              phase: stateTag === "pending" ? "queued" : stateTag,
-              waiting_reason: disconnected ? "disconnected" : (stateTag === "pending" ? "queued" : "none"),
-              updated_at_ms: batch.clicked_at_ms ?? 0,
-              error_id: command.error_id ?? null,
-            },
-            {
-              disconnected,
-              workspaceId,
-              previousRow: previousById.get(key) ?? null,
-              authoritativeReset,
-            },
-          ),
+        const projected = projectBridgeJobToJobRowState(
+          {
+            command_id: command.command_id,
+            node_id: targetNodeId,
+            workspace_id: batchWorkspaceId,
+            namespace: batchNamespace,
+            provider: "trove.browser",
+            title: `Browser import · #${(command.ordinals ?? []).join(",") || "1"}`,
+            state: stateTag,
+            phase: stateTag === "pending" ? "queued" : stateTag,
+            waiting_reason: disconnected ? "disconnected" : (stateTag === "pending" ? "queued" : "none"),
+            updated_at_ms: batch.clicked_at_ms ?? 0,
+            error_id: command.error_id ?? null,
+          },
+          {
+            disconnected,
+            workspaceId: batchWorkspaceId,
+            previousRow: prevRow,
+            authoritativeReset,
+          },
         );
+        if (terminalJobCache && isTerminalState(projected.progress.state)) {
+          recordTerminalJobInCache(terminalJobCache, projected);
+        }
+        projectedJobs.push(projected);
       }
     }
   }
@@ -879,7 +1086,7 @@ export function projectBridgeStateToActivitySnapshot(payload, previous = null, {
       Object.fromEntries(
         projectedJobs
           .filter((j) => !isTerminalState(j.progress.state) && !j.progress.observation_stale)
-          .map((j) => [j.run_command_id, 1]),
+          .map((j) => [formatJobTargetKey(j.node_id, j.run_command_id), 1]),
       ),
     ),
     view_this_batch: viewThisBatch,
@@ -904,20 +1111,51 @@ export function sanitizePersistedReceipt(raw) {
     : "work_write";
   const rawStatus = raw.status && typeof raw.status === "object" ? raw.status : null;
   let status;
-  if (rawStatus?.status === "pending" || rawStatus?.status === "queued") {
+  if (rawStatus?.status === "prepared") {
+    status = Object.freeze({ status: "prepared" });
+  } else if (rawStatus?.status === "dispatched") {
+    status = Object.freeze({ status: "dispatched" });
+  } else if (rawStatus?.status === "pending" || rawStatus?.status === "queued") {
     status = Object.freeze({ status: rawStatus.status });
   } else if (rawStatus?.status === "unknown_awaiting_reconcile") {
     status = Object.freeze({
       status: "unknown_awaiting_reconcile",
       reason: typeof rawStatus.reason === "string" && rawStatus.reason ? rawStatus.reason : "awaiting_reconcile",
+      ...(typeof rawStatus.observed_job_state === "string" && rawStatus.observed_job_state
+        ? { observed_job_state: rawStatus.observed_job_state }
+        : {}),
     });
   } else {
     status = Object.freeze({ status: "unknown_awaiting_reconcile", reason: "restored_after_restart" });
   }
 
+  const nodeId = typeof raw.node_id === "string" && raw.node_id ? raw.node_id : null;
+  const workspaceId = typeof raw.workspace_id === "string" && raw.workspace_id ? raw.workspace_id : null;
+  const namespace = typeof raw.namespace === "string" && raw.namespace ? raw.namespace : null;
+  const isJobAction = category === "task_control" || raw.action_key.startsWith("job.");
+  const runCommandId = typeof raw.run_command_id === "string" && raw.run_command_id
+    ? raw.run_command_id
+    : (isJobAction ? raw.target_entity_id : null);
+  const targetKey = typeof raw.target_key === "string" && raw.target_key
+    ? raw.target_key
+    : (isJobAction && nodeId && runCommandId
+      ? formatJobTargetKey(nodeId, runCommandId)
+      : raw.target_entity_id);
+
   const rawFrozen = raw.frozen && typeof raw.frozen === "object" ? raw.frozen : {};
   const frozen = Object.freeze({
     target_entity_id: raw.target_entity_id,
+    target_key: targetKey,
+    ...(isJobAction && nodeId && runCommandId
+      ? {
+        job_identity: Object.freeze({
+          node_id: nodeId,
+          workspace_id: workspaceId ?? "default",
+          namespace: namespace ?? "import",
+          run_command_id: runCommandId,
+        }),
+      }
+      : {}),
     binding_id: typeof rawFrozen.binding_id === "string" ? rawFrozen.binding_id : null,
     expected_version: rawFrozen.expected_version != null
       ? normalizeVersionFrontier(rawFrozen.expected_version)
@@ -937,7 +1175,11 @@ export function sanitizePersistedReceipt(raw) {
     category,
     action_key: raw.action_key,
     target_entity_id: raw.target_entity_id,
-    node_id: typeof raw.node_id === "string" && raw.node_id ? raw.node_id : null,
+    target_key: targetKey,
+    node_id: nodeId,
+    workspace_id: workspaceId,
+    namespace,
+    run_command_id: runCommandId,
     frozen,
     idempotent_reconcilable: raw.idempotent_reconcilable !== false,
     status,
@@ -947,12 +1189,20 @@ export function sanitizePersistedReceipt(raw) {
   });
 }
 
+function makeJournalError(code, message, cause = null) {
+  const err = new Error(message);
+  err.code = code;
+  if (cause) err.cause = cause;
+  return err;
+}
+
 export class PendingReceiptJournal {
   #storage;
   #key;
   #records = new Map();
   #hydrated = false;
   #hydratePromise = null;
+  #writeQueue = Promise.resolve();
 
   constructor(storage, key = PENDING_UI_RECEIPTS_STORAGE_KEY) {
     this.#storage = storage ?? null;
@@ -979,97 +1229,191 @@ export class PendingReceiptJournal {
     return [...this.#records.values()];
   }
 
-  findActiveByTarget(targetEntityId) {
+  findActiveByTarget(targetKeyOrEntityId) {
+    if (!targetKeyOrEntityId) return null;
     for (const rec of this.#records.values()) {
-      if (rec.target_entity_id === targetEntityId) return rec;
+      const s = rec.status?.status;
+      // Only already-dispatched / awaiting-reconcile entries represent active sent work;
+      // cold-start unsent "prepared" entries were never sent to Native Messaging.
+      if (s !== "dispatched" && s !== "unknown_awaiting_reconcile" && s !== "pending" && s !== "queued") {
+        continue;
+      }
+      if (rec.target_key === targetKeyOrEntityId) return rec;
+      if (rec.category !== "task_control" && rec.target_entity_id === targetKeyOrEntityId) {
+        return rec;
+      }
     }
     return null;
+  }
+
+  #enqueue(fn) {
+    const run = this.#writeQueue.then(fn, fn);
+    this.#writeQueue = run.catch(() => {});
+    return run;
+  }
+
+  async #persistUnlocked() {
+    if (typeof this.#storage?.set !== "function") return;
+    const entries = [...this.#records.values()];
+    try {
+      await this.#storage.set({ [this.#key]: entries });
+    } catch (storageErr) {
+      throw makeJournalError(
+        "storage_write_failed",
+        storageErr?.message || "Failed to persist pending command journal to chrome.storage.local",
+        storageErr,
+      );
+    }
   }
 
   async hydrate() {
     if (this.#hydrated) return this.values();
     if (this.#hydratePromise) return this.#hydratePromise;
-    this.#hydratePromise = (async () => {
-      try {
-        if (typeof this.#storage?.get === "function") {
-          const stored = await this.#storage.get(this.#key);
-          const list = stored?.[this.#key];
-          if (Array.isArray(list)) {
-            for (const raw of list.slice(-MAX_PENDING_UI_RECEIPTS)) {
-              const sanitized = sanitizePersistedReceipt(raw);
-              if (sanitized && !this.#records.has(sanitized.command_id)) {
-                // Any entry that was mid-flight before Service Worker restart must
-                // transition to unknown_awaiting_reconcile until verified by command_id.
-                const restored = sanitized.status.status === "pending" || sanitized.status.status === "queued"
-                  ? Object.freeze({
-                    ...sanitized,
-                    status: Object.freeze({
-                      status: "unknown_awaiting_reconcile",
-                      reason: "service_worker_restarted",
-                    }),
-                  })
-                  : sanitized;
-                this.#records.set(restored.command_id, restored);
-              }
-            }
+    this.#hydratePromise = this.#enqueue(async () => {
+      if (this.#hydrated) return this.values();
+      if (typeof this.#storage?.get === "function") {
+        const stored = await this.#storage.get(this.#key);
+        const list = stored?.[this.#key];
+        if (Array.isArray(list)) {
+          // NEVER silently drop unresolved entries on hydrate.
+          for (const raw of list) {
+            const sanitized = sanitizePersistedReceipt(raw);
+            if (!sanitized || this.#records.has(sanitized.command_id)) continue;
+            // Distinguish "prepared" (never sent to Native Messaging) from
+            // "dispatched" (sent, awaiting receipt/reconciliation).
+            const s = sanitized.status.status;
+            const restored = s === "prepared"
+              ? sanitized
+              : (s === "dispatched" || s === "pending" || s === "queued")
+                ? Object.freeze({
+                  ...sanitized,
+                  status: Object.freeze({
+                    status: "unknown_awaiting_reconcile",
+                    reason: "service_worker_restarted",
+                  }),
+                })
+                : sanitized;
+            this.#records.set(restored.command_id, restored);
           }
         }
-      } catch {
-        /* Storage unavailable in minimal synthetic environments. */
-      } finally {
-        this.#hydrated = true;
-        this.#hydratePromise = null;
       }
+      this.#hydrated = true;
       return this.values();
-    })();
+    }).finally(() => {
+      this.#hydratePromise = null;
+    });
     return this.#hydratePromise;
   }
 
   async persist() {
-    if (typeof this.#storage?.set !== "function") return;
-    const trimmed = [...this.#records.values()].slice(-MAX_PENDING_UI_RECEIPTS);
-    try {
-      await this.#storage.set({ [this.#key]: trimmed });
-    } catch {
-      /* Best-effort persistence when storage quota/mock rejects. */
-    }
+    return this.#enqueue(() => this.#persistUnlocked());
   }
 
   async upsert(record, { flush = true } = {}) {
-    const sanitized = sanitizePersistedReceipt(record);
-    if (!sanitized) return null;
-    this.#records.set(sanitized.command_id, sanitized);
-    while (this.#records.size > MAX_PENDING_UI_RECEIPTS) {
-      const oldest = this.#records.keys().next().value;
-      this.#records.delete(oldest);
-    }
-    if (flush) await this.persist();
-    return sanitized;
+    return this.#enqueue(async () => {
+      const sanitized = sanitizePersistedReceipt(record);
+      if (!sanitized) {
+        throw makeJournalError("invalid_argument", "Invalid pending receipt record");
+      }
+      const existed = this.#records.has(sanitized.command_id);
+      const previous = existed ? this.#records.get(sanitized.command_id) : null;
+      // NEVER silently evict unresolved commands beyond MAX_PENDING_UI_RECEIPTS!
+      if (!existed && this.#records.size >= MAX_PENDING_UI_RECEIPTS) {
+        throw makeJournalError(
+          "journal_full",
+          `Pending command journal is full (${MAX_PENDING_UI_RECEIPTS} unresolved commands); reconcile pending commands before submitting more`,
+        );
+      }
+      this.#records.set(sanitized.command_id, sanitized);
+      if (flush) {
+        try {
+          await this.#persistUnlocked();
+        } catch (err) {
+          if (existed) {
+            this.#records.set(sanitized.command_id, previous);
+          } else {
+            this.#records.delete(sanitized.command_id);
+          }
+          throw err;
+        }
+      }
+      return sanitized;
+    });
+  }
+
+  async transitionStatus(commandId, allowedFromStatuses, nextStatus, { flush = true, updatedAtMs = Date.now() } = {}) {
+    return this.#enqueue(async () => {
+      const current = this.#records.get(commandId);
+      if (!current) return null;
+      if (Array.isArray(allowedFromStatuses) && !allowedFromStatuses.includes(current.status.status)) {
+        return current;
+      }
+      const updated = sanitizePersistedReceipt({
+        ...current,
+        status: nextStatus,
+        updated_at_ms: updatedAtMs,
+      });
+      if (!updated) return current;
+      this.#records.set(commandId, updated);
+      if (flush) {
+        try {
+          await this.#persistUnlocked();
+        } catch (err) {
+          this.#records.set(commandId, current);
+          throw err;
+        }
+      }
+      return updated;
+    });
   }
 
   async remove(commandId, { flush = true } = {}) {
-    const existed = this.#records.delete(commandId);
-    if (existed && flush) await this.persist();
-    return existed;
+    return this.#enqueue(async () => {
+      const previous = this.#records.get(commandId);
+      if (!previous) return false;
+      this.#records.delete(commandId);
+      if (flush) {
+        try {
+          await this.#persistUnlocked();
+        } catch (err) {
+          this.#records.set(commandId, previous);
+          throw err;
+        }
+      }
+      return true;
+    });
   }
 
-  async markAllInFlightUnknown(reason = "native_port_disconnected", atMs = Date.now()) {
-    let changed = false;
-    for (const [id, rec] of this.#records.entries()) {
-      if (rec.status.status === "pending" || rec.status.status === "queued") {
-        this.#records.set(
-          id,
-          Object.freeze({
-            ...rec,
-            status: Object.freeze({ status: "unknown_awaiting_reconcile", reason }),
-            updated_at_ms: atMs,
-          }),
-        );
-        changed = true;
+  async markAllInFlightUnknown(reason = "native_port_disconnected", atMs = Date.now(), extraDispatchedIds = null) {
+    return this.#enqueue(async () => {
+      const snapshotBefore = new Map(this.#records);
+      let changed = false;
+      for (const [id, rec] of this.#records.entries()) {
+        const s = rec.status.status;
+        const wasDispatched = s === "dispatched" || s === "pending" || s === "queued"
+          || (s === "prepared" && Boolean(extraDispatchedIds?.has(id)));
+        if (wasDispatched) {
+          this.#records.set(
+            id,
+            Object.freeze({
+              ...rec,
+              status: Object.freeze({ status: "unknown_awaiting_reconcile", reason }),
+              updated_at_ms: atMs,
+            }),
+          );
+          changed = true;
+        }
       }
-    }
-    if (changed) await this.persist();
-    return changed;
+      if (changed) {
+        try {
+          await this.#persistUnlocked();
+        } catch (err) {
+          this.#records = snapshotBefore;
+          throw err;
+        }
+      }
+      return changed;
+    });
   }
 }
 
@@ -1315,13 +1659,18 @@ function buildActionCenterSnapshot(pendingMap, settledMap, latestUndo) {
   }
   for (const [id, rec] of pendingMap.entries()) {
     commands[id] = rec;
+    const s = rec.status.status;
     if (
-      rec.status.status === "queued" ||
-      rec.status.status === "pending" ||
-      rec.status.status === "unknown_awaiting_reconcile"
+      s === "prepared" ||
+      s === "dispatched" ||
+      s === "queued" ||
+      s === "pending" ||
+      s === "unknown_awaiting_reconcile"
     ) {
       unresolvedCount += 1;
-      activeByEntity[rec.target_entity_id] = id;
+      if (s !== "prepared") {
+        activeByEntity[rec.target_key ?? rec.target_entity_id] = id;
+      }
     }
   }
 
@@ -1346,6 +1695,9 @@ function initialConnectionSnapshot() {
       remote_media: false,
       remote_management: false,
       search_ready: false,
+      library_panel: false,
+      command_receipts: false,
+      job_results: false,
     }),
     remote_confirmed_watermark: null,
     sync_commits: Object.freeze({}),
@@ -1382,7 +1734,7 @@ function initialViewSnapshot() {
     read_version: null,
     phase: Object.freeze({ phase: "idle" }),
     capabilities: Object.freeze({
-      can_search: true,
+      can_search: false,
       can_rate: false,
       can_edit_view: false,
       can_rerandomize: false,
@@ -1449,11 +1801,13 @@ function initialActionsSnapshot() {
  */
 export function createExtensionPanelBridge({
   api = globalThis.chrome,
-  storage = api?.storage?.local ?? null,
   isSidePanel = false,
   createCommandId = uuidv7,
   now = Date.now,
   onOpenLibraryTab = null,
+  reconnectBaseDelayMs = 150,
+  reconnectMaxDelayMs = 5000,
+  maxReconnectAttempts = 10,
 } = {}) {
   const connectionStore = createSnapshotStore(initialConnectionSnapshot());
   const activityStore = createSnapshotStore(initialActivitySnapshot());
@@ -1472,13 +1826,58 @@ export function createExtensionPanelBridge({
     }),
   );
 
-  const journal = new PendingReceiptJournal(storage);
+  // Popup & SidePanel NEVER write directly to chrome.storage.local — background.js
+  // is the sole authoritative writer of the pending command journal. This bridge
+  // maintains an in-memory mirror synchronized exclusively from background responses
+  // and snapshots.
+  const pendingMirror = new Map();
+  const inFlightLocalCommandIds = new Set();
+  const journal = Object.freeze({
+    get hydrated() {
+      return true;
+    },
+    get size() {
+      return pendingMirror.size;
+    },
+    has(commandId) {
+      return pendingMirror.has(commandId);
+    },
+    get(commandId) {
+      return pendingMirror.get(commandId) ?? null;
+    },
+    values() {
+      return [...pendingMirror.values()];
+    },
+    findActiveByTarget(targetKeyOrEntityId) {
+      if (!targetKeyOrEntityId) return null;
+      for (const rec of pendingMirror.values()) {
+        const s = rec.status?.status;
+        if (s !== "dispatched" && s !== "unknown_awaiting_reconcile" && s !== "pending" && s !== "queued") {
+          continue;
+        }
+        if (rec.target_key === targetKeyOrEntityId) return rec;
+        if (rec.category !== "task_control" && rec.target_entity_id === targetKeyOrEntityId) {
+          return rec;
+        }
+      }
+      return null;
+    },
+  });
+
   const settledReceipts = new Map();
+  const terminalJobCache = new Map();
   let latestUndo = null;
 
   let destroyed = false;
   let panelPort = null;
+  let reconnectTimer = null;
+  let reconnectAttempt = 0;
+
+  let currentIncarnationId = null;
+  const retiredIncarnations = new Set();
   let latestRouteGeneration = 0;
+  let lastAppliedRevision = -1;
+
   let lastRawPayload = null;
   let rawWorks = [];
   let searchReadiness = "ready";
@@ -1500,6 +1899,110 @@ export function createExtensionPanelBridge({
   });
   const chosenWorkByRow = new Map();
 
+  function clearReconnectTimer() {
+    if (reconnectTimer !== null) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+  }
+
+  function schedulePortReconnect() {
+    if (destroyed || panelPort || reconnectTimer !== null) return;
+    if (typeof api?.runtime?.connect !== "function") return;
+    if (reconnectAttempt >= maxReconnectAttempts) return;
+    const delay = Math.min(reconnectMaxDelayMs, Math.max(1, reconnectBaseDelayMs * (2 ** reconnectAttempt)));
+    reconnectAttempt += 1;
+    reconnectTimer = setTimeout(() => {
+      reconnectTimer = null;
+      if (!destroyed && !panelPort) {
+        connectSyncPort();
+      }
+    }, delay);
+  }
+
+  /**
+   * Validate `(worker_incarnation_id, route_generation, revision)` monotonically on
+   * EVERY incoming frame. Only an explicit `panel_handshake` (initial handshake or
+   * new non-retired `worker_incarnation_id`) may reset the generation/revision baseline
+   * and trigger `authoritativeReset: true`.
+   */
+  function acceptFrameOrder(frame, { isHandshake = false } = {}) {
+    const incId = typeof frame?.worker_incarnation_id === "string" && frame.worker_incarnation_id
+      ? frame.worker_incarnation_id
+      : null;
+    const routeGen = Number.isSafeInteger(frame?.route_generation) ? frame.route_generation : null;
+    const rev = Number.isSafeInteger(frame?.revision) ? frame.revision : null;
+
+    if (incId) {
+      if (retiredIncarnations.has(incId)) {
+        return { accepted: false, authoritativeReset: false };
+      }
+      if (currentIncarnationId !== null && incId !== currentIncarnationId) {
+        // Never reset generation/revision on non-handshake frames!
+        if (!isHandshake) {
+          return { accepted: false, authoritativeReset: false };
+        }
+        retiredIncarnations.add(currentIncarnationId);
+        while (retiredIncarnations.size > 32) {
+          const oldest = retiredIncarnations.values().next().value;
+          retiredIncarnations.delete(oldest);
+        }
+        currentIncarnationId = incId;
+        latestRouteGeneration = routeGen ?? 1;
+        lastAppliedRevision = rev ?? 0;
+        return { accepted: true, authoritativeReset: true };
+      }
+      if (currentIncarnationId === null) {
+        if (isHandshake) {
+          currentIncarnationId = incId;
+          latestRouteGeneration = routeGen ?? 1;
+          lastAppliedRevision = rev ?? 0;
+          return { accepted: true, authoritativeReset: true };
+        }
+        if (latestRouteGeneration > 0) {
+          return { accepted: false, authoritativeReset: false };
+        }
+        currentIncarnationId = incId;
+        latestRouteGeneration = routeGen ?? 1;
+        lastAppliedRevision = rev ?? 0;
+        return { accepted: true, authoritativeReset: false };
+      }
+
+      // Same worker incarnation: enforce monotonic (route_generation, revision).
+      if (routeGen !== null && routeGen < latestRouteGeneration) {
+        return { accepted: false, authoritativeReset: false };
+      }
+      const effectiveGen = routeGen ?? latestRouteGeneration;
+      if (effectiveGen === latestRouteGeneration && rev !== null && rev <= lastAppliedRevision) {
+        return { accepted: false, authoritativeReset: false };
+      }
+      if (effectiveGen > latestRouteGeneration) {
+        latestRouteGeneration = effectiveGen;
+        lastAppliedRevision = rev ?? 0;
+      } else if (rev !== null) {
+        lastAppliedRevision = rev;
+      }
+      return { accepted: true, authoritativeReset: false };
+    }
+
+    // Legacy / synthetic frames without worker_incarnation_id:
+    if (routeGen !== null && routeGen < latestRouteGeneration) {
+      return { accepted: false, authoritativeReset: false };
+    }
+    const effectiveGen = routeGen ?? latestRouteGeneration;
+    if (effectiveGen === latestRouteGeneration && rev !== null && rev <= lastAppliedRevision) {
+      return { accepted: false, authoritativeReset: false };
+    }
+    const isInitial = latestRouteGeneration === 0 && lastAppliedRevision < 0;
+    if (effectiveGen > latestRouteGeneration) {
+      latestRouteGeneration = effectiveGen;
+      lastAppliedRevision = rev ?? 0;
+    } else if (rev !== null) {
+      lastAppliedRevision = rev;
+    }
+    return { accepted: true, authoritativeReset: isHandshake && isInitial };
+  }
+
   function syncMeta() {
     const conn = connectionStore.getSnapshot();
     const capabilities = describeHostCapabilities(conn, { readOnly: libraryReadOnly });
@@ -1518,8 +2021,7 @@ export function createExtensionPanelBridge({
   }
 
   function syncActionsStore() {
-    const pendingMap = new Map(journal.values().map((rec) => [rec.command_id, rec]));
-    actionsStore.setSnapshot(buildActionCenterSnapshot(pendingMap, settledReceipts, latestUndo));
+    actionsStore.setSnapshot(buildActionCenterSnapshot(pendingMirror, settledReceipts, latestUndo));
   }
 
   function recomputeViewAndInspector() {
@@ -1568,7 +2070,7 @@ export function createExtensionPanelBridge({
       phase = Object.freeze({ phase: "ready" });
     }
 
-    const pendingActionIds = journal.values().map((rec) => rec.command_id);
+    const pendingActionIds = [...pendingMirror.keys()];
     viewRevision += 1;
 
     const title = batchFilterRunCommandId
@@ -1586,7 +2088,7 @@ export function createExtensionPanelBridge({
         read_version: null,
         phase,
         capabilities: Object.freeze({
-          can_search: conn.capabilities.search_ready || rawWorks.length > 0,
+          can_search: capabilities.canQueryLibrary && conn.capabilities.search_ready,
           can_rate: capabilities.canWriteRating,
           can_edit_view: false,
           can_rerandomize: false,
@@ -1669,7 +2171,7 @@ export function createExtensionPanelBridge({
   }
 
   function settleCommandRecord(commandId, statusObj, fallbackRecord = null) {
-    const existing = journal.get(commandId) ?? settledReceipts.get(commandId) ?? fallbackRecord;
+    const existing = pendingMirror.get(commandId) ?? settledReceipts.get(commandId) ?? fallbackRecord;
     if (!existing) return null;
     const settled = Object.freeze({
       ...existing,
@@ -1706,22 +2208,58 @@ export function createExtensionPanelBridge({
     return settled;
   }
 
+  function syncPendingMirrorFromPayload(payload, authoritative) {
+    if (Array.isArray(payload.settled_receipts)) {
+      for (const settled of payload.settled_receipts) {
+        if (!settled?.command_id || !settled?.status) continue;
+        pendingMirror.delete(settled.command_id);
+        settleCommandRecord(settled.command_id, settled.status, settled);
+      }
+    }
+    if (Array.isArray(payload.pending_receipts)) {
+      const serverPendingIds = new Set();
+      for (const pending of payload.pending_receipts) {
+        const sanitized = sanitizePersistedReceipt(pending);
+        if (!sanitized) continue;
+        serverPendingIds.add(sanitized.command_id);
+        pendingMirror.set(sanitized.command_id, sanitized);
+      }
+      if (authoritative || payload.pending_receipts_authoritative === true) {
+        for (const existingId of [...pendingMirror.keys()]) {
+          if (!serverPendingIds.has(existingId)) {
+            pendingMirror.delete(existingId);
+          }
+        }
+      }
+    }
+  }
+
   /**
    * Immediately mark active jobs stale (stopping ETA countdowns within <= 1s,
-   * synchronously here in < 1ms) and move in-flight UI commands to
-   * `unknown_awaiting_reconcile` upon native port or Service Worker disconnect.
+   * synchronously here in < 1ms) and mirror in-flight dispatched commands as
+   * `unknown_awaiting_reconcile` in memory (NEVER writing chrome.storage.local
+   * from the panel!).
    */
-  async function markDisconnected(reason = "native_port_disconnected", incomingRouteGeneration = null) {
+  async function markDisconnected(reason = "native_port_disconnected", incomingFrameOrGen = null) {
+    if (incomingFrameOrGen && typeof incomingFrameOrGen === "object") {
+      const order = acceptFrameOrder(incomingFrameOrGen, { isHandshake: false });
+      if (!order.accepted) return false;
+    } else if (Number.isSafeInteger(incomingFrameOrGen)) {
+      if (incomingFrameOrGen < latestRouteGeneration) return false;
+      latestRouteGeneration = incomingFrameOrGen;
+    }
+
     const atMs = now();
     const prevConn = connectionStore.getSnapshot();
-    if (Number.isSafeInteger(incomingRouteGeneration) && incomingRouteGeneration > latestRouteGeneration) {
-      latestRouteGeneration = incomingRouteGeneration;
-    }
     const effectiveGen = Math.max(latestRouteGeneration, prevConn.route_generation);
 
-    const staleBridgeState = markBridgeStateJobsStale(lastRawPayload?.state, "disconnected", atMs);
+    const baseState = incomingFrameOrGen && typeof incomingFrameOrGen === "object" && incomingFrameOrGen.state
+      ? incomingFrameOrGen.state
+      : lastRawPayload?.state;
+    const staleBridgeState = markBridgeStateJobsStale(baseState, "disconnected", atMs);
     lastRawPayload = {
       ...(lastRawPayload ?? {}),
+      ...(incomingFrameOrGen && typeof incomingFrameOrGen === "object" ? incomingFrameOrGen : {}),
       connected: false,
       connecting: false,
       stale: true,
@@ -1735,29 +2273,49 @@ export function createExtensionPanelBridge({
     const nextActivity = projectBridgeStateToActivitySnapshot(
       lastRawPayload,
       activityStore.getSnapshot(),
-      { authoritativeReset: false },
+      { authoritativeReset: false, terminalJobCache },
     );
     activityStore.setSnapshot(nextActivity);
 
-    await journal.markAllInFlightUnknown(reason, atMs);
+    if (incomingFrameOrGen && typeof incomingFrameOrGen === "object") {
+      syncPendingMirrorFromPayload(incomingFrameOrGen, false);
+    }
+    for (const [id, rec] of pendingMirror.entries()) {
+      const s = rec.status.status;
+      if (s === "dispatched" || s === "pending" || s === "queued") {
+        pendingMirror.set(
+          id,
+          Object.freeze({
+            ...rec,
+            status: Object.freeze({ status: "unknown_awaiting_reconcile", reason }),
+            updated_at_ms: atMs,
+          }),
+        );
+      }
+    }
+
     syncActionsStore();
     recomputeViewAndInspector();
+    return true;
   }
 
   /**
-   * Apply a full authoritative snapshot from `background.js` / Native Messaging,
-   * rejecting stale lower-`route_generation` frames and reconciling persisted receipts.
+   * Apply a snapshot from `background.js` / Native Messaging, validating
+   * `(worker_incarnation_id, route_generation, revision)` on every frame and
+   * reserving `authoritativeReset` exclusively for explicit `panel_handshake`
+   * on initial connect or a new `worker_incarnation_id`.
    */
-  async function applyFullSnapshot(payload, { authoritativeReset = true } = {}) {
-    if (!payload || typeof payload !== "object") return;
-    if (
-      Number.isSafeInteger(payload.route_generation) &&
-      payload.route_generation < latestRouteGeneration
-    ) {
-      return;
+  async function applyFullSnapshot(payload, { isHandshake = payload?.type === "panel_handshake" } = {}) {
+    if (!payload || typeof payload !== "object") return false;
+    const order = acceptFrameOrder(payload, { isHandshake: Boolean(isHandshake) });
+    if (!order.accepted) {
+      return false;
     }
-    if (Number.isSafeInteger(payload.route_generation)) {
-      latestRouteGeneration = payload.route_generation;
+
+    const { authoritativeReset } = order;
+    if (isHandshake) {
+      reconnectAttempt = 0;
+      clearReconnectTimer();
     }
 
     lastRawPayload = payload;
@@ -1782,41 +2340,17 @@ export function createExtensionPanelBridge({
     const nextActivity = projectBridgeStateToActivitySnapshot(
       payload,
       activityStore.getSnapshot(),
-      { authoritativeReset },
+      { authoritativeReset, terminalJobCache },
     );
     activityStore.setSnapshot(nextActivity);
 
-    // Sync pending & settled receipts from background authoritative state.
-    if (Array.isArray(payload.settled_receipts)) {
-      for (const settled of payload.settled_receipts) {
-        if (!settled?.command_id || !settled?.status) continue;
-        await journal.remove(settled.command_id, { flush: false });
-        settleCommandRecord(settled.command_id, settled.status, settled);
-      }
-    }
-    if (Array.isArray(payload.pending_receipts)) {
-      const serverPendingIds = new Set();
-      for (const pending of payload.pending_receipts) {
-        const sanitized = sanitizePersistedReceipt(pending);
-        if (!sanitized) continue;
-        serverPendingIds.add(sanitized.command_id);
-        await journal.upsert(sanitized, { flush: false });
-      }
-      if (authoritativeReset && payload.pending_receipts_authoritative === true) {
-        for (const existing of journal.values()) {
-          if (!serverPendingIds.has(existing.command_id)) {
-            await journal.remove(existing.command_id, { flush: false });
-          }
-        }
-      }
-      if (journal.size > 0 || (Array.isArray(payload.settled_receipts) && payload.settled_receipts.length > 0)) {
-        await journal.persist();
-      }
-    }
+    // Sync in-memory pending & settled receipts strictly from background authoritative state.
+    syncPendingMirrorFromPayload(payload, authoritativeReset);
 
     syncActionsStore();
     recomputeViewAndInspector();
     metaStore.updateSnapshot((prev) => Object.freeze({ ...prev, lastResyncAtMs: now() }));
+    return true;
   }
 
   async function sendRuntimeMessage(message) {
@@ -1833,18 +2367,16 @@ export function createExtensionPanelBridge({
    * persisted pending receipts by their original `command_id` (zero duplicate dispatch!).
    */
   async function resync({ reconnect = true } = {}) {
-    await journal.hydrate();
-    syncActionsStore();
-
-    const persistedBefore = journal.values();
+    if (!panelPort && !destroyed) {
+      connectSyncPort();
+    }
     const reply = await sendRuntimeMessage({
       type: "panel_resync",
       reconnect,
-      pending_command_ids: persistedBefore.map((r) => r.command_id),
     });
 
     if (reply && reply.ok === true) {
-      await applyFullSnapshot(reply, { authoritativeReset: true });
+      await applyFullSnapshot(reply, { isHandshake: reply.type === "panel_handshake" || currentIncarnationId === null });
       return reply;
     }
 
@@ -1853,6 +2385,7 @@ export function createExtensionPanelBridge({
     if (fallback && typeof fallback === "object") {
       await applyFullSnapshot(
         {
+          type: "panel_handshake",
           ok: true,
           connected: Boolean(fallback.connected),
           connecting: Boolean(fallback.connecting),
@@ -1862,7 +2395,7 @@ export function createExtensionPanelBridge({
           relay_imports: fallback.relay_imports ?? [],
           unconfirmed: fallback.unconfirmed ?? [],
         },
-        { authoritativeReset: true },
+        { isHandshake: currentIncarnationId === null },
       );
       return fallback;
     }
@@ -1872,16 +2405,16 @@ export function createExtensionPanelBridge({
   }
 
   /**
-   * Submit a capability-gated, durably persisted UI command.
-   * Persists `{ command_id, target_entity_id, action_key, submitted_at_ms, frozen }`
-   * into `chrome.storage.local` BEFORE dispatching to `background.js` / Native Messaging,
-   * and deduplicates by `command_id` so reconnects NEVER duplicate non-idempotent commands.
+   * Submit a capability-gated UI command to `background.js`, which is the SOLE
+   * authoritative writer of `chrome.storage.local`. Popup & SidePanel NEVER write
+   * directly to `chrome.storage.local`.
    */
   async function dispatchPanelCommand({
     commandId = createCommandId(),
     category = "work_write",
     actionKey,
     targetEntityId,
+    targetKey = null,
     bindingId = null,
     expectedVersion = null,
     previousRating100 = null,
@@ -1890,30 +2423,101 @@ export function createExtensionPanelBridge({
     idempotentReconcilable = true,
     nativeAction,
     nodeId = null,
+    workspaceId = null,
+    namespace = null,
+    runCommandId = null,
   }) {
-    await journal.hydrate();
+    const isJobAction = category === "task_control" || (typeof actionKey === "string" && actionKey.startsWith("job."));
+    const resolvedRunCommandId = runCommandId ?? (isJobAction ? targetEntityId : null);
+    const resolvedTargetKey = targetKey
+      ?? (isJobAction && nodeId && resolvedRunCommandId
+        ? formatJobTargetKey(nodeId, resolvedRunCommandId)
+        : targetEntityId);
 
-    // Prevent duplicate dispatch for the same command_id or an already in-flight target command.
-    const existingById = journal.get(commandId) ?? settledReceipts.get(commandId);
-    if (existingById) {
-      return { ok: true, deduplicated: true, record: existingById };
+    // Local in-memory dedup guard ONLY for already-sent/settled or currently-in-flight commands.
+    // Cold-start "prepared" entries (never sent to Native Messaging) are NOT falsely deduplicated!
+    if (inFlightLocalCommandIds.has(commandId)) {
+      const existing = pendingMirror.get(commandId) ?? null;
+      return { ok: true, deduplicated: true, command_id: commandId, record: existing };
     }
-    const existingTarget = journal.findActiveByTarget(targetEntityId);
-    if (existingTarget) {
-      return { ok: false, deduplicated: true, record: existingTarget };
+    const existingSettled = settledReceipts.get(commandId);
+    if (existingSettled) {
+      return {
+        ok: existingSettled.status.status === "succeeded",
+        deduplicated: true,
+        command_id: commandId,
+        record: existingSettled,
+      };
+    }
+    const existingPending = pendingMirror.get(commandId);
+    if (
+      existingPending &&
+      (existingPending.status.status === "dispatched" ||
+        existingPending.status.status === "unknown_awaiting_reconcile" ||
+        existingPending.status.status === "pending")
+    ) {
+      return { ok: true, deduplicated: true, command_id: commandId, record: existingPending };
+    }
+    const existingTarget = journal.findActiveByTarget(resolvedTargetKey);
+    if (existingTarget && existingTarget.command_id !== commandId) {
+      return {
+        ok: false,
+        deduplicated: true,
+        command_id: existingTarget.command_id,
+        record: existingTarget,
+      };
     }
 
     const submittedAt = now();
     const normalizedVersion = expectedVersion != null ? normalizeVersionFrontier(expectedVersion) : null;
-    const record = await journal.upsert(
-      {
+    const optimisticRecord = sanitizePersistedReceipt({
+      command_id: commandId,
+      category,
+      action_key: actionKey,
+      target_entity_id: targetEntityId,
+      target_key: resolvedTargetKey,
+      node_id: nodeId ?? (isJobAction ? null : connectionStore.getSnapshot().node_id),
+      workspace_id: workspaceId ?? connectionStore.getSnapshot().workspace_id,
+      namespace: namespace ?? (isJobAction ? "import" : null),
+      run_command_id: resolvedRunCommandId,
+      frozen: {
+        target_entity_id: targetEntityId,
+        target_key: resolvedTargetKey,
+        binding_id: bindingId,
+        expected_version: normalizedVersion,
+        params,
+        previous_rating100: previousRating100,
+        active_filter_may_exclude: activeFilterMayExclude,
+      },
+      idempotent_reconcilable: idempotentReconcilable,
+      status: { status: "prepared" },
+      submitted_at_ms: submittedAt,
+      updated_at_ms: submittedAt,
+    });
+
+    inFlightLocalCommandIds.add(commandId);
+    if (optimisticRecord) {
+      pendingMirror.set(commandId, optimisticRecord);
+      syncActionsStore();
+      recomputeViewAndInspector();
+    }
+
+    let reply;
+    try {
+      reply = await sendRuntimeMessage({
+        type: "panel_command",
         command_id: commandId,
         category,
         action_key: actionKey,
         target_entity_id: targetEntityId,
-        node_id: nodeId ?? connectionStore.getSnapshot().node_id,
-        frozen: {
+        target_key: resolvedTargetKey,
+        node_id: optimisticRecord?.node_id ?? nodeId,
+        workspace_id: optimisticRecord?.workspace_id ?? workspaceId,
+        namespace: optimisticRecord?.namespace ?? namespace,
+        run_command_id: resolvedRunCommandId,
+        frozen: optimisticRecord?.frozen ?? {
           target_entity_id: targetEntityId,
+          target_key: resolvedTargetKey,
           binding_id: bindingId,
           expected_version: normalizedVersion,
           params,
@@ -1921,104 +2525,114 @@ export function createExtensionPanelBridge({
           active_filter_may_exclude: activeFilterMayExclude,
         },
         idempotent_reconcilable: idempotentReconcilable,
-        status: { status: "pending" },
         submitted_at_ms: submittedAt,
-        updated_at_ms: submittedAt,
-      },
-      { flush: true },
-    );
-    syncActionsStore();
-    recomputeViewAndInspector();
+        native_action: nativeAction,
+      });
+    } finally {
+      inFlightLocalCommandIds.delete(commandId);
+    }
 
-    const reply = await sendRuntimeMessage({
-      type: "panel_command",
-      command_id: commandId,
-      category,
-      action_key: actionKey,
-      target_entity_id: targetEntityId,
-      node_id: record.node_id,
-      frozen: record.frozen,
-      idempotent_reconcilable: idempotentReconcilable,
-      submitted_at_ms: submittedAt,
-      native_action: nativeAction,
-    });
+    if (reply?.deduplicated === true) {
+      if (reply.record) {
+        const sanitized = sanitizePersistedReceipt(reply.record);
+        if (sanitized) pendingMirror.set(sanitized.command_id, sanitized);
+      }
+      syncActionsStore();
+      recomputeViewAndInspector();
+      return {
+        ok: Boolean(reply.ok),
+        deduplicated: true,
+        command_id: reply.command_id ?? commandId,
+        record: reply.record ?? pendingMirror.get(commandId) ?? optimisticRecord,
+        ...(reply.error ? { error: reply.error } : {}),
+      };
+    }
 
     if (!reply || reply.status === "unknown_awaiting_reconcile" || reply.result?.type === "unconfirmed") {
       const reason = reply?.reason ?? reply?.result?.code ?? "transport_disconnected";
-      const updated = await journal.upsert(
-        {
-          ...record,
+      const updated = sanitizePersistedReceipt(
+        reply?.record ?? {
+          ...(optimisticRecord ?? {}),
+          command_id: commandId,
+          category,
+          action_key: actionKey,
+          target_entity_id: targetEntityId,
           status: { status: "unknown_awaiting_reconcile", reason },
           updated_at_ms: now(),
         },
-        { flush: true },
       );
-      syncActionsStore();
-      recomputeViewAndInspector();
-      return { ok: false, uncertain: true, record: updated };
-    }
-
-    if (reply.status === "succeeded" && reply.receipt) {
-      await journal.remove(commandId, { flush: true });
-      const settled = settleCommandRecord(commandId, { status: "succeeded", receipt: reply.receipt }, record);
-      if (reply.snapshot) {
-        await applyFullSnapshot(reply.snapshot, { authoritativeReset: false });
+      if (updated) {
+        pendingMirror.set(commandId, updated);
+      }
+      if (reply?.snapshot) {
+        await applyFullSnapshot(reply.snapshot, { isHandshake: false });
       } else {
         syncActionsStore();
         recomputeViewAndInspector();
       }
-      return { ok: true, record: settled };
+      return { ok: false, uncertain: true, command_id: commandId, reason, record: updated };
+    }
+
+    if (reply.status === "succeeded" && reply.receipt) {
+      pendingMirror.delete(commandId);
+      const settled = settleCommandRecord(commandId, { status: "succeeded", receipt: reply.receipt }, reply.record ?? optimisticRecord);
+      if (reply.snapshot) {
+        await applyFullSnapshot(reply.snapshot, { isHandshake: false });
+      } else {
+        syncActionsStore();
+        recomputeViewAndInspector();
+      }
+      return { ok: true, command_id: commandId, record: settled };
     }
 
     if (reply.status === "failed" && reply.error) {
-      if (TRANSPORT_UNCERTAIN_CODES.has(reply.error.code)) {
-        const updated = await journal.upsert(
-          {
-            ...record,
-            status: { status: "unknown_awaiting_reconcile", reason: reply.error.code },
-            updated_at_ms: now(),
-          },
-          { flush: true },
-        );
+      pendingMirror.delete(commandId);
+      if (TRANSPORT_UNCERTAIN_CODES.has(reply.error.code) && reply.record?.status?.status === "unknown_awaiting_reconcile") {
+        const updated = sanitizePersistedReceipt(reply.record);
+        if (updated) pendingMirror.set(commandId, updated);
         syncActionsStore();
         recomputeViewAndInspector();
-        return { ok: false, uncertain: true, record: updated };
+        return { ok: false, uncertain: true, command_id: commandId, error: reply.error, record: updated };
       }
-      await journal.remove(commandId, { flush: true });
-      const settled = settleCommandRecord(commandId, { status: "failed", error: reply.error }, record);
-      syncActionsStore();
-      recomputeViewAndInspector();
-      return { ok: false, record: settled };
+      const settled = settleCommandRecord(commandId, { status: "failed", error: reply.error }, reply.record ?? optimisticRecord);
+      if (reply.snapshot) {
+        await applyFullSnapshot(reply.snapshot, { isHandshake: false });
+      } else {
+        syncActionsStore();
+        recomputeViewAndInspector();
+      }
+      return { ok: false, command_id: commandId, error: reply.error, record: settled };
     }
 
-    // Fallback when background only returned raw bridge result.
     if (reply.result?.type === "job_updated" && reply.result.job) {
-      await journal.remove(commandId, { flush: true });
+      pendingMirror.delete(commandId);
       const settled = settleCommandRecord(
         commandId,
         {
           status: "succeeded",
           receipt: { command_id: commandId, detail: reply.result.job },
         },
-        record,
+        optimisticRecord,
       );
       syncActionsStore();
       recomputeViewAndInspector();
-      return { ok: true, record: settled };
+      return { ok: true, command_id: commandId, record: settled };
     }
 
     const unknownCode = reply.result?.code ?? "receipt_unconfirmed";
-    const updated = await journal.upsert(
-      {
-        ...record,
-        status: { status: "unknown_awaiting_reconcile", reason: unknownCode },
-        updated_at_ms: now(),
-      },
-      { flush: true },
-    );
+    const updated = sanitizePersistedReceipt({
+      ...(optimisticRecord ?? {}),
+      command_id: commandId,
+      category,
+      action_key: actionKey,
+      target_entity_id: targetEntityId,
+      status: { status: "unknown_awaiting_reconcile", reason: unknownCode },
+      updated_at_ms: now(),
+    });
+    if (updated) pendingMirror.set(commandId, updated);
     syncActionsStore();
     recomputeViewAndInspector();
-    return { ok: false, uncertain: true, record: updated };
+    return { ok: false, uncertain: true, command_id: commandId, reason: unknownCode, record: updated };
   }
 
   function findWorkContext(workId) {
@@ -2194,7 +2808,9 @@ export function createExtensionPanelBridge({
           recomputeViewAndInspector();
         }
         break;
-      case "enter_search":
+      case "enter_search": {
+        const caps = describeHostCapabilities(connectionStore.getSnapshot(), { readOnly: libraryReadOnly });
+        if (!caps.canQueryLibrary) return;
         searchState = Object.freeze({
           ...searchState,
           is_active: true,
@@ -2209,6 +2825,7 @@ export function createExtensionPanelBridge({
         });
         recomputeViewAndInspector();
         break;
+      }
       case "update_search_text":
         searchState = Object.freeze({
           ...searchState,
@@ -2218,8 +2835,12 @@ export function createExtensionPanelBridge({
         recomputeViewAndInspector();
         break;
       case "submit_search": {
+        const caps = describeHostCapabilities(connectionStore.getSnapshot(), { readOnly: libraryReadOnly });
         viewGeneration += 1;
         recomputeViewAndInspector();
+        if (!caps.canQueryLibrary) {
+          return { ok: false, error: "capability_disabled", reason: caps.libraryDisabledReason };
+        }
         const resp = await sendRuntimeMessage({
           type: "panel_view_query",
           query_text: searchState.query_text,
@@ -2227,9 +2848,9 @@ export function createExtensionPanelBridge({
           batch_work_ids: batchFilterWorkIds,
         });
         if (resp?.ok && resp.snapshot) {
-          await applyFullSnapshot(resp.snapshot, { authoritativeReset: false });
+          await applyFullSnapshot(resp.snapshot, { isHandshake: false });
         }
-        break;
+        return resp;
       }
       case "collapse_search_input":
         searchState = Object.freeze({ ...searchState, input_expanded: false });
@@ -2332,76 +2953,206 @@ export function createExtensionPanelBridge({
     }
   }
 
+  function resolveJobFromIntent(current, intent) {
+    const runCommandId = typeof intent?.run_command_id === "string" ? intent.run_command_id : "";
+    if (!runCommandId) {
+      return {
+        ok: false,
+        error: Object.freeze({
+          code: "invalid_argument",
+          message: "Missing run_command_id for job intent",
+          retryable: false,
+        }),
+      };
+    }
+
+    const explicitNodeId = typeof intent.node_id === "string" && intent.node_id ? intent.node_id : null;
+    const explicitWorkspaceId = typeof intent.workspace_id === "string" && intent.workspace_id ? intent.workspace_id : null;
+    const explicitNamespace = typeof intent.namespace === "string" && intent.namespace ? intent.namespace : null;
+
+    if (explicitNodeId) {
+      const exact = current.jobs.find(
+        (j) =>
+          j.run_command_id === runCommandId &&
+          j.node_id === explicitNodeId &&
+          (!explicitWorkspaceId || j.workspace_id === explicitWorkspaceId) &&
+          (!explicitNamespace || j.namespace === explicitNamespace),
+      ) ?? current.jobs.find((j) => j.run_command_id === runCommandId && j.node_id === explicitNodeId);
+      if (exact) {
+        return {
+          ok: true,
+          job: {
+            node_id: exact.node_id,
+            workspace_id: explicitWorkspaceId ?? exact.workspace_id,
+            namespace: explicitNamespace ?? exact.namespace,
+            run_command_id: exact.run_command_id,
+          },
+        };
+      }
+      return {
+        ok: true,
+        job: {
+          node_id: explicitNodeId,
+          workspace_id: explicitWorkspaceId ?? current.workspace_id,
+          namespace: explicitNamespace ?? "import",
+          run_command_id: runCommandId,
+        },
+      };
+    }
+
+    // Untargeted control request (omitted node_id): REJECT if >1 node reports this run_command_id!
+    const matches = current.jobs.filter((j) => j.run_command_id === runCommandId);
+    const matchingNodes = new Set(matches.map((j) => j.node_id));
+    if (matchingNodes.size > 1) {
+      return {
+        ok: false,
+        error: Object.freeze({
+          code: "ambiguous_job_target",
+          message: `Ambiguous job target for ${runCommandId}: reported by multiple nodes (${[...matchingNodes].join(", ")}); specify node_id explicitly`,
+          retryable: false,
+        }),
+      };
+    }
+    if (matches.length === 1) {
+      const only = matches[0];
+      return {
+        ok: true,
+        job: {
+          node_id: only.node_id,
+          workspace_id: explicitWorkspaceId ?? only.workspace_id,
+          namespace: explicitNamespace ?? only.namespace,
+          run_command_id: only.run_command_id,
+        },
+      };
+    }
+    return {
+      ok: false,
+      error: Object.freeze({
+        code: "not_found",
+        message: `Job ${runCommandId} not found in current activity snapshot`,
+        retryable: false,
+      }),
+    };
+  }
+
+  async function controlJob(jobAction, jobIdentity, { commandId } = {}) {
+    if (!["pause", "resume", "cancel"].includes(jobAction)) {
+      return { ok: false, error: { code: "invalid_argument", message: `Unsupported job action "${jobAction}"`, retryable: false } };
+    }
+    const kind = jobAction === "pause" ? "pause_job" : jobAction === "resume" ? "resume_job" : "cancel_job";
+    return handleActivityIntent({
+      kind,
+      ...(typeof jobIdentity === "string" ? { run_command_id: jobIdentity } : (jobIdentity ?? {})),
+      ...(commandId ? { command_id: commandId } : {}),
+    });
+  }
+
   async function handleActivityIntent(intent) {
-    if (!intent || typeof intent !== "object") return;
+    if (!intent || typeof intent !== "object") return { ok: false, error: "invalid_intent" };
     const current = activityStore.getSnapshot();
     switch (intent.kind) {
       case "load_jobs":
-        await resync({ reconnect: true });
-        break;
+        return resync({ reconnect: true });
       case "set_job_expanded": {
-        const nextJobs = current.jobs.map((job) =>
-          job.run_command_id === intent.run_command_id
+        const hasNode = typeof intent.node_id === "string" && intent.node_id.length > 0;
+        const hasWorkspace = typeof intent.workspace_id === "string" && intent.workspace_id.length > 0;
+        const hasNamespace = typeof intent.namespace === "string" && intent.namespace.length > 0;
+        const nextJobs = current.jobs.map((job) => {
+          const idMatches = job.run_command_id === intent.run_command_id
+            && (!hasNode || job.node_id === intent.node_id)
+            && (!hasWorkspace || job.workspace_id === intent.workspace_id)
+            && (!hasNamespace || job.namespace === intent.namespace);
+          return idMatches
             ? Object.freeze({ ...job, expanded: Boolean(intent.expanded) })
-            : job,
-        );
+            : job;
+        });
         activityStore.setSnapshot(Object.freeze({ ...current, jobs: Object.freeze(nextJobs) }));
-        break;
+        return { ok: true };
       }
       case "pause_job":
       case "resume_job":
       case "cancel_job": {
         const caps = describeHostCapabilities(connectionStore.getSnapshot(), { readOnly: libraryReadOnly });
-        if (!caps.canControlJobs) return;
-        const job = current.jobs.find((j) => j.run_command_id === intent.run_command_id);
+        if (!caps.canControlJobs) {
+          return { ok: false, error: "capability_disabled", reason: caps.controlDisabledReason };
+        }
+        const resolved = resolveJobFromIntent(current, intent);
+        if (!resolved.ok) {
+          activityStore.setSnapshot(Object.freeze({ ...current, last_error: resolved.error }));
+          return { ok: false, error: resolved.error };
+        }
+        const targetJob = resolved.job;
         const jobAction = intent.kind === "pause_job" ? "pause" : intent.kind === "resume_job" ? "resume" : "cancel";
-        await dispatchPanelCommand({
+        return dispatchPanelCommand({
+          ...(typeof intent.command_id === "string" && intent.command_id ? { commandId: intent.command_id } : {}),
           category: "task_control",
           actionKey: `job.${jobAction}`,
-          targetEntityId: intent.run_command_id,
-          nodeId: job?.node_id ?? current.node_id,
-          params: { job_action: jobAction },
+          targetEntityId: targetJob.run_command_id,
+          targetKey: formatJobTargetKey(targetJob.node_id, targetJob.run_command_id),
+          nodeId: targetJob.node_id,
+          workspaceId: targetJob.workspace_id,
+          namespace: targetJob.namespace,
+          runCommandId: targetJob.run_command_id,
+          params: {
+            job_action: jobAction,
+            job_identity: targetJob,
+          },
           idempotentReconcilable: true,
           nativeAction: {
             kind: "job_action",
-            node_id: job?.node_id ?? current.node_id,
-            command_id: intent.run_command_id,
+            node_id: targetJob.node_id,
+            command_id: targetJob.run_command_id,
             job_action: jobAction,
           },
         });
-        break;
       }
       case "open_view_this_batch": {
-        const job = current.jobs.find((j) => j.run_command_id === intent.run_command_id);
+        const caps = describeHostCapabilities(connectionStore.getSnapshot(), { readOnly: libraryReadOnly });
+        if (!caps.canViewJobResults) {
+          return { ok: false, error: "capability_disabled", reason: caps.jobResultsDisabledReason };
+        }
+        const resolved = resolveJobFromIntent(current, intent);
+        if (!resolved.ok) {
+          activityStore.setSnapshot(Object.freeze({ ...current, last_error: resolved.error }));
+          return { ok: false, error: resolved.error };
+        }
+        const targetJob = resolved.job;
         const rawJob = (lastRawPayload?.state?.jobs ?? []).find(
-          (j) => (j.run_command_id ?? j.command_id) === intent.run_command_id,
+          (j) =>
+            (j.run_command_id ?? j.command_id) === targetJob.run_command_id &&
+            (!j.node_id || j.node_id === targetJob.node_id),
         );
         const inlineBatch = rawJob?.batch_summary ?? rawJob?.view_this_batch ?? null;
         if (inlineBatch) {
-          const projected = projectBatchSummaryToViewThisBatch(inlineBatch, intent.run_command_id);
+          const projected = projectBatchSummaryToViewThisBatch(inlineBatch, targetJob.run_command_id);
           activityStore.setSnapshot(Object.freeze({ ...current, view_this_batch: projected }));
-          return;
+          return { ok: true, batch: projected };
         }
         const reply = await sendRuntimeMessage({
           type: "bridge_rpc",
           action: {
             kind: "get_job_results",
-            node_id: job?.node_id ?? current.node_id,
-            command_id: intent.run_command_id,
+            node_id: targetJob.node_id,
+            command_id: targetJob.run_command_id,
           },
         });
         if (reply?.result?.batch_summary || reply?.result?.view_this_batch) {
           const projected = projectBatchSummaryToViewThisBatch(
             reply.result.batch_summary ?? reply.result.view_this_batch,
-            intent.run_command_id,
+            targetJob.run_command_id,
           );
           activityStore.setSnapshot(Object.freeze({ ...activityStore.getSnapshot(), view_this_batch: projected }));
+          return { ok: true, batch: projected };
         }
-        break;
+        return { ok: false, error: reply?.result ?? { code: "unavailable", message: "Batch results unavailable" } };
       }
       case "recheck_batch_local_visibility": {
+        const caps = describeHostCapabilities(connectionStore.getSnapshot(), { readOnly: libraryReadOnly });
+        if (!caps.canViewJobResults) {
+          return { ok: false, error: "capability_disabled", reason: caps.jobResultsDisabledReason };
+        }
         const batch = current.view_this_batch;
-        if (!batch) return;
+        if (!batch) return { ok: false, error: "no_batch" };
         const reply = await sendRuntimeMessage({
           type: "bridge_rpc",
           action: {
@@ -2415,16 +3166,16 @@ export function createExtensionPanelBridge({
             batch.run_command_id,
           );
           activityStore.setSnapshot(Object.freeze({ ...activityStore.getSnapshot(), view_this_batch: projected }));
-        } else {
-          await resync({ reconnect: true });
+          return { ok: true, batch: projected };
         }
-        break;
+        await resync({ reconnect: true });
+        return { ok: true };
       }
       case "close_view_this_batch":
         activityStore.setSnapshot(Object.freeze({ ...current, view_this_batch: null }));
-        break;
+        return { ok: true };
       default:
-        break;
+        return { ok: false, error: "unknown_intent" };
     }
   }
 
@@ -2432,24 +3183,31 @@ export function createExtensionPanelBridge({
   const onRuntimeMessage = (message) => {
     if (destroyed || !message || typeof message !== "object") return;
     if (message.type === "panel_disconnect") {
-      void markDisconnected(message.reason ?? "native_port_disconnected", message.route_generation);
+      void markDisconnected(message.reason ?? "native_port_disconnected", message);
       return;
     }
-    if (message.type === "panel_full_snapshot") {
-      void applyFullSnapshot(message, { authoritativeReset: true });
+    if (message.type === "panel_handshake") {
+      void applyFullSnapshot(message, { isHandshake: true });
+      return;
+    }
+    if (message.type === "panel_snapshot" || message.type === "panel_full_snapshot") {
+      void applyFullSnapshot(message, { isHandshake: false });
       return;
     }
     if (message.type === "bridge_state_push") {
       if (!message.connected || message.state?.host_connected === false) {
-        void markDisconnected("bridge_disconnected", message.route_generation);
+        void markDisconnected("bridge_disconnected", message);
       } else {
         void applyFullSnapshot(
           {
             ok: true,
+            worker_incarnation_id: message.worker_incarnation_id,
             route_generation: message.route_generation,
+            revision: message.revision,
             connected: Boolean(message.connected),
             connecting: Boolean(message.connecting),
             stale: Boolean(message.stale),
+            native_capabilities: message.native_capabilities,
             state: message.state,
             capture_batches: message.capture_batches ?? [],
             relay_imports: message.relay_imports ?? [],
@@ -2457,7 +3215,7 @@ export function createExtensionPanelBridge({
             pending_receipts: message.pending_receipts,
             settled_receipts: message.settled_receipts,
           },
-          { authoritativeReset: false },
+          { isHandshake: false },
         );
       }
     }
@@ -2465,15 +3223,18 @@ export function createExtensionPanelBridge({
 
   function connectSyncPort() {
     if (destroyed || typeof api?.runtime?.connect !== "function") return;
+    clearReconnectTimer();
     try {
       const port = api.runtime.connect({ name: PANEL_SYNC_PORT_NAME });
       panelPort = port;
       port.onMessage?.addListener?.((frame) => {
         if (destroyed || port !== panelPort) return;
         if (frame?.type === "panel_disconnect") {
-          void markDisconnected(frame.reason ?? "native_port_disconnected", frame.route_generation);
-        } else if (frame?.type === "panel_full_snapshot") {
-          void applyFullSnapshot(frame, { authoritativeReset: true });
+          void markDisconnected(frame.reason ?? "native_port_disconnected", frame);
+        } else if (frame?.type === "panel_handshake") {
+          void applyFullSnapshot(frame, { isHandshake: true });
+        } else if (frame?.type === "panel_snapshot" || frame?.type === "panel_full_snapshot") {
+          void applyFullSnapshot(frame, { isHandshake: false });
         }
       });
       port.onDisconnect?.addListener?.(() => {
@@ -2481,12 +3242,14 @@ export function createExtensionPanelBridge({
         panelPort = null;
         if (!destroyed) {
           // Service Worker restarted or terminated — mark observations stale immediately
-          // (stopping ETA countdown) and await explicit or automatic resync.
+          // (stopping ETA countdown) and automatically reconnect with bounded backoff!
           void markDisconnected("service_worker_disconnected");
+          schedulePortReconnect();
         }
       });
     } catch {
       panelPort = null;
+      schedulePortReconnect();
     }
   }
 
@@ -2496,6 +3259,7 @@ export function createExtensionPanelBridge({
   function destroy() {
     if (destroyed) return;
     destroyed = true;
+    clearReconnectTimer();
     api?.runtime?.onMessage?.removeListener?.(onRuntimeMessage);
     if (panelPort) {
       const port = panelPort;
@@ -2516,11 +3280,19 @@ export function createExtensionPanelBridge({
       meta: metaStore,
     }),
     journal,
+    getSyncState: () => Object.freeze({
+      worker_incarnation_id: currentIncarnationId,
+      route_generation: latestRouteGeneration,
+      revision: lastAppliedRevision,
+      port_connected: Boolean(panelPort),
+      reconnect_attempts: reconnectAttempt,
+    }),
     resync,
     reconnectPort: connectSyncPort,
     markDisconnected,
     applyFullSnapshot,
     dispatchPanelCommand,
+    controlJob,
     rateWork,
     clearWorkRating,
     undoRating,
