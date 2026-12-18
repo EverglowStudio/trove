@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use trove_core::library::{
     ItemMutation, ItemQuery, ItemRef, Library,
     catalog::{Assertion, ExternalId, Record},
-    views::{ProviderViewSpec, ViewDefinition, ViewLookupRequest, ViewPageRequest, ViewRef},
+    views::{
+        ProviderViewSpec, ViewDefinition, ViewLookupRequest, ViewPageRequest, ViewRef, ViewSpec,
+    },
 };
 use trove_management::{
     api::{CatalogRelationsRequest, Empty, ManagementServiceClient},
@@ -407,14 +409,17 @@ async fn execute(
         } => {
             let views = library.views_with_providers(specs)?;
             let identity = builtin_identity(views.definitions(), view_id, version)?;
-            let saved = library.saved_views();
-            saved.initialize().await?;
+            let store = library.view_store();
+            store.initialize().await?;
             let plan = views.open(&identity).await?;
-            output(
-                &saved
-                    .create(command_id, None, plan.definition, plan.matching, true)
-                    .await?,
-            )
+            let spec = ViewSpec::for_mount(
+                plan.definition.identity.id.clone(),
+                plan.definition,
+                plan.matching,
+                Vec::new(),
+                true,
+            );
+            output(&store.create(command_id, None, spec, true).await?)
         }
         CatalogCommand::ViewPage => {
             let request: ViewPageRequest =

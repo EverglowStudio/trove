@@ -21,8 +21,8 @@ use trove_core::library::{
         projection::{PublicationMetadata, PublishedFile},
     },
     views::{
-        EntryIdentity, ViewLookupRequest, ViewPageRequest, ViewPlan, ViewTarget, presets,
-        saved::CREATED_VIEW,
+        CREATED_VIEW, EntryIdentity, ViewLookupRequest, ViewPageRequest, ViewPlan, ViewSpec,
+        ViewTarget, presets,
     },
 };
 use trove_management::{Execution, Management, ManagementStore, api::*};
@@ -499,29 +499,36 @@ async fn durable_local_import_preserves_hierarchy_empty_directories_and_distinct
 }
 
 async fn open_local_date_view(library: &Library) -> (String, ViewPlan) {
-    let saved = library.saved_views();
-    saved.initialize().await.unwrap();
+    let store = library.view_store();
+    store.initialize().await.unwrap();
     let mut definition = presets::date_type();
     definition.minimum_date = None;
     let matching = presets::registry()
         .unwrap()
         .compile(&definition.query)
         .unwrap();
-    let saved_id = saved
-        .create(id(), None, definition, matching, true)
+    let spec = ViewSpec::for_mount(
+        definition.identity.id.clone(),
+        definition,
+        matching,
+        Vec::new(),
+        true,
+    );
+    let saved_id = store
+        .create(id(), None, spec, true)
         .await
         .unwrap()
         .created_items[CREATED_VIEW]
         .clone();
-    let plan = saved.open(saved_id.clone()).await.unwrap();
+    let plan = store.open_mount(saved_id.clone()).await.unwrap();
     (saved_id, plan)
 }
 
 async fn assert_local_date_names(library: &Library, mappings: &[Mapping]) {
-    let saved = library.saved_views();
+    let store = library.view_store();
     let (saved_id, plan) = open_local_date_view(library).await;
     let lookup = |directory, name: &str| {
-        saved.lookup(
+        store.lookup_mount(
             saved_id.clone(),
             ViewLookupRequest {
                 view: plan.definition.identity.clone(),
@@ -531,8 +538,8 @@ async fn assert_local_date_names(library: &Library, mappings: &[Mapping]) {
             },
         )
     };
-    let dates = saved
-        .page(
+    let dates = store
+        .page_mount(
             saved_id.clone(),
             ViewPageRequest {
                 view: plan.definition.identity.clone(),
@@ -758,10 +765,10 @@ async fn local_date_view_excludes_observed_companions_and_preserves_attachment_b
         attachment_file_id,
     );
 
-    let saved = library.saved_views();
+    let store = library.view_store();
     let (view_id, plan) = open_local_date_view(&library).await;
     let page = |directory| {
-        saved.page(
+        store.page_mount(
             view_id.clone(),
             ViewPageRequest {
                 view: plan.definition.identity.clone(),

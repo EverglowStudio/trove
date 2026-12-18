@@ -10,7 +10,7 @@ use tokio::{io::AsyncWriteExt, process::Command};
 use trove_core::library::{
     Library,
     catalog::*,
-    views::{ResultUnit, presets, saved::CREATED_VIEW},
+    views::{CREATED_VIEW, ResultUnit, presets},
 };
 use weft_core::{CancellationToken, client::Client, service::Owner};
 
@@ -102,8 +102,8 @@ async fn existing_trove_cli_runs_catalog_over_the_platform_connect_transport() {
     let item = saved["created_items"][CREATED_VIEW].as_str().unwrap();
     let catalog_library = Library::new(Client::direct(owner.clone()), "cli-catalog");
     let plan = catalog_library
-        .saved_views()
-        .open(item.into())
+        .view_store()
+        .open_mount(item.into())
         .await
         .unwrap();
     assert_eq!(plan.definition.identity, presets::date_type().identity);
