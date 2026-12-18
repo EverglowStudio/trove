@@ -3,6 +3,8 @@ use crate::{Error, api::TaskPhase};
 use connectrpc::{ConnectError, ErrorCode};
 
 pub(crate) const QUICK_RETRIES: u32 = 5;
+// Remember one more failure to distinguish the first slow retry from a sustained outage.
+pub(super) const SUBSCRIPTION_STREAK: u32 = QUICK_RETRIES + 1;
 pub(crate) const RATE_LIMITED: &str = "rate_limited";
 pub(super) const COOLDOWN_MS: i64 = 300_000;
 
@@ -107,6 +109,12 @@ pub(crate) fn allows_manual(code: ErrorCode, label: Option<&str>) -> bool {
     !access_failure(code, label) && Fault::classify(code, label).can_verify(code)
 }
 
+fn jitter(base: i64) -> i64 {
+    // UUIDv7's low bits are random. Add up to 50% to spread simultaneous failures.
+    let random = uuid::Uuid::now_v7().as_u128() as u32;
+    base + i64::from(random) % (base / 2 + 1)
+}
+
 impl Fault {
     fn can_verify(self, code: ErrorCode) -> bool {
         self == Self::Capacity || (self == Self::Other && code == ErrorCode::DataLoss)
@@ -137,13 +145,7 @@ impl Fault {
     pub(crate) fn plan(self, interval_secs: u32, previous: u32, retry_after_ms: i64) -> Decision {
         let interval_ms = i64::from(interval_secs) * 1000;
         let (reason, delay) = match self {
-            // UUIDv7's low bits are random. Add up to 50% jitter, keeping a
-            // minimum delay even for rules configured with a one-second period.
-            Self::Network if previous < QUICK_RETRIES => {
-                let base = 2_000i64 << previous;
-                let random = uuid::Uuid::now_v7().as_u128() as u32;
-                ("network", base + i64::from(random) % (base / 2 + 1))
-            }
+            Self::Network if previous < QUICK_RETRIES => ("network", jitter(2_000i64 << previous)),
             Self::Network => ("exhausted", interval_ms.max(COOLDOWN_MS)),
             Self::Limited(floor) => (RATE_LIMITED, COOLDOWN_MS.max(floor)),
             Self::Capacity => ("capacity", interval_ms.max(COOLDOWN_MS)),
@@ -155,6 +157,32 @@ impl Fault {
             attempt: previous.saturating_add(1),
             provider_delay: matches!(self, Self::Limited(_)) || retry_after_ms > 0,
         }
+    }
+
+    // A long polling interval is appropriate after success. Waiting that long
+    // for a failed head check also stalls every due history page behind it.
+    pub(super) fn subscription_plan(
+        self,
+        interval_secs: u32,
+        previous: u32,
+        retry_after_ms: i64,
+        code: ErrorCode,
+        label: Option<&str>,
+    ) -> Decision {
+        if self != Self::Network || access_failure(code, label) {
+            return self.plan(interval_secs, previous, retry_after_ms);
+        }
+        let floor = retry_after_ms.max(label.and_then(provider_wait_ms).unwrap_or(0));
+        let mut decision = self.plan(interval_secs, previous, floor);
+        if previous >= QUICK_RETRIES {
+            let base = if previous == QUICK_RETRIES {
+                COOLDOWN_MS
+            } else {
+                2 * COOLDOWN_MS
+            };
+            decision.wait_ms = decision.wait_ms.min(jitter(base)).max(floor);
+        }
+        decision
     }
 }
 
@@ -226,6 +254,54 @@ pub(crate) fn rpc_wait_ms(rpc: &ConnectError, now: i64) -> i64 {
 mod tests {
     use super::*;
     use std::sync::Arc;
+
+    #[test]
+    fn outage_rechecks_bound_only_local_network_delays() {
+        let plan = |interval, previous, code, label, after| {
+            Fault::classify(code, label).subscription_plan(interval, previous, after, code, label)
+        };
+        for code in [ErrorCode::DeadlineExceeded, ErrorCode::Unavailable] {
+            let slow = plan(86_400, QUICK_RETRIES, code, None, 0);
+            assert_eq!(slow.reason, "exhausted");
+            assert!(!slow.provider_delay);
+            assert!((300_000..=450_000).contains(&slow.wait_ms));
+            let later = plan(86_400, SUBSCRIPTION_STREAK, code, None, 0);
+            assert!((600_000..=900_000).contains(&later.wait_ms));
+            assert_eq!(plan(1, QUICK_RETRIES, code, None, 0).wait_ms, COOLDOWN_MS);
+            assert_eq!(
+                plan(540, SUBSCRIPTION_STREAK, code, None, 0).wait_ms,
+                540_000
+            );
+            for (label, wait) in [
+                ("fixture.http_401", 14_400_000),
+                ("fixture.http_403", 14_400_000),
+                ("fixture.http_429/retry_after_1200", 1_200_000),
+                ("plugin.rpc/unavailable/retry_after_1800", 1_800_000),
+            ] {
+                let d = plan(14_400, SUBSCRIPTION_STREAK, code, Some(label), 0);
+                assert_eq!(d.wait_ms, wait);
+            }
+            let d = plan(
+                14_400,
+                QUICK_RETRIES,
+                code,
+                Some("connect/unavailable/retry_after_901"),
+                1_200_000,
+            );
+            assert_eq!(d.wait_ms, 1_200_000);
+            assert!(d.provider_delay);
+        }
+        for code in [
+            ErrorCode::PermissionDenied,
+            ErrorCode::DataLoss,
+            ErrorCode::ResourceExhausted,
+        ] {
+            assert_eq!(
+                plan(14_400, SUBSCRIPTION_STREAK, code, None, 0).wait_ms,
+                14_400_000
+            );
+        }
+    }
 
     #[test]
     fn schedule_retry_network_is_jittered_bounded_and_respects_provider_limits() {

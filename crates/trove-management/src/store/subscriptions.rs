@@ -2853,6 +2853,7 @@ impl ManagementStore {
                 checkpoint_settled = !checkpoint.is_empty();
             }
             let completed = outcome.state == "completed";
+            let ordinary = current.window_id.is_none() && current.dry_request.is_none();
             let pause =
                 item.is_some() && outcome.error == Some(connectrpc::ErrorCode::Unauthenticated);
             let retry_job = pause && run.dry_request.is_none();
@@ -2888,6 +2889,7 @@ impl ManagementStore {
                         fault = retry::Fault::Limited(wait);
                     }
                 }
+                let recover = (ordinary || automatic) && item.subscription.config.enabled;
                 let previous = if fault == retry::Fault::Network {
                     // Interleaved history pages and ordinary checks have independent backoff.
                     let mut recent = runs::Entity::find();
@@ -2902,7 +2904,11 @@ impl ManagementStore {
                         .filter(runs::Column::SubscriptionItemId.eq(&run.subscription_item_id))
                         .filter(runs::Column::FinishedAtMs.is_not_null())
                         .order_by_desc(runs::Column::CommandId)
-                        .limit(u64::from(retry::QUICK_RETRIES))
+                        .limit(u64::from(if recover {
+                            retry::SUBSCRIPTION_STREAK
+                        } else {
+                            retry::QUICK_RETRIES
+                        }))
                         .into_tuple::<(Option<i32>, Option<String>)>()
                         .all(&tx)
                         .await?
@@ -2918,7 +2924,12 @@ impl ManagementStore {
                 } else {
                     0
                 };
-                Some((fault.plan(interval, previous, after), code))
+                let decision = if recover {
+                    fault.subscription_plan(interval, previous, after, code, label)
+                } else {
+                    fault.plan(interval, previous, after)
+                };
+                Some((decision, code))
             } else {
                 None
             };
@@ -2976,7 +2987,6 @@ impl ManagementStore {
             } else {
                 None
             };
-            let ordinary = current.window_id.is_none() && current.dry_request.is_none();
             let head_only = offered_head_only(&current)?;
             let run_account_id = selectors(&current)?.account_id;
             let diagnostic_label = outcome
