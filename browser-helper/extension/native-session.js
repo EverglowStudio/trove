@@ -79,15 +79,18 @@ export function validateNativeCommand(value, now) {
 export class NativeSession {
   #lastFailure = null;
   #permissionPlan = null;
+  #closeNotified = false;
 
-  constructor(api, send, { now = Date.now, protocolFailure = () => {}, userAgent = () => navigator.userAgent } = {}) {
+  constructor(api, send, { now = Date.now, protocolFailure = () => {}, onClose = null, userAgent = () => navigator.userAgent } = {}) {
     this.api = api;
     this.send = send;
     this.now = now;
     this.protocolFailure = protocolFailure;
+    this.onClose = typeof onClose === "function" ? onClose : null;
     this.userAgent = userAgent;
     this.active = undefined;
     this.closed = false;
+    this.closedAtMs = null;
     this.seen = new Map();
     this.watch = new CredentialWatch(api, (frame) => {
       try {
@@ -101,12 +104,22 @@ export class NativeSession {
   // One local category, never an error object, request identity, URL or session value.
   get lastFailure() { return this.#lastFailure ?? this.watch.lastFailure; }
 
+  #notifyClosed(reason) {
+    if (this.closedAtMs === null) this.closedAtMs = this.now();
+    if (this.#closeNotified || !this.onClose) return;
+    this.#closeNotified = true;
+    try {
+      this.onClose({ reason, at_ms: this.closedAtMs });
+    } catch { /* Never let observer errors break teardown. */ }
+  }
+
   failProtocol() {
     this.closed = true;
     this.#lastFailure = null;
     this.#permissionPlan = null;
     this.watch.clear();
     this.cancelActive();
+    this.#notifyClosed("protocol_failure");
     this.protocolFailure();
   }
 
@@ -484,6 +497,7 @@ export class NativeSession {
     this.#lastFailure = null;
     this.#permissionPlan = null;
     this.watch.clear();
+    this.#notifyClosed("port_closed");
     if (this.active) {
       this.cancelActive();
       await this.active.done;

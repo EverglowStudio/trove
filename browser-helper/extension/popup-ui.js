@@ -354,10 +354,12 @@ export function initUnifiedUi({
   doc?.body?.classList?.toggle?.("is-sidepanel", inSidePanel);
   const pinBtn = el("ui-pin-sidepanel");
   if (pinBtn && inSidePanel) pinBtn.hidden = true;
+  const libraryTabBtn = el("tab-btn-library");
+  if (libraryTabBtn) libraryTabBtn.hidden = !inSidePanel;
 
   function setActiveTab(name) {
     activeTabName = name;
-    for (const key of ["capture", "tasks", "nodes"]) {
+    for (const key of ["capture", "tasks", "library", "nodes"]) {
       const btn = el(`tab-btn-${key}`);
       const panel = el(`panel-${key}`);
       const active = key === name;
@@ -3099,7 +3101,7 @@ export function initUnifiedUi({
   }
 
   // Event bindings
-  for (const key of ["capture", "tasks", "nodes"]) {
+  for (const key of ["capture", "tasks", "library", "nodes"]) {
     el(`tab-btn-${key}`)?.addEventListener("click", () => { setActiveTab(key); });
   }
 

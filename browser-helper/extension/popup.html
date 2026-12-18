@@ -10,6 +10,7 @@
   <header class="top-bar">
     <span id="ui-route-badge" class="pill pill-neutral" title="当前页面采集模式">通用嗅探</span>
     <select id="ui-capture-node" class="node-select" aria-label="一次性采集目标节点"></select>
+    <div id="shared-popup-connection-root" class="shared-connection-slot"></div>
     <button id="ui-pin-sidepanel" type="button" class="icon-btn" title="固定到 Chrome 侧边栏">侧栏</button>
   </header>
 
@@ -18,6 +19,7 @@
     <button id="tab-btn-tasks" type="button" role="tab" aria-selected="false" class="tab-btn" data-tab="tasks">
       任务 <span id="tasks-badge" class="count-badge" hidden>0</span>
     </button>
+    <button id="tab-btn-library" type="button" role="tab" aria-selected="false" class="tab-btn" data-tab="library" hidden>评分库</button>
     <button id="tab-btn-nodes" type="button" role="tab" aria-selected="false" class="tab-btn" data-tab="nodes">
       节点与账号 <span id="nodes-error-dot" class="error-dot" hidden aria-label="存在异常"></span>
     </button>
@@ -138,8 +140,13 @@
     </section>
 
     <section id="panel-tasks" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-tasks" hidden>
+      <div id="shared-jobs-activity-root" class="shared-panel-root"></div>
       <p id="tasks-empty" class="detail empty-state">暂无进行中或近期任务。</p>
       <ul id="tasks-list" class="tasks-list" aria-label="节点任务列表"></ul>
+    </section>
+
+    <section id="panel-library" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-library" hidden>
+      <div id="shared-rating-workspace-root" class="shared-panel-root"></div>
     </section>
 
     <section id="panel-nodes" class="tab-panel" role="tabpanel" aria-labelledby="tab-btn-nodes" hidden>
@@ -261,5 +268,6 @@
   <script type="module" src="native-status.js"></script>
   <script type="module" src="account-status-popup.js"></script>
   <script type="module" src="popup-ui.js"></script>
+  <script type="module" src="shared-panels-bundle.js"></script>
 </body>
 </html>

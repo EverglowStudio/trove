@@ -2,5 +2,8 @@
   "name": "trove-browser-helper-extension",
   "private": true,
   "type": "module",
-  "scripts": { "test:contract": "node --test tests/*.test.mjs" }
+  "scripts": {
+    "build:panels": "bun build-shared-panels.mjs",
+    "test:contract": "node --test tests/*.test.mjs"
+  }
 }

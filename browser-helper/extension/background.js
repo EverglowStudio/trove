@@ -7,6 +7,13 @@ import { NATIVE_HOST, NativeSession, validBrowserId } from "./native-session.js"
 import { CredentialStatusView } from "./account-status.js";
 import { registerDevReload } from "./dev-reload.js";
 import {
+  MAX_PENDING_UI_RECEIPTS,
+  PANEL_SYNC_PORT_NAME,
+  PendingReceiptJournal,
+  markBridgeStateJobsStale,
+  normalizeVersionFrontier
+} from "./panel-bridge.js";
+import {
   DEFAULT_MIN_IMAGE_DIMENSION,
   MAX_HLS_PLAYLIST_BYTES,
   MediaSniffer,
@@ -67,6 +74,21 @@ function isMutatingBridgeAction(action) {
 let opening;
 let connection;
 let bridgeState = { host_connected: false, nodes: [], preferences: {}, jobs: [] };
+let bridgeRouteGeneration = 1;
+let bridgeSnapshotRevision = 0;
+let bridgeDisconnectedAtMs = null;
+const panelPorts = new Set();
+const panelReceiptJournal = new PendingReceiptJournal(chrome.storage?.local);
+const settledUiReceipts = new Map();
+const PANEL_TRANSPORT_UNCERTAIN_CODES = new Set([
+  "host_unavailable",
+  "node_offline",
+  "unconfirmed",
+  "deadline_exceeded",
+  "channel_closed",
+  "outcome_unknown",
+  "unavailable"
+]);
 const pendingBridgeRpcs = new Map();
 const receiptStep = (action) => sendBridgeRpc(action, BRIDGE_RPC_TIMEOUT_MS, uuidv7(), true);
 const receipts = new CaptureReceipts(chrome.storage.session, broadcastBridgeState, receiptStep);
@@ -129,21 +151,449 @@ function taskSnapshot() {
   };
 }
 
+function panelSnapshotPayload({ authoritativePending = false } = {}) {
+  const connected = isBridgeConnected();
+  const connecting = isPortOpen() && !connected;
+  return {
+    ok: true,
+    route_generation: bridgeRouteGeneration,
+    revision: bridgeSnapshotRevision,
+    connected,
+    connecting,
+    stale: !connected || bridgeState?.host_connected === false || bridgeState?.observation_stale === true,
+    disconnected_at_ms: bridgeDisconnectedAtMs,
+    state: bridgeState,
+    pending_receipts: panelReceiptJournal.values(),
+    pending_receipts_authoritative: authoritativePending,
+    settled_receipts: [...settledUiReceipts.values()],
+    ...taskSnapshot()
+  };
+}
+
+function postToPanelPort(port, frame) {
+  try {
+    port.postMessage(frame);
+  } catch {
+    panelPorts.delete(port);
+  }
+}
+
+function broadcastPanelPorts(frame) {
+  for (const port of Array.from(panelPorts)) {
+    postToPanelPort(port, frame);
+  }
+}
+
+function recordSettledUiReceipt(record, statusObj) {
+  const settled = Object.freeze({
+    ...record,
+    status: Object.freeze(statusObj),
+    updated_at_ms: Date.now()
+  });
+  settledUiReceipts.set(settled.command_id, settled);
+  while (settledUiReceipts.size > MAX_PENDING_UI_RECEIPTS) {
+    const oldest = settledUiReceipts.keys().next().value;
+    settledUiReceipts.delete(oldest);
+  }
+  return settled;
+}
+
+function applyAuthoritativeReceiptsFromBridgeState(state) {
+  const receiptsMap = state?.command_receipts;
+  if (!receiptsMap || typeof receiptsMap !== "object") return false;
+  let changed = false;
+  for (const pending of panelReceiptJournal.values()) {
+    const match = receiptsMap[pending.command_id];
+    if (!match || typeof match !== "object") continue;
+    if (match.status === "succeeded" && match.receipt) {
+      recordSettledUiReceipt(pending, { status: "succeeded", receipt: match.receipt });
+      void panelReceiptJournal.remove(pending.command_id, { flush: false });
+      changed = true;
+    } else if (match.status === "failed" && match.error) {
+      recordSettledUiReceipt(pending, { status: "failed", error: match.error });
+      void panelReceiptJournal.remove(pending.command_id, { flush: false });
+      changed = true;
+    }
+  }
+  if (changed) {
+    void panelReceiptJournal.persist();
+  }
+  return changed;
+}
+
+/**
+ * Reconcile every persisted pending UI command receipt strictly by its original
+ * `command_id` using read-only native queries (NEVER duplicating non-idempotent
+ * writes). Confirmed receipts are cleared from `chrome.storage.local`; unconfirmed
+ * ones remain marked `unknown_awaiting_reconcile`.
+ */
+async function reconcilePersistedUiReceipts() {
+  await panelReceiptJournal.hydrate();
+  if (panelReceiptJournal.size === 0 || !isPortOpen()) {
+    return panelReceiptJournal.values();
+  }
+
+  let dirty = false;
+  for (const entry of panelReceiptJournal.values()) {
+    // 1) Check whether the latest authoritative bridgeState already confirmed this command_id.
+    const inline = bridgeState?.command_receipts?.[entry.command_id];
+    if (inline?.status === "succeeded" && inline.receipt) {
+      recordSettledUiReceipt(entry, { status: "succeeded", receipt: inline.receipt });
+      await panelReceiptJournal.remove(entry.command_id, { flush: false });
+      dirty = true;
+      continue;
+    }
+    if (inline?.status === "failed" && inline.error) {
+      recordSettledUiReceipt(entry, { status: "failed", error: inline.error });
+      await panelReceiptJournal.remove(entry.command_id, { flush: false });
+      dirty = true;
+      continue;
+    }
+
+    // 2) Send a strictly read-only lookup by original command_id (never re-dispatching the write).
+    if (entry.action_key.startsWith("job.") && entry.node_id) {
+      const resp = await sendBridgeRpc(
+        { kind: "get_job", node_id: entry.node_id, command_id: entry.target_entity_id },
+        BRIDGE_RPC_TIMEOUT_MS,
+        uuidv7(),
+        true
+      );
+      const job = resp?.result?.type === "job_updated" ? resp.result.job : null;
+      if (job && job.command_id === entry.target_entity_id) {
+        const expectedStates = entry.action_key === "job.cancel"
+          ? new Set(["cancelled", "failed", "completed", "succeeded"])
+          : entry.action_key === "job.pause"
+            ? new Set(["paused", "completed", "succeeded", "cancelled"])
+            : new Set(["running", "pending", "completed", "succeeded"]);
+        if (expectedStates.has(job.state)) {
+          recordSettledUiReceipt(entry, {
+            status: "succeeded",
+            receipt: { command_id: entry.command_id, detail: job }
+          });
+          await panelReceiptJournal.remove(entry.command_id, { flush: false });
+          dirty = true;
+          continue;
+        }
+      }
+      if (entry.status.status !== "unknown_awaiting_reconcile") {
+        await panelReceiptJournal.upsert(
+          {
+            ...entry,
+            status: { status: "unknown_awaiting_reconcile", reason: "awaiting_job_reconcile" },
+            updated_at_ms: Date.now()
+          },
+          { flush: false }
+        );
+        dirty = true;
+      }
+      continue;
+    }
+
+    const resp = await sendBridgeRpc(
+      {
+        kind: "get_command_receipt",
+        command_id: entry.command_id,
+        target_entity_id: entry.target_entity_id,
+        action_key: entry.action_key
+      },
+      BRIDGE_RPC_TIMEOUT_MS,
+      uuidv7(),
+      true
+    );
+    const result = resp?.result;
+    if (result?.type === "command_receipt" && result.command_id === entry.command_id) {
+      if (result.status === "succeeded" && result.receipt) {
+        recordSettledUiReceipt(entry, { status: "succeeded", receipt: result.receipt });
+        await panelReceiptJournal.remove(entry.command_id, { flush: false });
+        dirty = true;
+        continue;
+      }
+      if (result.status === "failed" && result.error) {
+        recordSettledUiReceipt(entry, { status: "failed", error: result.error });
+        await panelReceiptJournal.remove(entry.command_id, { flush: false });
+        dirty = true;
+        continue;
+      }
+    }
+
+    // Unconfirmed: retain original command_id in chrome.storage.local under UnknownAwaitingReconcile.
+    const nextReason = result?.code ?? "receipt_unconfirmed";
+    if (entry.status.status !== "unknown_awaiting_reconcile" || entry.status.reason !== nextReason) {
+      await panelReceiptJournal.upsert(
+        {
+          ...entry,
+          status: { status: "unknown_awaiting_reconcile", reason: nextReason },
+          updated_at_ms: Date.now()
+        },
+        { flush: false }
+      );
+      dirty = true;
+    }
+  }
+
+  if (dirty) {
+    await panelReceiptJournal.persist();
+  }
+  return panelReceiptJournal.values();
+}
+
+let panelResyncInFlight = null;
+
+async function handlePanelResync({ reconnect = true } = {}) {
+  if (panelResyncInFlight) {
+    return panelResyncInFlight;
+  }
+  panelResyncInFlight = (async () => {
+    await Promise.all([
+      panelReceiptJournal.hydrate(),
+      hydrateUnconfirmedOps(),
+      receipts.restore().catch(() => {}),
+      relayReceipts.restore()
+    ]);
+
+    if (reconnect) {
+      if (connection?.closing) {
+        await connection.closing.catch(() => {});
+      }
+      if (!isPortOpen()) {
+        await open();
+      }
+    }
+
+    if (isPortOpen()) {
+      // Request a full authoritative snapshot from Native Messaging before reconciling receipts.
+      const fullResp = await sendBridgeRpc({ kind: "get_bridge_state" });
+      if (fullResp?.result?.type === "bridge_state" && fullResp.result.state) {
+        bridgeState = fullResp.result.state;
+        bridgeDisconnectedAtMs = null;
+        bridgeSnapshotRevision += 1;
+        applyAuthoritativeReceiptsFromBridgeState(bridgeState);
+      }
+      await reconcilePersistedUiReceipts();
+    }
+
+    const payload = panelSnapshotPayload({ authoritativePending: true });
+    broadcastPanelPorts({ type: "panel_full_snapshot", ...payload });
+    return payload;
+  })().finally(() => {
+    panelResyncInFlight = null;
+  });
+  return panelResyncInFlight;
+}
+
+async function handlePanelCommand(message) {
+  await panelReceiptJournal.hydrate();
+  const commandId = typeof message.command_id === "string" && message.command_id ? message.command_id : uuidv7();
+  const actionKey = typeof message.action_key === "string" ? message.action_key : "";
+  const targetEntityId = typeof message.target_entity_id === "string" ? message.target_entity_id : "";
+  const nativeAction = message.native_action && typeof message.native_action === "object" ? message.native_action : null;
+
+  if (!actionKey || !targetEntityId || !nativeAction) {
+    return {
+      ok: false,
+      command_id: commandId,
+      status: "failed",
+      error: { code: "invalid_argument", message: "Invalid panel command payload", retryable: false }
+    };
+  }
+
+  // Deduplicate by original command_id so reconnects / double-clicks NEVER duplicate writes.
+  const existingPending = panelReceiptJournal.get(commandId);
+  if (existingPending) {
+    return {
+      ok: true,
+      deduplicated: true,
+      command_id: commandId,
+      status: existingPending.status.status,
+      reason: existingPending.status.reason ?? null,
+      record: existingPending
+    };
+  }
+  const existingSettled = settledUiReceipts.get(commandId);
+  if (existingSettled) {
+    return {
+      ok: existingSettled.status.status === "succeeded",
+      deduplicated: true,
+      command_id: commandId,
+      status: existingSettled.status.status,
+      receipt: existingSettled.status.receipt ?? null,
+      error: existingSettled.status.error ?? null,
+      record: existingSettled
+    };
+  }
+
+  const activeSameTarget = panelReceiptJournal.findActiveByTarget(targetEntityId);
+  if (activeSameTarget) {
+    return {
+      ok: false,
+      deduplicated: true,
+      command_id: activeSameTarget.command_id,
+      status: "failed",
+      error: {
+        code: "conflict",
+        message: "Another command for this entity is still pending or awaiting reconciliation",
+        retryable: false
+      }
+    };
+  }
+
+  if (!isPortOpen()) {
+    return {
+      ok: false,
+      command_id: commandId,
+      status: "failed",
+      error: {
+        code: "failed_precondition",
+        message: "Disconnected from Trove native host — command was not sent",
+        retryable: true
+      }
+    };
+  }
+
+  const submittedAt = Number.isSafeInteger(message.submitted_at_ms) ? message.submitted_at_ms : Date.now();
+  const frozen = message.frozen && typeof message.frozen === "object" ? message.frozen : {};
+  const persisted = await panelReceiptJournal.upsert(
+    {
+      command_id: commandId,
+      category: message.category ?? "work_write",
+      action_key: actionKey,
+      target_entity_id: targetEntityId,
+      node_id: typeof message.node_id === "string" ? message.node_id : null,
+      frozen: {
+        ...frozen,
+        target_entity_id: targetEntityId,
+        expected_version: frozen.expected_version != null
+          ? normalizeVersionFrontier(frozen.expected_version)
+          : null
+      },
+      idempotent_reconcilable: message.idempotent_reconcilable !== false,
+      status: { status: "pending" },
+      submitted_at_ms: submittedAt,
+      updated_at_ms: submittedAt
+    },
+    { flush: true }
+  );
+
+  const wireAction = { ...nativeAction, command_id: nativeAction.command_id ?? commandId };
+  const frame = await sendBridgeRpc(wireAction, BRIDGE_RPC_TIMEOUT_MS, commandId);
+  const result = frame?.result;
+
+  if (result?.type === "command_receipt" && result.command_id === commandId) {
+    if (result.status === "succeeded" && result.receipt) {
+      await panelReceiptJournal.remove(commandId, { flush: true });
+      const settled = recordSettledUiReceipt(persisted, { status: "succeeded", receipt: result.receipt });
+      const snapshot = panelSnapshotPayload({ authoritativePending: true });
+      broadcastPanelPorts({ type: "panel_full_snapshot", ...snapshot });
+      return { ok: true, command_id: commandId, status: "succeeded", receipt: result.receipt, record: settled, snapshot };
+    }
+    if (result.status === "failed" && result.error) {
+      await panelReceiptJournal.remove(commandId, { flush: true });
+      const settled = recordSettledUiReceipt(persisted, { status: "failed", error: result.error });
+      const snapshot = panelSnapshotPayload({ authoritativePending: true });
+      broadcastPanelPorts({ type: "panel_full_snapshot", ...snapshot });
+      return { ok: false, command_id: commandId, status: "failed", error: result.error, record: settled, snapshot };
+    }
+  }
+
+  if (result?.type === "work_rating_updated") {
+    const confirmedVersion = result.confirmed_version != null ? normalizeVersionFrontier(result.confirmed_version) : [];
+    const defaultUndoToken = (actionKey === "work.rate" || actionKey === "work.clearRating")
+      ? {
+        work_id: targetEntityId,
+        restore_rating100: persisted.frozen.previous_rating100 ?? null,
+        confirmed_version: confirmedVersion,
+        original_command_id: commandId,
+        retain_playback: true
+      }
+      : null;
+    const receipt = {
+      command_id: commandId,
+      confirmed_version: result.confirmed_version != null ? confirmedVersion : null,
+      new_rating100: result.new_rating100 ?? null,
+      rating_cleared: Boolean(result.rating_cleared),
+      skipped_locked_fields: Array.isArray(result.skipped_locked_fields) ? result.skipped_locked_fields : [],
+      undo_token: result.undo_token
+        ? { ...result.undo_token, confirmed_version: normalizeVersionFrontier(result.undo_token.confirmed_version) }
+        : defaultUndoToken
+    };
+    await panelReceiptJournal.remove(commandId, { flush: true });
+    const settled = recordSettledUiReceipt(persisted, { status: "succeeded", receipt });
+    const snapshot = panelSnapshotPayload({ authoritativePending: true });
+    broadcastPanelPorts({ type: "panel_full_snapshot", ...snapshot });
+    return { ok: true, command_id: commandId, status: "succeeded", receipt, record: settled, snapshot };
+  }
+
+  if (result?.type === "job_updated" && result.job) {
+    const receipt = { command_id: commandId, detail: result.job };
+    await panelReceiptJournal.remove(commandId, { flush: true });
+    const settled = recordSettledUiReceipt(persisted, { status: "succeeded", receipt });
+    const snapshot = panelSnapshotPayload({ authoritativePending: true });
+    broadcastPanelPorts({ type: "panel_full_snapshot", ...snapshot });
+    return { ok: true, command_id: commandId, status: "succeeded", receipt, record: settled, snapshot };
+  }
+
+  if (result?.type === "error" && !PANEL_TRANSPORT_UNCERTAIN_CODES.has(result.code)) {
+    const error = {
+      code: result.code ?? "failed",
+      message: typeof result.message === "string" && result.message ? result.message : `Command failed (${result.code ?? "failed"})`,
+      error_id: result.error_id ?? null,
+      retryable: Boolean(result.retryable)
+    };
+    await panelReceiptJournal.remove(commandId, { flush: true });
+    const settled = recordSettledUiReceipt(persisted, { status: "failed", error });
+    const snapshot = panelSnapshotPayload({ authoritativePending: true });
+    broadcastPanelPorts({ type: "panel_full_snapshot", ...snapshot });
+    return { ok: false, command_id: commandId, status: "failed", error, record: settled, snapshot };
+  }
+
+  // Transport disconnect, timeout, or unknown outcome: keep original command_id in chrome.storage.local
+  // under UnknownAwaitingReconcile for post-reconnect reconciliation.
+  const reason = result?.code ?? "transport_disconnected";
+  const uncertain = await panelReceiptJournal.upsert(
+    {
+      ...persisted,
+      status: { status: "unknown_awaiting_reconcile", reason },
+      updated_at_ms: Date.now()
+    },
+    { flush: true }
+  );
+  const snapshot = panelSnapshotPayload({ authoritativePending: true });
+  broadcastPanelPorts({ type: "panel_full_snapshot", ...snapshot });
+  return {
+    ok: false,
+    command_id: commandId,
+    status: "unknown_awaiting_reconcile",
+    reason,
+    record: uncertain,
+    snapshot
+  };
+}
+
 function broadcastBridgeState() {
   const target = captureTarget(bridgeState);
   if (target !== pageTarget) {
     pageTarget = target;
     pageImports.refresh();
   }
-  if (typeof chrome?.runtime?.sendMessage !== "function") return;
   const connected = isBridgeConnected();
   const connecting = isPortOpen() && !connected;
+  if (panelPorts.size > 0) {
+    broadcastPanelPorts({
+      type: "panel_full_snapshot",
+      ...panelSnapshotPayload({ authoritativePending: panelReceiptJournal.hydrated })
+    });
+  }
+  if (typeof chrome?.runtime?.sendMessage !== "function") return;
   try {
     void Promise.resolve(chrome.runtime.sendMessage({
       type: "bridge_state_push",
+      route_generation: bridgeRouteGeneration,
       connected,
       connecting,
+      stale: !connected || bridgeState?.host_connected === false || bridgeState?.observation_stale === true,
       state: bridgeState,
+      ...(panelReceiptJournal.size > 0 ? { pending_receipts: panelReceiptJournal.values() } : {}),
+      ...(settledUiReceipts.size > 0 ? { settled_receipts: [...settledUiReceipts.values()] } : {}),
       ...taskSnapshot()
     })).catch(() => {});
   } catch { /* No popup or SidePanel currently listening. */ }
@@ -629,8 +1079,21 @@ async function reconnectLater() {
 function teardown(current, disconnect) {
   if (current.closing) return current.closing;
   current.status.clear();
-  bridgeState = { ...bridgeState, host_connected: false };
+  bridgeRouteGeneration += 1;
+  bridgeSnapshotRevision += 1;
+  bridgeDisconnectedAtMs = Date.now();
+  bridgeState = markBridgeStateJobsStale(bridgeState, "disconnected", bridgeDisconnectedAtMs);
   for (const id of [...pendingBridgeRpcs.keys()]) interruptBridgeRpc(id);
+  if (panelReceiptJournal.size > 0) {
+    void panelReceiptJournal.markAllInFlightUnknown("native_port_disconnected", bridgeDisconnectedAtMs);
+  }
+  if (panelPorts.size > 0) {
+    broadcastPanelPorts({
+      type: "panel_disconnect",
+      reason: disconnect ? "protocol_failure" : "native_port_disconnected",
+      ...panelSnapshotPayload({ authoritativePending: panelReceiptJournal.hydrated })
+    });
+  }
   broadcastBridgeState();
   current.closing = (async () => {
     await current.session.close();
@@ -658,6 +1121,7 @@ async function open() {
     }
     if (!validBrowserId(browserId)) throw new Error("Invalid browser identity");
     const port = chrome.runtime.connectNative(NATIVE_HOST);
+    bridgeRouteGeneration += 1;
     const current = { port, session: undefined, closing: undefined, confirmed: false, status: new CredentialStatusView(browserId) };
     current.session = new NativeSession(chrome, (frame) => port.postMessage(frame), {
       protocolFailure: () => { void teardown(current, true); }
@@ -672,8 +1136,21 @@ async function open() {
       }
       if (frame?.type === "bridge_state" && frame.state && typeof frame.state === "object") {
         current.confirmed = true;
+        bridgeSnapshotRevision += 1;
+        bridgeDisconnectedAtMs = null;
         bridgeState = frame.state;
+        applyAuthoritativeReceiptsFromBridgeState(bridgeState);
         broadcastBridgeState();
+        if (panelPorts.size > 0 || panelReceiptJournal.size > 0) {
+          void reconcilePersistedUiReceipts().then(() => {
+            if (panelPorts.size > 0) {
+              broadcastPanelPorts({
+                type: "panel_full_snapshot",
+                ...panelSnapshotPayload({ authoritativePending: true })
+              });
+            }
+          }).catch(() => {});
+        }
         return;
       }
       if (frame?.type === "bridge_response" && typeof frame.request_id === "string") {
@@ -942,12 +1419,90 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     void writeUiPrefs(message.prefs).then(respond);
     return true;
   }
+  if (message?.type === "panel_resync") {
+    void handlePanelResync({ reconnect: message.reconnect !== false }).then(respond, () => {
+      respond(panelSnapshotPayload({ authoritativePending: panelReceiptJournal.hydrated }));
+    });
+    return true;
+  }
+  if (message?.type === "panel_command") {
+    void handlePanelCommand(message).then(respond, () => {
+      respond({
+        ok: false,
+        command_id: message.command_id ?? null,
+        status: "unknown_awaiting_reconcile",
+        reason: "panel_command_error"
+      });
+    });
+    return true;
+  }
+  if (message?.type === "panel_reconcile") {
+    void handlePanelResync({ reconnect: true }).then(respond, () => {
+      respond(panelSnapshotPayload({ authoritativePending: panelReceiptJournal.hydrated }));
+    });
+    return true;
+  }
+  if (message?.type === "panel_dismiss_receipt" && typeof message.command_id === "string") {
+    settledUiReceipts.delete(message.command_id);
+    respond({ ok: true });
+    return false;
+  }
+  if (message?.type === "panel_view_query") {
+    void (async () => {
+      if (isPortOpen()) {
+        const resp = await sendBridgeRpc({
+          kind: "query_library_works",
+          query_text: typeof message.query_text === "string" ? message.query_text : "",
+          rating_filter: typeof message.rating_filter === "string" ? message.rating_filter : "all",
+          batch_work_ids: Array.isArray(message.batch_work_ids) ? message.batch_work_ids : null
+        });
+        if (resp?.result?.type === "bridge_state" && resp.result.state) {
+          bridgeState = resp.result.state;
+          bridgeSnapshotRevision += 1;
+        } else if (resp?.result?.type === "library_works" && resp.result.library) {
+          bridgeState = { ...bridgeState, library: resp.result.library };
+          bridgeSnapshotRevision += 1;
+        }
+      }
+      respond({ ok: true, snapshot: panelSnapshotPayload({ authoritativePending: panelReceiptJournal.hydrated }) });
+    })();
+    return true;
+  }
   if (message?.type === "probe_hls_playlist" && typeof message.url === "string") {
     void probeHlsPlaylist(message.url, message.bandwidthBps ?? null).then(respond);
     return true;
   }
   return false;
 });
+
+if (chrome.runtime?.onConnect?.addListener) {
+  chrome.runtime.onConnect.addListener((port) => {
+    if (!port || port.name !== PANEL_SYNC_PORT_NAME || !isTrustedExtensionPageSender(port.sender, chrome.runtime)) {
+      try { port?.disconnect?.(); } catch { /* Ignore closed port. */ }
+      return;
+    }
+    panelPorts.add(port);
+    port.onDisconnect?.addListener?.(() => {
+      // Closing a Popup or SidePanel only detaches UI observation; never cancel Rust/host work.
+      panelPorts.delete(port);
+    });
+    port.onMessage?.addListener?.((msg) => {
+      if (!msg || typeof msg !== "object") return;
+      if (msg.type === "panel_resync" || msg.type === "panel_reconcile") {
+        void handlePanelResync({ reconnect: msg.reconnect !== false }).catch(() => {});
+      } else if (msg.type === "panel_command") {
+        void handlePanelCommand(msg).catch(() => {});
+      } else if (msg.type === "panel_dismiss_receipt" && typeof msg.command_id === "string") {
+        settledUiReceipts.delete(msg.command_id);
+      }
+    });
+    void handlePanelResync({ reconnect: false }).then((payload) => {
+      if (panelPorts.has(port)) {
+        postToPanelPort(port, { type: "panel_full_snapshot", ...payload });
+      }
+    }).catch(() => {});
+  });
+}
 
 registerDevReload(chrome);
 void hydrateUnconfirmedOps();

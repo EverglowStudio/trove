@@ -1,0 +1,262 @@
+#!/usr/bin/env bun
+// Offline reproducible bundler for Chrome MV3 Popup & SidePanel shared UI
+// (`@trove/components` + `@trove/panels` -> browser ESM + CSS, zero external network).
+import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+if (typeof globalThis.Bun?.build !== "function") {
+  throw new Error("Run this script with Bun (e.g. `bun build-shared-panels.mjs`).");
+}
+
+const EXT_DIR = dirname(fileURLToPath(import.meta.url));
+const REPO_ROOT = resolve(EXT_DIR, "../..");
+const WORKSPACE_ROOT = resolve(REPO_ROOT, "..");
+const ALT_TROVE_ROOT = resolve(WORKSPACE_ROOT, "../trove");
+
+const ENTRY_PATH = join(EXT_DIR, "panel-app.tsx");
+const OUT_BUNDLE_JS = join(EXT_DIR, "shared-panels-bundle.js");
+const OUT_CSS = join(EXT_DIR, "shared-panels.css");
+const POPUP_CSS = join(EXT_DIR, "popup.css");
+
+const COMPONENTS_ENTRY = join(REPO_ROOT, "packages/components/src/index.ts");
+const PANELS_ENTRY = join(REPO_ROOT, "packages/panels/src/index.ts");
+const COMPONENTS_CSS = join(REPO_ROOT, "packages/components/src/style.css");
+const PANELS_CSS = join(REPO_ROOT, "packages/panels/src/style.css");
+
+const CSS_START_MARKER = "/* BEGIN SHARED TROVE PANELS CSS */";
+const CSS_END_MARKER = "/* END SHARED TROVE PANELS CSS */";
+
+function findPackageDir(pkgName) {
+  const candidates = [
+    join(REPO_ROOT, "apps/web/node_modules", pkgName),
+    join(REPO_ROOT, "packages/panels/node_modules", pkgName),
+    join(REPO_ROOT, "packages/components/node_modules", pkgName),
+    join(REPO_ROOT, "node_modules", pkgName),
+    join(ALT_TROVE_ROOT, "apps/web/node_modules", pkgName),
+    join(ALT_TROVE_ROOT, "packages/media-ui/node_modules", pkgName),
+    join(ALT_TROVE_ROOT, "node_modules", pkgName),
+  ];
+  for (const dir of candidates) {
+    if (existsSync(join(dir, "package.json"))) return dir;
+  }
+
+  for (const root of [REPO_ROOT, ALT_TROVE_ROOT]) {
+    const bunStore = join(root, "node_modules/.bun");
+    if (!existsSync(bunStore)) continue;
+    const prefix = `${pkgName.replace("/", "+")}@`;
+    for (const entry of readdirSync(bunStore).sort()) {
+      if (!entry.startsWith(prefix)) continue;
+      const pkgDir = join(bunStore, entry, "node_modules", pkgName);
+      if (existsSync(join(pkgDir, "package.json"))) return pkgDir;
+    }
+  }
+
+  throw new Error(`Unable to locate offline package "${pkgName}" in workspace node_modules.`);
+}
+
+const REACT_DIR = findPackageDir("react");
+const REACT_DOM_DIR = findPackageDir("react-dom");
+const SCHEDULER_DIR = findPackageDir("scheduler");
+
+const STATIC_SPECIFIERS = new Map([
+  ["@trove/components", COMPONENTS_ENTRY],
+  ["@trove/panels", PANELS_ENTRY],
+  ["react", join(REACT_DIR, "index.js")],
+  ["react/jsx-runtime", join(REACT_DIR, "jsx-runtime.js")],
+  ["react/jsx-dev-runtime", join(REACT_DIR, "jsx-runtime.js")],
+  ["react-dom", join(REACT_DOM_DIR, "index.js")],
+  ["react-dom/client", join(REACT_DOM_DIR, "client.js")],
+  ["scheduler", join(SCHEDULER_DIR, "index.js")],
+]);
+
+const offlineWorkspacePlugin = {
+  name: "trove-offline-workspace-resolver",
+  setup(build) {
+    build.onResolve({ filter: /^(@trove\/(components|panels)|react(-dom)?(\/.*)?|scheduler)$/ }, (args) => {
+      const target = STATIC_SPECIFIERS.get(args.path);
+      if (target) {
+        return { path: target };
+      }
+      return undefined;
+    });
+  },
+};
+
+const result = await Bun.build({
+  entrypoints: [ENTRY_PATH],
+  outdir: EXT_DIR,
+  naming: "shared-panels-bundle.js",
+  target: "browser",
+  format: "esm",
+  minify: false,
+  sourcemap: "none",
+  external: ["./panel-bridge.js"],
+  define: {
+    "process.env.NODE_ENV": '"production"',
+  },
+  plugins: [offlineWorkspacePlugin],
+});
+
+if (!result.success) {
+  for (const log of result.logs) {
+    console.error(log);
+  }
+  throw new Error("Bundling shared-panels-bundle.js failed.");
+}
+
+const bundleText = readFileSync(OUT_BUNDLE_JS, "utf8");
+const forbiddenTokens = [
+  ["Web", "Assembly"].join(""),
+  [".wa", "sm"].join(""),
+  ["initMedia", "Bindings"].join(""),
+  ["ev", "al("].join(""),
+  ["new Func", "tion"].join(""),
+];
+for (const token of forbiddenTokens) {
+  if (bundleText.includes(token)) {
+    throw new Error(`Forbidden token "${token}" detected in ${OUT_BUNDLE_JS}`);
+  }
+}
+
+function stripTailwindDirectives(css) {
+  return css
+    .replace(/^@import\s+"tailwindcss";\s*$/gm, "")
+    .replace(/^@source\s+"[^"]+";\s*$/gm, "")
+    .trim();
+}
+
+const extensionOverridesCss = `
+/* Chrome MV3 extension theme & narrow-viewport overrides (zero horizontal overflow) */
+@media (prefers-color-scheme: dark) {
+  :root {
+    --trove-bg: #171c19;
+    --trove-surface: #1e2421;
+    --trove-surface-elevated: #252c28;
+    --trove-surface-hover: #2a332e;
+    --trove-surface-selected: #283b31;
+    --trove-border: #323c36;
+    --trove-border-strong: #46544c;
+    --trove-text: #e6ece7;
+    --trove-text-muted: #9fafa4;
+    --trove-text-subtle: #7f9084;
+    --trove-accent: #68a484;
+    --trove-accent-strong: #81bc9c;
+    --trove-accent-soft: #23382d;
+    --trove-accent-contrast: #0f1713;
+    --trove-success: #79c394;
+    --trove-success-bg: #1e3326;
+    --trove-warning: #e0b35e;
+    --trove-warning-bg: #362c18;
+    --trove-danger: #e4837e;
+    --trove-danger-bg: #3b201f;
+    --trove-star-filled: #e5b44e;
+    --trove-star-empty: #55635a;
+    --trove-focus-ring: #7cb998;
+  }
+}
+
+.shared-connection-slot {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+  max-width: 34%;
+  flex: none;
+}
+
+.trove-ext-conn-strip {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.trove-ext-conn-strip .trove-badge {
+  padding: 1px 6px;
+  font-size: 10px;
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.shared-panel-root,
+.trove-ext-shared-jobs,
+.trove-ext-sidepanel-workspace {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.trove-ext-shared-jobs .trove-panel,
+.trove-ext-sidepanel-workspace .trove-panel,
+.trove-ext-shared-jobs .trove-progress-row,
+.trove-ext-sidepanel-workspace .trove-progress-row,
+.trove-ext-sidepanel-workspace .trove-inspector,
+.trove-ext-sidepanel-workspace .trove-batch-summary {
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+}
+
+.trove-ext-shared-jobs .trove-panel-toolbar,
+.trove-ext-sidepanel-workspace .trove-panel-toolbar {
+  padding: 6px 8px;
+}
+
+.trove-ext-shared-jobs .trove-progress-row,
+.trove-ext-sidepanel-workspace .trove-progress-row {
+  padding: 8px 10px;
+}
+
+.trove-ext-shared-jobs .trove-batch-counts,
+.trove-ext-sidepanel-workspace .trove-batch-counts {
+  grid-template-columns: repeat(auto-fill, minmax(96px, 1fr));
+}
+
+body.is-sidepanel .tab-bar {
+  grid-template-columns: repeat(4, 1fr);
+}
+`.trim();
+
+const sharedCss = [
+  "/* Generated by build-shared-panels.mjs from @trove/components and @trove/panels */",
+  stripTailwindDirectives(readFileSync(COMPONENTS_CSS, "utf8")),
+  stripTailwindDirectives(readFileSync(PANELS_CSS, "utf8")),
+  extensionOverridesCss,
+  "",
+].join("\n\n");
+
+writeFileSync(OUT_CSS, sharedCss, "utf8");
+
+const popupCssOriginal = readFileSync(POPUP_CSS, "utf8");
+const startIdx = popupCssOriginal.indexOf(CSS_START_MARKER);
+const endIdx = popupCssOriginal.indexOf(CSS_END_MARKER);
+const wrappedBlock = `${CSS_START_MARKER}\n${sharedCss}${CSS_END_MARKER}\n`;
+let nextPopupCss;
+if (startIdx >= 0 && endIdx > startIdx) {
+  nextPopupCss =
+    popupCssOriginal.slice(0, startIdx) +
+    wrappedBlock +
+    popupCssOriginal.slice(endIdx + CSS_END_MARKER.length).replace(/^\n*/, "");
+} else {
+  nextPopupCss = `${popupCssOriginal.trimEnd()}\n\n${wrappedBlock}`;
+}
+writeFileSync(POPUP_CSS, nextPopupCss, "utf8");
+
+console.log(
+  JSON.stringify(
+    {
+      ok: true,
+      bundle: OUT_BUNDLE_JS,
+      bundle_bytes: Buffer.byteLength(bundleText, "utf8"),
+      css: OUT_CSS,
+      css_bytes: Buffer.byteLength(sharedCss, "utf8"),
+      popup_css_synced: true,
+    },
+    null,
+    2,
+  ),
+);
