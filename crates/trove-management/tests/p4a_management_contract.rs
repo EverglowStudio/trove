@@ -4614,3 +4614,399 @@ async fn d05_resume_job_restarts_paused_regular_job_and_rejects_invalid_states()
 
     host.shutdown().await;
 }
+
+/// Regression test for back-to-back PauseJob -> ResumeJob over Connect RPC:
+/// Pausing an active run and immediately resuming it on the same `command_id` cleanly coordinates
+/// handoff and completes the job (never leaving the job stuck paused without a replacement).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn d05_pause_followed_immediately_by_resume_completes_job() {
+    let mut host = TestHost::open(&["ws-d05-drain"]).await;
+    let basic_state = Arc::new(Mutex::new(SyntheticPluginState::default()));
+    host.attach_plugin(BASIC_PROVIDER, false, basic_state.clone())
+        .await;
+    let client = host.mount_local_admin().await;
+
+    let source_id = host
+        .create_source("ws-d05-drain", BASIC_PROVIDER, "d05-drain-gallery")
+        .await;
+    let cmd_id = id();
+    client
+        .submit_job(Submit {
+            command_id: cmd_id.clone(),
+            source_id,
+            artifact: "v1-synthetic".into(),
+            max_file_bytes: 1024 * 1024,
+            start: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let discover_entered = Arc::new(Notify::new());
+    let discover_release = Arc::new(Notify::new());
+    {
+        let mut st = basic_state.lock().await;
+        st.discover_gate = Some((discover_entered.clone(), discover_release.clone()));
+    }
+    client
+        .start_job(Start {
+            command_id: cmd_id.clone(),
+            anonymous: true,
+            route: Some(direct_route()).into(),
+            return_on_admission: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), discover_entered.notified())
+        .await
+        .expect("job entered discover_gate");
+
+    {
+        let mut st = basic_state.lock().await;
+        st.discover_steps.push_back((
+            vec![
+                SyntheticTargetFile {
+                    id: "d05-drain/1.bin".into(),
+                    name: "1.bin".into(),
+                    bytes: b"drain-alpha".to_vec(),
+                },
+                SyntheticTargetFile {
+                    id: "d05-drain/2.bin".into(),
+                    name: "2.bin".into(),
+                    bytes: b"drain-beta".to_vec(),
+                },
+            ],
+            b"cp-d05-drain".to_vec(),
+        ));
+    }
+
+    let pause_mgmt = host.management.clone();
+    let pause_cmd = cmd_id.clone();
+    let pause_task = tokio::spawn(async move { pause_mgmt.pause(&pause_cmd).await });
+
+    // Wait until `pause_by_user` commits in SQL, then immediately fire `resume` concurrently.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        if let Ok(job) = host.management.job(&cmd_id).await
+            && (job.paused_by_user || job.state == "paused")
+        {
+            break;
+        }
+        assert!(tokio::time::Instant::now() < deadline, "pause did not commit");
+        tokio::task::yield_now().await;
+    }
+
+    let resumed_receipt = host.management.resume(&cmd_id).await.unwrap();
+    let _paused_receipt = tokio::time::timeout(Duration::from_secs(5), pause_task)
+        .await
+        .expect("pause completes")
+        .unwrap()
+        .unwrap();
+    assert_eq!(resumed_receipt.command_id, cmd_id);
+    assert!(
+        matches!(
+            resumed_receipt.state.as_str(),
+            "pending" | "running" | "completed"
+        ),
+        "resumed receipt must be active/completed, got {}",
+        resumed_receipt.state
+    );
+    assert!(!resumed_receipt.paused_by_user);
+
+    let finished = client
+        .wait_job(JobKey {
+            command_id: cmd_id.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(finished.command_id, cmd_id);
+    assert_eq!(finished.state, "completed");
+    assert_eq!(finished.published_files, 2);
+
+    host.shutdown().await;
+}
+
+/// Regression test for legacy v1 previews missing protection fields AND tampered v2 previews
+/// claiming completeness over a staged batch that actually contains indeterminate rows:
+/// NEITHER can execute `MayPause` against local subscriptions.
+#[tokio::test]
+async fn c03_legacy_v1_or_tampered_preview_against_indeterminate_batch_cannot_pause() {
+    use sea_orm::ConnectionTrait;
+
+    let mut host = TestHost::open(&["ws-c03-guard"]).await;
+    let paid_state = Arc::new(Mutex::new(SyntheticPluginState::default()));
+    let cancel_calls = host
+        .attach_plugin(PAID_PROVIDER, true, paid_state.clone())
+        .await;
+    let client = host.mount_local_admin().await;
+    let acct = host.create_account(PAID_PROVIDER, "remote-c03-guard").await;
+    let future_exp = 1_900_000_000_000i64;
+
+    // 1) Create a paid-sync-managed subscription (`guard-victim`).
+    {
+        let mut st = paid_state.lock().await;
+        st.inventory_pages.insert(
+            (COLLECTION_MEMBERSHIPS.into(), None),
+            PageResponse::Rows {
+                rows: vec![paid_membership(
+                    "guard-victim",
+                    "Guard Victim",
+                    "gold",
+                    true,
+                    Some(future_exp),
+                )],
+                next: None,
+            },
+        );
+    }
+    let seed_preview = client
+        .preview_paid_subscriptions(PaidSubscriptionPreviewRequest {
+            workspace_id: "ws-c03-guard".into(),
+            provider: PAID_PROVIDER.into(),
+            account_id: acct.clone(),
+            route: Some(direct_route()).into(),
+            preview_ttl_ms: Some(60_000),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    let seed_apply = client
+        .apply_paid_subscription_sync(ApplyPaidSubscriptionSyncRequest {
+            command_id: id(),
+            preview_id: seed_preview.preview_id,
+            node_id: seed_preview.node_id,
+            workspace_id: "ws-c03-guard".into(),
+            provider: PAID_PROVIDER.into(),
+            account_id: acct.clone(),
+            batch_id: seed_preview.batch_id,
+            rule_version: seed_preview.rule_version,
+            pause_missing: false,
+            expect_complete: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(seed_apply.created_count, 1);
+    let victim_sub_id = seed_apply.items[0].subscription_id.clone().unwrap();
+
+    // 2) Stage an inventory batch where `guard-victim` is indeterminate (`paid: None`).
+    let mut indet = paid_membership(
+        "guard-victim",
+        "Guard Victim",
+        "gold",
+        true,
+        Some(future_exp),
+    );
+    if let p::InventoryObservation::Membership { ref mut membership } = indet {
+        membership.paid = None;
+    }
+    {
+        let mut st = paid_state.lock().await;
+        st.inventory_pages.clear();
+        st.inventory_pages.insert(
+            (COLLECTION_MEMBERSHIPS.into(), None),
+            PageResponse::Rows {
+                rows: vec![indet],
+                next: None,
+            },
+        );
+    }
+    let indet_preview = client
+        .preview_paid_subscriptions(PaidSubscriptionPreviewRequest {
+            workspace_id: "ws-c03-guard".into(),
+            provider: PAID_PROVIDER.into(),
+            account_id: acct.clone(),
+            route: Some(direct_route()).into(),
+            preview_ttl_ms: Some(60_000),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(!indet_preview.complete);
+
+    // 3) Inject a legacy v1 preview JSON row WITHOUT `indeterminate_count` / `protected_target_keys`
+    //    claiming `complete: true` and `MayPause` on `guard-victim`.
+    let legacy_preview_id = id();
+    let legacy_json = serde_json::json!({
+        "version": 1,
+        "preview_id": legacy_preview_id,
+        "node_id": host.node_id,
+        "workspace_id": "ws-c03-guard",
+        "provider": PAID_PROVIDER,
+        "account_id": acct,
+        "collection": COLLECTION_MEMBERSHIPS,
+        "batch_id": indet_preview.batch_id,
+        "rule_version": indet_preview.rule_version,
+        "account_revision": indet_preview.account_revision,
+        "credential_revision": indet_preview.credential_revision,
+        "identity_namespace": "creator",
+        "subscription_kind": "public_identity",
+        "interval_secs": 3600,
+        "route_policy": "inherit",
+        "created_at_ms": indet_preview.created_at_ms,
+        "expires_at_ms": indet_preview.expires_at_ms,
+        "complete": true,
+        "items": [{
+            "target_key": "guard-victim",
+            "display_name": "Guard Victim",
+            "status": 4,
+            "existing_subscription_id": victim_sub_id,
+            "paid": false
+        }]
+    });
+    let legacy_bytes = serde_json::to_vec(&legacy_json).unwrap();
+    let legacy_stmt = sea_orm::sea_query::Query::insert()
+        .into_table(sea_orm::sea_query::Alias::new("trove_management_record"))
+        .columns([
+            sea_orm::sea_query::Alias::new("id"),
+            sea_orm::sea_query::Alias::new("kind"),
+            sea_orm::sea_query::Alias::new("workspace"),
+            sea_orm::sea_query::Alias::new("provider"),
+            sea_orm::sea_query::Alias::new("remote_key"),
+            sea_orm::sea_query::Alias::new("revision"),
+            sea_orm::sea_query::Alias::new("payload"),
+        ])
+        .values_panic([
+            format!("ext:paid-sync-preview:legacy-{legacy_preview_id}").into(),
+            "paid-sync-preview".into(),
+            "ws-c03-guard".into(),
+            PAID_PROVIDER.into(),
+            legacy_preview_id.clone().into(),
+            1i64.into(),
+            legacy_bytes.into(),
+        ])
+        .to_owned();
+    host._platform
+        .connection()
+        .execute(&legacy_stmt)
+        .await
+        .unwrap();
+
+    let legacy_err = client
+        .apply_paid_subscription_sync(ApplyPaidSubscriptionSyncRequest {
+            command_id: id(),
+            preview_id: legacy_preview_id,
+            node_id: host.node_id.clone(),
+            workspace_id: "ws-c03-guard".into(),
+            provider: PAID_PROVIDER.into(),
+            account_id: acct.clone(),
+            batch_id: indet_preview.batch_id.clone(),
+            rule_version: indet_preview.rule_version,
+            pause_missing: true,
+            expect_complete: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        legacy_err.code,
+        connectrpc::ErrorCode::FailedPrecondition,
+        "legacy v1 preview without protection fields must be rejected"
+    );
+
+    // 4) Inject a tampered v2 preview claiming `complete: true, indeterminate_count: 0,
+    //    protected_target_keys: []` against the SAME staged batch that actually contains the
+    //    indeterminate row -> `apply_paid_subscription_sync` MUST re-verify the staged batch
+    //    observations and reject with FailedPrecondition!
+    let tampered_preview_id = id();
+    let tampered_json = serde_json::json!({
+        "version": 2,
+        "preview_id": tampered_preview_id,
+        "node_id": host.node_id,
+        "workspace_id": "ws-c03-guard",
+        "provider": PAID_PROVIDER,
+        "account_id": acct,
+        "collection": COLLECTION_MEMBERSHIPS,
+        "batch_id": indet_preview.batch_id,
+        "rule_version": indet_preview.rule_version,
+        "account_revision": indet_preview.account_revision,
+        "credential_revision": indet_preview.credential_revision,
+        "identity_namespace": "creator",
+        "subscription_kind": "public_identity",
+        "interval_secs": 3600,
+        "route_policy": "inherit",
+        "created_at_ms": indet_preview.created_at_ms,
+        "expires_at_ms": indet_preview.expires_at_ms,
+        "complete": true,
+        "indeterminate_count": 0,
+        "protected_target_keys": [],
+        "items": [{
+            "target_key": "guard-victim",
+            "display_name": "Guard Victim",
+            "status": 4,
+            "existing_subscription_id": victim_sub_id,
+            "paid": false
+        }]
+    });
+    let tampered_bytes = serde_json::to_vec(&tampered_json).unwrap();
+    let tampered_stmt = sea_orm::sea_query::Query::insert()
+        .into_table(sea_orm::sea_query::Alias::new("trove_management_record"))
+        .columns([
+            sea_orm::sea_query::Alias::new("id"),
+            sea_orm::sea_query::Alias::new("kind"),
+            sea_orm::sea_query::Alias::new("workspace"),
+            sea_orm::sea_query::Alias::new("provider"),
+            sea_orm::sea_query::Alias::new("remote_key"),
+            sea_orm::sea_query::Alias::new("revision"),
+            sea_orm::sea_query::Alias::new("payload"),
+        ])
+        .values_panic([
+            format!("ext:paid-sync-preview:tampered-{tampered_preview_id}").into(),
+            "paid-sync-preview".into(),
+            "ws-c03-guard".into(),
+            PAID_PROVIDER.into(),
+            tampered_preview_id.clone().into(),
+            1i64.into(),
+            tampered_bytes.into(),
+        ])
+        .to_owned();
+    host._platform
+        .connection()
+        .execute(&tampered_stmt)
+        .await
+        .unwrap();
+
+    let tampered_err = client
+        .apply_paid_subscription_sync(ApplyPaidSubscriptionSyncRequest {
+            command_id: id(),
+            preview_id: tampered_preview_id,
+            node_id: host.node_id.clone(),
+            workspace_id: "ws-c03-guard".into(),
+            provider: PAID_PROVIDER.into(),
+            account_id: acct,
+            batch_id: indet_preview.batch_id,
+            rule_version: indet_preview.rule_version,
+            pause_missing: true,
+            expect_complete: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        tampered_err.code,
+        connectrpc::ErrorCode::FailedPrecondition,
+        "tampered v2 preview referencing indeterminate batch must be rejected"
+    );
+
+    // Local subscription remains enabled and ZERO upstream unsubscribes happened.
+    let sub = client
+        .get_subscription(SubscriptionKey {
+            workspace_id: "ws-c03-guard".into(),
+            item_id: victim_sub_id,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    let draft: SubscriptionDraft = serde_json::from_slice(&sub.draft_json).unwrap();
+    assert!(draft.config.enabled, "protected subscription must stay enabled");
+    assert_eq!(cancel_calls.load(Ordering::SeqCst), 0);
+
+    host.shutdown().await;
+}

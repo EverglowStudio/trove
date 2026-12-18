@@ -845,3 +845,214 @@ async fn stalled_zero_speed_live_run_emits_periodic_heartbeats_without_fabricati
     let _ = finish_work.send(());
     driver.await.unwrap();
 }
+
+/// Regression test for cross-stage `stage_instance` leakage:
+/// When a target runs `SourceDownload` (`stage_instance = 11`) alongside synthetic writer
+/// `Transfer` (`stage_instance = 0`), the emitted `JobTarget` wire whose primary stage is
+/// `Transfer` MUST keep `stage_instance == 0` (NEVER inheriting `SourceDownload`'s `11`), while
+/// `stage_meters` and `ActiveTargetProgress` retain `11` strictly for `SourceDownload` and `0`
+/// strictly for `Transfer`.
+#[tokio::test(start_paused = true)]
+async fn synthetic_transfer_stage_never_inherits_source_download_stage_instance_on_job_target_wire()
+{
+    const MIB: u64 = 1024 * 1024;
+    let job = weft_ingest::JobKey {
+        namespace: "trove".into(),
+        command_id: uuid::Uuid::now_v7().to_string(),
+    };
+    let state = ProgressState::new(&job, "node");
+
+    let mut snap = ProgressSnapshot::unobserved(job.clone(), "node".into());
+    snap.attempt = Some(1);
+    snap.sequence = 1;
+    snap.durable_state = Some(JobState::Running);
+    snap.outcome = ProgressOutcome::Running;
+    snap.target_key = Some("target-a".into());
+    snap.targets_known = 1;
+    snap.targets_final = true;
+    snap.bytes_done_total = 25 * MIB;
+    snap.bytes_total = Some(100 * MIB);
+    snap.total_kind = ProgressTotalKind::Exact;
+    snap.stage = Some(Progress {
+        phase: ProgressPhase::SourceDownload.into(),
+        unit: ProgressUnit::Bytes.into(),
+        total_kind: ProgressTotalKind::Exact.into(),
+        stage_state: ProgressStageState::Running.into(),
+        completed: 50 * MIB,
+        total: Some(100 * MIB),
+        stage_instance: 11,
+        ..Default::default()
+    });
+    snap.active_targets = vec![weft_ingest::ActiveTargetProgress {
+        target_key: "target-a".into(),
+        phase: ProgressPhase::SourceDownload,
+        stage_state: ProgressStageState::Running,
+        unit: ProgressUnit::Bytes,
+        total_kind: ProgressTotalKind::Exact,
+        completed: 50 * MIB,
+        total: Some(100 * MIB),
+        received_bytes: 25 * MIB,
+        received_total: Some(100 * MIB),
+        duration_ms: 1000,
+    }];
+    state.ingest(snap);
+
+    let meter_snap = state.meter_snapshot();
+    let target_meter = meter_snap
+        .targets
+        .get("target-a")
+        .expect("target-a metered");
+    assert_eq!(target_meter.phase, TaskPhase::Transfer);
+    assert_eq!(
+        target_meter.stage_instance, 0,
+        "Transfer primary stage must keep stage_instance=0, not inherit SourceDownload's 11"
+    );
+
+    let mut wire_target = JobTarget {
+        target_key: "target-a".into(),
+        ..Default::default()
+    };
+    apply_target_meter_to_job_target(&mut wire_target, target_meter);
+    assert_eq!(wire_target.phase, TaskPhase::Transfer);
+    assert_eq!(
+        wire_target.stage_instance, 0,
+        "JobTarget wire for synthetic Transfer must keep stage_instance=0"
+    );
+    let dl_stage = wire_target
+        .stage_meters
+        .iter()
+        .find(|s| s.phase == TaskPhase::SourceDownload && s.unit == TaskUnit::Bytes)
+        .expect("SourceDownload stage meter");
+    let tx_stage = wire_target
+        .stage_meters
+        .iter()
+        .find(|s| s.phase == TaskPhase::Transfer && s.unit == TaskUnit::Bytes)
+        .expect("Transfer stage meter");
+    assert_eq!(dl_stage.stage_instance, 11);
+    assert_eq!(tx_stage.stage_instance, 0);
+
+    // ActiveTargetProgress's active stage IS SourceDownload -> retains 11 strictly for SourceDownload.
+    let progress_wire = state.consumer().latest();
+    assert_eq!(progress_wire.active_targets.len(), 1);
+    assert_eq!(progress_wire.active_targets[0].stage.phase, TaskPhase::SourceDownload);
+    assert_eq!(progress_wire.active_targets[0].stage.stage_instance, 11);
+    assert_eq!(progress_wire.active_targets[0].stage_instance, 11);
+}
+
+/// Regression test for lifecycle-wide heartbeats outside `observe_source`:
+/// `ProgressState::drive_heartbeats` must continue emitting periodic live heartbeats (<1s cadence)
+/// during BOTH pre-ingest admission/scratch waits (`TaskState::Running`, zero bytes) AND
+/// post-ingest publication/placement stalls (`TaskState::Draining`, after `observe_source` ends),
+/// then stop cleanly once work finishes.
+#[tokio::test(start_paused = true)]
+async fn live_heartbeats_continue_across_pre_ingest_admission_and_post_ingest_draining_stalls() {
+    const MIB: u64 = 1024 * 1024;
+    let job = weft_ingest::JobKey {
+        namespace: "trove".into(),
+        command_id: uuid::Uuid::now_v7().to_string(),
+    };
+    let progress = ProgressState::new(&job, "node");
+    let mut consumer = progress.consumer();
+
+    let (release_admission, admission_gate) = tokio::sync::oneshot::channel::<()>();
+    let (release_ingest, ingest_gate) = tokio::sync::oneshot::channel::<()>();
+    let (release_post_ingest, post_ingest_gate) = tokio::sync::oneshot::channel::<()>();
+
+    let mut snap = ProgressSnapshot::unobserved(job.clone(), "node".into());
+    snap.attempt = Some(1);
+    snap.sequence = 1;
+    snap.durable_state = Some(JobState::Running);
+    snap.outcome = ProgressOutcome::Running;
+    snap.target_key = Some("file-1".into());
+    snap.targets_known = 1;
+    snap.targets_final = true;
+    snap.bytes_done_total = 40 * MIB;
+    snap.bytes_total = Some(100 * MIB);
+    snap.total_kind = ProgressTotalKind::Exact;
+    let (_tx, rx) = watch::channel(snap);
+
+    let owner_progress = progress.clone();
+    let ingest_progress = progress.clone();
+    let owner = tokio::spawn(async move {
+        owner_progress
+            .drive_heartbeats(async move {
+                // Phase 1: Pre-ingest scratch/admission wait (outside observe_source).
+                let _ = admission_gate.await;
+                // Phase 2: Ingest observation (transitions to Draining on return).
+                ingest_progress
+                    .observe_source(WatchProgressSource(rx), async move {
+                        let _ = ingest_gate.await;
+                    })
+                    .await;
+                // Phase 3: Post-ingest publication/placement wait (outside observe_source, state=Draining).
+                let _ = post_ingest_gate.await;
+            })
+            .await
+    });
+    tokio::task::yield_now().await;
+
+    // Drain initial frame before advancing time.
+    let initial = consumer.message().await.unwrap();
+    assert_eq!(initial.state, TaskState::Running);
+    assert_eq!(initial.observation_status, ProgressObservationStatus::Live);
+    let mut prev_seq = initial.sequence;
+    let mut prev_sampled_at = initial.sampled_at_ms.unwrap_or(0);
+
+    // Phase 1 (>1.2s pre-ingest wait): must receive periodic heartbeats every LIVE_HEARTBEAT_INTERVAL.
+    for tick in 0..3 {
+        tokio::time::advance(LIVE_HEARTBEAT_INTERVAL).await;
+        tokio::task::yield_now().await;
+        let hb = tokio::time::timeout(Duration::from_millis(50), consumer.message())
+            .await
+            .expect("pre-ingest heartbeat must arrive within 500ms")
+            .expect("stream stays open during admission wait");
+        assert_eq!(hb.state, TaskState::Running);
+        assert_eq!(hb.observation_status, ProgressObservationStatus::Live);
+        assert!(!hb.observation_stale);
+        assert_eq!(hb.bytes_done_total, 0);
+        assert!(hb.sequence > prev_seq, "pre-ingest tick {tick} must advance sequence");
+        let ts = hb.sampled_at_ms.expect("sampled_at_ms");
+        assert!(ts > prev_sampled_at, "pre-ingest tick {tick} must advance sampled_at_ms");
+        prev_seq = hb.sequence;
+        prev_sampled_at = ts;
+    }
+
+    // Move through ingest and enter post-ingest draining phase (observe_source returns).
+    let _ = release_admission.send(());
+    tokio::task::yield_now().await;
+    let _ = release_ingest.send(());
+    tokio::task::yield_now().await;
+
+    let mut draining = consumer.message().await.unwrap();
+    while draining.state != TaskState::Draining {
+        draining = consumer.message().await.unwrap();
+    }
+    assert_eq!(draining.observation_status, ProgressObservationStatus::Live);
+    assert!(!draining.observation_stale);
+    assert_eq!(draining.bytes_done_total, 40 * MIB);
+    prev_seq = draining.sequence;
+    prev_sampled_at = draining.sampled_at_ms.unwrap_or(prev_sampled_at);
+
+    // Phase 3 (>1.2s post-ingest publication/placement wait while state == Draining):
+    // heartbeats MUST keep arriving at <=500ms cadence without fabricating bytes!
+    for tick in 0..3 {
+        tokio::time::advance(LIVE_HEARTBEAT_INTERVAL).await;
+        tokio::task::yield_now().await;
+        let hb = tokio::time::timeout(Duration::from_millis(50), consumer.message())
+            .await
+            .expect("post-ingest draining heartbeat must arrive within 500ms")
+            .expect("stream stays open during post-ingest publication/placement");
+        assert_eq!(hb.state, TaskState::Draining);
+        assert_eq!(hb.observation_status, ProgressObservationStatus::Live);
+        assert!(!hb.observation_stale);
+        assert_eq!(hb.bytes_done_total, 40 * MIB);
+        assert!(hb.sequence > prev_seq, "draining tick {tick} must advance sequence");
+        let ts = hb.sampled_at_ms.expect("sampled_at_ms");
+        assert!(ts > prev_sampled_at, "draining tick {tick} must advance sampled_at_ms");
+        prev_seq = hb.sequence;
+        prev_sampled_at = ts;
+    }
+
+    let _ = release_post_ingest.send(());
+    owner.await.unwrap();
+}

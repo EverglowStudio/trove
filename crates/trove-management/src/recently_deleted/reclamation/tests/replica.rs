@@ -66,10 +66,13 @@ impl Authority {
             }),
         )
         .with_trash_scope(TrashScope::library_owner(WORKSPACE).unwrap());
-        let router = association.register(router(Handler::Owner {
-            owner: node.owner.clone(),
-            allow_proxy: false,
-        }));
+        let scope = peer_scope();
+        let router = association.register(router(Handler::for_workspace(
+            node.owner.clone(),
+            false,
+            scope.app_id,
+            scope.workspace_id,
+        )));
         let service = configured_service(Arc::new(management).register(router));
         let config = LanConfig::from_pem(self.cert.as_bytes(), self.key.as_bytes(), &self.bearer)
             .unwrap()

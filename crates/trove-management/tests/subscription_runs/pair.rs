@@ -47,9 +47,18 @@ async fn disconnected_pair(database: Option<String>) {
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     let token = id();
     let stop = CancellationToken::new();
+    let expected_space = nas.space();
+    let authorize: weft_core::rpc::ItemSpaceAuthorizer = std::sync::Arc::new(move |_, space| {
+        if *space == expected_space {
+            Ok(())
+        } else {
+            Err(weft_core::ConnectError::permission_denied("space mismatch"))
+        }
+    });
     let server = tokio::spawn(lan::serve_ssh_loopback(
         listener,
         h.route_owner.clone(),
+        authorize,
         stop.clone(),
         lan::AccessConfig::new(&token).unwrap(),
     ));

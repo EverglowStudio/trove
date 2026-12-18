@@ -128,6 +128,25 @@ fn failed_precondition(message: &'static str) -> Error {
     )))
 }
 
+fn classify_indeterminate_observations(
+    observations: &[p::InventoryObservation],
+) -> Result<(u64, BTreeSet<String>)> {
+    let mut indeterminate_count = 0u64;
+    let mut protected_target_keys = BTreeSet::new();
+    for obs in observations {
+        let p::InventoryObservation::Membership { membership } = obs else {
+            return Err(failed_precondition(
+                "inventory collection returned non-membership observations",
+            ));
+        };
+        if membership.paid.is_none() || membership.state == p::MembershipState::Unknown {
+            indeterminate_count = indeterminate_count.saturating_add(1);
+            protected_target_keys.insert(membership.key.target.key.clone());
+        }
+    }
+    Ok((indeterminate_count, protected_target_keys))
+}
+
 struct ObservedPaidTarget {
     display_name: String,
     expires_at_ms: Option<i64>,
@@ -341,9 +360,9 @@ impl Management {
         // Any row with unknown paid status (`paid == None`) or indeterminate membership state
         // (`state == Unknown`) makes mirror completeness indeterminate: record it, protect
         // matching local subscriptions from auto-pause, and surface warnings in the preview.
+        let (indeterminate_count, protected_target_keys) =
+            classify_indeterminate_observations(&observations)?;
         let mut paid_targets: BTreeMap<String, ObservedPaidTarget> = BTreeMap::new();
-        let mut indeterminate_count = 0u64;
-        let mut protected_target_keys: BTreeSet<String> = BTreeSet::new();
         for obs in &observations {
             let p::InventoryObservation::Membership { membership } = obs else {
                 return Err(failed_precondition(
@@ -351,8 +370,6 @@ impl Management {
                 ));
             };
             if membership.paid.is_none() || membership.state == p::MembershipState::Unknown {
-                indeterminate_count = indeterminate_count.saturating_add(1);
-                protected_target_keys.insert(membership.key.target.key.clone());
                 continue;
             }
             if membership.paid != Some(true) || membership.state != p::MembershipState::Active {
@@ -626,7 +643,7 @@ impl Management {
         });
 
         let persisted = PersistedPaidSyncPreview {
-            version: 1,
+            version: crate::store::records::PAID_SYNC_PREVIEW_VERSION,
             preview_id: preview_id.clone(),
             node_id: self.store.node_id.clone(),
             workspace_id: request.workspace_id.clone(),
@@ -789,6 +806,9 @@ impl Management {
             .read_inventory_rule_opt(account_uuid, &preview.collection)
             .await?;
 
+        let mut live_batch_indeterminate_count = preview.indeterminate_count;
+        let mut live_batch_protected_keys = preview.protected_target_keys.clone();
+
         // Validate expiry and live preconditions before reserving a new command; an already
         // reserved command resuming after a partial failure may complete its reserved work.
         if !already_reserved {
@@ -815,12 +835,43 @@ impl Management {
                 ));
             }
             let batch = self.store.inventory_batch(batch_uuid).await?;
-            let expected_complete = batch.complete && preview.indeterminate_count == 0;
+            let (_, _, observations) = self.store.staged_inventory_observations(batch_uuid).await?;
+            let (batch_indeterminate_count, batch_protected_keys) =
+                classify_indeterminate_observations(&observations)?;
+            if batch_indeterminate_count != preview.indeterminate_count
+                || batch_protected_keys != preview.protected_target_keys
+            {
+                return Err(failed_precondition(
+                    "inventory batch indeterminate protection mismatch",
+                ));
+            }
+            let expected_complete = batch.complete && batch_indeterminate_count == 0;
             if batch.account_id != account_uuid
                 || batch.collection != preview.collection
                 || expected_complete != preview.complete
             {
                 return Err(failed_precondition("inventory batch mismatch"));
+            }
+            if (!batch.complete || batch_indeterminate_count > 0) && request.pause_missing {
+                return Err(failed_precondition(
+                    "cannot pause missing subscriptions from an incomplete or indeterminate inventory snapshot",
+                ));
+            }
+            live_batch_indeterminate_count = batch_indeterminate_count;
+            live_batch_protected_keys = batch_protected_keys;
+        } else if request.pause_missing
+            && let Ok((_, _, observations)) =
+                self.store.staged_inventory_observations(batch_uuid).await
+        {
+            let (batch_indeterminate_count, batch_protected_keys) =
+                classify_indeterminate_observations(&observations)?;
+            live_batch_indeterminate_count =
+                live_batch_indeterminate_count.max(batch_indeterminate_count);
+            live_batch_protected_keys.extend(batch_protected_keys);
+            if live_batch_indeterminate_count > 0 {
+                return Err(failed_precondition(
+                    "cannot pause missing subscriptions from an incomplete or indeterminate inventory snapshot",
+                ));
             }
         }
 
@@ -1018,16 +1069,22 @@ impl Management {
                     PaidSyncItemStatus::MayPause => {
                         if !preview.complete
                             || preview.indeterminate_count > 0
+                            || live_batch_indeterminate_count > 0
                             || preview.protected_target_keys.contains(&item.target_key)
+                            || live_batch_protected_keys.contains(&item.target_key)
                         {
                             PaidSyncReconcileItem {
                                 target_key: item.target_key.clone(),
                                 outcome: PaidSyncReconcileOutcome::SkippedIncomplete.into(),
                                 subscription_id: item.existing_subscription_id.clone(),
                                 reason: Some(
-                                    if preview.protected_target_keys.contains(&item.target_key) {
+                                    if preview.protected_target_keys.contains(&item.target_key)
+                                        || live_batch_protected_keys.contains(&item.target_key)
+                                    {
                                         "indeterminate_membership_protected".into()
-                                    } else if preview.indeterminate_count > 0 {
+                                    } else if preview.indeterminate_count > 0
+                                        || live_batch_indeterminate_count > 0
+                                    {
                                         "indeterminate_snapshot".into()
                                     } else {
                                         "incomplete_snapshot".into()
@@ -1632,7 +1689,7 @@ mod tests {
 
         // Persist a complete 3-item preview (2 Added + 1 MayPause).
         let preview = PersistedPaidSyncPreview {
-            version: 1,
+            version: crate::store::records::PAID_SYNC_PREVIEW_VERSION,
             preview_id: preview_id.clone(),
             node_id: node_id.clone(),
             workspace_id: workspace_id.into(),

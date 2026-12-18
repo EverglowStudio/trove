@@ -41,6 +41,7 @@ pub(crate) const KIND_PAID_SYNC_MANAGED: &str = "paid-sync-managed";
 
 const MAX_EXT_RECORD_BYTES: usize = 64 * 1024;
 const EXT_VERSION: u32 = 1;
+pub(crate) const PAID_SYNC_PREVIEW_VERSION: u32 = 2;
 const MAX_RETAINED_RUN_PROOFS: usize = 16;
 const MAX_COMPLETED_TARGETS: usize = 512;
 const MAX_QUARANTINED_TARGETS: usize = 512;
@@ -2656,9 +2657,7 @@ pub(crate) struct PersistedPaidSyncPreview {
     pub complete: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incomplete_reason: Option<String>,
-    #[serde(default)]
     pub indeterminate_count: u64,
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub protected_target_keys: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
@@ -2667,7 +2666,7 @@ pub(crate) struct PersistedPaidSyncPreview {
 
 impl PersistedPaidSyncPreview {
     pub(crate) fn validate(&self) -> Result<()> {
-        if self.version != EXT_VERSION {
+        if self.version != PAID_SYNC_PREVIEW_VERSION {
             return Err(Error::Schema);
         }
         uuid(&self.preview_id)?;

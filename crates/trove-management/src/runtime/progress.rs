@@ -220,17 +220,15 @@ fn apply_target_meter_to_active(active: &mut ActiveTargetProgress, target: &Targ
             .as_known()
             .unwrap_or(TaskPhase::Unspecified);
         let active_unit = active_stage.unit.as_known().unwrap_or(TaskUnit::Unspecified);
-        if let Some(matched) = target
+        // Strictly project the `(active_phase, active_unit)` stage's own `stage_instance`
+        // without falling back across phases.
+        let stage_instance = target
             .stage_meters
             .iter()
             .find(|stage| stage.phase == active_phase && stage.unit == active_unit)
-        {
-            if matched.stage_instance != 0 {
-                active_stage.stage_instance = matched.stage_instance;
-            }
-        } else if active_stage.stage_instance == 0 && target.stage_instance != 0 {
-            active_stage.stage_instance = target.stage_instance;
-        }
+            .map_or(0, |stage| stage.stage_instance);
+        active_stage.stage_instance = stage_instance;
+        active.stage_instance = stage_instance;
     }
     active.stage_meters = target
         .stage_meters
@@ -551,6 +549,24 @@ impl ProgressState {
             projection.last_meter_snapshot = Some(meter_snap);
             true
         });
+    }
+
+    /// Run `work` while ticking periodic progress sampling and liveness heartbeats on
+    /// `LIVE_HEARTBEAT_INTERVAL` across the entire live execution lifecycle (admission, scratch
+    /// wait, capacity backoff, ingest, draining, post-ingest publication, and placement).
+    pub(super) async fn drive_heartbeats<T>(&self, work: impl Future<Output = T>) -> T {
+        tokio::pin!(work);
+        let mut sampler = tokio::time::interval(LIVE_HEARTBEAT_INTERVAL);
+        sampler.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        sampler.tick().await;
+        loop {
+            tokio::select! { biased;
+                result = &mut work => return result,
+                _ = sampler.tick() => {
+                    self.sample_tick();
+                }
+            }
+        }
     }
 
     /// This is polled inside the admitted owner, never in a monitor task. The

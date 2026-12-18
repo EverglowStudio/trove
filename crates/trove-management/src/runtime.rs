@@ -1061,6 +1061,43 @@ impl Management {
         };
 
         if binding.request.incremental.is_some() {
+            // If an interrupted execution from a concurrent PauseJob is still draining, wait for
+            // it to finish exiting BEFORE acquiring `subscription_gate` and calling
+            // `resume_paused_subscription_run`. Otherwise `resume_paused_subscription_run` could
+            // observe `JobState::Running` while the outgoing attempt is draining into `Paused`.
+            for _ in 0..8 {
+                let record = self.ingest.jobs().query(&binding.request.key).await?;
+                let draining_done = {
+                    let admission = self.admission.lock().expect("management admission");
+                    match admission
+                        .executions
+                        .get(id)
+                        .filter(|execution| execution.done.completed().is_none())
+                    {
+                        Some(execution) => {
+                            let draining =
+                                execution.pause.is_cancelled() || execution.cancel.is_cancelled();
+                            if !draining
+                                && matches!(&record, JobRecord::Full(s) if s.paused_by_user)
+                            {
+                                execution.progress.draining();
+                                execution.pause.cancel();
+                                Some(execution.done.clone())
+                            } else if draining {
+                                Some(execution.done.clone())
+                            } else {
+                                None
+                            }
+                        }
+                        None => None,
+                    }
+                };
+                if let Some(done) = draining_done {
+                    let _ = done.wait().await;
+                    continue;
+                }
+                break;
+            }
             let wake = {
                 let _gate = self.store.subscription_gate.lock().await;
                 let run = self
@@ -1107,97 +1144,171 @@ impl Management {
             return self.job_receipt(&binding, &record, Some(&transfer)).await;
         }
 
-        let (record, transfer) = self
-            .ingest
-            .jobs()
-            .query_with_transfer(&binding.request.key)
-            .await?;
-        let active_execution = self
-            .admission
-            .lock()
-            .expect("management admission")
-            .executions
-            .get(id)
-            .is_some_and(|execution| execution.done.completed().is_none());
-
-        match &record {
-            JobRecord::Compacting(_) | JobRecord::Compacted(_) => {
-                return Err(failed_precondition("completed job cannot be resumed"));
-            }
-            JobRecord::Full(snapshot) => match snapshot.state {
-                JobState::Completed | JobState::Cancelled | JobState::Failed => {
-                    return Err(failed_precondition("terminal job cannot be resumed"));
-                }
-                JobState::Running => {
-                    return self.job_receipt(&binding, &record, Some(&transfer)).await;
-                }
-                JobState::Pending if active_execution => {
-                    return self.job_receipt(&binding, &record, Some(&transfer)).await;
-                }
-                JobState::Pending => {
-                    return Err(failed_precondition(
-                        "unstarted pending job cannot be resumed; start it first",
-                    ));
-                }
-                JobState::Paused => {
-                    if active_execution && !snapshot.paused_by_user {
-                        return self.job_receipt(&binding, &record, Some(&transfer)).await;
-                    }
-                }
-            },
-        }
-
-        if binding.capture_writeback.is_some() {
-            return Err(failed_precondition(
-                "one-shot browser capture job cannot be resumed without fresh capture material",
-            ));
-        }
-        let Some(start) = binding.recovery_start.clone() else {
-            return Err(failed_precondition(
-                "job has no restartable selectors to resume",
-            ));
-        };
-        let processor = if let Some(placement) = &binding.placement {
-            let ready = self
-                .placement_recovery
-                .lock()
-                .expect("placement recovery")
-                .as_ref()
-                .and_then(|prepare| prepare(placement));
-            let Some((processor, files)) = ready else {
-                return Err(failed_precondition(
-                    "placement recovery is unavailable for this job",
-                ));
-            };
-            let guard = files
-                .acquire_use()
-                .await
-                .map_err(|error| Error::Ingest(weft_ingest::Error::Cas(Arc::new(error))))?;
-            Some((processor, guard))
-        } else {
-            None
-        };
-        match self
-            .start_file(start, processor, Some(binding.clone()), None)
-            .await
-        {
-            Ok(_) => {}
-            Err(Error::Conflict)
-                if self
-                    .admission
-                    .lock()
-                    .expect("management admission")
+        // Coordinate cleanly with any concurrent draining pause/cancel execution so `resume`
+        // NEVER returns success while only a draining-pause execution is present.
+        const MAX_RESUME_HANDOFFS: usize = 8;
+        for attempt in 0..MAX_RESUME_HANDOFFS {
+            let (record, transfer) = self
+                .ingest
+                .jobs()
+                .query_with_transfer(&binding.request.key)
+                .await?;
+            let (active_done, is_draining) = {
+                let admission = self.admission.lock().expect("management admission");
+                match admission
                     .executions
                     .get(id)
-                    .is_some_and(|execution| execution.done.completed().is_none()) => {}
-            Err(error) => return Err(error),
+                    .filter(|execution| execution.done.completed().is_none())
+                {
+                    Some(execution) => {
+                        let draining =
+                            execution.pause.is_cancelled() || execution.cancel.is_cancelled();
+                        if !draining
+                            && matches!(&record, JobRecord::Full(s) if s.paused_by_user)
+                        {
+                            // `ingest.pause_by_user` already committed in SQL before `PauseJob`
+                            // signalled the execution's local pause token; signal it so the
+                            // outgoing execution drains promptly and we can admit a replacement.
+                            execution.progress.draining();
+                            execution.pause.cancel();
+                            (Some(execution.done.clone()), true)
+                        } else {
+                            (Some(execution.done.clone()), draining)
+                        }
+                    }
+                    None => (None, false),
+                }
+            };
+
+            if is_draining
+                && let Some(done) = active_done
+            {
+                let _ = done.wait().await;
+                continue;
+            }
+            let live_non_draining = active_done.is_some();
+
+            match &record {
+                JobRecord::Compacting(_) | JobRecord::Compacted(_) => {
+                    return Err(failed_precondition("completed job cannot be resumed"));
+                }
+                JobRecord::Full(snapshot) => match snapshot.state {
+                    JobState::Completed | JobState::Cancelled | JobState::Failed => {
+                        return Err(failed_precondition("terminal job cannot be resumed"));
+                    }
+                    JobState::Running if !snapshot.paused_by_user && live_non_draining => {
+                        return self.job_receipt(&binding, &record, Some(&transfer)).await;
+                    }
+                    JobState::Running if !snapshot.paused_by_user => {
+                        // Orphaned/remote running row with no local execution; return receipt.
+                        return self.job_receipt(&binding, &record, Some(&transfer)).await;
+                    }
+                    JobState::Pending if live_non_draining && !snapshot.paused_by_user => {
+                        return self.job_receipt(&binding, &record, Some(&transfer)).await;
+                    }
+                    JobState::Pending if !snapshot.paused_by_user => {
+                        return Err(failed_precondition(
+                            "unstarted pending job cannot be resumed; start it first",
+                        ));
+                    }
+                    JobState::Paused if live_non_draining && !snapshot.paused_by_user => {
+                        return self.job_receipt(&binding, &record, Some(&transfer)).await;
+                    }
+                    JobState::Paused | JobState::Running | JobState::Pending => {
+                        // Either paused durably or `paused_by_user == true` with no active
+                        // draining execution left — proceed to admit a fresh live execution.
+                    }
+                },
+            }
+
+            if binding.capture_writeback.is_some() {
+                return Err(failed_precondition(
+                    "one-shot browser capture job cannot be resumed without fresh capture material",
+                ));
+            }
+            let Some(start) = binding.recovery_start.clone() else {
+                return Err(failed_precondition(
+                    "job has no restartable selectors to resume",
+                ));
+            };
+            let processor = if let Some(placement) = &binding.placement {
+                let ready = self
+                    .placement_recovery
+                    .lock()
+                    .expect("placement recovery")
+                    .as_ref()
+                    .and_then(|prepare| prepare(placement));
+                let Some((processor, files)) = ready else {
+                    return Err(failed_precondition(
+                        "placement recovery is unavailable for this job",
+                    ));
+                };
+                let guard = files
+                    .acquire_use()
+                    .await
+                    .map_err(|error| Error::Ingest(weft_ingest::Error::Cas(Arc::new(error))))?;
+                Some((processor, guard))
+            } else {
+                None
+            };
+            match self
+                .start_file(start, processor, Some(binding.clone()), None)
+                .await
+            {
+                Ok(_) => {
+                    let (record, transfer) = self
+                        .ingest
+                        .jobs()
+                        .query_with_transfer(&binding.request.key)
+                        .await?;
+                    return self.job_receipt(&binding, &record, Some(&transfer)).await;
+                }
+                Err(Error::Conflict) => {
+                    let conflicting = {
+                        let admission = self.admission.lock().expect("management admission");
+                        admission
+                            .executions
+                            .get(id)
+                            .filter(|execution| execution.done.completed().is_none())
+                            .map(|execution| {
+                                (
+                                    execution.done.clone(),
+                                    execution.pause.is_cancelled()
+                                        || execution.cancel.is_cancelled(),
+                                )
+                            })
+                    };
+                    match conflicting {
+                        Some((done, true)) => {
+                            let _ = done.wait().await;
+                            continue;
+                        }
+                        Some((done, false)) => {
+                            let (record, transfer) = self
+                                .ingest
+                                .jobs()
+                                .query_with_transfer(&binding.request.key)
+                                .await?;
+                            if matches!(&record, JobRecord::Full(s) if s.paused_by_user) {
+                                let _ = done.wait().await;
+                                continue;
+                            }
+                            // Another concurrent caller genuinely admitted a non-draining
+                            // replacement execution; return the fresh receipt.
+                            return self.job_receipt(&binding, &record, Some(&transfer)).await;
+                        }
+                        None if attempt + 1 < MAX_RESUME_HANDOFFS => {
+                            // The conflicting execution completed between admission rejection and
+                            // inspection; loop to re-check durable state and admit cleanly.
+                            continue;
+                        }
+                        None => return Err(Error::Conflict),
+                    }
+                }
+                Err(error) => return Err(error),
+            }
         }
-        let (record, transfer) = self
-            .ingest
-            .jobs()
-            .query_with_transfer(&binding.request.key)
-            .await?;
-        self.job_receipt(&binding, &record, Some(&transfer)).await
+        Err(Error::Conflict)
     }
 
     pub async fn job(&self, command_id: &str) -> Result<Job> {
@@ -1263,7 +1374,10 @@ impl Management {
             let admission = self.admission.lock().expect("management admission");
             match admission.executions.get(&binding.request.key.command_id) {
                 Some(execution) => match execution.done.completed() {
-                    None => (true, None),
+                    None => (
+                        !execution.pause.is_cancelled() && !execution.cancel.is_cancelled(),
+                        None,
+                    ),
                     Some(Err(failure)) => (false, Some(failure.id)),
                     Some(Ok(_)) => (false, None),
                 },
@@ -1865,4 +1979,274 @@ fn job_wire(
         }
     }
     Ok(value)
+}
+
+#[cfg(test)]
+mod resume_drain_tests {
+    use super::*;
+    use tokio::net::UnixListener;
+    use weft_plugin_host::{Endpoint, Registration};
+    use weft_plugin_sdk::{
+        Call, DiscoverRequest, DiscoveryFrame, DiscoveryStream, Manifest, Plugin, PluginStream,
+        ReadFrame, ReadRequest, Server as PluginServer, Target,
+    };
+
+    struct MinimalFilePlugin;
+
+    impl Plugin for MinimalFilePlugin {
+        fn manifest(&self) -> Manifest {
+            Manifest {
+                plugin_id: "weft.local-import".into(),
+                artifact: "v1".into(),
+                protocol_version: weft_plugin_sdk::PROTOCOL_VERSION,
+                capabilities: vec!["discover".into(), "read".into()],
+                ..Default::default()
+            }
+        }
+
+        async fn discover_stream(
+            &self,
+            call: Call,
+            request: DiscoverRequest,
+        ) -> std::result::Result<DiscoveryStream, weft_plugin_sdk::ConnectError> {
+            let body = b"resumed-payload";
+            let frame = DiscoveryFrame {
+                invocation: Some(call.invocation).into(),
+                entry: Some(Target {
+                    id: request.target,
+                    display_name: "file.bin".into(),
+                    version: "v1".into(),
+                    size: Some(body.len() as u64),
+                    directory: false,
+                    ..Default::default()
+                })
+                .into(),
+                sequence: 1,
+                r#final: true,
+                ..Default::default()
+            };
+            Ok(Box::pin(futures::stream::iter([Ok(frame)])))
+        }
+
+        async fn read(
+            &self,
+            call: Call,
+            request: ReadRequest,
+        ) -> std::result::Result<PluginStream, weft_plugin_sdk::ConnectError> {
+            let body = b"resumed-payload";
+            let size = body.len() as u64;
+            let mut frames = Vec::new();
+            if request.offset < size {
+                frames.push(Ok(ReadFrame {
+                    invocation: Some(call.invocation.clone()).into(),
+                    sequence: 1,
+                    offset: request.offset,
+                    data: body[request.offset as usize..].to_vec(),
+                    ..Default::default()
+                }));
+            }
+            frames.push(Ok(ReadFrame {
+                invocation: Some(call.invocation).into(),
+                sequence: 2,
+                offset: size,
+                complete: true,
+                ..Default::default()
+            }));
+            Ok(Box::pin(futures::stream::iter(frames)))
+        }
+    }
+
+    /// Deterministic concurrency regression test:
+    /// When `PauseJob` has committed `paused_by_user = true` and the outgoing execution is STILL
+    /// draining in `admission.executions`, `Management::resume` MUST wait for that draining
+    /// execution to exit (never swallowing `Error::Conflict` while the job exits paused), then
+    /// launch a fresh replacement execution and drive the job to `completed` on the same
+    /// original `command_id`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+    async fn resume_waits_for_draining_pause_execution_and_launches_replacement() {
+        let root = tempfile::tempdir().unwrap();
+        let db_url = format!("sqlite:{}", root.path().join("drain.db").display());
+        let owner = weft_core::service::Owner::open(&db_url).await.unwrap();
+        let platform = Arc::new(weft_storage::Store::open(&db_url).await.unwrap());
+        let mut store = ManagementStore::open(&platform).await.unwrap();
+        store.attach_owner(&owner);
+        let logs = root.path().join("logs");
+        let cas = root.path().join("cas");
+        store.attach_host_operations(logs.clone(), cas.clone());
+        let host = Arc::new(weft_plugin_host::Host::new());
+        let files = Arc::new(weft_core::managed_files::ManagedFiles::new(
+            weft_core::files::FileStore::open(&cas).unwrap(),
+        ));
+        let ingest = Arc::new(
+            weft_ingest::IngestRuntime::open(
+                platform.clone(),
+                files,
+                root.path().join("staging"),
+                weft_ingest::Config {
+                    provider_capacity: host.capacity(),
+                    lease_ms: 60_000,
+                    call_timeout: Duration::from_secs(60),
+                    max_staging_bytes: 2 * 1024 * 1024,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let logging = Arc::new(weft_host_logging::Logging::open(&logs, "info").unwrap());
+        let management = Management::new(
+            store.clone(),
+            platform.clone(),
+            ingest.clone(),
+            host.clone(),
+            None,
+            logging,
+        );
+
+        let socket = root.path().join("plugin.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let server_stop = CancellationToken::new();
+        let server_stop_bg = server_stop.clone();
+        let server = PluginServer::new(MinimalFilePlugin).unwrap();
+        let server_task = tokio::spawn(async move { server.serve(listener, server_stop_bg).await });
+        let handle = host
+            .register(Registration {
+                plugin_id: "weft.local-import".into(),
+                artifact: "v1".into(),
+                endpoint: Endpoint::DevelopmentSocket(socket),
+                startup_timeout: Duration::from_secs(10),
+                shutdown_timeout: Duration::from_secs(5),
+            })
+            .await
+            .unwrap();
+        management.attach_plugin(handle, None).await.unwrap();
+
+        let source_id = uuid::Uuid::now_v7().to_string();
+        let node_id = platform.identity().await.unwrap();
+        management
+            .store
+            .mutate(Mutation {
+                command_id: uuid::Uuid::now_v7().to_string(),
+                expected_revision: 0,
+                record: Some(Record {
+                    value: Some(record::Value::Source(
+                        Source {
+                            id: source_id.clone(),
+                            workspace_id: "ws-drain".into(),
+                            provider: "weft.local-import".into(),
+                            remote_id: "target-1".into(),
+                            label: "Target 1".into(),
+                            entry_name: "file.bin".into(),
+                            execution_node_id: node_id,
+                            enabled: true,
+                            ..Default::default()
+                        }
+                        .into(),
+                    )),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let cmd_id = uuid::Uuid::now_v7().to_string();
+        management
+            .submit(Submit {
+                command_id: cmd_id.clone(),
+                source_id,
+                artifact: "v1".into(),
+                max_file_bytes: 1024 * 1024,
+                start: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let start = Start {
+            command_id: cmd_id.clone(),
+            anonymous: true,
+            route: Some(RouteChoice {
+                selection: Some(route_choice::Selection::Local(true)),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        };
+        store.remember_start(&start, false).await.unwrap();
+        let binding = store.binding(&cmd_id).await.unwrap();
+        let _ = ingest.pause_by_user(&binding.request.key).await.unwrap();
+
+        // Install a draining-pause Execution in `admission.executions` whose `pause` token is
+        // cancelled and whose `done` future is still draining (simulating the exact window where
+        // PauseJob committed `paused_by_user = true` while the outgoing execution is draining).
+        let (finish_drain, drain_done) =
+            Owned::channel(weft_core::CancellationToken::new(), completion_lost);
+        let drain_pause = CancellationToken::new();
+        drain_pause.cancel();
+        let drain_progress =
+            progress::ProgressState::new(&binding.request.key, &binding.request.target_node);
+        drain_progress.draining();
+        management
+            .admission
+            .lock()
+            .expect("management admission")
+            .executions
+            .insert(
+                cmd_id.clone(),
+                Execution {
+                    recovered_placement: None,
+                    done: drain_done,
+                    cancel: CancellationToken::new(),
+                    pause: drain_pause,
+                    progress: drain_progress,
+                },
+            );
+
+        // Spawn `resume` while the old execution is actively draining its pause.
+        let resume_mgmt = management.clone();
+        let resume_cmd = cmd_id.clone();
+        let mut resume_task = tokio::spawn(async move { resume_mgmt.resume(&resume_cmd).await });
+
+        // `resume` MUST NOT falsely ack while the old draining execution is still running!
+        assert!(
+            tokio::time::timeout(Duration::from_millis(120), &mut resume_task)
+                .await
+                .is_err(),
+            "resume must block until the draining pause execution finishes"
+        );
+
+        // Complete the draining execution as `paused`.
+        finish_drain.finish(Ok(Job {
+            command_id: cmd_id.clone(),
+            state: "paused".into(),
+            paused_by_user: true,
+            ..Default::default()
+        }));
+
+        // `resume` must now hand off cleanly, launch a real replacement execution, and NOT
+        // leave the job paused.
+        let resumed = tokio::time::timeout(Duration::from_secs(5), resume_task)
+            .await
+            .expect("resume completes after draining execution finishes")
+            .unwrap()
+            .unwrap();
+        assert_eq!(resumed.command_id, cmd_id);
+        assert!(
+            matches!(resumed.state.as_str(), "pending" | "running" | "completed"),
+            "resumed receipt must be active/completed, got {}",
+            resumed.state
+        );
+        assert!(!resumed.paused_by_user);
+
+        // Wait on the replacement execution and verify the job genuinely completes!
+        let finished = management.wait(&cmd_id).await.unwrap();
+        assert_eq!(finished.command_id, cmd_id);
+        assert_eq!(finished.state, "completed");
+        assert_eq!(finished.published_files, 1);
+
+        server_stop.cancel();
+        let _ = management.close().await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), server_task).await;
+    }
 }

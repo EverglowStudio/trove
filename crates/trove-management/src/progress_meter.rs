@@ -720,7 +720,6 @@ impl TargetStageState {
 struct TargetState {
     target_key: String,
     attempt: u32,
-    stage_instance: u64,
     observation_id: String,
     sequence: u64,
     generation: u64,
@@ -735,7 +734,6 @@ impl TargetState {
         Self {
             target_key,
             attempt: meta.attempt,
-            stage_instance: meta.stage_instance,
             observation_id: meta.observation_id.clone(),
             sequence: meta.sequence,
             generation: meta.generation,
@@ -804,10 +802,10 @@ impl TargetState {
         TargetMeterSnapshot {
             target_key: self.target_key.clone(),
             attempt: self.attempt,
-            stage_instance: primary
-                .map(|p| p.stage_instance)
-                .filter(|&n| n != 0)
-                .unwrap_or(self.stage_instance),
+            // Strictly scope `stage_instance` to the primary `(phase, unit)` stage state so a
+            // synthetic writer-transfer stage with `stage_instance == 0` never inherits another
+            // stage's (e.g. `SourceDownload`) instance id.
+            stage_instance: primary.map_or(0, |p| p.stage_instance),
             observation_id: self.observation_id.clone(),
             sequence: self.sequence,
             generation: self.generation,
@@ -1101,9 +1099,6 @@ impl ProgressMeter {
                     && eff_meta.observation_id != target.observation_id);
             target.generation = eff_meta.generation;
             target.attempt = eff_meta.attempt;
-            if eff_meta.stage_instance != 0 {
-                target.stage_instance = eff_meta.stage_instance;
-            }
             target.observation_id.clone_from(&eff_meta.observation_id);
             target.sequence = eff_meta.sequence;
             target.active_phase = obs.phase;

@@ -3444,39 +3444,48 @@ impl ManagementStore {
                 .await?
                 .ok_or(Error::Schema)?;
             let record = JobStore::query_connection(&tx, key).await?;
-            match record {
+            let snapshot = match record {
                 weft_ingest::jobs::JobRecord::Compacting(_)
                 | weft_ingest::jobs::JobRecord::Compacted(_) => {
                     return Err(failed_precondition("completed job cannot be resumed"));
                 }
-                weft_ingest::jobs::JobRecord::Full(snapshot) => match snapshot.state {
-                    JobState::Completed | JobState::Cancelled | JobState::Failed => {
-                        return Err(failed_precondition("terminal job cannot be resumed"));
-                    }
-                    JobState::Running => {
-                        if state.active_command_id.as_deref() == Some(command_id) {
-                            return Ok(false);
+                weft_ingest::jobs::JobRecord::Full(snapshot) => {
+                    match snapshot.state {
+                        JobState::Completed | JobState::Cancelled | JobState::Failed => {
+                            return Err(failed_precondition("terminal job cannot be resumed"));
                         }
-                        return Err(Error::Conflict);
-                    }
-                    JobState::Pending => {
-                        if state.active_command_id.as_deref() == Some(command_id)
-                            && current.finished_at_ms.is_none()
-                        {
-                            return Ok(true);
+                        JobState::Running => {
+                            if state.active_command_id.as_deref() == Some(command_id) {
+                                if !snapshot.paused_by_user {
+                                    return Ok(false);
+                                }
+                                // `PauseJob` persisted `paused_by_user = true` while this run is
+                                // still draining; fall through to clear `paused_by_user` and wake
+                                // the scheduler so `scheduler.rs` re-runs rather than pausing.
+                            } else {
+                                return Err(Error::Conflict);
+                            }
                         }
-                        return Err(failed_precondition("job is not paused"));
-                    }
-                    JobState::Paused => {
-                        if !snapshot.paused_by_user
-                            && state.active_command_id.as_deref() == Some(command_id)
-                            && current.finished_at_ms.is_none()
-                        {
-                            return Ok(true);
+                        JobState::Pending => {
+                            if state.active_command_id.as_deref() == Some(command_id)
+                                && current.finished_at_ms.is_none()
+                            {
+                                return Ok(true);
+                            }
+                            return Err(failed_precondition("job is not paused"));
+                        }
+                        JobState::Paused => {
+                            if !snapshot.paused_by_user
+                                && state.active_command_id.as_deref() == Some(command_id)
+                                && current.finished_at_ms.is_none()
+                            {
+                                return Ok(true);
+                            }
                         }
                     }
-                },
-            }
+                    snapshot
+                }
+            };
 
             if state.paused_reason.is_some() {
                 return Err(failed_precondition(
@@ -3496,6 +3505,7 @@ impl ManagementStore {
                     "subscription checkpoint advanced past paused run",
                 ));
             }
+            let is_window_run = current.window_id.is_some();
             if let Some(window_id) = &current.window_id {
                 let queue = windows(&state)?;
                 let Some(window) = queue.iter().find(|w| &w.window_id == window_id) else {
@@ -3503,9 +3513,18 @@ impl ManagementStore {
                         "backfill window for paused run no longer exists",
                     ));
                 };
-                if window.completed {
+                if window.completed || window.archived {
                     return Err(failed_precondition(
-                        "backfill window for paused run already completed",
+                        "backfill window for paused run is already completed or archived",
+                    ));
+                }
+                let expected_incremental = IncrementalDiscovery::Backfill {
+                    after: window.after.to_vec(),
+                    through: window.through.to_vec(),
+                };
+                if snapshot.request.incremental.as_ref() != Some(&expected_incremental) {
+                    return Err(failed_precondition(
+                        "backfill window range changed since paused run",
                     ));
                 }
             }
@@ -3513,6 +3532,7 @@ impl ManagementStore {
             JobStore::retain_details_in_transaction(&tx, key).await?;
             JobStore::resume_by_user_in_transaction(&tx, key).await?;
 
+            let current_head_checkpoint = state.checkpoint_bytes.clone();
             let mut runtime = state.into_active_model();
             runtime.active_command_id = Set(Some(command_id.to_owned()));
             runtime.next_check_at_ms = Set(Some(now));
@@ -3524,6 +3544,14 @@ impl ManagementStore {
             history.compact_pending = Set(false);
             history.error = Set(None);
             history.diagnostic_label = Set(None);
+            // Backfill windows operate on their fixed `[after, through]` range and never mutate
+            // the ordinary subscription head checkpoint; rebase their checkpoint anchor to the
+            // current head when re-attaching so `finish_subscription` settles cleanly without
+            // conflicting if ordinary head checks advanced while the backfill was paused.
+            if is_window_run {
+                history.previous_checkpoint = Set(current_head_checkpoint.clone());
+                history.committed_checkpoint = Set(current_head_checkpoint);
+            }
             history.update(&tx).await?;
             Ok(true)
         }

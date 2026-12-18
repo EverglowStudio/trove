@@ -4053,10 +4053,12 @@ mod tests {
         let key_pem = key.signing_key.serialize_pem();
         let bearer = uuid::Uuid::now_v7().to_string().replace('-', "");
         let peer_service = PeerService::new(r1_owner.clone(), scope.clone()).unwrap();
-        let app = configured_service(peer_service.register(router(Handler::Owner {
-            owner: r1_owner.clone(),
-            allow_proxy: false,
-        })));
+        let app = configured_service(peer_service.register(router(Handler::for_workspace(
+            r1_owner.clone(),
+            false,
+            scope.app_id.clone(),
+            scope.workspace_id.clone(),
+        ))));
         let lan_stop = CancellationToken::new();
         let lan_cfg = LanConfig::from_pem(cert_pem.as_bytes(), key_pem.as_bytes(), &bearer)
             .unwrap()

@@ -242,134 +242,148 @@ impl Management {
             };
             let failures = self.failures.clone();
             let release = self.residency.release();
+            let heartbeat_progress = progress.clone();
             let execution = Execution {
                 recovered_placement: (!explicit_start && processor.is_some() && published)
                     .then(|| request.clone()),
                 done: owned_with_origin(
                     async move {
-                        let _release = release;
-                        let started_at = std::time::Instant::now();
-                        super::operations::JobLog::target_phase(
-                            TaskPhase::Queued,
-                            None,
-                            Some("queued"),
-                            None,
-                            None,
-                        );
-                        // This pair is already captured before the owned task's first poll.
-                        // Retain the guard through run/route cleanup and the entire tail.
-                        let (processor, _file_use) = match processor {
-                            Some((processor, file_use)) => (Some(processor), Some(file_use)),
-                            None => (None, None),
-                        };
-                        if explicit_start {
-                            let result = store.remember_start(&request, captured.is_some()).await;
-                            let _ = saved.send(result.clone());
-                            result?;
-                        }
-                        let placement = binding.placement.clone();
-                        let processing_cancel = control.cancel.clone();
-                        let processing_shutdown = control.shutdown.clone();
-                        let processing_store = store.clone();
-                        if previous
-                            .as_ref()
-                            .is_some_and(|(record, _)| record.state() == JobState::Failed)
-                        {
-                            store
-                                .set_job_diagnostic(&binding.request.key.command_id, None)
-                                .await?;
-                        }
-                        let submission = &binding.request;
-                        let progress = control.progress.consumer();
-                        let ingestion = ingest.clone();
-                        let (previous_snapshot, previous_transfer) = match previous {
-                            Some((record, transfer)) => (Some(record), Some(transfer)),
-                            None => (None, None),
-                        };
-                        let running = run(
-                            store,
-                            ingest,
-                            routes,
-                            registry,
-                            &binding,
-                            Input {
-                                snapshot: previous_snapshot,
-                                transfer: previous_transfer,
-                                start: request,
-                                call_diagnostics,
-                                captured,
-                                scratch,
-                            },
-                            control,
-                            &failures,
-                        );
-                        let jobs = ingestion.jobs();
-                        let job = if let Some(mut publications) = publications {
-                            let library =
-                                processing_store.library(&submission.space.workspace_id)?;
-                            let result = Box::pin(
-                                publications.observe(progress, running, &library, jobs, submission),
-                            )
-                            .await;
-                            let projection =
-                                Box::pin(publications.drain(&library, jobs, submission))
-                                    .await
-                                    .map_err(ProjectionFailure::into_error);
-                            Error::combine(result, projection)?;
-                            let (record, transfer) =
-                                jobs.query_with_transfer(&submission.key).await?;
-                            job_wire(&binding, &record, Some(&transfer))?
-                        } else {
-                            let _ = running.await?;
-                            let (record, transfer) =
-                                jobs.query_with_transfer(&submission.key).await?;
-                            job_wire(&binding, &record, Some(&transfer))?
-                        };
-                        // Subscription projections can outlive execution. Their durable settlement
-                        // schedules indexing and compaction together, including after a restart.
-                        if job.state == "completed"
-                            && submission.incremental.is_none()
-                            && let Err(error) = processing_store
-                                .index_job_results(jobs, &submission.key)
-                                .await
-                        {
-                            // An observation failure cannot undo a committed publication.
-                            retain_shutdown_failure(&failures, error, "index_job_results");
-                        }
-                        if (job.state == "completed"
-                            || recover_cancelled_original
-                                && job.state == "cancelled"
-                                && !processing_cancel.is_cancelled()
-                                && !processing_shutdown.is_cancelled())
-                            && let (Some(processor), Some(placement)) = (processor, placement)
-                        {
-                            let _slot = processing
-                                .acquire(&processing_cancel, &processing_shutdown)
-                                .await?;
-                            processor
-                                .process(
-                                    processing_store,
-                                    placement,
-                                    processing_cancel,
-                                    processing_shutdown,
-                                )
-                                .await?;
-                        }
-                        let (phase, stage_state) = match job.state.as_str() {
-                            "completed" => (TaskPhase::Done, "completed"),
-                            "cancelled" => (TaskPhase::Cancelled, "cancelled"),
-                            "paused" | "pending" => (TaskPhase::Paused, "paused"),
-                            "failed" => (TaskPhase::Failed, "failed"),
-                            _ => (TaskPhase::Queued, "queued"),
-                        };
-                        super::operations::JobLog::target_phase(
-                            phase,
-                            None,
-                            Some(stage_state),
-                            None,
-                            Some(started_at.elapsed().as_millis() as u64),
-                        );
-                        Ok(job)
+                        heartbeat_progress
+                            .drive_heartbeats(async move {
+                                let _release = release;
+                                let started_at = std::time::Instant::now();
+                                super::operations::JobLog::target_phase(
+                                    TaskPhase::Queued,
+                                    None,
+                                    Some("queued"),
+                                    None,
+                                    None,
+                                );
+                                // This pair is already captured before the owned task's first poll.
+                                // Retain the guard through run/route cleanup and the entire tail.
+                                let (processor, _file_use) = match processor {
+                                    Some((processor, file_use)) => (Some(processor), Some(file_use)),
+                                    None => (None, None),
+                                };
+                                if explicit_start {
+                                    let result =
+                                        store.remember_start(&request, captured.is_some()).await;
+                                    let _ = saved.send(result.clone());
+                                    result?;
+                                }
+                                let placement = binding.placement.clone();
+                                let processing_cancel = control.cancel.clone();
+                                let processing_shutdown = control.shutdown.clone();
+                                let processing_store = store.clone();
+                                if previous
+                                    .as_ref()
+                                    .is_some_and(|(record, _)| record.state() == JobState::Failed)
+                                {
+                                    store
+                                        .set_job_diagnostic(
+                                            &binding.request.key.command_id,
+                                            None,
+                                        )
+                                        .await?;
+                                }
+                                let submission = &binding.request;
+                                let progress = control.progress.consumer();
+                                let ingestion = ingest.clone();
+                                let (previous_snapshot, previous_transfer) = match previous {
+                                    Some((record, transfer)) => (Some(record), Some(transfer)),
+                                    None => (None, None),
+                                };
+                                let running = run(
+                                    store,
+                                    ingest,
+                                    routes,
+                                    registry,
+                                    &binding,
+                                    Input {
+                                        snapshot: previous_snapshot,
+                                        transfer: previous_transfer,
+                                        start: request,
+                                        call_diagnostics,
+                                        captured,
+                                        scratch,
+                                    },
+                                    control,
+                                    &failures,
+                                );
+                                let jobs = ingestion.jobs();
+                                let job = if let Some(mut publications) = publications {
+                                    let library = processing_store
+                                        .library(&submission.space.workspace_id)?;
+                                    let result = Box::pin(publications.observe(
+                                        progress, running, &library, jobs, submission,
+                                    ))
+                                    .await;
+                                    let projection =
+                                        Box::pin(publications.drain(&library, jobs, submission))
+                                            .await
+                                            .map_err(ProjectionFailure::into_error);
+                                    Error::combine(result, projection)?;
+                                    let (record, transfer) =
+                                        jobs.query_with_transfer(&submission.key).await?;
+                                    job_wire(&binding, &record, Some(&transfer))?
+                                } else {
+                                    let _ = running.await?;
+                                    let (record, transfer) =
+                                        jobs.query_with_transfer(&submission.key).await?;
+                                    job_wire(&binding, &record, Some(&transfer))?
+                                };
+                                // Subscription projections can outlive execution. Their durable settlement
+                                // schedules indexing and compaction together, including after a restart.
+                                if job.state == "completed"
+                                    && submission.incremental.is_none()
+                                    && let Err(error) = processing_store
+                                        .index_job_results(jobs, &submission.key)
+                                        .await
+                                {
+                                    // An observation failure cannot undo a committed publication.
+                                    retain_shutdown_failure(
+                                        &failures,
+                                        error,
+                                        "index_job_results",
+                                    );
+                                }
+                                if (job.state == "completed"
+                                    || recover_cancelled_original
+                                        && job.state == "cancelled"
+                                        && !processing_cancel.is_cancelled()
+                                        && !processing_shutdown.is_cancelled())
+                                    && let (Some(processor), Some(placement)) =
+                                        (processor, placement)
+                                {
+                                    let _slot = processing
+                                        .acquire(&processing_cancel, &processing_shutdown)
+                                        .await?;
+                                    processor
+                                        .process(
+                                            processing_store,
+                                            placement,
+                                            processing_cancel,
+                                            processing_shutdown,
+                                        )
+                                        .await?;
+                                }
+                                let (phase, stage_state) = match job.state.as_str() {
+                                    "completed" => (TaskPhase::Done, "completed"),
+                                    "cancelled" => (TaskPhase::Cancelled, "cancelled"),
+                                    "paused" | "pending" => (TaskPhase::Paused, "paused"),
+                                    "failed" => (TaskPhase::Failed, "failed"),
+                                    _ => (TaskPhase::Queued, "queued"),
+                                };
+                                super::operations::JobLog::target_phase(
+                                    phase,
+                                    None,
+                                    Some(stage_state),
+                                    None,
+                                    Some(started_at.elapsed().as_millis() as u64),
+                                );
+                                Ok(job)
+                            })
+                            .await
                     },
                     "run_job",
                     &self.logging,

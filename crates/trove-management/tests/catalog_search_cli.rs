@@ -41,10 +41,12 @@ async fn catalog_search_cli_uses_the_authorized_library_router() {
     let socket = temp.path().join("platform.sock");
     let listener = tokio::net::UnixListener::bind(&socket).unwrap();
     let stop = CancellationToken::new();
-    let platform = rpc::router(rpc::Handler::Owner {
-        owner: owner.clone(),
-        allow_proxy: false,
-    });
+    let platform = rpc::router(rpc::Handler::for_workspace(
+        owner.clone(),
+        false,
+        "trove",
+        workspace,
+    ));
     let router = SearchService::for_workspace(owner.clone(), workspace.into()).register(platform);
     let server = tokio::spawn(serve_unix_service(
         listener,

@@ -189,10 +189,9 @@ async fn profiles_connect_with_two_capabilities_and_the_remote_catalog_counts_on
     .with_trash_scope(
         trove_management::recently_deleted::TrashScope::library_owner(space).unwrap(),
     );
-    let router = Arc::new(handler).register(platform_rpc::router(platform_rpc::Handler::Owner {
-        owner: h.route_owner.clone(),
-        allow_proxy: false,
-    }));
+    let router = Arc::new(handler).register(platform_rpc::router(
+        platform_rpc::Handler::for_workspace(h.route_owner.clone(), false, "trove", space),
+    ));
     let stop = CancellationToken::new();
     let server = tokio::spawn(lan::serve_lan_service(
         listener,

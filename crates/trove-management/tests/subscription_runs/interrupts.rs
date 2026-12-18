@@ -647,6 +647,227 @@ async fn pause_and_resume_subscription_run_by_original_command_id_preserves_prog
     assert!(h.finish().await.is_none());
 }
 
+/// Regression test for paused backfill windows when the ordinary subscription head checkpoint
+/// advances while the backfill is paused:
+/// Pause backfill -> advance ordinary subscription head (`b"head-1"` -> `b"head-2"`) ->
+/// resume the paused backfill by its original `command_id` -> backfill rebases its checkpoint
+/// anchor, completes cleanly, sets `window.completed = true`, releases `active_command_id`,
+/// and preserves the advanced ordinary head checkpoint (`b"head-2"`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn pause_backfill_advance_ordinary_head_then_resume_backfill_settles_cleanly() {
+    let h = Harness::open().await;
+    let (key, rev, mut config) = seeded(&h, "resume-backfill", true).await;
+    let client = rpc::connect(&h.socket).await.unwrap();
+
+    let window_id = id();
+    client
+        .put_subscription_backfill(PutSubscriptionBackfillRequest {
+            key: Some(key.clone()).into(),
+            window_id: window_id.clone(),
+            after: b"lo".to_vec(),
+            through: b"hi".to_vec(),
+            dry_run: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    config.enabled = true;
+    let enabled = client
+        .update_subscription(update(&key, rev, &config))
+        .await
+        .unwrap()
+        .into_owned();
+
+    // Wait for the backfill window run to start its gated read.
+    let (mut read, _) = tokio::time::timeout(Duration::from_secs(10), h.events.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(read.read_u8().await.unwrap(), b's');
+    let backfill_cmd = until(async || {
+        let sub = client
+            .get_subscription(key.clone())
+            .await
+            .unwrap()
+            .into_owned();
+        let active = sub.runtime.active_command_id.clone()?;
+        let runs = client
+            .list_subscription_runs(SubscriptionHistoryRequest {
+                key: Some(key.clone()).into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_owned()
+            .runs;
+        runs.into_iter()
+            .find(|r| r.command_id == active && r.window_id.as_deref() == Some(window_id.as_str()))
+            .map(|r| r.command_id)
+    })
+    .await;
+
+    // Pause the backfill run and wait for settlement to release `active_command_id`.
+    let paused = client
+        .pause_job(JobKey {
+            command_id: backfill_cmd.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(paused.state, "paused");
+    assert!(paused.paused_by_user);
+    drop(read);
+
+    let settled_paused = until(async || {
+        client
+            .list_subscription_runs(SubscriptionHistoryRequest {
+                key: Some(key.clone()).into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_owned()
+            .runs
+            .into_iter()
+            .find(|r| r.command_id == backfill_cmd && r.finished_at_ms.is_some())
+    })
+    .await;
+    assert_eq!(settled_paused.state, "paused");
+    assert_eq!(settled_paused.committed_checkpoint, b"head-1");
+
+    // Advance the ordinary subscription head via a real ordinary `RunSubscriptionNow` check
+    // (`head-1` -> `head-2`). Disable periodic polling while the ordinary check is in-flight so
+    // the scheduler does not auto-launch a brand-new run for `window_id` before we test resuming
+    // the paused `backfill_cmd`!
+    let ordinary_receipt = client
+        .run_subscription_now(RunSubscriptionNowRequest {
+            command_id: id(),
+            key: Some(key.clone()).into(),
+            expected_revision: enabled.revision,
+            defer: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(
+        ordinary_receipt.status == "accepted" && !ordinary_receipt.run_command_id.is_empty(),
+        "expected accepted ordinary manual run, got {} ({})",
+        ordinary_receipt.status,
+        ordinary_receipt.reason
+    );
+    let (mut ord_read, _) = tokio::time::timeout(Duration::from_secs(10), h.events.accept())
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(ord_read.read_u8().await.unwrap(), b's');
+    config.enabled = false;
+    let _disabled = client
+        .update_subscription(update(&key, enabled.revision, &config))
+        .await
+        .unwrap();
+    ord_read.write_u8(b'r').await.unwrap();
+    drop(ord_read);
+
+    until(async || {
+        let sub = client
+            .get_subscription(key.clone())
+            .await
+            .unwrap()
+            .into_owned();
+        (sub.runtime.checkpoint == b"head-2" && sub.runtime.active_command_id.is_none())
+            .then_some(())
+    })
+    .await;
+
+    // Confirm the backfill window is still incomplete while the ordinary head moved to `head-2`.
+    let before_resume = client
+        .get_subscription(key.clone())
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(before_resume.runtime.checkpoint, b"head-2");
+    assert!(
+        before_resume
+            .runtime
+            .backfills
+            .iter()
+            .any(|w| w.window_id == window_id && !w.completed),
+        "backfill window must still be incomplete before resuming paused backfill_cmd"
+    );
+
+    // Now resume the paused backfill run by its ORIGINAL `backfill_cmd` AFTER ordinary head
+    // advanced from `head-1` -> `head-2`!
+    let resumed = client
+        .resume_job(JobKey {
+            command_id: backfill_cmd.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(resumed.command_id, backfill_cmd);
+    assert!(
+        matches!(resumed.state.as_str(), "pending" | "running" | "completed"),
+        "expected active/pending/completed receipt on resumed backfill, got {}",
+        resumed.state
+    );
+    assert!(!resumed.paused_by_user);
+
+    // Release the resumed backfill read if the remaining file is still un-published (or if already
+    // deduped by the intervening ordinary run, it settles cleanly without gating).
+    if let Ok(Ok((mut bf_read, _))) =
+        tokio::time::timeout(Duration::from_millis(400), h.events.accept()).await
+    {
+        assert_eq!(bf_read.read_u8().await.unwrap(), b's');
+        bf_read.write_u8(b'r').await.unwrap();
+        drop(bf_read);
+    }
+
+    let completed_bf = until(async || {
+        client
+            .list_subscription_runs(SubscriptionHistoryRequest {
+                key: Some(key.clone()).into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_owned()
+            .runs
+            .into_iter()
+            .find(|r| {
+                r.command_id == backfill_cmd && r.state == "completed" && r.finished_at_ms.is_some()
+            })
+    })
+    .await;
+    assert_eq!(
+        completed_bf.window_id.as_deref(),
+        Some(window_id.as_str())
+    );
+    assert_eq!(completed_bf.committed_checkpoint, b"head-2");
+
+    // Verify `active_command_id` is released (NOT wedged!), the backfill window is completed,
+    // and the ordinary subscription head checkpoint remained `b"head-2"`.
+    let final_sub = client
+        .get_subscription(key)
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(final_sub.runtime.active_command_id.is_none());
+    assert_eq!(final_sub.runtime.checkpoint, b"head-2");
+    assert!(
+        final_sub
+            .runtime
+            .backfills
+            .iter()
+            .any(|w| w.window_id == window_id && w.completed),
+        "resumed backfill window must mark completed on settlement"
+    );
+
+    assert!(h.finish().await.is_none());
+}
+
 #[cfg(feature = "postgres")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 3)]
 #[ignore = "requires a fresh isolated PostgreSQL database"]
