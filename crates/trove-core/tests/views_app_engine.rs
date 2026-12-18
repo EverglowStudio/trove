@@ -4,11 +4,13 @@ use serde_json::json;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use trove_core::library::{
-    ItemContentKind, ItemFile, ItemMutation, ItemOrderTarget, ItemProperties, ItemRef, Library,
+    ItemContentKind, ItemFile, ItemMutation, ItemOrderTarget, ItemProperties, ItemRef,
+    ItemSpaceKey, Library,
     catalog::{
-        self, ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, CONFIRMED_PROPERTY, FILE_TYPE,
-        SIMILARITY_CLUSTER_TYPE, SIMILARITY_MEMBER_RELATION, SOURCE_PROPERTY,
-        WORK_ARTIFACT_RELATION, WORK_TYPE,
+        self, ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, AUTHOR_TYPE, AUTHORED_RELATION,
+        COLLECTION_TYPE, CONFIRMED_PROPERTY, FILE_TYPE, IN_COLLECTION_RELATION,
+        SIMILARITY_CLUSTER_TYPE, SIMILARITY_MEMBER_RELATION, SOURCE_PROPERTY, TAG_TYPE,
+        WORK_ARTIFACT_RELATION, WORK_TAG_RELATION, WORK_TYPE,
         facts::{
             IS_PREFERRED, MEDIA_ANALYSIS_VERSION, MEDIA_BITRATE_BPS, MEDIA_CLARITY_GRADE,
             MEDIA_CLARITY_SCORE, MEDIA_EFFECTIVE_RESOLUTION, MEDIA_KIND, MEDIA_MIME, MEDIA_ROLE,
@@ -23,12 +25,12 @@ use trove_core::library::{
         projection::{RatingPatch, WorkMetadataPatch},
     },
     views::{
-        ActionScope, AppPredicate, AppViewQuery, CREATED_VIEW, DEFAULT_PAGE_SIZE, FieldOp,
-        FieldPredicate, OrderDirection, OrderKind, ScopedOrder, VIEW_SPEC_VERSION, ViewActionSpec,
-        ViewLayout, ViewPresentation, ViewSource, ViewSpec,
+        ActionScope, AppPredicate, AppViewQuery, CREATED_VIEW, DEFAULT_PAGE_SIZE, FieldFormat,
+        FieldOp, FieldPredicate, OrderDirection, OrderKind, ScopedOrder, VIEW_SPEC_VERSION,
+        ViewActionSpec, ViewFieldDisplay, ViewLayout, ViewPresentation, ViewSource, ViewSpec,
         engine::{
-            AggregatedWork, SimilarMemberRow, ViewAnchor, ViewQueryRequest, ViewRowPayload,
-            canonical_random_key_hex,
+            AggregatedWork, SimilarMemberRow, ViewAnchor, ViewCursor, ViewQueryRequest,
+            ViewRowPayload, canonical_random_key_hex, cursor_binding_digest, scope_binding_digest,
         },
         presets,
     },
@@ -2156,4 +2158,1394 @@ async fn g04_large_cluster_keyset_pagination_reverse_invalidation_and_anchor_rel
     assert_eq!(fallback.anchor_exact, Some(false));
     assert!(fallback.anchor_index.is_some());
     assert_eq!(fallback.total_rows, 129);
+}
+
+// ============================================================================
+// P0-04: Out-of-scope Files, Artifacts, Authors, Tags, and Collections NEVER leak
+// ============================================================================
+
+#[tokio::test]
+async fn p0_04_similar_and_works_exclude_out_of_scope_files_artifacts_and_relations() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_owner, library) = open_library(&dir, "p0_04").await;
+
+    let t1 = ts_shanghai("2026-03-10T10:00:00+08:00");
+    let (work_id, art_ids, file_ids) = seed_work_with_artifacts(
+        &library,
+        "Scoped Work",
+        Some(80),
+        vec![
+            SeededArtifactSpec {
+                title: "Visible Image",
+                media_kind: "image",
+                media_mime: "image/jpeg",
+                page_ordinal: 1,
+                latest_import_ms: Some(t1),
+                first_import_ms: None,
+                representations: vec![
+                    ("visible.jpg", "original", true, 5000),
+                    ("secret-alt.jpg", "transcode", false, 3000),
+                ],
+            },
+            SeededArtifactSpec {
+                title: "Secret Artifact",
+                media_kind: "video",
+                media_mime: "video/mp4",
+                page_ordinal: 2,
+                latest_import_ms: Some(t1 + 60_000),
+                first_import_ms: None,
+                representations: vec![("secret-video.mp4", "original", true, 9000)],
+            },
+        ],
+    )
+    .await;
+
+    // Attach visible + out-of-scope Authors, Tags, and Collections to `work_id`.
+    let rels = library
+        .apply(
+            new_id(),
+            None,
+            vec![
+                ItemMutation::Create {
+                    temp_id: "auth_vis".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![AUTHOR_TYPE.into()],
+                    title: "Visible Author".into(),
+                    properties: Default::default(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "auth_sec".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![AUTHOR_TYPE.into()],
+                    title: "Secret Author".into(),
+                    properties: Default::default(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "tag_vis".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![TAG_TYPE.into()],
+                    title: "visible-tag".into(),
+                    properties: Default::default(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "tag_sec".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![TAG_TYPE.into()],
+                    title: "secret-tag".into(),
+                    properties: Default::default(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "col_vis".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![COLLECTION_TYPE.into()],
+                    title: "Z-Visible Collection".into(),
+                    properties: Default::default(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "col_sec".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![COLLECTION_TYPE.into()],
+                    title: "A-Secret Collection".into(),
+                    properties: Default::default(),
+                    file: None,
+                },
+                ItemMutation::Link {
+                    temp_id: "l_av".into(),
+                    parent: ItemRef::Temp("auth_vis".into()),
+                    child: ItemRef::Id(work_id.clone()),
+                    relation: AUTHORED_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "l_as".into(),
+                    parent: ItemRef::Temp("auth_sec".into()),
+                    child: ItemRef::Id(work_id.clone()),
+                    relation: AUTHORED_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "l_tv".into(),
+                    parent: ItemRef::Id(work_id.clone()),
+                    child: ItemRef::Temp("tag_vis".into()),
+                    relation: WORK_TAG_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "l_ts".into(),
+                    parent: ItemRef::Id(work_id.clone()),
+                    child: ItemRef::Temp("tag_sec".into()),
+                    relation: WORK_TAG_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "l_cv".into(),
+                    parent: ItemRef::Temp("col_vis".into()),
+                    child: ItemRef::Id(work_id.clone()),
+                    relation: IN_COLLECTION_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "l_cs".into(),
+                    parent: ItemRef::Temp("col_sec".into()),
+                    child: ItemRef::Id(work_id.clone()),
+                    relation: IN_COLLECTION_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+    // Seed Similar clusters testing out-of-scope Files AND out-of-scope Artifacts!
+    // Cluster 1: 3 files: f1 (visible work+art+file), f2 (visible work+art+file),
+    //            f3 (visible work+art, OUT-OF-SCOPE file!).
+    //            Additionally f1 has a SECOND binding via an OUT-OF-SCOPE Artifact to a visible Work!
+    // Cluster 2: 2 files: g1 (visible work+art+file), g2 (visible work+file, OUT-OF-SCOPE artifact!).
+    //            With g2's artifact out of scope, g2 loses its visible binding so Cluster 2 becomes
+    //            singleton and MUST be completely hidden!
+    let f1 = seed_sim_file(&library, "Sim-Vis-1", 6000, 95, "A", 2160, 8_000_000, Some(t1), Some(100)).await;
+    let f2 = seed_sim_file(&library, "Sim-Vis-2", 5000, 85, "B", 1080, 6_000_000, Some(t1), Some(80)).await;
+    let f3 = seed_sim_file(&library, "Sim-Secret-File", 7000, 99, "A", 2160, 9_000_000, Some(t1), Some(100)).await;
+    let g1 = seed_sim_file(&library, "Sim-Drop-1", 6000, 90, "A", 1080, 5_000_000, Some(t1), None).await;
+    let g2 = seed_sim_file(&library, "Sim-Secret-Art", 5500, 80, "B", 1080, 4_000_000, Some(t1), None).await;
+
+    // Look up the Artifact IDs for f1, f2, f3, g1, g2.
+    async fn artifact_for(lib: &Library, wid: String) -> String {
+        lib.query(
+            trove_core::library::ItemQuery {
+                scope: ItemQueryScope::Children {
+                    parent: wid,
+                    relation: WORK_ARTIFACT_RELATION.into(),
+                },
+                predicate: Default::default(),
+                order: Vec::new(),
+            },
+            String::new(),
+            16,
+        )
+        .await
+        .unwrap()
+        .entries
+        .into_iter()
+        .next()
+        .unwrap()
+        .item
+        .id
+    }
+    let f1_art = artifact_for(&library, f1.work_id.clone()).await;
+    let f2_art = artifact_for(&library, f2.work_id.clone()).await;
+    let f3_art = artifact_for(&library, f3.work_id.clone()).await;
+    let g1_art = artifact_for(&library, g1.work_id.clone()).await;
+    let _g2_art = artifact_for(&library, g2.work_id.clone()).await; // deliberately NOT added to scope!
+
+    // Link f1 to a second VISIBLE Work (`work_id`) through an OUT-OF-SCOPE Artifact!
+    let secret_art_for_f1 = library
+        .apply(
+            new_id(),
+            None,
+            vec![
+                ItemMutation::Create {
+                    temp_id: "sa".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![catalog::CATALOG_TYPE.into(), ARTIFACT_TYPE.into()],
+                    title: "Out-Of-Scope Bridge Artifact".into(),
+                    properties: [(MEDIA_ROLE.into(), "primary".into())].into(),
+                    file: None,
+                },
+                ItemMutation::Link {
+                    temp_id: "swa".into(),
+                    parent: ItemRef::Id(work_id.clone()),
+                    child: ItemRef::Temp("sa".into()),
+                    relation: WORK_ARTIFACT_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "saf".into(),
+                    parent: ItemRef::Temp("sa".into()),
+                    child: ItemRef::Id(f1.file_id.clone()),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: [(MEDIA_ROLE.into(), "primary".into())].into(),
+                    order: ItemOrderTarget::End,
+                },
+            ],
+        )
+        .await
+        .unwrap()
+        .created_items["sa"]
+        .clone();
+
+    let cluster_1 = seed_cluster(
+        &library,
+        "G00001",
+        1,
+        SIM_TIER_EXACT,
+        3 * GIB,
+        vec![
+            ClusterMemberSeed { file_id: f1.file_id.clone(), rank: 1, ordinal: 1, clarity_score: 95, clarity_grade: "A", eff_res: 2160 },
+            ClusterMemberSeed { file_id: f2.file_id.clone(), rank: 2, ordinal: 2, clarity_score: 85, clarity_grade: "B", eff_res: 1080 },
+            ClusterMemberSeed { file_id: f3.file_id.clone(), rank: 3, ordinal: 3, clarity_score: 99, clarity_grade: "A", eff_res: 2160 },
+        ],
+    )
+    .await;
+    let cluster_2 = seed_cluster(
+        &library,
+        "G00002",
+        2,
+        SIM_TIER_EXACT,
+        2 * GIB,
+        vec![
+            ClusterMemberSeed { file_id: g1.file_id.clone(), rank: 1, ordinal: 1, clarity_score: 90, clarity_grade: "A", eff_res: 1080 },
+            ClusterMemberSeed { file_id: g2.file_id.clone(), rank: 2, ordinal: 2, clarity_score: 80, clarity_grade: "B", eff_res: 1080 },
+        ],
+    )
+    .await;
+
+    // Build a restricted scope directory containing ONLY the authorized items:
+    // - work_id, art_ids[0], file_ids[0] (NOT file_ids[1], NOT art_ids[1], NOT file_ids[2])
+    // - auth_vis, tag_vis, col_vis (NOT auth_sec, NOT tag_sec, NOT col_sec)
+    // - cluster_1, cluster_2
+    // - f1 (work+art+file), f2 (work+art+file), f3 (work+art ONLY, NO file!),
+    //   g1 (work+art+file), g2 (work+file ONLY, NO artifact!), and NOT secret_art_for_f1!
+    let in_scope_ids = vec![
+        work_id.clone(),
+        art_ids[0].clone(),
+        file_ids[0].clone(),
+        rels.created_items["auth_vis"].clone(),
+        rels.created_items["tag_vis"].clone(),
+        rels.created_items["col_vis"].clone(),
+        cluster_1.clone(),
+        cluster_2.clone(),
+        f1.work_id.clone(),
+        f1_art.clone(),
+        f1.file_id.clone(),
+        f2.work_id.clone(),
+        f2_art.clone(),
+        f2.file_id.clone(),
+        f3.work_id.clone(),
+        f3_art.clone(),
+        g1.work_id.clone(),
+        g1_art.clone(),
+        g1.file_id.clone(),
+        g2.work_id.clone(),
+        g2.file_id.clone(),
+    ];
+    let mut scope_muts = vec![ItemMutation::Create {
+        temp_id: "sd".into(),
+        kind: ItemContentKind::Metadata,
+        types: vec![DIRECTORY_TYPE.into()],
+        title: "Restricted Scope".into(),
+        properties: Default::default(),
+        file: None,
+    }];
+    for (idx, id) in in_scope_ids.into_iter().enumerate() {
+        scope_muts.push(ItemMutation::Link {
+            temp_id: format!("sl{idx}"),
+            parent: ItemRef::Temp("sd".into()),
+            child: ItemRef::Id(id),
+            relation: DIRECTORY_RELATION.into(),
+            types: Vec::new(),
+            name: format!("m{idx}"),
+            properties: Default::default(),
+            order: ItemOrderTarget::End,
+        });
+    }
+    let scope_dir = library
+        .apply(new_id(), None, scope_muts)
+        .await
+        .unwrap()
+        .created_items["sd"]
+        .clone();
+    let restricted_scope = ItemQueryScope::Children {
+        parent: scope_dir,
+        relation: DIRECTORY_RELATION.into(),
+    };
+
+    // 1. Works query with authors/tags/collection predicates & display:
+    //    Out-of-scope Author/Tag/Collection/Artifact/File MUST NEVER appear or match predicates!
+    let work_spec = ViewSpec {
+        version: VIEW_SPEC_VERSION,
+        name: "Scoped Works".into(),
+        source: ViewSource::Works,
+        query: AppViewQuery {
+            predicate: Some(AppPredicate::field("work.id", FieldOp::Eq, json!(work_id))),
+            groups: Vec::new(),
+            orders: Vec::new(),
+            group_tz: None,
+        },
+        presentation: ViewPresentation {
+            layout: ViewLayout::List,
+            fields: vec![
+                ViewFieldDisplay::new("work.title", FieldFormat::Text),
+                ViewFieldDisplay::new("work.authors", FieldFormat::Text),
+                ViewFieldDisplay::new("work.tags", FieldFormat::Badge),
+                ViewFieldDisplay::new("work.collection", FieldFormat::Badge),
+            ],
+            inspector: Vec::new(),
+        },
+        actions: Vec::new(),
+        mount: None,
+    };
+    let works_page = library
+        .view_engine()
+        .query_spec(
+            &work_spec,
+            ViewQueryRequest {
+                scope: restricted_scope.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(works_page.rows.len(), 1);
+    let w = unwrap_work(&works_page.rows[0].payload);
+    assert_eq!(w.authors, vec!["Visible Author"]);
+    assert_eq!(w.tags, vec!["visible-tag"]);
+    assert_eq!(w.collection.as_deref(), Some("Z-Visible Collection"));
+    assert_eq!(w.media_count, 1);
+    assert!(!w.has_video);
+    assert_eq!(w.members.len(), 1);
+    assert_eq!(w.members[0].representations.len(), 1);
+    assert_eq!(w.members[0].primary_representation.file_id, file_ids[0]);
+
+    // Predicate matching ONLY an out-of-scope author/tag/collection MUST return 0 rows!
+    for (field, secret_val) in [
+        ("work.authors", "Secret Author"),
+        ("work.tags", "secret-tag"),
+        ("work.collection", "A-Secret Collection"),
+    ] {
+        let mut secret_spec = work_spec.clone();
+        secret_spec.query.predicate = Some(AppPredicate::field(field, FieldOp::Eq, json!(secret_val)));
+        let page = library
+            .view_engine()
+            .query_spec(
+                &secret_spec,
+                ViewQueryRequest {
+                    scope: restricted_scope.clone(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        assert!(
+            page.rows.is_empty(),
+            "out-of-scope {field}={secret_val} must not match under restricted scope"
+        );
+    }
+
+    // 2. Similar query under restricted scope:
+    //    - f3 (out-of-scope File) MUST NEVER appear!
+    //    - Cluster 1 has valid_member_count == 2 (ONLY f1 and f2)!
+    //    - f1's work_bindings MUST NOT include `secret_art_for_f1`!
+    //    - Cluster 2 (g2 has out-of-scope Artifact) MUST be completely hidden!
+    let sim_spec = presets::app_builtin_views()
+        .into_iter()
+        .find(|p| p.id == "similar")
+        .unwrap()
+        .spec;
+    let sim_page = library
+        .view_engine()
+        .query_spec(
+            &sim_spec,
+            ViewQueryRequest {
+                scope: restricted_scope,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let returned_files: Vec<&str> = sim_page
+        .rows
+        .iter()
+        .map(|r| unwrap_similar(&r.payload).file_id.as_str())
+        .collect();
+    assert_eq!(returned_files, vec![f1.file_id.as_str(), f2.file_id.as_str()]);
+    for row in &sim_page.rows {
+        let m = unwrap_similar(&row.payload);
+        assert_eq!(m.cluster.cluster_id, cluster_1);
+        assert_eq!(m.cluster.valid_member_count, 2);
+        assert_ne!(m.file_id, f3.file_id);
+        assert_ne!(m.file_id, g1.file_id);
+        assert_ne!(m.file_id, g2.file_id);
+        for binding in &m.work_bindings {
+            assert_ne!(
+                binding.artifact_id, secret_art_for_f1,
+                "out-of-scope artifact binding must never leak into SimilarWorkBinding"
+            );
+        }
+    }
+    let f1_row = unwrap_similar(&sim_page.rows[0].payload);
+    assert_eq!(f1_row.work_bindings.len(), 1);
+    assert_eq!(f1_row.work_bindings[0].artifact_id, f1_art);
+}
+
+// ============================================================================
+// P1-01: Deep pagination parity, version-bound index cache hits, LRU eviction,
+//        and immediate invalidation on version advance
+// ============================================================================
+
+#[tokio::test]
+async fn p1_01_deep_pagination_parity_cache_hits_and_version_invalidation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_owner, library) = open_library(&dir, "p1_01").await;
+
+    // Seed 140 rated Works in a single atomic batch (crossing 3 × 64-row pages).
+    let mut muts = Vec::with_capacity(140);
+    for i in 0..140u32 {
+        muts.push(ItemMutation::Create {
+            temp_id: format!("w{i}"),
+            kind: ItemContentKind::Metadata,
+            types: vec![catalog::CATALOG_TYPE.into(), WORK_TYPE.into()],
+            title: format!("Work-{i:03}"),
+            properties: [
+                (SOURCE_PROVIDER.into(), "fixture".into()),
+                (RATING100.into(), i64::from((i % 5 + 1) * 20).into()),
+            ]
+            .into(),
+            file: None,
+        });
+    }
+    let seeded = library.apply(new_id(), None, muts).await.unwrap();
+    let first_work_id = seeded.created_items["w0"].clone();
+
+    let spec = ViewSpec {
+        version: VIEW_SPEC_VERSION,
+        name: "Deep Rated Works".into(),
+        source: ViewSource::Works,
+        query: AppViewQuery {
+            predicate: Some(AppPredicate::present("work.rating100")),
+            groups: vec!["work.rating100".into()],
+            orders: vec![
+                ScopedOrder::field(
+                    std::iter::empty::<&str>(),
+                    "work.rating100",
+                    OrderDirection::Desc,
+                ),
+                ScopedOrder::field(["work.rating100"], "work.title", OrderDirection::Asc),
+            ],
+            group_tz: None,
+        },
+        presentation: ViewPresentation {
+            layout: ViewLayout::List,
+            fields: vec![
+                ViewFieldDisplay::new("work.title", FieldFormat::Text),
+                ViewFieldDisplay::new("work.rating100", FieldFormat::Rating),
+            ],
+            inspector: Vec::new(),
+        },
+        actions: Vec::new(),
+        mount: None,
+    };
+
+    let stats_0 = library.view_engine().cache_stats();
+    assert_eq!(stats_0.hits, 0);
+    assert_eq!(stats_0.misses, 0);
+
+    // Page 1 (64 rows): cache miss builds version-bound index.
+    let p1 = library
+        .view_engine()
+        .query_spec(&spec, ViewQueryRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(p1.rows.len(), 64);
+    assert_eq!(p1.total_rows, 140);
+    assert!(p1.has_more && !p1.has_previous);
+    let stats_1 = library.view_engine().cache_stats();
+    assert_eq!(stats_1.misses, 1);
+    assert_eq!(stats_1.hits, 0);
+    assert_eq!(stats_1.entries, 1);
+
+    // Page 2 (64 rows): MUST hit the version-bound index cache!
+    let p2 = library
+        .view_engine()
+        .query_spec(
+            &spec,
+            ViewQueryRequest {
+                cursor: p1.next_cursor.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(p2.rows.len(), 64);
+    assert!(p2.has_more && p2.has_previous);
+    let stats_2 = library.view_engine().cache_stats();
+    assert_eq!(stats_2.misses, 1);
+    assert_eq!(stats_2.hits, 1);
+
+    // Page 3 (12 rows): MUST hit the version-bound index cache!
+    let p3 = library
+        .view_engine()
+        .query_spec(
+            &spec,
+            ViewQueryRequest {
+                cursor: p2.next_cursor.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(p3.rows.len(), 12);
+    assert!(!p3.has_more && p3.has_previous);
+    let stats_3 = library.view_engine().cache_stats();
+    assert_eq!(stats_3.misses, 1);
+    assert_eq!(stats_3.hits, 2);
+
+    // Backward continuations (Page 3 -> Page 2 -> Page 1) MUST hit cache AND match forward pages identically!
+    let back_p2 = library
+        .view_engine()
+        .query_spec(
+            &spec,
+            ViewQueryRequest {
+                cursor: p3.prev_cursor.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        back_p2.rows.iter().map(|r| &r.row_id).collect::<Vec<_>>(),
+        p2.rows.iter().map(|r| &r.row_id).collect::<Vec<_>>()
+    );
+    let back_p1 = library
+        .view_engine()
+        .query_spec(
+            &spec,
+            ViewQueryRequest {
+                cursor: back_p2.prev_cursor.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        back_p1.rows.iter().map(|r| &r.row_id).collect::<Vec<_>>(),
+        p1.rows.iter().map(|r| &r.row_id).collect::<Vec<_>>()
+    );
+    let stats_back = library.view_engine().cache_stats();
+    assert_eq!(stats_back.misses, 1);
+    assert_eq!(stats_back.hits, 4);
+
+    // Verify exact parity with full unpaginated ordering: rating100 DESC then title ASC across all 140 rows.
+    let all_forward: Vec<(&str, Option<i64>, &str)> = [&p1, &p2, &p3]
+        .iter()
+        .flat_map(|p| p.rows.iter())
+        .map(|r| {
+            let w = unwrap_work(&r.payload);
+            (w.work_id.as_str(), w.rating100, w.title.as_str())
+        })
+        .collect();
+    assert_eq!(all_forward.len(), 140);
+    let distinct: BTreeSet<&str> = all_forward.iter().map(|(id, _, _)| *id).collect();
+    assert_eq!(distinct.len(), 140);
+    for pair in all_forward.windows(2) {
+        let (_, r_a, t_a) = pair[0];
+        let (_, r_b, t_b) = pair[1];
+        assert!(
+            (std::cmp::Reverse(r_a), t_a) <= (std::cmp::Reverse(r_b), t_b),
+            "ordering violation between {:?} and {:?}",
+            pair[0],
+            pair[1]
+        );
+    }
+
+    // Advance library version -> cache MUST invalidate immediately (miss + stale eviction)!
+    library
+        .catalog()
+        .patch_work_metadata(
+            &first_work_id,
+            &WorkMetadataPatch {
+                title: Some("AAA-Updated-Work".into()),
+                rating100: Some(100),
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+
+    let after_edit = library
+        .view_engine()
+        .query_spec(&spec, ViewQueryRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(unwrap_work(&after_edit.rows[0].payload).work_id, first_work_id);
+    assert_eq!(unwrap_work(&after_edit.rows[0].payload).title, "AAA-Updated-Work");
+    let stats_after = library.view_engine().cache_stats();
+    assert_eq!(stats_after.misses, 2, "version advance must miss cache immediately");
+    assert!(stats_after.evictions >= 1, "stale version entry must be evicted");
+    assert_eq!(stats_after.entries, 1);
+
+    // Bounded capacity check: issuing 36 distinct random seeds at the same version MUST keep
+    // cached entries bounded (`<= 32`) and record LRU evictions!
+    let evictions_before = stats_after.evictions;
+    for i in 0..36u32 {
+        let mut seeded_spec = spec.clone();
+        seeded_spec.query.orders = vec![
+            ScopedOrder::field(
+                std::iter::empty::<&str>(),
+                "work.rating100",
+                OrderDirection::Desc,
+            ),
+            ScopedOrder::random(["work.rating100"], format!("bound-seed-{i:02}")),
+        ];
+        let p = library
+            .view_engine()
+            .query_spec(&seeded_spec, ViewQueryRequest { limit: 16, ..Default::default() })
+            .await
+            .unwrap();
+        assert_eq!(p.rows.len(), 16);
+    }
+    let stats_bounded = library.view_engine().cache_stats();
+    assert!(
+        stats_bounded.entries <= 32,
+        "cache must stay strictly bounded <= 32 entries, got {}",
+        stats_bounded.entries
+    );
+    assert!(
+        stats_bounded.evictions > evictions_before,
+        "LRU eviction must trigger when distinct queries exceed cache capacity"
+    );
+}
+
+// ============================================================================
+// P1-02: View cursors are strictly bound to canonical ItemQueryScope and Library space
+// ============================================================================
+
+#[tokio::test]
+async fn p1_02_view_cursors_bind_authorization_scope_and_library_space() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", dir.path().join("p1_02.db").display());
+    let owner = Owner::open(&url).await.unwrap();
+    let lib_a = Library::new(Client::direct(owner.clone()), "space-alpha");
+    lib_a.catalog().initialize().await.unwrap();
+    lib_a.view_store().initialize().await.unwrap();
+
+    let lib_b = Library::new(Client::direct(owner.clone()), "space-beta");
+    lib_b.catalog().initialize().await.unwrap();
+    lib_b.view_store().initialize().await.unwrap();
+
+    // Seed 4 Works into lib_a, and create two distinct scope directories `dir_1` and `dir_2`.
+    let mut muts = vec![
+        ItemMutation::Create {
+            temp_id: "d1".into(),
+            kind: ItemContentKind::Metadata,
+            types: vec![DIRECTORY_TYPE.into()],
+            title: "Scope One".into(),
+            properties: Default::default(),
+            file: None,
+        },
+        ItemMutation::Create {
+            temp_id: "d2".into(),
+            kind: ItemContentKind::Metadata,
+            types: vec![DIRECTORY_TYPE.into()],
+            title: "Scope Two".into(),
+            properties: Default::default(),
+            file: None,
+        },
+    ];
+    for i in 0..4u32 {
+        let w = format!("w{i}");
+        muts.push(ItemMutation::Create {
+            temp_id: w.clone(),
+            kind: ItemContentKind::Metadata,
+            types: vec![catalog::CATALOG_TYPE.into(), WORK_TYPE.into()],
+            title: format!("Item-{i}"),
+            properties: Default::default(),
+            file: None,
+        });
+        for d in ["d1", "d2"] {
+            muts.push(ItemMutation::Link {
+                temp_id: format!("l_{d}_{i}"),
+                parent: ItemRef::Temp(d.into()),
+                child: ItemRef::Temp(w.clone()),
+                relation: DIRECTORY_RELATION.into(),
+                types: Vec::new(),
+                name: format!("n{i}"),
+                properties: Default::default(),
+                order: ItemOrderTarget::End,
+            });
+        }
+    }
+    let seeded = lib_a.apply(new_id(), None, muts).await.unwrap();
+    let dir_1 = seeded.created_items["d1"].clone();
+    let dir_2 = seeded.created_items["d2"].clone();
+
+    let spec = ViewSpec {
+        version: VIEW_SPEC_VERSION,
+        name: "Scoped Paging".into(),
+        source: ViewSource::Works,
+        query: AppViewQuery {
+            predicate: None,
+            groups: Vec::new(),
+            orders: vec![ScopedOrder::field(
+                std::iter::empty::<&str>(),
+                "work.title",
+                OrderDirection::Asc,
+            )],
+            group_tz: None,
+        },
+        presentation: ViewPresentation {
+            layout: ViewLayout::List,
+            fields: vec![ViewFieldDisplay::new("work.title", FieldFormat::Text)],
+            inspector: Vec::new(),
+        },
+        actions: Vec::new(),
+        mount: None,
+    };
+
+    let scope_1 = ItemQueryScope::Children {
+        parent: dir_1.clone(),
+        relation: DIRECTORY_RELATION.into(),
+    };
+    let scope_2 = ItemQueryScope::Children {
+        parent: dir_2,
+        relation: DIRECTORY_RELATION.into(),
+    };
+
+    // Produce cursor under `scope_1` at fixed `read_version`.
+    let page_1 = lib_a
+        .view_engine()
+        .query_spec(
+            &spec,
+            ViewQueryRequest {
+                scope: scope_1.clone(),
+                limit: 2,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let cursor_scope_1 = page_1.next_cursor.clone().expect("expected next_cursor");
+
+    // 1. Replaying `cursor_scope_1` under `scope_2` at the EXACT SAME library version -> REJECTED!
+    let err_other_scope = lib_a
+        .view_engine()
+        .query_spec(
+            &spec,
+            ViewQueryRequest {
+                scope: scope_2,
+                cursor: Some(cursor_scope_1.clone()),
+                limit: 2,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_other_scope.code, ErrorCode::InvalidArgument);
+
+    // 2. Replaying `cursor_scope_1` under `ItemQueryScope::All` at the EXACT SAME library version -> REJECTED!
+    let err_all_scope = lib_a
+        .view_engine()
+        .query_spec(
+            &spec,
+            ViewQueryRequest {
+                scope: ItemQueryScope::All,
+                cursor: Some(cursor_scope_1.clone()),
+                limit: 2,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_all_scope.code, ErrorCode::InvalidArgument);
+
+    // 3. Replaying cursor from `lib_a` ("space-alpha") against `lib_b` ("space-beta") -> REJECTED with InvalidArgument!
+    let page_all_a = lib_a
+        .view_engine()
+        .query_spec(
+            &spec,
+            ViewQueryRequest {
+                scope: ItemQueryScope::All,
+                limit: 2,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    let cursor_space_a = page_all_a.next_cursor.clone().expect("expected next_cursor");
+    let err_other_space = lib_b
+        .view_engine()
+        .query_spec(
+            &spec,
+            ViewQueryRequest {
+                scope: ItemQueryScope::All,
+                cursor: Some(cursor_space_a.clone()),
+                limit: 2,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err_other_space.code, ErrorCode::InvalidArgument);
+
+    // 4. Direct validation at the EXACT SAME `ItemReadVersion` proves BOTH `workspace_id` AND `app_id`
+    //    changes invalidate the cursor binding digest!
+    let decoded = ViewCursor::decode(&cursor_space_a).unwrap();
+    let structural = spec.query.query_digest(&spec.source).unwrap();
+    let seed = spec.query.seed_digest().unwrap();
+
+    let other_ws_space = ItemSpaceKey {
+        app_id: "trove".into(),
+        workspace_id: "space-beta".into(),
+    };
+    let other_ws_scope_digest = scope_binding_digest(&other_ws_space, &ItemQueryScope::All).unwrap();
+    let other_ws_query_digest = cursor_binding_digest(&structural, &other_ws_scope_digest);
+    assert_eq!(
+        decoded
+            .validate_against(
+                &other_ws_query_digest,
+                &other_ws_scope_digest,
+                &seed,
+                &decoded.read_version,
+            )
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidArgument
+    );
+
+    let other_app_space = ItemSpaceKey {
+        app_id: "other-app".into(),
+        workspace_id: "space-alpha".into(),
+    };
+    let other_app_scope_digest =
+        scope_binding_digest(&other_app_space, &ItemQueryScope::All).unwrap();
+    let other_app_query_digest = cursor_binding_digest(&structural, &other_app_scope_digest);
+    assert_eq!(
+        decoded
+            .validate_against(
+                &other_app_query_digest,
+                &other_app_scope_digest,
+                &seed,
+                &decoded.read_version,
+            )
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidArgument
+    );
+
+    // 5. Same scope at the same library version succeeds cleanly!
+    let page_2 = lib_a
+        .view_engine()
+        .query_spec(
+            &spec,
+            ViewQueryRequest {
+                scope: scope_1,
+                cursor: Some(cursor_scope_1),
+                limit: 2,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(page_2.rows.len(), 2);
+}
+
+// ============================================================================
+// P1-03: Display-only work.authors, work.tags, work.collection return populated scoped values
+// ============================================================================
+
+#[tokio::test]
+async fn p1_03_display_only_authors_tags_and_collection_hydrate_scoped_values() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_owner, library) = open_library(&dir, "p1_03").await;
+
+    let (work_id, _, _) = seed_work_with_artifacts(&library, "Display Relations Work", None, vec![]).await;
+    let rels = library
+        .apply(
+            new_id(),
+            None,
+            vec![
+                ItemMutation::Create {
+                    temp_id: "a1".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![AUTHOR_TYPE.into()],
+                    title: "Author Alpha".into(),
+                    properties: Default::default(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "a2".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![AUTHOR_TYPE.into()],
+                    title: "Author Hidden".into(),
+                    properties: Default::default(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "t1".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![TAG_TYPE.into()],
+                    title: "landscape".into(),
+                    properties: Default::default(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "t2".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![TAG_TYPE.into()],
+                    title: "private-tag".into(),
+                    properties: Default::default(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "c1".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![COLLECTION_TYPE.into()],
+                    title: "Favorites".into(),
+                    properties: Default::default(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "c2".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![COLLECTION_TYPE.into()],
+                    title: "AAA-Hidden-Collection".into(),
+                    properties: Default::default(),
+                    file: None,
+                },
+                ItemMutation::Link {
+                    temp_id: "la1".into(),
+                    parent: ItemRef::Temp("a1".into()),
+                    child: ItemRef::Id(work_id.clone()),
+                    relation: AUTHORED_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "la2".into(),
+                    parent: ItemRef::Temp("a2".into()),
+                    child: ItemRef::Id(work_id.clone()),
+                    relation: AUTHORED_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "lt1".into(),
+                    parent: ItemRef::Id(work_id.clone()),
+                    child: ItemRef::Temp("t1".into()),
+                    relation: WORK_TAG_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "lt2".into(),
+                    parent: ItemRef::Id(work_id.clone()),
+                    child: ItemRef::Temp("t2".into()),
+                    relation: WORK_TAG_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "lc1".into(),
+                    parent: ItemRef::Temp("c1".into()),
+                    child: ItemRef::Id(work_id.clone()),
+                    relation: IN_COLLECTION_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "lc2".into(),
+                    parent: ItemRef::Temp("c2".into()),
+                    child: ItemRef::Id(work_id.clone()),
+                    relation: IN_COLLECTION_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+    // Case 1: Display-only via `spec.presentation.fields` (NOT referenced in predicate/groups/orders!).
+    let fields_spec = ViewSpec {
+        version: VIEW_SPEC_VERSION,
+        name: "Display Fields Only".into(),
+        source: ViewSource::Works,
+        query: AppViewQuery::default(),
+        presentation: ViewPresentation {
+            layout: ViewLayout::List,
+            fields: vec![
+                ViewFieldDisplay::new("work.title", FieldFormat::Text),
+                ViewFieldDisplay::new("work.authors", FieldFormat::Text),
+                ViewFieldDisplay::new("work.tags", FieldFormat::Badge),
+                ViewFieldDisplay::new("work.collection", FieldFormat::Badge),
+            ],
+            inspector: Vec::new(),
+        },
+        actions: Vec::new(),
+        mount: None,
+    };
+    let page = library
+        .view_engine()
+        .query_spec(&fields_spec, ViewQueryRequest::default())
+        .await
+        .unwrap();
+    let w = unwrap_work(&page.rows[0].payload);
+    assert_eq!(w.authors, vec!["Author Alpha", "Author Hidden"]);
+    assert_eq!(w.tags, vec!["landscape", "private-tag"]);
+    assert_eq!(w.collection.as_deref(), Some("AAA-Hidden-Collection"));
+
+    // Case 2: Display-only via `spec.presentation.inspector`.
+    let inspector_spec = ViewSpec {
+        version: VIEW_SPEC_VERSION,
+        name: "Inspector Only".into(),
+        source: ViewSource::Works,
+        query: AppViewQuery::default(),
+        presentation: ViewPresentation {
+            layout: ViewLayout::List,
+            fields: vec![ViewFieldDisplay::new("work.title", FieldFormat::Text)],
+            inspector: vec![
+                "work.authors".into(),
+                "work.tags".into(),
+                "work.collection".into(),
+            ],
+        },
+        actions: Vec::new(),
+        mount: None,
+    };
+    let insp_page = library
+        .view_engine()
+        .query_spec(&inspector_spec, ViewQueryRequest::default())
+        .await
+        .unwrap();
+    let w_insp = unwrap_work(&insp_page.rows[0].payload);
+    assert_eq!(w_insp.authors, vec!["Author Alpha", "Author Hidden"]);
+    assert_eq!(w_insp.tags, vec!["landscape", "private-tag"]);
+    assert_eq!(w_insp.collection.as_deref(), Some("AAA-Hidden-Collection"));
+
+    // Case 3: Display-only via explicit `extra_display_fields` on the query request, combined
+    //         with restricted scope (P0-04 filtering applied!).
+    let scope_dir = library
+        .apply(
+            new_id(),
+            None,
+            vec![
+                ItemMutation::Create {
+                    temp_id: "sd".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![DIRECTORY_TYPE.into()],
+                    title: "Scoped Display Dir".into(),
+                    properties: Default::default(),
+                    file: None,
+                },
+                ItemMutation::Link {
+                    temp_id: "lw".into(),
+                    parent: ItemRef::Temp("sd".into()),
+                    child: ItemRef::Id(work_id.clone()),
+                    relation: DIRECTORY_RELATION.into(),
+                    types: Vec::new(),
+                    name: "w".into(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "la".into(),
+                    parent: ItemRef::Temp("sd".into()),
+                    child: ItemRef::Id(rels.created_items["a1"].clone()),
+                    relation: DIRECTORY_RELATION.into(),
+                    types: Vec::new(),
+                    name: "a1".into(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "lt".into(),
+                    parent: ItemRef::Temp("sd".into()),
+                    child: ItemRef::Id(rels.created_items["t1"].clone()),
+                    relation: DIRECTORY_RELATION.into(),
+                    types: Vec::new(),
+                    name: "t1".into(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "lc".into(),
+                    parent: ItemRef::Temp("sd".into()),
+                    child: ItemRef::Id(rels.created_items["c1"].clone()),
+                    relation: DIRECTORY_RELATION.into(),
+                    types: Vec::new(),
+                    name: "c1".into(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+            ],
+        )
+        .await
+        .unwrap()
+        .created_items["sd"]
+        .clone();
+
+    let minimal_spec = ViewSpec {
+        version: VIEW_SPEC_VERSION,
+        name: "Minimal".into(),
+        source: ViewSource::Works,
+        query: AppViewQuery::default(),
+        presentation: ViewPresentation {
+            layout: ViewLayout::List,
+            fields: vec![ViewFieldDisplay::new("work.title", FieldFormat::Text)],
+            inspector: Vec::new(),
+        },
+        actions: Vec::new(),
+        mount: None,
+    };
+    let explicit_page = library
+        .view_engine()
+        .query_spec_with_display_fields(
+            &minimal_spec,
+            ViewQueryRequest {
+                scope: ItemQueryScope::Children {
+                    parent: scope_dir,
+                    relation: DIRECTORY_RELATION.into(),
+                },
+                ..Default::default()
+            },
+            &[
+                "work.authors".into(),
+                "work.tags".into(),
+                "work.collection".into(),
+            ],
+        )
+        .await
+        .unwrap();
+    let w_scoped = unwrap_work(&explicit_page.rows[0].payload);
+    assert_eq!(w_scoped.authors, vec!["Author Alpha"]);
+    assert_eq!(w_scoped.tags, vec!["landscape"]);
+    assert_eq!(w_scoped.collection.as_deref(), Some("Favorites"));
+}
+
+// ============================================================================
+// P1-14: Authoritative caller-supplied command_id on Work rating mutations,
+//        idempotent replay after disconnect/version drift, and durable receipt queries
+// ============================================================================
+
+#[tokio::test]
+async fn p1_14_work_rating_command_id_durability_idempotency_and_receipt_check() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("p1_14.db");
+    let url = format!("sqlite:{}", db_path.display());
+
+    let (work_id, patch_4_star, cmd_rate, cmd_locked) = {
+        let owner = Owner::open(&url).await.unwrap();
+        let library = Library::new(Client::direct(owner.clone()), "p1_14");
+        library.catalog().initialize().await.unwrap();
+        library.view_store().initialize().await.unwrap();
+
+        let (work_id, _, _) = seed_work_with_artifacts(&library, "Rated Work", None, vec![]).await;
+        let catalog = library.catalog();
+        let v0 = library.state().await.unwrap().applied_version;
+        let patch_4_star = WorkMetadataPatch::for_stars(4).unwrap();
+        let cmd_rate = "ui:rate:work:0001".to_owned();
+
+        // 1. Before submission, durable receipt lookup returns `Ok(None)`.
+        assert!(
+            catalog
+                .work_metadata_patch_receipt(&cmd_rate, &work_id, &patch_4_star)
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        // 2. Apply with caller-supplied `command_id` and expected version `v0`.
+        let applied = catalog
+            .patch_work_metadata_with_command_id(
+                &work_id,
+                &patch_4_star,
+                Some(v0.clone()),
+                None,
+                Some(cmd_rate.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(applied.command_id, cmd_rate);
+        assert!(applied.changed);
+        assert!(!applied.duplicate);
+        assert_eq!(applied.applied_fields, vec!["rating100"]);
+        assert_eq!(
+            library
+                .get(work_id.clone())
+                .await
+                .unwrap()
+                .properties
+                .get(RATING100)
+                .and_then(|v| v.as_i64()),
+            Some(80)
+        );
+
+        // 3. Durable receipt check confirms commit authoritatively.
+        let receipt = catalog
+            .work_metadata_patch_receipt(&cmd_rate, &work_id, &patch_4_star)
+            .await
+            .unwrap()
+            .expect("expected durable receipt");
+        assert_eq!(receipt.command_id, cmd_rate);
+        assert!(receipt.receipt.durable && receipt.receipt.applied);
+        assert_eq!(receipt.result.command_id, cmd_rate);
+        assert_eq!(receipt.result.applied_fields, vec!["rating100"]);
+        assert!(receipt.result.changed);
+
+        // 4. Advance library version with an unrelated edit, then replay `cmd_rate` with the
+        //    original stale `v0`: MUST replay idempotently without Aborted or overwriting later edits!
+        let note_res = catalog
+            .patch_work_metadata(
+                &work_id,
+                &WorkMetadataPatch {
+                    user_note: Some("subsequent edit".into()),
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(!note_res.command_id.is_empty());
+        let replay = catalog
+            .patch_work_metadata_with_command_id(
+                &work_id,
+                &patch_4_star,
+                Some(v0),
+                None,
+                Some(cmd_rate.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(replay.command_id, cmd_rate);
+        assert!(replay.duplicate);
+        assert_eq!(replay.applied_fields, vec!["rating100"]);
+        assert!(replay.changed);
+
+        // 5. Reusing `cmd_rate` with a DIFFERENT patch (5 stars) MUST fail with conflict (`Aborted`)!
+        let patch_5_star = WorkMetadataPatch::for_stars(5).unwrap();
+        assert_eq!(
+            catalog
+                .work_metadata_patch_receipt(&cmd_rate, &work_id, &patch_5_star)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Aborted
+        );
+        assert_eq!(
+            catalog
+                .patch_work_metadata_with_command_id(
+                    &work_id,
+                    &patch_5_star,
+                    None,
+                    None,
+                    Some(cmd_rate.clone()),
+                )
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::Aborted
+        );
+
+        // 6. Lock `rating100`, then submit a caller-supplied `command_id` that gets skipped as a no-op:
+        //    MUST STILL persist a durable receipt preserving `skipped_locked_fields`!
+        catalog
+            .patch_work_metadata(
+                &work_id,
+                &WorkMetadataPatch {
+                    lock_fields: vec!["rating100".into()],
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        let clear_patch = WorkMetadataPatch::for_rating(RatingPatch::Clear);
+        let cmd_locked = "ui:rate:locked:0002".to_owned();
+        let locked_res = catalog
+            .patch_work_metadata_with_command_id(
+                &work_id,
+                &clear_patch,
+                None,
+                None,
+                Some(cmd_locked.clone()),
+            )
+            .await
+            .unwrap();
+        assert_eq!(locked_res.command_id, cmd_locked);
+        assert!(!locked_res.changed);
+        assert_eq!(locked_res.skipped_locked_fields, vec!["rating100"]);
+
+        let locked_receipt = catalog
+            .work_metadata_patch_receipt(&cmd_locked, &work_id, &clear_patch)
+            .await
+            .unwrap()
+            .expect("expected durable no-op receipt");
+        assert!(locked_receipt.receipt.durable && locked_receipt.receipt.applied);
+        assert!(!locked_receipt.result.changed);
+        assert_eq!(locked_receipt.result.skipped_locked_fields, vec!["rating100"]);
+
+        drop(library);
+        owner.close().await.unwrap();
+        (work_id, patch_4_star, cmd_rate, cmd_locked)
+    };
+
+    // 7. Reopen SQLite from disk (simulating full reconnect/restart) and verify receipts remain durable!
+    let owner = Owner::open(&url).await.unwrap();
+    let library = Library::new(Client::direct(owner.clone()), "p1_14");
+    let catalog = library.catalog();
+    let reopened = catalog
+        .work_metadata_patch_receipt(&cmd_rate, &work_id, &patch_4_star)
+        .await
+        .unwrap()
+        .expect("durable receipt must survive reopen");
+    assert!(reopened.receipt.durable && reopened.receipt.applied);
+    assert_eq!(reopened.result.command_id, cmd_rate);
+
+    let reopened_locked = catalog
+        .work_metadata_patch_receipt(
+            &cmd_locked,
+            &work_id,
+            &WorkMetadataPatch::for_rating(RatingPatch::Clear),
+        )
+        .await
+        .unwrap()
+        .expect("durable no-op receipt must survive reopen");
+    assert_eq!(reopened_locked.result.skipped_locked_fields, vec!["rating100"]);
+
+    drop(library);
+    owner.close().await.unwrap();
 }

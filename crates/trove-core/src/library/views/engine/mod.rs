@@ -1,5 +1,5 @@
 //! App-level scoped query, Work aggregation, Similar 4-level hierarchy, persistent
-//! random ordering, and keyset pagination engine.
+//! random ordering, bounded version-bound index caching, and keyset pagination engine.
 
 pub mod batch;
 pub mod cursor;
@@ -7,20 +7,37 @@ pub mod random;
 pub mod similar;
 pub mod works;
 
-pub use cursor::{CursorSortKey, PageDirection, SortAtom, VIEW_CURSOR_VERSION, ViewAnchor, ViewCursor};
+pub use cursor::{
+    CursorSortKey, PageDirection, SortAtom, VIEW_CURSOR_VERSION, ViewAnchor, ViewCursor,
+    canonicalize_scope, cursor_binding_digest, scope_binding_digest,
+};
 pub use random::{
     canonical_random_key, canonical_random_key_hex, compare_random_siblings, generate_random_seed,
 };
 pub use similar::{SimilarClusterInfo, SimilarMemberRow, SimilarWorkBinding};
 pub use works::{AggregatedWork, AggregatedWorkMember, WorkRepresentation};
 
-use super::{DEFAULT_PAGE_SIZE, ViewSource, ViewSpec};
-use crate::library::{ItemQueryScope, ItemReadVersion, Library};
+use super::{DEFAULT_PAGE_SIZE, FieldRegistry, ViewSource, ViewSpec};
+use crate::library::{ItemQueryScope, ItemReadVersion, ItemSpaceKey, ItemVersion, Library};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
 use weft_core::ConnectError;
 
 const MAX_APP_PAGE_LIMIT: u32 = 128;
+const MAX_VIEW_INDEX_CACHE_ENTRIES: usize = 32;
+const MAX_VIEW_INDEX_CACHE_TOTAL_ROWS: usize = 200_000;
+
+/// Read-only diagnostics for `AppViewEngine`'s bounded version-bound index cache.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ViewIndexCacheStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub entries: usize,
+    pub evictions: u64,
+}
 
 /// Request parameters for executing one page of a `trove:view` app query.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,14 +137,225 @@ pub struct ViewQueryPage {
     pub anchor_exact: Option<bool>,
 }
 
+#[derive(Clone, Debug)]
+pub(crate) struct GroupSegment {
+    pub group_field: String,
+    pub group_key: String,
+    pub label: String,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) enum IndexedRowTarget {
+    Work {
+        work_id: String,
+    },
+    SimilarMember {
+        cluster_id: String,
+        file_id: String,
+        edge_id: String,
+        clarity_rank: i64,
+        valid_member_count: u64,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct IndexedRow {
+    pub row_id: String,
+    pub target: IndexedRowTarget,
+    pub group_segments: Vec<GroupSegment>,
+    pub sort_keys: Vec<CursorSortKey>,
+}
+
+#[derive(Clone, Debug)]
+struct CachedViewIndex {
+    rows: Vec<IndexedRow>,
+    section_counts: BTreeMap<Vec<String>, u64>,
+}
+
+impl CachedViewIndex {
+    fn from_rows(mut rows: Vec<IndexedRow>) -> Self {
+        rows.sort_by(|a, b| {
+            a.sort_keys
+                .cmp(&b.sort_keys)
+                .then_with(|| a.row_id.cmp(&b.row_id))
+        });
+
+        let mut section_counts: BTreeMap<Vec<String>, u64> = BTreeMap::new();
+        for row in &rows {
+            let mut prefix = Vec::with_capacity(row.group_segments.len());
+            for seg in &row.group_segments {
+                prefix.push(seg.group_key.clone());
+                *section_counts.entry(prefix.clone()).or_insert(0) += 1;
+            }
+        }
+        Self {
+            rows,
+            section_counts,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct ViewIndexCacheKey {
+    space: ItemSpaceKey,
+    epoch: String,
+    change_head: u64,
+    applied_version: Vec<(u64, u32)>,
+    query_digest: String,
+    seed_digest: String,
+}
+
+fn canonical_applied_version_key(version: &ItemVersion) -> Vec<(u64, u32)> {
+    let mut pairs: Vec<(u64, u32)> = version.iter().map(|pv| (pv.peer_id, pv.counter)).collect();
+    pairs.sort_unstable();
+    pairs
+}
+
+struct CachedIndexEntry {
+    index: Arc<CachedViewIndex>,
+    last_used: u64,
+}
+
+struct ViewIndexCacheInner {
+    entries: BTreeMap<ViewIndexCacheKey, CachedIndexEntry>,
+    clock: u64,
+    total_rows: usize,
+    max_entries: usize,
+    max_total_rows: usize,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+}
+
+#[derive(Clone)]
+struct SharedViewIndexCache(Arc<Mutex<ViewIndexCacheInner>>);
+
+impl SharedViewIndexCache {
+    fn new(max_entries: usize, max_total_rows: usize) -> Self {
+        Self(Arc::new(Mutex::new(ViewIndexCacheInner {
+            entries: BTreeMap::new(),
+            clock: 0,
+            total_rows: 0,
+            max_entries: max_entries.max(1),
+            max_total_rows: max_total_rows.max(1),
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+        })))
+    }
+
+    fn get(&self, key: &ViewIndexCacheKey) -> Option<Arc<CachedViewIndex>> {
+        let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        inner.clock = inner.clock.wrapping_add(1);
+        let tick = inner.clock;
+        if let Some(entry) = inner.entries.get_mut(key) {
+            entry.last_used = tick;
+            let index = Arc::clone(&entry.index);
+            inner.hits += 1;
+            return Some(index);
+        }
+        inner.misses += 1;
+        None
+    }
+
+    fn insert(&self, key: ViewIndexCacheKey, index: Arc<CachedViewIndex>) {
+        let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let row_count = index.rows.len();
+
+        // Immediately evict obsolete snapshot versions for this same space so memory
+        // never lingers after the library advances.
+        let stale_keys: Vec<ViewIndexCacheKey> = inner
+            .entries
+            .keys()
+            .filter(|k| {
+                k.space == key.space
+                    && (k.epoch != key.epoch
+                        || k.change_head < key.change_head
+                        || (k.change_head == key.change_head
+                            && k.applied_version != key.applied_version))
+            })
+            .cloned()
+            .collect();
+        for stale_key in stale_keys {
+            if let Some(removed) = inner.entries.remove(&stale_key) {
+                inner.total_rows = inner.total_rows.saturating_sub(removed.index.rows.len());
+                inner.evictions += 1;
+            }
+        }
+
+        if row_count > inner.max_total_rows {
+            return;
+        }
+
+        if let Some(prev) = inner.entries.remove(&key) {
+            inner.total_rows = inner.total_rows.saturating_sub(prev.index.rows.len());
+        }
+
+        while !inner.entries.is_empty()
+            && (inner.entries.len() >= inner.max_entries
+                || inner.total_rows + row_count > inner.max_total_rows)
+        {
+            let Some(lru_key) = inner
+                .entries
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(removed) = inner.entries.remove(&lru_key) {
+                inner.total_rows = inner.total_rows.saturating_sub(removed.index.rows.len());
+                inner.evictions += 1;
+            }
+        }
+
+        inner.clock = inner.clock.wrapping_add(1);
+        let tick = inner.clock;
+        inner.entries.insert(
+            key,
+            CachedIndexEntry {
+                index,
+                last_used: tick,
+            },
+        );
+        inner.total_rows += row_count;
+    }
+
+    fn stats(&self) -> ViewIndexCacheStats {
+        let inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        ViewIndexCacheStats {
+            hits: inner.hits,
+            misses: inner.misses,
+            entries: inner.entries.len(),
+            evictions: inner.evictions,
+        }
+    }
+}
+
 /// Short-lived execution handle borrowing a `Library`.
+/// Shares a bounded, version-bound LRU index cache through the underlying `Client`
+/// so repeated `library.view_engine().query_spec(...)` pagination continuations at the
+/// same library version reuse the sorted index without re-enumerating or re-sorting the
+/// entire library.
 pub struct AppViewEngine<'a> {
     library: &'a Library,
+    cache: SharedViewIndexCache,
 }
 
 impl<'a> AppViewEngine<'a> {
     pub(crate) fn new(library: &'a Library) -> Self {
-        Self { library }
+        let cache = library.client.session_state(|| {
+            SharedViewIndexCache::new(
+                MAX_VIEW_INDEX_CACHE_ENTRIES,
+                MAX_VIEW_INDEX_CACHE_TOTAL_ROWS,
+            )
+        });
+        Self { library, cache }
+    }
+
+    /// Read-only diagnostics for the bounded version-bound index cache.
+    pub fn cache_stats(&self) -> ViewIndexCacheStats {
+        self.cache.stats()
     }
 
     /// Execute one bounded page for an in-memory validated `ViewSpec`.
@@ -135,6 +363,18 @@ impl<'a> AppViewEngine<'a> {
         &self,
         spec: &ViewSpec,
         request: ViewQueryRequest,
+    ) -> Result<ViewQueryPage, ConnectError> {
+        self.query_spec_with_display_fields(spec, request, &[])
+            .await
+    }
+
+    /// Execute one bounded page for an in-memory validated `ViewSpec` with optional
+    /// additional display field keys to hydrate alongside `spec.presentation`.
+    pub async fn query_spec_with_display_fields(
+        &self,
+        spec: &ViewSpec,
+        request: ViewQueryRequest,
+        extra_display_fields: &[String],
     ) -> Result<ViewQueryPage, ConnectError> {
         spec.validate()?;
         if !(1..=MAX_APP_PAGE_LIMIT).contains(&request.limit) {
@@ -147,6 +387,18 @@ impl<'a> AppViewEngine<'a> {
                 "specify either cursor or anchor, not both",
             ));
         }
+        let registry = FieldRegistry::builtin();
+        for field in extra_display_fields {
+            if registry.get(spec.source.kind(), field).is_none() {
+                return Err(ConnectError::invalid_argument(format!(
+                    "display field `{field}` is not registered for source `{:?}`",
+                    spec.source.kind()
+                )));
+            }
+        }
+
+        let canonical_scope = cursor::canonicalize_scope(&request.scope)?;
+        let space = self.library.space();
 
         let state = self.library.state().await?;
         let read_version = ItemReadVersion::from(&state);
@@ -158,26 +410,111 @@ impl<'a> AppViewEngine<'a> {
             ));
         }
 
-        let query_digest = spec.query.query_digest(&spec.source)?;
+        let structural_query_digest = spec.query.query_digest(&spec.source)?;
+        let scope_digest = cursor::scope_binding_digest(&space, &canonical_scope)?;
+        let query_digest =
+            cursor::cursor_binding_digest(&structural_query_digest, &scope_digest);
         let seed_digest = spec.query.seed_digest()?;
 
         let decoded_cursor = match &request.cursor {
             Some(token) => {
                 let parsed = ViewCursor::decode(token)?;
-                parsed.validate_against(&query_digest, &seed_digest, &read_version)?;
+                parsed.validate_against(
+                    &query_digest,
+                    &scope_digest,
+                    &seed_digest,
+                    &read_version,
+                )?;
                 Some(parsed)
             }
             None => None,
         };
 
-        let rows = match &spec.source {
-            ViewSource::Works => {
-                works::evaluate_works(self.library, &spec.query, &request.scope, &read_version)
+        let cache_key = ViewIndexCacheKey {
+            space,
+            epoch: read_version.epoch.clone(),
+            change_head: read_version.change_head,
+            applied_version: canonical_applied_version_key(&state.applied_version),
+            query_digest: query_digest.clone(),
+            seed_digest: seed_digest.clone(),
+        };
+
+        // Phase 1: Retrieve cached version-bound sorted index, or build it using ONLY
+        // predicate/group/order fields before full page hydration.
+        let index = if let Some(cached) = self.cache.get(&cache_key) {
+            cached
+        } else {
+            let indexed_rows = match &spec.source {
+                ViewSource::Works => {
+                    works::index_works(self.library, &spec.query, &canonical_scope, &read_version)
+                        .await?
+                }
+                ViewSource::Similar => {
+                    similar::index_similar(
+                        self.library,
+                        &spec.query,
+                        &canonical_scope,
+                        &read_version,
+                    )
                     .await?
+                }
+                other => {
+                    return Err(ConnectError::unimplemented(format!(
+                        "app view engine does not execute source `{:?}` directly",
+                        other.kind()
+                    )));
+                }
+            };
+
+            let mid_state = self.library.state().await?;
+            let mid_version = ItemReadVersion::from(&mid_state);
+            if mid_version != read_version || mid_state.applied_version != state.applied_version {
+                return Err(ConnectError::aborted(
+                    "library version changed during view query",
+                ));
+            }
+
+            let built = Arc::new(CachedViewIndex::from_rows(indexed_rows));
+            self.cache.insert(cache_key, Arc::clone(&built));
+            built
+        };
+
+        // Select the bounded page window BEFORE hydrating display properties/relations/members.
+        let window = select_page_window(
+            &index,
+            &read_version,
+            &query_digest,
+            &scope_digest,
+            &seed_digest,
+            decoded_cursor.as_ref(),
+            request.anchor.as_ref(),
+            request.limit as usize,
+        )?;
+        let slice = &index.rows[window.start..window.end];
+
+        // Phase 2: Hydrate ONLY the selected `<= limit` page rows!
+        let hydrated_rows = match &spec.source {
+            ViewSource::Works => {
+                works::hydrate_works_page(
+                    self.library,
+                    &spec.query,
+                    &spec.presentation,
+                    extra_display_fields,
+                    &canonical_scope,
+                    slice,
+                    &read_version,
+                )
+                .await?
             }
             ViewSource::Similar => {
-                similar::evaluate_similar(self.library, &spec.query, &request.scope, &read_version)
-                    .await?
+                similar::hydrate_similar_page(
+                    self.library,
+                    &spec.query,
+                    &canonical_scope,
+                    slice,
+                    &read_version,
+                )
+                .await?
             }
             other => {
                 return Err(ConnectError::unimplemented(format!(
@@ -188,22 +525,28 @@ impl<'a> AppViewEngine<'a> {
         };
 
         // Confirm snapshot consistency after all batched reads.
-        let after_version = ItemReadVersion::from(&self.library.state().await?);
-        if after_version != read_version {
+        let after_state = self.library.state().await?;
+        let after_version = ItemReadVersion::from(&after_state);
+        if after_version != read_version || after_state.applied_version != state.applied_version {
             return Err(ConnectError::aborted(
                 "library version changed during view query",
             ));
         }
 
-        paginate_flattened(
-            rows,
+        Ok(ViewQueryPage {
             read_version,
             query_digest,
             seed_digest,
-            decoded_cursor.as_ref(),
-            request.anchor.as_ref(),
-            request.limit as usize,
-        )
+            sections: window.sections,
+            rows: hydrated_rows,
+            next_cursor: window.next_cursor,
+            prev_cursor: window.prev_cursor,
+            has_more: window.has_more,
+            has_previous: window.has_previous,
+            total_rows: index.rows.len() as u64,
+            anchor_index: window.anchor_index,
+            anchor_exact: window.anchor_exact,
+        })
     }
 
     /// Load a persisted `trove:view` by Item ID and execute one page of its app query.
@@ -239,48 +582,30 @@ impl<'a> AppViewEngine<'a> {
     }
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct GroupSegment {
-    pub group_field: String,
-    pub group_key: String,
-    pub label: String,
+struct SelectedPageWindow {
+    start: usize,
+    end: usize,
+    sections: Vec<ViewSectionHeader>,
+    next_cursor: Option<String>,
+    prev_cursor: Option<String>,
+    has_more: bool,
+    has_previous: bool,
+    anchor_index: Option<usize>,
+    anchor_exact: Option<bool>,
 }
 
-#[derive(Clone, Debug)]
-pub(crate) struct FlattenedRow {
-    pub row_id: String,
-    pub group_segments: Vec<GroupSegment>,
-    pub sort_keys: Vec<CursorSortKey>,
-    pub payload: ViewRowPayload,
-}
-
-pub(crate) fn paginate_flattened(
-    mut rows: Vec<FlattenedRow>,
-    read_version: ItemReadVersion,
-    query_digest: String,
-    seed_digest: String,
+#[allow(clippy::too_many_arguments)]
+fn select_page_window(
+    index: &CachedViewIndex,
+    read_version: &ItemReadVersion,
+    query_digest: &str,
+    scope_digest: &str,
+    seed_digest: &str,
     cursor: Option<&ViewCursor>,
     anchor: Option<&ViewAnchor>,
     limit: usize,
-) -> Result<ViewQueryPage, ConnectError> {
-    rows.sort_by(|a, b| {
-        a.sort_keys
-            .cmp(&b.sort_keys)
-            .then_with(|| a.row_id.cmp(&b.row_id))
-    });
-
-    let total_rows = rows.len() as u64;
-
-    // Precompute exact visible leaf counts for every section path prefix.
-    let mut section_counts: BTreeMap<Vec<String>, u64> = BTreeMap::new();
-    for row in &rows {
-        let mut prefix = Vec::with_capacity(row.group_segments.len());
-        for seg in &row.group_segments {
-            prefix.push(seg.group_key.clone());
-            *section_counts.entry(prefix.clone()).or_insert(0) += 1;
-        }
-    }
-
+) -> Result<SelectedPageWindow, ConnectError> {
+    let rows = &index.rows;
     let (start, end, anchor_index, anchor_exact) = if let Some(cur) = cursor {
         match cur.direction {
             PageDirection::Forward => {
@@ -348,7 +673,7 @@ pub(crate) fn paginate_flattened(
                     && prev_row_path
                         .as_ref()
                         .is_some_and(|prev| prev.len() > lvl && prev[..=lvl] == prefix[..]);
-                let total_items = section_counts.get(&prefix).copied().unwrap_or(0);
+                let total_items = index.section_counts.get(&prefix).copied().unwrap_or(0);
                 sections.push(ViewSectionHeader {
                     level: lvl,
                     group_field: seg.group_field.clone(),
@@ -372,7 +697,8 @@ pub(crate) fn paginate_flattened(
         Some(
             ViewCursor {
                 version: VIEW_CURSOR_VERSION,
-                query_digest: query_digest.clone(),
+                query_digest: query_digest.to_owned(),
+                scope_digest: scope_digest.to_owned(),
                 read_version: read_version.clone(),
                 group_path: last
                     .group_segments
@@ -381,7 +707,7 @@ pub(crate) fn paginate_flattened(
                     .collect(),
                 last_level_keys: last.sort_keys.clone(),
                 direction: PageDirection::Forward,
-                seed_digest: seed_digest.clone(),
+                seed_digest: seed_digest.to_owned(),
                 anchor_id: last.row_id.clone(),
             }
             .encode()?,
@@ -395,7 +721,8 @@ pub(crate) fn paginate_flattened(
         Some(
             ViewCursor {
                 version: VIEW_CURSOR_VERSION,
-                query_digest: query_digest.clone(),
+                query_digest: query_digest.to_owned(),
+                scope_digest: scope_digest.to_owned(),
                 read_version: read_version.clone(),
                 group_path: first
                     .group_segments
@@ -404,7 +731,7 @@ pub(crate) fn paginate_flattened(
                     .collect(),
                 last_level_keys: first.sort_keys.clone(),
                 direction: PageDirection::Backward,
-                seed_digest: seed_digest.clone(),
+                seed_digest: seed_digest.to_owned(),
                 anchor_id: first.row_id.clone(),
             }
             .encode()?,
@@ -413,31 +740,14 @@ pub(crate) fn paginate_flattened(
         None
     };
 
-    let result_rows = slice
-        .iter()
-        .map(|row| ViewResultRow {
-            row_id: row.row_id.clone(),
-            group_path: row
-                .group_segments
-                .iter()
-                .map(|s| s.group_key.clone())
-                .collect(),
-            sort_keys: row.sort_keys.clone(),
-            payload: row.payload.clone(),
-        })
-        .collect();
-
-    Ok(ViewQueryPage {
-        read_version,
-        query_digest,
-        seed_digest,
+    Ok(SelectedPageWindow {
+        start,
+        end,
         sections,
-        rows: result_rows,
         next_cursor,
         prev_cursor,
         has_more,
         has_previous,
-        total_rows,
         anchor_index,
         anchor_exact,
     })

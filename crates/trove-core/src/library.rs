@@ -10,20 +10,20 @@ use weft_core::{
     ConnectError,
     client::Client,
     items::{
-        ApplyItems, ChildrenWindow, GetItem, ListItems, PageItemSchemaIssues, QueryItemPage,
-        QueryItems,
+        ApplyItemIntent, ApplyItems, ChildrenWindow, GetItem, ListItems, PageItemSchemaIssues,
+        QueryItemIntent, QueryItemPage, QueryItems,
     },
 };
 
 pub use weft_core::items::{
-    Item, ItemBatchReceipt, ItemChildrenAnchor, ItemContentKind, ItemEdge, ItemEdgePredicate,
-    ItemEntry, ItemFile, ItemFilter, ItemList, ItemMutation, ItemMutationResult, ItemOrderTarget,
-    ItemPredicate, ItemProperties, ItemPropertyEntry, ItemPropertyFilter, ItemPropertyOperator,
-    ItemPropertyOwner, ItemPropertyReadValue, ItemPropertyState, ItemQuery, ItemQueryDepth,
-    ItemQueryOrder, ItemQueryPage, ItemQueryPageRequest, ItemQueryScope, ItemReadVersion, ItemRef,
-    ItemRelationDirection, ItemRelationFilter, ItemRelationMatch, ItemScalar, ItemSchemaIssueList,
-    ItemSortDirection, ItemSpaceKey, ItemSpaceState, ItemSummary, ItemVersion,
-    MAX_ITEM_QUERY_PAGE_BYTES,
+    Item, ItemBatchReceipt, ItemChildrenAnchor, ItemCommandIntent, ItemContentKind, ItemEdge,
+    ItemEdgePredicate, ItemEntry, ItemFile, ItemFilter, ItemIntentResult, ItemList, ItemMutation,
+    ItemMutationResult, ItemOrderTarget, ItemPredicate, ItemProperties, ItemPropertyEntry,
+    ItemPropertyFilter, ItemPropertyOperator, ItemPropertyOwner, ItemPropertyReadValue,
+    ItemPropertyState, ItemQuery, ItemQueryDepth, ItemQueryOrder, ItemQueryPage,
+    ItemQueryPageRequest, ItemQueryScope, ItemReadVersion, ItemRef, ItemRelationDirection,
+    ItemRelationFilter, ItemRelationMatch, ItemScalar, ItemSchemaIssueList, ItemSortDirection,
+    ItemSpaceKey, ItemSpaceState, ItemSummary, ItemVersion, MAX_ITEM_QUERY_PAGE_BYTES,
 };
 
 /// Borrows a Client's lifetime. Metadata works through direct calls, IPC and Connect.
@@ -138,6 +138,48 @@ impl Library {
                 command_id,
                 expected_version,
                 mutations,
+            })
+            .await
+    }
+
+    /// Apply mutations bound to a caller-supplied business intent and public outcome bytes.
+    /// Even an empty mutation plan records a durable receipt under `command_id` so replays and
+    /// post-disconnect receipt checks reconcile authoritatively.
+    pub async fn apply_intent(
+        &self,
+        command_id: String,
+        expected_version: Option<ItemVersion>,
+        mutations: Vec<ItemMutation>,
+        intent: ItemCommandIntent,
+        outcome: Vec<u8>,
+    ) -> Result<ItemIntentResult, ConnectError> {
+        self.client
+            .item_apply_intent(ApplyItemIntent {
+                command: ApplyItems {
+                    space: self.space(),
+                    command_id,
+                    expected_version,
+                    mutations,
+                },
+                intent,
+                outcome,
+            })
+            .await
+    }
+
+    /// Query whether `command_id` has durably applied for `intent` in a read snapshot.
+    /// Returns `Ok(None)` when not applied, `Ok(Some(_))` when durably applied, or an error
+    /// (`ErrorCode::Aborted`) if `command_id` was bound to a conflicting intent.
+    pub async fn command_intent_receipt(
+        &self,
+        command_id: String,
+        intent: ItemCommandIntent,
+    ) -> Result<Option<ItemIntentResult>, ConnectError> {
+        self.client
+            .item_replay_intent(QueryItemIntent {
+                space: self.space(),
+                command_id,
+                intent,
             })
             .await
     }

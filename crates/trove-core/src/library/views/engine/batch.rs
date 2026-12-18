@@ -140,49 +140,178 @@ pub async fn fetch_items_of_type(
         .collect())
 }
 
-/// Filter `ids` down to those live and visible inside `scope` at pinned `read_version`.
-/// Supports all `ItemQueryScope` variants (`All`, `Reachable`, `Children`, `Parents`).
-pub async fn filter_ids_in_scope(
+/// Fetch specific live visible Items by ID within `scope` at one pinned `read_version`,
+/// hydrating up to 32 properties per batch.
+pub async fn fetch_items_by_ids(
     library: &Library,
     scope: &ItemQueryScope,
     ids: &[String],
+    paths: &[&str],
     read_version: &ItemReadVersion,
-) -> Result<BTreeSet<String>, ConnectError> {
-    if ids.is_empty() {
-        return Ok(BTreeSet::new());
+) -> Result<BTreeMap<String, (ItemSummary, ItemProperties)>, ConnectError> {
+    if paths.len() > MAX_PROPERTY_BATCH_PATHS {
+        return Err(ConnectError::invalid_argument(
+            "property path batch exceeds 32-path limit",
+        ));
     }
-    let mut allowed = BTreeSet::new();
+    let unique_ids: Vec<String> = ids
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if unique_ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+
     if scope_supports_query_page(scope) {
-        for chunk in ids.chunks(MAX_PROPERTY_BATCH_OWNERS) {
+        let path_vecs: Vec<Vec<String>> = paths.iter().map(|p| vec![(*p).into()]).collect();
+        let mut out = BTreeMap::new();
+        for chunk in unique_ids.chunks(MAX_PROPERTY_BATCH_OWNERS) {
+            let mut after = String::new();
+            loop {
+                let page = library
+                    .query_page(ItemQueryPageRequest {
+                        query: ItemQuery {
+                            scope: scope.clone(),
+                            predicate: ItemPredicate::Ids {
+                                ids: chunk.to_vec(),
+                            },
+                            order: Vec::new(),
+                        },
+                        paths: path_vecs.clone(),
+                        after: after.clone(),
+                        limit: MAX_QUERY_PAGE_LIMIT,
+                    })
+                    .await?;
+                if page.version != *read_version {
+                    return Err(ConnectError::aborted(
+                        "library version changed during page hydration",
+                    ));
+                }
+                for (entry, prop_entry) in page.page.entries.into_iter().zip(page.properties) {
+                    if !entry.item.alive {
+                        continue;
+                    }
+                    let mut props = ItemProperties::new();
+                    for val in prop_entry.values {
+                        if let (Some(key), Some(v)) = (val.path.first(), val.value) {
+                            props.insert(key.clone(), v);
+                        }
+                    }
+                    out.insert(entry.item.id.clone(), (entry.item, props));
+                }
+                if !page.page.has_more || page.page.through.is_empty() {
+                    break;
+                }
+                after = page.page.through;
+            }
+        }
+        return Ok(out);
+    }
+
+    let mut summaries = BTreeMap::new();
+    for chunk in unique_ids.chunks(MAX_PROPERTY_BATCH_OWNERS) {
+        let mut after = String::new();
+        loop {
             let page = library
-                .query_page(ItemQueryPageRequest {
-                    query: ItemQuery {
+                .query(
+                    ItemQuery {
                         scope: scope.clone(),
                         predicate: ItemPredicate::Ids {
                             ids: chunk.to_vec(),
                         },
                         order: Vec::new(),
                     },
-                    paths: Vec::new(),
-                    after: String::new(),
-                    limit: MAX_QUERY_PAGE_LIMIT,
-                })
+                    after.clone(),
+                    MAX_QUERY_PAGE_LIMIT,
+                )
                 .await?;
-            if page.version != *read_version {
-                return Err(ConnectError::aborted(
-                    "library version changed during scope admission check",
-                ));
-            }
-            for entry in page.page.entries {
+            for entry in page.entries {
                 if entry.item.alive {
-                    allowed.insert(entry.item.id);
+                    summaries.entry(entry.item.id.clone()).or_insert(entry.item);
                 }
+            }
+            if !page.has_more || page.through.is_empty() {
+                break;
+            }
+            after = page.through;
+        }
+    }
+    let state_ver = ItemReadVersion::from(&library.state().await?);
+    if state_ver != *read_version {
+        return Err(ConnectError::aborted(
+            "library version changed during page hydration",
+        ));
+    }
+    let found_ids: Vec<String> = summaries.keys().cloned().collect();
+    let mut props_map =
+        fetch_item_properties_batched(library, &found_ids, paths, read_version).await?;
+    Ok(summaries
+        .into_iter()
+        .map(|(id, summary)| {
+            let props = props_map.remove(&id).unwrap_or_default();
+            (id, (summary, props))
+        })
+        .collect())
+}
+
+/// Filter `ids` down to those live and visible inside `scope` at pinned `read_version`.
+/// Supports all `ItemQueryScope` variants (`All`, `Reachable`, `Children`, `Parents`, `Roots`).
+pub async fn filter_ids_in_scope(
+    library: &Library,
+    scope: &ItemQueryScope,
+    ids: &[String],
+    read_version: &ItemReadVersion,
+) -> Result<BTreeSet<String>, ConnectError> {
+    let unique_ids: Vec<String> = ids
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .collect();
+    if unique_ids.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    let mut allowed = BTreeSet::new();
+    if scope_supports_query_page(scope) {
+        for chunk in unique_ids.chunks(MAX_PROPERTY_BATCH_OWNERS) {
+            let mut after = String::new();
+            loop {
+                let page = library
+                    .query_page(ItemQueryPageRequest {
+                        query: ItemQuery {
+                            scope: scope.clone(),
+                            predicate: ItemPredicate::Ids {
+                                ids: chunk.to_vec(),
+                            },
+                            order: Vec::new(),
+                        },
+                        paths: Vec::new(),
+                        after: after.clone(),
+                        limit: MAX_QUERY_PAGE_LIMIT,
+                    })
+                    .await?;
+                if page.version != *read_version {
+                    return Err(ConnectError::aborted(
+                        "library version changed during scope admission check",
+                    ));
+                }
+                for entry in page.page.entries {
+                    if entry.item.alive {
+                        allowed.insert(entry.item.id);
+                    }
+                }
+                if !page.page.has_more || page.page.through.is_empty() {
+                    break;
+                }
+                after = page.page.through;
             }
         }
         return Ok(allowed);
     }
 
-    for chunk in ids.chunks(MAX_PROPERTY_BATCH_OWNERS) {
+    for chunk in unique_ids.chunks(MAX_PROPERTY_BATCH_OWNERS) {
         let mut after = String::new();
         loop {
             let page = library
@@ -216,6 +345,67 @@ pub async fn filter_ids_in_scope(
         ));
     }
     Ok(allowed)
+}
+
+/// Filter target IDs that were already verified live by `fetch_assertions_batched`
+/// down to those visible inside `scope`.
+pub async fn filter_live_ids_in_scope(
+    library: &Library,
+    scope: &ItemQueryScope,
+    ids: &[String],
+    read_version: &ItemReadVersion,
+) -> Result<BTreeSet<String>, ConnectError> {
+    if ids.is_empty() {
+        return Ok(BTreeSet::new());
+    }
+    if *scope == ItemQueryScope::All {
+        return Ok(ids.iter().cloned().collect());
+    }
+    filter_ids_in_scope(library, scope, ids, read_version).await
+}
+
+/// Batch-fetch live visible assertions along `(relation, direction)` from `unit_ids`
+/// AND strictly filter all target Items through `filter_ids_in_scope()` when `scope`
+/// is restricted so out-of-scope Files, Artifacts, Works, Authors, Tags, or Collections
+/// are NEVER returned or hydrated.
+#[allow(clippy::too_many_arguments)]
+pub async fn fetch_scoped_assertions_batched(
+    library: &Library,
+    scope: &ItemQueryScope,
+    unit_ids: &[String],
+    relation: &str,
+    direction: ItemRelationDirection,
+    target_type: Option<&str>,
+    order: Vec<ItemAssertionOrder>,
+    read_version: &ItemReadVersion,
+) -> Result<BTreeMap<String, Vec<ItemAssertion>>, ConnectError> {
+    let mut rows_by_unit = fetch_assertions_batched(
+        library,
+        unit_ids,
+        relation,
+        direction,
+        target_type,
+        order,
+        read_version,
+    )
+    .await?;
+    if *scope == ItemQueryScope::All || rows_by_unit.is_empty() {
+        return Ok(rows_by_unit);
+    }
+
+    let mut candidate_targets = BTreeSet::new();
+    for rows in rows_by_unit.values() {
+        for row in rows {
+            candidate_targets.insert(row.item.id.clone());
+        }
+    }
+    let candidate_list: Vec<String> = candidate_targets.into_iter().collect();
+    let allowed = filter_ids_in_scope(library, scope, &candidate_list, read_version).await?;
+    rows_by_unit.retain(|_, rows| {
+        rows.retain(|row| allowed.contains(&row.item.id));
+        !rows.is_empty()
+    });
+    Ok(rows_by_unit)
 }
 
 /// Batch-hydrate Item properties in bounded chunks of `<= 128` owners and `<= 32` paths,

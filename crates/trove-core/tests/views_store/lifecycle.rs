@@ -898,3 +898,349 @@ async fn preset_views_25_providers_fixture() {
     drop(library);
     owner.close().await.unwrap();
 }
+
+#[tokio::test]
+async fn p1_05_mount_subroot_rejects_escape_reads_and_previews_accurate_subroot_diffs() {
+    boxed_fixture(subroot_enforcement_and_diff_fixture).await;
+}
+
+async fn subroot_enforcement_and_diff_fixture() {
+    let temp = tempfile::tempdir().unwrap();
+    let db = format!("sqlite:{}", temp.path().join("subroot-p1-05.db").display());
+    let owner = Owner::open(&db).await.unwrap();
+    let library = Library::new(Client::direct(owner.clone()), "subroot-p1-05");
+    initialize(&library).await;
+
+    // Seed files under `local/GalleryA/sub/a.jpg` and sibling `local/GalleryB/b.jpg`.
+    let ts = 1_741_564_800_000i64;
+    for (suffix, title, parent_dir, rel_path, fname) in [
+        ("a", "Work A", "GalleryA/sub", "GalleryA/sub/a.jpg", "a.jpg"),
+        ("b", "Work B", "GalleryB", "GalleryB/b.jpg", "b.jpg"),
+    ] {
+        let pres = serde_json::to_value(PresentationFacts {
+            original_name: Some(fname.into()),
+            ..Default::default()
+        })
+        .unwrap();
+        let hash = blake3::hash(format!("p1-05-{suffix}").as_bytes())
+            .to_hex()
+            .to_string();
+        library
+            .apply(
+                format!("seed-{suffix}"),
+                None,
+                vec![
+                    item(
+                        "w",
+                        title,
+                        [
+                            (SOURCE_PROVIDER.into(), "local".into()),
+                            (TimeField::Published.property().into(), ts.into()),
+                        ]
+                        .into(),
+                        vec![CATALOG_TYPE.into(), WORK_TYPE.into()],
+                    ),
+                    item(
+                        "a",
+                        fname,
+                        [
+                            (SOURCE_PROVIDER.into(), "local".into()),
+                            (MEDIA_KIND.into(), "image".into()),
+                            (MEDIA_MIME.into(), "image/jpeg".into()),
+                            (MEDIA_ROLE.into(), "primary".into()),
+                            (TimeField::LatestImport.property().into(), ts.into()),
+                            (PRESENTATION_FACTS.into(), pres.clone()),
+                        ]
+                        .into(),
+                        vec![CATALOG_TYPE.into(), ARTIFACT_TYPE.into()],
+                    ),
+                    ItemMutation::Create {
+                        temp_id: "f".into(),
+                        kind: ItemContentKind::File,
+                        types: vec![FILE_TYPE.into()],
+                        title: fname.into(),
+                        properties: ItemProperties::new(),
+                        file: Some(ItemFile {
+                            hash,
+                            size: 1024,
+                            media_type: "image/jpeg".into(),
+                        }),
+                    },
+                    item(
+                        "loc",
+                        fname,
+                        [
+                            (SOURCE_PROVIDER.into(), "local".into()),
+                            (SOURCE_PARENT_DIR.into(), parent_dir.into()),
+                            (SOURCE_REL_PATH.into(), rel_path.into()),
+                        ]
+                        .into(),
+                        vec![SOURCE_LOCATION_TYPE.into()],
+                    ),
+                    ItemMutation::Link {
+                        temp_id: "wa".into(),
+                        parent: ItemRef::Temp("w".into()),
+                        child: ItemRef::Temp("a".into()),
+                        relation: WORK_ARTIFACT_RELATION.into(),
+                        types: Vec::new(),
+                        name: String::new(),
+                        properties: [
+                            (SOURCE_PROPERTY.into(), "fixture".into()),
+                            (CONFIRMED_PROPERTY.into(), true.into()),
+                        ]
+                        .into(),
+                        order: ItemOrderTarget::End,
+                    },
+                    ItemMutation::Link {
+                        temp_id: "af".into(),
+                        parent: ItemRef::Temp("a".into()),
+                        child: ItemRef::Temp("f".into()),
+                        relation: ARTIFACT_FILE_RELATION.into(),
+                        types: Vec::new(),
+                        name: String::new(),
+                        properties: [
+                            (SOURCE_PROPERTY.into(), "fixture".into()),
+                            (CONFIRMED_PROPERTY.into(), true.into()),
+                            (MEDIA_ROLE.into(), "primary".into()),
+                            (VARIANT_KEY.into(), "original".into()),
+                            (IS_PREFERRED.into(), true.into()),
+                            (PRESENTATION_FACTS.into(), pres),
+                        ]
+                        .into(),
+                        order: ItemOrderTarget::End,
+                    },
+                    ItemMutation::Link {
+                        temp_id: "aloc".into(),
+                        parent: ItemRef::Temp("a".into()),
+                        child: ItemRef::Temp("loc".into()),
+                        relation: LOCATED_AT_RELATION.into(),
+                        types: Vec::new(),
+                        name: String::new(),
+                        properties: ItemProperties::new(),
+                        order: ItemOrderTarget::End,
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+    }
+
+    let store = library.view_store();
+    let native_def = presets::native_with_providers(&[]);
+    let native_match = presets::registry()
+        .unwrap()
+        .compile(&native_def.query)
+        .unwrap();
+
+    // Create a mount restricted strictly to subroot `["local", "GalleryA"]`.
+    let spec_a = ViewSpec::for_mount(
+        "GalleryA Mount",
+        native_def.clone(),
+        native_match.clone(),
+        vec!["local".into(), "GalleryA".into()],
+        true,
+    );
+    let view_a_id = store
+        .create("create-view-a".into(), None, spec_a.clone(), true)
+        .await
+        .unwrap()
+        .created_items[CREATED_VIEW]
+        .clone();
+
+    let (plan, effective_root) = store
+        .open_mount_effective_root(view_a_id.clone(), None)
+        .await
+        .unwrap();
+    let local_dir = store
+        .resolve_subroot(&plan, &["local".into()])
+        .await
+        .unwrap();
+    let sibling_dir = store
+        .resolve_subroot(&plan, &["local".into(), "GalleryB".into()])
+        .await
+        .unwrap();
+    let descendant_dir = store
+        .resolve_subroot(&plan, &["local".into(), "GalleryA".into(), "sub".into()])
+        .await
+        .unwrap();
+
+    // 1. In-subroot reads (effective_root and descendant) succeed.
+    let root_page = store
+        .page_mount(
+            view_a_id.clone(),
+            request(&plan, effective_root.clone(), String::new(), 64),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        root_page
+            .entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["sub"]
+    );
+    let sub_page = store
+        .page_mount(
+            view_a_id.clone(),
+            request(&plan, descendant_dir.clone(), String::new(), 64),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        sub_page
+            .entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a.jpg"]
+    );
+    let sub_hit = store
+        .lookup_mount(
+            view_a_id.clone(),
+            ViewLookupRequest {
+                view: plan.definition.identity.clone(),
+                directory: descendant_dir.clone(),
+                generation: plan.generation.clone(),
+                name: "a.jpg".into(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(sub_hit.entry.is_some());
+
+    // 2. Ancestor (`plan.root`, `local`) and Sibling (`local/GalleryB`) reads MUST BE REJECTED
+    //    for BOTH `page_mount` and `lookup_mount`!
+    for forbidden_dir in [plan.root.clone(), local_dir.clone(), sibling_dir.clone()] {
+        assert_eq!(
+            store
+                .page_mount(
+                    view_a_id.clone(),
+                    request(&plan, forbidden_dir.clone(), String::new(), 64),
+                )
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            store
+                .lookup_mount(
+                    view_a_id.clone(),
+                    ViewLookupRequest {
+                        view: plan.definition.identity.clone(),
+                        directory: forbidden_dir,
+                        generation: plan.generation.clone(),
+                        name: "b.jpg".into(),
+                    },
+                )
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::InvalidArgument
+        );
+    }
+
+    // 3. A referencing view narrowing subroot further (`["sub"]`) rejects parent `effective_root` too!
+    let narrowed_spec = ViewSpec {
+        version: VIEW_SPEC_VERSION,
+        name: "GalleryA Sub Ref".into(),
+        source: ViewSource::Directory {
+            view_id: Some(view_a_id.clone()),
+            subroot: vec!["sub".into()],
+        },
+        query: AppViewQuery::default(),
+        presentation: ViewPresentation {
+            layout: ViewLayout::Column,
+            fields: vec![ViewFieldDisplay::new("dir.name", FieldFormat::Text)],
+            inspector: Vec::new(),
+        },
+        actions: Vec::new(),
+        mount: None,
+    };
+    let narrowed_id = store
+        .create("create-narrowed-ref".into(), None, narrowed_spec, true)
+        .await
+        .unwrap()
+        .created_items[CREATED_VIEW]
+        .clone();
+    let (narrowed_plan, narrowed_root) = store
+        .open_mount_effective_root(narrowed_id.clone(), None)
+        .await
+        .unwrap();
+    assert_eq!(narrowed_root, descendant_dir);
+    assert_eq!(
+        store
+            .page_mount(
+                narrowed_id.clone(),
+                request(&narrowed_plan, effective_root.clone(), String::new(), 64),
+            )
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::InvalidArgument
+    );
+    let narrowed_ok = store
+        .page_mount(
+            narrowed_id,
+            request(&narrowed_plan, narrowed_root, String::new(), 64),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        narrowed_ok
+            .entries
+            .iter()
+            .map(|e| e.name.as_str())
+            .collect::<Vec<_>>(),
+        vec!["a.jpg"]
+    );
+
+    // 4. Subroot-only edit (`["local", "GalleryA"]` -> `["local", "GalleryB"]`) MUST produce
+    //    accurate, non-empty path diffs in `preview_mount_diff`!
+    let mut proposed_b = spec_a.clone();
+    proposed_b.mount.as_mut().unwrap().subroot = vec!["local".into(), "GalleryB".into()];
+    proposed_b.source = ViewSource::Directory {
+        view_id: None,
+        subroot: vec!["local".into(), "GalleryB".into()],
+    };
+    let diff = store
+        .preview_mount_diff(view_a_id.clone(), &proposed_b, None)
+        .await
+        .unwrap();
+    assert!(diff.mount_changed);
+    assert!(!diff.publish_changed);
+    assert!(diff.requires_confirmation);
+    assert_eq!(diff.removed_paths, vec!["sub", "sub/a.jpg"]);
+    assert_eq!(diff.added_paths, vec!["b.jpg"]);
+    assert!(diff.renamed_paths.is_empty());
+
+    // 5. Subroot widening (`["local", "GalleryA"]` -> `[]` full root) detects renames + additions accurately!
+    let mut proposed_root = spec_a;
+    proposed_root.mount.as_mut().unwrap().subroot = Vec::new();
+    proposed_root.source = ViewSource::Directory {
+        view_id: None,
+        subroot: Vec::new(),
+    };
+    let widen_diff = store
+        .preview_mount_diff(view_a_id, &proposed_root, None)
+        .await
+        .unwrap();
+    assert!(widen_diff.mount_changed);
+    assert!(widen_diff.requires_confirmation);
+    assert!(
+        widen_diff
+            .renamed_paths
+            .contains(&("sub/a.jpg".into(), "local/GalleryA/sub/a.jpg".into())),
+        "expected file relocation rename in diff: {widen_diff:?}"
+    );
+    assert!(
+        widen_diff
+            .added_paths
+            .contains(&"local/GalleryB/b.jpg".into()),
+        "expected sibling file added on widen: {widen_diff:?}"
+    );
+
+    drop(library);
+    owner.close().await.unwrap();
+}

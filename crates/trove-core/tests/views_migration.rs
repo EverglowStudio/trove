@@ -30,7 +30,7 @@ use trove_core::library::{
             LegacyProgramKind, LegacyViewEntry, LegacyViewSnapshot, MigrationFaultInjection,
             WorkspaceRecoveryRecord, execute_migration, execute_migration_with_fault,
             inventory_legacy_snapshot, plan_migration, reconcile_migration,
-            verify_mount_equivalence,
+            verify_mount_equivalence, verify_mount_equivalence_with_limit,
         },
         presets::{self, AppBuiltinMountRefs},
         read::ViewReadState,
@@ -1319,4 +1319,404 @@ async fn f01_save_as_views_remain_isolated_across_edits_and_reopen() {
         lookup.entry.map(|e| e.target),
         Some(ViewTarget::File { .. })
     ));
+}
+
+// ============================================================================
+// P1-07: Migration equivalence traverses paginated root directories (>128 entries),
+//        never silently truncates on safety cap, and detects binding identity mismatches
+// ============================================================================
+
+#[tokio::test]
+async fn p1_07_equivalence_traverses_paginated_root_beyond_128_enforces_limit_and_checks_binding_identity()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let (_owner, library) = open_library(&dir, "p1_07_main").await;
+
+    // Seed 140 distinct rated Works in one batch so the `rated` mount root spans 2 pages (> 128).
+    let ts = 1_741_564_800_000i64;
+    let mut muts = Vec::with_capacity(140 * 5);
+    for i in 0..140u32 {
+        let fname = format!("pic-{i:03}.jpg");
+        let hash = blake3::hash(format!("p1-07-file-{i}").as_bytes())
+            .to_hex()
+            .to_string();
+        let pres = serde_json::to_value(PresentationFacts {
+            original_name: Some(fname.clone()),
+            ..Default::default()
+        })
+        .unwrap();
+        muts.push(ItemMutation::Create {
+            temp_id: format!("w{i}"),
+            kind: ItemContentKind::Metadata,
+            types: vec![catalog::CATALOG_TYPE.into(), WORK_TYPE.into()],
+            title: format!("Rated-{i:03}"),
+            properties: [
+                (SOURCE_PROVIDER.into(), "local".into()),
+                (RATING100.into(), 80.into()),
+                (TimeField::Published.property().into(), (ts + i64::from(i)).into()),
+            ]
+            .into(),
+            file: None,
+        });
+        muts.push(ItemMutation::Create {
+            temp_id: format!("a{i}"),
+            kind: ItemContentKind::Metadata,
+            types: vec![catalog::CATALOG_TYPE.into(), ARTIFACT_TYPE.into()],
+            title: fname.clone(),
+            properties: [
+                (SOURCE_PROVIDER.into(), "local".into()),
+                (MEDIA_KIND.into(), "image".into()),
+                (MEDIA_MIME.into(), "image/jpeg".into()),
+                (MEDIA_ROLE.into(), "primary".into()),
+                (TimeField::LatestImport.property().into(), (ts + i64::from(i)).into()),
+                (PRESENTATION_FACTS.into(), pres.clone()),
+            ]
+            .into(),
+            file: None,
+        });
+        muts.push(ItemMutation::Create {
+            temp_id: format!("f{i}"),
+            kind: ItemContentKind::File,
+            types: vec![FILE_TYPE.into()],
+            title: fname.clone(),
+            properties: Default::default(),
+            file: Some(ItemFile {
+                hash,
+                size: 2048,
+                media_type: "image/jpeg".into(),
+            }),
+        });
+        muts.push(ItemMutation::Link {
+            temp_id: format!("wa{i}"),
+            parent: ItemRef::Temp(format!("w{i}")),
+            child: ItemRef::Temp(format!("a{i}")),
+            relation: WORK_ARTIFACT_RELATION.into(),
+            types: Vec::new(),
+            name: String::new(),
+            properties: [
+                (SOURCE_PROPERTY.into(), "fixture".into()),
+                (CONFIRMED_PROPERTY.into(), true.into()),
+            ]
+            .into(),
+            order: ItemOrderTarget::End,
+        });
+        muts.push(ItemMutation::Link {
+            temp_id: format!("af{i}"),
+            parent: ItemRef::Temp(format!("a{i}")),
+            child: ItemRef::Temp(format!("f{i}")),
+            relation: ARTIFACT_FILE_RELATION.into(),
+            types: Vec::new(),
+            name: String::new(),
+            properties: [
+                (SOURCE_PROPERTY.into(), "fixture".into()),
+                (CONFIRMED_PROPERTY.into(), true.into()),
+                (MEDIA_ROLE.into(), "primary".into()),
+                (VARIANT_KEY.into(), "original".into()),
+                (IS_PREFERRED.into(), true.into()),
+                (PRESENTATION_FACTS.into(), pres),
+            ]
+            .into(),
+            order: ItemOrderTarget::End,
+        });
+    }
+    // Commit in chunks of 40 works so we stay well inside Weft's per-batch budget.
+    for chunk in muts.chunks(200) {
+        library.apply(new_id(), None, chunk.to_vec()).await.unwrap();
+    }
+
+    let (rated_def, rated_match) = presets::rated_program().unwrap();
+    let snapshot = LegacyViewSnapshot {
+        entries: vec![LegacyViewEntry {
+            item_id: "leg-rated-140".into(),
+            title: "Rated 140".into(),
+            program: legacy_inline_program(&rated_def, &rated_match),
+            enabled: true,
+            extra_properties: Default::default(),
+            subroot: Vec::new(),
+            publish: true,
+            references_view_id: None,
+            read_only_scope: false,
+        }],
+    };
+    let receipt = execute_migration(&library, &snapshot, None).await.unwrap();
+    let migrated_id = &receipt.id_map["leg-rated-140"];
+    let state = library.state().await.unwrap();
+    let ref_plan = ViewPlan::from_compiled(
+        rated_def.clone(),
+        rated_match.clone(),
+        &ViewReadState {
+            space: state.key.clone(),
+            version: (&state).into(),
+        },
+    )
+    .unwrap();
+
+    // 1. Full equivalence MUST traverse ALL 140 root entries (>128) AND verify exact-name lookup
+    //    parity for ALL 140 root entries!
+    let report = verify_mount_equivalence(&library, &ref_plan, &library, migrated_id, &[])
+        .await
+        .unwrap();
+    assert!(report.is_equivalent(), "mismatches: {:?}", report.mismatches);
+    assert!(
+        report.entry_count >= 140,
+        "expected >= 140 entries, got {}",
+        report.entry_count
+    );
+    assert_eq!(
+        report.lookup_checks, 140,
+        "must verify exact-name lookup parity across ALL paginated root entries beyond 128"
+    );
+
+    // 2. Explicit safety cap MUST return ResourceExhausted instead of silently truncating!
+    let limit_err = verify_mount_equivalence_with_limit(
+        &library,
+        &ref_plan,
+        &library,
+        migrated_id,
+        &[],
+        Some(50),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(limit_err.code, ErrorCode::ResourceExhausted);
+
+    // 3. Mismatched binding/item identity detection:
+    //    Two libraries with the EXACT same path, filename, content hash, and file size,
+    //    but independently created Item/binding UUIDs -> MUST report entry signature mismatch!
+    let (_owner_a, lib_ref) = open_library(&dir, "p1_07_bind_a").await;
+    let (_owner_b, lib_tgt) = open_library(&dir, "p1_07_bind_b").await;
+    let _ = seed_work_with_file(
+        &lib_ref,
+        "Same Work",
+        "local",
+        ts,
+        Some(100),
+        "same.jpg",
+        b"identical-bytes",
+        4096,
+        Some(("Album", "Album/same.jpg")),
+    )
+    .await;
+    let _ = seed_work_with_file(
+        &lib_tgt,
+        "Same Work",
+        "local",
+        ts,
+        Some(100),
+        "same.jpg",
+        b"identical-bytes",
+        4096,
+        Some(("Album", "Album/same.jpg")),
+    )
+    .await;
+
+    let native_def = presets::native_with_providers(&[]);
+    let native_match = presets::registry()
+        .unwrap()
+        .compile(&native_def.query)
+        .unwrap();
+    let snap_b = LegacyViewSnapshot {
+        entries: vec![LegacyViewEntry {
+            item_id: "leg-bind".into(),
+            title: "Native".into(),
+            program: legacy_preset_program(MountPresetKind::Native, &[]),
+            enabled: true,
+            extra_properties: Default::default(),
+            subroot: Vec::new(),
+            publish: true,
+            references_view_id: None,
+            read_only_scope: false,
+        }],
+    };
+    let receipt_b = execute_migration(&lib_tgt, &snap_b, None).await.unwrap();
+    let state_a = lib_ref.state().await.unwrap();
+    let plan_a = ViewPlan::from_compiled(
+        native_def,
+        native_match,
+        &ViewReadState {
+            space: state_a.key.clone(),
+            version: (&state_a).into(),
+        },
+    )
+    .unwrap();
+
+    let mismatch_report = verify_mount_equivalence(
+        &lib_ref,
+        &plan_a,
+        &lib_tgt,
+        &receipt_b.id_map["leg-bind"],
+        &["local".into(), "Album".into()],
+    )
+    .await
+    .unwrap();
+    assert!(
+        !mismatch_report.is_equivalent(),
+        "identical hash/size with different binding/item identity must NOT report equivalent"
+    );
+    assert!(
+        mismatch_report
+            .mismatches
+            .iter()
+            .any(|m| m.contains("entry signature mismatch")),
+        "expected entry signature mismatch, got: {:?}",
+        mismatch_report.mismatches
+    );
+}
+
+// ============================================================================
+// P1-08: Interrupted migration rollback + replay on SAME target recreates LIVE Items
+// ============================================================================
+
+#[tokio::test]
+async fn p1_08_interrupted_migration_replay_after_rollback_recreates_live_items() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_owner, target) = open_library(&dir, "p1_08").await;
+
+    let providers = sample_providers(2);
+    let (rated_def, rated_match) = presets::rated_program().unwrap();
+    let snapshot = LegacyViewSnapshot {
+        entries: vec![
+            LegacyViewEntry {
+                item_id: "root-mount".into(),
+                title: "Root Native".into(),
+                program: legacy_preset_program(MountPresetKind::Native, &providers),
+                enabled: true,
+                extra_properties: Default::default(),
+                subroot: Vec::new(),
+                publish: true,
+                references_view_id: None,
+                read_only_scope: false,
+            },
+            LegacyViewEntry {
+                item_id: "child-mount".into(),
+                title: "Child Ref".into(),
+                program: legacy_inline_program(&rated_def, &rated_match),
+                enabled: true,
+                extra_properties: Default::default(),
+                subroot: Vec::new(),
+                publish: true,
+                references_view_id: Some("root-mount".into()),
+                read_only_scope: false,
+            },
+        ],
+    };
+    let recovery = WorkspaceRecoveryRecord {
+        pinned_view_ids: vec!["root-mount".into()],
+        active_view_id: Some("child-mount".into()),
+        tab_view_ids: vec!["root-mount".into(), "child-mount".into()],
+    };
+
+    // 1. Simulate two consecutive mid-staging failures + rollbacks on the SAME target!
+    for _ in 0..2 {
+        let err = execute_migration_with_fault(
+            &target,
+            &snapshot,
+            Some(&recovery),
+            MigrationFaultInjection::AbortMidStaging,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.code, ErrorCode::Unavailable);
+        assert!(
+            target
+                .view_store()
+                .list(String::new(), 64)
+                .await
+                .unwrap()
+                .entries
+                .is_empty(),
+            "rollback must leave zero live view items"
+        );
+    }
+
+    // 2. Replay migration on the EXACT SAME target -> MUST recreate LIVE Items (not deleted IDs!).
+    let replayed = execute_migration(&target, &snapshot, Some(&recovery))
+        .await
+        .unwrap();
+    assert!(!replayed.idempotent_replay);
+    assert_eq!(replayed.id_map.len(), 2);
+
+    for (legacy_id, new_id) in &replayed.id_map {
+        let raw = target.get(new_id.clone()).await.unwrap();
+        assert!(
+            raw.summary.alive,
+            "migrated item for {legacy_id} ({new_id}) must be ALIVE after replay"
+        );
+        let decoded = target.view_store().get(new_id.clone()).await.unwrap();
+        assert!(decoded.enabled);
+    }
+    // Verify rewritten internal reference points to the new LIVE root item!
+    let child_rec = target
+        .view_store()
+        .get(replayed.id_map["child-mount"].clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        child_rec.spec.source,
+        ViewSource::Directory {
+            view_id: Some(replayed.id_map["root-mount"].clone()),
+            subroot: Vec::new(),
+        }
+    );
+
+    let reconciliation = reconcile_migration(&target, &snapshot, &replayed, &[])
+        .await
+        .unwrap();
+    assert!(
+        reconciliation.is_clean(),
+        "reconciliation mismatches: {:?}",
+        reconciliation.mismatches
+    );
+
+    // 3. Subsequent replay after successful recovery MUST be idempotent with identical live IDs!
+    let idempotent = execute_migration(&target, &snapshot, Some(&recovery))
+        .await
+        .unwrap();
+    assert!(idempotent.idempotent_replay);
+    assert_eq!(idempotent.id_map, replayed.id_map);
+    assert_eq!(
+        target
+            .view_store()
+            .list(String::new(), 64)
+            .await
+            .unwrap()
+            .entries
+            .len(),
+        2
+    );
+
+    // 4. Also verify single-stage (no-references) snapshot rollback + replay recreates live Items!
+    let (_owner_single, single_target) = open_library(&dir, "p1_08_single").await;
+    let single_snap = LegacyViewSnapshot {
+        entries: vec![LegacyViewEntry {
+            item_id: "solo-mount".into(),
+            title: "Solo".into(),
+            program: legacy_inline_program(&rated_def, &rated_match),
+            enabled: true,
+            extra_properties: Default::default(),
+            subroot: Vec::new(),
+            publish: true,
+            references_view_id: None,
+            read_only_scope: false,
+        }],
+    };
+    assert_eq!(
+        execute_migration_with_fault(
+            &single_target,
+            &single_snap,
+            None,
+            MigrationFaultInjection::AbortMidStaging,
+        )
+        .await
+        .unwrap_err()
+        .code,
+        ErrorCode::Unavailable
+    );
+    let single_ok = execute_migration(&single_target, &single_snap, None)
+        .await
+        .unwrap();
+    assert!(!single_ok.idempotent_replay);
+    let solo_id = &single_ok.id_map["solo-mount"];
+    assert!(single_target.get(solo_id.clone()).await.unwrap().summary.alive);
+    assert!(single_target.view_store().get(solo_id.clone()).await.is_ok());
 }

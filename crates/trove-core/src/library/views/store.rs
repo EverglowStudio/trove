@@ -317,15 +317,15 @@ impl<'a> ViewStore<'a> {
                 }
                 None => self.get(current_id.clone()).await?,
             };
-            if let ViewSource::Directory { subroot, .. } = &record.spec.source
-                && !subroot.is_empty()
-            {
-                subroot_suffixes.push(subroot.clone());
-            }
             if let Some(mount) = record.spec.mount {
                 let mut full_subroot = mount.subroot.clone();
                 for suffix in subroot_suffixes.into_iter().rev() {
-                    if suffix != full_subroot {
+                    if suffix == full_subroot {
+                        continue;
+                    }
+                    if !full_subroot.is_empty() && suffix.starts_with(&full_subroot) {
+                        full_subroot = suffix;
+                    } else {
                         full_subroot.extend(suffix);
                     }
                 }
@@ -333,9 +333,12 @@ impl<'a> ViewStore<'a> {
             }
             if let ViewSource::Directory {
                 view_id: Some(next_id),
-                ..
+                subroot,
             } = record.spec.source
             {
+                if !subroot.is_empty() {
+                    subroot_suffixes.push(subroot);
+                }
                 current_id = next_id;
                 continue;
             }
@@ -350,7 +353,9 @@ impl<'a> ViewStore<'a> {
 
     /// Open a view's directory mount plan bound to the current local read version.
     pub async fn open_mount(&self, item_id: String) -> Result<ViewPlan, ConnectError> {
-        self.open_mount_inner(item_id, None).await
+        self.open_mount_plan(item_id, None)
+            .await
+            .map(|(plan, _)| plan)
     }
 
     /// Open a view's directory mount plan, hot-switching preset provider rules to
@@ -360,18 +365,28 @@ impl<'a> ViewStore<'a> {
         item_id: String,
         runtime_providers: &[ProviderViewSpec],
     ) -> Result<ViewPlan, ConnectError> {
-        self.open_mount_inner(item_id, Some(runtime_providers))
+        self.open_mount_plan(item_id, Some(runtime_providers))
             .await
+            .map(|(plan, _)| plan)
     }
 
-    async fn open_mount_inner(
+    /// Open a view's directory mount plan and resolve its effective subroot boundary.
+    pub async fn open_mount_effective_root(
         &self,
         item_id: String,
         runtime_providers: Option<&[ProviderViewSpec]>,
-    ) -> Result<ViewPlan, ConnectError> {
+    ) -> Result<(ViewPlan, DirectoryKey), ConnectError> {
+        self.open_mount_inner(item_id, runtime_providers).await
+    }
+
+    async fn open_mount_plan(
+        &self,
+        item_id: String,
+        runtime_providers: Option<&[ProviderViewSpec]>,
+    ) -> Result<(ViewPlan, Vec<String>), ConnectError> {
         Box::pin(async move {
             let state = self.library.state().await?;
-            let (mount, _) =
+            let (mount, subroot) =
                 Box::pin(self.resolve_mount_spec(item_id, runtime_providers)).await?;
             let plan = ViewPlan::from_compiled(
                 mount.definition,
@@ -382,7 +397,22 @@ impl<'a> ViewStore<'a> {
                 },
             )?;
             plan.check_generation(&self.library.state().await?)?;
-            Ok(plan)
+            Ok((plan, subroot))
+        })
+        .await
+    }
+
+    async fn open_mount_inner(
+        &self,
+        item_id: String,
+        runtime_providers: Option<&[ProviderViewSpec]>,
+    ) -> Result<(ViewPlan, DirectoryKey), ConnectError> {
+        Box::pin(async move {
+            let (plan, subroot) =
+                Box::pin(self.open_mount_plan(item_id, runtime_providers)).await?;
+            let effective_root = Box::pin(self.resolve_subroot(&plan, &subroot)).await?;
+            plan.check_generation(&self.library.state().await?)?;
+            Ok((plan, effective_root))
         })
         .await
     }
@@ -426,19 +456,21 @@ impl<'a> ViewStore<'a> {
         Ok(dir)
     }
 
-    /// Page one directory inside a view's mount plan.
+    /// Page one directory inside a view's mount plan, strictly enforcing its effective subroot boundary.
     pub async fn page_mount(
         &self,
         item_id: String,
         request: ViewPageRequest,
     ) -> Result<ViewPage, ConnectError> {
         plan::page_limit(&request.after, request.limit)?;
-        let plan = Box::pin(self.open_mount(item_id)).await?;
+        let (plan, effective_root) = Box::pin(self.open_mount_inner(item_id, None)).await?;
+        plan.validate_descendant(&effective_root, &request.directory)?;
         let views = Views::from_saved(self.library, plan)?;
         Box::pin(views.page(request)).await
     }
 
-    /// Page one directory inside a view's mount plan using runtime provider manifests.
+    /// Page one directory inside a view's mount plan using runtime provider manifests,
+    /// strictly enforcing its effective subroot boundary.
     pub async fn page_mount_with_runtime_providers(
         &self,
         item_id: String,
@@ -446,32 +478,36 @@ impl<'a> ViewStore<'a> {
         request: ViewPageRequest,
     ) -> Result<ViewPage, ConnectError> {
         plan::page_limit(&request.after, request.limit)?;
-        let plan = Box::pin(self.open_mount_with_runtime_providers(item_id, runtime_providers))
-            .await?;
+        let (plan, effective_root) =
+            Box::pin(self.open_mount_inner(item_id, Some(runtime_providers))).await?;
+        plan.validate_descendant(&effective_root, &request.directory)?;
         let views = Views::from_saved(self.library, plan)?;
         Box::pin(views.page(request)).await
     }
 
-    /// Lookup one entry by exact name inside a view's mount plan.
+    /// Lookup one entry by exact name inside a view's mount plan, strictly enforcing its effective subroot boundary.
     pub async fn lookup_mount(
         &self,
         item_id: String,
         request: ViewLookupRequest,
     ) -> Result<ViewLookup, ConnectError> {
-        let plan = Box::pin(self.open_mount(item_id)).await?;
+        let (plan, effective_root) = Box::pin(self.open_mount_inner(item_id, None)).await?;
+        plan.validate_descendant(&effective_root, &request.directory)?;
         let views = Views::from_saved(self.library, plan)?;
         Box::pin(views.lookup(request)).await
     }
 
-    /// Lookup one entry by exact name inside a view's mount plan using runtime provider manifests.
+    /// Lookup one entry by exact name inside a view's mount plan using runtime provider manifests,
+    /// strictly enforcing its effective subroot boundary.
     pub async fn lookup_mount_with_runtime_providers(
         &self,
         item_id: String,
         runtime_providers: &[ProviderViewSpec],
         request: ViewLookupRequest,
     ) -> Result<ViewLookup, ConnectError> {
-        let plan = Box::pin(self.open_mount_with_runtime_providers(item_id, runtime_providers))
-            .await?;
+        let (plan, effective_root) =
+            Box::pin(self.open_mount_inner(item_id, Some(runtime_providers))).await?;
+        plan.validate_descendant(&effective_root, &request.directory)?;
         let views = Views::from_saved(self.library, plan)?;
         Box::pin(views.lookup(request)).await
     }
@@ -529,17 +565,13 @@ impl<'a> ViewStore<'a> {
 
         let (current_entries, current_trunc) = match &current.spec.mount {
             Some(mount) => {
-                let plan =
-                    ViewPlan::from_compiled(mount.definition.clone(), mount.matching.clone(), &read_state)?;
-                collect_bounded_entries(self.library, &plan, MAX_DIFF_PREVIEW_ENTRIES).await?
+                self.collect_mount_diff_entries(mount, &read_state).await?
             }
             None => (BTreeMap::new(), false),
         };
         let (proposed_entries, proposed_trunc) = match &effective_proposed.mount {
             Some(mount) => {
-                let plan =
-                    ViewPlan::from_compiled(mount.definition.clone(), mount.matching.clone(), &read_state)?;
-                collect_bounded_entries(self.library, &plan, MAX_DIFF_PREVIEW_ENTRIES).await?
+                self.collect_mount_diff_entries(mount, &read_state).await?
             }
             None => (BTreeMap::new(), false),
         };
@@ -674,6 +706,32 @@ impl<'a> ViewStore<'a> {
         })
     }
 
+    async fn collect_mount_diff_entries(
+        &self,
+        mount: &ViewMountSpec,
+        read_state: &ViewReadState,
+    ) -> Result<(BTreeMap<String, String>, bool), ConnectError> {
+        let plan = ViewPlan::from_compiled(
+            mount.definition.clone(),
+            mount.matching.clone(),
+            read_state,
+        )?;
+        let effective_root = match Box::pin(self.resolve_subroot(&plan, &mount.subroot)).await {
+            Ok(root) => root,
+            Err(err) if err.code == weft_core::ErrorCode::NotFound => {
+                return Ok((BTreeMap::new(), false));
+            }
+            Err(err) => return Err(err),
+        };
+        collect_bounded_entries(
+            self.library,
+            &plan,
+            &effective_root,
+            MAX_DIFF_PREVIEW_ENTRIES,
+        )
+        .await
+    }
+
     async fn item(&self, item_id: String) -> Result<Item, ConnectError> {
         let item = self.library.get(item_id).await?;
         if !item.summary.types.iter().any(|ty| ty == VIEW_TYPE) {
@@ -691,11 +749,12 @@ impl<'a> ViewStore<'a> {
 async fn collect_bounded_entries(
     library: &Library,
     plan: &ViewPlan,
+    effective_root: &DirectoryKey,
     max_entries: usize,
 ) -> Result<(BTreeMap<String, String>, bool), ConnectError> {
     let views = Views::from_saved(library, plan.clone())?;
     let mut out = BTreeMap::new();
-    let mut queue = std::collections::VecDeque::from([(String::new(), plan.root.clone())]);
+    let mut queue = std::collections::VecDeque::from([(String::new(), effective_root.clone())]);
     let mut truncated = false;
 
     while let Some((prefix, dir)) = queue.pop_front() {

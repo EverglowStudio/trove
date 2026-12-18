@@ -4,10 +4,51 @@ use super::super::OrderDirection;
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
-use weft_core::{ConnectError, items::ItemReadVersion};
+use weft_core::{
+    ConnectError,
+    items::{ItemPredicate, ItemQuery, ItemQueryScope, ItemReadVersion, ItemSpaceKey},
+};
 
 pub const VIEW_CURSOR_VERSION: u32 = 1;
 const MAX_CURSOR_BYTES: usize = 4096;
+const VIEW_CURSOR_SCOPE_DIGEST_CONTEXT: &str = "trove.view.cursor-scope-digest.v1";
+const VIEW_CURSOR_BINDING_DIGEST_CONTEXT: &str = "trove.view.cursor-binding-digest.v1";
+
+/// Canonicalize and validate an `ItemQueryScope` using Weft's static query normalization rules.
+pub fn canonicalize_scope(scope: &ItemQueryScope) -> Result<ItemQueryScope, ConnectError> {
+    ItemQuery {
+        scope: scope.clone(),
+        predicate: ItemPredicate::default(),
+        order: Vec::new(),
+    }
+    .normalized()
+    .map(|q| q.scope)
+    .map_err(|_| ConnectError::invalid_argument("invalid view query scope"))
+}
+
+/// Compute the canonical cursor authorization-scope digest binding both library space identity
+/// (`app_id`, `workspace_id`) and the canonical effective `ItemQueryScope`.
+pub fn scope_binding_digest(
+    space: &ItemSpaceKey,
+    scope: &ItemQueryScope,
+) -> Result<String, ConnectError> {
+    let canonical_scope = canonicalize_scope(scope)?;
+    let bytes = serde_json::to_vec(&(&space.app_id, &space.workspace_id, &canonical_scope))
+        .map_err(|_| ConnectError::invalid_argument("view scope binding encoding failed"))?;
+    let mut hasher = blake3::Hasher::new_derive_key(VIEW_CURSOR_SCOPE_DIGEST_CONTEXT);
+    hasher.update(&bytes);
+    Ok(hasher.finalize().to_hex().to_string())
+}
+
+/// Bind a structural query digest together with its space & authorization-scope digest.
+pub fn cursor_binding_digest(structural_query_digest: &str, scope_digest: &str) -> String {
+    let mut hasher = blake3::Hasher::new_derive_key(VIEW_CURSOR_BINDING_DIGEST_CONTEXT);
+    hasher.update(&(structural_query_digest.len() as u64).to_be_bytes());
+    hasher.update(structural_query_digest.as_bytes());
+    hasher.update(&(scope_digest.len() as u64).to_be_bytes());
+    hasher.update(scope_digest.as_bytes());
+    hasher.finalize().to_hex().to_string()
+}
 
 /// Pagination direction for keyset cursor traversal.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,13 +165,15 @@ impl PartialOrd for CursorSortKey {
     }
 }
 
-/// Keyset pagination cursor bound to query digest, read version, group path,
-/// composite level sort keys, direction, random seed digest, and stable anchor ID.
+/// Keyset pagination cursor bound to query digest, library space & authorization scope digest,
+/// read version, group path, composite level sort keys, direction, random seed digest, and
+/// stable anchor ID.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ViewCursor {
     pub version: u32,
     pub query_digest: String,
+    pub scope_digest: String,
     pub read_version: ItemReadVersion,
     pub group_path: Vec<String>,
     pub last_level_keys: Vec<CursorSortKey>,
@@ -161,22 +204,32 @@ impl ViewCursor {
             .map_err(|_| ConnectError::invalid_argument("malformed view cursor encoding"))?;
         let cursor: Self = serde_json::from_slice(&bytes)
             .map_err(|_| ConnectError::invalid_argument("malformed view cursor payload"))?;
-        if cursor.version != VIEW_CURSOR_VERSION || cursor.anchor_id.is_empty() {
+        if cursor.version != VIEW_CURSOR_VERSION
+            || cursor.anchor_id.is_empty()
+            || cursor.query_digest.is_empty()
+            || cursor.scope_digest.is_empty()
+        {
             return Err(ConnectError::invalid_argument(
-                "unsupported view cursor version or empty anchor",
+                "unsupported view cursor version or empty cursor binding",
             ));
         }
         Ok(cursor)
     }
 
-    /// Validate that this cursor matches the active query digest, random seed digest,
-    /// and snapshot `read_version`.
+    /// Validate that this cursor matches the active authorization scope & library space,
+    /// query digest, random seed digest, and snapshot `read_version`.
     pub fn validate_against(
         &self,
         expected_query_digest: &str,
+        expected_scope_digest: &str,
         expected_seed_digest: &str,
         expected_read_version: &ItemReadVersion,
     ) -> Result<(), ConnectError> {
+        if self.scope_digest != expected_scope_digest {
+            return Err(ConnectError::invalid_argument(
+                "view cursor invalidated by authorization scope or library space change; relocate using anchor",
+            ));
+        }
         if self.query_digest != expected_query_digest {
             return Err(ConnectError::invalid_argument(
                 "view cursor invalidated by query change; relocate using anchor",

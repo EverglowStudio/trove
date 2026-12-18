@@ -19,7 +19,7 @@ use weft_core::{
     items::{ItemPropertyMutation, ItemPropertyValue, MAX_ITEM_PROPERTIES_BYTES},
 };
 
-const MAX_EQUIVALENCE_ENTRIES: usize = 4096;
+const MAX_MIGRATION_RECOVERY_ATTEMPTS: u32 = 32;
 
 /// One exported legacy view entry captured from a pre-migration snapshot.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -551,34 +551,56 @@ pub async fn execute_migration_with_fault(
         });
     }
 
-    let stage1_cmd = format!("trove:view:migrate:v1:s1:{}", plan.snapshot_digest);
-    let stage1_result = target.apply(stage1_cmd, None, stage1_mutations).await?;
+    let mut stage1_attempt: Option<(u32, crate::library::ItemMutationResult, BTreeMap<String, String>)> =
+        None;
+    for attempt in 0..MAX_MIGRATION_RECOVERY_ATTEMPTS {
+        let stage1_cmd = stage_command_id("s1", &plan.snapshot_digest, attempt);
+        let stage1_result = target
+            .apply(stage1_cmd, None, stage1_mutations.clone())
+            .await?;
 
-    let mut id_map = BTreeMap::new();
-    for (idx, entry) in plan.entries.iter().enumerate() {
-        let temp_id = format!("migrated-{idx}");
-        let new_id = stage1_result
-            .created_items
-            .get(&temp_id)
-            .cloned()
-            .ok_or_else(|| ConnectError::internal("migration stage 1 receipt missing item id"))?;
-        id_map.insert(entry.legacy_id.clone(), new_id);
+        let mut id_map = BTreeMap::new();
+        for (idx, entry) in plan.entries.iter().enumerate() {
+            let temp_id = format!("migrated-{idx}");
+            let new_id = stage1_result
+                .created_items
+                .get(&temp_id)
+                .cloned()
+                .ok_or_else(|| {
+                    ConnectError::internal("migration stage 1 receipt missing item id")
+                })?;
+            id_map.insert(entry.legacy_id.clone(), new_id);
+        }
+
+        if stage1_result.receipt.duplicate {
+            let alive_count = count_live_items(target, &id_map).await?;
+            if alive_count == 0 {
+                // Previous attempt was cleanly rolled back; advance to next recovery attempt
+                // so replay recreates live Items instead of returning deleted Item IDs.
+                continue;
+            }
+            if alive_count < id_map.len() {
+                return Err(ConnectError::failed_precondition(format!(
+                    "migration stage 1 replay found partially deleted items ({alive_count}/{} alive)",
+                    id_map.len()
+                )));
+            }
+        }
+
+        stage1_attempt = Some((attempt, stage1_result, id_map));
+        break;
     }
+
+    let (attempt, stage1_result, id_map) = stage1_attempt.ok_or_else(|| {
+        ConnectError::resource_exhausted(
+            "migration exceeded maximum recovery attempts after rollback",
+        )
+    })?;
 
     if fault == MigrationFaultInjection::AbortMidStaging {
         // Roll back staged unpublished items cleanly so target observes ZERO partial publication!
         if !stage1_result.receipt.duplicate {
-            let rollback: Vec<ItemMutation> = id_map
-                .values()
-                .map(|id| ItemMutation::Delete {
-                    item: ItemRef::Id(id.clone()),
-                })
-                .collect();
-            let rollback_cmd = format!(
-                "trove:view:migrate:v1:rollback:{}",
-                uuid::Uuid::now_v7()
-            );
-            let _ = target.apply(rollback_cmd, None, rollback).await;
+            rollback_staged_items(target, &id_map).await?;
         }
         return Err(ConnectError::unavailable(
             "injected fault: migration aborted mid-staging and rolled back",
@@ -621,9 +643,31 @@ pub async fn execute_migration_with_fault(
                 value: Some(entry.enabled.into()),
             });
         }
-        let stage2_cmd = format!("trove:view:migrate:v1:s2:{}", plan.snapshot_digest);
-        let stage2_result = target.apply(stage2_cmd, None, stage2_mutations).await?;
+        let stage2_cmd = stage_command_id("s2", &plan.snapshot_digest, attempt);
+        let stage2_result = match target.apply(stage2_cmd, None, stage2_mutations).await {
+            Ok(result) => result,
+            Err(stage2_err) => {
+                if !stage1_result.receipt.duplicate
+                    && let Err(rollback_err) = rollback_staged_items(target, &id_map).await
+                {
+                    return Err(ConnectError::internal(format!(
+                        "migration stage 2 failed ({}) and rollback also failed ({})",
+                        stage2_err.message.as_deref().unwrap_or("stage 2 error"),
+                        rollback_err.message.as_deref().unwrap_or("rollback error"),
+                    )));
+                }
+                return Err(stage2_err);
+            }
+        };
         idempotent_replay = idempotent_replay && stage2_result.receipt.duplicate;
+    }
+
+    let final_alive = count_live_items(target, &id_map).await?;
+    if final_alive != id_map.len() {
+        return Err(ConnectError::failed_precondition(format!(
+            "migrated view items are not all alive after commit ({final_alive}/{})",
+            id_map.len()
+        )));
     }
 
     let rewritten_recovery = recovery.map(|rec| WorkspaceRecoveryRecord {
@@ -791,12 +835,37 @@ pub async fn reconcile_migration(
 
 /// Verify full directory-tree equivalence (members, aliases, escaped paths, subroot bounds,
 /// and fixed-version exact lookups) between a reference `ViewPlan` and a migrated `trove:view`.
+///
+/// Traverses every directory page completely without silent truncation.
 pub async fn verify_mount_equivalence(
     reference_lib: &Library,
     reference_plan: &ViewPlan,
     target_lib: &Library,
     migrated_view_id: &str,
     subroot: &[String],
+) -> Result<MountEquivalenceReport, ConnectError> {
+    verify_mount_equivalence_with_limit(
+        reference_lib,
+        reference_plan,
+        target_lib,
+        migrated_view_id,
+        subroot,
+        None,
+    )
+    .await
+}
+
+/// Verify directory-tree equivalence with an optional explicit safety cap (`max_entries`).
+///
+/// When `max_entries` is `Some(limit)` and either tree exceeds `limit` entries, this returns
+/// `Err(ErrorCode::ResourceExhausted)` instead of silently truncating.
+pub async fn verify_mount_equivalence_with_limit(
+    reference_lib: &Library,
+    reference_plan: &ViewPlan,
+    target_lib: &Library,
+    migrated_view_id: &str,
+    subroot: &[String],
+    max_entries: Option<usize>,
 ) -> Result<MountEquivalenceReport, ConnectError> {
     let target_store = target_lib.view_store();
     let target_plan = target_store
@@ -806,8 +875,8 @@ pub async fn verify_mount_equivalence(
     let ref_root = resolve_subroot_for_plan(reference_lib, reference_plan, subroot).await?;
     let target_root = target_store.resolve_subroot(&target_plan, subroot).await?;
 
-    let ref_entries = walk_tree(reference_lib, reference_plan, &ref_root).await?;
-    let target_entries = walk_tree(target_lib, &target_plan, &target_root).await?;
+    let ref_entries = walk_tree(reference_lib, reference_plan, &ref_root, max_entries).await?;
+    let target_entries = walk_tree(target_lib, &target_plan, &target_root, max_entries).await?;
 
     let mut mismatches = Vec::new();
     let mut lookup_checks = 0usize;
@@ -835,31 +904,39 @@ pub async fn verify_mount_equivalence(
         }
     }
 
-    // Verify exact name lookup parity at the resolved root directory under fixed generation.
+    // Verify exact name lookup parity across ALL paginated pages of the resolved root directory
+    // under fixed generation (including directories with > 128 root entries).
     let target_views = Views::from_saved(target_lib, target_plan.clone())?;
-    let root_page = Box::pin(target_views.page(ViewPageRequest {
-        view: target_plan.definition.identity.clone(),
-        directory: target_root.clone(),
-        generation: Some(target_plan.generation.clone()),
-        after: String::new(),
-        limit: 128,
-    }))
-    .await?;
-    for entry in &root_page.entries {
-        let hit = Box::pin(target_views.lookup(ViewLookupRequest {
+    let mut after = String::new();
+    loop {
+        let root_page = Box::pin(target_views.page(ViewPageRequest {
             view: target_plan.definition.identity.clone(),
             directory: target_root.clone(),
-            generation: target_plan.generation.clone(),
-            name: entry.name.clone(),
+            generation: Some(target_plan.generation.clone()),
+            after: after.clone(),
+            limit: 128,
         }))
         .await?;
-        lookup_checks += 1;
-        if hit.entry.as_ref() != Some(entry) {
-            mismatches.push(format!(
-                "lookup mismatch at root entry {}",
-                redact_id(&entry.name)
-            ));
+        for entry in &root_page.entries {
+            let hit = Box::pin(target_views.lookup(ViewLookupRequest {
+                view: target_plan.definition.identity.clone(),
+                directory: target_root.clone(),
+                generation: target_plan.generation.clone(),
+                name: entry.name.clone(),
+            }))
+            .await?;
+            lookup_checks += 1;
+            if hit.entry.as_ref() != Some(entry) {
+                mismatches.push(format!(
+                    "lookup mismatch at root entry {}",
+                    redact_id(&entry.name)
+                ));
+            }
         }
+        if !root_page.has_more || root_page.through.is_empty() {
+            break;
+        }
+        after = root_page.through;
     }
 
     Ok(MountEquivalenceReport {
@@ -867,6 +944,65 @@ pub async fn verify_mount_equivalence(
         lookup_checks,
         mismatches,
     })
+}
+
+fn stage_command_id(stage: &str, snapshot_digest: &str, attempt: u32) -> String {
+    if attempt == 0 {
+        format!("trove:view:migrate:v1:{stage}:{snapshot_digest}")
+    } else {
+        format!("trove:view:migrate:v1:{stage}:{snapshot_digest}:r{attempt}")
+    }
+}
+
+async fn rollback_staged_items(
+    target: &Library,
+    id_map: &BTreeMap<String, String>,
+) -> Result<(), ConnectError> {
+    if id_map.is_empty() {
+        return Ok(());
+    }
+    let rollback: Vec<ItemMutation> = id_map
+        .values()
+        .map(|id| ItemMutation::Delete {
+            item: ItemRef::Id(id.clone()),
+        })
+        .collect();
+    let rollback_cmd = format!("trove:view:migrate:v1:rollback:{}", uuid::Uuid::now_v7());
+    target.apply(rollback_cmd, None, rollback).await.map_err(|err| {
+        ConnectError::internal(format!(
+            "migration staging rollback failed: {}",
+            err.message.unwrap_or_else(|| format!("{:?}", err.code))
+        ))
+    })?;
+    Ok(())
+}
+
+async fn count_live_items(
+    target: &Library,
+    id_map: &BTreeMap<String, String>,
+) -> Result<usize, ConnectError> {
+    let mut alive = 0usize;
+    for id in id_map.values() {
+        match target.get(id.clone()).await {
+            Ok(item) if item.summary.alive => alive += 1,
+            Ok(_) => {}
+            Err(err) if err.code == weft_core::ErrorCode::NotFound => {}
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(alive)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum EntrySignature {
+    Directory,
+    File {
+        identity: String,
+        item_id: String,
+        file_hash: Option<String>,
+        file_size: Option<u64>,
+        media_type: Option<String>,
+    },
 }
 
 async fn resolve_subroot_for_plan(
@@ -903,7 +1039,8 @@ async fn walk_tree(
     library: &Library,
     plan: &ViewPlan,
     root: &super::DirectoryKey,
-) -> Result<BTreeMap<String, (bool, Option<String>)>, ConnectError> {
+    max_entries: Option<usize>,
+) -> Result<BTreeMap<String, EntrySignature>, ConnectError> {
     let views = Views::from_saved(library, plan.clone())?;
     let mut out = BTreeMap::new();
     let mut queue = VecDeque::from([(String::new(), root.clone())]);
@@ -920,8 +1057,12 @@ async fn walk_tree(
             }))
             .await?;
             for entry in page.entries {
-                if out.len() >= MAX_EQUIVALENCE_ENTRIES {
-                    return Ok(out);
+                if let Some(limit) = max_entries
+                    && out.len() >= limit
+                {
+                    return Err(ConnectError::resource_exhausted(format!(
+                        "mount equivalence traversal exceeded safety limit of {limit} entries"
+                    )));
                 }
                 let path = if prefix.is_empty() {
                     entry.name.clone()
@@ -930,15 +1071,27 @@ async fn walk_tree(
                 };
                 match entry.target {
                     ViewTarget::Directory { key } => {
-                        out.insert(path.clone(), (true, None));
+                        out.insert(path.clone(), EntrySignature::Directory);
                         queue.push_back((path, key));
                     }
                     ViewTarget::File { item } => {
-                        let sig = item
-                            .file
-                            .as_ref()
-                            .map(|f| format!("{}:{}", f.hash, f.size));
-                        out.insert(path, (false, sig));
+                        let identity = serde_json::to_string(&entry.identity).map_err(|_| {
+                            ConnectError::internal("entry identity encoding failed")
+                        })?;
+                        let (file_hash, file_size, media_type) = match item.file {
+                            Some(f) => (Some(f.hash), Some(f.size), Some(f.media_type)),
+                            None => (None, None, None),
+                        };
+                        out.insert(
+                            path,
+                            EntrySignature::File {
+                                identity,
+                                item_id: item.id,
+                                file_hash,
+                                file_size,
+                                media_type,
+                            },
+                        );
                     }
                 }
             }

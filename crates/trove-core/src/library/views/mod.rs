@@ -42,9 +42,10 @@ pub use compiler::{ViewCompilationCache, ViewCompiler, ViewReadSnapshot};
 pub use engine::{
     AggregatedWork, AggregatedWorkMember, AppViewEngine, CursorSortKey, PageDirection,
     SimilarClusterInfo, SimilarMemberRow, SimilarWorkBinding, SortAtom, VIEW_CURSOR_VERSION,
-    ViewAnchor, ViewCursor, ViewQueryPage, ViewQueryRequest, ViewResultRow, ViewRowPayload,
-    ViewSectionHeader, WorkRepresentation, canonical_random_key, canonical_random_key_hex,
-    compare_random_siblings, generate_random_seed,
+    ViewAnchor, ViewCursor, ViewIndexCacheStats, ViewQueryPage, ViewQueryRequest, ViewResultRow,
+    ViewRowPayload, ViewSectionHeader, WorkRepresentation, canonical_random_key,
+    canonical_random_key_hex, canonicalize_scope, compare_random_siblings, cursor_binding_digest,
+    generate_random_seed, scope_binding_digest,
 };
 pub use executor::{
     DEFAULT_MATERIALIZE_MAX_ENTRIES, DEFAULT_MATERIALIZE_MEMORY_BUDGET_BYTES, ImportDayPartitions,

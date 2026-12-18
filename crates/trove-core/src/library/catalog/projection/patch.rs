@@ -2,10 +2,13 @@
 //! and positive `trove:work_body` CAS (Codex P1-4).
 
 use super::*;
+use crate::library::{ItemBatchReceipt, ItemCommandIntent, ItemIntentResult};
 use std::collections::BTreeSet;
 use weft_core::items::{
     ItemBodyKey, ItemPropertyMutation, ItemPropertyPathSegment, ItemPropertyValue, ItemVersion,
 };
+
+const WORK_METADATA_PATCH_INTENT_OP: &str = "trove:catalog:work-patch";
 
 /// Positive CAS token capturing the observed state of a `trove:work`'s optional
 /// `trove:work_body` text document between preview and apply.
@@ -216,14 +219,102 @@ pub struct PlannedWorkMetadataPatch {
     previous_body_format: Option<Option<String>>,
 }
 
-/// Outcome of `Catalog::patch_work_metadata`.
+/// Outcome of `Catalog::patch_work_metadata` and `Catalog::patch_work_metadata_with_command_id`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkMetadataPatchResult {
+    /// Authoritative command ID applied (caller-supplied or deterministically derived).
+    pub command_id: String,
     pub applied_fields: Vec<String>,
     pub skipped_locked_fields: Vec<String>,
     pub work_body_id: Option<String>,
     pub graph_version: ItemVersion,
     pub changed: bool,
+    /// True when this result was served idempotently from an existing durable command receipt.
+    pub duplicate: bool,
+}
+
+/// Authoritative durable receipt returned by `Catalog::work_metadata_patch_receipt`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WorkMetadataPatchReceipt {
+    pub command_id: String,
+    pub receipt: ItemBatchReceipt,
+    pub result: WorkMetadataPatchResult,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PersistedWorkPatchOutcome {
+    applied_fields: Vec<String>,
+    skipped_locked_fields: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    existing_body_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    created_body_temp_id: Option<String>,
+    #[serde(default)]
+    retiring_body: bool,
+    #[serde(default)]
+    changed: bool,
+}
+
+fn work_metadata_patch_intent(
+    work_id: &str,
+    patch: &WorkMetadataPatch,
+    extra_mutations: &[ItemMutation],
+) -> Result<ItemCommandIntent, ConnectError> {
+    let mut hasher = blake3::Hasher::new();
+    serde_json::to_writer(&mut hasher, &(work_id, patch, extra_mutations))
+        .map_err(|_| ConnectError::invalid_argument("invalid work metadata patch intent"))?;
+    Ok(ItemCommandIntent {
+        operation: WORK_METADATA_PATCH_INTENT_OP.into(),
+        content_digest: *hasher.finalize().as_bytes(),
+    })
+}
+
+fn decode_work_patch_intent_result(
+    command_id: String,
+    intent_res: ItemIntentResult,
+) -> Result<WorkMetadataPatchReceipt, ConnectError> {
+    if !intent_res.mutation.receipt.durable || !intent_res.mutation.receipt.applied {
+        return Err(ConnectError::failed_precondition(
+            "work metadata patch command is pending",
+        ));
+    }
+    let outcome: PersistedWorkPatchOutcome = serde_json::from_slice(&intent_res.outcome)
+        .map_err(|_| ConnectError::failed_precondition("invalid work metadata patch outcome"))?;
+    let work_body_id = if outcome.retiring_body {
+        None
+    } else if let Some(temp_id) = outcome.created_body_temp_id {
+        Some(
+            intent_res
+                .mutation
+                .created_items
+                .get(&temp_id)
+                .cloned()
+                .ok_or_else(|| {
+                    ConnectError::failed_precondition(
+                        "work metadata patch receipt missing created work body id",
+                    )
+                })?,
+        )
+    } else {
+        outcome.existing_body_id
+    };
+    let receipt = intent_res.mutation.receipt;
+    let duplicate = receipt.duplicate;
+    let result = WorkMetadataPatchResult {
+        command_id: command_id.clone(),
+        applied_fields: outcome.applied_fields,
+        skipped_locked_fields: outcome.skipped_locked_fields,
+        work_body_id,
+        graph_version: intent_res.mutation.state.applied_version,
+        changed: outcome.changed,
+        duplicate,
+    };
+    Ok(WorkMetadataPatchReceipt {
+        command_id,
+        receipt,
+        result,
+    })
 }
 
 #[derive(Clone, Debug)]
@@ -1132,6 +1223,34 @@ impl Catalog<'_> {
             Vec::new(),
             expected_graph_version,
             expected_body_version,
+            None,
+            || async {},
+        )
+        .await
+    }
+
+    /// Atomically patch an existing `trove:work`'s metadata using an optional
+    /// caller-supplied idempotent `command_id`.
+    ///
+    /// When `command_id` is `Some`, the mutation (including a no-op or lock-skipped
+    /// patch) is durably bound to `(work_id, patch)` via Weft's command-intent receipt
+    /// ledger so retries replay idempotently even after version advances and callers can
+    /// reconcile post-disconnect outcomes via `Catalog::work_metadata_patch_receipt`.
+    pub async fn patch_work_metadata_with_command_id(
+        &self,
+        work_id: &str,
+        patch: &WorkMetadataPatch,
+        expected_graph_version: Option<ItemVersion>,
+        expected_body_version: Option<&WorkBodyVersion>,
+        command_id: Option<String>,
+    ) -> Result<WorkMetadataPatchResult, ConnectError> {
+        self.patch_work_metadata_with_extra_and_hook(
+            work_id,
+            patch,
+            Vec::new(),
+            expected_graph_version,
+            expected_body_version,
+            command_id,
             || async {},
         )
         .await
@@ -1156,9 +1275,69 @@ impl Catalog<'_> {
             extra_mutations,
             expected_graph_version,
             expected_body_version,
+            None,
             || async {},
         )
         .await
+    }
+
+    /// Atomically patch an existing `trove:work`'s metadata together with
+    /// caller-planned additional graph mutations and an optional caller-supplied
+    /// idempotent `command_id`.
+    pub async fn patch_work_metadata_with_extra_mutations_and_command_id(
+        &self,
+        work_id: &str,
+        patch: &WorkMetadataPatch,
+        extra_mutations: Vec<ItemMutation>,
+        expected_graph_version: Option<ItemVersion>,
+        expected_body_version: Option<&WorkBodyVersion>,
+        command_id: Option<String>,
+    ) -> Result<WorkMetadataPatchResult, ConnectError> {
+        self.patch_work_metadata_with_extra_and_hook(
+            work_id,
+            patch,
+            extra_mutations,
+            expected_graph_version,
+            expected_body_version,
+            command_id,
+            || async {},
+        )
+        .await
+    }
+
+    /// Query the authoritative durable receipt for a previously submitted
+    /// `patch_work_metadata_with_command_id` (or `patch_work_metadata`) command.
+    ///
+    /// - Returns `Ok(Some(receipt))` when `command_id` has durably applied for `(work_id, patch)`.
+    /// - Returns `Ok(None)` when `command_id` has not been applied.
+    /// - Returns `Err(ErrorCode::Aborted)` when `command_id` is bound to a conflicting intent.
+    pub async fn work_metadata_patch_receipt(
+        &self,
+        command_id: &str,
+        work_id: &str,
+        patch: &WorkMetadataPatch,
+    ) -> Result<Option<WorkMetadataPatchReceipt>, ConnectError> {
+        self.work_metadata_patch_receipt_with_extra(command_id, work_id, patch, &[])
+            .await
+    }
+
+    /// Query the authoritative durable receipt for a Work metadata patch submitted
+    /// together with `extra_mutations`.
+    pub async fn work_metadata_patch_receipt_with_extra(
+        &self,
+        command_id: &str,
+        work_id: &str,
+        patch: &WorkMetadataPatch,
+        extra_mutations: &[ItemMutation],
+    ) -> Result<Option<WorkMetadataPatchReceipt>, ConnectError> {
+        nonempty(command_id, 128, "work metadata patch command_id")?;
+        validate_patch_inputs(patch)?;
+        let intent = work_metadata_patch_intent(work_id, patch, extra_mutations)?;
+        self.library
+            .command_intent_receipt(command_id.to_owned(), intent)
+            .await?
+            .map(|replayed| decode_work_patch_intent_result(command_id.to_owned(), replayed))
+            .transpose()
     }
 
     #[cfg(test)]
@@ -1180,11 +1359,13 @@ impl Catalog<'_> {
             Vec::new(),
             expected_graph_version,
             expected_body_version,
+            None,
             before_graph_apply,
         )
         .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn patch_work_metadata_with_extra_and_hook<F, Fut>(
         &self,
         work_id: &str,
@@ -1192,12 +1373,59 @@ impl Catalog<'_> {
         extra_mutations: Vec<ItemMutation>,
         expected_graph_version: Option<ItemVersion>,
         expected_body_version: Option<&WorkBodyVersion>,
+        command_id: Option<String>,
         before_graph_apply: F,
     ) -> Result<WorkMetadataPatchResult, ConnectError>
     where
         F: FnOnce() -> Fut,
         Fut: std::future::Future<Output = ()>,
     {
+        validate_patch_inputs(patch)?;
+        let intent = work_metadata_patch_intent(work_id, patch, &extra_mutations)?;
+        let caller_supplied_command_id = command_id.is_some();
+        if let Some(ref cid) = command_id {
+            nonempty(cid, 128, "work metadata patch command_id")?;
+            if let Some(replayed) = self
+                .library
+                .command_intent_receipt(cid.clone(), intent.clone())
+                .await?
+            {
+                let decoded = decode_work_patch_intent_result(cid.clone(), replayed)?;
+                let has_pending_body_write = matches!(patch.body, WorkBodyPatch::Set { .. })
+                    || (matches!(patch.body, WorkBodyPatch::Unchanged)
+                        && patch
+                            .summary
+                            .as_deref()
+                            .is_some_and(|s| s.len() > MAX_SUMMARY_BYTES));
+                if !has_pending_body_write {
+                    return Ok(decoded.result);
+                }
+                if let Some(body_id) = decoded.result.work_body_id.as_deref() {
+                    let target_text = match &patch.body {
+                        WorkBodyPatch::Set { text } => Some(text.as_str()),
+                        WorkBodyPatch::Unchanged => patch.summary.as_deref(),
+                        WorkBodyPatch::Retire => None,
+                    };
+                    if let Some(body_text) = target_text {
+                        let key = ItemBodyKey {
+                            space: self.library.space(),
+                            item_id: body_id.to_owned(),
+                        };
+                        let current = self.library.client.item_body_get(key).await?;
+                        if current.text.as_deref() != Some(body_text) {
+                            self.write_work_body_text(
+                                body_id,
+                                body_text,
+                                Some(&current.state.applied_version),
+                            )
+                            .await?;
+                        }
+                    }
+                }
+                return Ok(decoded.result);
+            }
+        }
+
         let observed_version = self.library.state().await?.applied_version;
         if let Some(expected) = &expected_graph_version
             && observed_version != *expected
@@ -1220,53 +1448,91 @@ impl Catalog<'_> {
             planned.existing_body_id.clone()
         };
         let mut newly_created_body = false;
-        let (post_graph_version, graph_changed) = if !all_mutations.is_empty() {
-            ChangeSummaryBudget::require_atomic(
-                &all_mutations,
-                &[(work_id.to_owned(), planned.previous_work_properties)].into(),
-            )?;
-            before_graph_apply().await;
-            let payload = serde_json::to_vec(&(&observed_version, work_id, &all_mutations))
-                .map_err(|_| ConnectError::internal("invalid work patch command"))?;
-            let command_id = format!("trove:catalog:work-patch:{}", blake3::hash(&payload));
+        let had_mutations = !all_mutations.is_empty();
+        let resolved_command_id = match command_id {
+            Some(cid) => cid,
+            None => {
+                let payload = serde_json::to_vec(&(&observed_version, work_id, &all_mutations))
+                    .map_err(|_| ConnectError::internal("invalid work patch command"))?;
+                format!("trove:catalog:work-patch:{}", blake3::hash(&payload))
+            }
+        };
+
+        let (post_graph_version, graph_changed, duplicate) = if had_mutations
+            || caller_supplied_command_id
+        {
+            if had_mutations {
+                ChangeSummaryBudget::require_atomic(
+                    &all_mutations,
+                    &[(work_id.to_owned(), planned.previous_work_properties)].into(),
+                )?;
+                before_graph_apply().await;
+            }
+            let persisted_outcome = PersistedWorkPatchOutcome {
+                applied_fields: planned.applied_fields.clone(),
+                skipped_locked_fields: planned.skipped_locked_fields.clone(),
+                existing_body_id: planned.existing_body_id.clone(),
+                created_body_temp_id: planned.created_body_temp_id.clone(),
+                retiring_body: planned.retiring_body,
+                changed: had_mutations || planned.pending_body_text.is_some(),
+            };
+            let outcome_bytes = serde_json::to_vec(&persisted_outcome)
+                .map_err(|_| ConnectError::internal("work patch outcome encoding failed"))?;
             let applied = self
                 .library
-                .apply(command_id, Some(observed_version), all_mutations)
+                .apply_intent(
+                    resolved_command_id.clone(),
+                    Some(observed_version),
+                    all_mutations,
+                    intent,
+                    outcome_bytes,
+                )
                 .await?;
-            if !applied.receipt.applied || !applied.receipt.durable {
+            if !applied.mutation.receipt.applied || !applied.mutation.receipt.durable {
                 return Err(ConnectError::failed_precondition(
                     "work metadata patch was not applied",
                 ));
             }
-            if planned.retiring_body
-                && let Some(pinned) = planned.pinned_body.as_ref()
-            {
-                self.verify_body_retirement_or_restore(
-                    work_id,
-                    pinned,
-                    &applied.state.applied_version,
-                    planned.previous_summary.as_ref(),
-                    planned.previous_body_format.as_ref(),
-                )
-                .await?;
+            if applied.mutation.receipt.duplicate {
+                let decoded =
+                    decode_work_patch_intent_result(resolved_command_id.clone(), applied)?;
+                if planned.pending_body_text.is_none() {
+                    return Ok(decoded.result);
+                }
+                work_body_id = decoded.result.work_body_id;
+                (decoded.result.graph_version, decoded.result.changed, true)
+            } else {
+                if planned.retiring_body
+                    && let Some(pinned) = planned.pinned_body.as_ref()
+                {
+                    self.verify_body_retirement_or_restore(
+                        work_id,
+                        pinned,
+                        &applied.mutation.state.applied_version,
+                        planned.previous_summary.as_ref(),
+                        planned.previous_body_format.as_ref(),
+                    )
+                    .await?;
+                }
+                if let Some(temp_id) = &planned.created_body_temp_id {
+                    let id = applied
+                        .mutation
+                        .created_items
+                        .get(temp_id)
+                        .cloned()
+                        .ok_or_else(|| ConnectError::internal("missing created work body item"))?;
+                    work_body_id = Some(id);
+                    newly_created_body = true;
+                }
+                (applied.mutation.state.applied_version, had_mutations, false)
             }
-            if let Some(temp_id) = &planned.created_body_temp_id {
-                let id = applied
-                    .created_items
-                    .get(temp_id)
-                    .cloned()
-                    .ok_or_else(|| ConnectError::internal("missing created work body item"))?;
-                work_body_id = Some(id);
-                newly_created_body = true;
-            }
-            (applied.state.applied_version, true)
         } else {
             if self.library.state().await?.applied_version != observed_version {
                 return Err(ConnectError::aborted(
                     "catalog changed while planning work metadata patch",
                 ));
             }
-            (observed_version, false)
+            (observed_version, false, false)
         };
 
         let mut body_changed = false;
@@ -1328,11 +1594,13 @@ impl Catalog<'_> {
         }
 
         Ok(WorkMetadataPatchResult {
+            command_id: resolved_command_id,
             applied_fields: planned.applied_fields,
             skipped_locked_fields: planned.skipped_locked_fields,
             work_body_id,
             graph_version: post_graph_version,
             changed: graph_changed || body_changed,
+            duplicate,
         })
     }
 
@@ -1893,6 +2161,7 @@ mod race_tests {
                 &patch,
                 extra,
                 Some(v0),
+                None,
                 None,
                 || async move {
                     // Concurrent graph mutation commits AFTER planning and RIGHT BEFORE `library.apply`!

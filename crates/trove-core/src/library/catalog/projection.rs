@@ -15,7 +15,7 @@ pub use super::identity::{
 pub use batches::PublicationPlan;
 pub use patch::{
     PlannedWorkMetadataPatch, RatingPatch, WorkBodyPatch, WorkBodyVersion, WorkMetadataPatch,
-    WorkMetadataPatchResult,
+    WorkMetadataPatchReceipt, WorkMetadataPatchResult,
 };
 pub use promote::{
     LocalPromotionRepresentation, LocalPromotionSource, PromotedVariantBinding, PromotionOutcome,
