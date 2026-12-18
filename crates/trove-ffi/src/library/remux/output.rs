@@ -171,6 +171,12 @@ pub(in crate::library) async fn prepare_remux(
                 .open_fixed(client, get.clone(), file, entry, representation)
                 .await
         }
+        #[cfg(unix)]
+        Backing::Daemon(daemon) => {
+            daemon
+                .open_fixed(client, file, entry, representation)
+                .await
+        }
         Backing::Web(web) => web.open_fixed(client, file, entry, representation).await,
     }?;
     let media = reservation.register(media, revision, None);

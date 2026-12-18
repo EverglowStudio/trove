@@ -92,6 +92,7 @@ pub(super) async fn run(
                 let _ = reply.send(Err(LibraryError::Closed));
             }
             Command::Open { reply, .. }
+            | Command::OpenTarget { reply, .. }
             | Command::Preview { reply, .. }
             | Command::RemoteRemux { reply, .. } => {
                 let _ = reply.send(Err(LibraryError::Closed));
@@ -187,7 +188,7 @@ async fn dispatch(
         } => {
             let result = match backing.as_ref() {
                 Backing::Native(native) => native.enable_capture(&client, config).await,
-                Backing::Web(_) => Err(crate::library::CaptureError::kind(
+                Backing::Daemon(_) | Backing::Web(_) => Err(crate::library::CaptureError::kind(
                     crate::library::CaptureErrorKind::Unsupported,
                 )),
             };
@@ -256,6 +257,18 @@ async fn dispatch(
                 refresh_after_conflict(&shared, revision);
             }
             deliver(&shared, revision, result, reply).await;
+        }
+        Command::OpenTarget { entry, reply } => {
+            let result = async {
+                shared.lock().ensure_open()?;
+                let _foreground = shared.foreground(&shared.stop).await?;
+                let reservation = shared.reserve_foreground().await?;
+                let media = backing.open_item(&client, library.space(), entry).await?;
+                let revision = shared.lock().directory().page.revision;
+                Ok(reservation.register(media, revision, None))
+            }
+            .await;
+            deliver_target(&shared, result, reply).await;
         }
         Command::Preview {
             revision,
@@ -443,6 +456,40 @@ async fn deliver(
     }
     if let Err(Ok(value)) = reply.send(Ok(Arc::new(TroveLibraryMedia { inner: media }))) {
         // Receiver disappeared after admission: the product retains and drains this source.
+        let closed = value.inner.close().await;
+        shared.media_failure(&value.inner, closed);
+    }
+}
+
+async fn deliver_target(
+    shared: &Arc<Shared>,
+    result: Result<Arc<Media>>,
+    reply: oneshot::Sender<Result<Arc<TroveLibraryMedia>>>,
+) {
+    let media = match result {
+        Ok(media) => media,
+        Err(error) => {
+            let _ = reply.send(Err(error));
+            return;
+        }
+    };
+    let admission = {
+        let state = shared.lock();
+        if state.directory().page.closing {
+            Err(LibraryError::Closed)
+        } else if reply.is_closed() {
+            Err(LibraryError::Cancelled)
+        } else {
+            Ok(())
+        }
+    };
+    if let Err(error) = admission {
+        let closed = media.close().await;
+        shared.media_failure(&media, closed);
+        let _ = reply.send(Err(error));
+        return;
+    }
+    if let Err(Ok(value)) = reply.send(Ok(Arc::new(TroveLibraryMedia { inner: media }))) {
         let closed = value.inner.close().await;
         shared.media_failure(&value.inner, closed);
     }

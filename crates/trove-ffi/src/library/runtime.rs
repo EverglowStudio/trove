@@ -54,6 +54,8 @@ impl Media {
 pub(super) enum Backing {
     #[cfg(unix)]
     Native(super::native::Native),
+    #[cfg(unix)]
+    Daemon(super::daemon::Daemon),
     Web(super::web::Web),
 }
 
@@ -67,6 +69,8 @@ impl Backing {
         match self {
             #[cfg(unix)]
             Self::Native(native) => native.open_item(client, space, entry).await,
+            #[cfg(unix)]
+            Self::Daemon(daemon) => daemon.open_item(client, space, entry).await,
             Self::Web(web) => web.open_item(client, space, entry).await,
         }
     }
@@ -75,7 +79,7 @@ impl Backing {
     fn native(&self) -> Result<&super::native::Native> {
         match self {
             Self::Native(native) => Ok(native),
-            Self::Web(_) => Err(LibraryError::Unsupported),
+            Self::Daemon(_) | Self::Web(_) => Err(LibraryError::Unsupported),
         }
     }
 
@@ -83,6 +87,8 @@ impl Backing {
         match self {
             #[cfg(unix)]
             Self::Native(native) => native.close(client, report).await,
+            #[cfg(unix)]
+            Self::Daemon(daemon) => daemon.close(client, report).await,
             Self::Web(web) => web.close(client, report).await,
         }
     }
@@ -186,6 +192,10 @@ enum Command {
         entry: LibraryEntry,
         reply: oneshot::Sender<Result<Arc<TroveLibraryMedia>>>,
     },
+    OpenTarget {
+        entry: LibraryEntry,
+        reply: oneshot::Sender<Result<Arc<TroveLibraryMedia>>>,
+    },
     Preview {
         revision: u64,
         original: Arc<TroveLibraryMedia>,
@@ -221,15 +231,99 @@ impl Runtime {
     pub(super) fn job_access(&self, token: Option<&str>) -> Result<super::job_progress::Access> {
         use super::{LibraryLocation, job_progress::Access};
         self.shared.lock().ensure_open()?;
-        let native = self.backing.native()?;
-        match (&native.location, token) {
-            (LibraryLocation::Local, None) => Ok(Access::Local(native.host.get().management())),
-            (LibraryLocation::Pair { .. }, Some(token)) => {
-                trove_host::browser_capture::paired_management_client(&self.client, token)
-                    .map(|client| Access::Paired(Box::new(client)))
-                    .map_err(|_| LibraryError::InvalidInput)
+        match self.backing.as_ref() {
+            Backing::Native(native) => match (&native.location, token) {
+                (LibraryLocation::Local, None) => Ok(Access::Local(native.host.get().management())),
+                (LibraryLocation::Pair { .. }, Some(token)) => {
+                    trove_host::browser_capture::paired_management_client(&self.client, token)
+                        .map(|client| Access::Paired(Box::new(client)))
+                        .map_err(|_| LibraryError::InvalidInput)
+                }
+                _ => Err(LibraryError::Unsupported),
+            },
+            Backing::Daemon(daemon) => match (&daemon.location, token) {
+                (LibraryLocation::Local, None) => {
+                    let Some(sock) = daemon.management_sock.as_deref() else {
+                        return Err(LibraryError::Unsupported);
+                    };
+                    let (_, mgmt) = super::daemon::unix_management_client(sock)?;
+                    Ok(Access::Paired(Box::new(mgmt)))
+                }
+                (LibraryLocation::Pair { .. }, Some(token)) => {
+                    trove_host::browser_capture::paired_management_client(&self.client, token)
+                        .map(|client| Access::Paired(Box::new(client)))
+                        .map_err(|_| LibraryError::InvalidInput)
+                }
+                _ => Err(LibraryError::Unsupported),
+            },
+            Backing::Web(_) => Err(LibraryError::Unsupported),
+        }
+    }
+
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn client(&self) -> &Client {
+        &self.client
+    }
+
+    pub(crate) fn workspace_id(&self) -> &str {
+        &self.space.workspace_id
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.client.lifetime().is_cancelled() || self.shared.lock().ensure_open().is_err()
+    }
+
+    pub(crate) fn core_library(&self) -> (Library, Option<Client>) {
+        #[cfg(unix)]
+        if let Backing::Native(native) = self.backing.as_ref()
+            && native.location == super::LibraryLocation::Local
+        {
+            return (
+                Library::local(
+                    native.host.get().files().owner(),
+                    self.space.workspace_id.clone(),
+                ),
+                None,
+            );
+        }
+        let independent = self.client.independent();
+        (
+            Library::new(independent.clone(), self.space.workspace_id.clone()),
+            Some(independent),
+        )
+    }
+
+    pub(crate) fn has_management_sock(&self) -> bool {
+        #[cfg(unix)]
+        {
+            match self.backing.as_ref() {
+                Backing::Native(native) => native.location == super::LibraryLocation::Local,
+                Backing::Daemon(daemon) => daemon.management_sock.is_some(),
+                Backing::Web(_) => false,
             }
-            _ => Err(LibraryError::Unsupported),
+        }
+        #[cfg(not(unix))]
+        {
+            false
+        }
+    }
+
+    pub(crate) fn is_remote_media(&self) -> bool {
+        #[cfg(unix)]
+        {
+            match self.backing.as_ref() {
+                Backing::Native(native) => {
+                    matches!(native.location, super::LibraryLocation::Pair { .. })
+                }
+                Backing::Daemon(daemon) => {
+                    matches!(daemon.location, super::LibraryLocation::Pair { .. })
+                }
+                Backing::Web(_) => true,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            true
         }
     }
 
@@ -410,6 +504,28 @@ impl Runtime {
             size,
         })
         .await
+    }
+
+    pub async fn open_media_target(
+        &self,
+        target: super::LibraryMediaOpenTarget,
+    ) -> Result<Arc<TroveLibraryMedia>> {
+        if target.item_id.is_empty() || target.expected_hash.is_empty() {
+            return Err(LibraryError::InvalidInput);
+        }
+        let entry = LibraryEntry {
+            item_id: target.item_id,
+            entry_id: (!target.entry_id.is_empty()).then_some(target.entry_id),
+            display_name: target.display_name,
+            kind: LibraryItemKind::File,
+            file: Some(LibraryFile {
+                hash: target.expected_hash,
+                size: target.expected_size,
+                media_type: target.media_type,
+            }),
+        };
+        self.submit(|_, reply| Ok(Command::OpenTarget { entry, reply }))
+            .await
     }
 
     async fn submit<T>(

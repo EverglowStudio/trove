@@ -358,6 +358,12 @@ impl Publication {
                     )
                     .await?
             }
+            #[cfg(unix)]
+            Backing::Daemon(daemon) => {
+                daemon
+                    .open_fixed(client, file, source, representation)
+                    .await?
+            }
             Backing::Web(web) => web.open_fixed(client, file, source, representation).await?,
         };
         #[cfg(not(unix))]

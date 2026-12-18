@@ -239,13 +239,78 @@ claim. The root Cargo manifest pins the published Weft revision containing the s
 ## Target-specific exports
 
 Apple and Node generation enable the `native-file-bindings` Cargo feature to
-export the Unix `open_file` and `open_existing` constructors and the local and
-paired job progress streams. Rust callers on Unix can use those methods with
+export the Unix `open_file`, `open_existing`, and `connect_daemon` constructors,
+`TroveUiApp::attach_management_unix` / `attach_management_paired`, and the local
+and paired job progress streams. Rust callers on Unix can use those methods with
 the default features. Browser generation uses the default
-feature set and exports `open_source` with the retained callback contract.
+feature set and exports `open_source` with the retained callback contract along
+with the portable `open_media_target` and `TroveUi*` session surface.
 This keeps the native metadata and generated WASM host on the same available
 API. The exported type/resource/source modules are public because the generated
 Rust host invokes their canonical module paths. The root re-exports remain.
+
+## Daemon client connect & fixed-version media targets
+
+`TroveLibrary::connect_daemon(platform_sock, management_sock, workspace_id, file_grant_token, media_cache_root, location)`
+(Unix, exported under `native-file-bindings`) connects to an already-running local
+Trove daemon over UDS (`weft_core::client::Client::unix_with_headers` using
+`trove_host::file_grant_headers`). It never opens a second `TroveHost` or SQLite
+database and enforces that `media_cache_root` is strictly disjoint from the
+daemon's own `media-cache` and data root.
+
+- `LibraryLocation::Local`: reads immutable media through the app-private
+  `FileCache::open_remote` over the local daemon's scoped UDS `FileService` +
+  `FileHttp`.
+- `LibraryLocation::Pair { pairing_id }`: resolves via
+  `Client::via_pair("trove", workspace_id, pairing_id)`, requires an HTTP/HTTPS
+  transport (returning `Unsupported` on Unix proxy transports), closes the base
+  client, and reads remote media via `FileCache::open_remote`.
+- `close()` drains all open media, closes the app-private cache, closes the UDS
+  client (`client_local_drained`), and never closes the external daemon
+  (`host_closed == None`).
+
+`TroveLibrary::open_media_target(LibraryMediaOpenTarget)` (exported on both
+native and WASM) opens any fixed-version file Item by `item_id`, `expected_hash`,
+and `expected_size` without requiring it to reside on the legacy single-directory
+current page. It re-verifies live metadata via `item_get_file_meta` (returning
+`VersionChanged` on mismatch or `NotFound`/`PermissionDenied` on deletion or
+cross-workspace access), checks local readiness on `Native(Local)` or uses
+`open_remote` on `Daemon`/`Pair`/`Web`, and registers the returned
+`TroveLibraryMedia` inside the Library runtime's bounded media slots and close
+drain.
+
+## Unified `trove-ui` session bindings
+
+`src/ui.rs` exports `TroveUiApp` and the nine `trove-ui` session handles over
+UniFFI on both Apple (`native-file-bindings`) and WASM:
+
+- Shared types: `UiFfiError`, `UiSnapshotEnvelope { revision, generation, json }`,
+  `UiFactEvent { kind, json }`, and `UiCloseReport { clean, errors }`.
+- Factory (`TroveUiApp::from_library(library, node_id, command_store_path)`):
+  owns child session tracking and optional durable `JsonFileCommandStore` on
+  native (or `InMemoryCommandStore` when `None` / WASM). Exposes
+  `open_workspace`, `open_view`, `open_inspector`, `open_action_center`,
+  `open_view_editor`, `open_media_stage`, `open_thumbnails`, `open_connection`,
+  `list_views_json`, `search_readiness_json`, `open_media_target`, `close`, and
+  (Unix + `native-file-bindings`) `attach_management_unix` /
+  `attach_management_paired`.
+- Session handles (`TroveUiWorkspace`, `TroveUiView`, `TroveUiInspector`,
+  `TroveUiActionCenter`, `TroveUiViewEditor`, `TroveUiMediaStage`,
+  `TroveUiThumbnails`, `TroveUiConnection`, `TroveUiManagement`): each exposes
+  `snapshot()`, coalescing `states()` stream, typed `facts()` stream,
+  `dispatch_json(intent_json)`, and idempotent `close()` (all registered in
+  `uniffi.toml` `cleanup_methods`).
+- Session-specific helpers and JSON conventions:
+  - `TroveUiWorkspace::compute_layout_json(width, height, chrome_json)` defaults
+    to `LayoutChrome::net()` when `chrome_json` is `None`; `persist_json()`
+    serializes the current `WorkspaceSnapshot`.
+  - `TroveUiThumbnails::complete_work_json(task_id, reply_json)` feeds host
+    thumbnail decode replies; its snapshot JSON encodes `ready_leases` as a
+    deterministic array of `OutputLease` objects (each carrying its `key:
+    ThumbnailKey`) because JSON object keys must be strings.
+  - `TroveUiManagement` routes `{"domain": "subscriptions" | "routes" | "activity", "intent": ...}`
+    to live `ManagementOpsDriver` sub-sessions and streams unified domain
+    snapshots and facts without cancelling backend management jobs on close.
 
 ## Library image preview
 

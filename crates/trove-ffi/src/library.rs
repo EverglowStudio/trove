@@ -1,6 +1,8 @@
 //! Bounded product Library state and fixed-version media selection.
 
 pub mod capture;
+#[cfg(unix)]
+pub(crate) mod daemon;
 mod directory;
 pub mod error;
 #[cfg(all(feature = "library-example", any(unix, target_arch = "wasm32")))]
@@ -103,6 +105,15 @@ impl TroveLibrary {
             .await
     }
 
+    /// Open any fixed-version file Item directly (e.g. from Search, Works, Similar, or
+    /// Batch Results) without requiring presence on the legacy current directory page.
+    pub async fn open_media_target(
+        &self,
+        target: LibraryMediaOpenTarget,
+    ) -> Result<Arc<TroveLibraryMedia>, LibraryError> {
+        self.inner.open_media_target(target).await
+    }
+
     /// Request a fixed whole-image preview from this Original's authenticated source host.
     /// Release the old renderer's leases and keep its backend close pump running while waiting.
     pub async fn preview_image(
@@ -142,6 +153,55 @@ impl TroveLibrary {
         location: LibraryLocation,
     ) -> Result<Arc<Self>, LibraryError> {
         native::open_existing(root, workspace_id, location).await
+    }
+
+    /// Connect to an already-running local daemon over UDS without opening a second
+    /// `TroveHost`, SQLite database, or shared daemon `media-cache`.
+    #[cfg_attr(feature = "native-file-bindings", uniffi::constructor)]
+    pub async fn connect_daemon(
+        platform_sock: String,
+        management_sock: Option<String>,
+        workspace_id: String,
+        file_grant_token: String,
+        media_cache_root: String,
+        location: LibraryLocation,
+    ) -> Result<Arc<Self>, LibraryError> {
+        daemon::connect_daemon(
+            platform_sock,
+            management_sock,
+            workspace_id,
+            file_grant_token,
+            media_cache_root,
+            location,
+        )
+        .await
+    }
+}
+
+impl TroveLibrary {
+    #[cfg_attr(not(unix), allow(dead_code))]
+    pub(crate) fn client(&self) -> &weft_core::client::Client {
+        self.inner.client()
+    }
+
+    pub(crate) fn workspace_id(&self) -> &str {
+        self.inner.workspace_id()
+    }
+
+    pub(crate) fn is_closed(&self) -> bool {
+        self.inner.is_closed()
+    }
+
+    pub(crate) fn core_library(&self) -> (trove_core::library::Library, Option<weft_core::client::Client>) {
+        self.inner.core_library()
+    }
+
+    pub(crate) fn has_management_sock(&self) -> bool {
+        self.inner.has_management_sock()
+    }
+
+    pub(crate) fn is_remote_media(&self) -> bool {
+        self.inner.is_remote_media()
     }
 }
 
@@ -188,12 +248,17 @@ impl TroveLibrary {
     }
 }
 
-fn valid_scope(value: &str) -> bool {
+pub(crate) fn valid_scope(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 128
         && value
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
+}
+
+#[cfg(unix)]
+pub(crate) fn valid_scope_pub(value: &str) -> bool {
+    valid_scope(value)
 }
 
 #[cfg(unix)]

@@ -19,16 +19,20 @@ crate-type = ["lib", "cdylib", "staticlib"]
 
 [dependencies]
 trove-core = { path = "../trove-core" }
+trove-ui = { path = "../trove-ui" }
 weft-core.workspace = true
 weft-host-logging.workspace = true
 weft-media.workspace = true
 weft-archive.workspace = true
 rust-runtime.workspace = true
 rust-state.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
 uniffi.workspace = true
 futures.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["macros"] }
+web-time = "1"
 png = { version = "=0.18.1", optional = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
@@ -70,8 +74,6 @@ tower = { version = "0.5", features = ["util"] }
 [target.'cfg(unix)'.dev-dependencies]
 nix = { version = "0.31", default-features = false, features = ["fs"] }
 png = "=0.18.1"
-serde = { version = "1", features = ["derive"] }
-serde_json.workspace = true
 sha2 = "=0.10.9"
 tokio = { workspace = true, features = ["signal"] }
 url = "2"

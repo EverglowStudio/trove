@@ -60,6 +60,18 @@ pub struct LibraryMediaInfo {
     pub representation: crate::Representation,
 }
 
+/// Arbitrary fixed-version media target opened directly from Search, Works, Similar,
+/// or Batch Results without requiring presence on the legacy current directory page.
+#[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
+pub struct LibraryMediaOpenTarget {
+    pub item_id: String,
+    pub entry_id: String,
+    pub display_name: String,
+    pub expected_hash: String,
+    pub expected_size: u64,
+    pub media_type: String,
+}
+
 /// Completion facts, including cleanup errors, retained for every close observer.
 #[derive(Clone, Debug, PartialEq, Eq, uniffi::Record)]
 pub struct LibraryCloseReport {

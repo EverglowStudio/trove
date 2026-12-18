@@ -9,6 +9,7 @@ pub mod reader;
 pub mod resources;
 pub mod source;
 pub mod types;
+pub mod ui;
 
 pub use comics::*;
 pub use file_thumbnails::*;
@@ -18,6 +19,7 @@ pub use reader::*;
 pub use resources::*;
 pub use source::{MediaByteSource, MediaReadCancellation};
 pub use types::*;
+pub use ui::*;
 
 use futures::StreamExt;
 use rust_runtime::BoxStream;

@@ -147,6 +147,12 @@ pub(super) async fn prepare(
                 .open_fixed(client, get, file, entry, representation)
                 .await
         }
+        #[cfg(unix)]
+        Backing::Daemon(daemon) => {
+            daemon
+                .open_fixed(client, file, entry, representation)
+                .await
+        }
         Backing::Web(web) => web.open_fixed(client, file, entry, representation).await,
     }?;
     Ok(reservation.register(media, revision, None))
