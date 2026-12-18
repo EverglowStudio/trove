@@ -66,6 +66,10 @@ impl TrashScope {
         Self::new(workspace, "library-owner")
     }
 
+    pub fn workspace_id(&self) -> &str {
+        &self.workspace
+    }
+
     pub(crate) fn require(&self, workspace: &str) -> Result<()> {
         if self.workspace != workspace {
             return Err(Error::NotFound);

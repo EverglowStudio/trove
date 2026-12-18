@@ -40,6 +40,8 @@ pub mod maintenance;
 #[cfg(unix)]
 pub mod placement;
 #[cfg(unix)]
+pub mod progress_meter;
+#[cfg(unix)]
 pub mod query;
 #[cfg(unix)]
 pub mod recently_deleted;
@@ -72,6 +74,8 @@ pub use recently_deleted::{
     UnmappedDeletionEntry, WorkMemberPromotionResult, WorkPromotionCrashPoint,
     WorkPromotionOutcome, WorkPromotionRequest,
 };
+#[cfg(unix)]
+pub use runtime::operations::results::{classify_result_outcome, summarize_job_results};
 #[cfg(unix)]
 pub use runtime::scheduler::publications::{
     LOCAL_OBSERVATION_SCHEMA_VERSION, LocalObservation, LocalPublicMetadataInput,

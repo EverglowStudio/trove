@@ -5,8 +5,8 @@ use crate::store::subscriptions::{
 use serde::de::DeserializeOwned;
 use std::collections::{BTreeMap, BTreeSet};
 use trove_core::library::catalog::{
-    SubscriptionConfig, SubscriptionDraft, SubscriptionItem, subscription_cas_revision,
-    subscription_revision_counter,
+    SubscriptionConfig, SubscriptionDraft, SubscriptionItem, SubscriptionRoute,
+    subscription_cas_revision, subscription_revision_counter,
 };
 use weft_route::RouteStore;
 
@@ -113,7 +113,161 @@ fn evaluate_provider_route(
     }
 }
 
+fn resolve_effective_route(
+    local_node_id: &str,
+    item: &SubscriptionItem,
+    provider_routes: &BTreeMap<String, Option<RouteChoice>>,
+    catalog: &weft_route::RouteCatalog,
+    runtime_status: Option<&weft_route::RouteStatus>,
+) -> EffectiveRouteResolution {
+    let draft = &item.subscription;
+    let config = &draft.config;
+
+    if config.route_policy == SubscriptionRoute::Local {
+        return EffectiveRouteResolution {
+            source: EffectiveRouteSource::SubscriptionConfig.into(),
+            choice: Some(RouteChoice {
+                selection: Some(route_choice::Selection::Local(true)),
+                ..Default::default()
+            })
+            .into(),
+            ready: true,
+            unavailable_reason: None,
+            ..Default::default()
+        };
+    }
+
+    if config.execution_node_id != local_node_id {
+        let choice = route_choice_from_policy(&config.route_policy);
+        let (source, reason) = match &choice {
+            Some(_) => (
+                EffectiveRouteSource::SubscriptionConfig,
+                Some("remote_execution_node".to_owned()),
+            ),
+            None => (
+                EffectiveRouteSource::Unconfigured,
+                Some("route_unconfigured".to_owned()),
+            ),
+        };
+        return EffectiveRouteResolution {
+            source: source.into(),
+            choice: choice.into(),
+            ready: false,
+            unavailable_reason: reason,
+            ..Default::default()
+        };
+    }
+
+    // Precedence matches ManagementStore::subscription_route_in:
+    // 1) provider route override (non-inherit), 2) subscription route choice, 3) explicit unconfigured.
+    if let Some(override_choice) = provider_routes
+        .get(&draft.source_provider)
+        .and_then(|v| v.as_ref())
+    {
+        let (_, ready, unavailable_reason) = evaluate_provider_route(
+            &draft.source_provider,
+            Some(override_choice),
+            catalog,
+            runtime_status,
+        );
+        return EffectiveRouteResolution {
+            source: EffectiveRouteSource::ProviderOverride.into(),
+            choice: Some(override_choice.clone()).into(),
+            ready,
+            unavailable_reason,
+            ..Default::default()
+        };
+    }
+
+    let Some(choice) = route_choice_from_policy(&config.route_policy) else {
+        return EffectiveRouteResolution {
+            source: EffectiveRouteSource::Unconfigured.into(),
+            choice: None.into(),
+            ready: false,
+            unavailable_reason: Some("route_unconfigured".into()),
+            ..Default::default()
+        };
+    };
+
+    let (_, ready, unavailable_reason) = evaluate_provider_route(
+        &draft.source_provider,
+        Some(&choice),
+        catalog,
+        runtime_status,
+    );
+    EffectiveRouteResolution {
+        source: EffectiveRouteSource::SubscriptionConfig.into(),
+        choice: Some(choice).into(),
+        ready,
+        unavailable_reason,
+        ..Default::default()
+    }
+}
+
+fn route_choice_from_policy(policy: &SubscriptionRoute) -> Option<RouteChoice> {
+    let selection = match policy {
+        SubscriptionRoute::Inherit => return None,
+        SubscriptionRoute::Local => route_choice::Selection::Local(true),
+        SubscriptionRoute::Direct => route_choice::Selection::Direct(true),
+        SubscriptionRoute::Node(id) => route_choice::Selection::Node(id.clone()),
+        SubscriptionRoute::Pool(id) => route_choice::Selection::Pool(id.clone()),
+    };
+    Some(RouteChoice {
+        selection: Some(selection),
+        ..Default::default()
+    })
+}
+
+async fn probe_plugin_paid_sync(handle: PluginHandle) -> bool {
+    let manifest = handle.manifest();
+    if !manifest.capabilities.iter().any(|cap| cap == "action") {
+        return false;
+    }
+    let Ok(attempt) = weft_plugin_host::Attempt::new(uuid::Uuid::now_v7().to_string(), 1) else {
+        return false;
+    };
+    let Ok(client) =
+        trove_integration_sdk::Client::attach(handle, &attempt, Duration::from_secs(5)).await
+    else {
+        return false;
+    };
+    matches!(
+        client
+            .descriptor()
+            .capability(trove_integration_protocol::Capability::AccountInventory),
+        Ok(trove_integration_protocol::CapabilitySpec::AccountInventory { collections, .. })
+            if collections
+                .iter()
+                .any(|c| c.mode == trove_integration_protocol::InventoryMode::Remote)
+    )
+}
+
 impl Management {
+    async fn load_route_resolution_context(
+        &self,
+        workspace: &str,
+        provider_filter: Option<&str>,
+    ) -> Result<(
+        BTreeMap<String, Option<RouteChoice>>,
+        weft_route::RouteCatalog,
+        Option<weft_route::RouteStatus>,
+    )> {
+        let catalog = self
+            .platform
+            .route_catalog()
+            .await
+            .map_err(weft_route::RouteError::from)?;
+        let runtime_status = self
+            .routes
+            .as_ref()
+            .map(|runtime| runtime.status().borrow().clone());
+        let (_, provider_routes) = self
+            .store
+            .scheduling_accounts_and_routes(Some(workspace), provider_filter)
+            .await?;
+        Ok((provider_routes, catalog.active, runtime_status))
+    }
+
     pub fn wake_subscription_scheduler(&self) {
         self.store.schedule_changed.notify_one();
     }
@@ -127,6 +281,32 @@ impl Management {
             .map(|plugin| plugin.metadata.clone())
     }
 
+    async fn enrich_subscription_entry(
+        &self,
+        workspace: &str,
+        item: SubscriptionItem,
+        runtime: SubscriptionRuntimeState,
+    ) -> Result<SubscriptionEntry> {
+        let (provider_routes, catalog, runtime_status) = self
+            .load_route_resolution_context(workspace, Some(&item.subscription.source_provider))
+            .await?;
+        let effective = resolve_effective_route(
+            &self.store.node_id,
+            &item,
+            &provider_routes,
+            &catalog,
+            runtime_status.as_ref(),
+        );
+        let mut built = entry(workspace, item, Some(runtime))?;
+        built.effective_route = Some(effective).into();
+        let mut slice = [built];
+        self.store.populate_active_run_routes(&mut slice).await?;
+        self.store
+            .populate_subscription_summaries(workspace, &mut slice)
+            .await?;
+        Ok(slice.into_iter().next().expect("single entry"))
+    }
+
     async fn subscription_entry(
         &self,
         workspace: &str,
@@ -136,7 +316,8 @@ impl Management {
             .store
             .observe_subscription(workspace, &item, self.store.now_ms())
             .await?;
-        entry(workspace, item, Some(runtime_wire(&state)?))
+        self.enrich_subscription_entry(workspace, item, runtime_wire(&state)?)
+            .await
     }
 
     async fn subscription_receipt(
@@ -154,7 +335,24 @@ impl Management {
             .store
             .observe_subscription(&workspace, &current, self.store.now_ms())
             .await?;
-        entry(&workspace, receipt, Some(runtime_wire(&state)?))
+        let (provider_routes, catalog, runtime_status) = self
+            .load_route_resolution_context(&workspace, Some(&current.subscription.source_provider))
+            .await?;
+        let effective = resolve_effective_route(
+            &self.store.node_id,
+            &current,
+            &provider_routes,
+            &catalog,
+            runtime_status.as_ref(),
+        );
+        let mut built = entry(&workspace, receipt, Some(runtime_wire(&state)?))?;
+        built.effective_route = Some(effective).into();
+        let mut slice = [built];
+        self.store.populate_active_run_routes(&mut slice).await?;
+        self.store
+            .populate_subscription_summaries(&workspace, &mut slice)
+            .await?;
+        Ok(slice.into_iter().next().expect("single entry"))
     }
 
     pub async fn ensure_subscription(
@@ -665,16 +863,99 @@ impl Management {
         r: ListSubscriptionsRequest,
     ) -> Result<SubscriptionEntries> {
         let limit = page_limit(r.limit)?;
+        let provider_filter = match r.provider.as_deref() {
+            None | Some("") => None,
+            Some(provider) => {
+                store::text(provider, 128)?;
+                Some(provider)
+            }
+        };
         let library = self.store.library(&r.workspace_id)?;
         let _gate = self.store.subscription_gate.lock().await;
-        let page = library
-            .catalog()
-            .subscription_page(r.after, limit)
-            .await
-            .map_err(catalog_error)?;
-        let mut entries = Vec::with_capacity(page.entries.len());
-        for item in page.entries {
-            entries.push(self.subscription_entry(&r.workspace_id, item).await?);
+        let (items, next) = if let Some(provider) = provider_filter {
+            if !r.after.is_empty() {
+                store::uuid(&r.after)?;
+            }
+            // Independent per-provider pagination in canonical item_id ascending order.
+            // Keeps strictly bounded O(limit) memory while scanning Catalog pages.
+            let target_len = limit as usize + 1;
+            let mut window: BTreeMap<String, SubscriptionItem> = BTreeMap::new();
+            let mut scan_after = String::new();
+            loop {
+                let page = library
+                    .catalog()
+                    .subscription_page(scan_after, store::MAX_PAGE)
+                    .await
+                    .map_err(catalog_error)?;
+                for item in page.entries {
+                    if item.subscription.source_provider != provider {
+                        continue;
+                    }
+                    if item.item_id.as_str() <= r.after.as_str() {
+                        continue;
+                    }
+                    if window.len() < target_len {
+                        window.insert(item.item_id.clone(), item);
+                    } else if let Some(last_key) = window.keys().next_back().cloned()
+                        && item.item_id < last_key
+                    {
+                        window.remove(&last_key);
+                        window.insert(item.item_id.clone(), item);
+                    }
+                }
+                if !page.has_more {
+                    break;
+                }
+                scan_after = page.through;
+            }
+            let has_more = window.len() > limit as usize;
+            let items: Vec<SubscriptionItem> = window.into_values().take(limit as usize).collect();
+            let next = if has_more {
+                items
+                    .last()
+                    .map(|item| item.item_id.clone())
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            (items, next)
+        } else {
+            let page = library
+                .catalog()
+                .subscription_page(r.after, limit)
+                .await
+                .map_err(catalog_error)?;
+            let next = if page.has_more {
+                page.through
+            } else {
+                String::new()
+            };
+            (page.entries, next)
+        };
+
+        let (provider_routes, catalog, runtime_status) = self
+            .load_route_resolution_context(&r.workspace_id, provider_filter)
+            .await?;
+        let now = self.store.now_ms();
+        let mut entries = Vec::with_capacity(items.len());
+        for item in items {
+            let state = self
+                .store
+                .observe_subscription(&r.workspace_id, &item, now)
+                .await?;
+            let effective = resolve_effective_route(
+                &self.store.node_id,
+                &item,
+                &provider_routes,
+                &catalog,
+                runtime_status.as_ref(),
+            );
+            let mut built = entry(&r.workspace_id, item, Some(runtime_wire(&state)?))?;
+            built.effective_route = Some(effective).into();
+            entries.push(built);
+        }
+        if !entries.is_empty() {
+            self.store.populate_active_run_routes(&mut entries).await?;
         }
         if r.include_summary && !entries.is_empty() {
             self.store
@@ -683,11 +964,230 @@ impl Management {
         }
         Ok(SubscriptionEntries {
             entries,
-            next: if page.has_more {
-                page.through
-            } else {
-                String::new()
-            },
+            next,
+            ..Default::default()
+        })
+    }
+
+    /// Return the union of currently installed/available provider plugins and
+    /// providers referenced by existing subscriptions in `(node, workspace)`.
+    pub async fn list_subscription_provider_groups(
+        &self,
+        r: ListSubscriptionProviderGroupsRequest,
+    ) -> Result<SubscriptionProviderGroups> {
+        store::known_fields(&r)?;
+        store::text(&r.workspace_id, 256)?;
+        let library = self.store.library(&r.workspace_id)?;
+
+        // Count subscriptions per provider from Catalog (the authoritative workspace source).
+        let mut subscription_counts: BTreeMap<String, u64> = BTreeMap::new();
+        {
+            let _gate = self.store.subscription_gate.lock().await;
+            let mut scan_after = String::new();
+            loop {
+                let page = match library
+                    .catalog()
+                    .subscription_page(scan_after, store::MAX_PAGE)
+                    .await
+                {
+                    Ok(page) => page,
+                    Err(err) if err.code == connectrpc::ErrorCode::NotFound => break,
+                    Err(err) => return Err(catalog_error(err)),
+                };
+                for item in page.entries {
+                    *subscription_counts
+                        .entry(item.subscription.source_provider)
+                        .or_insert(0) += 1;
+                }
+                if !page.has_more {
+                    break;
+                }
+                scan_after = page.through;
+            }
+        }
+
+        let scheduled_workspace_id = self.scheduled_workspace();
+        let workspace_scheduled = scheduled_workspace_id.as_deref() == Some(r.workspace_id.as_str());
+        let catalog = self
+            .platform
+            .route_catalog()
+            .await
+            .map_err(weft_route::RouteError::from)?;
+        let runtime_status = self
+            .routes
+            .as_ref()
+            .map(|runtime| runtime.status().borrow().clone());
+
+        struct PluginInfo {
+            handle: PluginHandle,
+            artifact: String,
+            manifest_metadata: Vec<u8>,
+            label: String,
+            healthy: bool,
+            quarantined: bool,
+        }
+        let plugins_snapshot: BTreeMap<String, PluginInfo> = {
+            let plugins = self.plugins.lock().await;
+            plugins
+                .current
+                .iter()
+                .map(|(id, registered)| {
+                    let manifest = registered.handle.manifest();
+                    let label = registered
+                        .metadata
+                        .view
+                        .as_ref()
+                        .map(|view| view.effective_label().to_owned())
+                        .unwrap_or_else(|| id.clone());
+                    let quarantined = registered.quarantine_failure.is_some();
+                    let healthy = !quarantined
+                        && !registered.detached_from_host
+                        && registered.handle.failure().is_none();
+                    (
+                        id.clone(),
+                        PluginInfo {
+                            handle: registered.handle.clone(),
+                            artifact: manifest.artifact.clone(),
+                            manifest_metadata: manifest.metadata.clone(),
+                            label,
+                            healthy,
+                            quarantined,
+                        },
+                    )
+                })
+                .collect()
+        };
+
+        let (all_accounts, provider_routes) = self
+            .store
+            .scheduling_accounts_and_routes(Some(&r.workspace_id), None)
+            .await?;
+        let mut accounts_by_provider: BTreeMap<String, Vec<SchedulingAccountStatus>> =
+            BTreeMap::new();
+        for account in all_accounts {
+            accounts_by_provider
+                .entry(account.provider.clone())
+                .or_default()
+                .push(account);
+        }
+
+        // Union of currently installed plugins and providers referenced by existing subscriptions.
+        let mut provider_ids = BTreeSet::new();
+        provider_ids.extend(plugins_snapshot.keys().cloned());
+        provider_ids.extend(subscription_counts.keys().cloned());
+
+        let mut groups = Vec::with_capacity(provider_ids.len());
+        for provider_id in provider_ids {
+            let subscription_count = subscription_counts.get(&provider_id).copied().unwrap_or(0);
+            let configured = provider_routes
+                .get(&provider_id)
+                .and_then(|value| value.as_ref());
+            let (provider_route_configured, route_ready, route_unavailable_reason) =
+                evaluate_provider_route(
+                    &provider_id,
+                    configured,
+                    &catalog.active,
+                    runtime_status.as_ref(),
+                );
+            let accounts = accounts_by_provider
+                .remove(&provider_id)
+                .unwrap_or_default();
+            let ready_account_count = accounts
+                .iter()
+                .filter(|account| account.enabled && account.credential_ready)
+                .count() as u32;
+            let authorized = provider_id == "weft.local-import" || ready_account_count > 0;
+
+            let (
+                plugin_registered,
+                plugin_available,
+                artifact,
+                manifest_metadata,
+                label,
+                supports_paid_sync,
+                unavailable_reason,
+            ) = match plugins_snapshot.get(&provider_id) {
+                Some(info) => {
+                    let paid_sync = if info.healthy {
+                        probe_plugin_paid_sync(info.handle.clone()).await
+                    } else {
+                        false
+                    };
+                    let reason = if info.quarantined {
+                        Some("plugin_quarantined".to_owned())
+                    } else if !info.healthy {
+                        Some("plugin_unavailable".to_owned())
+                    } else if !authorized {
+                        Some(
+                            if accounts.is_empty() {
+                                "account_missing"
+                            } else {
+                                "credentials_not_ready"
+                            }
+                            .to_owned(),
+                        )
+                    } else {
+                        None
+                    };
+                    (
+                        true,
+                        info.healthy,
+                        info.artifact.clone(),
+                        info.manifest_metadata.clone(),
+                        info.label.clone(),
+                        paid_sync,
+                        reason,
+                    )
+                }
+                None => (
+                    false,
+                    false,
+                    String::new(),
+                    Vec::new(),
+                    provider_id.clone(),
+                    false,
+                    Some("plugin_not_registered".to_owned()),
+                ),
+            };
+
+            let can_schedule = workspace_scheduled
+                && plugin_registered
+                && plugin_available
+                && route_ready
+                && (provider_id == "weft.local-import" || ready_account_count > 0);
+            let capabilities = ProviderSchedulingCapability {
+                provider_id: provider_id.clone(),
+                plugin_registered,
+                artifact,
+                manifest_metadata,
+                provider_route_configured,
+                route_ready,
+                route_unavailable_reason: route_unavailable_reason.clone(),
+                accounts,
+                ready_account_count,
+                can_schedule,
+                ..Default::default()
+            };
+            groups.push(SubscriptionProviderGroup {
+                provider: provider_id,
+                label,
+                plugin_available,
+                authorized,
+                unavailable_reason,
+                subscription_count,
+                supports_paid_sync,
+                provider_route_override: configured.cloned().into(),
+                capabilities: Some(capabilities).into(),
+                route_ready,
+                route_unavailable_reason,
+                ..Default::default()
+            });
+        }
+
+        Ok(SubscriptionProviderGroups {
+            node_id: self.store.node_id.clone(),
+            workspace_id: r.workspace_id,
+            groups,
             ..Default::default()
         })
     }
@@ -862,13 +1362,9 @@ impl Management {
             .await?;
         self.store.put_backfill(&key, r, now).await?;
         self.wake_subscription_scheduler();
-        entry(
-            &key.workspace_id,
-            item,
-            Some(runtime_wire(
-                &state_in(&self.store.connection, &key).await?,
-            )?),
-        )
+        let state = state_in(&self.store.connection, &key).await?;
+        self.enrich_subscription_entry(&key.workspace_id, item, runtime_wire(&state)?)
+            .await
     }
 
     pub async fn seed_subscription_runtime(
@@ -899,13 +1395,9 @@ impl Management {
         self.store
             .seed_subscription(&key, &item.subscription.config.filters, r)
             .await?;
-        entry(
-            &key.workspace_id,
-            item,
-            Some(runtime_wire(
-                &state_in(&self.store.connection, &key).await?,
-            )?),
-        )
+        let state = state_in(&self.store.connection, &key).await?;
+        self.enrich_subscription_entry(&key.workspace_id, item, runtime_wire(&state)?)
+            .await
     }
 
     pub async fn list_subscription_runs(

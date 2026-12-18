@@ -374,7 +374,7 @@ impl ManagementStore {
             .await?)
     }
 
-    /// Page matching product file intents filtered server-side by job state and/or provider_id.
+    /// Page matching product file intents filtered server-side by job state, provider_id, and/or workspace_id.
     /// Returns `(ids, has_more)` using a `limit + 1` probe so continuation cursors never stall.
     pub(crate) async fn filtered_binding_ids(
         &self,
@@ -382,6 +382,7 @@ impl ManagementStore {
         limit: u32,
         state: Option<&str>,
         provider_id: Option<&str>,
+        workspace_id: Option<&str>,
     ) -> Result<(Vec<String>, bool)> {
         use sea_orm::sea_query::{Cond, JoinType, Order, Query};
         if !after.is_empty() {
@@ -410,6 +411,11 @@ impl ManagementStore {
         }
         if let Some(provider) = provider_id {
             query.and_where(Expr::col(("j", "plugin_id")).eq(provider));
+        }
+        if let Some(workspace) = workspace_id {
+            query
+                .and_where(Expr::col(("j", "app_id")).eq("trove"))
+                .and_where(Expr::col(("j", "workspace_id")).eq(workspace));
         }
         let mut ids = self
             .connection

@@ -280,6 +280,39 @@ impl ManagementStore {
         finish(tx, result).await
     }
 
+    pub(crate) async fn staged_inventory_observations(
+        &self,
+        id: Uuid,
+    ) -> Result<(String, BatchReceipt, Vec<p::InventoryObservation>)> {
+        let row = batch::Entity::find_by_id(id.to_string())
+            .one(&self.connection)
+            .await?
+            .ok_or(Error::NotFound)?;
+        let receipt = batch_receipt(&row)?;
+        let (_, staged) = read_staged(&self.connection, &receipt).await?;
+        Ok((row.provider_id, receipt, staged.into_values().collect()))
+    }
+
+    pub(crate) async fn read_inventory_rule_opt(
+        &self,
+        account_id: Uuid,
+        collection: &str,
+    ) -> Result<Option<RuleReceipt>> {
+        collection_id(collection)?;
+        super::publication::read_rule(&self.connection, account_id, collection).await
+    }
+
+    pub(crate) async fn read_inventory_rule_revision(
+        &self,
+        account_id: Uuid,
+        collection: &str,
+    ) -> Result<u64> {
+        Ok(self
+            .read_inventory_rule_opt(account_id, collection)
+            .await?
+            .map_or(0, |rule| rule.revision))
+    }
+
     pub(crate) async fn inventory_batch(&self, id: Uuid) -> Result<BatchReceipt> {
         self.inventory_batch_binding(id, None)
             .await?
@@ -782,7 +815,7 @@ async fn save_batch(
 type Inventory = BTreeMap<String, p::InventoryObservation>;
 
 async fn read_staged(
-    tx: &DatabaseTransaction,
+    tx: &impl ConnectionTrait,
     receipt: &BatchReceipt,
 ) -> Result<(std::collections::BTreeSet<String>, Inventory)> {
     let rows = staged::Entity::find()

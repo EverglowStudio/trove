@@ -33,6 +33,9 @@ fn main() {
         "RemoveTagParentRequest",
         "ListTagTaxonomyConflictsRequest",
         "SimilarMediaInput",
+        "ListSubscriptionProviderGroupsRequest",
+        "PaidSubscriptionPreviewRequest",
+        "ApplyPaidSubscriptionSyncRequest",
     ] {
         types.message_attributes.push((
             format!(".trove.management.v1.{message}"),

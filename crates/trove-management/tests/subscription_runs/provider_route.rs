@@ -102,13 +102,29 @@ async fn provider_route_from_cli_applies_to_new_occurrences_after_restart() {
     let request = mutation(&policy, 0, json!({"direct": true}));
     assert_eq!(put_policy(&h, &request).await["record"]["revision"], "1");
     assert_eq!(put_policy(&h, &request).await["duplicate"], true);
+    let after_policy = client
+        .get_subscription(old.clone())
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(after_policy.key, old_entry.key);
+    assert_eq!(after_policy.draft_json, old_entry.draft_json);
+    assert_eq!(after_policy.runtime, old_entry.runtime);
+    assert_eq!(after_policy.revision, old_entry.revision);
     assert_eq!(
-        client
-            .get_subscription(old.clone())
-            .await
-            .unwrap()
-            .into_owned(),
-        old_entry
+        after_policy
+            .effective_route
+            .as_option()
+            .and_then(|r| r.source.as_known()),
+        Some(EffectiveRouteSource::ProviderOverride)
+    );
+    assert_eq!(
+        after_policy
+            .effective_route
+            .as_option()
+            .and_then(|r| r.choice.as_option())
+            .and_then(|c| c.selection.as_ref()),
+        Some(&route_choice::Selection::Direct(true))
     );
     let outside = h
         .cli(

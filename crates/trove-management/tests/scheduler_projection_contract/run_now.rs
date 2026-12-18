@@ -109,6 +109,12 @@ async fn run_now_cli_admits_one_ordinary_check_and_replays_after_restart() {
     assert_eq!(one.command_id, command);
     let mut expected = before;
     expected.runtime.as_option_mut().unwrap().active_command_id = Some(one.run_command_id.clone());
+    expected.active_run_command_id = Some(one.run_command_id.clone());
+    expected.active_route_choice = Some(trove_management::api::RouteChoice {
+        selection: Some(trove_management::api::route_choice::Selection::Direct(true)),
+        ..Default::default()
+    })
+    .into();
     assert_eq!(
         h.management.get_subscription(key.clone()).await.unwrap(),
         expected

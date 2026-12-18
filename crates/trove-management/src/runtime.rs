@@ -11,6 +11,7 @@ pub(crate) mod enrichment;
 pub(crate) mod execution;
 mod external;
 pub(crate) mod operations;
+mod paid_sync;
 mod plugin_usage;
 mod plugins;
 mod processing;
@@ -995,9 +996,28 @@ impl Management {
         response.await.map_err(|_| Error::Closed)?
     }
 
+    pub(crate) async fn binding_in_workspace(
+        &self,
+        command_id: &str,
+        workspace_id: Option<&str>,
+    ) -> Result<Binding> {
+        let binding = self.store.binding(command_id).await?;
+        if let Some(expected) = workspace_id.filter(|w| !w.is_empty()) {
+            store::text(expected, 256)?;
+            if binding.request.space.workspace_id != expected {
+                return Err(Error::NotFound);
+            }
+        }
+        Ok(binding)
+    }
+
     pub async fn pause(&self, id: &str) -> Result<Job> {
+        self.pause_in_workspace(id, None).await
+    }
+
+    pub async fn pause_in_workspace(&self, id: &str, workspace_id: Option<&str>) -> Result<Job> {
         let _work = self.continue_work()?;
-        let binding = self.store.binding(id).await?;
+        let binding = self.binding_in_workspace(id, workspace_id).await?;
         let _ = self.ingest.pause_by_user(&binding.request.key).await?;
         // Wake any active execution still waiting on scratch admission or pre-claim
         // backoff and let it finish cleanly as `Paused` so WaitJob unblocks and
@@ -1026,13 +1046,42 @@ impl Management {
     }
 
     pub async fn job(&self, command_id: &str) -> Result<Job> {
-        let binding = self.store.binding(command_id).await?;
+        self.job_in_workspace(command_id, None).await
+    }
+
+    pub async fn job_in_workspace(
+        &self,
+        command_id: &str,
+        workspace_id: Option<&str>,
+    ) -> Result<Job> {
+        let binding = self.binding_in_workspace(command_id, workspace_id).await?;
         let (snapshot, transfer) = self
             .ingest
             .jobs()
             .query_with_transfer(&binding.request.key)
             .await?;
         self.job_receipt(&binding, &snapshot, Some(&transfer)).await
+    }
+
+    pub async fn progress_in_workspace(
+        &self,
+        command_id: &str,
+        workspace_id: Option<&str>,
+    ) -> Result<JobProgress> {
+        match workspace_id.filter(|w| !w.is_empty()) {
+            Some(workspace) => {
+                store::text(workspace, 256)?;
+                let space = weft_storage::items::ItemSpaceKey {
+                    app_id: "trove".into(),
+                    workspace_id: workspace.to_owned(),
+                };
+                Ok(self
+                    .watch_workspace_progress(command_id, &space)
+                    .await?
+                    .latest())
+            }
+            None => self.progress(command_id).await,
+        }
     }
 
     async fn job_receipt(
@@ -1090,29 +1139,48 @@ impl Management {
                 Some(provider)
             }
         };
-        let (ids, next) = if state_filter.is_some() || provider_filter.is_some() {
-            let (ids, has_more) = self
-                .store
-                .filtered_binding_ids(&page.after, page.limit, state_filter, provider_filter)
-                .await?;
-            let next = if has_more {
-                ids.last().cloned().unwrap_or_default()
-            } else {
-                String::new()
-            };
-            (ids, next)
-        } else {
-            let ids = self.store.binding_ids(&page.after, page.limit).await?;
-            let next = if ids.len() == page.limit as usize {
-                ids.last().cloned().unwrap_or_default()
-            } else {
-                String::new()
-            };
-            (ids, next)
+        let workspace_filter = match page.workspace_id.as_deref() {
+            None | Some("") => None,
+            Some(workspace) => {
+                store::text(workspace, 256)?;
+                Some(workspace)
+            }
         };
+        let (ids, next) =
+            if state_filter.is_some() || provider_filter.is_some() || workspace_filter.is_some() {
+                let (ids, has_more) = self
+                    .store
+                    .filtered_binding_ids(
+                        &page.after,
+                        page.limit,
+                        state_filter,
+                        provider_filter,
+                        workspace_filter,
+                    )
+                    .await?;
+                let next = if has_more {
+                    ids.last().cloned().unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                (ids, next)
+            } else {
+                let ids = self.store.binding_ids(&page.after, page.limit).await?;
+                let next = if ids.len() == page.limit as usize {
+                    ids.last().cloned().unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                (ids, next)
+            };
         let mut jobs = Vec::with_capacity(ids.len());
         for id in ids {
             let binding = self.store.binding(&id).await?;
+            if let Some(expected_workspace) = workspace_filter
+                && binding.request.space.workspace_id != expected_workspace
+            {
+                continue;
+            }
             let (record, transfer) = match self
                 .ingest
                 .jobs()
@@ -1149,7 +1217,9 @@ impl Management {
         &self,
         request: ListJobTargetsRequest,
     ) -> Result<ListJobTargetsResponse> {
-        let binding = self.store.binding(&request.command_id).await?;
+        let binding = self
+            .binding_in_workspace(&request.command_id, request.workspace_id.as_deref())
+            .await?;
         validate_target_cursor(&request.after_target_key)?;
         let limit = match request.limit {
             0 => 50,
@@ -1160,7 +1230,7 @@ impl Management {
             .filter
             .as_known()
             .ok_or(Error::Invalid("invalid job target filter"))?;
-        let (targets, next_target_key) = self
+        let (mut targets, next_target_key) = self
             .store
             .job_targets(
                 &binding.request.key,
@@ -1170,6 +1240,51 @@ impl Management {
                 self.store.has_catalog(),
             )
             .await?;
+        let live_meter = self
+            .admission
+            .lock()
+            .expect("management admission")
+            .executions
+            .get(&request.command_id)
+            .map(Execution::meter_snapshot);
+        let durable_attempt = self
+            .ingest
+            .jobs()
+            .query(&binding.request.key)
+            .await
+            .ok()
+            .and_then(|record| match record {
+                JobRecord::Full(snapshot) => Some(u32::try_from(snapshot.attempt).unwrap_or(u32::MAX)),
+                _ => None,
+            })
+            .unwrap_or(1);
+        for target in &mut targets {
+            if let Some(meter) = live_meter
+                .as_ref()
+                .and_then(|snap| snap.targets.get(&target.target_key))
+            {
+                progress::apply_target_meter_to_job_target(target, meter);
+            } else {
+                target.attempt = durable_attempt;
+                target.generation = live_meter.as_ref().map_or(1, |snap| snap.generation);
+                target.completed = target.high_water_bytes;
+                target.unit = TaskUnit::Bytes.into();
+                target.total_kind = TaskTotalKind::Unknown.into();
+                if target.failure.is_set() {
+                    target.phase = TaskPhase::Failed.into();
+                    target.waiting_reason = ProgressWaitingReason::None.into();
+                } else if target.projected || (target.sealed && !self.store.has_catalog()) {
+                    target.phase = TaskPhase::Done.into();
+                    target.waiting_reason = ProgressWaitingReason::None.into();
+                } else if target.sealed {
+                    target.phase = TaskPhase::Publish.into();
+                    target.waiting_reason = ProgressWaitingReason::None.into();
+                } else {
+                    target.phase = TaskPhase::Queued.into();
+                    target.waiting_reason = ProgressWaitingReason::Queued.into();
+                }
+            }
+        }
         Ok(ListJobTargetsResponse {
             targets,
             next_target_key,
@@ -1179,7 +1294,9 @@ impl Management {
     /// The mapping is the weft-ingest transaction's durable result, not a second catalog
     /// populated after a successful-looking provider response.
     pub async fn mappings(&self, page: MappingPage) -> Result<Mappings> {
-        let binding = self.store.binding(&page.command_id).await?;
+        let binding = self
+            .binding_in_workspace(&page.command_id, page.workspace_id.as_deref())
+            .await?;
         validate_target_cursor(&page.after)?;
         let targets = self
             .ingest
@@ -1265,6 +1382,19 @@ impl Management {
             .await
     }
     pub async fn wait(&self, command_id: &str) -> std::result::Result<Job, Failure> {
+        self.wait_in_workspace(command_id, None).await
+    }
+
+    pub async fn wait_in_workspace(
+        &self,
+        command_id: &str,
+        workspace_id: Option<&str>,
+    ) -> std::result::Result<Job, Failure> {
+        if workspace_id.is_some_and(|w| !w.is_empty()) {
+            self.binding_in_workspace(command_id, workspace_id)
+                .await
+                .map_err(|e| Failure::record(e, "wait_job"))?;
+        }
         let mut admitted = self.admitted.subscribe();
         loop {
             let execution = self
@@ -1278,7 +1408,7 @@ impl Management {
                 return execution.wait().await;
             }
             let job = self
-                .job(command_id)
+                .job_in_workspace(command_id, workspace_id)
                 .await
                 .map_err(|e| Failure::record(e, "get_job"))?;
             // Recovery selectors do not schedule another attempt after a failure.
@@ -1289,8 +1419,7 @@ impl Management {
                 return Ok(job);
             }
             let binding = self
-                .store
-                .binding(command_id)
+                .binding_in_workspace(command_id, workspace_id)
                 .await
                 .map_err(|e| Failure::record(e, "get_job"))?;
             if binding.recovery_start.is_none()
@@ -1313,6 +1442,19 @@ impl Management {
         }
     }
     pub async fn cancel(&self, command_id: &str) -> std::result::Result<Job, Failure> {
+        self.cancel_in_workspace(command_id, None).await
+    }
+
+    pub async fn cancel_in_workspace(
+        &self,
+        command_id: &str,
+        workspace_id: Option<&str>,
+    ) -> std::result::Result<Job, Failure> {
+        if workspace_id.is_some_and(|w| !w.is_empty()) {
+            self.binding_in_workspace(command_id, workspace_id)
+                .await
+                .map_err(|e| Failure::record(e, "cancel_job"))?;
+        }
         let execution = self
             .cancel_execution(command_id)
             .map_err(|e| Failure::record(e, "cancel_job"))?;
@@ -1499,6 +1641,7 @@ fn job_wire(
         command_id: record.key().command_id.clone(),
         source_id: binding.source_id.clone(),
         provider_id: binding.request.plugin_id.clone(),
+        workspace_id: binding.request.space.workspace_id.clone(),
         state: match record.state() {
             JobState::Pending => "pending",
             JobState::Running => "running",

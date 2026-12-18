@@ -228,11 +228,11 @@ impl Management {
         }
         if request.active
             && (!request.after_subscription.is_empty() || !request.after_account.is_empty())
-            || !request.active && request.workspace_id.is_some()
         {
             return Err(Error::Invalid("invalid status scope"));
         }
-        if let Some(workspace) = request.workspace_id.as_deref() {
+        let workspace = request.workspace_id.as_deref().filter(|w| !w.is_empty());
+        if let Some(workspace) = workspace {
             store::text(workspace, 256)?;
         }
         let catalog = self
@@ -266,13 +266,31 @@ impl Management {
             .filter(|run| run.done.completed().is_none())
             .cloned()
             .collect();
-        let live: BTreeMap<_, _> = executions
-            .into_iter()
-            .map(|run| {
-                let snapshot = run.progress().latest();
-                (snapshot.command_id.clone(), snapshot)
-            })
-            .collect();
+        let mut live = BTreeMap::new();
+        for run in executions {
+            let snapshot = run.progress().latest();
+            if let Some(expected_workspace) = workspace {
+                let matches_workspace = self
+                    .store
+                    .binding(&snapshot.command_id)
+                    .await
+                    .is_ok_and(|b| b.request.space.workspace_id == expected_workspace);
+                if !matches_workspace {
+                    continue;
+                }
+            }
+            live.insert(snapshot.command_id.clone(), snapshot);
+        }
+        let received_bytes_per_second = if workspace.is_some() && live.is_empty() {
+            0.0
+        } else {
+            file_io::snapshot()
+                .active
+                .iter()
+                .filter(|t| t.kind == TaskKind::Ingest && t.elapsed_us > 0)
+                .map(|t| t.count(Counter::ReceivedBytes) as f64 * 1_000_000.0 / t.elapsed_us as f64)
+                .sum()
+        };
         let workload = WorkloadDigest {
             active_jobs: live.len() as u64,
             source_download: SourceDownloadProgress::aggregate(
@@ -280,14 +298,9 @@ impl Management {
                     .filter_map(|p| p.source_download.as_option().cloned()),
             )
             .into(),
-            queued_jobs: self.store.queued_jobs().await?,
+            queued_jobs: self.store.queued_jobs(workspace).await?,
             registered_providers: self.plugins.lock().await.current.len() as u64,
-            received_bytes_per_second: file_io::snapshot()
-                .active
-                .iter()
-                .filter(|t| t.kind == TaskKind::Ingest && t.elapsed_us > 0)
-                .map(|t| t.count(Counter::ReceivedBytes) as f64 * 1_000_000.0 / t.elapsed_us as f64)
-                .sum(),
+            received_bytes_per_second,
             ..Default::default()
         };
         if request.active {
@@ -297,9 +310,7 @@ impl Management {
                 routes: Some(routes).into(),
                 storage: Some(storage).into(),
                 subscription_runtime_available: true,
-                ..self
-                    .active_digest(request.workspace_id.as_deref(), limit, live)
-                    .await?
+                ..self.active_digest(workspace, limit, live).await?
             });
         }
         storage.database_bytes = self.store.database_bytes().await?;
@@ -310,7 +321,7 @@ impl Management {
             .await?;
         let (subscriptions, next_subscription) = self
             .store
-            .subscription_digests(&request.after_subscription, limit)
+            .subscription_digests_scoped(workspace, &request.after_subscription, limit)
             .await?;
         let subscriptions = subscriptions
             .into_iter()

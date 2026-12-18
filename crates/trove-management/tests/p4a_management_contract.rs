@@ -1,0 +1,2620 @@
+//! End-to-end integration contracts for P4a management backend foundation:
+//! - E01: Strict server-side workspace authorization across all job/watch/status-digest/subscription RPCs
+//! - C01/C04: Provider-grouped subscription listing, independent per-provider pagination,
+//!   effective route resolution, frozen active-run route, and preserved last settled run
+//! - C03: Generic paid-subscription sync preview & idempotent reconciliation with safety guards
+//! - D02 (live): Multi-page `ListJobTargets` pagination and parallel job isolation
+//! - D06: `ListJobResults` batch coverage & Work/File mapping summary (unit + real SQLite/Catalog RPC)
+
+use connectrpc::ConnectError;
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    sync::{
+        Arc,
+        atomic::{AtomicI64, AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{
+    net::UnixListener,
+    sync::{Mutex, Notify},
+};
+use tokio_util::sync::CancellationToken;
+use trove_core::library::{
+    ItemMutation, ItemProperties, ItemRef, Library,
+    catalog::{
+        ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, Assertion, ExternalId, Record as CatalogRecord,
+        SubscriptionConfig, SubscriptionDraft, SubscriptionInitialWindowKind, SubscriptionKind,
+        SubscriptionRoute, WORK_ARTIFACT_RELATION, WORK_TYPE, assertion_mutation,
+        facts::{
+            IS_PREFERRED, MEDIA_KIND, MEDIA_MIME, MEDIA_ROLE, SOURCE_PROVIDER, VARIANT_KEY,
+        },
+        record_mutation,
+    },
+    views::{
+        ProviderManifestMetadata, ProviderSubscriptionCapabilities, SubscriptionTargetCapabilities,
+    },
+};
+use trove_integration_protocol as p;
+use trove_integration_sdk::Integration;
+use trove_management::{
+    Management, ManagementStore,
+    account_inventory::{
+        self, Action as InvAction, Command as InvCommand, PublicationRule, ReconciliationMode,
+    },
+    api::*,
+    recently_deleted::TrashScope,
+    rpc::{self, Rpc, UnixClient},
+    summarize_job_results,
+};
+use uuid::Uuid;
+use weft_core::{files::FileStore, managed_files::ManagedFiles, service::Owner};
+use weft_host_logging::Logging;
+use weft_ingest::{Config as IngestConfig, IngestRuntime};
+use weft_plugin_host::{Endpoint, Host, Registration};
+use weft_plugin_sdk::{
+    ActionRequest, ActionResponse, Call, DiscoverRequest, DiscoveryFrame, DiscoveryStream,
+    Manifest, PROTOCOL_VERSION, Plugin, PluginStream, ReadFrame, ReadRequest,
+    Server as PluginServer, Target, incremental_discovery,
+};
+use weft_route::RouteRuntime;
+use weft_storage::Store;
+
+const PAID_PROVIDER: &str = "synthetic-paid";
+const BASIC_PROVIDER: &str = "synthetic-basic";
+const MISSING_PROVIDER: &str = "synthetic-missing";
+const COLLECTION_MEMBERSHIPS: &str = "memberships";
+
+fn id() -> String {
+    Uuid::now_v7().to_string()
+}
+
+fn direct_route() -> RouteChoice {
+    RouteChoice {
+        selection: Some(route_choice::Selection::Direct(true)),
+        ..Default::default()
+    }
+}
+
+fn node_route(node: &str) -> RouteChoice {
+    RouteChoice {
+        selection: Some(route_choice::Selection::Node(node.into())),
+        ..Default::default()
+    }
+}
+
+#[derive(Clone)]
+struct TestClock {
+    now_ms: Arc<AtomicI64>,
+}
+
+impl TestClock {
+    fn new(initial_ms: i64) -> Self {
+        Self {
+            now_ms: Arc::new(AtomicI64::new(initial_ms)),
+        }
+    }
+
+    fn advance_ms(&self, delta_ms: i64) {
+        self.now_ms.fetch_add(delta_ms, Ordering::SeqCst);
+    }
+
+    fn as_fn(&self) -> Arc<dyn Fn() -> i64 + Send + Sync> {
+        let now = self.now_ms.clone();
+        Arc::new(move || now.load(Ordering::SeqCst))
+    }
+}
+
+fn fmt(name: &str) -> p::Format {
+    p::Format {
+        name: name.into(),
+        version: 1,
+    }
+}
+
+fn typed_ref(format: &str, key: &str) -> p::TypedRef {
+    p::TypedRef {
+        format: fmt(format),
+        key: key.into(),
+    }
+}
+
+fn paid_membership(
+    target_key: &str,
+    display_name: &str,
+    plan: &str,
+    paid: bool,
+    expires_at_ms: Option<i64>,
+) -> p::InventoryObservation {
+    p::InventoryObservation::Membership {
+        membership: p::Membership {
+            key: p::MembershipKey {
+                target: typed_ref("creator", target_key),
+                plan: typed_ref("plan", plan),
+            },
+            label: plan.into(),
+            target_display_name: Some(display_name.into()),
+            target_handle: Some(format!("@{target_key}")),
+            paid: Some(paid),
+            renews: Some(true),
+            renews_at_ms: expires_at_ms,
+            expires_at_ms,
+            expires_at_is_charge_time: false,
+            state: p::MembershipState::Active,
+        },
+    }
+}
+
+#[derive(Clone)]
+enum PageResponse {
+    Rows {
+        rows: Vec<p::InventoryObservation>,
+        next: Option<String>,
+    },
+    Error {
+        code: connectrpc::ErrorCode,
+        message: String,
+    },
+}
+
+#[derive(Clone)]
+struct SyntheticTargetFile {
+    id: String,
+    name: String,
+    bytes: Vec<u8>,
+}
+
+#[derive(Default)]
+struct SyntheticPluginState {
+    /// Queued page responses by `(collection, after_cursor)`.
+    inventory_pages: BTreeMap<(String, Option<String>), PageResponse>,
+    /// Optional deterministic gate held during `discover_stream` when non-describe.
+    discover_gate: Option<(Arc<Notify>, Arc<Notify>)>,
+    /// Queued `(files, checkpoint)` steps for `discover_stream`.
+    discover_steps: VecDeque<(Vec<SyntheticTargetFile>, Vec<u8>)>,
+    /// File payloads keyed by target id.
+    file_bodies: BTreeMap<String, Vec<u8>>,
+}
+
+struct SyntheticPlugin {
+    provider_id: String,
+    artifact: String,
+    supports_paid_sync: bool,
+    state: Arc<Mutex<SyntheticPluginState>>,
+    cancel_calls: Arc<AtomicU64>,
+}
+
+impl SyntheticPlugin {
+    fn new(
+        provider_id: &str,
+        artifact: &str,
+        supports_paid_sync: bool,
+        state: Arc<Mutex<SyntheticPluginState>>,
+        cancel_calls: Arc<AtomicU64>,
+    ) -> Self {
+        Self {
+            provider_id: provider_id.into(),
+            artifact: artifact.into(),
+            supports_paid_sync,
+            state,
+            cancel_calls,
+        }
+    }
+}
+
+impl Integration for SyntheticPlugin {
+    fn descriptor(&self) -> p::Descriptor {
+        let capabilities = if self.supports_paid_sync {
+            vec![p::CapabilitySpec::AccountInventory {
+                version: p::VERSION,
+                formats: vec![fmt("creator"), fmt("plan")],
+                collections: vec![p::InventoryCollection {
+                    id: COLLECTION_MEMBERSHIPS.into(),
+                    mode: p::InventoryMode::Remote,
+                }],
+                cancellation: true,
+                whoami: false,
+            }]
+        } else {
+            Vec::new()
+        };
+        p::Descriptor {
+            version: p::VERSION,
+            provider: p::ProviderIdentity {
+                provider_id: self.provider_id.clone(),
+                artifact: self.artifact.clone(),
+            },
+            identity_format: fmt("creator"),
+            account_format: fmt("account"),
+            capabilities,
+        }
+    }
+
+    async fn account_inventory(
+        &self,
+        _call: Call,
+        request: p::InventoryRequest,
+        _context: Vec<u8>,
+    ) -> std::result::Result<p::InventoryResponse, ConnectError> {
+        if !self.supports_paid_sync {
+            return Err(ConnectError::unimplemented("no inventory"));
+        }
+        match request.action {
+            p::InventoryAction::Page {
+                collection, after, ..
+            } => {
+                let page = {
+                    let state = self.state.lock().await;
+                    state
+                        .inventory_pages
+                        .get(&(collection, after))
+                        .cloned()
+                        .unwrap_or(PageResponse::Rows {
+                            rows: Vec::new(),
+                            next: None,
+                        })
+                };
+                match page {
+                    PageResponse::Rows { rows, next } => Ok(p::InventoryResponse {
+                        remote_account: request.access.remote_account,
+                        result: p::InventoryResult::Page(p::InventoryPage {
+                            rows,
+                            next,
+                            snapshot: Some(p::digest(&"snap-v1").unwrap()),
+                        }),
+                    }),
+                    PageResponse::Error { code, message } => Err(ConnectError::new(code, message)),
+                }
+            }
+            p::InventoryAction::Cancel { .. } => {
+                self.cancel_calls.fetch_add(1, Ordering::SeqCst);
+                Ok(p::InventoryResponse {
+                    remote_account: request.access.remote_account,
+                    result: p::InventoryResult::Cancel(p::CancellationDispatch::Sent),
+                })
+            }
+            p::InventoryAction::WhoAmI => Err(ConnectError::unimplemented("whoami unused")),
+            p::InventoryAction::Verify { .. } => Err(ConnectError::unimplemented("verify unused")),
+            p::InventoryAction::Review { .. } => Err(ConnectError::unimplemented("review unused")),
+        }
+    }
+}
+
+impl Plugin for SyntheticPlugin {
+    fn manifest(&self) -> Manifest {
+        let metadata = serde_json::to_vec(&ProviderManifestMetadata {
+            view: None,
+            discovery_stats: false,
+            diagnostics: Vec::new(),
+            subscriptions: Some(ProviderSubscriptionCapabilities {
+                targets: vec![SubscriptionTargetCapabilities {
+                    kind: SubscriptionKind::PublicIdentity,
+                    target_prefix: Some("creator/".into()),
+                    initial_windows: vec![
+                        SubscriptionInitialWindowKind::All,
+                        SubscriptionInitialWindowKind::HeadOnly,
+                    ],
+                    default_initial_window: None,
+                    video_qualities: Vec::new(),
+                    filter_rebind: false,
+                    author_username: false,
+                    retry_scan: false,
+                    continuous_history: false,
+                    history_target: false,
+                }],
+            }),
+        })
+        .unwrap();
+        let mut capabilities = vec!["discover".into(), "read".into()];
+        if self.supports_paid_sync {
+            capabilities.push("action".into());
+        }
+        Manifest {
+            protocol_version: PROTOCOL_VERSION,
+            plugin_id: self.provider_id.clone(),
+            artifact: self.artifact.clone(),
+            capabilities,
+            metadata,
+            incremental_discovery: true,
+            ..Default::default()
+        }
+    }
+
+    async fn action(
+        &self,
+        call: Call,
+        request: ActionRequest,
+    ) -> std::result::Result<ActionResponse, ConnectError> {
+        if !self.supports_paid_sync {
+            return Err(ConnectError::unimplemented("actions unsupported"));
+        }
+        trove_integration_sdk::dispatch(self, call, request).await
+    }
+
+    async fn discover_stream(
+        &self,
+        call: Call,
+        request: DiscoverRequest,
+    ) -> std::result::Result<DiscoveryStream, ConnectError> {
+        // Leaf target describe probe.
+        if let Some(body) = self
+            .state
+            .lock()
+            .await
+            .file_bodies
+            .get(&request.target)
+            .cloned()
+        {
+            return Ok(Box::pin(futures::stream::iter([Ok(DiscoveryFrame {
+                invocation: Some(call.invocation).into(),
+                entry: Some(Target {
+                    id: request.target.clone(),
+                    display_name: request
+                        .target
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(&request.target)
+                        .to_owned(),
+                    version: "v1".into(),
+                    size: Some(body.len() as u64),
+                    directory: false,
+                    ..Default::default()
+                })
+                .into(),
+                sequence: 1,
+                r#final: true,
+                ..Default::default()
+            })])));
+        }
+
+        if request.describe_only {
+            return Ok(Box::pin(futures::stream::iter([Ok(DiscoveryFrame {
+                invocation: Some(call.invocation).into(),
+                entry: Some(Target {
+                    id: request.target.clone(),
+                    display_name: format!("Dir {}", request.target.replace('/', "_")),
+                    version: "1".into(),
+                    directory: true,
+                    ..Default::default()
+                })
+                .into(),
+                sequence: 1,
+                r#final: true,
+                ..Default::default()
+            })])));
+        }
+
+        let gate = {
+            let mut state = self.state.lock().await;
+            state.discover_gate.take()
+        };
+        if let Some((entered, release)) = gate {
+            entered.notify_waiters();
+            tokio::select! {
+                _ = release.notified() => {}
+                _ = call.cancelled.cancelled() => {
+                    return Err(ConnectError::canceled("discover cancelled"));
+                }
+            }
+        }
+
+        let step = {
+            let mut state = self.state.lock().await;
+            state.discover_steps.pop_front()
+        };
+        let (files, checkpoint) = step.unwrap_or_else(|| (Vec::new(), b"cp-empty".to_vec()));
+        {
+            let mut state = self.state.lock().await;
+            for f in &files {
+                state.file_bodies.insert(f.id.clone(), f.bytes.clone());
+            }
+        }
+        let mut frame = DiscoveryFrame {
+            invocation: Some(call.invocation).into(),
+            entry: Some(Target {
+                id: request.target.clone(),
+                display_name: format!("Dir {}", request.target.replace('/', "_")),
+                version: "1".into(),
+                directory: true,
+                ..Default::default()
+            })
+            .into(),
+            sequence: 1,
+            r#final: true,
+            targets: files
+                .into_iter()
+                .map(|file| Target {
+                    id: file.id,
+                    display_name: file.name,
+                    version: "v1".into(),
+                    size: Some(file.bytes.len() as u64),
+                    directory: false,
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+        let has_incremental = matches!(
+            request.incremental.start.as_ref(),
+            Some(
+                incremental_discovery::Start::Checkpoint(_)
+                    | incremental_discovery::Start::Backfill(_)
+            )
+        );
+        if has_incremental {
+            frame.candidate_checkpoint = checkpoint;
+        }
+        Ok(Box::pin(futures::stream::iter([Ok(frame)])))
+    }
+
+    async fn read(
+        &self,
+        call: Call,
+        request: ReadRequest,
+    ) -> std::result::Result<PluginStream, ConnectError> {
+        let body = self
+            .state
+            .lock()
+            .await
+            .file_bodies
+            .get(&request.target.id)
+            .cloned()
+            .unwrap_or_else(|| format!("synthetic-bytes:{}", request.target.id).into_bytes());
+        let size = body.len() as u64;
+        let end = request
+            .length
+            .map_or(Some(size), |len| request.offset.checked_add(len))
+            .filter(|end| request.offset <= *end && *end <= size)
+            .ok_or_else(|| ConnectError::out_of_range("range"))?;
+        let mut frames = Vec::new();
+        if request.offset < end {
+            frames.push(Ok(ReadFrame {
+                invocation: Some(call.invocation.clone()).into(),
+                sequence: 1,
+                offset: request.offset,
+                data: body[request.offset as usize..end as usize].to_vec(),
+                ..Default::default()
+            }));
+        }
+        frames.push(Ok(ReadFrame {
+            invocation: Some(call.invocation).into(),
+            sequence: 2,
+            offset: end,
+            complete: true,
+            ..Default::default()
+        }));
+        Ok(Box::pin(futures::stream::iter(frames)))
+    }
+}
+
+async fn serve_custom_rpc(
+    rpc: Rpc,
+    listener: UnixListener,
+    stop: CancellationToken,
+) -> std::io::Result<()> {
+    use hyper_util::{
+        rt::{TokioExecutor, TokioIo},
+        service::TowerToHyperService,
+    };
+    let service =
+        connectrpc::ConnectRpcService::new(Arc::new(rpc).register(connectrpc::Router::new()));
+    let mut connections = tokio::task::JoinSet::new();
+    let result = loop {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => break Ok(()),
+            Some(_) = connections.join_next() => {},
+            accepted = listener.accept(), if connections.len() < 8 => {
+                let (stream, _) = match accepted { Ok(v) => v, Err(e) => break Err(e) };
+                let service = service.clone();
+                let stop = stop.clone();
+                connections.spawn(async move {
+                    let mut builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+                    builder.max_concurrent_streams(16);
+                    let connection = builder.serve_connection(TokioIo::new(stream), TowerToHyperService::new(service));
+                    tokio::pin!(connection);
+                    tokio::select! { _ = &mut connection => {}, _ = stop.cancelled() => {} }
+                });
+            }
+        }
+    };
+    connections.abort_all();
+    while connections.join_next().await.is_some() {}
+    result
+}
+
+struct TestHost {
+    root: tempfile::TempDir,
+    clock: TestClock,
+    owner: Arc<Owner>,
+    _platform: Arc<Store>,
+    host: Arc<Host>,
+    _routes: Arc<RouteRuntime>,
+    _files: Arc<ManagedFiles>,
+    _ingest: Arc<IngestRuntime>,
+    _logging: Arc<Logging>,
+    management: Arc<Management>,
+    node_id: String,
+    stop: CancellationToken,
+    tasks: Vec<tokio::task::JoinHandle<std::io::Result<()>>>,
+}
+
+impl TestHost {
+    async fn open(workspaces: &[&str]) -> Self {
+        let root = tempfile::tempdir_in("/tmp").unwrap();
+        let clock = TestClock::new(1_760_000_000_000);
+        let url = format!("sqlite:{}", root.path().join("management.db").display());
+        let owner = Owner::open(&url).await.unwrap();
+        let platform = Arc::new(Store::open(&url).await.unwrap());
+        let mut store = ManagementStore::open(&platform)
+            .await
+            .unwrap()
+            .with_clock(clock.as_fn());
+        store.attach_owner(&owner);
+        let logs = root.path().join("logs");
+        let cas = root.path().join("cas");
+        store.attach_host_operations(logs.clone(), cas.clone());
+        let host = Arc::new(Host::new());
+        let routes = weft_route::attach_routes(&owner, None, host.capacity())
+            .await
+            .unwrap();
+        let files = Arc::new(ManagedFiles::new(FileStore::open(&cas).unwrap()));
+        let ingest = Arc::new(
+            IngestRuntime::open(
+                platform.clone(),
+                files.clone(),
+                root.path().join("staging"),
+                IngestConfig {
+                    provider_capacity: host.capacity(),
+                    lease_ms: 60_000,
+                    call_timeout: Duration::from_secs(60),
+                    max_staging_bytes: 2 * 1024 * 1024,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let logging = Arc::new(Logging::open(&logs, "info").unwrap());
+        let management = Management::new(
+            store,
+            platform.clone(),
+            ingest.clone(),
+            host.clone(),
+            Some(routes.clone()),
+            logging.clone(),
+        );
+        let node_id = platform.identity().await.unwrap();
+        for ws in workspaces {
+            Library::local(owner.clone(), *ws)
+                .catalog()
+                .initialize()
+                .await
+                .unwrap();
+        }
+        Self {
+            root,
+            clock,
+            owner,
+            _platform: platform,
+            host,
+            _routes: routes,
+            _files: files,
+            _ingest: ingest,
+            _logging: logging,
+            management,
+            node_id,
+            stop: CancellationToken::new(),
+            tasks: Vec::new(),
+        }
+    }
+
+    async fn attach_plugin(
+        &mut self,
+        provider_id: &str,
+        supports_paid_sync: bool,
+        state: Arc<Mutex<SyntheticPluginState>>,
+    ) -> Arc<AtomicU64> {
+        let cancel_calls = Arc::new(AtomicU64::new(0));
+        let socket = self
+            .root
+            .path()
+            .join(format!("plugin-{}-{}.sock", provider_id, self.tasks.len()));
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let plugin = SyntheticPlugin::new(
+            provider_id,
+            "v1-synthetic",
+            supports_paid_sync,
+            state,
+            cancel_calls.clone(),
+        );
+        let server = PluginServer::new(plugin).unwrap();
+        let stop = self.stop.clone();
+        self.tasks
+            .push(tokio::spawn(async move { server.serve(listener, stop).await }));
+        let handle = self
+            .host
+            .register(Registration {
+                plugin_id: provider_id.into(),
+                artifact: "v1-synthetic".into(),
+                endpoint: Endpoint::DevelopmentSocket(socket),
+                startup_timeout: Duration::from_secs(10),
+                shutdown_timeout: Duration::from_secs(5),
+            })
+            .await
+            .unwrap();
+        self.management.attach_plugin(handle, None).await.unwrap();
+        cancel_calls
+    }
+
+    async fn mount_local_admin(&mut self) -> UnixClient {
+        let socket = self
+            .root
+            .path()
+            .join(format!("admin-{}.sock", self.tasks.len()));
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let mgmt = self.management.clone();
+        let stop = self.stop.clone();
+        self.tasks.push(tokio::spawn(async move {
+            rpc::serve_local(mgmt, listener, stop).await
+        }));
+        rpc::connect(&socket).await.unwrap()
+    }
+
+    async fn mount_scoped_rpc(&mut self, rpc: Rpc) -> UnixClient {
+        let socket = self
+            .root
+            .path()
+            .join(format!("scoped-{}.sock", self.tasks.len()));
+        let _ = std::fs::remove_file(&socket);
+        let listener = UnixListener::bind(&socket).unwrap();
+        let stop = self.stop.clone();
+        self.tasks.push(tokio::spawn(async move {
+            serve_custom_rpc(rpc, listener, stop).await
+        }));
+        rpc::connect(&socket).await.unwrap()
+    }
+
+    async fn create_account(&self, provider: &str, remote_id: &str) -> String {
+        let account_id = id();
+        self.management
+            .store
+            .mutate(Mutation {
+                command_id: id(),
+                record: Some(Record {
+                    value: Some(record::Value::Account(
+                        Account {
+                            id: account_id.clone(),
+                            provider: provider.into(),
+                            remote_id: remote_id.into(),
+                            label: format!("Account {remote_id}"),
+                            enabled: true,
+                            ..Default::default()
+                        }
+                        .into(),
+                    )),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        self.management
+            .put_credential(
+                &account_id,
+                0,
+                br#"{"version":1,"credentials":{"token":"synthetic-token"}}"#.to_vec(),
+                &id(),
+            )
+            .await
+            .unwrap();
+        account_id
+    }
+
+    async fn set_provider_route(
+        &self,
+        policy_id: &str,
+        expected_revision: u64,
+        workspace_id: &str,
+        provider: &str,
+        route: Option<RouteChoice>,
+    ) {
+        let policy = SubscriptionProviderRoute {
+            id: policy_id.into(),
+            workspace_id: workspace_id.into(),
+            provider: provider.into(),
+            route: route.clone().into(),
+            inherit: route.is_none(),
+            ..Default::default()
+        };
+        self.management
+            .store
+            .mutate(Mutation {
+                command_id: id(),
+                expected_revision,
+                record: Some(Record {
+                    value: Some(record::Value::SubscriptionProviderRoute(policy.into())),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn create_source(&self, workspace_id: &str, provider: &str, target: &str) -> String {
+        let source_id = id();
+        self.management
+            .store
+            .mutate(Mutation {
+                command_id: id(),
+                record: Some(Record {
+                    value: Some(record::Value::Source(
+                        Source {
+                            id: source_id.clone(),
+                            workspace_id: workspace_id.into(),
+                            provider: provider.into(),
+                            remote_id: target.into(),
+                            entry_name: target.into(),
+                            label: format!("Source {workspace_id}:{target}"),
+                            execution_node_id: self.node_id.clone(),
+                            enabled: true,
+                            ..Default::default()
+                        }
+                        .into(),
+                    )),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        source_id
+    }
+
+    async fn ensure_sub(
+        &self,
+        workspace_id: &str,
+        provider: &str,
+        target_key: &str,
+        account_id: Option<&str>,
+        route_policy: SubscriptionRoute,
+        enabled: bool,
+    ) -> SubscriptionEntry {
+        let draft = SubscriptionDraft {
+            kind: SubscriptionKind::PublicIdentity,
+            title: format!("Creator {target_key}"),
+            external_id: ExternalId {
+                namespace: "creator".into(),
+                value: target_key.into(),
+            },
+            source_provider: provider.into(),
+            config: SubscriptionConfig {
+                enabled,
+                interval_secs: 3600,
+                filters: Default::default(),
+                route_policy,
+                execution_node_id: self.node_id.clone(),
+                parent_item_id: None,
+                account_ref: account_id.map(str::to_owned),
+                initial_window: None,
+            },
+        };
+        self.management
+            .ensure_subscription(EnsureSubscriptionRequest {
+                workspace_id: workspace_id.into(),
+                command_id: id(),
+                draft_json: serde_json::to_vec(&draft).unwrap(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+    }
+
+    async fn shutdown(self) {
+        self.stop.cancel();
+        let _ = self.management.close().await;
+        for task in self.tasks {
+            let _ = task.await;
+        }
+    }
+}
+
+/// D06:
+/// 1) 124 processed = 119 skipped + 5 failed => imported_file_count = 0.
+/// 2) Mixed added/updated/unchanged/quarantined/directory/unprojected/missing-work-binding =>
+///    exact counts, distinct file count vs work count, missing bindings & expired coverage flagged.
+/// 3) Real SQLite + Catalog + `ListJobResults` RPC over UDS Connect verifying live Work mapping & summary.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn d06_job_results_summary_and_live_rpc_work_mapping() {
+    // Part 1: 124 processed = 119 skipped + 5 failed => imported_file_count == 0.
+    let mut all_fail_skip = Vec::new();
+    for i in 0..119 {
+        all_fail_skip.push(JobResult {
+            target_key: format!("skip-{i}"),
+            outcome: "skipped".into(),
+            ..Default::default()
+        });
+    }
+    for i in 0..5 {
+        all_fail_skip.push(JobResult {
+            target_key: format!("fail-{i}"),
+            outcome: "failed".into(),
+            ..Default::default()
+        });
+    }
+    let zero_summary = summarize_job_results(&all_fail_skip, 0, "complete", &BTreeMap::new());
+    assert_eq!(zero_summary.processed_count, 124);
+    assert_eq!(zero_summary.skipped_count, 119);
+    assert_eq!(zero_summary.failed_count, 5);
+    assert_eq!(zero_summary.added_projected_files, 0);
+    assert_eq!(zero_summary.updated_projected_files, 0);
+    assert_eq!(zero_summary.imported_file_count, 0);
+    assert_eq!(zero_summary.imported_work_count, 0);
+    assert!(!zero_summary.results_expired);
+
+    // Part 2: Mixed outcomes with distinct File count vs deduplicated Work count & expired flag.
+    let mixed = vec![
+        JobResult {
+            target_key: "f1".into(),
+            outcome: "added".into(),
+            item_id: Some("file-1".into()),
+            projected: true,
+            ..Default::default()
+        },
+        JobResult {
+            target_key: "f2".into(),
+            outcome: "added".into(),
+            item_id: Some("file-2".into()),
+            projected: true,
+            ..Default::default()
+        },
+        JobResult {
+            target_key: "f3".into(),
+            outcome: "updated".into(),
+            item_id: Some("file-3".into()),
+            projected: true,
+            ..Default::default()
+        },
+        JobResult {
+            target_key: "f4-unmapped".into(),
+            outcome: "added".into(),
+            item_id: Some("file-4".into()),
+            projected: true,
+            ..Default::default()
+        },
+        JobResult {
+            target_key: "f5-unprojected".into(),
+            outcome: "added".into(),
+            item_id: Some("file-5".into()),
+            projected: false, // Must NOT count in imported_file_count!
+            ..Default::default()
+        },
+        JobResult {
+            target_key: "f6-quarantined".into(),
+            outcome: "added".into(),
+            item_id: Some("file-6".into()),
+            projected: true,
+            quarantined: true, // Must NOT count in imported_file_count!
+            ..Default::default()
+        },
+        JobResult {
+            target_key: "f7-unchanged".into(),
+            outcome: "unchanged".into(),
+            item_id: Some("file-7".into()),
+            projected: true,
+            ..Default::default()
+        },
+        JobResult {
+            target_key: "dir-1".into(),
+            outcome: "added".into(),
+            directory: true,
+            projected: true,
+            ..Default::default()
+        },
+        JobResult {
+            target_key: "skip-1".into(),
+            outcome: "skipped".into(),
+            ..Default::default()
+        },
+        JobResult {
+            target_key: "fail-1".into(),
+            outcome: "failed".into(),
+            ..Default::default()
+        },
+    ];
+    let works = BTreeMap::from([
+        ("file-1".to_owned(), vec!["work-1".to_owned()]),
+        ("file-2".to_owned(), vec!["work-1".to_owned()]), // shares work-1 with file-1!
+        ("file-3".to_owned(), vec!["work-2".to_owned()]),
+        // file-4 deliberately unmapped => missing_mapping_count == 1
+    ]);
+    let mixed_summary = summarize_job_results(&mixed, 0, "complete", &works);
+    assert_eq!(mixed_summary.added_projected_files, 3);
+    assert_eq!(mixed_summary.updated_projected_files, 1);
+    assert_eq!(mixed_summary.imported_file_count, 4);
+    assert_eq!(mixed_summary.imported_work_count, 2);
+    assert_eq!(mixed_summary.unchanged_count, 1);
+    assert_eq!(mixed_summary.skipped_count, 1);
+    assert_eq!(mixed_summary.failed_count, 1);
+    assert_eq!(mixed_summary.quarantined_count, 1);
+    assert_eq!(mixed_summary.directory_count, 1);
+    assert_eq!(
+        mixed_summary.missing_mapping_count, 2,
+        "1 projected file with no Work binding + 1 unprojected file"
+    );
+    assert!(!mixed_summary.results_expired);
+
+    let expired_summary = summarize_job_results(&[], 0, "expired", &BTreeMap::new());
+    assert!(expired_summary.results_expired);
+
+    // Part 3: Live SQLite + Catalog + Connect UDS `ListJobResults`.
+    let mut host = TestHost::open(&["ws-d06"]).await;
+    let plugin_state = Arc::new(Mutex::new(SyntheticPluginState::default()));
+    plugin_state.lock().await.discover_steps.push_back((
+        vec![
+            SyntheticTargetFile {
+                id: "item/a.png".into(),
+                name: "a.png".into(),
+                bytes: b"png-a-payload".to_vec(),
+            },
+            SyntheticTargetFile {
+                id: "item/b.png".into(),
+                name: "b.png".into(),
+                bytes: b"png-b-payload".to_vec(),
+            },
+            SyntheticTargetFile {
+                id: "item/c.png".into(),
+                name: "c.png".into(),
+                bytes: b"png-c-payload".to_vec(),
+            },
+        ],
+        b"cp-1".to_vec(),
+    ));
+    host.attach_plugin(BASIC_PROVIDER, false, plugin_state).await;
+    let client = host.mount_local_admin().await;
+
+    let source_id = host.create_source("ws-d06", BASIC_PROVIDER, "gallery-1").await;
+    let cmd_id = id();
+    client
+        .submit_job(Submit {
+            command_id: cmd_id.clone(),
+            source_id,
+            artifact: "v1-synthetic".into(),
+            max_file_bytes: 1024 * 1024,
+            start: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let finished = client
+        .start_job(Start {
+            command_id: cmd_id.clone(),
+            anonymous: true,
+            route: Some(direct_route()).into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(finished.state, "completed");
+
+    // Fetch results before adding extra Work link: Trove's automatic Catalog projection
+    // creates 1 Work per projected file (3 files -> 3 distinct Works, 0 missing mappings).
+    let initial_results = client
+        .list_job_results(MappingPage {
+            command_id: cmd_id.clone(),
+            limit: 20,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    let initial_summary = initial_results.summary.as_option().expect("summary populated");
+    assert_eq!(initial_summary.added_projected_files, 3);
+    assert_eq!(initial_summary.imported_file_count, 3);
+    assert_eq!(initial_summary.imported_work_count, 3);
+    assert_eq!(initial_summary.missing_mapping_count, 0);
+    assert_eq!(initial_summary.directory_count, 1);
+    assert!(!initial_summary.results_expired);
+
+    let file_ids: Vec<String> = initial_results
+        .results
+        .iter()
+        .filter(|r| !r.directory)
+        .filter_map(|r| r.file_id.clone())
+        .collect();
+    assert_eq!(file_ids.len(), 3);
+
+    // Link file[0] and file[1] to ONE additional shared Catalog Work: total Work associations
+    // become 5 across 3 files, while deduplicated `imported_work_count` must be 4 (not 5!).
+    let library = Library::local(host.owner.clone(), "ws-d06");
+    let work_props = ItemProperties::from([(
+        SOURCE_PROVIDER.into(),
+        Value::String(BASIC_PROVIDER.into()),
+    )]);
+    let art_props = ItemProperties::from([
+        (SOURCE_PROVIDER.into(), Value::String(BASIC_PROVIDER.into())),
+        (MEDIA_KIND.into(), Value::String("image".into())),
+        (MEDIA_MIME.into(), Value::String("image/png".into())),
+        (MEDIA_ROLE.into(), Value::String("primary".into())),
+    ]);
+    let rep_props = ItemProperties::from([
+        (VARIANT_KEY.into(), Value::String("original".into())),
+        (IS_PREFERRED.into(), Value::Bool(true)),
+    ]);
+    let mutations: Vec<ItemMutation> = vec![
+        record_mutation(
+            "w1".into(),
+            CatalogRecord {
+                type_id: WORK_TYPE.into(),
+                title: "Shared Work".into(),
+                external_id: Some(ExternalId {
+                    namespace: "synthetic.work".into(),
+                    value: "work-shared".into(),
+                }),
+                properties: work_props,
+            },
+        )
+        .unwrap(),
+        record_mutation(
+            "a1".into(),
+            CatalogRecord {
+                type_id: ARTIFACT_TYPE.into(),
+                title: "a.png".into(),
+                external_id: None,
+                properties: art_props.clone(),
+            },
+        )
+        .unwrap(),
+        record_mutation(
+            "a2".into(),
+            CatalogRecord {
+                type_id: ARTIFACT_TYPE.into(),
+                title: "b.png".into(),
+                external_id: None,
+                properties: art_props,
+            },
+        )
+        .unwrap(),
+        assertion_mutation(
+            "wa1".into(),
+            WORK_ARTIFACT_RELATION.into(),
+            ItemRef::Temp("w1".into()),
+            ItemRef::Temp("a1".into()),
+            Assertion {
+                source: BASIC_PROVIDER.into(),
+                confirmed: true,
+                role: None,
+                properties: ItemProperties::new(),
+            },
+        )
+        .unwrap(),
+        assertion_mutation(
+            "wa2".into(),
+            WORK_ARTIFACT_RELATION.into(),
+            ItemRef::Temp("w1".into()),
+            ItemRef::Temp("a2".into()),
+            Assertion {
+                source: BASIC_PROVIDER.into(),
+                confirmed: true,
+                role: None,
+                properties: ItemProperties::new(),
+            },
+        )
+        .unwrap(),
+        assertion_mutation(
+            "af1".into(),
+            ARTIFACT_FILE_RELATION.into(),
+            ItemRef::Temp("a1".into()),
+            ItemRef::Id(file_ids[0].clone()),
+            Assertion {
+                source: BASIC_PROVIDER.into(),
+                confirmed: true,
+                role: None,
+                properties: rep_props.clone(),
+            },
+        )
+        .unwrap(),
+        assertion_mutation(
+            "af2".into(),
+            ARTIFACT_FILE_RELATION.into(),
+            ItemRef::Temp("a2".into()),
+            ItemRef::Id(file_ids[1].clone()),
+            Assertion {
+                source: BASIC_PROVIDER.into(),
+                confirmed: true,
+                role: None,
+                properties: rep_props,
+            },
+        )
+        .unwrap(),
+    ];
+    library.apply(id(), None, mutations).await.unwrap();
+
+    // Query `ListJobResults` again: verify live Work mapping + JobResultsSummary + pagination (`limit: 2`).
+    let page1 = client
+        .list_job_results(MappingPage {
+            command_id: cmd_id.clone(),
+            limit: 2,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    let summary = page1.summary.as_option().expect("summary populated");
+    assert_eq!(summary.added_projected_files, 3);
+    assert_eq!(summary.imported_file_count, 3);
+    assert_eq!(
+        summary.imported_work_count, 4,
+        "3 auto-projected Works + 1 shared Work deduplicated across 2 files = 4 (not 5)"
+    );
+    assert_eq!(summary.missing_mapping_count, 0);
+    assert_eq!(summary.directory_count, 1);
+    assert!(!summary.results_expired);
+
+    // Collect full results across pages and verify per-result file_id, work_id & outcome_kind.
+    let mut all = page1.results;
+    if !page1.next.is_empty() {
+        let page2 = client
+            .list_job_results(MappingPage {
+                command_id: cmd_id.clone(),
+                after: page1.next,
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_owned();
+        all.extend(page2.results);
+    }
+    let mapped_files: Vec<_> = all
+        .iter()
+        .filter(|r| !r.directory && r.work_id.is_some())
+        .collect();
+    assert_eq!(mapped_files.len(), 3);
+    for file_res in all.iter().filter(|r| !r.directory) {
+        assert!(file_res.file_id.is_some());
+        assert!(file_res.work_id.is_some());
+        assert_eq!(file_res.outcome_kind.as_known(), Some(JobResultOutcome::Added));
+        assert!(!file_res.quarantined);
+    }
+
+    // D02 live check: `ListJobTargets` paginates across 2 pages cleanly.
+    let t_page1 = client
+        .list_job_targets(ListJobTargetsRequest {
+            command_id: cmd_id.clone(),
+            limit: 2,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(t_page1.targets.len(), 2);
+    assert!(!t_page1.next_target_key.is_empty());
+    let t_page2 = client
+        .list_job_targets(ListJobTargetsRequest {
+            command_id: cmd_id,
+            after_target_key: t_page1.next_target_key,
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(!t_page2.targets.is_empty());
+
+    host.shutdown().await;
+}
+
+/// E01:
+/// Strict server-side workspace authorization across ALL job, watch, target, result,
+/// mapping, status-digest, subscription, provider-group, capability, run-history,
+/// and paid-sync RPCs — plus local admin SQL-level `JobPage.workspace_id` pagination.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn e01_server_side_workspace_authorization_and_sql_pagination() {
+    let mut host = TestHost::open(&["ws-alpha", "ws-beta"]).await;
+    let plugin_state = Arc::new(Mutex::new(SyntheticPluginState::default()));
+    host.attach_plugin(BASIC_PROVIDER, false, plugin_state).await;
+
+    // Create 3 jobs in ws-alpha and 2 jobs in ws-beta (submitted without starting so they stay queued).
+    let mut alpha_jobs = Vec::new();
+    for i in 0..3 {
+        let src = host
+            .create_source("ws-alpha", BASIC_PROVIDER, &format!("alpha-{i}"))
+            .await;
+        let cmd = id();
+        host.management
+            .submit(Submit {
+                command_id: cmd.clone(),
+                source_id: src,
+                artifact: "v1-synthetic".into(),
+                max_file_bytes: 1024 * 1024,
+                start: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        alpha_jobs.push(cmd);
+    }
+    let mut beta_jobs = Vec::new();
+    let mut beta_sources = Vec::new();
+    for i in 0..2 {
+        let src = host
+            .create_source("ws-beta", BASIC_PROVIDER, &format!("beta-{i}"))
+            .await;
+        beta_sources.push(src.clone());
+        let cmd = id();
+        host.management
+            .submit(Submit {
+                command_id: cmd.clone(),
+                source_id: src,
+                artifact: "v1-synthetic".into(),
+                max_file_bytes: 1024 * 1024,
+                start: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        beta_jobs.push(cmd);
+    }
+
+    // Create subscriptions in both workspaces and start scheduler on ws-beta.
+    let alpha_sub = host
+        .ensure_sub(
+            "ws-alpha",
+            BASIC_PROVIDER,
+            "alpha-creator",
+            None,
+            SubscriptionRoute::Direct,
+            false,
+        )
+        .await;
+    let beta_sub = host
+        .ensure_sub(
+            "ws-beta",
+            BASIC_PROVIDER,
+            "beta-creator",
+            None,
+            SubscriptionRoute::Direct,
+            false,
+        )
+        .await;
+    let beta_sub_key = beta_sub.key.into_option().unwrap();
+    let alpha_sub_key = alpha_sub.key.into_option().unwrap();
+    host.management.start_scheduler("ws-beta");
+
+    // Mount ws-alpha scoped router (`with_workspace_scope`), trash-scoped router (`with_trash_scope`),
+    // and local admin UDS (`serve_local`).
+    let scoped_alpha = host
+        .mount_scoped_rpc(
+            Rpc::new(host.management.clone(), Arc::new(|_| Ok(())))
+                .with_workspace_scope("ws-alpha"),
+        )
+        .await;
+    let trash_alpha = host
+        .mount_scoped_rpc(
+            Rpc::new(host.management.clone(), Arc::new(|_| Ok(())))
+                .with_trash_scope(TrashScope::library_owner("ws-alpha").unwrap()),
+        )
+        .await;
+    let admin = host.mount_local_admin().await;
+
+    // 1) `ListJobs` on ws-alpha scoped router (omitting workspace_id) paginates ONLY ws-alpha jobs!
+    for client in [&scoped_alpha, &trash_alpha] {
+        let p1 = client
+            .list_jobs(JobPage {
+                limit: 2,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_owned();
+        assert_eq!(p1.jobs.len(), 2);
+        assert!(p1.jobs.iter().all(|j| j.workspace_id == "ws-alpha"));
+        assert!(!p1.next.is_empty());
+
+        let p2 = client
+            .list_jobs(JobPage {
+                after: p1.next,
+                limit: 2,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_owned();
+        assert_eq!(p2.jobs.len(), 1);
+        assert!(p2.jobs.iter().all(|j| j.workspace_id == "ws-alpha"));
+        assert!(p2.next.is_empty());
+
+        // Requesting ws-beta explicitly MUST return PermissionDenied.
+        let err = client
+            .list_jobs(JobPage {
+                workspace_id: Some("ws-beta".into()),
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, connectrpc::ErrorCode::PermissionDenied);
+    }
+
+    // 2) Every single-job inspection/watch/control RPC for a ws-beta job MUST NOT leak existence (`NotFound`)
+    //    when workspace_id is omitted or ws-alpha, and MUST return `PermissionDenied` if ws-beta is passed.
+    let beta_cmd = &beta_jobs[0];
+    assert_eq!(
+        scoped_alpha
+            .get_job(JobKey {
+                command_id: beta_cmd.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code,
+        connectrpc::ErrorCode::NotFound
+    );
+    assert_eq!(
+        scoped_alpha
+            .get_job(JobKey {
+                command_id: beta_cmd.clone(),
+                workspace_id: Some("ws-beta".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code,
+        connectrpc::ErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        scoped_alpha
+            .get_job_progress(JobKey {
+                command_id: beta_cmd.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code,
+        connectrpc::ErrorCode::NotFound
+    );
+    match scoped_alpha
+        .watch_job_progress(JobKey {
+            command_id: beta_cmd.clone(),
+            ..Default::default()
+        })
+        .await
+    {
+        Err(err) => assert_eq!(err.code, connectrpc::ErrorCode::NotFound),
+        Ok(mut stream) => assert_eq!(
+            stream.message().await.unwrap_err().code,
+            connectrpc::ErrorCode::NotFound
+        ),
+    }
+    assert_eq!(
+        scoped_alpha
+            .pause_job(JobKey {
+                command_id: beta_cmd.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code,
+        connectrpc::ErrorCode::NotFound
+    );
+    assert_eq!(
+        scoped_alpha
+            .wait_job(JobKey {
+                command_id: beta_cmd.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code,
+        connectrpc::ErrorCode::NotFound
+    );
+    assert_eq!(
+        scoped_alpha
+            .cancel_job(JobKey {
+                command_id: beta_cmd.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code,
+        connectrpc::ErrorCode::NotFound
+    );
+    assert_eq!(
+        scoped_alpha
+            .list_job_targets(ListJobTargetsRequest {
+                command_id: beta_cmd.clone(),
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code,
+        connectrpc::ErrorCode::NotFound
+    );
+    assert_eq!(
+        scoped_alpha
+            .list_job_results(MappingPage {
+                command_id: beta_cmd.clone(),
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code,
+        connectrpc::ErrorCode::NotFound
+    );
+    assert_eq!(
+        scoped_alpha
+            .list_mappings(MappingPage {
+                command_id: beta_cmd.clone(),
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code,
+        connectrpc::ErrorCode::NotFound
+    );
+    // `SubmitJob` for a ws-beta source and `StartJob` for a ws-beta job MUST fail with NotFound.
+    assert_eq!(
+        scoped_alpha
+            .submit_job(Submit {
+                command_id: id(),
+                source_id: beta_sources[0].clone(),
+                artifact: "v1-synthetic".into(),
+                max_file_bytes: 1024,
+                start: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code,
+        connectrpc::ErrorCode::NotFound
+    );
+    assert_eq!(
+        scoped_alpha
+            .start_job(Start {
+                command_id: beta_cmd.clone(),
+                anonymous: true,
+                route: Some(direct_route()).into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code,
+        connectrpc::ErrorCode::NotFound
+    );
+
+    // 3) `GetStatusDigest` (both full and active) on ws-alpha router NEVER leaks ws-beta counts or subscriptions.
+    let full_digest = scoped_alpha
+        .get_status_digest(StatusDigestRequest {
+            active: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(
+        full_digest.workload.as_option().map(|w| w.queued_jobs),
+        Some(3),
+        "only ws-alpha queued jobs"
+    );
+    assert!(
+        full_digest
+            .subscriptions
+            .iter()
+            .all(|s| s.subscription_id == alpha_sub_key.item_id)
+    );
+    let active_digest = scoped_alpha
+        .get_status_digest(StatusDigestRequest {
+            active: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(
+        active_digest.workload.as_option().map(|w| w.queued_jobs),
+        Some(3)
+    );
+    assert_eq!(active_digest.queued_jobs.len(), 3);
+    assert!(
+        active_digest
+            .queued_jobs
+            .iter()
+            .all(|j| alpha_jobs.contains(&j.job.command_id))
+    );
+    assert_eq!(
+        scoped_alpha
+            .get_status_digest(StatusDigestRequest {
+                active: false,
+                workspace_id: Some("ws-beta".into()),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code,
+        connectrpc::ErrorCode::PermissionDenied
+    );
+
+    // 4) Subscription, provider-group, capability, run-history, and paid-sync RPCs reject ws-beta!
+    assert_eq!(
+        scoped_alpha
+            .list_subscriptions(ListSubscriptionsRequest {
+                workspace_id: "ws-beta".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code,
+        connectrpc::ErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        scoped_alpha
+            .get_subscription(beta_sub_key.clone())
+            .await
+            .unwrap_err()
+            .code,
+        connectrpc::ErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        scoped_alpha
+            .list_subscription_provider_groups(ListSubscriptionProviderGroupsRequest {
+                workspace_id: "ws-beta".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code,
+        connectrpc::ErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        scoped_alpha
+            .list_subscription_runs(SubscriptionHistoryRequest {
+                key: Some(beta_sub_key.clone()).into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code,
+        connectrpc::ErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        scoped_alpha
+            .set_subscription_enabled(SetSubscriptionEnabledRequest {
+                key: Some(beta_sub_key.clone()).into(),
+                command_id: id(),
+                enabled: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code,
+        connectrpc::ErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        scoped_alpha
+            .run_subscription_now(RunSubscriptionNowRequest {
+                command_id: id(),
+                key: Some(beta_sub_key).into(),
+                expected_revision: 1,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code,
+        connectrpc::ErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        scoped_alpha
+            .preview_paid_subscriptions(PaidSubscriptionPreviewRequest {
+                workspace_id: "ws-beta".into(),
+                provider: PAID_PROVIDER.into(),
+                account_id: id(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code,
+        connectrpc::ErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        scoped_alpha
+            .apply_paid_subscription_sync(ApplyPaidSubscriptionSyncRequest {
+                command_id: id(),
+                preview_id: id(),
+                node_id: host.node_id.clone(),
+                workspace_id: "ws-beta".into(),
+                provider: PAID_PROVIDER.into(),
+                account_id: id(),
+                batch_id: id(),
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code,
+        connectrpc::ErrorCode::PermissionDenied
+    );
+
+    // `GetSubscriptionCapabilities` on ws-alpha router MUST redact scheduler running on ws-beta!
+    let caps = scoped_alpha
+        .get_subscription_capabilities(SubscriptionCapabilitiesRequest::default())
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(caps.scheduled_workspace_id, None);
+    assert!(!caps.scheduler_running);
+
+    // ws-alpha caller CAN still read its own jobs & subscriptions cleanly!
+    let own_job = scoped_alpha
+        .get_job(JobKey {
+            command_id: alpha_jobs[0].clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(own_job.workspace_id, "ws-alpha");
+    let mut watch = scoped_alpha
+        .watch_job_progress(JobKey {
+            command_id: alpha_jobs[0].clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let frame = watch.message().await.unwrap().unwrap();
+    assert_eq!(frame.command_id(), alpha_jobs[0]);
+
+    // 5) Local admin UDS: `JobPage.workspace_id` filters strictly in SQL before pagination!
+    let beta_p1 = admin
+        .list_jobs(JobPage {
+            workspace_id: Some("ws-beta".into()),
+            limit: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(beta_p1.jobs.len(), 1);
+    assert_eq!(beta_p1.jobs[0].workspace_id, "ws-beta");
+    assert!(!beta_p1.next.is_empty());
+
+    let beta_p2 = admin
+        .list_jobs(JobPage {
+            after: beta_p1.next,
+            workspace_id: Some("ws-beta".into()),
+            limit: 1,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(beta_p2.jobs.len(), 1);
+    assert_eq!(beta_p2.jobs[0].workspace_id, "ws-beta");
+    assert!(beta_p2.next.is_empty());
+
+    host.shutdown().await;
+}
+
+/// C01 & C04:
+/// - `ListSubscriptionProviderGroups`: union of installed plugins + missing providers referenced by subscriptions,
+///   accurate `supports_paid_sync`, empty groups remain addable, provider route override metadata.
+/// - `ListSubscriptions(provider = Some(...))`: independent multi-page pagination within one provider group.
+/// - `effective_route` resolution: provider override -> subscription choice -> explicit `Unconfigured` (never silent Direct).
+/// - Frozen `active_route_choice` & `active_run_command_id` while mid-run route edit updates `effective_route`,
+///   and preserved `last_run` / `last_settled_run` until the active run settles.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn c01_c04_provider_groups_pagination_effective_route_and_frozen_active_run() {
+    let mut host = TestHost::open(&["ws-c01"]).await;
+    let paid_state = Arc::new(Mutex::new(SyntheticPluginState::default()));
+    let basic_state = Arc::new(Mutex::new(SyntheticPluginState::default()));
+    host.attach_plugin(PAID_PROVIDER, true, paid_state).await;
+    host.attach_plugin(BASIC_PROVIDER, false, basic_state.clone())
+        .await;
+    let client = host.mount_local_admin().await;
+
+    let basic_account = host.create_account(BASIC_PROVIDER, "acct-basic").await;
+
+    // Create 3 subscriptions for BASIC_PROVIDER (with mixed route policies) and 1 for MISSING_PROVIDER,
+    // leaving PAID_PROVIDER with 0 subscriptions to verify empty addable groups!
+    let sub_inherit = host
+        .ensure_sub(
+            "ws-c01",
+            BASIC_PROVIDER,
+            "creator/inherit",
+            Some(&basic_account),
+            SubscriptionRoute::Inherit,
+            false,
+        )
+        .await;
+    let sub_direct = host
+        .ensure_sub(
+            "ws-c01",
+            BASIC_PROVIDER,
+            "creator/direct",
+            Some(&basic_account),
+            SubscriptionRoute::Direct,
+            false,
+        )
+        .await;
+    let _sub_third = host
+        .ensure_sub(
+            "ws-c01",
+            BASIC_PROVIDER,
+            "creator/third",
+            Some(&basic_account),
+            SubscriptionRoute::Direct,
+            false,
+        )
+        .await;
+    let _sub_missing = host
+        .ensure_sub(
+            "ws-c01",
+            MISSING_PROVIDER,
+            "creator/missing-plugin",
+            None,
+            SubscriptionRoute::Inherit,
+            false,
+        )
+        .await;
+
+    // 1) Verify `effective_route` BEFORE provider route override:
+    //    - Inherit with no provider override => Unconfigured (NEVER silent Direct!).
+    //    - Direct subscription choice => SubscriptionConfig(Direct, ready=true).
+    let eff_inherit = sub_inherit
+        .effective_route
+        .as_option()
+        .expect("effective_route");
+    assert_eq!(
+        eff_inherit.source.as_known(),
+        Some(EffectiveRouteSource::Unconfigured)
+    );
+    assert!(eff_inherit.choice.as_option().is_none());
+    assert!(!eff_inherit.ready);
+    assert_eq!(
+        eff_inherit.unavailable_reason.as_deref(),
+        Some("route_unconfigured")
+    );
+
+    let eff_direct = sub_direct
+        .effective_route
+        .as_option()
+        .expect("effective_route");
+    assert_eq!(
+        eff_direct.source.as_known(),
+        Some(EffectiveRouteSource::SubscriptionConfig)
+    );
+    assert_eq!(
+        eff_direct.choice.as_option().and_then(|c| c.selection.as_ref()),
+        Some(&route_choice::Selection::Direct(true))
+    );
+    assert!(eff_direct.ready);
+
+    // 2) Verify `ListSubscriptionProviderGroups` union of all 3 providers!
+    let groups_reply = client
+        .list_subscription_provider_groups(ListSubscriptionProviderGroupsRequest {
+            workspace_id: "ws-c01".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    let by_provider: BTreeMap<String, SubscriptionProviderGroup> = groups_reply
+        .groups
+        .into_iter()
+        .map(|g| (g.provider.clone(), g))
+        .collect();
+    assert!(by_provider.contains_key(PAID_PROVIDER));
+    assert!(by_provider.contains_key(BASIC_PROVIDER));
+    assert!(by_provider.contains_key(MISSING_PROVIDER));
+
+    let g_paid = &by_provider[PAID_PROVIDER];
+    assert!(g_paid.plugin_available);
+    assert_eq!(g_paid.subscription_count, 0, "empty group remains visible/addable");
+    assert!(g_paid.supports_paid_sync);
+
+    let g_basic = &by_provider[BASIC_PROVIDER];
+    assert!(g_basic.plugin_available);
+    assert!(g_basic.authorized);
+    assert_eq!(g_basic.subscription_count, 3);
+    assert!(!g_basic.supports_paid_sync);
+
+    let g_missing = &by_provider[MISSING_PROVIDER];
+    assert!(!g_missing.plugin_available);
+    assert_eq!(g_missing.subscription_count, 1);
+    assert!(!g_missing.supports_paid_sync);
+    assert_eq!(
+        g_missing.unavailable_reason.as_deref(),
+        Some("plugin_not_registered")
+    );
+
+    // 3) Verify independent per-provider pagination on `ListSubscriptions(provider = BASIC_PROVIDER, limit = 2)`.
+    let page1 = client
+        .list_subscriptions(ListSubscriptionsRequest {
+            workspace_id: "ws-c01".into(),
+            provider: Some(BASIC_PROVIDER.into()),
+            limit: 2,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(page1.entries.len(), 2);
+    assert!(!page1.next.is_empty());
+
+    let page2 = client
+        .list_subscriptions(ListSubscriptionsRequest {
+            workspace_id: "ws-c01".into(),
+            provider: Some(BASIC_PROVIDER.into()),
+            after: page1.next,
+            limit: 2,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(page2.entries.len(), 1);
+    assert!(page2.next.is_empty());
+
+    let collected_ids: Vec<String> = page1
+        .entries
+        .iter()
+        .chain(&page2.entries)
+        .map(|e| e.key.as_option().unwrap().item_id.clone())
+        .collect();
+    assert_eq!(collected_ids.len(), 3);
+    // Verify none of the missing-provider subscriptions leaked in.
+    for entry in page1.entries.iter().chain(&page2.entries) {
+        let draft: SubscriptionDraft = serde_json::from_slice(&entry.draft_json).unwrap();
+        assert_eq!(draft.source_provider, BASIC_PROVIDER);
+    }
+
+    // 4) Set provider route override => overrides BOTH Inherit and Direct subscriptions!
+    let policy_id = id();
+    host.set_provider_route(&policy_id, 0, "ws-c01", BASIC_PROVIDER, Some(node_route("node-a")))
+        .await;
+    let sub_direct_key = sub_direct.key.into_option().unwrap();
+    let overridden = client
+        .get_subscription(sub_direct_key.clone())
+        .await
+        .unwrap()
+        .into_owned();
+    let eff = overridden.effective_route.as_option().unwrap();
+    assert_eq!(eff.source.as_known(), Some(EffectiveRouteSource::ProviderOverride));
+    assert_eq!(
+        eff.choice.as_option().and_then(|c| c.selection.as_ref()),
+        Some(&route_choice::Selection::Node("node-a".into()))
+    );
+
+    // Provider group also exposes `provider_route_override`.
+    let groups_after = client
+        .list_subscription_provider_groups(ListSubscriptionProviderGroupsRequest {
+            workspace_id: "ws-c01".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    let g_basic_after = groups_after
+        .groups
+        .into_iter()
+        .find(|g| g.provider == BASIC_PROVIDER)
+        .unwrap();
+    assert_eq!(
+        g_basic_after
+            .provider_route_override
+            .as_option()
+            .and_then(|c| c.selection.as_ref()),
+        Some(&route_choice::Selection::Node("node-a".into()))
+    );
+
+    // 5) Active run frozen route + preserved `last_run` / `last_settled_run`:
+    //    Set provider route override to Direct so runs actually execute against SyntheticPlugin.
+    host.set_provider_route(&policy_id, 1, "ws-c01", BASIC_PROVIDER, Some(direct_route()))
+        .await;
+
+    // Seed runtime and run #1 to completion.
+    let seeded = client
+        .seed_subscription_runtime(SeedSubscriptionRuntimeRequest {
+            key: Some(sub_direct_key.clone()).into(),
+            checkpoint: b"cp-0".to_vec(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    basic_state
+        .lock()
+        .await
+        .discover_steps
+        .push_back((Vec::new(), b"cp-1".to_vec()));
+    host.management.start_scheduler("ws-c01");
+    let enabled = client
+        .set_subscription_enabled(SetSubscriptionEnabledRequest {
+            key: Some(sub_direct_key.clone()).into(),
+            command_id: id(),
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    let _ = seeded;
+
+    // Wait deterministically for run #1 to settle (using RunSubscriptionNow / history check).
+    let run1 = loop {
+        let history = client
+            .list_subscription_runs(SubscriptionHistoryRequest {
+                key: Some(sub_direct_key.clone()).into(),
+                newest_first: true,
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_owned();
+        if let Some(run) = history.runs.into_iter().find(|r| r.finished_at_ms.is_some()) {
+            break run;
+        }
+        tokio::task::yield_now().await;
+    };
+    assert_eq!(run1.state, "completed");
+
+    // Prepare run #2 gated mid-flight by a deterministic Notify barrier!
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    {
+        let mut st = basic_state.lock().await;
+        st.discover_gate = Some((entered.clone(), release.clone()));
+        st.discover_steps.push_back((Vec::new(), b"cp-2".to_vec()));
+    }
+    let receipt = client
+        .run_subscription_now(RunSubscriptionNowRequest {
+            command_id: id(),
+            key: Some(sub_direct_key.clone()).into(),
+            expected_revision: enabled.revision,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(
+        receipt.status == "accepted" || receipt.pending,
+        "unexpected manual run status: {}",
+        receipt.status
+    );
+
+    // Wait deterministically until run #2 enters plugin `discover_stream`!
+    tokio::time::timeout(Duration::from_secs(10), entered.notified())
+        .await
+        .expect("run #2 entered discover gate");
+
+    // While run #2 is active, mutate provider route override to `Node("node-b")`!
+    host.set_provider_route(&policy_id, 2, "ws-c01", BASIC_PROVIDER, Some(node_route("node-b")))
+        .await;
+
+    // Inspect both `GetSubscription` and `ListSubscriptions(include_summary = true)`:
+    let during_get = client
+        .get_subscription(sub_direct_key.clone())
+        .await
+        .unwrap()
+        .into_owned();
+    let during_list = client
+        .list_subscriptions(ListSubscriptionsRequest {
+            workspace_id: "ws-c01".into(),
+            provider: Some(BASIC_PROVIDER.into()),
+            include_summary: true,
+            limit: 10,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned()
+        .entries
+        .into_iter()
+        .find(|e| e.key.as_option().map(|k| &k.item_id) == Some(&sub_direct_key.item_id))
+        .unwrap();
+
+    for entry in [&during_get, &during_list] {
+        // Next-run effective route reflects the new Node("node-b") override!
+        assert_eq!(
+            entry
+                .effective_route
+                .as_option()
+                .and_then(|r| r.choice.as_option())
+                .and_then(|c| c.selection.as_ref()),
+            Some(&route_choice::Selection::Node("node-b".into()))
+        );
+        // Active run route remains FROZEN at Direct!
+        let active_cmd = entry
+            .active_run_command_id
+            .as_deref()
+            .expect("active_run_command_id during run #2");
+        assert_ne!(active_cmd, run1.command_id);
+        assert_eq!(
+            entry
+                .active_route_choice
+                .as_option()
+                .and_then(|c| c.selection.as_ref()),
+            Some(&route_choice::Selection::Direct(true)),
+            "in-flight run route must stay frozen at Direct"
+        );
+        // Settled `last_run` AND `last_settled_run` preserve run #1 until run #2 settles!
+        assert_eq!(
+            entry.last_settled_run.as_option().map(|r| r.command_id.as_str()),
+            Some(run1.command_id.as_str())
+        );
+        assert_eq!(
+            entry.last_run.as_option().map(|r| r.command_id.as_str()),
+            Some(run1.command_id.as_str())
+        );
+        assert!(
+            entry
+                .last_settled_run
+                .as_option()
+                .and_then(|r| r.finished_at_ms)
+                .is_some()
+        );
+    }
+
+    // Release run #2 gate and wait for settlement!
+    release.notify_waiters();
+    let run2 = loop {
+        let history = client
+            .list_subscription_runs(SubscriptionHistoryRequest {
+                key: Some(sub_direct_key.clone()).into(),
+                newest_first: true,
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_owned();
+        if let Some(run) = history
+            .runs
+            .into_iter()
+            .find(|r| r.command_id != run1.command_id && r.finished_at_ms.is_some())
+        {
+            break run;
+        }
+        tokio::task::yield_now().await;
+    };
+    assert_eq!(run2.state, "completed");
+
+    let settled_entry = client
+        .get_subscription(sub_direct_key)
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(settled_entry.active_run_command_id, None);
+    assert_eq!(
+        settled_entry
+            .last_settled_run
+            .as_option()
+            .map(|r| r.command_id.as_str()),
+        Some(run2.command_id.as_str())
+    );
+
+    host.shutdown().await;
+}
+
+/// C03:
+/// Generic paid-subscription sync preview & idempotent reconciliation:
+/// - Non-capable provider rejected (`FailedPrecondition`)
+/// - Valid preview classifies `Added`, `Existing`, `Conflict`, `MayPause` (ignoring unpaid rows)
+/// - Apply with `pause_missing: false` then `pause_missing: true` creates zero duplicates and zero upstream cancels
+/// - Duplicate `command_id` replay returns `duplicate = true`; conflicting payload returns `AlreadyExists`/`Conflict`
+/// - Expired preview (deterministic `TestClock` advance) rejected (`FailedPrecondition`)
+/// - Incomplete page guard (`complete == false`) rejects `pause_missing: true` and `expect_complete: true`, never disabling missing subs
+/// - Account switch, credential rotation, and rule-version bump rejected (`FailedPrecondition`)
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn c03_paid_subscription_sync_preview_reconcile_and_safety_guards() {
+    let mut host = TestHost::open(&["ws-c03"]).await;
+    let paid_state = Arc::new(Mutex::new(SyntheticPluginState::default()));
+    let basic_state = Arc::new(Mutex::new(SyntheticPluginState::default()));
+    let cancel_calls = host
+        .attach_plugin(PAID_PROVIDER, true, paid_state.clone())
+        .await;
+    host.attach_plugin(BASIC_PROVIDER, false, basic_state).await;
+    let client = host.mount_local_admin().await;
+
+    let acct_a = host.create_account(PAID_PROVIDER, "remote-acct-a").await;
+    let acct_b = host.create_account(PAID_PROVIDER, "remote-acct-b").await;
+    let basic_acct = host.create_account(BASIC_PROVIDER, "remote-basic").await;
+
+    // 1) Non-capable provider MUST be rejected with FailedPrecondition.
+    let err = client
+        .preview_paid_subscriptions(PaidSubscriptionPreviewRequest {
+            workspace_id: "ws-c03".into(),
+            provider: BASIC_PROVIDER.into(),
+            account_id: basic_acct,
+            route: Some(direct_route()).into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, connectrpc::ErrorCode::FailedPrecondition);
+
+    // Pre-populate Catalog subscriptions in ws-c03 for PAID_PROVIDER:
+    // - creator-existing: owned by acct_a, enabled
+    // - creator-conflict: owned by acct_b, enabled
+    // - creator-stale: owned by acct_a, enabled (absent from remote paid list -> MayPause)
+    let sub_existing = host
+        .ensure_sub(
+            "ws-c03",
+            PAID_PROVIDER,
+            "creator-existing",
+            Some(&acct_a),
+            SubscriptionRoute::Inherit,
+            true,
+        )
+        .await;
+    let _sub_conflict = host
+        .ensure_sub(
+            "ws-c03",
+            PAID_PROVIDER,
+            "creator-conflict",
+            Some(&acct_b),
+            SubscriptionRoute::Inherit,
+            true,
+        )
+        .await;
+    let sub_stale = host
+        .ensure_sub(
+            "ws-c03",
+            PAID_PROVIDER,
+            "creator-stale",
+            Some(&acct_a),
+            SubscriptionRoute::Inherit,
+            true,
+        )
+        .await;
+    let stale_key = sub_stale.key.into_option().unwrap();
+    let existing_id = sub_existing.key.into_option().unwrap().item_id;
+
+    // Configure complete 2-page remote inventory for acct_a.
+    let future_exp = 1_900_000_000_000i64;
+    {
+        let mut st = paid_state.lock().await;
+        st.inventory_pages.insert(
+            (COLLECTION_MEMBERSHIPS.into(), None),
+            PageResponse::Rows {
+                rows: vec![
+                    paid_membership("creator-new", "New Creator", "gold", true, Some(future_exp)),
+                    paid_membership(
+                        "creator-existing",
+                        "Existing Creator",
+                        "silver",
+                        true,
+                        Some(future_exp),
+                    ),
+                ],
+                next: Some("page-2".into()),
+            },
+        );
+        st.inventory_pages.insert(
+            (COLLECTION_MEMBERSHIPS.into(), Some("page-2".into())),
+            PageResponse::Rows {
+                rows: vec![
+                    paid_membership(
+                        "creator-conflict",
+                        "Conflict Creator",
+                        "gold",
+                        true,
+                        Some(future_exp),
+                    ),
+                    // Unpaid membership must be ignored by paid-subscription sync!
+                    paid_membership("creator-free", "Free Follower", "free", false, None),
+                ],
+                next: None,
+            },
+        );
+    }
+
+    // 2) Preview valid complete snapshot.
+    let preview = client
+        .preview_paid_subscriptions(PaidSubscriptionPreviewRequest {
+            workspace_id: "ws-c03".into(),
+            provider: PAID_PROVIDER.into(),
+            account_id: acct_a.clone(),
+            route: Some(direct_route()).into(),
+            preview_ttl_ms: Some(60_000),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(preview.complete);
+    assert_eq!(preview.incomplete_reason, None);
+    assert_eq!(preview.added_count, 1);
+    assert_eq!(preview.existing_count, 1);
+    assert_eq!(preview.conflict_count, 1);
+    assert_eq!(preview.may_pause_count, 1);
+    assert_eq!(preview.observed_pages, 2);
+
+    let by_target: BTreeMap<String, PaidSyncPreviewItem> = preview
+        .items
+        .iter()
+        .map(|i| (i.target_key.clone(), i.clone()))
+        .collect();
+    assert_eq!(by_target["creator-new"].status.as_known(), Some(PaidSyncItemStatus::Added));
+    assert_eq!(by_target["creator-existing"].status.as_known(), Some(PaidSyncItemStatus::Existing));
+    assert_eq!(by_target["creator-existing"].existing_subscription_id.as_deref(), Some(existing_id.as_str()));
+    assert_eq!(by_target["creator-conflict"].status.as_known(), Some(PaidSyncItemStatus::Conflict));
+    assert_eq!(by_target["creator-conflict"].conflict_reason.as_deref(), Some("account_mismatch"));
+    assert_eq!(by_target["creator-stale"].status.as_known(), Some(PaidSyncItemStatus::MayPause));
+    assert!(!by_target.contains_key("creator-free"));
+
+    // 3) Apply with `pause_missing = false`: creates creator-new, reuses creator-existing,
+    //    keeps creator-stale ENABLED, zero upstream cancels.
+    let apply_cmd_1 = id();
+    let apply_req_1 = ApplyPaidSubscriptionSyncRequest {
+        command_id: apply_cmd_1.clone(),
+        preview_id: preview.preview_id.clone(),
+        node_id: preview.node_id.clone(),
+        workspace_id: "ws-c03".into(),
+        provider: PAID_PROVIDER.into(),
+        account_id: acct_a.clone(),
+        batch_id: preview.batch_id.clone(),
+        rule_version: preview.rule_version,
+        pause_missing: false,
+        expect_complete: true,
+        ..Default::default()
+    };
+    let receipt_1 = client
+        .apply_paid_subscription_sync(apply_req_1.clone())
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(!receipt_1.duplicate);
+    assert_eq!(receipt_1.created_count, 1);
+    assert_eq!(receipt_1.reused_count, 1);
+    assert_eq!(receipt_1.paused_count, 0);
+    assert_eq!(receipt_1.conflict_count, 1);
+    assert_eq!(cancel_calls.load(Ordering::SeqCst), 0);
+
+    // Stale subscription MUST still be enabled because `pause_missing == false`.
+    let stale_after_1 = client.get_subscription(stale_key.clone()).await.unwrap().into_owned();
+    let stale_draft_1: SubscriptionDraft = serde_json::from_slice(&stale_after_1.draft_json).unwrap();
+    assert!(stale_draft_1.config.enabled);
+
+    // 4) Idempotent replay with same `command_id` returns `duplicate == true`, zero duplicates.
+    let replay = client
+        .apply_paid_subscription_sync(apply_req_1.clone())
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(replay.duplicate);
+    assert_eq!(replay.created_count, receipt_1.created_count);
+    assert_eq!(replay.items, receipt_1.items);
+
+    // Conflicting payload with same `command_id` fails with AlreadyExists/Conflict.
+    let mut conflicting_cmd = apply_req_1.clone();
+    conflicting_cmd.pause_missing = true;
+    let conflict_err = client
+        .apply_paid_subscription_sync(conflicting_cmd)
+        .await
+        .unwrap_err();
+    assert_eq!(conflict_err.code, connectrpc::ErrorCode::Aborted);
+
+    // 5) Apply with `pause_missing = true` (new `command_id` on same valid preview):
+    //    reuses creator-new & creator-existing (0 duplicates!), pauses creator-stale locally, 0 upstream cancels!
+    let receipt_2 = client
+        .apply_paid_subscription_sync(ApplyPaidSubscriptionSyncRequest {
+            command_id: id(),
+            pause_missing: true,
+            ..apply_req_1.clone()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(receipt_2.created_count, 0, "must create zero duplicates");
+    assert_eq!(receipt_2.reused_count, 2, "creator-new and creator-existing reused");
+    assert_eq!(receipt_2.paused_count, 1, "creator-stale locally paused");
+    assert_eq!(receipt_2.conflict_count, 1);
+    assert_eq!(cancel_calls.load(Ordering::SeqCst), 0, "NEVER cancel upstream!");
+
+    let stale_after_2 = client.get_subscription(stale_key.clone()).await.unwrap().into_owned();
+    let stale_draft_2: SubscriptionDraft = serde_json::from_slice(&stale_after_2.draft_json).unwrap();
+    assert!(!stale_draft_2.config.enabled);
+
+    // Verify exact subscription count in Catalog (zero duplicates!).
+    let all_paid_subs = client
+        .list_subscriptions(ListSubscriptionsRequest {
+            workspace_id: "ws-c03".into(),
+            provider: Some(PAID_PROVIDER.into()),
+            limit: 20,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(all_paid_subs.entries.len(), 4);
+
+    // 6) Account switch guard: passing acct_b against acct_a's preview MUST fail with FailedPrecondition.
+    let acct_switch_err = client
+        .apply_paid_subscription_sync(ApplyPaidSubscriptionSyncRequest {
+            command_id: id(),
+            account_id: acct_b.clone(),
+            ..apply_req_1.clone()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(acct_switch_err.code, connectrpc::ErrorCode::FailedPrecondition);
+
+    // 7) Expired preview guard: deterministically advance TestClock past `expires_at_ms`!
+    host.clock.advance_ms(65_000);
+    let expired_err = client
+        .apply_paid_subscription_sync(ApplyPaidSubscriptionSyncRequest {
+            command_id: id(),
+            ..apply_req_1
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(expired_err.code, connectrpc::ErrorCode::FailedPrecondition);
+
+    // 8) Incomplete page guard: page 1 returns a new paid creator, page 2 fails!
+    //    Re-enable creator-stale so we verify incomplete snapshots NEVER mark or disable it!
+    client
+        .set_subscription_enabled(SetSubscriptionEnabledRequest {
+            key: Some(stale_key.clone()).into(),
+            command_id: id(),
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    {
+        let mut st = paid_state.lock().await;
+        st.inventory_pages.clear();
+        st.inventory_pages.insert(
+            (COLLECTION_MEMBERSHIPS.into(), None),
+            PageResponse::Rows {
+                rows: vec![paid_membership(
+                    "creator-partial-new",
+                    "Partial Creator",
+                    "gold",
+                    true,
+                    Some(future_exp),
+                )],
+                next: Some("page-2".into()),
+            },
+        );
+        st.inventory_pages.insert(
+            (COLLECTION_MEMBERSHIPS.into(), Some("page-2".into())),
+            PageResponse::Error {
+                code: connectrpc::ErrorCode::Unavailable,
+                message: "simulated page-2 timeout".into(),
+            },
+        );
+    }
+    let incomplete = client
+        .preview_paid_subscriptions(PaidSubscriptionPreviewRequest {
+            workspace_id: "ws-c03".into(),
+            provider: PAID_PROVIDER.into(),
+            account_id: acct_a.clone(),
+            route: Some(direct_route()).into(),
+            preview_ttl_ms: Some(60_000),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(!incomplete.complete);
+    assert!(incomplete.incomplete_reason.is_some());
+    assert_eq!(incomplete.may_pause_count, 0, "incomplete snapshot MUST NOT propose MayPause");
+
+    // Hard reject `pause_missing: true` on incomplete preview!
+    let reject_pause = client
+        .apply_paid_subscription_sync(ApplyPaidSubscriptionSyncRequest {
+            command_id: id(),
+            preview_id: incomplete.preview_id.clone(),
+            node_id: incomplete.node_id.clone(),
+            workspace_id: "ws-c03".into(),
+            provider: PAID_PROVIDER.into(),
+            account_id: acct_a.clone(),
+            batch_id: incomplete.batch_id.clone(),
+            rule_version: incomplete.rule_version,
+            pause_missing: true,
+            expect_complete: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(reject_pause.code, connectrpc::ErrorCode::FailedPrecondition);
+
+    // Hard reject `expect_complete: true` when preview is incomplete!
+    let reject_expect = client
+        .apply_paid_subscription_sync(ApplyPaidSubscriptionSyncRequest {
+            command_id: id(),
+            preview_id: incomplete.preview_id.clone(),
+            node_id: incomplete.node_id.clone(),
+            workspace_id: "ws-c03".into(),
+            provider: PAID_PROVIDER.into(),
+            account_id: acct_a.clone(),
+            batch_id: incomplete.batch_id.clone(),
+            rule_version: incomplete.rule_version,
+            pause_missing: false,
+            expect_complete: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(reject_expect.code, connectrpc::ErrorCode::FailedPrecondition);
+
+    // Applying incomplete preview with `pause_missing: false, expect_complete: false` adds new item
+    // while leaving existing subscriptions ENABLED!
+    let inc_receipt = client
+        .apply_paid_subscription_sync(ApplyPaidSubscriptionSyncRequest {
+            command_id: id(),
+            preview_id: incomplete.preview_id.clone(),
+            node_id: incomplete.node_id.clone(),
+            workspace_id: "ws-c03".into(),
+            provider: PAID_PROVIDER.into(),
+            account_id: acct_a.clone(),
+            batch_id: incomplete.batch_id.clone(),
+            rule_version: incomplete.rule_version,
+            pause_missing: false,
+            expect_complete: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(inc_receipt.created_count, 1);
+    assert_eq!(inc_receipt.paused_count, 0);
+    let stale_still_enabled: SubscriptionDraft = serde_json::from_slice(
+        &client
+            .get_subscription(stale_key)
+            .await
+            .unwrap()
+            .into_owned()
+            .draft_json,
+    )
+    .unwrap();
+    assert!(stale_still_enabled.config.enabled);
+
+    // 9) Rule-version bump guard: preview -> update inventory rule -> apply MUST fail (`FailedPrecondition`)!
+    {
+        let mut st = paid_state.lock().await;
+        st.inventory_pages.clear();
+        st.inventory_pages.insert(
+            (COLLECTION_MEMBERSHIPS.into(), None),
+            PageResponse::Rows {
+                rows: vec![paid_membership(
+                    "creator-existing",
+                    "Existing Creator",
+                    "silver",
+                    true,
+                    Some(future_exp),
+                )],
+                next: None,
+            },
+        );
+    }
+    let before_rule = client
+        .preview_paid_subscriptions(PaidSubscriptionPreviewRequest {
+            workspace_id: "ws-c03".into(),
+            provider: PAID_PROVIDER.into(),
+            account_id: acct_a.clone(),
+            route: Some(direct_route()).into(),
+            preview_ttl_ms: Some(60_000),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(before_rule.rule_version, 0);
+
+    // Bump inventory rule revision from 0 -> 1 via `account_inventory(SetRule)`.
+    host.management
+        .account_inventory(InvCommand {
+            command_id: Uuid::now_v7(),
+            action: InvAction::SetRule {
+                account_id: Uuid::parse_str(&acct_a).unwrap(),
+                collection: COLLECTION_MEMBERSHIPS.into(),
+                expected_revision: 0,
+                rule: Box::new(PublicationRule {
+                    enabled: true,
+                    mode: ReconciliationMode::default(),
+                    workspace_id: "ws-c03".into(),
+                    identity_namespace: "creator".into(),
+                    kind: SubscriptionKind::PublicIdentity,
+                    subscription: SubscriptionConfig {
+                        enabled: true,
+                        interval_secs: 3600,
+                        filters: Default::default(),
+                        route_policy: SubscriptionRoute::Inherit,
+                        execution_node_id: host.node_id.clone(),
+                        parent_item_id: None,
+                        account_ref: Some(acct_a.clone()),
+                        initial_window: None,
+                    },
+                    paid_only: true,
+                    include_targets: BTreeSet::new(),
+                    exclude_targets: BTreeSet::new(),
+                    pull: None,
+                    auto_cancel: None,
+                }),
+            },
+        })
+        .await
+        .unwrap();
+
+    let rule_bump_err = client
+        .apply_paid_subscription_sync(ApplyPaidSubscriptionSyncRequest {
+            command_id: id(),
+            preview_id: before_rule.preview_id,
+            node_id: before_rule.node_id,
+            workspace_id: "ws-c03".into(),
+            provider: PAID_PROVIDER.into(),
+            account_id: acct_a.clone(),
+            batch_id: before_rule.batch_id,
+            rule_version: before_rule.rule_version,
+            pause_missing: false,
+            expect_complete: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(rule_bump_err.code, connectrpc::ErrorCode::FailedPrecondition);
+
+    // 10) Credential rotation guard: preview -> rotate credential -> apply MUST fail (`FailedPrecondition`)!
+    let before_cred = client
+        .preview_paid_subscriptions(PaidSubscriptionPreviewRequest {
+            workspace_id: "ws-c03".into(),
+            provider: PAID_PROVIDER.into(),
+            account_id: acct_a.clone(),
+            route: Some(direct_route()).into(),
+            preview_ttl_ms: Some(60_000),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(before_cred.rule_version, 1);
+
+    host.management
+        .put_credential(
+            &acct_a,
+            before_cred.credential_revision,
+            br#"{"version":1,"credentials":{"token":"rotated-token"}}"#.to_vec(),
+            &id(),
+        )
+        .await
+        .unwrap();
+
+    let cred_err = client
+        .apply_paid_subscription_sync(ApplyPaidSubscriptionSyncRequest {
+            command_id: id(),
+            preview_id: before_cred.preview_id,
+            node_id: before_cred.node_id,
+            workspace_id: "ws-c03".into(),
+            provider: PAID_PROVIDER.into(),
+            account_id: acct_a,
+            batch_id: before_cred.batch_id,
+            rule_version: before_cred.rule_version,
+            pause_missing: false,
+            expect_complete: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(cred_err.code, connectrpc::ErrorCode::FailedPrecondition);
+
+    // Confirm ZERO upstream cancellation/purchase calls across the entire test!
+    assert_eq!(cancel_calls.load(Ordering::SeqCst), 0);
+
+    // Also silence unused import if account_inventory helper module wasn't directly called.
+    let _ = std::any::type_name::<account_inventory::Reply>();
+
+    host.shutdown().await;
+}

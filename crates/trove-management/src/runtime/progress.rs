@@ -1,5 +1,9 @@
 //! Latest-value projection attached to the original Management execution.
 use super::*;
+use crate::progress_meter::{
+    ExecutionPath, JobMeterSnapshot, ObservationMeta, ProgressMeter, StageSnapshot,
+    TargetMeterSnapshot, TargetObservation,
+};
 use buffa::Enumeration;
 use std::time::Instant;
 use tokio::sync::watch;
@@ -12,6 +16,7 @@ struct Projection {
     observed_at: Instant,
     focused_since: Instant,
     stages: super::operations::StageLog,
+    meter: ProgressMeter,
 }
 
 fn percent(completed: u64, total: Option<u64>) -> Option<f64> {
@@ -124,8 +129,91 @@ impl Projection {
             }))
         };
         value.source_download = source.into();
+        let meter_snap = self.meter.snapshot();
+        apply_meter_to_progress(&mut value, &meter_snap);
         value
     }
+}
+
+fn task_phase_from_proto(raw: i32) -> TaskPhase {
+    TaskPhase::from_i32(raw).unwrap_or(TaskPhase::Unspecified)
+}
+
+fn task_unit_from_proto(raw: i32) -> TaskUnit {
+    TaskUnit::from_i32(raw).unwrap_or(TaskUnit::Unspecified)
+}
+
+fn task_total_kind_from_proto(raw: i32) -> TaskTotalKind {
+    TaskTotalKind::from_i32(raw).unwrap_or(TaskTotalKind::Unknown)
+}
+
+fn task_stage_state_from_proto(raw: i32) -> TaskStageState {
+    TaskStageState::from_i32(raw).unwrap_or(TaskStageState::Running)
+}
+
+fn apply_meter_to_progress(value: &mut JobProgress, snap: &JobMeterSnapshot) {
+    value.generation = snap.generation;
+    value.stage_instance = snap.stage_instance;
+    value.rate_per_sec = snap.rate_per_sec;
+    value.eta_seconds = snap.eta_seconds;
+    value.eta_basis.clone_from(&snap.eta_basis);
+    value.waiting_reason = snap.waiting_reason.into();
+    value.observation_stale = snap.observation_stale;
+    value.exact_percent = snap.exact_percent;
+    value.stage_meters = snap.stage_meters.iter().map(StageSnapshot::to_wire).collect();
+    for active in &mut value.active_targets {
+        if let Some(target) = snap.targets.get(&active.target_key) {
+            apply_target_meter_to_active(active, target);
+        }
+    }
+}
+
+fn apply_target_meter_to_active(active: &mut ActiveTargetProgress, target: &TargetMeterSnapshot) {
+    active.attempt = target.attempt;
+    active.stage_instance = target.stage_instance;
+    active.observation_id.clone_from(&target.observation_id);
+    active.sequence = target.sequence;
+    active.generation = target.generation;
+    active.bytes_retried = target.bytes_retried;
+    active.total_kind = target.total_kind.into();
+    active.rate_per_sec = target.rate_per_sec;
+    active.eta_seconds = target.eta_seconds;
+    active.eta_basis.clone_from(&target.eta_basis);
+    active.waiting_reason = target.waiting_reason.into();
+    active.observation_stale = target.observation_stale;
+    active.stage_meters = target
+        .stage_meters
+        .iter()
+        .map(StageSnapshot::to_wire)
+        .collect();
+}
+
+pub(crate) fn apply_target_meter_to_job_target(
+    wire: &mut JobTarget,
+    target: &TargetMeterSnapshot,
+) {
+    wire.attempt = target.attempt;
+    wire.stage_instance = target.stage_instance;
+    wire.observation_id.clone_from(&target.observation_id);
+    wire.sequence = target.sequence;
+    wire.generation = target.generation;
+    wire.bytes_retried = target.bytes_retried;
+    wire.total_kind = target.total_kind.into();
+    wire.rate_per_sec = target.rate_per_sec;
+    wire.eta_seconds = target.eta_seconds;
+    wire.eta_basis.clone_from(&target.eta_basis);
+    wire.waiting_reason = target.waiting_reason.into();
+    wire.phase = target.phase.into();
+    wire.unit = target.unit.into();
+    wire.completed = target.completed;
+    wire.total = target.total;
+    wire.percent = target.percent;
+    wire.observation_stale = target.observation_stale;
+    wire.stage_meters = target
+        .stage_meters
+        .iter()
+        .map(StageSnapshot::to_wire)
+        .collect();
 }
 
 pub(crate) fn extract_active_targets(input: &ProgressSnapshot) -> Vec<ActiveTargetProgress> {
@@ -165,6 +253,10 @@ pub(crate) fn active_target_wire(
 pub(super) struct ProgressState(watch::Sender<Projection>);
 
 impl ProgressState {
+    pub(super) fn meter_snapshot(&self) -> JobMeterSnapshot {
+        self.0.borrow().meter.snapshot()
+    }
+
     pub(super) fn consumer(&self) -> JobProgressStream {
         JobProgressStream {
             latest: self.0.subscribe(),
@@ -199,6 +291,8 @@ impl ProgressState {
                     phase: TaskPhase::Queued.into(),
                     total_kind: TaskTotalKind::Unknown.into(),
                     p12_state: IngestState::Unobserved.into(),
+                    generation: 1,
+                    waiting_reason: ProgressWaitingReason::Queued.into(),
                     ..Default::default()
                 },
                 ingest_sequence: None,
@@ -207,6 +301,7 @@ impl ProgressState {
                 focused_since: Instant::now(),
 
                 stages: Default::default(),
+                meter: ProgressMeter::system(ExecutionPath::LocalImport),
             })
             .0,
         )
@@ -229,6 +324,9 @@ impl ProgressState {
             projection.value.sequence_gap = None;
             projection.value.sampled_at_ms = None;
             projection.stages.interrupt();
+            projection
+                .meter
+                .bump_generation(projection.stages.observation_id.to_string());
             projection.value.state = TaskState::Running.into();
             projection.value.p12_state = IngestState::Unobserved.into();
             projection.value.stage = Default::default();
@@ -335,6 +433,13 @@ impl ProgressState {
             current.sequence += 1;
             transfer_fields(current, &input);
             projection.ingest_sequence = Some(input.sequence);
+            feed_meter(
+                &mut projection.meter,
+                &input,
+                &projection.stages.observation_id.to_string(),
+            );
+            let meter_snap = projection.meter.snapshot();
+            apply_meter_to_progress(current, &meter_snap);
             true
         });
     }
@@ -407,6 +512,28 @@ impl JobProgressStream {
         } else {
             value.percent.map(|p| p.min(99))
         };
+        if value.phase == TaskPhase::Done {
+            value.exact_percent = Some(100.0);
+            value.eta_seconds = Some(0);
+            value.rate_per_sec = None;
+            value.waiting_reason = ProgressWaitingReason::None.into();
+            value.observation_stale = false;
+        } else if matches!(
+            value.phase.as_known(),
+            Some(TaskPhase::Paused | TaskPhase::Cancelled | TaskPhase::Failed)
+        ) {
+            value.exact_percent = value.exact_percent.map(|p| p.min(99.0));
+            value.eta_seconds = None;
+            value.rate_per_sec = None;
+            value.waiting_reason = if value.phase == TaskPhase::Paused {
+                ProgressWaitingReason::Paused
+            } else {
+                ProgressWaitingReason::None
+            }
+            .into();
+        } else {
+            value.exact_percent = value.exact_percent.map(|p| p.min(99.0));
+        }
         value
     }
 
@@ -440,6 +567,10 @@ impl Execution {
             initial: true,
             terminal: false,
         }
+    }
+
+    pub(crate) fn meter_snapshot(&self) -> JobMeterSnapshot {
+        self.progress.meter_snapshot()
     }
 }
 
@@ -516,6 +647,148 @@ impl Management {
             initial: true,
             terminal: false,
         })
+    }
+}
+
+fn feed_meter(meter: &mut ProgressMeter, input: &ProgressSnapshot, observation_id: &str) {
+    meter.set_targets_final(input.targets_final);
+    let generation = meter.snapshot().generation;
+    let attempt = u32::try_from(input.attempt.unwrap_or(1)).unwrap_or(u32::MAX);
+    let focused_stage_instance = input.stage.as_ref().map_or(0, |s| s.stage_instance);
+    let meta = ObservationMeta {
+        attempt,
+        stage_instance: focused_stage_instance,
+        observation_id: observation_id.to_owned(),
+        sequence: input.sequence,
+        generation,
+    };
+
+    if !input.active_targets.is_empty() {
+        let mut observations = Vec::with_capacity(input.active_targets.len() * 2);
+        for slot in &input.active_targets {
+            let phase = task_phase_from_proto(slot.phase.to_i32());
+            let unit = task_unit_from_proto(slot.unit.to_i32());
+            let total_kind = task_total_kind_from_proto(slot.total_kind.to_i32());
+            let stage_state = task_stage_state_from_proto(slot.stage_state.to_i32());
+            let stage_instance = if input.target_key.as_deref() == Some(slot.target_key.as_str()) {
+                focused_stage_instance
+            } else {
+                0
+            };
+            let target_meta = ObservationMeta {
+                stage_instance,
+                ..meta.clone()
+            };
+            observations.push(TargetObservation {
+                target_key: slot.target_key.clone(),
+                phase,
+                unit,
+                stage_state,
+                completed: slot.completed,
+                total: slot.total,
+                total_kind,
+                meta: target_meta.clone(),
+                waiting: if stage_state == TaskStageState::Reused {
+                    ProgressWaitingReason::Reused
+                } else {
+                    ProgressWaitingReason::None
+                },
+            });
+            // Track concurrent writer receipts separately from provider download stages so
+            // identical bytes are never summed across parallel stages.
+            if slot.received_bytes > 0 && phase != TaskPhase::Transfer {
+                let recv_kind = if slot.received_total.is_some() {
+                    TaskTotalKind::Exact
+                } else {
+                    TaskTotalKind::Unknown
+                };
+                observations.push(TargetObservation {
+                    target_key: slot.target_key.clone(),
+                    phase: TaskPhase::Transfer,
+                    unit: TaskUnit::Bytes,
+                    stage_state: TaskStageState::Running,
+                    completed: slot.received_bytes,
+                    total: slot.received_total,
+                    total_kind: recv_kind,
+                    meta: target_meta,
+                    waiting: ProgressWaitingReason::None,
+                });
+            }
+        }
+        meter.observe_frame(meta, observations);
+        return;
+    }
+
+    if let Some(s) = &input.stage {
+        let phase = task_phase_from_proto(s.phase.to_i32());
+        let unit = task_unit_from_proto(s.unit.to_i32());
+        let total_kind = task_total_kind_from_proto(s.total_kind.to_i32());
+        let stage_state = task_stage_state_from_proto(s.stage_state.to_i32());
+        if let Some(target_key) = &input.target_key {
+            let mut observations = vec![TargetObservation {
+                target_key: target_key.clone(),
+                phase,
+                unit,
+                stage_state,
+                completed: s.completed,
+                total: s.total,
+                total_kind,
+                meta: meta.clone(),
+                waiting: if stage_state == TaskStageState::Reused {
+                    ProgressWaitingReason::Reused
+                } else {
+                    ProgressWaitingReason::None
+                },
+            }];
+            if input.received_bytes > 0 && phase != TaskPhase::Transfer {
+                let recv_kind = if input.received_total.is_some() {
+                    TaskTotalKind::Exact
+                } else {
+                    TaskTotalKind::Unknown
+                };
+                observations.push(TargetObservation {
+                    target_key: target_key.clone(),
+                    phase: TaskPhase::Transfer,
+                    unit: TaskUnit::Bytes,
+                    stage_state: TaskStageState::Running,
+                    completed: input.received_bytes,
+                    total: input.received_total,
+                    total_kind: recv_kind,
+                    meta: meta.clone(),
+                    waiting: ProgressWaitingReason::None,
+                });
+            }
+            meter.observe_frame(meta, observations);
+        } else {
+            meter.observe_pre_target_stage(
+                phase,
+                unit,
+                stage_state,
+                s.completed,
+                s.total,
+                total_kind,
+                meta,
+            );
+        }
+    } else if let Some(target_key) = &input.target_key
+        && input.received_bytes > 0
+    {
+        let recv_kind = if input.received_total.is_some() {
+            TaskTotalKind::Exact
+        } else {
+            TaskTotalKind::Unknown
+        };
+        meter.observe_target(TargetObservation {
+            target_key: target_key.clone(),
+            phase: TaskPhase::Transfer,
+            unit: TaskUnit::Bytes,
+            stage_state: TaskStageState::Running,
+            completed: input.received_bytes,
+            total: input.received_total,
+            total_kind: recv_kind,
+            meta,
+            waiting: ProgressWaitingReason::None,
+        });
     }
 }
 

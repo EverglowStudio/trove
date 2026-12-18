@@ -19,6 +19,7 @@ pub struct Rpc {
     local_admin: bool,
     allow_lock_override: bool,
     trash_scope: Option<TrashScope>,
+    workspace_scope: Option<String>,
 }
 impl Rpc {
     pub fn new(management: Arc<Management>, authorize: Authorizer) -> Self {
@@ -28,10 +29,19 @@ impl Rpc {
             local_admin: false,
             allow_lock_override: false,
             trash_scope: None,
+            workspace_scope: None,
         }
     }
     pub fn with_trash_scope(mut self, scope: TrashScope) -> Self {
         self.trash_scope = Some(scope);
+        self
+    }
+    /// Scope this [`Rpc`] instance to a single authorized Library workspace.
+    /// Callers on this router can only list, inspect, watch, or control jobs,
+    /// targets, results, mappings, status digests, subscriptions, runs,
+    /// provider groups, and paid-sync operations belonging to `workspace_id`.
+    pub fn with_workspace_scope(mut self, workspace_id: impl Into<String>) -> Self {
+        self.workspace_scope = Some(workspace_id.into());
         self
     }
     /// Explicitly authorize remote callers on this [`Rpc`] instance to use
@@ -51,7 +61,73 @@ impl Rpc {
             local_admin: true,
             allow_lock_override: true,
             trash_scope: None,
+            workspace_scope: None,
         }
+    }
+
+    fn bound_workspace(&self) -> Option<&str> {
+        if self.local_admin {
+            return None;
+        }
+        self.workspace_scope
+            .as_deref()
+            .or_else(|| self.trash_scope.as_ref().map(TrashScope::workspace_id))
+    }
+
+    fn resolve_workspace_filter(
+        &self,
+        requested: Option<&str>,
+    ) -> std::result::Result<Option<String>, ConnectError> {
+        let requested = requested.filter(|value| !value.is_empty());
+        match (self.bound_workspace(), requested) {
+            (Some(bound), Some(req)) if !bound.is_empty() && req == bound => {
+                Ok(Some(bound.to_owned()))
+            }
+            (Some(_), Some(_)) => Err(ConnectError::permission_denied(
+                "workspace scope mismatch",
+            )),
+            (Some(bound), None) if !bound.is_empty() => Ok(Some(bound.to_owned())),
+            (Some(_), None) => Err(ConnectError::permission_denied(
+                "workspace scope required",
+            )),
+            (None, Some(req)) => Ok(Some(req.to_owned())),
+            (None, None) => Ok(None),
+        }
+    }
+
+    fn require_workspace(&self, workspace: &str) -> std::result::Result<(), ConnectError> {
+        if let Some(bound) = self.bound_workspace() {
+            if workspace.is_empty() {
+                return Err(ConnectError::invalid_argument("workspace_id required"));
+            }
+            if bound.is_empty() || workspace != bound {
+                return Err(ConnectError::permission_denied(
+                    "workspace scope mismatch",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn require_subscription_run_authority(
+        &self,
+        context: &RequestContext,
+        workspace: &str,
+    ) -> std::result::Result<(), ConnectError> {
+        (self.authorize)(context)?;
+        if self.local_admin {
+            TrashScope::library_owner(workspace)
+                .map_err(|_| ConnectError::invalid_argument("invalid library workspace"))?;
+            return Ok(());
+        }
+        if let Some(bound) = self.bound_workspace()
+            && !bound.is_empty()
+            && !workspace.is_empty()
+            && workspace == bound
+        {
+            return Ok(());
+        }
+        Err(ConnectError::permission_denied("library authority required"))
     }
 
     fn trash_scope(
@@ -292,49 +368,99 @@ impl ManagementService for Rpc {
         }))
     }
 
-    unary!(
-        ensure_subscription,
-        EnsureSubscriptionRequest,
-        SubscriptionEntry,
-        |m: Arc<Management>, r| async move { m.ensure_subscription(r).await }
-    );
-    unary!(
-        set_subscription_enabled,
-        SetSubscriptionEnabledRequest,
-        SubscriptionEntry,
-        |m: Arc<Management>, r| async move { m.set_subscription_enabled(r).await }
-    );
+    async fn ensure_subscription<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, EnsureSubscriptionRequest>,
+    ) -> ServiceResult<impl Encodable<SubscriptionEntry> + Send + use<'a>> {
+        (self.authorize)(&context)?;
+        let request = request.to_owned_message();
+        self.require_workspace(&request.workspace_id)?;
+        self.finish(
+            "ensure_subscription",
+            self.management.ensure_subscription(request),
+        )
+        .await
+    }
+    async fn set_subscription_enabled<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, SetSubscriptionEnabledRequest>,
+    ) -> ServiceResult<impl Encodable<SubscriptionEntry> + Send + use<'a>> {
+        (self.authorize)(&context)?;
+        let request = request.to_owned_message();
+        self.require_workspace(
+            request
+                .key
+                .as_option()
+                .map_or("", |key| key.workspace_id.as_str()),
+        )?;
+        self.finish(
+            "set_subscription_enabled",
+            self.management.set_subscription_enabled(request),
+        )
+        .await
+    }
     async fn run_subscription_now<'a>(
         &'a self,
         context: RequestContext,
         request: ServiceRequest<'_, RunSubscriptionNowRequest>,
     ) -> ServiceResult<impl Encodable<RunSubscriptionNowReceipt> + Send + use<'a>> {
         let request = request.to_owned_message();
-        self.trash_scope(&context, &request.key.workspace_id)?;
+        self.require_subscription_run_authority(&context, &request.key.workspace_id)?;
         self.finish(
             "run_subscription_now",
             self.management.run_subscription_now(request),
         )
         .await
     }
-    unary!(
-        update_subscription,
-        UpdateSubscriptionRequest,
-        SubscriptionEntry,
-        |m: Arc<Management>, r| async move { m.update_subscription(r).await }
-    );
-    unary!(
-        get_subscription,
-        SubscriptionKey,
-        SubscriptionEntry,
-        |m: Arc<Management>, r| async move { m.get_subscription(r).await }
-    );
-    unary!(
-        list_catalog_relations,
-        CatalogRelationsRequest,
-        CatalogRelations,
-        |m: Arc<Management>, r| async move { m.store.catalog_relations(r).await }
-    );
+    async fn update_subscription<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, UpdateSubscriptionRequest>,
+    ) -> ServiceResult<impl Encodable<SubscriptionEntry> + Send + use<'a>> {
+        (self.authorize)(&context)?;
+        let request = request.to_owned_message();
+        self.require_workspace(
+            request
+                .key
+                .as_option()
+                .map_or("", |key| key.workspace_id.as_str()),
+        )?;
+        self.finish(
+            "update_subscription",
+            self.management.update_subscription(request),
+        )
+        .await
+    }
+    async fn get_subscription<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, SubscriptionKey>,
+    ) -> ServiceResult<impl Encodable<SubscriptionEntry> + Send + use<'a>> {
+        (self.authorize)(&context)?;
+        let request = request.to_owned_message();
+        self.require_workspace(&request.workspace_id)?;
+        self.finish(
+            "get_subscription",
+            self.management.get_subscription(request),
+        )
+        .await
+    }
+    async fn list_catalog_relations<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, CatalogRelationsRequest>,
+    ) -> ServiceResult<impl Encodable<CatalogRelations> + Send + use<'a>> {
+        (self.authorize)(&context)?;
+        let request = request.to_owned_message();
+        self.require_workspace(&request.workspace)?;
+        self.finish(
+            "list_catalog_relations",
+            self.management.store.catalog_relations(request),
+        )
+        .await
+    }
     trash_unary!(
         delete_member,
         TrashMemberRequest,
@@ -359,36 +485,146 @@ impl ManagementService for Rpc {
         MemberTrashReceipt,
         restore_workspace
     );
-    unary!(
-        list_subscriptions,
-        ListSubscriptionsRequest,
-        SubscriptionEntries,
-        |m: Arc<Management>, r| async move { m.list_subscriptions(r).await }
-    );
-    unary!(
-        get_subscription_capabilities,
-        SubscriptionCapabilitiesRequest,
-        SubscriptionCapabilities,
-        |m: Arc<Management>, r| async move { m.subscription_capabilities(r).await }
-    );
-    unary!(
-        put_subscription_backfill,
-        PutSubscriptionBackfillRequest,
-        SubscriptionEntry,
-        |m: Arc<Management>, r| async move { m.put_subscription_backfill(r).await }
-    );
-    unary!(
-        seed_subscription_runtime,
-        SeedSubscriptionRuntimeRequest,
-        SubscriptionEntry,
-        |m: Arc<Management>, r| async move { m.seed_subscription_runtime(r).await }
-    );
-    unary!(
-        list_subscription_runs,
-        SubscriptionHistoryRequest,
-        SubscriptionHistory,
-        |m: Arc<Management>, r| async move { m.list_subscription_runs(r).await }
-    );
+    async fn list_subscriptions<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, ListSubscriptionsRequest>,
+    ) -> ServiceResult<impl Encodable<SubscriptionEntries> + Send + use<'a>> {
+        (self.authorize)(&context)?;
+        let request = request.to_owned_message();
+        self.require_workspace(&request.workspace_id)?;
+        self.finish(
+            "list_subscriptions",
+            self.management.list_subscriptions(request),
+        )
+        .await
+    }
+    async fn list_subscription_provider_groups<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, ListSubscriptionProviderGroupsRequest>,
+    ) -> ServiceResult<impl Encodable<SubscriptionProviderGroups> + Send + use<'a>> {
+        (self.authorize)(&context)?;
+        let request = request.to_owned_message();
+        self.require_workspace(&request.workspace_id)?;
+        self.finish(
+            "list_subscription_provider_groups",
+            self.management.list_subscription_provider_groups(request),
+        )
+        .await
+    }
+    async fn preview_paid_subscriptions<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, PaidSubscriptionPreviewRequest>,
+    ) -> ServiceResult<impl Encodable<PaidSubscriptionPreview> + Send + use<'a>> {
+        (self.authorize)(&context)?;
+        let request = request.to_owned_message();
+        self.require_workspace(&request.workspace_id)?;
+        self.finish(
+            "preview_paid_subscriptions",
+            self.management.preview_paid_subscriptions(request),
+        )
+        .await
+    }
+    async fn apply_paid_subscription_sync<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, ApplyPaidSubscriptionSyncRequest>,
+    ) -> ServiceResult<impl Encodable<ApplyPaidSubscriptionSyncReceipt> + Send + use<'a>> {
+        (self.authorize)(&context)?;
+        let request = request.to_owned_message();
+        self.require_workspace(&request.workspace_id)?;
+        self.finish(
+            "apply_paid_subscription_sync",
+            self.management.apply_paid_subscription_sync(request),
+        )
+        .await
+    }
+    async fn get_subscription_capabilities<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, SubscriptionCapabilitiesRequest>,
+    ) -> ServiceResult<impl Encodable<SubscriptionCapabilities> + Send + use<'a>> {
+        (self.authorize)(&context)?;
+        let mut request = request.to_owned_message();
+        let workspace = self.resolve_workspace_filter(
+            (!request.workspace_id.is_empty()).then_some(request.workspace_id.as_str()),
+        )?;
+        if let Some(workspace_id) = workspace {
+            request.workspace_id = workspace_id;
+        }
+        let bound = self.bound_workspace().map(str::to_owned);
+        self.finish("get_subscription_capabilities", async move {
+            let mut caps = self.management.subscription_capabilities(request).await?;
+            // Never leak another workspace's scheduled workspace ID on a workspace-scoped router.
+            if let Some(bound) = bound
+                && caps.scheduled_workspace_id.as_deref() != Some(bound.as_str())
+            {
+                caps.scheduled_workspace_id = None;
+                caps.scheduler_running = false;
+            }
+            Ok(caps)
+        })
+        .await
+    }
+    async fn put_subscription_backfill<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, PutSubscriptionBackfillRequest>,
+    ) -> ServiceResult<impl Encodable<SubscriptionEntry> + Send + use<'a>> {
+        (self.authorize)(&context)?;
+        let request = request.to_owned_message();
+        self.require_workspace(
+            request
+                .key
+                .as_option()
+                .map_or("", |key| key.workspace_id.as_str()),
+        )?;
+        self.finish(
+            "put_subscription_backfill",
+            self.management.put_subscription_backfill(request),
+        )
+        .await
+    }
+    async fn seed_subscription_runtime<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, SeedSubscriptionRuntimeRequest>,
+    ) -> ServiceResult<impl Encodable<SubscriptionEntry> + Send + use<'a>> {
+        (self.authorize)(&context)?;
+        let request = request.to_owned_message();
+        self.require_workspace(
+            request
+                .key
+                .as_option()
+                .map_or("", |key| key.workspace_id.as_str()),
+        )?;
+        self.finish(
+            "seed_subscription_runtime",
+            self.management.seed_subscription_runtime(request),
+        )
+        .await
+    }
+    async fn list_subscription_runs<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, SubscriptionHistoryRequest>,
+    ) -> ServiceResult<impl Encodable<SubscriptionHistory> + Send + use<'a>> {
+        (self.authorize)(&context)?;
+        let request = request.to_owned_message();
+        self.require_workspace(
+            request
+                .key
+                .as_option()
+                .map_or("", |key| key.workspace_id.as_str()),
+        )?;
+        self.finish(
+            "list_subscription_runs",
+            self.management.list_subscription_runs(request),
+        )
+        .await
+    }
     external_unary!(
         query_page_metadata,
         PageMetadataQuery,
@@ -703,12 +939,37 @@ impl ManagementService for Rpc {
         CredentialStatus,
         |m: Arc<Management>, r: AccountKey| async move { m.store.credential_state(&r.account_id).await }
     );
-    unary!(
-        submit_job,
-        Submit,
-        Job,
-        |m: Arc<Management>, r| async move { m.submit(r).await }
-    );
+    async fn submit_job<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, Submit>,
+    ) -> ServiceResult<impl Encodable<Job> + Send + use<'a>> {
+        (self.authorize)(&context)?;
+        let request = request.to_owned_message();
+        let bound = self.bound_workspace().map(str::to_owned);
+        self.finish("submit_job", async move {
+            if let Some(workspace) = bound {
+                let record = self
+                    .management
+                    .store
+                    .get(Key {
+                        kind: "source".into(),
+                        id: request.source_id.clone(),
+                        ..Default::default()
+                    })
+                    .await?;
+                let belongs = matches!(
+                    record.value,
+                    Some(record::Value::Source(ref source)) if source.workspace_id == workspace
+                );
+                if !belongs {
+                    return Err(Error::NotFound);
+                }
+            }
+            self.management.submit(request).await
+        })
+        .await
+    }
     async fn start_job<'a>(
         &'a self,
         context: RequestContext,
@@ -716,16 +977,28 @@ impl ManagementService for Rpc {
     ) -> ServiceResult<impl Encodable<Job> + Send + use<'a>> {
         (self.authorize)(&context)?;
         let request = request.to_owned_message();
+        let bound = self.bound_workspace().map(str::to_owned);
         let admission_receipt = request
             .return_on_admission
             .then(|| request.command_id.clone());
+        let bound_for_start = bound.clone();
         let execution = self
-            .finish("start_job", self.management.start(request))
+            .finish("start_job", async move {
+                if let Some(workspace) = bound_for_start.as_deref() {
+                    self.management
+                        .binding_in_workspace(&request.command_id, Some(workspace))
+                        .await?;
+                }
+                self.management.start(request).await
+            })
             .await?
             .body;
         if let Some(command) = admission_receipt {
             return self
-                .finish("start_job", self.management.job(&command))
+                .finish(
+                    "start_job",
+                    self.management.job_in_workspace(&command, bound.as_deref()),
+                )
                 .await;
         }
         execution
@@ -734,20 +1007,31 @@ impl ManagementService for Rpc {
             .map(Response::new)
             .map_err(|e| e.connect_error())
     }
-    unary!(
-        pause_job,
-        JobKey,
-        Job,
-        |m: Arc<Management>, r: JobKey| async move { m.pause(&r.command_id).await }
-    );
+    async fn pause_job<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, JobKey>,
+    ) -> ServiceResult<impl Encodable<Job> + Send + use<'a>> {
+        (self.authorize)(&context)?;
+        let key = request.to_owned_message();
+        let workspace = self.resolve_workspace_filter(key.workspace_id.as_deref())?;
+        self.finish(
+            "pause_job",
+            self.management
+                .pause_in_workspace(&key.command_id, workspace.as_deref()),
+        )
+        .await
+    }
     async fn wait_job<'a>(
         &'a self,
         context: RequestContext,
         request: ServiceRequest<'_, JobKey>,
     ) -> ServiceResult<impl Encodable<Job> + Send + use<'a>> {
         (self.authorize)(&context)?;
+        let key = request.to_owned_message();
+        let workspace = self.resolve_workspace_filter(key.workspace_id.as_deref())?;
         self.management
-            .wait(&request.to_owned_message().command_id)
+            .wait_in_workspace(&key.command_id, workspace.as_deref())
             .with_subscriber(self.management.dispatch())
             .await
             .map(Response::new)
@@ -759,25 +1043,45 @@ impl ManagementService for Rpc {
         request: ServiceRequest<'_, JobKey>,
     ) -> ServiceResult<impl Encodable<Job> + Send + use<'a>> {
         (self.authorize)(&context)?;
+        let key = request.to_owned_message();
+        let workspace = self.resolve_workspace_filter(key.workspace_id.as_deref())?;
         self.management
-            .cancel(&request.to_owned_message().command_id)
+            .cancel_in_workspace(&key.command_id, workspace.as_deref())
             .with_subscriber(self.management.dispatch())
             .await
             .map(Response::new)
             .map_err(|e| e.connect_error())
     }
-    unary!(
-        get_job,
-        JobKey,
-        Job,
-        |m: Arc<Management>, r: JobKey| async move { m.job(&r.command_id).await }
-    );
-    unary!(
-        get_job_progress,
-        JobKey,
-        JobProgress,
-        |m: Arc<Management>, r: JobKey| async move { m.progress(&r.command_id).await }
-    );
+    async fn get_job<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, JobKey>,
+    ) -> ServiceResult<impl Encodable<Job> + Send + use<'a>> {
+        (self.authorize)(&context)?;
+        let key = request.to_owned_message();
+        let workspace = self.resolve_workspace_filter(key.workspace_id.as_deref())?;
+        self.finish(
+            "get_job",
+            self.management
+                .job_in_workspace(&key.command_id, workspace.as_deref()),
+        )
+        .await
+    }
+    async fn get_job_progress<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, JobKey>,
+    ) -> ServiceResult<impl Encodable<JobProgress> + Send + use<'a>> {
+        (self.authorize)(&context)?;
+        let key = request.to_owned_message();
+        let workspace = self.resolve_workspace_filter(key.workspace_id.as_deref())?;
+        self.finish(
+            "get_job_progress",
+            self.management
+                .progress_in_workspace(&key.command_id, workspace.as_deref()),
+        )
+        .await
+    }
     async fn watch_job_progress(
         &self,
         context: RequestContext,
@@ -785,9 +1089,10 @@ impl ManagementService for Rpc {
     ) -> ServiceResult<connectrpc::ServiceStream<impl Encodable<JobProgress> + Send + use<>>> {
         (self.authorize)(&context)?;
         let key = request.to_owned_message();
+        let workspace = self.resolve_workspace_filter(key.workspace_id.as_deref())?;
         let stream = self
             .finish("watch_job_progress", async {
-                if let Some(workspace_id) = key.workspace_id {
+                if let Some(workspace_id) = workspace {
                     let space = weft_storage::items::ItemSpaceKey {
                         app_id: "trove".into(),
                         workspace_id,
@@ -814,30 +1119,50 @@ impl ManagementService for Rpc {
             },
         ))
     }
-    unary!(
-        list_jobs,
-        JobPage,
-        Jobs,
-        |m: Arc<Management>, r| async move { m.jobs(r).await }
-    );
-    unary!(
-        list_job_targets,
-        ListJobTargetsRequest,
-        ListJobTargetsResponse,
-        |m: Arc<Management>, r| async move { m.job_targets(r).await }
-    );
-    unary!(
-        list_job_results,
-        MappingPage,
-        JobResults,
-        |m: Arc<Management>, r| async move { m.job_results(r).await }
-    );
-    unary!(
-        list_mappings,
-        MappingPage,
-        Mappings,
-        |m: Arc<Management>, r| async move { m.mappings(r).await }
-    );
+    async fn list_jobs<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, JobPage>,
+    ) -> ServiceResult<impl Encodable<Jobs> + Send + use<'a>> {
+        (self.authorize)(&context)?;
+        let mut request = request.to_owned_message();
+        request.workspace_id = self.resolve_workspace_filter(request.workspace_id.as_deref())?;
+        self.finish("list_jobs", self.management.jobs(request))
+            .await
+    }
+    async fn list_job_targets<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, ListJobTargetsRequest>,
+    ) -> ServiceResult<impl Encodable<ListJobTargetsResponse> + Send + use<'a>> {
+        (self.authorize)(&context)?;
+        let mut request = request.to_owned_message();
+        request.workspace_id = self.resolve_workspace_filter(request.workspace_id.as_deref())?;
+        self.finish("list_job_targets", self.management.job_targets(request))
+            .await
+    }
+    async fn list_job_results<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, MappingPage>,
+    ) -> ServiceResult<impl Encodable<JobResults> + Send + use<'a>> {
+        (self.authorize)(&context)?;
+        let mut request = request.to_owned_message();
+        request.workspace_id = self.resolve_workspace_filter(request.workspace_id.as_deref())?;
+        self.finish("list_job_results", self.management.job_results(request))
+            .await
+    }
+    async fn list_mappings<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, MappingPage>,
+    ) -> ServiceResult<impl Encodable<Mappings> + Send + use<'a>> {
+        (self.authorize)(&context)?;
+        let mut request = request.to_owned_message();
+        request.workspace_id = self.resolve_workspace_filter(request.workspace_id.as_deref())?;
+        self.finish("list_mappings", self.management.mappings(request))
+            .await
+    }
     unary!(
         resolve_local_source,
         ResolveLocal,
@@ -944,12 +1269,17 @@ impl ManagementService for Rpc {
             Ok(Empty::default())
         }
     );
-    unary!(
-        get_status_digest,
-        StatusDigestRequest,
-        StatusDigest,
-        |m: Arc<Management>, r| async move { m.status_digest(r).await }
-    );
+    async fn get_status_digest<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, StatusDigestRequest>,
+    ) -> ServiceResult<impl Encodable<StatusDigest> + Send + use<'a>> {
+        (self.authorize)(&context)?;
+        let mut request = request.to_owned_message();
+        request.workspace_id = self.resolve_workspace_filter(request.workspace_id.as_deref())?;
+        self.finish("get_status_digest", self.management.status_digest(request))
+            .await
+    }
     unary!(
         query_logs,
         QueryLogsRequest,

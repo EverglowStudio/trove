@@ -108,6 +108,19 @@ message RecentlyDeletedEntries {
 message ListSubscriptionsRequest {
   string workspace_id = 1; string after = 2; uint32 limit = 3;
   bool include_summary = 4;
+  optional string provider = 5;
+}
+enum EffectiveRouteSource {
+  EFFECTIVE_ROUTE_SOURCE_UNSPECIFIED = 0;
+  EFFECTIVE_ROUTE_SOURCE_UNCONFIGURED = 1;
+  EFFECTIVE_ROUTE_SOURCE_PROVIDER_OVERRIDE = 2;
+  EFFECTIVE_ROUTE_SOURCE_SUBSCRIPTION_CONFIG = 3;
+}
+message EffectiveRouteResolution {
+  EffectiveRouteSource source = 1;
+  RouteChoice choice = 2;
+  bool ready = 3;
+  optional string unavailable_reason = 4;
 }
 message SubscriptionEntry {
   SubscriptionKey key = 1; bytes draft_json = 2; SubscriptionRuntimeState runtime = 3; uint64 revision = 4;
@@ -115,6 +128,132 @@ message SubscriptionEntry {
   SubscriptionLastRun last_run = 5;
   // Bounded, settled target exclusions retained across ordinary runs.
   optional uint64 settled_quarantine_count = 6;
+  // Server-resolved route for the next run (provider override -> subscription choice -> unconfigured).
+  EffectiveRouteResolution effective_route = 7;
+  // Frozen active run command identity and route choice while a run is in flight.
+  optional string active_run_command_id = 8;
+  RouteChoice active_route_choice = 9;
+  // Most recent settled run summary; preserved across subsequent active runs until settlement.
+  SubscriptionLastRun last_settled_run = 10;
+}
+message ListSubscriptionProviderGroupsRequest {
+  string workspace_id = 1;
+}
+message SubscriptionProviderGroup {
+  string provider = 1;
+  string label = 2;
+  bool plugin_available = 3;
+  bool authorized = 4;
+  optional string unavailable_reason = 5;
+  uint64 subscription_count = 6;
+  bool supports_paid_sync = 7;
+  RouteChoice provider_route_override = 8;
+  ProviderSchedulingCapability capabilities = 9;
+  bool route_ready = 10;
+  optional string route_unavailable_reason = 11;
+}
+message SubscriptionProviderGroups {
+  string node_id = 1;
+  string workspace_id = 2;
+  repeated SubscriptionProviderGroup groups = 3;
+}
+enum PaidSyncItemStatus {
+  PAID_SYNC_ITEM_STATUS_UNSPECIFIED = 0;
+  PAID_SYNC_ITEM_STATUS_ADDED = 1;
+  PAID_SYNC_ITEM_STATUS_EXISTING = 2;
+  PAID_SYNC_ITEM_STATUS_CONFLICT = 3;
+  PAID_SYNC_ITEM_STATUS_MAY_PAUSE = 4;
+}
+message PaidSubscriptionPreviewRequest {
+  string workspace_id = 1;
+  string provider = 2;
+  string account_id = 3;
+  optional string collection = 4;
+  RouteChoice route = 5;
+  optional uint32 page_size = 6;
+  optional uint64 preview_ttl_ms = 7;
+  optional string identity_namespace = 8;
+  optional string subscription_kind = 9;
+  optional uint32 interval_secs = 10;
+}
+message PaidSyncPreviewItem {
+  string target_key = 1;
+  string display_name = 2;
+  PaidSyncItemStatus status = 3;
+  optional string existing_subscription_id = 4;
+  optional string conflict_reason = 5;
+  optional string conflicting_account_id = 6;
+  optional int64 expires_at_ms = 7;
+  bool paid = 8;
+  optional string plan_label = 9;
+}
+message PaidSubscriptionPreview {
+  string preview_id = 1;
+  string node_id = 2;
+  string workspace_id = 3;
+  string provider = 4;
+  string account_id = 5;
+  string collection = 6;
+  string batch_id = 7;
+  uint64 rule_version = 8;
+  uint64 account_revision = 9;
+  uint64 credential_revision = 10;
+  int64 created_at_ms = 11;
+  int64 expires_at_ms = 12;
+  bool complete = 13;
+  optional string incomplete_reason = 14;
+  repeated PaidSyncPreviewItem items = 15;
+  uint64 added_count = 16;
+  uint64 existing_count = 17;
+  uint64 conflict_count = 18;
+  uint64 may_pause_count = 19;
+  uint64 observed_pages = 20;
+  uint64 observed_rows = 21;
+}
+message ApplyPaidSubscriptionSyncRequest {
+  string command_id = 1;
+  string preview_id = 2;
+  string node_id = 3;
+  string workspace_id = 4;
+  string provider = 5;
+  string account_id = 6;
+  string batch_id = 7;
+  uint64 rule_version = 8;
+  bool pause_missing = 9;
+  bool expect_complete = 10;
+}
+enum PaidSyncReconcileOutcome {
+  PAID_SYNC_RECONCILE_OUTCOME_UNSPECIFIED = 0;
+  PAID_SYNC_RECONCILE_OUTCOME_CREATED = 1;
+  PAID_SYNC_RECONCILE_OUTCOME_REUSED = 2;
+  PAID_SYNC_RECONCILE_OUTCOME_PAUSED = 3;
+  PAID_SYNC_RECONCILE_OUTCOME_CONFLICT = 4;
+  PAID_SYNC_RECONCILE_OUTCOME_SKIPPED_INCOMPLETE = 5;
+  PAID_SYNC_RECONCILE_OUTCOME_SKIPPED_POLICY = 6;
+}
+message PaidSyncReconcileItem {
+  string target_key = 1;
+  PaidSyncReconcileOutcome outcome = 2;
+  optional string subscription_id = 3;
+  optional string reason = 4;
+}
+message ApplyPaidSubscriptionSyncReceipt {
+  string command_id = 1;
+  string preview_id = 2;
+  string node_id = 3;
+  string workspace_id = 4;
+  string provider = 5;
+  string account_id = 6;
+  string batch_id = 7;
+  uint64 rule_version = 8;
+  bool complete = 9;
+  bool pause_missing = 10;
+  bool duplicate = 11;
+  uint64 created_count = 12;
+  uint64 reused_count = 13;
+  uint64 paused_count = 14;
+  uint64 conflict_count = 15;
+  repeated PaidSyncReconcileItem items = 16;
 }
 enum SkipUnit {
   SKIP_UNIT_UNKNOWN = 0;
@@ -147,6 +286,7 @@ message SubscriptionLastRun {
   uint64 skipped = 9;
   repeated DiscoverySkip skip_counts = 10;
   optional uint64 preview_candidates = 11;
+  optional int64 finished_at_ms = 12;
 }
 message SubscriptionEntries { repeated SubscriptionEntry entries = 1; string next = 2; }
 message SubscriptionCapabilitiesRequest {
@@ -502,6 +642,7 @@ message JobPage {
   uint32 limit = 2;
   optional string state = 3;
   optional string provider_id = 4;
+  optional string workspace_id = 5;
 }
 message Job {
   string command_id = 1;
@@ -529,6 +670,7 @@ message Job {
   uint64 confirmed_skips = 21;
   string provider_id = 22;
   repeated DiscoverySkip skip_counts = 23;
+  string workspace_id = 24;
 }
 // Latest observation of one admitted file execution. No durable progress history.
 enum TaskState {
@@ -649,6 +791,31 @@ enum TaskErrorCode {
   TASK_ERROR_CODE_DATA_LOSS = 15;
   TASK_ERROR_CODE_UNAUTHENTICATED = 16;
 }
+enum ProgressWaitingReason {
+  PROGRESS_WAITING_REASON_UNSPECIFIED = 0;
+  PROGRESS_WAITING_REASON_NONE = 1;
+  PROGRESS_WAITING_REASON_QUEUED = 2;
+  PROGRESS_WAITING_REASON_PAUSED = 3;
+  PROGRESS_WAITING_REASON_BACKOFF = 4;
+  PROGRESS_WAITING_REASON_STALLED = 5;
+  PROGRESS_WAITING_REASON_REUSED = 6;
+  PROGRESS_WAITING_REASON_DISCONNECTED = 7;
+  PROGRESS_WAITING_REASON_ESTIMATING = 8;
+}
+message StageMetering {
+  TaskPhase phase = 1;
+  TaskUnit unit = 2;
+  uint64 stage_instance = 3;
+  uint64 completed = 4;
+  optional uint64 total = 5;
+  TaskTotalKind total_kind = 6;
+  optional double percent = 7;
+  optional double rate_per_sec = 8;
+  optional uint64 eta_seconds = 9;
+  string eta_basis = 10;
+  ProgressWaitingReason waiting_reason = 11;
+  uint64 bytes_retried = 12;
+}
 message ActiveTargetProgress {
   string target_key = 1;
   TaskStage stage = 2;
@@ -656,6 +823,19 @@ message ActiveTargetProgress {
   uint64 received_bytes = 4;
   optional uint64 received_total = 5;
   uint64 duration_ms = 6;
+  uint32 attempt = 7;
+  uint64 stage_instance = 8;
+  string observation_id = 9;
+  uint64 sequence = 10;
+  uint64 generation = 11;
+  uint64 bytes_retried = 12;
+  TaskTotalKind total_kind = 13;
+  optional double rate_per_sec = 14;
+  optional uint64 eta_seconds = 15;
+  string eta_basis = 16;
+  ProgressWaitingReason waiting_reason = 17;
+  bool observation_stale = 18;
+  repeated StageMetering stage_meters = 19;
 }
 // Snapshot of observed source byte stages only. The set changes as slots
 // enter/leave download. Never add writer receipts or count reused targets.
@@ -699,6 +879,15 @@ message JobProgress {
   optional uint64 ingest_sequence = 30;
   optional string observation_id = 31;
   optional uint64 sequence_gap = 32;
+  uint64 generation = 33;
+  uint64 stage_instance = 34;
+  optional double rate_per_sec = 35;
+  optional uint64 eta_seconds = 36;
+  string eta_basis = 37;
+  ProgressWaitingReason waiting_reason = 38;
+  bool observation_stale = 39;
+  repeated StageMetering stage_meters = 40;
+  optional double exact_percent = 41;
   // Set only from this stream's original owned completion. Absent while running
   // or Unobserved; a terminal failure always carries the original error_id.
   oneof result {
@@ -729,7 +918,12 @@ message Start {
   bool return_on_admission = 7; // Acknowledge ownership so a caller can subscribe immediately.
   CapturedFileInput captured_file = 6; // Provider matches Source/plugin as trove.<provider>; explicit route.
 }
-message MappingPage { string command_id = 1; string after = 2; uint32 limit = 3; }
+message MappingPage {
+  string command_id = 1;
+  string after = 2;
+  uint32 limit = 3;
+  optional string workspace_id = 4;
+}
 message Mapping {
   string provider = 1;
   string remote_id = 2;
@@ -742,6 +936,16 @@ message Mapping {
   string target_key = 9;
 }
 message Mappings { repeated Mapping mappings = 1; string next = 2; }
+enum JobResultOutcome {
+  JOB_RESULT_OUTCOME_UNSPECIFIED = 0;
+  JOB_RESULT_OUTCOME_ADDED = 1;
+  JOB_RESULT_OUTCOME_UPDATED = 2;
+  JOB_RESULT_OUTCOME_UNCHANGED = 3;
+  JOB_RESULT_OUTCOME_SKIPPED = 4;
+  JOB_RESULT_OUTCOME_FAILED = 5;
+  JOB_RESULT_OUTCOME_DIRECTORY = 6;
+  JOB_RESULT_OUTCOME_QUARANTINED = 7;
+}
 // An observation of one durable ingest target. No provider material or names.
 message JobResult {
   string target_key = 1;
@@ -761,6 +965,26 @@ message JobResult {
   // Whether this command's quarantine still excludes this version. Absent before
   // ordinary settlement or when the current subscription state is unavailable.
   optional bool quarantine_active = 15;
+  optional string file_id = 16;
+  optional string work_id = 17;
+  bool quarantined = 18;
+  JobResultOutcome outcome_kind = 19;
+}
+message JobResultsSummary {
+  uint64 processed_count = 1;
+  uint64 added_projected_files = 2;
+  uint64 updated_projected_files = 3;
+  uint64 imported_file_count = 4;
+  uint64 imported_work_count = 5;
+  uint64 unchanged_count = 6;
+  uint64 skipped_count = 7;
+  uint64 failed_count = 8;
+  uint64 quarantined_count = 9;
+  uint64 directory_count = 10;
+  uint64 missing_mapping_count = 11;
+  bool results_expired = 12;
+  repeated string imported_work_ids = 13;
+  repeated string imported_file_ids = 14;
 }
 message JobResults {
   repeated JobResult results = 1;
@@ -775,6 +999,7 @@ message JobResults {
   // Whole-command counts, independent of result page boundaries or retention.
   uint64 confirmed_skips = 10;
   repeated DiscoverySkip skip_counts = 11;
+  JobResultsSummary summary = 12;
 }
 enum JobTargetFilter {
   JOB_TARGET_FILTER_UNSPECIFIED = 0;
@@ -789,6 +1014,7 @@ message ListJobTargetsRequest {
   string after_target_key = 2;
   uint32 limit = 3;
   JobTargetFilter filter = 4;
+  optional string workspace_id = 5;
 }
 // Target name stays strictly inside authorized target responses and never enters logs.
 message JobTarget {
@@ -801,6 +1027,24 @@ message JobTarget {
   bool projected = 7;
   bool excluded = 8;
   PublicationFailure failure = 9;
+  uint32 attempt = 10;
+  uint64 stage_instance = 11;
+  string observation_id = 12;
+  uint64 sequence = 13;
+  uint64 generation = 14;
+  uint64 bytes_retried = 15;
+  TaskTotalKind total_kind = 16;
+  optional double rate_per_sec = 17;
+  optional uint64 eta_seconds = 18;
+  string eta_basis = 19;
+  ProgressWaitingReason waiting_reason = 20;
+  TaskPhase phase = 21;
+  TaskUnit unit = 22;
+  uint64 completed = 23;
+  optional uint64 total = 24;
+  optional double percent = 25;
+  bool observation_stale = 26;
+  repeated StageMetering stage_meters = 27;
 }
 message ListJobTargetsResponse {
   repeated JobTarget targets = 1;
@@ -1143,6 +1387,9 @@ service ManagementService {
   rpc GetRecentlyDeleted(RecentlyDeletedKey) returns (RecentlyDeletedEntry);
   rpc RestoreMember(RestoreMemberRequest) returns (MemberTrashReceipt);
   rpc ListSubscriptions(ListSubscriptionsRequest) returns (SubscriptionEntries);
+  rpc ListSubscriptionProviderGroups(ListSubscriptionProviderGroupsRequest) returns (SubscriptionProviderGroups);
+  rpc PreviewPaidSubscriptions(PaidSubscriptionPreviewRequest) returns (PaidSubscriptionPreview);
+  rpc ApplyPaidSubscriptionSync(ApplyPaidSubscriptionSyncRequest) returns (ApplyPaidSubscriptionSyncReceipt);
   rpc GetSubscriptionCapabilities(SubscriptionCapabilitiesRequest) returns (SubscriptionCapabilities);
   rpc PutSubscriptionBackfill(PutSubscriptionBackfillRequest) returns (SubscriptionEntry);
   rpc SeedSubscriptionRuntime(SeedSubscriptionRuntimeRequest) returns (SubscriptionEntry);

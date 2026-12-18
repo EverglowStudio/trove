@@ -217,15 +217,19 @@ impl ManagementStore {
         u64::try_from(value).map_err(|_| Error::Schema)
     }
 
-    pub(crate) async fn queued_jobs(&self) -> Result<u64> {
-        self.scalar(
-            Query::select()
-                .expr(Func::count(Expr::col(Asterisk)))
-                .from("weft_ingest_job")
-                .and_where(Expr::col("target_node").eq(&self.node_id))
-                .and_where(Expr::col("state").eq("pending")),
-        )
-        .await
+    pub(crate) async fn queued_jobs(&self, workspace: Option<&str>) -> Result<u64> {
+        let mut query = Query::select();
+        query
+            .expr(Func::count(Expr::col(Asterisk)))
+            .from("weft_ingest_job")
+            .and_where(Expr::col("target_node").eq(&self.node_id))
+            .and_where(Expr::col("state").eq("pending"));
+        if let Some(workspace) = workspace {
+            query
+                .and_where(Expr::col("app_id").eq("trove"))
+                .and_where(Expr::col("workspace_id").eq(workspace));
+        }
+        self.scalar(&query).await
     }
 
     /// One snapshot covers remote leases, previews without an ingest row, and
@@ -438,15 +442,18 @@ impl ManagementStore {
     pub(crate) async fn active_jobs(
         &self,
         state: &'static str,
+        workspace: Option<&str>,
         limit: u32,
     ) -> Result<(Vec<Job>, bool)> {
         use sea_orm::sea_query::{JoinType, Order};
-        let query = Query::select()
+        let mut query = Query::select();
+        query
             .column(("b", "source_id"))
             .columns(
                 [
                     "command_id",
                     "plugin_id",
+                    "workspace_id",
                     "attempt",
                     "targets",
                     "published_files",
@@ -473,8 +480,12 @@ impl ManagementStore {
             .and_where(Expr::col(("j", "target_node")).eq(&self.node_id))
             .and_where(Expr::col(("j", "state")).eq(state))
             .order_by(("j", "command_id"), Order::Asc)
-            .limit(u64::from(limit) + 1)
-            .to_owned();
+            .limit(u64::from(limit) + 1);
+        if let Some(workspace) = workspace {
+            query
+                .and_where(Expr::col(("j", "app_id")).eq("trove"))
+                .and_where(Expr::col(("j", "workspace_id")).eq(workspace));
+        }
         let rows = self.connection.query_all(&query).await?;
         let more = rows.len() > limit as usize;
         let jobs = rows
@@ -489,6 +500,7 @@ impl ManagementStore {
                 Ok(Job {
                     command_id: row.try_get("", "command_id")?,
                     provider_id: row.try_get("", "plugin_id")?,
+                    workspace_id: row.try_get("", "workspace_id")?,
                     source_id: row.try_get("", "source_id")?,
                     state: state.to_owned(),
                     attempt: Some(count("attempt")?),

@@ -8,8 +8,10 @@ impl Management {
         limit: u32,
         mut live: BTreeMap<String, JobProgress>,
     ) -> Result<StatusDigest> {
-        let (running, running_jobs_truncated) = self.store.active_jobs("running", limit).await?;
-        let (queued, queued_jobs_truncated) = self.store.active_jobs("pending", limit).await?;
+        let (running, running_jobs_truncated) =
+            self.store.active_jobs("running", workspace, limit).await?;
+        let (queued, queued_jobs_truncated) =
+            self.store.active_jobs("pending", workspace, limit).await?;
         let mut jobs = |rows: Vec<Job>| {
             rows.into_iter()
                 .map(|job| {

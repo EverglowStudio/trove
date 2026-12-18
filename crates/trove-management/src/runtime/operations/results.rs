@@ -17,7 +17,7 @@ const MAX_PAGES: u64 = 8192;
 const MAX_HEADERS: u64 = 16_384;
 const TTL_MS: i64 = 14 * 86_400_000;
 
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Header {
     indexed_at_ms: i64,
@@ -72,7 +72,11 @@ fn project(
     } else {
         "unresolved"
     };
-    let result = JobResult {
+    let quarantined = quarantine.is_some();
+    let file_id = (!target.source.directory)
+        .then(|| target.item_id.clone())
+        .flatten();
+    let mut result = JobResult {
         target_key: target.key,
         version_digest: blake3::hash(target.source.version.as_bytes())
             .to_hex()
@@ -91,12 +95,156 @@ fn project(
         object_revision: receipt.map(|r| r.object.revision),
         first_published_at_ms: receipt.and_then(|r| r.first_published_at_ms),
         replaced_at_ms: receipt.and_then(|r| r.replaced_at_ms),
-        projected: target.projected && quarantine.is_none(),
+        projected: target.projected && !quarantined,
         high_water_bytes: target.high_water_bytes,
+        file_id,
+        quarantined,
         ..Default::default()
     };
+    result.outcome_kind = classify_result_outcome(&result).into();
     validate_result(&result)?;
     Ok(result)
+}
+
+/// Map a `JobResult` to its typed `JobResultOutcome` classification.
+pub fn classify_result_outcome(result: &JobResult) -> JobResultOutcome {
+    if result.quarantined || result.outcome == "quarantined" {
+        JobResultOutcome::Quarantined
+    } else if result.outcome == "failed" {
+        JobResultOutcome::Failed
+    } else if result.directory {
+        JobResultOutcome::Directory
+    } else {
+        match result.outcome.as_str() {
+            "added" | "created" | "published" => JobResultOutcome::Added,
+            "updated" => JobResultOutcome::Updated,
+            "unchanged" => JobResultOutcome::Unchanged,
+            "excluded" | "skipped" => JobResultOutcome::Skipped,
+            _ => JobResultOutcome::Unspecified,
+        }
+    }
+}
+
+/// Compute whole-command batch coverage and mapping summary across all job results.
+///
+/// Only non-quarantined, projected file targets with `Added` or `Updated` outcomes
+/// count toward `imported_file_count`. Distinct visible Work IDs are counted separately
+/// in `imported_work_count`, and missing bindings or unprojected files increment
+/// `missing_mapping_count`.
+pub fn summarize_job_results(
+    all_results: &[JobResult],
+    confirmed_skips: u64,
+    coverage: &str,
+    work_ids_by_file: &BTreeMap<String, Vec<String>>,
+) -> JobResultsSummary {
+    const MAX_SUMMARY_IDS: usize = 512;
+    let results_expired = matches!(coverage, "expired" | "evicted" | "unavailable");
+    if results_expired {
+        return JobResultsSummary {
+            processed_count: confirmed_skips,
+            skipped_count: confirmed_skips,
+            results_expired: true,
+            ..Default::default()
+        };
+    }
+
+    let mut processed_count = confirmed_skips;
+    let mut added_projected_files = 0u64;
+    let mut updated_projected_files = 0u64;
+    let mut unchanged_count = 0u64;
+    let mut skipped_count = confirmed_skips;
+    let mut failed_count = 0u64;
+    let mut quarantined_count = 0u64;
+    let mut directory_count = 0u64;
+    let mut missing_mapping_count = 0u64;
+    let mut imported_file_ids = BTreeSet::new();
+    let mut imported_work_ids = BTreeSet::new();
+
+    for result in all_results {
+        let quarantined = result.quarantined || result.outcome == "quarantined";
+        let outcome = classify_result_outcome(result);
+        if quarantined || outcome == JobResultOutcome::Quarantined {
+            quarantined_count += 1;
+            if !result.directory {
+                processed_count += 1;
+            }
+            continue;
+        }
+        if outcome == JobResultOutcome::Failed {
+            failed_count += 1;
+            if !result.directory {
+                processed_count += 1;
+            }
+            continue;
+        }
+        if result.directory || outcome == JobResultOutcome::Directory {
+            directory_count += 1;
+            continue;
+        }
+
+        processed_count += 1;
+        match outcome {
+            JobResultOutcome::Added | JobResultOutcome::Updated => {
+                if !result.projected {
+                    missing_mapping_count += 1;
+                    continue;
+                }
+                if outcome == JobResultOutcome::Added {
+                    added_projected_files += 1;
+                } else {
+                    updated_projected_files += 1;
+                }
+                let file_id = result
+                    .file_id
+                    .as_deref()
+                    .or(result.item_id.as_deref());
+                match file_id {
+                    Some(fid) => {
+                        imported_file_ids.insert(fid.to_owned());
+                        match work_ids_by_file.get(fid) {
+                            Some(works) if !works.is_empty() => {
+                                for work_id in works {
+                                    imported_work_ids.insert(work_id.clone());
+                                }
+                            }
+                            _ => {
+                                missing_mapping_count += 1;
+                            }
+                        }
+                    }
+                    None => {
+                        missing_mapping_count += 1;
+                    }
+                }
+            }
+            JobResultOutcome::Unchanged => unchanged_count += 1,
+            JobResultOutcome::Skipped => skipped_count += 1,
+            JobResultOutcome::Unspecified => missing_mapping_count += 1,
+            JobResultOutcome::Failed
+            | JobResultOutcome::Directory
+            | JobResultOutcome::Quarantined => {}
+        }
+    }
+
+    let imported_file_count = added_projected_files.saturating_add(updated_projected_files);
+    let imported_work_count = imported_work_ids.len() as u64;
+    JobResultsSummary {
+        processed_count,
+        added_projected_files,
+        updated_projected_files,
+        imported_file_count,
+        imported_work_count,
+        unchanged_count,
+        skipped_count,
+        failed_count,
+        quarantined_count,
+        directory_count,
+        missing_mapping_count,
+        results_expired: false,
+        imported_work_ids: imported_work_ids.into_iter().take(MAX_SUMMARY_IDS).collect(),
+        imported_file_ids: imported_file_ids.into_iter().take(MAX_SUMMARY_IDS).collect(),
+        ..Default::default()
+    }
 }
 
 pub(crate) fn public_failure(failure: weft_ingest::JobFailure) -> PublicationFailure {
@@ -488,6 +636,108 @@ impl ManagementStore {
         }
         Ok(page)
     }
+
+    async fn all_retained_results(&self, command: &str, head: &Header) -> Result<Vec<JobResult>> {
+        let until = head.indexed_at_ms.saturating_add(TTL_MS);
+        let mut all = Vec::with_capacity(head.retained.min(MAX_RESULTS) as usize);
+        let mut after = String::new();
+        loop {
+            let pages = rows::Entity::find()
+                .filter(rows::Column::Kind.eq(PAGE))
+                .filter(rows::Column::Workspace.eq(expiry(until)))
+                .filter(rows::Column::Provider.eq(command))
+                .filter(rows::Column::RemoteKey.gt(&after))
+                .order_by_asc(rows::Column::RemoteKey)
+                .limit(64)
+                .all(&self.connection)
+                .await?;
+            if pages.is_empty() {
+                break;
+            }
+            let full = pages.len() == 64;
+            for row in pages {
+                after = row.remote_key.clone();
+                all.extend(decode_page(&row)?);
+            }
+            if !full {
+                break;
+            }
+        }
+        Ok(all)
+    }
+
+    async fn resolve_work_ids_for_files(
+        &self,
+        workspace_id: &str,
+        results: &[JobResult],
+    ) -> BTreeMap<String, Vec<String>> {
+        let mut file_ids = BTreeSet::new();
+        for result in results {
+            if result.directory {
+                continue;
+            }
+            if let Some(fid) = result.file_id.as_deref().or(result.item_id.as_deref()) {
+                file_ids.insert(fid.to_owned());
+            }
+        }
+        let mut mapping = BTreeMap::new();
+        if file_ids.is_empty() {
+            return mapping;
+        }
+        let Ok(library) = self.library(workspace_id) else {
+            return mapping;
+        };
+        let catalog = library.catalog();
+        for file_id in file_ids {
+            if let Ok(works) = catalog.works_for_file(&file_id).await {
+                let ids: Vec<String> = works.into_iter().map(|work| work.summary.id).collect();
+                if !ids.is_empty() {
+                    mapping.insert(file_id, ids);
+                }
+            }
+        }
+        mapping
+    }
+
+    async fn enrich_results_and_summary(
+        &self,
+        binding: &Binding,
+        mut page: JobResults,
+        all_results: Option<Vec<JobResult>>,
+    ) -> Result<JobResults> {
+        let workspace_id = &binding.request.space.workspace_id;
+        let work_ids_by_file = self
+            .resolve_work_ids_for_files(
+                workspace_id,
+                all_results.as_deref().unwrap_or(&page.results),
+            )
+            .await;
+
+        for result in &mut page.results {
+            result.quarantined = result.quarantined || result.outcome == "quarantined";
+            result.outcome_kind = classify_result_outcome(result).into();
+            if !result.directory {
+                if result.file_id.is_none() {
+                    result.file_id.clone_from(&result.item_id);
+                }
+                if let Some(fid) = result.file_id.as_deref()
+                    && let Some(works) = work_ids_by_file.get(fid)
+                {
+                    result.work_id = works.first().cloned();
+                }
+            }
+        }
+
+        let summary_source = all_results.as_deref().unwrap_or(&page.results);
+        let summary = summarize_job_results(
+            summary_source,
+            page.confirmed_skips,
+            &page.coverage,
+            &work_ids_by_file,
+        );
+        page.summary = Some(summary).into();
+        Ok(page)
+    }
 }
 
 impl Management {
@@ -500,7 +750,9 @@ impl Management {
     }
 
     pub async fn job_results(&self, request: MappingPage) -> Result<JobResults> {
-        let binding = self.store.binding(&request.command_id).await?;
+        let binding = self
+            .binding_in_workspace(&request.command_id, request.workspace_id.as_deref())
+            .await?;
         super::super::validate_target_cursor(&request.after)?;
         let limit = page_limit(request.limit)?;
         let jobs = self.ingest.jobs();
@@ -515,21 +767,43 @@ impl Management {
         {
             let mut page = self
                 .store
-                .retained_results(&request.command_id, &request.after, limit as usize, head)
+                .retained_results(
+                    &request.command_id,
+                    &request.after,
+                    limit as usize,
+                    head.clone(),
+                )
                 .await?;
             page.confirmed_skips = job_summary.confirmed_skips;
             page.skip_counts = job_summary.skip_counts;
-            return self.store.with_quarantine_status(&binding, page).await;
+            let all_retained = if matches!(page.coverage.as_str(), "complete" | "partial") {
+                Some(
+                    self.store
+                        .all_retained_results(&request.command_id, &head)
+                        .await?,
+                )
+            } else {
+                None
+            };
+            let page = self.store.with_quarantine_status(&binding, page).await?;
+            return self
+                .store
+                .enrich_results_and_summary(&binding, page, all_retained)
+                .await;
         }
         let JobRecord::Full(job) = snapshot else {
-            return Ok(JobResults {
+            let page = JobResults {
                 coverage: "unavailable".into(),
                 gap: true,
                 total: job_summary.targets,
                 confirmed_skips: job_summary.confirmed_skips,
                 skip_counts: job_summary.skip_counts,
                 ..Default::default()
-            });
+            };
+            return self
+                .store
+                .enrich_results_and_summary(&binding, page, None)
+                .await;
         };
         let targets = jobs.targets(key, &request.after, limit).await?;
         // Read after the targets: every acknowledged quarantine was committed first.
@@ -548,6 +822,23 @@ impl Management {
         {
             next.clone_from(&last.target_key);
         }
+        // Collect whole-command targets for accurate batch coverage summary across page boundaries.
+        let mut all_live_results = Vec::new();
+        let mut scan_after = String::new();
+        loop {
+            let chunk = jobs.targets(key, &scan_after, store::MAX_PAGE).await?;
+            if chunk.is_empty() {
+                break;
+            }
+            let full = chunk.len() == store::MAX_PAGE as usize;
+            scan_after.clone_from(&chunk.last().expect("non-empty chunk").key);
+            for target in chunk {
+                all_live_results.push(project(target, &quarantines)?);
+            }
+            if !full || all_live_results.len() as u64 >= MAX_RESULTS {
+                break;
+            }
+        }
         let changed = !matches!(jobs.query(key).await?, JobRecord::Full(current) if current.revision == job.revision);
         let page = JobResults {
             results,
@@ -560,7 +851,10 @@ impl Management {
             gap: changed,
             ..Default::default()
         };
-        self.store.with_quarantine_status(&binding, page).await
+        let page = self.store.with_quarantine_status(&binding, page).await?;
+        self.store
+            .enrich_results_and_summary(&binding, page, Some(all_live_results))
+            .await
     }
 }
 

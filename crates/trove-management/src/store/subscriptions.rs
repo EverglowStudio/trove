@@ -976,17 +976,181 @@ impl ManagementStore {
         Ok(())
     }
 
+    pub(crate) async fn populate_active_run_routes(
+        &self,
+        entries: &mut [SubscriptionEntry],
+    ) -> Result<()> {
+        let mut active_by_cmd: BTreeMap<String, usize> = BTreeMap::new();
+        for (idx, entry) in entries.iter_mut().enumerate() {
+            if let Some(cmd) = entry
+                .runtime
+                .as_option()
+                .and_then(|rt| rt.active_command_id.clone())
+            {
+                entry.active_run_command_id = Some(cmd.clone());
+                active_by_cmd.insert(cmd, idx);
+            }
+        }
+        if active_by_cmd.is_empty() {
+            return Ok(());
+        }
+        let rows = runs::Entity::find()
+            .select_only()
+            .columns([runs::Column::CommandId, runs::Column::StartSelectors])
+            .filter(runs::Column::CommandId.is_in(active_by_cmd.keys().cloned()))
+            .into_tuple::<(String, Vec<u8>)>()
+            .all(&self.connection)
+            .await?;
+        for (cmd, selector_bytes) in rows {
+            if let Some(&idx) = active_by_cmd.get(&cmd)
+                && !selector_bytes.is_empty()
+                && let Ok(start) = unpack::<Start>(&selector_bytes)
+            {
+                entries[idx].active_route_choice = start.route;
+            }
+        }
+        Ok(())
+    }
+
     pub(crate) async fn populate_subscription_summaries(
         &self,
         workspace: &str,
         entries: &mut [SubscriptionEntry],
     ) -> Result<()> {
-        use sea_orm::sea_query::{Cond, JoinType, Query};
+        use sea_orm::sea_query::{Cond, JoinType, Order, Query};
         let mut page = BTreeMap::new();
         for entry in entries {
             entry.settled_quarantine_count = Some(0);
             let id = entry.key.as_option().ok_or(Error::Schema)?.item_id.clone();
             page.insert(id, entry);
+        }
+        let item_ids: Vec<String> = page.keys().cloned().collect();
+
+        // First load the newest SETTLED run (finished_at_ms IS NOT NULL) per subscription.
+        // Starting a new run must preserve the previous settled summary until settlement.
+        let latest_settled_subquery = Query::select()
+            .column(("h", "command_id"))
+            .from_as(runs::Entity, "h")
+            .and_where(
+                Expr::col(("h", "subscription_item_id")).equals(("s", "subscription_item_id")),
+            )
+            .and_where(Expr::col(("h", "finished_at_ms")).is_not_null())
+            .order_by(("h", "command_id"), Order::Desc)
+            .limit(1)
+            .to_owned();
+        let settled_query = Query::select()
+            .column(("s", "subscription_item_id"))
+            .column(("s", "provider_id"))
+            .column(("e", "payload"))
+            .expr_as(Expr::col(("k", "payload")), "skip_payload")
+            .expr_as(Expr::col(("r", "dry_request")).is_not_null(), "preview")
+            .columns(
+                [
+                    "command_id",
+                    "started_at_ms",
+                    "finished_at_ms",
+                    "state",
+                    "error",
+                    "diagnostic_label",
+                    "discovered",
+                    "skipped",
+                    "published",
+                    "failed",
+                ]
+                .map(|name| ("r", name)),
+            )
+            .from_as(states::Entity, "s")
+            .join_as(
+                JoinType::InnerJoin,
+                runs::Entity,
+                "r",
+                Expr::col(("r", "command_id"))
+                    .eq(Expr::SubQuery(None, Box::new(latest_settled_subquery.into()))),
+            )
+            .join_as(JoinType::LeftJoin, rows::Entity, "k", skip_join())
+            .join_as(
+                JoinType::LeftJoin,
+                rows::Entity,
+                "e",
+                Cond::all()
+                    .add(Expr::col(("e", "kind")).eq(records::KIND_SUBSCRIPTION_RUNTIME_EXT))
+                    .add(Expr::col(("e", "workspace")).equals(("s", "workspace_id")))
+                    .add(Expr::col(("e", "provider")).equals(("s", "provider_id")))
+                    .add(Expr::col(("e", "remote_key")).equals(("s", "subscription_item_id"))),
+            )
+            .and_where(Expr::col(("s", "workspace_id")).eq(workspace))
+            .and_where(Expr::col(("s", "subscription_item_id")).is_in(item_ids.clone()))
+            .to_owned();
+
+        let mut settled_runs: BTreeMap<(String, String), (String, SubscriptionLastRun)> =
+            BTreeMap::new();
+        for row in self.connection.query_all(&settled_query).await? {
+            let id: String = row.try_get("", "subscription_item_id")?;
+            let provider: String = row.try_get("", "provider_id")?;
+            if let Some(entry) = page.get_mut(&id)
+                && let Some(payload) = row.try_get::<Option<Vec<u8>>>("", "payload")?
+            {
+                entry.settled_quarantine_count = Some(records::settled_quarantine_count(&payload)?);
+            }
+            let command_id: String = row.try_get("", "command_id")?;
+            let preview: bool = row.try_get("", "preview")?;
+            let skipped =
+                u64::try_from(row.try_get::<i64>("", "skipped")?).map_err(|_| Error::Schema)?;
+            let skip_payload: Option<Vec<u8>> = row.try_get("", "skip_payload")?;
+            let published =
+                u64::try_from(row.try_get::<i64>("", "published")?).map_err(|_| Error::Schema)?;
+            let skip_counts = records::run_skips(skipped, skip_payload.as_deref())?;
+            let preview_candidates = if preview {
+                let discovered = u64::try_from(row.try_get::<i64>("", "discovered")?)
+                    .map_err(|_| Error::Schema)?;
+                Some(discovered.checked_sub(skipped).ok_or(Error::Schema)?)
+            } else {
+                None
+            };
+            let settled = SubscriptionLastRun {
+                skipped,
+                preview_candidates,
+                skip_counts,
+                command_id: command_id.clone(),
+                started_at_ms: row.try_get("", "started_at_ms")?,
+                finished_at_ms: row.try_get("", "finished_at_ms")?,
+                state: row.try_get("", "state")?,
+                error: row.try_get::<Option<i32>>("", "error")?.map(Into::into),
+                diagnostic_label: row.try_get("", "diagnostic_label")?,
+                published,
+                failed: row
+                    .try_get::<i64>("", "failed")?
+                    .try_into()
+                    .map_err(|_| Error::Schema)?,
+                ..Default::default()
+            };
+            settled_runs.insert((provider, command_id), (id, settled));
+        }
+
+        let settled_counts = records::projection_quarantine_counts_in(
+            &self.connection,
+            workspace,
+            settled_runs.keys(),
+        )
+        .await?;
+        let mut has_settled = std::collections::BTreeSet::new();
+        for (key, (id, mut settled)) in settled_runs {
+            settled.projection_quarantined = settled_counts.get(&key).copied().unwrap_or(0);
+            if let Some(entry) = page.get_mut(&id) {
+                entry.last_settled_run = Some(settled.clone()).into();
+                entry.last_run = Some(settled).into();
+                has_settled.insert(id);
+            }
+        }
+
+        // For subscriptions with no settled run yet (e.g., first-ever active or paused run),
+        // fall back to the active/latest run in `last_run` while leaving `last_settled_run` empty.
+        let remaining_ids: Vec<String> = item_ids
+            .into_iter()
+            .filter(|id| !has_settled.contains(id))
+            .collect();
+        if remaining_ids.is_empty() {
+            return Ok(());
         }
         let query = Query::select()
             .column(("s", "subscription_item_id"))
@@ -1002,6 +1166,7 @@ impl ManagementStore {
                 [
                     "command_id",
                     "started_at_ms",
+                    "finished_at_ms",
                     "state",
                     "error",
                     "diagnostic_label",
@@ -1026,7 +1191,7 @@ impl ManagementStore {
                     .add(Expr::col(("e", "remote_key")).equals(("s", "subscription_item_id"))),
             )
             .and_where(Expr::col(("s", "workspace_id")).eq(workspace))
-            .and_where(Expr::col(("s", "subscription_item_id")).is_in(page.keys().cloned()))
+            .and_where(Expr::col(("s", "subscription_item_id")).is_in(remaining_ids))
             .to_owned();
         let mut runs = BTreeMap::new();
         for row in self.connection.query_all(&query).await? {
@@ -1075,6 +1240,7 @@ impl ManagementStore {
                 skip_counts,
                 command_id,
                 started_at_ms: row.try_get("", "started_at_ms")?,
+                finished_at_ms: row.try_get("", "finished_at_ms")?,
                 state: row.try_get("", "state")?,
                 error: row.try_get::<Option<i32>>("", "error")?.map(Into::into),
                 diagnostic_label: row.try_get("", "diagnostic_label")?,
@@ -1224,14 +1390,25 @@ impl ManagementStore {
         after: &str,
         limit: u32,
     ) -> Result<(Vec<SubscriptionDigestRow>, String)> {
+        self.subscription_digests_scoped(None, after, limit).await
+    }
+
+    pub(crate) async fn subscription_digests_scoped(
+        &self,
+        workspace: Option<&str>,
+        after: &str,
+        limit: u32,
+    ) -> Result<(Vec<SubscriptionDigestRow>, String)> {
         let limit = page_limit(limit)?;
         validate::page(after, limit)?;
-        let mut rows = states::Entity::find()
+        let mut query = states::Entity::find()
             .filter(states::Column::SubscriptionItemId.gt(after))
             .order_by_asc(states::Column::SubscriptionItemId)
-            .limit(u64::from(limit) + 1)
-            .all(&self.connection)
-            .await?;
+            .limit(u64::from(limit) + 1);
+        if let Some(workspace) = workspace {
+            query = query.filter(states::Column::WorkspaceId.eq(workspace));
+        }
+        let mut rows = query.all(&self.connection).await?;
         let more = rows.len() > limit as usize;
         rows.truncate(limit as usize);
         let next = if more {
