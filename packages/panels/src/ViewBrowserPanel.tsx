@@ -64,7 +64,7 @@ function formatFieldDisplayValue(value: FieldDisplayValue): string {
       return `${mins}:${String(secs).padStart(2, "0")}`;
     }
     case "string_list":
-      return value.values.join(", ");
+      return (value.values ?? []).join(", ");
     case "rating100":
       return describeRating100(value.value).label;
     case "progress":
@@ -197,25 +197,30 @@ export function ViewBrowserPanel(props: ViewBrowserPanelProps) {
   const effectiveCanRate = (canRate ?? true) && snapshot.capabilities.can_rate;
   const effectiveCanEdit = (canEditView ?? true) && snapshot.capabilities.can_edit_view;
 
-  const rowIds = useMemo(() => snapshot.rows.map((r) => r.row_id), [snapshot.rows]);
+  const snapshotRows = snapshot.rows ?? [];
+  const snapshotSections = snapshot.sections ?? [];
+  const supportedLayouts = snapshot.capabilities.supported_layouts ?? [];
+  const visibleColumns = snapshot.list_columns?.visible_columns ?? [];
+
+  const rowIds = useMemo(() => snapshotRows.map((r) => r.row_id), [snapshotRows]);
   const rowsById = useMemo(() => {
     const map = new Map<string, ViewRow>();
-    for (const row of snapshot.rows) {
+    for (const row of snapshotRows) {
       map.set(row.row_id, row);
     }
     return map;
-  }, [snapshot.rows]);
+  }, [snapshotRows]);
 
   const headerColumns = useMemo<ListHeaderColumn[]>(
     () =>
-      snapshot.list_columns.visible_columns.map((col) => ({
+      visibleColumns.map((col) => ({
         fieldKey: col.field_key,
         label: col.label,
         width: col.width,
         minWidth: col.min_width,
         sortable: col.sortable,
       })),
-    [snapshot.list_columns.visible_columns],
+    [visibleColumns],
   );
 
   const activateRow = useCallback(
@@ -284,7 +289,8 @@ export function ViewBrowserPanel(props: ViewBrowserPanelProps) {
     } else if (notice.notice === "definition_updated") {
       message = "View definition was updated.";
     } else if (notice.notice === "seed_updated") {
-      message = `Random order seed updated for scope [${notice.scope.join(", ") || "root"}].`;
+      const scope = notice.scope ?? [];
+      message = `Random order seed updated for scope [${scope.join(", ") || "root"}].`;
     } else if (notice.notice === "cursor_invalidated") {
       message = "Pagination cursor changed; refresh to relocate from your anchor.";
     }
@@ -303,7 +309,9 @@ export function ViewBrowserPanel(props: ViewBrowserPanelProps) {
   };
 
   const renderPhaseBody = () => {
-    const { phase, search, rows, sections, layout } = snapshot;
+    const { phase, search, layout } = snapshot;
+    const rows = snapshotRows;
+    const sections = snapshotSections;
 
     // A04: Search readiness states MUST NOT report zero hits while index is building/catching up.
     if (phase.phase === "index_preparing" || (search.is_active && search.readiness === "preparing")) {
@@ -367,27 +375,31 @@ export function ViewBrowserPanel(props: ViewBrowserPanelProps) {
     }
     if (layout === "column" && snapshot.column_navigator) {
       const nav = snapshot.column_navigator;
+      const navColumns = nav.columns ?? [];
+      const collapsedAncestors = nav.breadcrumb_collapsed_ancestors ?? [];
+      const visibleColumnIndices = nav.visible_column_indices ?? [];
       return (
         <div data-testid="view-column-layout">
           <div className="trove-toolbar-group" style={{ marginBottom: "8px" }}>
             <button
               type="button"
               className="trove-btn"
-              disabled={nav.columns.length <= 1 && !nav.inspector_file}
+              disabled={navColumns.length <= 1 && !nav.inspector_file}
               onClick={() => onIntent({ kind: "column_back" })}
             >
               Back
             </button>
-            {nav.breadcrumb_collapsed_ancestors.length > 0 && (
+            {collapsedAncestors.length > 0 && (
               <span className="trove-disabled-reason" data-testid="column-breadcrumbs">
-                {nav.breadcrumb_collapsed_ancestors.join(" / ")}
+                {collapsedAncestors.join(" / ")}
               </span>
             )}
           </div>
           <div className="trove-column-browser">
-            {nav.visible_column_indices.map((colIdx) => {
-              const col = nav.columns[colIdx];
+            {visibleColumnIndices.map((colIdx) => {
+              const col = navColumns[colIdx];
               if (!col) return null;
+              const colRows = col.rows ?? [];
               return (
                 <section
                   key={`${col.column_index}-${col.title}`}
@@ -396,9 +408,9 @@ export function ViewBrowserPanel(props: ViewBrowserPanelProps) {
                 >
                   <div className="trove-section-header">
                     <span>{col.title}</span>
-                    <span>{col.rows.length}</span>
+                    <span>{colRows.length}</span>
                   </div>
-                  {col.rows.map((row) => (
+                  {colRows.map((row) => (
                     <button
                       key={row.row_id}
                       type="button"
@@ -625,9 +637,9 @@ export function ViewBrowserPanel(props: ViewBrowserPanelProps) {
         </div>
 
         <div className="trove-toolbar-group">
-          {snapshot.capabilities.supported_layouts.length > 1 && (
+          {supportedLayouts.length > 1 && (
             <div role="group" aria-label="View layout" className="trove-toolbar-group">
-              {snapshot.capabilities.supported_layouts.map((mode) => (
+              {supportedLayouts.map((mode) => (
                 <button
                   key={mode}
                   type="button"
@@ -736,7 +748,7 @@ export function ViewBrowserPanel(props: ViewBrowserPanelProps) {
           Previous page
         </button>
         <span>
-          {snapshot.rows.length} shown · {snapshot.total_rows} total
+          {snapshotRows.length} shown · {snapshot.total_rows} total
         </span>
         <button
           type="button"

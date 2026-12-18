@@ -4,6 +4,8 @@ import {
   ActionBarPanel,
   InspectorPanel,
   JobsActivityPanel,
+  normalizeItemVersion,
+  normalizeViewSpec,
   RatingWorkspacePanel,
   ViewBrowserPanel,
   ViewEditorPanel,
@@ -15,10 +17,12 @@ import type {
   ActivitySnapshot,
   InspectorIntent,
   InspectorSnapshot,
+  ItemVersion,
   ViewEditorIntent,
   ViewEditorSnapshot,
   ViewIntent,
   ViewSessionSnapshot,
+  ViewSpec,
 } from "../src/types.ts";
 import {
   act,
@@ -367,6 +371,20 @@ describe("ViewBrowserPanel", () => {
     expect(activeMount.container.querySelector('[data-testid="column-breadcrumbs"]')?.textContent).toBe(
       "Root",
     );
+
+    // Rust-serialized seed_updated refresh notice with omitted empty `scope`
+    activeMount.rerender(
+      <ViewBrowserPanel
+        snapshot={makeViewSnapshot({
+          refresh_notice: { notice: "seed_updated" },
+          rows: [{ row_id: "row-bare", title: "Bare Row" }],
+        })}
+        onIntent={(i) => intents.push(i)}
+      />,
+    );
+    expect(
+      activeMount.container.querySelector('[data-testid="refresh-notice"]')?.textContent,
+    ).toContain("scope [root]");
   });
 });
 
@@ -470,7 +488,7 @@ describe("InspectorPanel & ActionBarPanel", () => {
       latest_undo: {
         work_id: "work-1",
         restore_rating100: null,
-        confirmed_version: [{ peer_id: 1, counter: 4 }],
+        confirmed_version: [{ peer_id: "1", counter: 4 }],
         original_command_id: "cmd-rate-1",
         retain_playback: true,
       },
@@ -571,7 +589,7 @@ describe("ViewEditorPanel", () => {
             phase: "conflict",
             resolution: {
               current_remote: { item_id: "view-1", spec: remoteSpec, enabled: true },
-              remote_version: [{ peer_id: 2, counter: 9 }],
+              remote_version: [{ peer_id: "2", counter: 9 }],
               local_draft: mountChanged.draft,
             },
           },
@@ -613,6 +631,353 @@ describe("ViewEditorPanel", () => {
         new_name: "Similar Media (Copy)",
       },
     ]);
+  });
+
+  it("renders and edits actual Rust-serialized recent_imports and similar ViewSpecs with omitted Vec fields without crashing (P1 #19)", () => {
+    // Exact serde_json shape emitted by Rust `trove_core::library::views::presets`:
+    // `#[serde(default, skip_serializing_if = "Vec::is_empty")]` omits `scope` on root ordering rules,
+    // omits empty `fields`, `inspector`, `actions`, `groups`, `orders`, and `mount.subroot`.
+    const rustRecentImportsJson = JSON.stringify({
+      version: 1,
+      name: "Recent Imports",
+      source: { kind: "Works" },
+      query: {
+        groups: ["work.importDay"],
+        orders: [
+          // Root order rule: `scope` omitted by Rust skip_serializing_if = "Vec::is_empty"
+          { kind: { kind: "field", field: "work.importDay", direction: "desc" } },
+          {
+            scope: ["work.importDay"],
+            kind: { kind: "field", field: "work.latestImport", direction: "desc" },
+          },
+          {
+            scope: ["work.importDay"],
+            kind: { kind: "field", field: "work.id", direction: "asc" },
+          },
+        ],
+        group_tz: "Asia/Shanghai",
+      },
+      presentation: {
+        layout: "list",
+        // Omitted `fields` and `inspector` as when empty in Rust JSON
+      },
+      // Omitted `actions` and `mount`
+    });
+
+    const rustSimilarJson = JSON.stringify({
+      version: 1,
+      name: "similar",
+      source: { kind: "Similar" },
+      query: {
+        groups: ["similarity", "savingsBand", "cluster"],
+        orders: [
+          // Root order rule: `scope` omitted by Rust skip_serializing_if = "Vec::is_empty"
+          { kind: { kind: "field", field: "tierOrder", direction: "asc" } },
+          {
+            scope: ["similarity"],
+            kind: { kind: "field", field: "savingsBandOrder", direction: "asc" },
+          },
+          {
+            scope: ["similarity", "savingsBand"],
+            kind: { kind: "random", seed: "6b8e34c1" },
+          },
+          {
+            scope: ["similarity", "savingsBand", "cluster"],
+            kind: { kind: "field", field: "clarityRank", direction: "asc" },
+          },
+        ],
+        group_tz: "Asia/Shanghai",
+      },
+      presentation: {
+        layout: "list",
+        fields: [{ key: "clarityRank", format: "number" }],
+        // `inspector` omitted
+      },
+      // `actions` omitted
+      mount: {
+        definition: { kind: "similar" },
+        matching: { kind: "all" },
+        // `subroot` omitted by Rust skip_serializing_if = "Vec::is_empty"
+      },
+    });
+
+    const recentImportsSpec = JSON.parse(rustRecentImportsJson) as ViewSpec;
+    const similarSpec = JSON.parse(rustSimilarJson) as ViewSpec;
+
+    expect(normalizeViewSpec(recentImportsSpec).query.orders[0]?.scope).toEqual([]);
+    expect(normalizeViewSpec(recentImportsSpec).presentation.fields).toEqual([]);
+    expect(normalizeViewSpec(recentImportsSpec).presentation.inspector).toEqual([]);
+    expect(normalizeViewSpec(recentImportsSpec).actions).toEqual([]);
+
+    const intents: ViewEditorIntent[] = [];
+    activeMount = mountReact(
+      <ViewEditorPanel
+        snapshot={makeEditorSnapshot({
+          draft: recentImportsSpec,
+          order_targets: [
+            {
+              order_index: 0,
+              scope: [],
+              sorts_group_field: "work.importDay",
+              scope_valid: true,
+            },
+          ],
+        })}
+        onIntent={(i) => intents.push(i)}
+      />,
+    );
+
+    // 1. Root order row renders "Root []" cleanly without crashing on omitted `scope`
+    expect(
+      activeMount.container.querySelector('[data-testid="editor-order-row-0"]')?.textContent,
+    ).toContain("Root []");
+
+    // Flip direction on root ordering rule
+    fireEvent(activeMount.container.querySelector('[data-testid="editor-order-flip-0"]')!, "click");
+    expect(intents).toContainEqual({
+      kind: "set_order_direction",
+      index: 0,
+      direction: "asc",
+    });
+
+    // Add a presentation field even when `fields` and `inspector` were omitted
+    fireEvent(activeMount.container.querySelector('[data-testid="editor-add-field-button"]')!, "click");
+    expect(intents).toContainEqual({
+      kind: "set_presentation",
+      presentation: {
+        layout: "list",
+        fields: [{ key: "work.title", format: "text" }],
+        inspector: [],
+      },
+    });
+
+    // 2. Rerender with Rust-serialized `similar` ViewSpec (omitted root `scope`, omitted `inspector`,
+    // omitted `actions`, and `mount` omitting `subroot` & `publish`)
+    intents.length = 0;
+    activeMount.rerender(
+      <ViewEditorPanel
+        snapshot={makeEditorSnapshot({
+          draft: similarSpec,
+          order_targets: [
+            {
+              order_index: 0,
+              sorts_group_field: "similarity",
+              scope_valid: true,
+            },
+          ],
+        })}
+        onIntent={(i) => intents.push(i)}
+      />,
+    );
+
+    expect(
+      activeMount.container.querySelector('[data-testid="editor-order-row-0"]')?.textContent,
+    ).toContain("Root []");
+    expect(
+      activeMount.container.querySelector('[data-testid="editor-mount-summary"]')?.textContent,
+    ).toContain("Unpublished");
+
+    // Flip root order rule on `similar`
+    fireEvent(activeMount.container.querySelector('[data-testid="editor-order-flip-0"]')!, "click");
+    expect(intents).toContainEqual({
+      kind: "set_order_direction",
+      index: 0,
+      direction: "desc",
+    });
+
+    // Remove existing presentation field
+    fireEvent(
+      activeMount.container.querySelector('[data-testid="editor-remove-field-clarityRank"]')!,
+      "click",
+    );
+    expect(intents).toContainEqual({
+      kind: "set_presentation",
+      presentation: {
+        layout: "list",
+        fields: [],
+        inspector: [],
+      },
+    });
+
+    // Toggle mount publish and clear mount cleanly with omitted `subroot`
+    fireEvent(
+      activeMount.container.querySelector('[data-testid="editor-mount-publish-toggle"]')!,
+      "click",
+    );
+    expect(intents).toContainEqual({
+      kind: "set_mount",
+      mount: {
+        definition: { kind: "similar" },
+        matching: { kind: "all" },
+        subroot: [],
+        publish: true,
+      },
+    });
+
+    fireEvent(
+      activeMount.container.querySelector('[data-testid="editor-clear-mount-button"]')!,
+      "click",
+    );
+    expect(intents).toContainEqual({
+      kind: "set_mount",
+      mount: null,
+    });
+  });
+
+  it("preserves lossless u64::MAX peer_id across ActionBarPanel Undo, InspectorPanel rating, and ViewEditorPanel conflict rebase/save (P1 #20)", () => {
+    const U64_MAX = "18446744073709551615";
+
+    // Helper accepts decimal string, bigint, and safe integers; rejects precision-lost JS numbers
+    expect(
+      normalizeItemVersion([
+        { peer_id: U64_MAX, counter: 1 },
+        { peer_id: 18446744073709551615n, counter: 2 },
+        { peer_id: 42, counter: 3 },
+      ]),
+    ).toEqual([
+      { peer_id: U64_MAX, counter: 1 },
+      { peer_id: U64_MAX, counter: 2 },
+      { peer_id: "42", counter: 3 },
+    ]);
+    expect(() =>
+      normalizeItemVersion([{ peer_id: Number(18446744073709551615n), counter: 1 }]),
+    ).toThrow(RangeError);
+
+    // 1. ActionBarPanel Undo lossless JSON round-trip with u64::MAX peer_id
+    const actionIntents: ActionIntent[] = [];
+    const rawActionSnapshotJson = JSON.stringify({
+      commands: {},
+      active_by_entity: {},
+      unresolved_count: 0,
+      latest_undo: {
+        work_id: "work-u64",
+        restore_rating100: 60,
+        confirmed_version: [{ peer_id: U64_MAX, counter: 11 }],
+        original_command_id: "cmd-rate-u64",
+        retain_playback: true,
+      },
+      closed: false,
+    });
+    const parsedActionSnapshot = JSON.parse(rawActionSnapshotJson) as ActionCenterSnapshot;
+
+    activeMount = mountReact(
+      <ActionBarPanel
+        snapshot={parsedActionSnapshot}
+        createCommandId={() => "cmd-undo-u64"}
+        onIntent={(i) => actionIntents.push(i)}
+      />,
+    );
+
+    fireEvent(activeMount.container.querySelector('[data-testid="rating-undo-button"]')!, "click");
+    expect(actionIntents).toHaveLength(1);
+    const undoWireJson = JSON.stringify(actionIntents[0]);
+    expect(undoWireJson).toContain(`"peer_id":"${U64_MAX}"`);
+    const roundTrippedUndo = JSON.parse(undoWireJson) as Extract<
+      ActionIntent,
+      { kind: "dispatch_undo" }
+    >;
+    expect(roundTrippedUndo.undo_token.confirmed_version).toEqual([
+      { peer_id: U64_MAX, counter: 11 },
+    ]);
+
+    // 2. InspectorPanel forwards exact lossless u64::MAX expected_version on rating actions
+    const ratedVersions: Array<ItemVersion | null | undefined> = [];
+    const rawInspectorSnapshotJson = JSON.stringify({
+      generation: 2,
+      phase: { phase: "ready" },
+      can_preview: true,
+      can_rate: true,
+      detail: {
+        title: "u64-work",
+        media_count: 1,
+        rating100: null,
+        disambiguation: { kind: "single_work", work_id: "work-u64", work_title: "u64-work" },
+        expected_version: [{ peer_id: U64_MAX, counter: 7 }],
+      },
+    });
+    const parsedInspectorSnapshot = JSON.parse(rawInspectorSnapshotJson) as InspectorSnapshot;
+
+    activeMount.rerender(
+      <InspectorPanel
+        snapshot={parsedInspectorSnapshot}
+        onIntent={() => {}}
+        onRateWork={(_workId, _stars, expectedVersion) => ratedVersions.push(expectedVersion)}
+      />,
+    );
+    fireEvent(activeMount.container.querySelector('[data-star="5"]')!, "click");
+    expect(ratedVersions).toEqual([[{ peer_id: U64_MAX, counter: 7 }]]);
+
+    // 3. ViewEditorPanel conflict rebase & Save round-trip with u64::MAX remote_version
+    const editorIntents: ViewEditorIntent[] = [];
+    const rebasedVersions: ItemVersion[] = [];
+    const rawConflictSnapshotJson = JSON.stringify(
+      makeEditorSnapshot({
+        phase: {
+          phase: "conflict",
+          resolution: {
+            current_remote: {
+              item_id: "view-u64",
+              spec: {
+                version: 1,
+                name: "Remote View",
+                source: { kind: "Works" },
+                query: {
+                  orders: [{ kind: { kind: "field", field: "work.title", direction: "asc" } }],
+                },
+                presentation: { layout: "list" },
+              },
+              enabled: true,
+            },
+            remote_version: [{ peer_id: U64_MAX, counter: 19 }],
+            local_draft: {
+              version: 1,
+              name: "Local Draft",
+              source: { kind: "Works" },
+              query: {
+                orders: [{ kind: { kind: "field", field: "work.latestImport", direction: "desc" } }],
+              },
+              presentation: { layout: "gallery" },
+            },
+          },
+        },
+      }),
+    );
+    const parsedConflictSnapshot = JSON.parse(rawConflictSnapshotJson) as ViewEditorSnapshot;
+
+    activeMount.rerender(
+      <ViewEditorPanel
+        snapshot={parsedConflictSnapshot}
+        createCommandId={() => "cmd-editor-u64"}
+        onConflictRebase={(remoteVersion) => rebasedVersions.push(remoteVersion)}
+        onIntent={(i) => editorIntents.push(i)}
+      />,
+    );
+
+    expect(
+      activeMount.container.querySelector('[data-testid="conflict-remote-version"]')?.textContent,
+    ).toContain(`${U64_MAX}@19`);
+
+    fireEvent(
+      activeMount.container.querySelector('[data-testid="conflict-rebase-local-button"]')!,
+      "click",
+    );
+    expect(rebasedVersions).toEqual([[{ peer_id: U64_MAX, counter: 19 }]]);
+    expect(JSON.stringify(rebasedVersions[0])).toContain(`"peer_id":"${U64_MAX}"`);
+    expect(editorIntents[0]).toEqual({
+      kind: "resolve_conflict_rebase_retry",
+      command_id: "cmd-editor-u64",
+      resolved_spec:
+        parsedConflictSnapshot.phase.phase === "conflict"
+          ? parsedConflictSnapshot.phase.resolution.local_draft
+          : parsedConflictSnapshot.draft,
+    });
+
+    // Save intent after rebase back to editing phase
+    fireEvent(activeMount.container.querySelector('[data-testid="editor-save-button"]')!, "click");
+    expect(editorIntents[1]).toEqual({
+      kind: "save",
+      command_id: "cmd-editor-u64",
+    });
   });
 });
 

@@ -1,4 +1,15 @@
 export type * from "./types.ts";
+export {
+  normalizeAppViewQuery,
+  normalizeItemPeerVersion,
+  normalizeItemVersion,
+  normalizePeerId,
+  normalizeScopedOrder,
+  normalizeUndoToken,
+  normalizeViewMountSpec,
+  normalizeViewPresentation,
+  normalizeViewSpec,
+} from "./types.ts";
 
 export { ViewBrowserPanel } from "./ViewBrowserPanel.tsx";
 export type { ViewBrowserPanelBaseProps, ViewBrowserPanelProps } from "./ViewBrowserPanel.tsx";

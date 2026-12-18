@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { describeRating100, EmptyState, RatingControl } from "@trove/components";
 import type { StarRating } from "@trove/components";
+import { normalizeItemVersion } from "./types.ts";
 import type {
   DisambiguationState,
   InspectorDetail,
@@ -8,14 +9,22 @@ import type {
   InspectorMemberSummary,
   InspectorRelation,
   InspectorSnapshot,
+  ItemVersion,
 } from "./types.ts";
 import { useSnapshotInput } from "./useSnapshotInput.ts";
 import type { SnapshotInputProps } from "./useSnapshotInput.ts";
 
 export interface InspectorPanelBaseProps {
   readonly onIntent: (intent: InspectorIntent) => void;
-  readonly onRateWork?: (workId: string, stars: StarRating) => void;
-  readonly onClearWorkRating?: (workId: string) => void;
+  readonly onRateWork?: (
+    workId: string,
+    stars: StarRating,
+    expectedVersion?: ItemVersion | null,
+  ) => void;
+  readonly onClearWorkRating?: (
+    workId: string,
+    expectedVersion?: ItemVersion | null,
+  ) => void;
   readonly onOpenMember?: (member: InspectorMemberSummary) => void;
   readonly onSelectRelation?: (relation: InspectorRelation) => void;
   readonly canWriteRating?: boolean;
@@ -118,7 +127,13 @@ export function InspectorPanel(props: InspectorPanelProps) {
   }
 
   const workId = resolvedWorkId(detail.disambiguation);
-  const ratingLocked = detail.locked_fields.includes("rating100");
+  const lockedFields = detail.locked_fields ?? [];
+  const relations = detail.relations ?? [];
+  const fields = detail.fields ?? [];
+  const members = detail.members ?? [];
+  const expectedVersion: ItemVersion | null =
+    detail.expected_version != null ? normalizeItemVersion(detail.expected_version) : null;
+  const ratingLocked = lockedFields.includes("rating100");
   const ratingDisabled = !snapshot.can_rate || !canWriteRating || workId === null;
   const effectiveDisabledReason = !canWriteRating
     ? (writeDisabledReason ?? "Rating writes are unavailable in this host")
@@ -172,7 +187,7 @@ export function InspectorPanel(props: InspectorPanelProps) {
           data-testid="inspector-disambiguation-picker"
         >
           <strong>This file belongs to multiple Works — choose one before rating:</strong>
-          {detail.disambiguation.candidates.map((candidate) => {
+          {(detail.disambiguation.candidates ?? []).map((candidate) => {
             const chosen = detail.disambiguation.kind === "ambiguous_multi_work" &&
               detail.disambiguation.chosen_work_id === candidate.work_id;
             return (
@@ -208,7 +223,7 @@ export function InspectorPanel(props: InspectorPanelProps) {
           onRate={(stars) => {
             if (!workId) return;
             if (onRateWork) {
-              onRateWork(workId, stars);
+              onRateWork(workId, stars, expectedVersion);
             } else {
               onIntent({
                 kind: "prepare_write_action",
@@ -220,7 +235,7 @@ export function InspectorPanel(props: InspectorPanelProps) {
           onClear={() => {
             if (!workId) return;
             if (onClearWorkRating) {
-              onClearWorkRating(workId);
+              onClearWorkRating(workId, expectedVersion);
             } else {
               onIntent({
                 kind: "prepare_write_action",
@@ -232,10 +247,10 @@ export function InspectorPanel(props: InspectorPanelProps) {
         />
       </section>
 
-      {detail.relations.length > 0 && (
+      {relations.length > 0 && (
         <section aria-label="Relations" data-testid="inspector-relations">
           <div className="trove-chips">
-            {detail.relations.map((rel) => (
+            {relations.map((rel) => (
               <button
                 key={`${rel.relation}:${rel.target_id}`}
                 type="button"
@@ -251,9 +266,9 @@ export function InspectorPanel(props: InspectorPanelProps) {
         </section>
       )}
 
-      {detail.fields.length > 0 && (
+      {fields.length > 0 && (
         <dl className="trove-editor-section" data-testid="inspector-fields">
-          {detail.fields.map((field) => (
+          {fields.map((field) => (
             <div key={field.key} style={{ display: "flex", justifyContent: "space-between", gap: "8px" }}>
               <dt className="trove-disabled-reason">{field.key}</dt>
               <dd style={{ margin: 0, fontSize: "12px" }}>
@@ -264,7 +279,7 @@ export function InspectorPanel(props: InspectorPanelProps) {
                     : field.value.kind === "rating100"
                       ? describeRating100(field.value.value).label
                       : field.value.kind === "string_list"
-                        ? field.value.values.join(", ")
+                        ? (field.value.values ?? []).join(", ")
                         : field.value.kind}
               </dd>
             </div>
@@ -272,10 +287,10 @@ export function InspectorPanel(props: InspectorPanelProps) {
         </dl>
       )}
 
-      {detail.members.length > 0 && (
+      {members.length > 0 && (
         <section aria-label="Work members" data-testid="inspector-members">
           <div className="trove-toolbar-group" style={{ flexDirection: "column", alignItems: "stretch" }}>
-            {detail.members.map((member) => (
+            {members.map((member) => (
               <button
                 key={member.binding_id}
                 type="button"

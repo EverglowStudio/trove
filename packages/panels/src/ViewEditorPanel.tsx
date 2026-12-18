@@ -1,16 +1,18 @@
 import { useState } from "react";
 import { CapabilityButton } from "@trove/components";
+import { normalizeItemVersion, normalizeViewSpec } from "./types.ts";
 import type {
   ActionScope,
   AppPredicate,
   FieldFormat,
+  ItemVersion,
   OrderDirection,
-  ScopedOrder,
   ViewEditorIntent,
   ViewEditorSnapshot,
   ViewLayout,
   ViewSource,
   ViewSourceKind,
+  ViewSpec,
 } from "./types.ts";
 import { useSnapshotInput } from "./useSnapshotInput.ts";
 import type { SnapshotInputProps } from "./useSnapshotInput.ts";
@@ -32,6 +34,7 @@ export interface EditorActionOption {
 
 export interface ViewEditorPanelBaseProps {
   readonly onIntent: (intent: ViewEditorIntent) => void;
+  readonly onConflictRebase?: (remoteVersion: ItemVersion, resolvedSpec: ViewSpec) => void;
   readonly availableSources?: readonly ViewSourceKind[];
   readonly availableFields?: readonly EditorFieldOption[];
   readonly availableActions?: readonly EditorActionOption[];
@@ -113,8 +116,8 @@ function viewSourceToKind(source: ViewSource): ViewSourceKind {
 
 function describePredicate(pred: AppPredicate | null | undefined): string {
   if (!pred) return "No filter (all visible items)";
-  if ("all" in pred) return `ALL(${pred.all.map(describePredicate).join(" AND ")})`;
-  if ("any" in pred) return `ANY(${pred.any.map(describePredicate).join(" OR ")})`;
+  if ("all" in pred) return `ALL(${(pred.all ?? []).map(describePredicate).join(" AND ")})`;
+  if ("any" in pred) return `ANY(${(pred.any ?? []).map(describePredicate).join(" OR ")})`;
   if ("not" in pred) return `NOT(${describePredicate(pred.not)})`;
   if ("time_range" in pred) {
     return `${pred.time_range.field} in [${pred.time_range.timezone}]`;
@@ -129,6 +132,7 @@ function defaultCommandId(): string {
 export function ViewEditorPanel(props: ViewEditorPanelProps) {
   const {
     onIntent,
+    onConflictRebase,
     availableSources = DEFAULT_SOURCES,
     availableFields = DEFAULT_FIELDS,
     availableActions = DEFAULT_ACTIONS,
@@ -138,24 +142,40 @@ export function ViewEditorPanel(props: ViewEditorPanelProps) {
 
   const snapshot = useSnapshotInput(props);
   const { draft, permissions, phase, preview, source_change_impact: impact } = snapshot;
+  const normalizedDraft = normalizeViewSpec(draft);
 
   const [minStarsDraft, setMinStarsDraft] = useState(4);
   const [newGroupField, setNewGroupField] = useState(availableFields[0]?.key ?? "work.source");
   const [newOrderField, setNewOrderField] = useState(availableFields[0]?.key ?? "work.rating100");
   const [newOrderDirection, setNewOrderDirection] = useState<OrderDirection>("desc");
-  const [saveAsName, setSaveAsName] = useState(`${draft.name} (Copy)`);
+  const [newPresentationField, setNewPresentationField] = useState(
+    availableFields[0]?.key ?? "work.title",
+  );
+  const [saveAsName, setSaveAsName] = useState(`${normalizedDraft.name} (Copy)`);
 
-  const groups = draft.query.groups ?? [];
-  const orders: readonly ScopedOrder[] = draft.query.orders ?? [];
-  const actions = draft.actions ?? [];
+  const groups = normalizedDraft.query.groups;
+  const orders = normalizedDraft.query.orders;
+  const presentationFields = normalizedDraft.presentation.fields;
+  const presentationInspector = normalizedDraft.presentation.inspector;
+  const actions = normalizedDraft.actions;
+  const validationErrors = snapshot.validation_errors ?? [];
+  const orderTargets = snapshot.order_targets ?? [];
+  const invalidatedOrderIndices = snapshot.invalidated_order_indices ?? [];
+
+  const invalidPredicateFields = impact?.invalid_predicate_fields ?? [];
+  const invalidGroups = impact?.invalid_groups ?? [];
+  const invalidOrderIndices = impact?.invalid_order_indices ?? [];
+  const invalidPresentationFields = impact?.invalid_presentation_fields ?? [];
+  const invalidInspectorFields = impact?.invalid_inspector_fields ?? [];
+  const invalidActions = impact?.invalid_actions ?? [];
 
   const hasSourceImpact =
-    impact.invalid_predicate_fields.length > 0 ||
-    impact.invalid_groups.length > 0 ||
-    impact.invalid_order_indices.length > 0 ||
-    impact.invalid_presentation_fields.length > 0 ||
-    impact.invalid_inspector_fields.length > 0 ||
-    impact.invalid_actions.length > 0;
+    invalidPredicateFields.length > 0 ||
+    invalidGroups.length > 0 ||
+    invalidOrderIndices.length > 0 ||
+    invalidPresentationFields.length > 0 ||
+    invalidInspectorFields.length > 0 ||
+    invalidActions.length > 0;
 
   const mountDiff = preview?.mount_diff ?? null;
   const showMountDiffGate =
@@ -163,8 +183,8 @@ export function ViewEditorPanel(props: ViewEditorPanelProps) {
 
   const saveBlockedReason = !permissions.can_write_views
     ? "Read-only permission: use Save As to create a copy"
-    : snapshot.validation_errors.length > 0
-      ? snapshot.validation_errors[0] ?? "Resolve validation errors before saving"
+    : validationErrors.length > 0
+      ? validationErrors[0] ?? "Resolve validation errors before saving"
       : snapshot.mount_confirmation_required && !snapshot.mount_changes_confirmed
         ? "Preview and confirm directory mount changes before saving"
         : null;
@@ -186,7 +206,7 @@ export function ViewEditorPanel(props: ViewEditorPanelProps) {
               type="text"
               className="trove-input"
               aria-label="View name"
-              value={draft.name}
+              value={normalizedDraft.name}
               data-testid="editor-name-input"
               onChange={(e) => onIntent({ kind: "set_name", name: e.target.value })}
             />
@@ -227,10 +247,10 @@ export function ViewEditorPanel(props: ViewEditorPanelProps) {
         </div>
       )}
 
-      {snapshot.validation_errors.length > 0 && (
+      {validationErrors.length > 0 && (
         <div className="trove-banner" data-tone="error" role="alert" data-testid="editor-validation-errors">
           <ul style={{ margin: 0, paddingLeft: "18px" }}>
-            {snapshot.validation_errors.map((err, idx) => (
+            {validationErrors.map((err, idx) => (
               <li key={idx}>{err}</li>
             ))}
           </ul>
@@ -250,7 +270,7 @@ export function ViewEditorPanel(props: ViewEditorPanelProps) {
           <select
             className="trove-select"
             aria-label="Data source"
-            value={viewSourceToKind(draft.source)}
+            value={viewSourceToKind(normalizedDraft.source)}
             data-testid="editor-source-select"
             onChange={(e) =>
               onIntent({
@@ -270,9 +290,9 @@ export function ViewEditorPanel(props: ViewEditorPanelProps) {
         {hasSourceImpact && (
           <div className="trove-banner" data-tone="warning" role="alert" data-testid="editor-source-impact">
             <span>
-              Changing source invalidated rules (predicates: {impact.invalid_predicate_fields.length},
-              groups: {impact.invalid_groups.length}, orders: {impact.invalid_order_indices.length},
-              fields: {impact.invalid_presentation_fields.length}, actions: {impact.invalid_actions.length}).
+              Changing source invalidated rules (predicates: {invalidPredicateFields.length},
+              groups: {invalidGroups.length}, orders: {invalidOrderIndices.length},
+              fields: {invalidPresentationFields.length}, actions: {invalidActions.length}).
             </span>
             <button
               type="button"
@@ -289,7 +309,7 @@ export function ViewEditorPanel(props: ViewEditorPanelProps) {
       <div className="trove-editor-section">
         <h4>Filters</h4>
         <div className="trove-disabled-reason" data-testid="editor-predicate-summary">
-          {describePredicate(draft.query.where)}
+          {describePredicate(normalizedDraft.query.where)}
         </div>
         <div className="trove-toolbar-group">
           <select
@@ -405,8 +425,8 @@ export function ViewEditorPanel(props: ViewEditorPanelProps) {
       <div className="trove-editor-section">
         <h4>Scoped ordering</h4>
         {orders.map((order, idx) => {
-          const desc = snapshot.order_targets.find((t) => t.order_index === idx);
-          const invalidScope = snapshot.invalidated_order_indices.includes(idx);
+          const desc = orderTargets.find((t) => t.order_index === idx);
+          const invalidScope = invalidatedOrderIndices.includes(idx);
           const scopeLabel = order.scope.length === 0 ? "Root []" : `[${order.scope.join(" → ")}]`;
           const targetLabel = desc
             ? desc.sorts_group_field
@@ -442,6 +462,7 @@ export function ViewEditorPanel(props: ViewEditorPanelProps) {
                   <button
                     type="button"
                     className="trove-btn"
+                    data-testid={`editor-order-flip-${idx}`}
                     onClick={() =>
                       onIntent({
                         kind: "set_order_direction",
@@ -551,9 +572,11 @@ export function ViewEditorPanel(props: ViewEditorPanelProps) {
               key={layout}
               type="button"
               className={
-                draft.presentation.layout === layout ? "trove-btn trove-btn-primary" : "trove-btn"
+                normalizedDraft.presentation.layout === layout
+                  ? "trove-btn trove-btn-primary"
+                  : "trove-btn"
               }
-              aria-pressed={draft.presentation.layout === layout}
+              aria-pressed={normalizedDraft.presentation.layout === layout}
               onClick={() => onIntent({ kind: "set_layout", layout })}
             >
               {layout}
@@ -561,14 +584,15 @@ export function ViewEditorPanel(props: ViewEditorPanelProps) {
           ))}
         </div>
 
-        <div className="trove-chips">
-          {draft.presentation.fields.map((field, idx) => (
-            <span key={field.key} className="trove-chip">
+        <div className="trove-chips" data-testid="editor-presentation-fields">
+          {presentationFields.map((field, idx) => (
+            <span key={`${field.key}-${idx}`} className="trove-chip">
               <span>{field.key}</span>
               {idx > 0 && (
                 <button
                   type="button"
                   className="trove-btn trove-btn-quiet"
+                  aria-label={`Move field ${field.key} earlier`}
                   onClick={() =>
                     onIntent({
                       kind: "reorder_presentation_field",
@@ -580,8 +604,61 @@ export function ViewEditorPanel(props: ViewEditorPanelProps) {
                   ←
                 </button>
               )}
+              <button
+                type="button"
+                className="trove-btn trove-btn-quiet"
+                aria-label={`Remove field ${field.key}`}
+                data-testid={`editor-remove-field-${field.key}`}
+                onClick={() =>
+                  onIntent({
+                    kind: "set_presentation",
+                    presentation: {
+                      layout: normalizedDraft.presentation.layout,
+                      fields: presentationFields.filter((_, i) => i !== idx),
+                      inspector: presentationInspector,
+                    },
+                  })
+                }
+              >
+                ×
+              </button>
             </span>
           ))}
+        </div>
+
+        <div className="trove-toolbar-group">
+          <select
+            className="trove-select"
+            aria-label="Add presentation field"
+            value={newPresentationField}
+            data-testid="editor-add-field-select"
+            onChange={(e) => setNewPresentationField(e.target.value)}
+          >
+            {availableFields.map((f) => (
+              <option key={f.key} value={f.key}>
+                {f.label} ({f.key})
+              </option>
+            ))}
+          </select>
+          <button
+            type="button"
+            className="trove-btn"
+            data-testid="editor-add-field-button"
+            onClick={() => {
+              const chosen = availableFields.find((f) => f.key === newPresentationField);
+              if (!chosen) return;
+              onIntent({
+                kind: "set_presentation",
+                presentation: {
+                  layout: normalizedDraft.presentation.layout,
+                  fields: [...presentationFields, { key: chosen.key, format: chosen.format }],
+                  inspector: presentationInspector,
+                },
+              });
+            }}
+          >
+            Add field
+          </button>
         </div>
 
         <div className="trove-toolbar-group">
@@ -618,12 +695,59 @@ export function ViewEditorPanel(props: ViewEditorPanelProps) {
         </div>
       </div>
 
+      {/* Directory Mount */}
+      <div className="trove-editor-section" data-testid="editor-mount-section">
+        <h4>Directory mount</h4>
+        {normalizedDraft.mount ? (
+          <div className="trove-toolbar-group">
+            <span className="trove-disabled-reason" data-testid="editor-mount-summary">
+              Subroot:{" "}
+              {normalizedDraft.mount.subroot.length > 0
+                ? normalizedDraft.mount.subroot.join("/")
+                : "/"}{" "}
+              · {normalizedDraft.mount.publish ? "Published" : "Unpublished"}
+            </span>
+            <CapabilityButton
+              allowed={permissions.can_publish_mounts}
+              disabledReason="Publishing directory mounts requires mount-publish permission"
+              data-testid="editor-mount-publish-toggle"
+              onClick={() => {
+                if (!normalizedDraft.mount) return;
+                onIntent({
+                  kind: "set_mount",
+                  mount: {
+                    ...normalizedDraft.mount,
+                    publish: !normalizedDraft.mount.publish,
+                  },
+                });
+              }}
+            >
+              {normalizedDraft.mount.publish ? "Unpublish mount" : "Publish mount"}
+            </CapabilityButton>
+            <button
+              type="button"
+              className="trove-btn trove-btn-quiet"
+              data-testid="editor-clear-mount-button"
+              onClick={() => onIntent({ kind: "set_mount", mount: null })}
+            >
+              Remove mount
+            </button>
+          </div>
+        ) : (
+          <div className="trove-toolbar-group">
+            <span className="trove-disabled-reason" data-testid="editor-mount-summary">
+              No directory mount configured
+            </span>
+          </div>
+        )}
+      </div>
+
       {/* Isolated Preview */}
       {preview && (
         <div className="trove-editor-section" data-testid="editor-preview-result">
           <h4>Isolated preview ({preview.total_rows} rows — zero writes)</h4>
           <ul style={{ margin: 0, paddingLeft: "18px", fontSize: "12px" }}>
-            {preview.rows.slice(0, 5).map((row) => (
+            {(preview.rows ?? []).slice(0, 5).map((row) => (
               <li key={row.row_id}>{row.title}</li>
             ))}
           </ul>
@@ -642,15 +766,16 @@ export function ViewEditorPanel(props: ViewEditorPanelProps) {
           {mountDiff ? (
             <>
               <div className="trove-disabled-reason">
-                Added paths: {mountDiff.added_paths.length} · Removed paths:{" "}
-                {mountDiff.removed_paths.length} · Renamed: {mountDiff.renamed_paths.length} ·
-                Conflicts: {mountDiff.conflicts.length}
+                Added paths: {(mountDiff.added_paths ?? []).length} · Removed paths:{" "}
+                {(mountDiff.removed_paths ?? []).length} · Renamed:{" "}
+                {(mountDiff.renamed_paths ?? []).length} · Conflicts:{" "}
+                {(mountDiff.conflicts ?? []).length}
                 {mountDiff.publish_changed ? " · Publish state changed" : ""}
                 {mountDiff.truncated ? " · Diff truncated" : ""}
               </div>
-              {mountDiff.conflicts.length > 0 && (
+              {(mountDiff.conflicts ?? []).length > 0 && (
                 <div role="alert" className="trove-banner" data-tone="error">
-                  Mount path conflicts: {mountDiff.conflicts.join(", ")}
+                  Mount path conflicts: {(mountDiff.conflicts ?? []).join(", ")}
                 </div>
               )}
             </>
@@ -690,69 +815,82 @@ export function ViewEditorPanel(props: ViewEditorPanelProps) {
       )}
 
       {/* OCC Conflict Resolution */}
-      {phase.phase === "conflict" && (
-        <div
-          className="trove-conflict-panel"
-          role="alertdialog"
-          aria-label="Optimistic concurrency conflict"
-          data-testid="editor-conflict-panel"
-        >
-          <strong>Save conflict — this view was modified elsewhere</strong>
-          <div className="trove-conflict-compare">
-            <div className="trove-conflict-column">
-              <strong>Remote version</strong>
-              <div>Name: {phase.resolution.current_remote.spec.name}</div>
-              <div>Layout: {phase.resolution.current_remote.spec.presentation.layout}</div>
-              <div>Groups: {(phase.resolution.current_remote.spec.query.groups ?? []).join(", ") || "None"}</div>
+      {phase.phase === "conflict" && (() => {
+        const remoteVersion = normalizeItemVersion(phase.resolution.remote_version);
+        const normalizedRemote = normalizeViewSpec(phase.resolution.current_remote.spec);
+        const normalizedLocal = normalizeViewSpec(phase.resolution.local_draft);
+        return (
+          <div
+            className="trove-conflict-panel"
+            role="alertdialog"
+            aria-label="Optimistic concurrency conflict"
+            data-testid="editor-conflict-panel"
+          >
+            <strong>Save conflict — this view was modified elsewhere</strong>
+            <div className="trove-disabled-reason" data-testid="conflict-remote-version">
+              Remote version:{" "}
+              {remoteVersion.length > 0
+                ? remoteVersion.map((entry) => `${entry.peer_id}@${entry.counter}`).join(", ")
+                : "unknown"}
             </div>
-            <div className="trove-conflict-column">
-              <strong>Your local draft</strong>
-              <div>Name: {phase.resolution.local_draft.name}</div>
-              <div>Layout: {phase.resolution.local_draft.presentation.layout}</div>
-              <div>Groups: {(phase.resolution.local_draft.query.groups ?? []).join(", ") || "None"}</div>
+            <div className="trove-conflict-compare">
+              <div className="trove-conflict-column">
+                <strong>Remote version</strong>
+                <div>Name: {normalizedRemote.name}</div>
+                <div>Layout: {normalizedRemote.presentation.layout}</div>
+                <div>Groups: {normalizedRemote.query.groups.join(", ") || "None"}</div>
+              </div>
+              <div className="trove-conflict-column">
+                <strong>Your local draft</strong>
+                <div>Name: {normalizedLocal.name}</div>
+                <div>Layout: {normalizedLocal.presentation.layout}</div>
+                <div>Groups: {normalizedLocal.query.groups.join(", ") || "None"}</div>
+              </div>
             </div>
-          </div>
 
-          <div className="trove-toolbar-group">
-            <button
-              type="button"
-              className="trove-btn trove-btn-primary"
-              data-testid="conflict-rebase-local-button"
-              onClick={() =>
-                onIntent({
-                  kind: "resolve_conflict_rebase_retry",
-                  command_id: createCommandId(),
-                  resolved_spec: phase.resolution.local_draft,
-                })
-              }
-            >
-              Rebase my draft &amp; retry Save
-            </button>
-            <button
-              type="button"
-              className="trove-btn"
-              data-testid="conflict-keep-remote-button"
-              onClick={() =>
-                onIntent({
-                  kind: "resolve_conflict_rebase_retry",
-                  command_id: createCommandId(),
-                  resolved_spec: phase.resolution.current_remote.spec,
-                })
-              }
-            >
-              Keep remote version
-            </button>
-            <button
-              type="button"
-              className="trove-btn"
-              data-testid="conflict-save-as-button"
-              onClick={() => onIntent({ kind: "save_as", new_name: saveAsName })}
-            >
-              Save As independent copy
-            </button>
+            <div className="trove-toolbar-group">
+              <button
+                type="button"
+                className="trove-btn trove-btn-primary"
+                data-testid="conflict-rebase-local-button"
+                onClick={() => {
+                  onConflictRebase?.(remoteVersion, phase.resolution.local_draft);
+                  onIntent({
+                    kind: "resolve_conflict_rebase_retry",
+                    command_id: createCommandId(),
+                    resolved_spec: phase.resolution.local_draft,
+                  });
+                }}
+              >
+                Rebase my draft &amp; retry Save
+              </button>
+              <button
+                type="button"
+                className="trove-btn"
+                data-testid="conflict-keep-remote-button"
+                onClick={() => {
+                  onConflictRebase?.(remoteVersion, phase.resolution.current_remote.spec);
+                  onIntent({
+                    kind: "resolve_conflict_rebase_retry",
+                    command_id: createCommandId(),
+                    resolved_spec: phase.resolution.current_remote.spec,
+                  });
+                }}
+              >
+                Keep remote version
+              </button>
+              <button
+                type="button"
+                className="trove-btn"
+                data-testid="conflict-save-as-button"
+                onClick={() => onIntent({ kind: "save_as", new_name: saveAsName })}
+              >
+                Save As independent copy
+              </button>
+            </div>
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* Footer Save / Save As */}
       <footer className="trove-panel-toolbar">

@@ -19,6 +19,7 @@ import type {
   InspectorIntent,
   InspectorMemberSummary,
   InspectorSnapshot,
+  ItemVersion,
   JobRowState,
   ViewEditorIntent,
   ViewEditorSnapshot,
@@ -50,8 +51,15 @@ export interface RatingWorkspacePanelProps {
   readonly activeRatingFilter?: RatingFilterMode;
   readonly onRatingFilterChange?: (filter: RatingFilterMode) => void;
 
-  readonly onRateWork?: (workId: string, stars: StarRating) => void;
-  readonly onClearWorkRating?: (workId: string) => void;
+  readonly onRateWork?: (
+    workId: string,
+    stars: StarRating,
+    expectedVersion?: ItemVersion | null,
+  ) => void;
+  readonly onClearWorkRating?: (
+    workId: string,
+    expectedVersion?: ItemVersion | null,
+  ) => void;
   readonly onOpenMedia?: (row: ViewRow) => void;
   readonly onOpenMember?: (member: InspectorMemberSummary) => void;
   readonly onReloadConflict?: (record: ActionRecord) => void;

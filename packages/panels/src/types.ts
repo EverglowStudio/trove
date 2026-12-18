@@ -35,12 +35,70 @@ export interface UiError {
   readonly retryable?: boolean;
 }
 
+/**
+ * Lossless decimal string encoding of a Rust `u64` peer ID.
+ * Peer IDs can exceed `Number.MAX_SAFE_INTEGER` (up to `u64::MAX = "18446744073709551615"`),
+ * so JSON snapshots and intents serialize them as decimal strings.
+ */
+export type PeerIdString = string;
+
+export type PeerIdInput = string | bigint | number;
+
 export interface ItemPeerVersion {
-  readonly peer_id: number;
+  readonly peer_id: PeerIdString;
+  readonly counter: number;
+}
+
+export interface ItemPeerVersionInput {
+  readonly peer_id: PeerIdInput;
   readonly counter: number;
 }
 
 export type ItemVersion = readonly ItemPeerVersion[];
+export type ItemVersionInput = readonly ItemPeerVersionInput[];
+
+const MAX_U64 = 18446744073709551615n;
+
+/**
+ * Convert a peer ID (`string | bigint | number`) into a lossless decimal string
+ * matching `trove-ui`'s `u64` wire representation.
+ */
+export function normalizePeerId(peerId: PeerIdInput): PeerIdString {
+  if (typeof peerId === "string") {
+    return peerId;
+  }
+  if (typeof peerId === "bigint") {
+    if (peerId < 0n || peerId > MAX_U64) {
+      throw new RangeError(`peer_id out of u64 range: ${peerId.toString()}`);
+    }
+    return peerId.toString(10);
+  }
+  if (!Number.isSafeInteger(peerId) || peerId < 0) {
+    throw new RangeError(
+      `Numeric peer_id (${peerId}) is not a non-negative safe integer; pass a decimal string or bigint`,
+    );
+  }
+  return String(peerId);
+}
+
+export function normalizeItemPeerVersion(entry: ItemPeerVersionInput): ItemPeerVersion {
+  return {
+    peer_id: normalizePeerId(entry.peer_id),
+    counter: entry.counter,
+  };
+}
+
+/**
+ * Normalize an `ItemVersion` frontier so every `peer_id` is a lossless decimal string.
+ */
+export function normalizeItemVersion(
+  version: ItemVersionInput | null | undefined,
+): ItemVersion {
+  if (!version || version.length === 0) {
+    return [];
+  }
+  return version.map(normalizeItemPeerVersion);
+}
 
 export interface ItemReadVersion {
   readonly epoch: string;
@@ -179,6 +237,11 @@ export type OrderKind =
   | { readonly kind: "random"; readonly seed: string };
 
 export interface ScopedOrder {
+  readonly scope?: readonly string[];
+  readonly kind: OrderKind;
+}
+
+export interface NormalizedScopedOrder {
   readonly scope: readonly string[];
   readonly kind: OrderKind;
 }
@@ -187,6 +250,13 @@ export interface AppViewQuery {
   readonly where?: AppPredicate | null;
   readonly groups?: readonly string[];
   readonly orders?: readonly ScopedOrder[];
+  readonly group_tz?: string | null;
+}
+
+export interface NormalizedAppViewQuery {
+  readonly where?: AppPredicate | null;
+  readonly groups: readonly string[];
+  readonly orders: readonly NormalizedScopedOrder[];
   readonly group_tz?: string | null;
 }
 
@@ -209,6 +279,12 @@ export interface ViewFieldDisplay {
 
 export interface ViewPresentation {
   readonly layout: ViewLayout;
+  readonly fields?: readonly ViewFieldDisplay[];
+  readonly inspector?: readonly string[];
+}
+
+export interface NormalizedViewPresentation {
+  readonly layout: ViewLayout;
   readonly fields: readonly ViewFieldDisplay[];
   readonly inspector: readonly string[];
 }
@@ -229,14 +305,76 @@ export interface ViewMountSpec {
   readonly publish?: boolean;
 }
 
+export interface NormalizedViewMountSpec extends ViewMountSpec {
+  readonly subroot: readonly string[];
+  readonly publish: boolean;
+}
+
 export interface ViewSpec {
   readonly version: number;
   readonly name: string;
   readonly source: ViewSource;
-  readonly query: AppViewQuery;
+  readonly query?: AppViewQuery;
   readonly presentation: ViewPresentation;
   readonly actions?: readonly ViewActionSpec[];
   readonly mount?: ViewMountSpec | null;
+}
+
+export interface NormalizedViewSpec extends ViewSpec {
+  readonly query: NormalizedAppViewQuery;
+  readonly presentation: NormalizedViewPresentation;
+  readonly actions: readonly ViewActionSpec[];
+  readonly mount: NormalizedViewMountSpec | null;
+}
+
+export function normalizeScopedOrder(order: ScopedOrder): NormalizedScopedOrder {
+  return {
+    scope: order.scope ?? [],
+    kind: order.kind,
+  };
+}
+
+export function normalizeAppViewQuery(query?: AppViewQuery | null): NormalizedAppViewQuery {
+  return {
+    ...(query?.where !== undefined ? { where: query.where } : {}),
+    groups: query?.groups ?? [],
+    orders: (query?.orders ?? []).map(normalizeScopedOrder),
+    ...(query?.group_tz !== undefined ? { group_tz: query.group_tz } : {}),
+  };
+}
+
+export function normalizeViewPresentation(
+  presentation: ViewPresentation,
+): NormalizedViewPresentation {
+  return {
+    layout: presentation.layout,
+    fields: presentation.fields ?? [],
+    inspector: presentation.inspector ?? [],
+  };
+}
+
+export function normalizeViewMountSpec(mount: ViewMountSpec): NormalizedViewMountSpec {
+  return {
+    ...mount,
+    subroot: mount.subroot ?? [],
+    publish: mount.publish ?? false,
+  };
+}
+
+/**
+ * Normalize a Rust-serialized `ViewSpec`, filling in empty arrays omitted by
+ * `#[serde(default, skip_serializing_if = "Vec::is_empty")]` (such as root
+ * `ScopedOrder.scope`, `ViewPresentation.fields`, `ViewPresentation.inspector`,
+ * `AppViewQuery.groups`, `AppViewQuery.orders`, `ViewSpec.actions`, and `ViewMountSpec.subroot`).
+ */
+export function normalizeViewSpec(spec: ViewSpec): NormalizedViewSpec {
+  return {
+    ...spec,
+    query: normalizeAppViewQuery(spec.query),
+    presentation: normalizeViewPresentation(spec.presentation),
+    actions: spec.actions ?? [],
+    mount: spec.mount ? normalizeViewMountSpec(spec.mount) : null,
+  };
 }
 
 export interface ViewRecord {
@@ -278,7 +416,7 @@ export type ViewPhase =
 export type RefreshNotice =
   | { readonly notice: "new_items_available"; readonly version: ItemReadVersion }
   | { readonly notice: "definition_updated"; readonly view_id: string }
-  | { readonly notice: "seed_updated"; readonly scope: readonly string[] }
+  | { readonly notice: "seed_updated"; readonly scope?: readonly string[] }
   | { readonly notice: "cursor_invalidated" };
 
 export interface ViewCapabilities {
@@ -555,10 +693,10 @@ export interface InspectorDetail {
   readonly source_provider?: string | null;
   readonly media_count: number;
   readonly rating100?: number | null;
-  readonly locked_fields: readonly string[];
-  readonly fields: readonly RowFieldValue[];
-  readonly relations: readonly InspectorRelation[];
-  readonly members: readonly InspectorMemberSummary[];
+  readonly locked_fields?: readonly string[];
+  readonly fields?: readonly RowFieldValue[];
+  readonly relations?: readonly InspectorRelation[];
+  readonly members?: readonly InspectorMemberSummary[];
   readonly disambiguation: DisambiguationState;
   readonly expected_version?: ItemVersion | null;
 }
@@ -586,6 +724,12 @@ export type InspectorIntent =
   | { readonly kind: "clear" }
   | { readonly kind: "select_disambiguated_work"; readonly work_id: string }
   | { readonly kind: "prepare_write_action"; readonly action_key: string; readonly params: unknown }
+  | {
+      readonly kind: "work_rating_updated";
+      readonly work_id: string;
+      readonly new_rating100: number | null;
+      readonly new_version: ItemVersion | null;
+    }
   | { readonly kind: "close" };
 
 // ---------------------------------------------------------------------------
@@ -614,6 +758,13 @@ export interface UndoToken {
   readonly confirmed_version: ItemVersion;
   readonly original_command_id: string;
   readonly retain_playback: boolean;
+}
+
+export function normalizeUndoToken(token: UndoToken): UndoToken {
+  return {
+    ...token,
+    confirmed_version: normalizeItemVersion(token.confirmed_version),
+  };
 }
 
 export interface CommandReceipt {
@@ -703,7 +854,7 @@ export interface SourceChangeImpact {
 
 export interface OrderTargetDescription {
   readonly order_index: number;
-  readonly scope: readonly string[];
+  readonly scope?: readonly string[];
   readonly sorts_group_field: string | null;
   readonly scope_valid: boolean;
 }

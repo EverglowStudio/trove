@@ -1,5 +1,6 @@
 import { CapabilityButton, describeRating100, StatusBadge } from "@trove/components";
 import type { ConnectionSyncStatus } from "@trove/components";
+import { normalizeItemVersion, normalizeUndoToken } from "./types.ts";
 import type {
   ActionCenterSnapshot,
   ActionIntent,
@@ -40,7 +41,7 @@ export function ActionBarPanel(props: ActionBarPanelProps) {
   } = props;
 
   const snapshot = useSnapshotInput(props);
-  const allCommands = Object.values(snapshot.commands);
+  const allCommands = Object.values(snapshot.commands ?? {});
   const pendingCommands = allCommands.filter(
     (c) => c.status.status === "queued" || c.status.status === "pending",
   );
@@ -116,13 +117,14 @@ export function ActionBarPanel(props: ActionBarPanelProps) {
             className="trove-btn trove-btn-primary"
             data-testid="rating-undo-button"
             onClick={() => {
+              const normalizedUndo = normalizeUndoToken(undo);
               if (onUndo) {
-                onUndo(undo);
+                onUndo(normalizedUndo);
               } else {
                 onIntent({
                   kind: "dispatch_undo",
                   new_command_id: createCommandId(),
-                  undo_token: undo,
+                  undo_token: normalizedUndo,
                 });
               }
             }}
@@ -152,7 +154,22 @@ export function ActionBarPanel(props: ActionBarPanelProps) {
                   type="button"
                   className="trove-btn trove-btn-primary"
                   data-testid="action-conflict-reload"
-                  onClick={() => onReloadConflict(record)}
+                  onClick={() =>
+                    onReloadConflict({
+                      ...record,
+                      frozen: {
+                        ...record.frozen,
+                        ...(record.frozen.expected_version !== undefined
+                          ? {
+                              expected_version:
+                                record.frozen.expected_version === null
+                                  ? null
+                                  : normalizeItemVersion(record.frozen.expected_version),
+                            }
+                          : {}),
+                      },
+                    })
+                  }
                 >
                   Reload latest
                 </button>

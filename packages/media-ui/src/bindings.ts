@@ -38,6 +38,15 @@ const DEFAULT_WASM_PLATFORM_SPECIFIER = "../../../target/bindings/wasm/src/ffi/b
 let currentRuntime: MediaBindingsRuntime | null = null;
 let customLoader: MediaBindingsLoader | null = null;
 let pendingInit: Promise<MediaBindingsRuntime> | null = null;
+let runtimeGeneration = 0;
+
+async function closeRuntimeSafely(runtime: MediaBindingsRuntime): Promise<void> {
+  try {
+    await runtime.closeRuntime();
+  } catch {
+    // Ignore teardown failures on stale runtimes so active or closed host state stays intact.
+  }
+}
 
 async function dynamicImportModule<T>(specifier: string): Promise<T> {
   return (await import(/* @vite-ignore */ specifier)) as T;
@@ -66,6 +75,7 @@ async function loadDefaultBrowserWasmBindings(): Promise<MediaBindingsRuntime> {
 export function setMediaBindings<TApi extends MediaBindingsApi = Api>(
   runtimeOrLoader: MediaBindingsRuntime<TApi> | MediaBindingsLoader<TApi> | null,
 ): void {
+  runtimeGeneration += 1;
   pendingInit = null;
   if (runtimeOrLoader === null) {
     currentRuntime = null;
@@ -109,18 +119,30 @@ export function initMediaBindings<TApi extends MediaBindingsApi = Api>(
     return pendingInit as Promise<MediaBindingsRuntime<TApi>>;
   }
   const effectiveLoader = customLoader ?? loadDefaultBrowserWasmBindings;
-  const inFlight = Promise.resolve()
+  const capturedGeneration = runtimeGeneration;
+  let inFlight!: Promise<MediaBindingsRuntime>;
+  inFlight = Promise.resolve()
     .then(() => effectiveLoader())
-    .then((runtime) => {
-      currentRuntime = runtime;
-      return runtime;
-    })
-    .catch((error: unknown) => {
-      if (pendingInit === inFlight) {
+    .then(
+      async (resolved) => {
+        if (capturedGeneration !== runtimeGeneration || pendingInit !== inFlight) {
+          if (pendingInit === inFlight) {
+            pendingInit = null;
+          }
+          await closeRuntimeSafely(resolved);
+          throw new Error("Media bindings initialization was closed or superseded");
+        }
+        currentRuntime = resolved;
         pendingInit = null;
-      }
-      throw error;
-    });
+        return resolved;
+      },
+      (error: unknown) => {
+        if (pendingInit === inFlight) {
+          pendingInit = null;
+        }
+        throw error;
+      },
+    );
   pendingInit = inFlight;
   return inFlight as Promise<MediaBindingsRuntime<TApi>>;
 }
@@ -129,6 +151,7 @@ export function initMediaBindings<TApi extends MediaBindingsApi = Api>(
  * Close the active runtime if initialized and reset cached state.
  */
 export async function closeMediaBindings(): Promise<void> {
+  runtimeGeneration += 1;
   const runtime = currentRuntime;
   currentRuntime = null;
   pendingInit = null;
@@ -141,6 +164,7 @@ export async function closeMediaBindings(): Promise<void> {
  * Reset all injected loaders and cached runtime references (intended for shutdown/tests).
  */
 export function resetMediaBindings(): void {
+  runtimeGeneration += 1;
   currentRuntime = null;
   customLoader = null;
   pendingInit = null;

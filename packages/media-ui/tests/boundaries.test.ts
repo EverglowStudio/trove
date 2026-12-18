@@ -105,6 +105,95 @@ describe("@trove/media-ui host-invoked bindings & package boundaries", () => {
     expect(attempts).toBe(2);
   });
 
+  it("closes late-resolving runtime and keeps bindings null when closeMediaBindings() runs while init is pending", async () => {
+    let resolvePending!: (runtime: MediaBindingsRuntime) => void;
+    const deferred = new Promise<MediaBindingsRuntime>((resolvePromise) => {
+      resolvePending = resolvePromise;
+    });
+
+    let staleCloseCalls = 0;
+    const staleRuntime: MediaBindingsRuntime = {
+      api: {
+        fileThumbnailPage: (total, page) => ({ index: page, pageCount: 1, start: 0, end: total }),
+      },
+      trove_ffi: {
+        fileThumbnailPage: (total, page) => ({ index: page, pageCount: 1, start: 0, end: total }),
+      },
+      UniffiError: Error as unknown as MediaBindingsRuntime["UniffiError"],
+      closeRuntime: () => {
+        staleCloseCalls += 1;
+      },
+      releaseReference: () => {},
+    };
+
+    const pending = initMediaBindings(() => deferred);
+    expect(getMediaBindings()).toBeNull();
+
+    // Host closes bindings before the pending WASM load finishes
+    await closeMediaBindings();
+    expect(getMediaBindings()).toBeNull();
+
+    // Stale loader resolves afterwards: it MUST be closed immediately and MUST NOT resurrect currentRuntime
+    resolvePending(staleRuntime);
+    await expect(pending).rejects.toThrow("closed or superseded");
+    expect(staleCloseCalls).toBe(1);
+    expect(getMediaBindings()).toBeNull();
+  });
+
+  it("keeps replacement runtime and closes stale late runtime when setMediaBindings(replacement) runs while init is pending", async () => {
+    let resolvePending!: (runtime: MediaBindingsRuntime) => void;
+    const deferred = new Promise<MediaBindingsRuntime>((resolvePromise) => {
+      resolvePending = resolvePromise;
+    });
+
+    let staleCloseCalls = 0;
+    let replacementCloseCalls = 0;
+
+    const staleRuntime: MediaBindingsRuntime = {
+      api: {
+        fileThumbnailPage: (total, page) => ({ index: page, pageCount: 1, start: 0, end: total }),
+      },
+      trove_ffi: {
+        fileThumbnailPage: (total, page) => ({ index: page, pageCount: 1, start: 0, end: total }),
+      },
+      UniffiError: Error as unknown as MediaBindingsRuntime["UniffiError"],
+      closeRuntime: async () => {
+        staleCloseCalls += 1;
+        // Cleanup errors on stale runtimes must be caught safely without overwriting replacement
+        throw new Error("stale teardown error");
+      },
+      releaseReference: () => {},
+    };
+
+    const replacementRuntime: MediaBindingsRuntime = {
+      api: {
+        fileThumbnailPage: (total, page) => ({ index: page, pageCount: 2, start: 0, end: total }),
+      },
+      trove_ffi: {
+        fileThumbnailPage: (total, page) => ({ index: page, pageCount: 2, start: 0, end: total }),
+      },
+      UniffiError: Error as unknown as MediaBindingsRuntime["UniffiError"],
+      closeRuntime: () => {
+        replacementCloseCalls += 1;
+      },
+      releaseReference: () => {},
+    };
+
+    const pending = initMediaBindings(() => deferred);
+    setMediaBindings(replacementRuntime);
+    expect(getMediaBindings()).toBe(replacementRuntime);
+
+    // Late resolution of superseded init MUST close staleRuntime safely and keep replacementRuntime
+    resolvePending(staleRuntime);
+    await expect(pending).rejects.toThrow("closed or superseded");
+    expect(staleCloseCalls).toBe(1);
+    expect(replacementCloseCalls).toBe(0);
+    expect(getMediaBindings()).toBe(replacementRuntime);
+
+    // Subsequent initMediaBindings() returns the active replacement runtime
+    expect(await initMediaBindings()).toBe(replacementRuntime);
+  });
+
   it("enforces zero reverse @source app scans and zero WASM imports in @trove/components and @trove/panels", () => {
     const packagesRoot = resolve(import.meta.dir, "../..");
 
