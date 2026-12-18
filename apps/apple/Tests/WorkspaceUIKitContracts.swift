@@ -1640,6 +1640,14 @@ final class WorkspaceUIKitContracts: XCTestCase {
         XCTAssertEqual(host.audioEventLog[0], .muteAudioPane(paneId: "pane-media-2"))
         XCTAssertEqual(host.audioEventLog[1], .applyAudioState(paneId: "pane-media-1", volume: 0.8, effectiveMuted: true))
         XCTAssertTrue(stage1.effectiveMuted, "Manual user_muted == true must always take precedence")
+
+        // Closing TWO simultaneous MPVVideoBackend instances MUST succeed cleanly with ZERO EGL errors!
+        let closeReport = await host.closeAll()
+        self.host = nil
+        XCTAssertTrue(closeReport.clean, "Dual simultaneous MPVVideoBackend close must have zero EGL errors: \(closeReport.errors)")
+        XCTAssertTrue(closeReport.errors.isEmpty)
+        XCTAssertNil(stage1.videoBackend)
+        XCTAssertNil(stage2.videoBackend)
     }
 
     // MARK: Keyboard Responder Chain, Text-Field Suppression & Cooperative Multi-Phase Close Drain

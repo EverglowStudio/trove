@@ -69,6 +69,25 @@ protocol UiConnectionDriver: AnyObject, Sendable {
     func close() async throws -> UiCloseReport
 }
 
+protocol UiViewEditorDriver: AnyObject, Sendable {
+    func snapshot() throws -> UiSnapshotEnvelope
+    func states() -> UniFfiStream<UiSnapshotEnvelope>
+    func facts() -> UniFfiStream<UiFactEvent>
+    func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope
+    func close() async throws -> UiCloseReport
+}
+
+protocol UiManagementDriver: AnyObject, Sendable {
+    func snapshot() throws -> UiSnapshotEnvelope
+    func states() -> UniFfiStream<UiSnapshotEnvelope>
+    func facts() -> UniFfiStream<UiFactEvent>
+    func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope
+    func dispatchSubscriptionJson(intentJson: String) async throws -> UiSnapshotEnvelope
+    func dispatchRouteJson(intentJson: String) async throws -> UiSnapshotEnvelope
+    func dispatchActivityJson(intentJson: String) async throws -> UiSnapshotEnvelope
+    func close() async throws -> UiCloseReport
+}
+
 protocol UiAppDriver: AnyObject, Sendable {
     func openWorkspaceDriver(persistedJson: String?, storePath: String?) throws -> any UiWorkspaceDriver
     func openActionCenterDriver() throws -> any UiActionCenterDriver
@@ -77,9 +96,26 @@ protocol UiAppDriver: AnyObject, Sendable {
     func openViewDriver(sessionId: String, viewId: String, specJson: String?) async throws -> any UiViewDriver
     func openInspectorDriver() throws -> any UiInspectorDriver
     func openMediaStageDriver(paneId: String) throws -> any UiMediaStageDriver
+    func openViewEditorDriver(existingViewId: String?, canPublishMounts: Bool) async throws -> any UiViewEditorDriver
+    func attachManagementUnixDriver(managementSock: String, workspaceId: String) throws -> any UiManagementDriver
+    func attachManagementPairedDriver(managementToken: String, workspaceId: String) throws -> any UiManagementDriver
     func listViewsJson() async throws -> String
     func searchReadinessJson() async throws -> String
     func close() async throws -> UiCloseReport
+}
+
+extension UiAppDriver {
+    func openViewEditorDriver(existingViewId: String?, canPublishMounts: Bool) async throws -> any UiViewEditorDriver {
+        throw UiHostError.viewEditorUnavailable
+    }
+
+    func attachManagementUnixDriver(managementSock: String, workspaceId: String) throws -> any UiManagementDriver {
+        throw UiHostError.managementUnavailable
+    }
+
+    func attachManagementPairedDriver(managementToken: String, workspaceId: String) throws -> any UiManagementDriver {
+        throw UiHostError.managementUnavailable
+    }
 }
 
 // MARK: - Direct Production Conformances on Real TroveFfiApple Handles
@@ -91,6 +127,8 @@ extension TroveUiActionCenter: UiActionCenterDriver {}
 extension TroveUiMediaStage: UiMediaStageDriver {}
 extension TroveUiThumbnails: UiThumbnailsDriver {}
 extension TroveUiConnection: UiConnectionDriver {}
+extension TroveUiViewEditor: UiViewEditorDriver {}
+extension TroveUiManagement: UiManagementDriver {}
 
 extension TroveUiApp: UiAppDriver {
     func openWorkspaceDriver(persistedJson: String?, storePath: String?) throws -> any UiWorkspaceDriver {
@@ -119,5 +157,17 @@ extension TroveUiApp: UiAppDriver {
 
     func openMediaStageDriver(paneId: String) throws -> any UiMediaStageDriver {
         try openMediaStage(paneId: paneId)
+    }
+
+    func openViewEditorDriver(existingViewId: String?, canPublishMounts: Bool) async throws -> any UiViewEditorDriver {
+        try await openViewEditor(existingViewId: existingViewId, canPublishMounts: canPublishMounts)
+    }
+
+    func attachManagementUnixDriver(managementSock: String, workspaceId: String) throws -> any UiManagementDriver {
+        try attachManagementUnix(managementSock: managementSock, workspaceId: workspaceId)
+    }
+
+    func attachManagementPairedDriver(managementToken: String, workspaceId: String) throws -> any UiManagementDriver {
+        try attachManagementPaired(managementToken: managementToken, workspaceId: workspaceId)
     }
 }

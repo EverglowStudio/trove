@@ -1,0 +1,2028 @@
+import Foundation
+import TroveFfiApple
+import UIKit
+import WeftMediaApple
+import XCTest
+@testable import Trove
+
+// MARK: - Thread-Safe Helpers & Deterministic Rust-Contract Drivers
+
+private final class P3P4LockedBox<Value>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: Value
+    init(_ value: Value) { self.value = value }
+    func withLock<R>(_ body: (inout Value) throws -> R) rethrows -> R {
+        lock.lock()
+        defer { lock.unlock() }
+        return try body(&value)
+    }
+}
+
+private final class P3P4StreamChannel<Element: Sendable>: @unchecked Sendable {
+    private let lock = NSLock()
+    private var continuations: [UUID: AsyncStream<Element>.Continuation] = [:]
+
+    func stream() -> UniFfiStream<Element> {
+        let id = UUID()
+        let asyncStream = AsyncStream<Element> { continuation in
+            self.lock.lock()
+            self.continuations[id] = continuation
+            self.lock.unlock()
+            continuation.onTermination = { [weak self] _ in
+                self?.lock.lock()
+                self?.continuations.removeValue(forKey: id)
+                self?.lock.unlock()
+            }
+        }
+        return UniFfiStream(asyncStream)
+    }
+
+    func yield(_ element: Element) {
+        lock.lock()
+        let active = Array(continuations.values)
+        lock.unlock()
+        for c in active { c.yield(element) }
+    }
+
+    func finish() {
+        lock.lock()
+        let active = Array(continuations.values)
+        continuations.removeAll()
+        lock.unlock()
+        for c in active { c.finish() }
+    }
+}
+
+/// Deterministic `UiViewEditorDriver` enforcing Rust `trove_ui::view_editor` serde schema,
+/// live-field sort rejection, source-change impact, explicit `re_randomize`, mount publish permission &
+/// diff confirmation gate, OCC conflict resolution, and mount-stripped `save_as`.
+private final class ContractViewEditorDriver: UiViewEditorDriver, @unchecked Sendable {
+    struct State {
+        var revision: UInt64 = 1
+        var snapshot: ViewEditorSnapshot
+        var dispatchedKinds: [String] = []
+        var dispatchedPayloads: [[String: Any]] = []
+        var simulatedMountDiff: MountDiffPreview?
+        var simulatedPreviewRows: [ViewRow] = []
+        var triggerConflictOnSave: ConflictResolution?
+        var savedAsCounter: Int = 0
+        var closed: Bool = false
+    }
+
+    private let box: P3P4LockedBox<State>
+    private let stateChannel = P3P4StreamChannel<UiSnapshotEnvelope>()
+    private let factChannel = P3P4StreamChannel<UiFactEvent>()
+
+    init(
+        initial: ViewEditorSnapshot,
+        previewRows: [ViewRow] = [],
+        mountDiff: MountDiffPreview? = nil,
+        conflictOnSave: ConflictResolution? = nil
+    ) {
+        self.box = P3P4LockedBox(State(
+            snapshot: initial,
+            simulatedMountDiff: mountDiff,
+            simulatedPreviewRows: previewRows,
+            triggerConflictOnSave: conflictOnSave
+        ))
+    }
+
+    var dispatchedKinds: [String] { box.withLock { $0.dispatchedKinds } }
+    var isClosed: Bool { box.withLock { $0.closed } }
+
+    func setConflictOnSave(_ conflict: ConflictResolution?) {
+        box.withLock { $0.triggerConflictOnSave = conflict }
+    }
+
+    func snapshot() throws -> UiSnapshotEnvelope {
+        try box.withLock { s in
+            UiSnapshotEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(s.snapshot))
+        }
+    }
+
+    func states() -> UniFfiStream<UiSnapshotEnvelope> { stateChannel.stream() }
+    func facts() -> UniFfiStream<UiFactEvent> { factChannel.stream() }
+
+    func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope {
+        let obj = try JSONSerialization.jsonObject(with: Data(intentJson.utf8)) as? [String: Any] ?? [:]
+        let kind = obj["kind"] as? String ?? ""
+
+        var emittedFacts: [UiFactEvent] = []
+        let envelope: UiSnapshotEnvelope = try box.withLock { s in
+            s.dispatchedKinds.append(kind)
+            s.dispatchedPayloads.append(obj)
+
+            var snap = s.snapshot
+            var draft = snap.draft
+            var phase = snap.phase
+            var errors = snap.validationErrors
+            var impact = snap.sourceChangeImpact
+            var mountChanged = snap.mountPlanChanged
+            var mountConfirmRequired = snap.mountConfirmationRequired
+            var mountConfirmed = snap.mountChangesConfirmed
+            var preview = snap.preview
+            var lastRerand = snap.lastRerandomizedScope
+
+            func recomputeOrderTargets(groups: [String], orders: [ScopedOrder]) -> [OrderTargetDescription] {
+                orders.enumerated().map { idx, order in
+                    let valid = Array(groups.prefix(order.scope.count)) == order.scope
+                    let targetGroup = (valid && order.scope.count < groups.count) ? groups[order.scope.count] : nil
+                    return OrderTargetDescription(orderIndex: idx, scope: order.scope, sortsGroupField: targetGroup, scopeValid: valid)
+                }
+            }
+
+            func revalidate() {
+                errors.removeAll()
+                let fieldsForSource = ViewEditorCatalog.fields(for: draft.source.kind)
+                for (idx, order) in draft.query.orders.enumerated() {
+                    if Array(draft.query.groups.prefix(order.scope.count)) != order.scope {
+                        errors.append("order #\(idx + 1): scope is not a prefix of groups")
+                    }
+                    if case let .field(fieldKey, _) = order.kind {
+                        if let desc = fieldsForSource.first(where: { $0.key == fieldKey }) {
+                            if !desc.sortable {
+                                errors.append("order #\(idx + 1): field `\(fieldKey)` is live and not sortable")
+                            }
+                        } else {
+                            errors.append("order #\(idx + 1): unregistered field `\(fieldKey)`")
+                        }
+                    }
+                }
+                if let pred = draft.query.predicate {
+                    for clause in pred.flattenedClauses {
+                        if case let .field(fp) = clause {
+                            if !fieldsForSource.contains(where: { $0.key == fp.field && $0.filterable }) {
+                                errors.append("filter field `\(fp.field)` is unregistered or not filterable")
+                            }
+                        }
+                    }
+                }
+                if draft.mount?.publish == true && !snap.permissions.canPublishMounts {
+                    errors.append("permission denied: cannot publish or modify published directory mounts")
+                }
+            }
+
+            switch kind {
+            case "set_name":
+                if let name = obj["name"] as? String {
+                    draft = ViewSpec(
+                        version: draft.version, name: name, source: draft.source, query: draft.query,
+                        presentation: draft.presentation, actions: draft.actions, mount: draft.mount
+                    )
+                    revalidate()
+                }
+
+            case "change_source":
+                let srcData = try JSONSerialization.data(withJSONObject: obj["source"] as Any)
+                let newSource = try UiJson.decode(ViewSource.self, from: String(decoding: srcData, as: UTF8.self))
+                draft = ViewSpec(
+                    version: draft.version, name: draft.name, source: newSource, query: draft.query,
+                    presentation: draft.presentation, actions: draft.actions, mount: draft.mount
+                )
+                let allowedKeys = Set(ViewEditorCatalog.fields(for: newSource.kind).map(\.key))
+                let invalidGroups = draft.query.groups.filter { !allowedKeys.contains($0) }
+                let invalidFields = draft.presentation.fields.map(\.key).filter { !allowedKeys.contains($0) }
+                impact = SourceChangeImpact(
+                    invalidPredicateFields: [],
+                    invalidGroups: invalidGroups,
+                    invalidOrderIndices: [],
+                    invalidPresentationFields: invalidFields,
+                    invalidInspectorFields: [],
+                    invalidActions: []
+                )
+                revalidate()
+
+            case "strip_invalid_for_source":
+                let allowedKeys = Set(ViewEditorCatalog.fields(for: draft.source.kind).map(\.key))
+                let keptGroups = draft.query.groups.filter { allowedKeys.contains($0) }
+                let keptFields = draft.presentation.fields.filter { allowedKeys.contains($0.key) }
+                let keptOrders = draft.query.orders.filter { order in
+                    Array(keptGroups.prefix(order.scope.count)) == order.scope
+                }
+                draft = ViewSpec(
+                    version: draft.version,
+                    name: draft.name,
+                    source: draft.source,
+                    query: AppViewQuery(predicate: draft.query.predicate, groups: keptGroups, orders: keptOrders, groupTz: draft.query.groupTz),
+                    presentation: ViewPresentation(layout: draft.presentation.layout, fields: keptFields, inspector: draft.presentation.inspector.filter { allowedKeys.contains($0) }),
+                    actions: draft.actions,
+                    mount: draft.mount
+                )
+                impact = SourceChangeImpact()
+                revalidate()
+
+            case "add_min_stars_filter":
+                let stars = (obj["min_stars"] as? Int) ?? 4
+                var clauses = draft.query.predicate?.flattenedClauses ?? []
+                clauses.append(.field(FieldPredicate(field: "work.rating100", op: .gte, value: .int(Int64(stars * 20)))))
+                draft = ViewSpec(
+                    version: draft.version, name: draft.name, source: draft.source,
+                    query: AppViewQuery(predicate: AppPredicate.combining(clauses), groups: draft.query.groups, orders: draft.query.orders, groupTz: draft.query.groupTz),
+                    presentation: draft.presentation, actions: draft.actions, mount: draft.mount
+                )
+                revalidate()
+
+            case "add_unrated_filter":
+                var clauses = draft.query.predicate?.flattenedClauses ?? []
+                clauses.append(.field(FieldPredicate(field: "work.rating100", op: .missing, value: nil)))
+                draft = ViewSpec(
+                    version: draft.version, name: draft.name, source: draft.source,
+                    query: AppViewQuery(predicate: AppPredicate.combining(clauses), groups: draft.query.groups, orders: draft.query.orders, groupTz: draft.query.groupTz),
+                    presentation: draft.presentation, actions: draft.actions, mount: draft.mount
+                )
+                revalidate()
+
+            case "add_media_presence_filter":
+                let field = obj["field"] as? String ?? "work.hasVideo"
+                let req = obj["required"] as? Bool ?? true
+                var clauses = draft.query.predicate?.flattenedClauses ?? []
+                clauses.append(.field(FieldPredicate(field: field, op: .eq, value: .bool(req))))
+                draft = ViewSpec(
+                    version: draft.version, name: draft.name, source: draft.source,
+                    query: AppViewQuery(predicate: AppPredicate.combining(clauses), groups: draft.query.groups, orders: draft.query.orders, groupTz: draft.query.groupTz),
+                    presentation: draft.presentation, actions: draft.actions, mount: draft.mount
+                )
+                revalidate()
+
+            case "set_predicate":
+                let pred: AppPredicate?
+                if let rawPred = obj["predicate"], !(rawPred is NSNull) {
+                    let data = try JSONSerialization.data(withJSONObject: rawPred)
+                    pred = try UiJson.decode(AppPredicate.self, from: String(decoding: data, as: UTF8.self))
+                } else {
+                    pred = nil
+                }
+                draft = ViewSpec(
+                    version: draft.version, name: draft.name, source: draft.source,
+                    query: AppViewQuery(predicate: pred, groups: draft.query.groups, orders: draft.query.orders, groupTz: draft.query.groupTz),
+                    presentation: draft.presentation, actions: draft.actions, mount: draft.mount
+                )
+                revalidate()
+
+            case "set_groups":
+                let groups = obj["groups"] as? [String] ?? []
+                draft = ViewSpec(
+                    version: draft.version, name: draft.name, source: draft.source,
+                    query: AppViewQuery(predicate: draft.query.predicate, groups: groups, orders: draft.query.orders, groupTz: draft.query.groupTz),
+                    presentation: draft.presentation, actions: draft.actions, mount: draft.mount
+                )
+                revalidate()
+
+            case "add_order":
+                let data = try JSONSerialization.data(withJSONObject: obj["order"] as Any)
+                let order = try UiJson.decode(ScopedOrder.self, from: String(decoding: data, as: UTF8.self))
+                var orders = draft.query.orders
+                orders.append(order)
+                draft = ViewSpec(
+                    version: draft.version, name: draft.name, source: draft.source,
+                    query: AppViewQuery(predicate: draft.query.predicate, groups: draft.query.groups, orders: orders, groupTz: draft.query.groupTz),
+                    presentation: draft.presentation, actions: draft.actions, mount: draft.mount
+                )
+                revalidate()
+
+            case "reorder_order":
+                let fromIdx = obj["from_index"] as? Int ?? 0
+                let toIdx = obj["to_index"] as? Int ?? 0
+                var orders = draft.query.orders
+                if orders.indices.contains(fromIdx), orders.indices.contains(toIdx), fromIdx != toIdx {
+                    let moved = orders.remove(at: fromIdx)
+                    orders.insert(moved, at: toIdx)
+                }
+                draft = ViewSpec(
+                    version: draft.version, name: draft.name, source: draft.source,
+                    query: AppViewQuery(predicate: draft.query.predicate, groups: draft.query.groups, orders: orders, groupTz: draft.query.groupTz),
+                    presentation: draft.presentation, actions: draft.actions, mount: draft.mount
+                )
+                revalidate()
+
+            case "re_randomize":
+                let idx = obj["order_index"] as? Int ?? 0
+                var orders = draft.query.orders
+                if orders.indices.contains(idx), case .random = orders[idx].kind {
+                    let seed = (obj["new_seed"] as? String) ?? "seed-\(s.revision + 100)"
+                    lastRerand = orders[idx].scope
+                    orders[idx] = ScopedOrder(scope: orders[idx].scope, kind: .random(seed: seed))
+                    draft = ViewSpec(
+                        version: draft.version, name: draft.name, source: draft.source,
+                        query: AppViewQuery(predicate: draft.query.predicate, groups: draft.query.groups, orders: orders, groupTz: draft.query.groupTz),
+                        presentation: draft.presentation, actions: draft.actions, mount: draft.mount
+                    )
+                    preview = ViewPreviewResult(sections: [], rows: s.simulatedPreviewRows, totalRows: UInt64(s.simulatedPreviewRows.count), mountDiff: nil)
+                }
+
+            case "set_mount":
+                let newMount: ViewMountSpec?
+                if let rawMount = obj["mount"], !(rawMount is NSNull) {
+                    let data = try JSONSerialization.data(withJSONObject: rawMount)
+                    newMount = try UiJson.decode(ViewMountSpec.self, from: String(decoding: data, as: UTF8.self))
+                } else {
+                    newMount = nil
+                }
+                draft = ViewSpec(
+                    version: draft.version, name: draft.name, source: draft.source, query: draft.query,
+                    presentation: draft.presentation, actions: draft.actions, mount: newMount
+                )
+                mountChanged = true
+                mountConfirmRequired = true
+                mountConfirmed = false
+                preview = nil
+                revalidate()
+
+            case "request_preview":
+                let diff = mountChanged ? (s.simulatedMountDiff ?? MountDiffPreview(
+                    currentDigest: "digest-old",
+                    proposedDigest: "digest-new",
+                    mountChanged: true,
+                    publishChanged: true,
+                    addedPaths: ["Published/WorkA.mp4"],
+                    removedPaths: ["Old/WorkZ.mp4"],
+                    renamedPaths: [RenamedPathPair(fromPath: "A/b.jpg", toPath: "B/b.jpg")],
+                    conflicts: [],
+                    truncated: false,
+                    requiresConfirmation: true
+                )) : nil
+                preview = ViewPreviewResult(
+                    sections: [SectionSnapshot(sectionId: "sec-1", label: "Preview Group", totalItems: UInt64(s.simulatedPreviewRows.count))],
+                    rows: s.simulatedPreviewRows,
+                    totalRows: UInt64(s.simulatedPreviewRows.count),
+                    mountDiff: diff
+                )
+
+            case "confirm_mount_changes":
+                if preview?.mountDiff != nil {
+                    mountConfirmed = true
+                    mountConfirmRequired = false
+                }
+
+            case "save":
+                if !errors.isEmpty {
+                    emittedFacts.append(UiFactEvent(
+                        kind: "validation_blocked",
+                        json: try UiJson.encode(["kind": JSONValue.string("validation_blocked"), "errors": .array(errors.map { .string($0) })])
+                    ))
+                } else if mountConfirmRequired {
+                    emittedFacts.append(UiFactEvent(
+                        kind: "mount_confirmation_required",
+                        json: #"{"kind":"mount_confirmation_required","current_digest":"digest-old","proposed_digest":"digest-new"}"#
+                    ))
+                } else if let conflict = s.triggerConflictOnSave {
+                    phase = .conflict(resolution: conflict)
+                } else {
+                    phase = .saved
+                    mountChanged = false
+                    mountConfirmRequired = false
+                    let factObj: [String: JSONValue] = [
+                        "kind": .string("saved_in_place"),
+                        "item_id": .string(snap.originalItemId ?? "view-created-1"),
+                        "spec": try UiJson.decode(JSONValue.self, from: try UiJson.encode(draft)),
+                        "new_version": .array([.object(["peer_id": .string("1"), "counter": .int(2)])]),
+                    ]
+                    emittedFacts.append(UiFactEvent(kind: "saved_in_place", json: try UiJson.encode(factObj)))
+                }
+
+            case "resolve_conflict_rebase_retry":
+                s.triggerConflictOnSave = nil
+                phase = .saved
+                let factObj: [String: JSONValue] = [
+                    "kind": .string("saved_in_place"),
+                    "item_id": .string(snap.originalItemId ?? "view-rebased-1"),
+                    "spec": try UiJson.decode(JSONValue.self, from: try UiJson.encode(draft)),
+                    "new_version": .array([.object(["peer_id": .string("1"), "counter": .int(3)])]),
+                ]
+                emittedFacts.append(UiFactEvent(kind: "saved_in_place", json: try UiJson.encode(factObj)))
+
+            case "save_as":
+                s.savedAsCounter += 1
+                let newName = obj["new_name"] as? String ?? "\(draft.name) Copy"
+                // Always strip mount/publish on Save As!
+                let stripped = ViewSpec(
+                    version: draft.version, name: newName, source: draft.source,
+                    query: draft.query, presentation: draft.presentation, actions: draft.actions, mount: nil
+                )
+                let newRecord = ViewRecord(itemId: "view-saveas-\(s.savedAsCounter)", spec: stripped, enabled: true)
+                phase = .saved
+                let factObj: [String: JSONValue] = [
+                    "kind": .string("saved_as_new_view"),
+                    "item_id": .string(newRecord.itemId),
+                    "record": try UiJson.decode(JSONValue.self, from: try UiJson.encode(newRecord)),
+                    "open_unpinned_tab": .bool(true),
+                ]
+                emittedFacts.append(UiFactEvent(kind: "saved_as_new_view", json: try UiJson.encode(factObj)))
+
+            case "cancel":
+                phase = .cancelled
+                emittedFacts.append(UiFactEvent(kind: "cancelled", json: #"{"kind":"cancelled"}"#))
+
+            default:
+                break
+            }
+
+            let targets = recomputeOrderTargets(groups: draft.query.groups, orders: draft.query.orders)
+            snap = ViewEditorSnapshot(
+                originalItemId: snap.originalItemId,
+                phase: phase,
+                draft: draft,
+                dirty: true,
+                permissions: snap.permissions,
+                validationErrors: errors,
+                sourceChangeImpact: impact,
+                invalidatedOrderIndices: targets.filter { !$0.scopeValid }.map(\.orderIndex),
+                orderTargets: targets,
+                mountPlanChanged: mountChanged,
+                mountConfirmationRequired: mountConfirmRequired,
+                mountChangesConfirmed: mountConfirmed,
+                preview: preview,
+                lastRerandomizedScope: lastRerand
+            )
+            s.snapshot = snap
+            s.revision += 1
+            return UiSnapshotEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(snap))
+        }
+
+        stateChannel.yield(envelope)
+        for fact in emittedFacts {
+            factChannel.yield(fact)
+        }
+        return envelope
+    }
+
+    func close() async throws -> UiCloseReport {
+        box.withLock { $0.closed = true }
+        stateChannel.finish()
+        factChannel.finish()
+        return UiCloseReport(clean: true, errors: [])
+    }
+}
+
+/// Deterministic `UiManagementDriver` faithfully modeling Rust `SubscriptionOps`, `RouteOps`, and `ActivitySession`.
+private final class ContractManagementDriver: UiManagementDriver, @unchecked Sendable {
+    struct State {
+        var revision: UInt64 = 1
+        var snapshot: ManagementSnapshot
+        var subscriptionIntents: [(String, [String: Any])] = []
+        var routeIntents: [(String, [String: Any])] = []
+        var activityIntents: [(String, [String: Any])] = []
+        var simulatedBatchByRunId: [String: ViewThisBatchState] = [:]
+        var simulatedRecheckedBatch: ViewThisBatchState?
+        var simulatedPaidSyncPreview: PaidSyncPreviewState?
+        var closed: Bool = false
+    }
+
+    private let box: P3P4LockedBox<State>
+    private let stateChannel = P3P4StreamChannel<UiSnapshotEnvelope>()
+    private let factChannel = P3P4StreamChannel<UiFactEvent>()
+
+    init(initial: ManagementSnapshot) {
+        self.box = P3P4LockedBox(State(snapshot: initial))
+    }
+
+    var subscriptionIntentKinds: [String] { box.withLock { $0.subscriptionIntents.map(\.0) } }
+    var routeIntentKinds: [String] { box.withLock { $0.routeIntents.map(\.0) } }
+    var activityIntentKinds: [String] { box.withLock { $0.activityIntents.map(\.0) } }
+
+    func updateSnapshot(_ transform: (ManagementSnapshot) -> ManagementSnapshot) {
+        let env: UiSnapshotEnvelope? = box.withLock { s in
+            s.snapshot = transform(s.snapshot)
+            s.revision += 1
+            return try? UiSnapshotEnvelope(revision: s.revision, generation: 1, json: UiJson.encode(s.snapshot))
+        }
+        if let env { stateChannel.yield(env) }
+    }
+
+    func setBatchState(_ state: ViewThisBatchState, for runCommandId: String) {
+        box.withLock { $0.simulatedBatchByRunId[runCommandId] = state }
+    }
+
+    func setRecheckedBatch(_ state: ViewThisBatchState) {
+        box.withLock { $0.simulatedRecheckedBatch = state }
+    }
+
+    func setPaidSyncPreview(_ preview: PaidSyncPreviewState?) {
+        box.withLock { $0.simulatedPaidSyncPreview = preview }
+    }
+
+    func snapshot() throws -> UiSnapshotEnvelope {
+        try box.withLock { s in
+            UiSnapshotEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(s.snapshot))
+        }
+    }
+
+    func states() -> UniFfiStream<UiSnapshotEnvelope> { stateChannel.stream() }
+    func facts() -> UniFfiStream<UiFactEvent> { factChannel.stream() }
+
+    func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope {
+        let obj = try JSONSerialization.jsonObject(with: Data(intentJson.utf8)) as? [String: Any] ?? [:]
+        let domain = obj["domain"] as? String ?? ""
+        let innerData = try JSONSerialization.data(withJSONObject: obj["intent"] as Any)
+        let innerJson = String(decoding: innerData, as: UTF8.self)
+        switch domain {
+        case "subscriptions": return try await dispatchSubscriptionJson(intentJson: innerJson)
+        case "routes": return try await dispatchRouteJson(intentJson: innerJson)
+        default: return try await dispatchActivityJson(intentJson: innerJson)
+        }
+    }
+
+    func dispatchSubscriptionJson(intentJson: String) async throws -> UiSnapshotEnvelope {
+        let obj = try JSONSerialization.jsonObject(with: Data(intentJson.utf8)) as? [String: Any] ?? [:]
+        let kind = obj["kind"] as? String ?? ""
+        let envelope: UiSnapshotEnvelope = try box.withLock { s in
+            s.subscriptionIntents.append((kind, obj))
+            var subs = s.snapshot.subscriptions
+
+            switch kind {
+            case "toggle_enabled":
+                if let subId = obj["subscription_id"] as? String, let enabled = obj["enabled"] as? Bool {
+                    let updatedGroups = subs.groups.map { g -> ProviderGroupState in
+                        let updatedEntries = g.entries.map { r -> SubscriptionRowState in
+                            guard r.subscriptionId == subId else { return r }
+                            let cfg = r.draft.config
+                            let newCfg = SubscriptionConfig(
+                                enabled: enabled, intervalSecs: cfg.intervalSecs, filters: cfg.filters,
+                                routePolicy: cfg.routePolicy, executionNodeId: cfg.executionNodeId,
+                                parentItemId: cfg.parentItemId, accountRef: cfg.accountRef, initialWindow: cfg.initialWindow
+                            )
+                            let newDraft = SubscriptionDraft(
+                                kind: r.draft.kind, title: r.draft.title, externalId: r.draft.externalId,
+                                sourceProvider: r.draft.sourceProvider, config: newCfg
+                            )
+                            return SubscriptionRowState(
+                                subscriptionId: r.subscriptionId, revision: r.revision + 1, draft: newDraft,
+                                nextCheckAtMs: r.nextCheckAtMs, blockedReason: r.blockedReason, effectiveRoute: r.effectiveRoute,
+                                activeRunCommandId: r.activeRunCommandId, activeRouteChoice: r.activeRouteChoice,
+                                liveProgress: r.liveProgress, runNow: r.runNow, lastSettledRun: r.lastSettledRun,
+                                settledQuarantineCount: r.settledQuarantineCount, runHistory: r.runHistory
+                            )
+                        }
+                        return ProviderGroupState(
+                            providerId: g.providerId, label: g.label, pluginAvailable: g.pluginAvailable,
+                            authorized: g.authorized, unavailableReason: g.unavailableReason,
+                            totalSubscriptionCount: g.totalSubscriptionCount, supportsPaidSync: g.supportsPaidSync,
+                            providerRouteOverride: g.providerRouteOverride, routeReady: g.routeReady,
+                            routeUnavailableReason: g.routeUnavailableReason, accounts: g.accounts,
+                            manifestMetadata: g.manifestMetadata, entries: updatedEntries,
+                            nextCursor: g.nextCursor, hasMore: g.hasMore, loadingPage: g.loadingPage
+                        )
+                    }
+                    subs = SubscriptionOpsSnapshot(
+                        nodeId: subs.nodeId, workspaceId: subs.workspaceId, groups: updatedGroups,
+                        paidSyncPreview: subs.paidSyncPreview, lastPaidSyncReceipt: subs.lastPaidSyncReceipt,
+                        inFlightPaidSyncApplies: subs.inFlightPaidSyncApplies, loadingGroups: false, lastError: nil, closed: false
+                    )
+                }
+
+            case "request_paid_sync_preview":
+                subs = SubscriptionOpsSnapshot(
+                    nodeId: subs.nodeId, workspaceId: subs.workspaceId, groups: subs.groups,
+                    paidSyncPreview: s.simulatedPaidSyncPreview, lastPaidSyncReceipt: subs.lastPaidSyncReceipt,
+                    inFlightPaidSyncApplies: subs.inFlightPaidSyncApplies, loadingGroups: false, lastError: nil, closed: false
+                )
+
+            case "confirm_apply_paid_sync":
+                let previewId = obj["preview_id"] as? String ?? ""
+                let commandId = obj["command_id"] as? String ?? "cmd-apply"
+                let pauseMissing = obj["pause_missing"] as? Bool ?? false
+                let receipt = PaidSyncApplyReceiptState(
+                    commandId: commandId,
+                    previewId: previewId,
+                    complete: subs.paidSyncPreview?.complete ?? true,
+                    pauseMissing: pauseMissing,
+                    duplicate: false,
+                    createdCount: subs.paidSyncPreview?.addedCount ?? 1,
+                    reusedCount: subs.paidSyncPreview?.existingCount ?? 1,
+                    pausedCount: pauseMissing ? (subs.paidSyncPreview?.mayPauseCount ?? 0) : 0,
+                    conflictCount: subs.paidSyncPreview?.conflictCount ?? 0,
+                    items: [PaidSyncReconcileItemState(targetKey: "creator-1", outcome: .created, subscriptionId: "sub-new-1", reason: nil)]
+                )
+                subs = SubscriptionOpsSnapshot(
+                    nodeId: subs.nodeId, workspaceId: subs.workspaceId, groups: subs.groups,
+                    paidSyncPreview: subs.paidSyncPreview, lastPaidSyncReceipt: receipt,
+                    inFlightPaidSyncApplies: [], loadingGroups: false, lastError: nil, closed: false
+                )
+
+            case "cancel_paid_sync_preview":
+                subs = SubscriptionOpsSnapshot(
+                    nodeId: subs.nodeId, workspaceId: subs.workspaceId, groups: subs.groups,
+                    paidSyncPreview: nil, lastPaidSyncReceipt: subs.lastPaidSyncReceipt,
+                    inFlightPaidSyncApplies: [], loadingGroups: false, lastError: nil, closed: false
+                )
+
+            default:
+                break
+            }
+
+            s.snapshot = ManagementSnapshot(
+                nodeId: s.snapshot.nodeId, workspaceId: s.snapshot.workspaceId,
+                subscriptions: subs, routes: s.snapshot.routes, activity: s.snapshot.activity, closed: s.snapshot.closed
+            )
+            s.revision += 1
+            return UiSnapshotEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(s.snapshot))
+        }
+        stateChannel.yield(envelope)
+        return envelope
+    }
+
+    func dispatchRouteJson(intentJson: String) async throws -> UiSnapshotEnvelope {
+        let obj = try JSONSerialization.jsonObject(with: Data(intentJson.utf8)) as? [String: Any] ?? [:]
+        let kind = obj["kind"] as? String ?? ""
+        let envelope: UiSnapshotEnvelope = try box.withLock { s in
+            s.routeIntents.append((kind, obj))
+            var routes = s.snapshot.routes
+
+            switch kind {
+            case "subscribe_route_feed":
+                let subId = obj["subscription_id"] as? String ?? "feed-1"
+                // STRICT C04: NEVER store or echo `url` in catalog state — emit ONLY masked label!
+                var feeds = routes.catalog.subscriptions
+                feeds.append(RouteSubscriptionDisplay(
+                    subscriptionId: subId,
+                    maskedLabel: "subscription:\(subId) (url hidden)",
+                    nodeCount: 2,
+                    refreshPending: false,
+                    lastRefreshedAtMs: 1_700_000_000_000,
+                    lastError: nil
+                ))
+                let cat = RouteCatalogSnapshot(
+                    generation: routes.catalog.generation + 1,
+                    directEnabled: routes.catalog.directEnabled,
+                    activeLeases: routes.catalog.activeLeases,
+                    queuedLeases: routes.catalog.queuedLeases,
+                    closed: routes.catalog.closed,
+                    candidatePending: false,
+                    failure: nil,
+                    subscriptions: feeds,
+                    nodes: routes.catalog.nodes,
+                    pools: routes.catalog.pools
+                )
+                routes = RouteOpsSnapshot(
+                    nodeId: routes.nodeId, catalog: cat, providerOverrides: routes.providerOverrides,
+                    frozenRunRoutes: routes.frozenRunRoutes, refreshingSubscriptions: routes.refreshingSubscriptions,
+                    loading: false, lastError: nil, closed: false
+                )
+
+            case "refresh_route_feed":
+                if let subId = obj["subscription_id"] as? String {
+                    var refreshing = Set(routes.refreshingSubscriptions)
+                    refreshing.insert(subId)
+                    let updatedSubs = routes.catalog.subscriptions.map { sub in
+                        sub.subscriptionId == subId
+                            ? RouteSubscriptionDisplay(
+                                subscriptionId: sub.subscriptionId, maskedLabel: sub.maskedLabel,
+                                nodeCount: sub.nodeCount, refreshPending: true,
+                                lastRefreshedAtMs: sub.lastRefreshedAtMs, lastError: sub.lastError
+                            )
+                            : sub
+                    }
+                    let cat = RouteCatalogSnapshot(
+                        generation: routes.catalog.generation, directEnabled: routes.catalog.directEnabled,
+                        activeLeases: routes.catalog.activeLeases, queuedLeases: routes.catalog.queuedLeases,
+                        closed: routes.catalog.closed, candidatePending: true, failure: routes.catalog.failure,
+                        subscriptions: updatedSubs, nodes: routes.catalog.nodes, pools: routes.catalog.pools
+                    )
+                    routes = RouteOpsSnapshot(
+                        nodeId: routes.nodeId, catalog: cat, providerOverrides: routes.providerOverrides,
+                        frozenRunRoutes: routes.frozenRunRoutes, refreshingSubscriptions: Array(refreshing),
+                        loading: false, lastError: nil, closed: false
+                    )
+                }
+
+            case "enable_route_node":
+                if let nodeId = obj["node_id"] as? String, let enabled = obj["enabled"] as? Bool {
+                    let updatedNodes = routes.catalog.nodes.map { n in
+                        n.id == nodeId ? RouteNodeDisplay(id: n.id, name: n.name, enabled: enabled, subscriptionId: n.subscriptionId) : n
+                    }
+                    let cat = RouteCatalogSnapshot(
+                        generation: routes.catalog.generation + 1, directEnabled: routes.catalog.directEnabled,
+                        activeLeases: routes.catalog.activeLeases, queuedLeases: routes.catalog.queuedLeases,
+                        closed: routes.catalog.closed, candidatePending: routes.catalog.candidatePending,
+                        failure: routes.catalog.failure, subscriptions: routes.catalog.subscriptions,
+                        nodes: updatedNodes, pools: routes.catalog.pools
+                    )
+                    routes = RouteOpsSnapshot(
+                        nodeId: routes.nodeId, catalog: cat, providerOverrides: routes.providerOverrides,
+                        frozenRunRoutes: routes.frozenRunRoutes, refreshingSubscriptions: routes.refreshingSubscriptions,
+                        loading: false, lastError: nil, closed: false
+                    )
+                }
+
+            case "set_provider_override":
+                if let providerId = obj["provider_id"] as? String,
+                   let routeRaw = obj["route"],
+                   let routeData = try? JSONSerialization.data(withJSONObject: routeRaw),
+                   let choice = try? UiJson.decode(RouteChoiceValue.self, from: String(decoding: routeData, as: UTF8.self))
+                {
+                    var overrides = routes.providerOverrides
+                    if choice == .inherit {
+                        overrides.removeValue(forKey: providerId)
+                    } else {
+                        overrides[providerId] = choice
+                    }
+                    // Frozen run routes remain STRICTLY UNTOUCHED!
+                    routes = RouteOpsSnapshot(
+                        nodeId: routes.nodeId, catalog: routes.catalog, providerOverrides: overrides,
+                        frozenRunRoutes: routes.frozenRunRoutes, refreshingSubscriptions: routes.refreshingSubscriptions,
+                        loading: false, lastError: nil, closed: false
+                    )
+                }
+
+            default:
+                break
+            }
+
+            s.snapshot = ManagementSnapshot(
+                nodeId: s.snapshot.nodeId, workspaceId: s.snapshot.workspaceId,
+                subscriptions: s.snapshot.subscriptions, routes: routes, activity: s.snapshot.activity, closed: s.snapshot.closed
+            )
+            s.revision += 1
+            return UiSnapshotEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(s.snapshot))
+        }
+        stateChannel.yield(envelope)
+        return envelope
+    }
+
+    func dispatchActivityJson(intentJson: String) async throws -> UiSnapshotEnvelope {
+        let obj = try JSONSerialization.jsonObject(with: Data(intentJson.utf8)) as? [String: Any] ?? [:]
+        let kind = obj["kind"] as? String ?? ""
+        let envelope: UiSnapshotEnvelope = try box.withLock { s in
+            s.activityIntents.append((kind, obj))
+            var act = s.snapshot.activity
+
+            switch kind {
+            case "set_job_expanded":
+                if let runId = obj["run_command_id"] as? String, let expanded = obj["expanded"] as? Bool {
+                    let jobs = act.jobs.map { j in
+                        j.runCommandId == runId
+                            ? JobRowState(
+                                runCommandId: j.runCommandId, namespace: j.namespace, workspaceId: j.workspaceId,
+                                nodeId: j.nodeId, name: j.name, providerId: j.providerId, durableRevision: j.durableRevision,
+                                progress: j.progress, expanded: expanded, targets: j.targets,
+                                nextTargetCursor: j.nextTargetCursor, hasMoreTargets: j.hasMoreTargets,
+                                supportsPause: j.supportsPause, supportsResume: j.supportsResume,
+                                supportsCancel: j.supportsCancel, supportsRetry: j.supportsRetry, errorId: j.errorId
+                            )
+                            : j
+                    }
+                    act = ActivitySnapshot(
+                        nodeId: act.nodeId, workspaceId: act.workspaceId, jobs: jobs, nextCursor: act.nextCursor,
+                        hasMore: act.hasMore, badge: act.badge, activeObservationCounts: act.activeObservationCounts,
+                        viewThisBatch: act.viewThisBatch, loading: false, lastError: nil, closed: false
+                    )
+                }
+
+            case "open_view_this_batch":
+                if let runId = obj["run_command_id"] as? String, let batch = s.simulatedBatchByRunId[runId] {
+                    act = ActivitySnapshot(
+                        nodeId: act.nodeId, workspaceId: act.workspaceId, jobs: act.jobs, nextCursor: act.nextCursor,
+                        hasMore: act.hasMore, badge: act.badge, activeObservationCounts: act.activeObservationCounts,
+                        viewThisBatch: batch, loading: false, lastError: nil, closed: false
+                    )
+                }
+
+            case "recheck_batch_local_visibility":
+                if let rechecked = s.simulatedRecheckedBatch {
+                    act = ActivitySnapshot(
+                        nodeId: act.nodeId, workspaceId: act.workspaceId, jobs: act.jobs, nextCursor: act.nextCursor,
+                        hasMore: act.hasMore, badge: act.badge, activeObservationCounts: act.activeObservationCounts,
+                        viewThisBatch: rechecked, loading: false, lastError: nil, closed: false
+                    )
+                }
+
+            case "close_view_this_batch":
+                act = ActivitySnapshot(
+                    nodeId: act.nodeId, workspaceId: act.workspaceId, jobs: act.jobs, nextCursor: act.nextCursor,
+                    hasMore: act.hasMore, badge: act.badge, activeObservationCounts: act.activeObservationCounts,
+                    viewThisBatch: nil, loading: false, lastError: nil, closed: false
+                )
+
+            default:
+                break
+            }
+
+            s.snapshot = ManagementSnapshot(
+                nodeId: s.snapshot.nodeId, workspaceId: s.snapshot.workspaceId,
+                subscriptions: s.snapshot.subscriptions, routes: s.snapshot.routes, activity: act, closed: s.snapshot.closed
+            )
+            s.revision += 1
+            return UiSnapshotEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(s.snapshot))
+        }
+        stateChannel.yield(envelope)
+        return envelope
+    }
+
+    func close() async throws -> UiCloseReport {
+        box.withLock { $0.closed = true }
+        stateChannel.finish()
+        factChannel.finish()
+        return UiCloseReport(clean: true, errors: [])
+    }
+}
+
+/// Minimal deterministic workspace/app shell drivers for P3 & P4 host integration contracts.
+private final class P3P4WorkspaceDriver: UiWorkspaceDriver, @unchecked Sendable {
+    struct State {
+        var revision: UInt64 = 1
+        var snapshot: WorkspaceSnapshot
+    }
+
+    private let box: P3P4LockedBox<State>
+    private let stateChannel = P3P4StreamChannel<UiSnapshotEnvelope>()
+    private let factChannel = P3P4StreamChannel<UiFactEvent>()
+
+    init(initial: WorkspaceSnapshot) {
+        self.box = P3P4LockedBox(State(snapshot: initial))
+    }
+
+    func snapshot() throws -> UiSnapshotEnvelope {
+        try box.withLock { s in
+            UiSnapshotEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(s.snapshot))
+        }
+    }
+
+    func states() -> UniFfiStream<UiSnapshotEnvelope> { stateChannel.stream() }
+    func facts() -> UniFfiStream<UiFactEvent> { factChannel.stream() }
+
+    func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope {
+        let obj = try JSONSerialization.jsonObject(with: Data(intentJson.utf8)) as? [String: Any] ?? [:]
+        let kind = obj["kind"] as? String ?? ""
+        let envelope: UiSnapshotEnvelope = try box.withLock { s in
+            var ws = s.snapshot
+            var tabs = ws.tabs
+            var activeTabId = ws.activeTabId
+            var activeFixed = ws.activeFixedEntry
+            var unpinned = ws.unpinnedTabs
+            var fixedBottom = ws.fixedBottom
+
+            switch kind {
+            case "select_tab":
+                if let tabId = obj["tab_id"] as? String, tabs[tabId] != nil {
+                    activeTabId = tabId
+                    activeFixed = nil
+                }
+            case "select_fixed_bottom":
+                if let raw = obj["entry"] as? String {
+                    activeFixed = FixedBottomEntryKind(rawValue: raw)
+                }
+            case "add_view_tab":
+                if let tabId = obj["tab_id"] as? String,
+                   let viewId = obj["view_id"] as? String,
+                   let title = obj["title"] as? String
+                {
+                    let pane = Pane(
+                        paneId: "pane-\(tabId)",
+                        kind: .view(ViewPaneState(
+                            sessionId: "session-\(tabId)",
+                            context: ViewPaneContext(viewId: viewId)
+                        ))
+                    )
+                    tabs[tabId] = WorkspaceTab(
+                        tabId: tabId, title: title, pinState: .unpinned,
+                        kind: .independent(viewId: viewId), root: .leaf(pane)
+                    )
+                    unpinned.append(tabId)
+                    if (obj["select"] as? Bool) ?? true {
+                        activeTabId = tabId
+                        activeFixed = nil
+                    }
+                }
+            case "update_jobs_badge":
+                if let badgeRaw = obj["badge"],
+                   let data = try? JSONSerialization.data(withJSONObject: badgeRaw),
+                   let badge = try? UiJson.decode(JobsBadge.self, from: String(decoding: data, as: UTF8.self))
+                {
+                    fixedBottom = [
+                        FixedBottomEntry(kind: .routes, title: "Routes", jobsBadge: nil),
+                        FixedBottomEntry(kind: .jobs, title: "Jobs", jobsBadge: badge),
+                    ]
+                }
+            default:
+                break
+            }
+
+            ws = WorkspaceSnapshot(
+                workspaceId: ws.workspaceId, activeTabId: activeTabId, activeFixedEntry: activeFixed,
+                focusedPaneId: ws.focusedPaneId, activeAudioPaneId: ws.activeAudioPaneId,
+                iconOnlyTabs: ws.iconOnlyTabs, normalTabs: ws.normalTabs, unpinnedTabs: unpinned,
+                fixedBottom: fixedBottom, tabs: tabs, closed: ws.closed
+            )
+            s.snapshot = ws
+            s.revision += 1
+            return UiSnapshotEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(ws))
+        }
+        stateChannel.yield(envelope)
+        return envelope
+    }
+
+    func computeLayoutJson(width: Double, height: Double, chromeJson: String?) throws -> String {
+        let ws = box.withLock { $0.snapshot }
+        let bounds = LayoutRect(x: 0, y: 0, width: width, height: height)
+        guard let tab = ws.activeTab else {
+            return try UiJson.encode(ComputedLayout(contentBounds: bounds, panes: [:], dividers: [], degradation: .init()))
+        }
+        let panes = tab.root.collectPanes()
+        let eachW = panes.isEmpty ? width : width / Double(panes.count)
+        var computed: [String: ComputedPaneLayout] = [:]
+        for (idx, pane) in panes.enumerated() {
+            let rect = LayoutRect(x: Double(idx) * eachW, y: 0, width: eachW, height: height)
+            computed[pane.paneId] = ComputedPaneLayout(
+                paneId: pane.paneId,
+                frame: rect,
+                contentFrame: rect,
+                degradation: .none
+            )
+        }
+        return try UiJson.encode(ComputedLayout(contentBounds: bounds, panes: computed, dividers: [], degradation: .init()))
+    }
+
+    func persistJson() throws -> String { "{}" }
+    func lastPersistError() -> String? { nil }
+    func close() async throws -> UiCloseReport {
+        stateChannel.finish()
+        factChannel.finish()
+        return UiCloseReport(clean: true, errors: [])
+    }
+}
+
+private final class P3P4ConnectionDriver: UiConnectionDriver, @unchecked Sendable {
+    private let box: P3P4LockedBox<(UInt64, ConnectionSnapshot)>
+    private let stateChannel = P3P4StreamChannel<UiSnapshotEnvelope>()
+    private let factChannel = P3P4StreamChannel<UiFactEvent>()
+
+    init(initial: ConnectionSnapshot = .init()) {
+        self.box = P3P4LockedBox((1, initial))
+    }
+
+    func push(_ snapshot: ConnectionSnapshot) {
+        let env: UiSnapshotEnvelope? = box.withLock { state in
+            state.0 += 1
+            state.1 = snapshot
+            return try? UiSnapshotEnvelope(revision: state.0, generation: 1, json: UiJson.encode(snapshot))
+        }
+        if let env { stateChannel.yield(env) }
+    }
+
+    func snapshot() throws -> UiSnapshotEnvelope {
+        try box.withLock { UiSnapshotEnvelope(revision: $0.0, generation: 1, json: try UiJson.encode($0.1)) }
+    }
+
+    func states() -> UniFfiStream<UiSnapshotEnvelope> { stateChannel.stream() }
+    func facts() -> UniFfiStream<UiFactEvent> { factChannel.stream() }
+    func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope { try snapshot() }
+    func close() async throws -> UiCloseReport {
+        stateChannel.finish()
+        factChannel.finish()
+        return UiCloseReport(clean: true, errors: [])
+    }
+}
+
+private final class P3P4NoopActionDriver: UiActionCenterDriver, @unchecked Sendable {
+    func snapshot() throws -> UiSnapshotEnvelope {
+        UiSnapshotEnvelope(revision: 1, generation: 1, json: try UiJson.encode(ActionCenterSnapshot()))
+    }
+    func states() -> UniFfiStream<UiSnapshotEnvelope> { P3P4StreamChannel<UiSnapshotEnvelope>().stream() }
+    func facts() -> UniFfiStream<UiFactEvent> { P3P4StreamChannel<UiFactEvent>().stream() }
+    func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope { try snapshot() }
+    func close() async throws -> UiCloseReport { UiCloseReport(clean: true, errors: []) }
+}
+
+private final class P3P4NoopThumbDriver: UiThumbnailsDriver, @unchecked Sendable {
+    func snapshot() throws -> UiSnapshotEnvelope {
+        let json = #"{"viewport_id":"v-0","generation":1,"budget":{"max_concurrent_decodes":4,"max_visible_output_leases":16,"max_cache_bytes":67108864,"cache_low_watermark_bytes":50331648,"max_decoded_pixel_bytes":67108864,"max_active_players":2},"active_players":0,"in_flight_decodes":0,"cache_bytes":0,"decoded_pixel_bytes":0,"ready_leases":[],"pending_work":[],"closed":false}"#
+        return UiSnapshotEnvelope(revision: 1, generation: 1, json: json)
+    }
+    func states() -> UniFfiStream<UiSnapshotEnvelope> { P3P4StreamChannel<UiSnapshotEnvelope>().stream() }
+    func facts() -> UniFfiStream<UiFactEvent> { P3P4StreamChannel<UiFactEvent>().stream() }
+    func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope { try snapshot() }
+    func pendingWorkJson() throws -> String { "[]" }
+    func completeWorkJson(taskId: UInt64, replyJson: String) async throws -> UiSnapshotEnvelope { try snapshot() }
+    func close() async throws -> UiCloseReport { UiCloseReport(clean: true, errors: []) }
+}
+
+private final class P3P4NoopViewDriver: UiViewDriver, @unchecked Sendable {
+    let viewId: String
+    init(viewId: String) { self.viewId = viewId }
+    func snapshot() throws -> UiSnapshotEnvelope {
+        let json = """
+        {"session_id":"s-\(viewId)","view_id":"\(viewId)","title":"\(viewId)","source_kind":"works","generation":1,"revision":1,"phase":{"phase":"ready"},"capabilities":{"can_search":true,"can_rate":true,"can_rerandomize":false,"can_edit":true,"can_open_media":true},"layout":"list","sections":[],"rows":[],"has_previous":false,"has_next":false,"pending_actions":[],"search":{"is_active":false,"input_expanded":false,"query":"","readiness":"ready"},"list_columns":{"is_wide":true,"columns":[],"sort_field":null,"sort_direction":null},"column_nav":{"columns":[],"breadcrumbs":[]},"closed":false}
+        """
+        return UiSnapshotEnvelope(revision: 1, generation: 1, json: json)
+    }
+    func states() -> UniFfiStream<UiSnapshotEnvelope> { P3P4StreamChannel<UiSnapshotEnvelope>().stream() }
+    func facts() -> UniFfiStream<UiFactEvent> { P3P4StreamChannel<UiFactEvent>().stream() }
+    func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope { try snapshot() }
+    func close() async throws -> UiCloseReport { UiCloseReport(clean: true, errors: []) }
+}
+
+private final class P3P4NoopInspectorDriver: UiInspectorDriver, @unchecked Sendable {
+    func snapshot() throws -> UiSnapshotEnvelope {
+        UiSnapshotEnvelope(revision: 1, generation: 1, json: try UiJson.encode(InspectorSnapshot()))
+    }
+    func states() -> UniFfiStream<UiSnapshotEnvelope> { P3P4StreamChannel<UiSnapshotEnvelope>().stream() }
+    func facts() -> UniFfiStream<UiFactEvent> { P3P4StreamChannel<UiFactEvent>().stream() }
+    func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope { try snapshot() }
+    func close() async throws -> UiCloseReport { UiCloseReport(clean: true, errors: []) }
+}
+
+private final class P3P4MediaStageDriver: UiMediaStageDriver, @unchecked Sendable {
+    let paneId: String
+    private let box: P3P4LockedBox<UInt64> = P3P4LockedBox(1)
+    private let stateChannel = P3P4StreamChannel<UiSnapshotEnvelope>()
+    private let factChannel = P3P4StreamChannel<UiFactEvent>()
+
+    init(paneId: String) { self.paneId = paneId }
+
+    func snapshot() throws -> UiSnapshotEnvelope {
+        let rev = box.withLock { $0 }
+        return UiSnapshotEnvelope(revision: rev, generation: 1, json: try UiJson.encode(MediaStageSnapshot(paneId: paneId)))
+    }
+    func states() -> UniFfiStream<UiSnapshotEnvelope> { stateChannel.stream() }
+    func facts() -> UniFfiStream<UiFactEvent> { factChannel.stream() }
+    func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope { try snapshot() }
+    func activeMedia() -> TroveLibraryMedia? { nil }
+    func pendingWorkJson() throws -> String { "[]" }
+    func completeWorkJson(taskId: UInt64, replyJson: String) async throws -> UiSnapshotEnvelope { try snapshot() }
+    func close() async throws -> UiCloseReport {
+        stateChannel.finish()
+        factChannel.finish()
+        return UiCloseReport(clean: true, errors: [])
+    }
+}
+
+private final class P3P4AppDriver: UiAppDriver, @unchecked Sendable {
+    let workspace: P3P4WorkspaceDriver
+    let connection: P3P4ConnectionDriver
+    let listViewsCallCount = P3P4LockedBox(0)
+
+    init(workspace: P3P4WorkspaceDriver, connection: P3P4ConnectionDriver = P3P4ConnectionDriver()) {
+        self.workspace = workspace
+        self.connection = connection
+    }
+
+    func openWorkspaceDriver(persistedJson: String?, storePath: String?) throws -> any UiWorkspaceDriver { workspace }
+    func openActionCenterDriver() throws -> any UiActionCenterDriver { P3P4NoopActionDriver() }
+    func openConnectionDriver() throws -> any UiConnectionDriver { connection }
+    func openThumbnailsDriver() throws -> any UiThumbnailsDriver { P3P4NoopThumbDriver() }
+    func openViewDriver(sessionId: String, viewId: String, specJson: String?) async throws -> any UiViewDriver {
+        P3P4NoopViewDriver(viewId: viewId)
+    }
+    func openInspectorDriver() throws -> any UiInspectorDriver { P3P4NoopInspectorDriver() }
+    func openMediaStageDriver(paneId: String) throws -> any UiMediaStageDriver { P3P4MediaStageDriver(paneId: paneId) }
+    func listViewsJson() async throws -> String {
+        listViewsCallCount.withLock { $0 += 1 }
+        return #"{"builtin":[],"persisted":[]}"#
+    }
+    func searchReadinessJson() async throws -> String { #"{"phase":"ready"}"# }
+    func close() async throws -> UiCloseReport { UiCloseReport(clean: true, errors: []) }
+}
+
+// MARK: - View Hierarchy Inspection Helpers
+
+@MainActor
+private func collectAllTextStrings(in root: UIView) -> [String] {
+    var result: [String] = []
+    if let label = root as? UILabel, let t = label.text, !t.isEmpty { result.append(t) }
+    if let tf = root as? UITextField, let t = tf.text, !t.isEmpty { result.append(t) }
+    if let tv = root as? UITextView, let t = tv.text, !t.isEmpty { result.append(t) }
+    if let btn = root as? UIButton {
+        if let t = btn.currentTitle, !t.isEmpty { result.append(t) }
+        if let t = btn.configuration?.title, !t.isEmpty { result.append(t) }
+    }
+    for sub in root.subviews {
+        result.append(contentsOf: collectAllTextStrings(in: sub))
+    }
+    return result
+}
+
+@MainActor
+private func findView(withAccessibilityId id: String, in root: UIView) -> UIView? {
+    if root.accessibilityIdentifier == id { return root }
+    for sub in root.subviews {
+        if let found = findView(withAccessibilityId: id, in: sub) { return found }
+    }
+    return nil
+}
+
+// MARK: - P3 & P4 Pure-UIKit Mac Catalyst Contract Suite
+
+@MainActor
+final class EditorAndManagementUIKitContracts: XCTestCase {
+    private var mountedWindow: UIWindow?
+    private var host: UiHostController?
+    private var tempURLs: [URL] = []
+
+    override func tearDown() async throws {
+        if let host {
+            _ = await host.closeAll()
+            self.host = nil
+        }
+        mountedWindow?.isHidden = true
+        mountedWindow?.rootViewController = nil
+        mountedWindow = nil
+        for url in tempURLs {
+            try? FileManager.default.removeItem(at: url)
+        }
+        tempURLs.removeAll()
+        try await super.tearDown()
+    }
+
+    private func mountInWindow(_ vc: UIViewController, size: CGSize = CGSize(width: 1100, height: 720)) throws -> UIWindow {
+        let window: UIWindow
+        if let scene = UIApplication.shared.connectedScenes.compactMap({ $0 as? UIWindowScene }).first {
+            window = UIWindow(windowScene: scene)
+        } else {
+            window = UIWindow(frame: CGRect(origin: .zero, size: size))
+        }
+        window.frame = CGRect(origin: .zero, size: size)
+        window.rootViewController = vc
+        window.makeKeyAndVisible()
+        vc.loadViewIfNeeded()
+        vc.view.frame = window.bounds
+        vc.view.layoutIfNeeded()
+        mountedWindow = window
+        return window
+    }
+
+    private func makeDefaultWorkspace() -> WorkspaceSnapshot {
+        let subsTab = WorkspaceTab(
+            tabId: "subscriptions", title: "Subscriptions", pinState: .iconOnly,
+            kind: .independent(viewId: "subscriptions"),
+            root: .leaf(Pane(paneId: "pane-subs", kind: .view(ViewPaneState(sessionId: "sess-subs", context: ViewPaneContext(viewId: "subscriptions")))))
+        )
+        let recentTab = WorkspaceTab(
+            tabId: "recent_imports", title: "Recent Imports", pinState: .iconOnly,
+            kind: .independent(viewId: "recent_imports"),
+            root: .leaf(Pane(paneId: "pane-recent", kind: .view(ViewPaneState(sessionId: "sess-recent", context: ViewPaneContext(viewId: "recent_imports")))))
+        )
+        return WorkspaceSnapshot(
+            workspaceId: "default",
+            activeTabId: "recent_imports",
+            activeFixedEntry: nil,
+            focusedPaneId: "pane-recent",
+            activeAudioPaneId: nil,
+            iconOnlyTabs: ["subscriptions", "recent_imports"],
+            normalTabs: [],
+            unpinnedTabs: [],
+            fixedBottom: [
+                FixedBottomEntry(kind: .routes, title: "Routes", jobsBadge: nil),
+                FixedBottomEntry(kind: .jobs, title: "Jobs", jobsBadge: nil),
+            ],
+            tabs: ["subscriptions": subsTab, "recent_imports": recentTab],
+            closed: false
+        )
+    }
+
+    private func eventually(_ predicate: @MainActor () -> Bool) async throws {
+        let deadline = ContinuousClock.now + .seconds(5)
+        while !predicate() {
+            guard ContinuousClock.now < deadline else {
+                XCTFail("Timed out waiting for P3/P4 UIKit contract condition")
+                throw NSError(domain: "EditorAndManagementUIKitContracts", code: 1)
+            }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+    }
+
+    // MARK: - P3 View Editor Contracts (A05, G01-G04, F01-F03)
+
+    func testViewEditorDecodesOmittedRustVecFieldsForRecentImportsAndSimilar() throws {
+        // Real Rust JSON omits empty `actions`, `scope`, `params`, `where`, `mount`, `inspector`!
+        let recentImportsJson = """
+        {
+          "phase": {"phase": "editing"},
+          "draft": {
+            "version": 1,
+            "name": "Recent Imports",
+            "source": {"kind": "Works"},
+            "query": {
+              "groups": ["work.importDay"],
+              "orders": [
+                {"kind": {"kind": "field", "field": "work.importDay", "direction": "desc"}},
+                {"scope": ["work.importDay"], "kind": {"kind": "field", "field": "work.latestImport", "direction": "desc"}}
+              ]
+            },
+            "presentation": {"layout": "list", "fields": [{"key": "work.title", "format": "text"}]}
+          },
+          "dirty": false,
+          "permissions": {"can_write_views": true, "can_publish_mounts": false, "granted_action_permissions": ["library.read"], "denied_field_keys": []},
+          "validation_errors": [],
+          "source_change_impact": {"invalid_predicate_fields": [], "invalid_groups": [], "invalid_order_indices": [], "invalid_presentation_fields": [], "invalid_inspector_fields": [], "invalid_actions": []},
+          "invalidated_order_indices": [],
+          "order_targets": [],
+          "mount_plan_changed": false,
+          "mount_confirmation_required": false,
+          "mount_changes_confirmed": false
+        }
+        """
+
+        let similarJson = """
+        {
+          "phase": {"phase": "editing"},
+          "draft": {
+            "version": 1,
+            "name": "Similar",
+            "source": {"kind": "Similar"},
+            "query": {
+              "groups": ["similarity", "savingsBand", "cluster"],
+              "orders": [
+                {"kind": {"kind": "field", "field": "tierOrder", "direction": "asc"}},
+                {"scope": ["similarity"], "kind": {"kind": "field", "field": "savingsBandOrder", "direction": "asc"}},
+                {"scope": ["similarity", "savingsBand"], "kind": {"kind": "random", "seed": "6b8e34c1"}},
+                {"scope": ["similarity", "savingsBand", "cluster"], "kind": {"kind": "field", "field": "clarityRank", "direction": "asc"}}
+              ]
+            },
+            "presentation": {"layout": "list"}
+          },
+          "dirty": false,
+          "permissions": {"can_write_views": true, "can_publish_mounts": false, "granted_action_permissions": ["library.read"], "denied_field_keys": []},
+          "validation_errors": [],
+          "source_change_impact": {"invalid_predicate_fields": [], "invalid_groups": [], "invalid_order_indices": [], "invalid_presentation_fields": [], "invalid_inspector_fields": [], "invalid_actions": []},
+          "invalidated_order_indices": [],
+          "order_targets": [],
+          "mount_plan_changed": false,
+          "mount_confirmation_required": false,
+          "mount_changes_confirmed": false
+        }
+        """
+
+        let recentSnap = try UiJson.decode(ViewEditorSnapshot.self, from: recentImportsJson)
+        XCTAssertEqual(recentSnap.draft.name, "Recent Imports")
+        XCTAssertEqual(recentSnap.draft.actions, [])
+        XCTAssertEqual(recentSnap.draft.query.orders[0].scope, [])
+        XCTAssertEqual(recentSnap.draft.presentation.inspector, [])
+
+        let similarSnap = try UiJson.decode(ViewEditorSnapshot.self, from: similarJson)
+        XCTAssertEqual(similarSnap.draft.source, .similar)
+        XCTAssertEqual(similarSnap.draft.presentation.fields, [])
+        XCTAssertEqual(similarSnap.draft.query.orders[2].kind, .random(seed: "6b8e34c1"))
+    }
+
+    func testViewEditorSourceInvalidationLiveFieldRejectionRerandomizeAndSyncBadge() async throws {
+        let initialSpec = ViewSpec(
+            name: "Similar Clusters",
+            source: .similar,
+            query: AppViewQuery(
+                groups: ["similarity", "savingsBand", "cluster"],
+                orders: [
+                    ScopedOrder(scope: [], kind: .field(field: "tierOrder", direction: .asc)),
+                    ScopedOrder(scope: ["similarity", "savingsBand"], kind: .random(seed: "initial-seed-42")),
+                ]
+            ),
+            presentation: ViewPresentation(
+                layout: .list,
+                fields: [ViewFieldDisplay(key: "clarityScore", format: .number)]
+            )
+        )
+        let editorSnap = ViewEditorSnapshot(
+            originalItemId: "view-similar-1",
+            draft: initialSpec,
+            permissions: EditorPermissions(canWriteViews: true, canPublishMounts: false),
+            orderTargets: [
+                OrderTargetDescription(orderIndex: 0, scope: [], sortsGroupField: "similarity", scopeValid: true),
+                OrderTargetDescription(orderIndex: 1, scope: ["similarity", "savingsBand"], sortsGroupField: "cluster", scopeValid: true),
+            ]
+        )
+        let editorDriver = ContractViewEditorDriver(
+            initial: editorSnap,
+            previewRows: [ViewRow(rowId: "r-1", title: "Cluster A — 4K Clip")]
+        )
+        let connDriver = P3P4ConnectionDriver(initial: ConnectionSnapshot(phase: .connected))
+        let appDriver = P3P4AppDriver(workspace: P3P4WorkspaceDriver(initial: makeDefaultWorkspace()), connection: connDriver)
+        let host = try UiHostController(appDriver: appDriver)
+        self.host = host
+
+        let editorVC = ViewEditorViewController(host: host, driver: editorDriver)
+        _ = try mountInWindow(UINavigationController(rootViewController: editorVC), size: CGSize(width: 1020, height: 740))
+
+        // Opening editor MUST NEVER auto-rerandomize (G02)!
+        XCTAssertFalse(editorDriver.dispatchedKinds.contains("re_randomize"))
+        XCTAssertEqual(editorVC.currentSnapshot?.draft.query.orders[1].kind, .random(seed: "initial-seed-42"))
+
+        // Mount publish toggle MUST be disabled when `can_publish_mounts == false`!
+        XCTAssertFalse(editorVC.mountPublishSwitch.isEnabled)
+        XCTAssertFalse(editorVC.mountPermissionReasonLabel.isHidden)
+
+        // Explicit Re-randomize dispatches `re_randomize` and updates seed & preview!
+        await editorVC.triggerRerandomize(orderIndex: 1, newSeed: "explicit-seed-99")
+        XCTAssertTrue(editorDriver.dispatchedKinds.contains("re_randomize"))
+        XCTAssertEqual(editorVC.currentSnapshot?.draft.query.orders[1].kind, .random(seed: "explicit-seed-99"))
+        XCTAssertFalse(editorVC.rerandomizeNoticeLabel.isHidden)
+
+        // Drag-to-reorder order rules dispatches `reorder_order`!
+        await editorVC.reorderOrder(from: 0, to: 1)
+        XCTAssertTrue(editorDriver.dispatchedKinds.contains("reorder_order"))
+
+        // Changing source to Subscriptions invalidates Similar groups/fields -> banner appears, then Strip Invalid clears it!
+        _ = await editorVC.dispatch(.changeSource(source: .subscriptions))
+        XCTAssertFalse(editorVC.sourceImpactBannerView.isHidden)
+        _ = await editorVC.dispatch(.stripInvalidForSource)
+        XCTAssertTrue(editorVC.sourceImpactBannerView.isHidden)
+
+        // Attempting to sort by live field `run.rate` MUST surface Rust validation rejection and block Save!
+        _ = await editorVC.dispatch(.addOrder(order: ScopedOrder(scope: [], kind: .field(field: "run.rate", direction: .desc))))
+        XCTAssertFalse(editorVC.validationBannerView.isHidden)
+        XCTAssertTrue(editorVC.validationBannerLabel.text?.contains("run.rate") == true)
+        XCTAssertFalse(editorVC.saveButton.isEnabled)
+
+        // Sync / Connection badge updates reactively across LocalSaved / PendingSync / RemoteConfirmed / Offline!
+        let localVer = [ItemPeerVersion(peerId: "1", counter: 1)]
+        connDriver.push(ConnectionSnapshot(phase: .connected, syncCommits: ["c1": SyncCommitRecord(commitId: "c1", state: .localSaved(localVersion: localVer), updatedAtMs: 1)]))
+        try await eventually { editorVC.syncStatusBadgeLabel.text?.contains("Local Saved") == true }
+
+        connDriver.push(ConnectionSnapshot(phase: .connected, syncCommits: ["c1": SyncCommitRecord(commitId: "c1", state: .pendingSync(localVersion: localVer), updatedAtMs: 2)]))
+        try await eventually { editorVC.syncStatusBadgeLabel.text?.contains("Pending Sync") == true }
+
+        connDriver.push(ConnectionSnapshot(phase: .connected, syncCommits: ["c1": SyncCommitRecord(commitId: "c1", state: .remoteConfirmed(localVersion: localVer, confirmedWatermark: "wm-9"), updatedAtMs: 3)]))
+        try await eventually { editorVC.syncStatusBadgeLabel.text?.contains("Remote Confirmed") == true }
+
+        connDriver.push(ConnectionSnapshot(phase: .offline))
+        try await eventually { editorVC.syncStatusBadgeLabel.text?.contains("Offline") == true }
+
+        await editorVC.closeEditorAndDismiss()
+        XCTAssertTrue(editorDriver.isClosed)
+    }
+
+    func testViewEditorMountDiffConfirmationGateBlocksSaveUntilConfirmed() async throws {
+        let initialMount = ViewMountSpec(subroot: ["imported-files"], publish: false)
+        let spec = ViewSpec(
+            name: "Mounted Works",
+            source: .works,
+            presentation: ViewPresentation(layout: .list, fields: [ViewFieldDisplay(key: "work.title", format: .text)]),
+            mount: initialMount
+        )
+        let editorSnap = ViewEditorSnapshot(
+            originalItemId: "view-mount-1",
+            draft: spec,
+            permissions: EditorPermissions(canWriteViews: true, canPublishMounts: true)
+        )
+        let expectedDiff = MountDiffPreview(
+            currentDigest: "old-digest",
+            proposedDigest: "new-digest",
+            mountChanged: true,
+            publishChanged: true,
+            addedPaths: ["Published/2026-12-18/Work1.mp4"],
+            removedPaths: ["Legacy/Old.jpg"],
+            renamedPaths: [RenamedPathPair(fromPath: "A/x.jpg", toPath: "B/x.jpg")],
+            conflicts: [],
+            truncated: false,
+            requiresConfirmation: true
+        )
+        let editorDriver = ContractViewEditorDriver(initial: editorSnap, mountDiff: expectedDiff)
+        let appDriver = P3P4AppDriver(workspace: P3P4WorkspaceDriver(initial: makeDefaultWorkspace()))
+        let host = try UiHostController(appDriver: appDriver)
+        self.host = host
+
+        let editorVC = ViewEditorViewController(host: host, driver: editorDriver)
+        _ = try mountInWindow(UINavigationController(rootViewController: editorVC), size: CGSize(width: 1020, height: 740))
+
+        // With `can_publish_mounts == true`, publish switch is enabled!
+        XCTAssertTrue(editorVC.mountPublishSwitch.isEnabled)
+
+        // Enabling mount publish marks mount confirmation required.
+        _ = await editorVC.dispatch(.setMount(mount: initialMount.with(subroot: ["published-works"], publish: true)))
+        XCTAssertTrue(editorVC.currentSnapshot?.mountConfirmationRequired == true)
+
+        // Clicking Save MUST NOT dispatch `save` yet — it MUST request preview and present MountDiffConfirmationViewController!
+        await editorVC.triggerSave()
+        XCTAssertFalse(editorDriver.dispatchedKinds.contains("save"), "Save MUST be blocked until mount diff is confirmed")
+        XCTAssertTrue(editorDriver.dispatchedKinds.contains("request_preview"))
+
+        let diffSheet = try XCTUnwrap(editorVC.presentedMountDiffController)
+        diffSheet.loadViewIfNeeded()
+        let diffTexts = collectAllTextStrings(in: diffSheet.view).joined(separator: "\n")
+        XCTAssertTrue(diffTexts.contains("Published/2026-12-18/Work1.mp4"))
+        XCTAssertTrue(diffTexts.contains("Legacy/Old.jpg"))
+        XCTAssertTrue(diffTexts.contains("A/x.jpg → B/x.jpg"))
+
+        // Explicit confirmation dispatches `confirm_mount_changes` followed by `save`!
+        diffSheet.handleConfirm()
+        try await eventually {
+            editorDriver.dispatchedKinds.contains("confirm_mount_changes") && editorDriver.dispatchedKinds.contains("save")
+        }
+        let confirmIdx = try XCTUnwrap(editorDriver.dispatchedKinds.firstIndex(of: "confirm_mount_changes"))
+        let saveIdx = try XCTUnwrap(editorDriver.dispatchedKinds.firstIndex(of: "save"))
+        XCTAssertLessThan(confirmIdx, saveIdx)
+    }
+
+    func testViewEditorOccConflictResolutionAndSaveAsOpensUnpinnedTab() async throws {
+        let localSpec = ViewSpec(
+            name: "High Rated Videos",
+            source: .works,
+            presentation: ViewPresentation(layout: .gallery, fields: [ViewFieldDisplay(key: "work.title", format: .text)]),
+            mount: ViewMountSpec(subroot: ["mounted"], publish: true)
+        )
+        let remoteSpec = ViewSpec(
+            name: "High Rated Videos (Remote Edit)",
+            source: .works,
+            presentation: ViewPresentation(layout: .list, fields: [ViewFieldDisplay(key: "work.title", format: .text)])
+        )
+        let conflict = ConflictResolution(
+            currentRemote: ViewRecord(itemId: "view-occ-1", spec: remoteSpec, enabled: true),
+            remoteVersion: [ItemPeerVersion(peerId: "9", counter: 7)],
+            localDraft: localSpec
+        )
+        let editorSnap = ViewEditorSnapshot(
+            originalItemId: "view-occ-1",
+            draft: localSpec,
+            permissions: EditorPermissions(canWriteViews: true, canPublishMounts: true)
+        )
+        let editorDriver = ContractViewEditorDriver(initial: editorSnap, conflictOnSave: conflict)
+        let appDriver = P3P4AppDriver(workspace: P3P4WorkspaceDriver(initial: makeDefaultWorkspace()))
+        let host = try UiHostController(appDriver: appDriver)
+        self.host = host
+        host.viewEditorDriverFactory = { _, _ in editorDriver }
+
+        let root = WorkspaceRootViewController(host: host)
+        _ = try mountInWindow(root, size: CGSize(width: 1100, height: 740))
+
+        let openedEditor = await root.openViewEditor(existingViewId: "view-occ-1", canPublishMounts: true)
+        let editorVC = try XCTUnwrap(openedEditor)
+        editorVC.loadViewIfNeeded()
+
+        // Save hits OCC conflict -> conflict banner surfaces comparison & 3 explicit actions!
+        await editorVC.triggerSave()
+        try await eventually { !editorVC.conflictBannerView.isHidden }
+        XCTAssertTrue(editorVC.conflictComparisonLabel.text?.contains("High Rated Videos (Remote Edit)") == true)
+        XCTAssertFalse(editorVC.conflictRebaseRetryButton.isHidden)
+        XCTAssertFalse(editorVC.conflictSaveAsButton.isHidden)
+        XCTAssertFalse(editorVC.conflictDiscardButton.isHidden)
+
+        // Verify Save-As strips mount, opens a new UNPINNED tab in WorkspaceRootViewController, and reloads viewsCatalog!
+        var savedAsRecord: ViewRecord?
+        editorVC.onSavedAsNewView = { rec, _ in savedAsRecord = rec }
+        await editorVC.triggerSaveAs(newName: "My Independent Copy")
+
+        try await eventually {
+            host.workspaceSnapshot?.unpinnedTabs.isEmpty == false && savedAsRecord != nil
+        }
+        XCTAssertNil(savedAsRecord?.spec.mount, "Save As MUST strip mount/publish authority")
+        XCTAssertEqual(savedAsRecord?.spec.name, "My Independent Copy")
+        XCTAssertGreaterThanOrEqual(appDriver.listViewsCallCount.withLock { $0 }, 1)
+
+        // Also verify Rebase & Retry on a fresh conflict editor instance dispatches `resolve_conflict_rebase_retry`!
+        let driver2 = ContractViewEditorDriver(initial: editorSnap, conflictOnSave: conflict)
+        let editor2 = ViewEditorViewController(host: host, driver: driver2)
+        editor2.loadViewIfNeeded()
+        await editor2.triggerSave()
+        try await eventually { !editor2.conflictBannerView.isHidden }
+        await editor2.triggerConflictRebaseRetry()
+        XCTAssertTrue(driver2.dispatchedKinds.contains("resolve_conflict_rebase_retry"))
+
+        // And Discard Local Changes dispatches `cancel`!
+        let driver3 = ContractViewEditorDriver(initial: editorSnap, conflictOnSave: conflict)
+        let editor3 = ViewEditorViewController(host: host, driver: driver3)
+        editor3.loadViewIfNeeded()
+        await editor3.triggerSave()
+        try await eventually { !editor3.conflictBannerView.isHidden }
+        await editor3.triggerConflictDiscard()
+        XCTAssertTrue(driver3.dispatchedKinds.contains("cancel"))
+    }
+
+    // MARK: - P4 Subscriptions & Paid Sync Contracts (C01-C03, F04)
+
+    func testSubscriptionsGroupingScopedAccountsInlineToggleRunNowAndPaidSyncGuards() async throws {
+        let providerACaps = ProviderManifestMetadata(
+            subscriptions: ProviderSubscriptionCapabilities(targets: [
+                SubscriptionTargetCapabilities(
+                    kind: .publicIdentity,
+                    initialWindows: [.currentMonth, .headOnly],
+                    defaultInitialWindow: .currentMonth,
+                    videoQualities: [.best, .all]
+                ),
+            ])
+        )
+        let subDraft = SubscriptionDraft(
+            kind: .publicIdentity,
+            title: "Creator Feed Alpha",
+            externalId: ExternalId(namespace: "provider.alpha", value: "creator-42"),
+            sourceProvider: "provider.alpha",
+            config: SubscriptionConfig(enabled: true, intervalSecs: 3600, routePolicy: .direct, executionNodeId: "node-1", accountRef: "acct-alpha-1")
+        )
+        // First run in progress (lastSettledRun == nil MUST display "No runs yet"!) + Pending RunNow!
+        let rowPending = SubscriptionRowState(
+            subscriptionId: "sub-1",
+            revision: 3,
+            draft: subDraft,
+            effectiveRoute: EffectiveRouteDisplay(source: .subscriptionConfig, choice: .direct, ready: true),
+            activeRunCommandId: nil,
+            liveProgress: SubscriptionLiveProgress(runCommandId: "run-first", phase: "download", percent: 45, ratePerSec: 120.0, etaSeconds: 18, stale: false),
+            runNow: .pending(requestId: "req-101"),
+            lastSettledRun: nil
+        )
+        let rowAccepted = SubscriptionRowState(
+            subscriptionId: "sub-2",
+            revision: 5,
+            draft: SubscriptionDraft(
+                kind: .collection, title: "Creator Feed Beta",
+                externalId: ExternalId(namespace: "provider.alpha", value: "col-9"),
+                sourceProvider: "provider.alpha",
+                config: SubscriptionConfig(enabled: true, intervalSecs: 1800, routePolicy: .node("edge-1"), executionNodeId: "node-1")
+            ),
+            effectiveRoute: EffectiveRouteDisplay(source: .providerOverride, choice: .node(nodeId: "edge-1"), ready: true),
+            activeRunCommandId: "run-cmd-77",
+            activeRouteChoice: .node(nodeId: "edge-1"),
+            runNow: .accepted(requestId: "req-202", runCommandId: "run-cmd-77"),
+            lastSettledRun: SettledRunSummary(commandId: "run-prev", startedAtMs: 1000, finishedAtMs: 2000, state: "succeeded", published: 12, failed: 0, skipped: 3)
+        )
+        let groupAlpha = ProviderGroupState(
+            providerId: "provider.alpha",
+            label: "Provider Alpha",
+            pluginAvailable: true,
+            authorized: true,
+            totalSubscriptionCount: 5,
+            supportsPaidSync: true,
+            accounts: [
+                ProviderAccountOption(accountId: "acct-alpha-1", provider: "provider.alpha", label: "Alpha Main", enabled: true, credentialReady: true),
+                // Cross-provider account injected intentionally to prove strict filtering!
+                ProviderAccountOption(accountId: "acct-beta-leak", provider: "provider.beta", label: "Beta Foreign Account", enabled: true, credentialReady: true),
+            ],
+            manifestMetadata: providerACaps,
+            entries: [rowPending, rowAccepted],
+            nextCursor: "cur-2",
+            hasMore: true
+        )
+        let groupEmpty = ProviderGroupState(
+            providerId: "provider.empty",
+            label: "Provider Empty",
+            pluginAvailable: true,
+            authorized: true,
+            totalSubscriptionCount: 0,
+            supportsPaidSync: false,
+            entries: []
+        )
+        let groupMissing = ProviderGroupState(
+            providerId: "provider.missing",
+            label: "Provider Missing",
+            pluginAvailable: false,
+            authorized: true,
+            unavailableReason: "plugin_not_installed",
+            totalSubscriptionCount: 1,
+            supportsPaidSync: false,
+            entries: []
+        )
+
+        let mgmtSnap = ManagementSnapshot(
+            subscriptions: SubscriptionOpsSnapshot(groups: [groupAlpha, groupEmpty, groupMissing]),
+            routes: RouteOpsSnapshot(),
+            activity: ActivitySnapshot()
+        )
+        let mgmtDriver = ContractManagementDriver(initial: mgmtSnap)
+        let appDriver = P3P4AppDriver(workspace: P3P4WorkspaceDriver(initial: makeDefaultWorkspace()))
+        let host = try UiHostController(appDriver: appDriver)
+        self.host = host
+        host.attachManagementDriver(mgmtDriver)
+
+        var fakeNowMs: UInt64 = 10_000
+        let subsVC = SubscriptionsViewController(host: host)
+        subsVC.nowMsProvider = { fakeNowMs }
+        _ = try mountInWindow(subsVC, size: CGSize(width: 1040, height: 760))
+        subsVC.collectionView.layoutIfNeeded()
+
+        // 1. Provider grouping union: all 3 groups present (with rows, empty, missing plugin)!
+        XCTAssertEqual(subsVC.collectionView.numberOfSections, 3)
+
+        let allTexts = collectAllTextStrings(in: subsVC.view).joined(separator: "\n")
+        // First run MUST show "No runs yet" even while live progress is streaming (F04)!
+        XCTAssertTrue(allTexts.contains("Last settled: No runs yet"))
+        // Settled history preserved on row 2 while active run is running!
+        XCTAssertTrue(allTexts.contains("Last settled [run-prev]"))
+        // RunNow distinguishes request_id vs run_command_id!
+        XCTAssertTrue(allTexts.contains("req-101"))
+        XCTAssertTrue(allTexts.contains("run-cmd-77"))
+
+        // Verify Withdraw Pending is visible for `sub-1` (Pending) and HIDDEN for `sub-2` (Accepted/Running)!
+        let withdrawPendingBtn = try XCTUnwrap(findView(withAccessibilityId: "trove.subscriptions.withdraw.sub-1", in: subsVC.view))
+        XCTAssertFalse(withdrawPendingBtn.isHidden)
+        let withdrawRunningBtn = try XCTUnwrap(findView(withAccessibilityId: "trove.subscriptions.withdraw.sub-2", in: subsVC.view))
+        XCTAssertTrue(withdrawRunningBtn.isHidden)
+        let cancelRunningBtn = try XCTUnwrap(findView(withAccessibilityId: "trove.subscriptions.cancel-job.sub-2", in: subsVC.view))
+        XCTAssertFalse(cancelRunningBtn.isHidden)
+
+        // 2. Inline schedule toggle dispatches `toggle_enabled` and NEVER cancels running job!
+        let toggleSwitch = try XCTUnwrap(findView(withAccessibilityId: "trove.subscriptions.toggle.sub-2", in: subsVC.view) as? UISwitch)
+        toggleSwitch.setOn(false, animated: false)
+        toggleSwitch.sendActions(for: .valueChanged)
+        try await eventually { mgmtDriver.subscriptionIntentKinds.contains("toggle_enabled") }
+        XCTAssertFalse(mgmtDriver.activityIntentKinds.contains("cancel_job"))
+
+        // 3. Capability-driven Add Sheet strictly scopes accounts to `provider.alpha` (ZERO cross-provider leak!)
+        let addSheet = try XCTUnwrap(subsVC.openAddSubscriptionSheet(for: "provider.alpha"))
+        addSheet.loadViewIfNeeded()
+        XCTAssertEqual(addSheet.availableAccounts.map(\.accountId), ["acct-alpha-1"])
+        XCTAssertFalse(addSheet.availableAccounts.contains(where: { $0.accountId == "acct-beta-leak" }))
+        XCTAssertEqual(addSheet.availableInitialWindows, [.currentMonth, .headOnly])
+        XCTAssertEqual(addSheet.availableVideoQualities, [.best, .all])
+        // Empty group can add; missing plugin group CANNOT add!
+        XCTAssertNotNil(subsVC.openAddSubscriptionSheet(for: "provider.empty"))
+        XCTAssertNil(subsVC.openAddSubscriptionSheet(for: "provider.missing"))
+
+        // 4. Paid Sync Modal: ONLY available for `supportsPaidSync == true`!
+        XCTAssertNil(subsVC.openPaidSyncModal(for: "provider.empty"))
+        let paidModal = try XCTUnwrap(subsVC.openPaidSyncModal(for: "provider.alpha"))
+        paidModal.loadViewIfNeeded()
+
+        // 4a. Incomplete preview (`complete == false`) MUST strictly disable `pauseMissingSwitch`!
+        let incompletePreview = PaidSyncPreviewState(
+            previewId: "prev-incomplete",
+            provider: "provider.alpha",
+            accountId: "acct-alpha-1",
+            expiresAtMs: 60_000,
+            complete: false,
+            incompleteReason: "upstream page 3 timed out",
+            items: [
+                PaidSyncPreviewItemState(targetKey: "creator-1", displayName: "Creator 1", status: .added),
+                PaidSyncPreviewItemState(targetKey: "creator-2", displayName: "Creator 2", status: .mayPause),
+            ],
+            addedCount: 1, existingCount: 0, conflictCount: 0, mayPauseCount: 1
+        )
+        mgmtDriver.setPaidSyncPreview(incompletePreview)
+        await paidModal.requestPreview()
+        try await eventually { paidModal.currentPreview?.previewId == "prev-incomplete" }
+        XCTAssertFalse(paidModal.pauseMissingSwitch.isEnabled, "pause_missing MUST be disabled when preview.complete == false")
+        XCTAssertFalse(paidModal.pauseMissingSwitch.isOn)
+        XCTAssertFalse(paidModal.warningBannerView.isHidden)
+        XCTAssertTrue(paidModal.warningBannerLabel.text?.contains("upstream page 3 timed out") == true)
+        XCTAssertTrue(paidModal.confirmApplyButton.isEnabled)
+
+        // 4b. Expired preview MUST strictly disable Confirm Apply AND pauseMissingSwitch!
+        fakeNowMs = 70_000
+        paidModal.refreshExpiryState()
+        XCTAssertFalse(paidModal.confirmApplyButton.isEnabled, "Expired paid-sync preview MUST disable Confirm Apply")
+        XCTAssertFalse(paidModal.pauseMissingSwitch.isEnabled)
+        XCTAssertTrue(paidModal.expiryCountdownLabel.text?.contains("Expired") == true)
+
+        // 4c. Complete & unexpired preview allows Confirm Apply and renders reconciliation receipt!
+        fakeNowMs = 10_000
+        let completePreview = PaidSyncPreviewState(
+            previewId: "prev-complete",
+            provider: "provider.alpha",
+            accountId: "acct-alpha-1",
+            expiresAtMs: 90_000,
+            complete: true,
+            items: [
+                PaidSyncPreviewItemState(targetKey: "creator-1", displayName: "Creator 1", status: .added),
+                PaidSyncPreviewItemState(targetKey: "creator-2", displayName: "Creator 2", status: .existing),
+            ],
+            addedCount: 1, existingCount: 1, conflictCount: 0, mayPauseCount: 0
+        )
+        mgmtDriver.setPaidSyncPreview(completePreview)
+        await paidModal.requestPreview()
+        try await eventually { paidModal.currentPreview?.previewId == "prev-complete" }
+        XCTAssertTrue(paidModal.pauseMissingSwitch.isEnabled)
+        XCTAssertTrue(paidModal.confirmApplyButton.isEnabled)
+
+        await paidModal.confirmApply()
+        try await eventually { paidModal.currentReceipt != nil }
+        XCTAssertTrue(mgmtDriver.subscriptionIntentKinds.contains("confirm_apply_paid_sync"))
+        XCTAssertFalse(paidModal.receiptBoxView.isHidden)
+        XCTAssertTrue(paidModal.receiptLabel.text?.contains("created 1") == true)
+    }
+
+    // MARK: - P4 Routes Contracts (C04)
+
+    func testRoutesWriteOnlyUrlClearedNeverRenderedPrecedenceAndFrozenActiveRoute() async throws {
+        let initialRoutes = RouteOpsSnapshot(
+            nodeId: "nas-node-1",
+            catalog: RouteCatalogSnapshot(
+                generation: 4,
+                directEnabled: false,
+                activeLeases: 1,
+                queuedLeases: 0,
+                subscriptions: [],
+                nodes: [RouteNodeDisplay(id: "edge-jp-1", name: "Edge JP 1", enabled: true, subscriptionId: "feed-1")],
+                pools: [RoutePoolDisplay(id: "pool-fast", nodeIds: ["edge-jp-1"], selectedNode: "edge-jp-1")]
+            ),
+            providerOverrides: [:],
+            frozenRunRoutes: ["run-inflight-9": .node(nodeId: "edge-jp-1")]
+        )
+        let mgmtSnap = ManagementSnapshot(
+            subscriptions: SubscriptionOpsSnapshot(groups: [
+                ProviderGroupState(providerId: "provider.alpha", label: "Provider Alpha", entries: []),
+            ]),
+            routes: initialRoutes,
+            activity: ActivitySnapshot()
+        )
+        let mgmtDriver = ContractManagementDriver(initial: mgmtSnap)
+        let appDriver = P3P4AppDriver(workspace: P3P4WorkspaceDriver(initial: makeDefaultWorkspace()))
+        let host = try UiHostController(appDriver: appDriver)
+        self.host = host
+        host.attachManagementDriver(mgmtDriver)
+
+        let routesVC = RoutesViewController(host: host)
+        _ = try mountInWindow(routesVC, size: CGSize(width: 980, height: 740))
+
+        // Enter a write-only URL containing a secret token and submit!
+        let secretToken = "TOP_SECRET_ROUTE_TOKEN_987654321"
+        routesVC.feedIdField.text = "feed-1"
+        routesVC.feedUrlField.text = "https://routes.example.invalid/sub?token=\(secretToken)"
+        await routesVC.submitSubscribeRouteFeed()
+
+        // 1. Input field MUST be cleared immediately!
+        XCTAssertEqual(routesVC.feedUrlField.text, "")
+        XCTAssertTrue(mgmtDriver.routeIntentKinds.contains("subscribe_route_feed"))
+
+        // 2. Rendered view hierarchy MUST show masked label and ZERO occurrences of the secret token!
+        routesVC.view.layoutIfNeeded()
+        let allRenderedTexts = collectAllTextStrings(in: routesVC.view)
+        let joined = allRenderedTexts.joined(separator: "\n")
+        XCTAssertTrue(joined.contains("subscription:feed-1 (url hidden)"))
+        XCTAssertFalse(joined.contains(secretToken), "Secret route subscription URL MUST NEVER be rendered anywhere in UI")
+        XCTAssertFalse(joined.contains("routes.example.invalid"))
+
+        // 3. Refresh shows pending notice while preserving active nodes!
+        _ = await host.dispatchRoute(.refreshRouteFeed(subscriptionId: "feed-1", fetchRoute: .direct))
+        try await eventually {
+            collectAllTextStrings(in: routesVC.view).joined(separator: "\n").contains("Refresh pending")
+        }
+        XCTAssertTrue(collectAllTextStrings(in: routesVC.view).joined(separator: "\n").contains("Edge JP 1"))
+
+        // 4. Changing provider override updates effective precedence while leaving frozen active run route UNTOUCHED!
+        await routesVC.setProviderOverride(providerId: "provider.alpha", route: .pool(poolId: "pool-fast"))
+        try await eventually { routesVC.currentSnapshot?.providerOverrides["provider.alpha"] == .pool(poolId: "pool-fast") }
+        XCTAssertEqual(routesVC.currentSnapshot?.frozenRunRoutes["run-inflight-9"], .node(nodeId: "edge-jp-1"))
+        let updatedTexts = collectAllTextStrings(in: routesVC.view).joined(separator: "\n")
+        XCTAssertTrue(updatedTexts.contains("Provider Override → Pool: pool-fast"))
+        XCTAssertTrue(updatedTexts.contains("Run run-inflight-9: frozen active route = Node: edge-jp-1"))
+    }
+
+    // MARK: - P4 Jobs, Targets, Observation Ref-Counting & View This Batch Contracts (D01-D06, F04)
+
+    func testJobsTwoLevelProgressStaleEtaSuppressionAndReleaseWithoutCancelling() async throws {
+        // D01 exact numbers: A 40% 4 MiB/s 15s, B ~27% 8 MiB/s 20s, C Queued, Whole job 100/400 25% 12 MiB/s 25s!
+        let targetA = JobTargetRowState(
+            targetKey: "t-a", name: "Clip A.mp4", mediaKind: "video", phase: "download", unit: "MiB",
+            completed: 40, total: 100, totalKind: .exact, percent: 40.0, ratePerSec: 4.0,
+            etaSeconds: 15, etaBasis: "download", bytesRetried: 10
+        )
+        let targetB = JobTargetRowState(
+            targetKey: "t-b", name: "Clip B.mp4", mediaKind: "video", phase: "download", unit: "MiB",
+            completed: 60, total: 220, totalKind: .estimated, percent: 27.27, ratePerSec: 8.0,
+            etaSeconds: 20, etaBasis: "download"
+        )
+        let targetC = JobTargetRowState(
+            targetKey: "t-c", name: "Image C.png", mediaKind: "image", phase: "queued", unit: "MiB",
+            completed: 0, total: 80, totalKind: .exact, percent: 0, ratePerSec: nil,
+            etaSeconds: nil, waitingReason: .queued
+        )
+        let jobProgress = JobProgressView(
+            state: .running,
+            phase: "download",
+            completed: 100,
+            total: 400,
+            totalKind: .exact,
+            exactPercent: 25.0,
+            displayPercent: 25,
+            bytesRetried: 10,
+            ratePerSec: 12.0,
+            etaSeconds: 25,
+            etaBasis: "download",
+            waitingReason: .none,
+            observationStale: false,
+            targetsKnown: 3,
+            targetsDone: 0,
+            targetsFinal: true,
+            stageMeters: [
+                StageMeterView(phase: "download", unit: "MiB", completed: 100, total: 400, totalKind: .exact, percent: 25.0, ratePerSec: 12.0, etaSeconds: 25, etaBasis: "download"),
+                StageMeterView(phase: "write", unit: "MiB", completed: 80, total: 400, totalKind: .exact, percent: 20.0, ratePerSec: 10.0, etaSeconds: 32, etaBasis: "write"),
+            ]
+        )
+        let job = JobRowState(
+            runCommandId: "run-d01",
+            name: "Sync Alpha Batch",
+            providerId: "provider.alpha",
+            progress: jobProgress,
+            expanded: true,
+            targets: ["t-a": targetA, "t-b": targetB, "t-c": targetC],
+            supportsPause: true,
+            supportsResume: false,
+            supportsCancel: true
+        )
+        let mgmtSnap = ManagementSnapshot(
+            subscriptions: SubscriptionOpsSnapshot(),
+            routes: RouteOpsSnapshot(),
+            activity: ActivitySnapshot(jobs: [job], badge: JobsBadge(activeCount: 1, hasError: false))
+        )
+        let mgmtDriver = ContractManagementDriver(initial: mgmtSnap)
+        let appDriver = P3P4AppDriver(workspace: P3P4WorkspaceDriver(initial: makeDefaultWorkspace()))
+        let host = try UiHostController(appDriver: appDriver)
+        self.host = host
+        host.attachManagementDriver(mgmtDriver)
+
+        let root = WorkspaceRootViewController(host: host)
+        _ = try mountInWindow(root, size: CGSize(width: 1100, height: 760))
+
+        // Navigate to fixed bottom Jobs entry -> mounts JobsViewController & acquires shared observation!
+        _ = await host.dispatchWorkspace(.selectFixedBottom(entry: .jobs))
+        root.jobsController.beginObservation()
+        root.jobsController.collectionView.layoutIfNeeded()
+        try await eventually { mgmtDriver.activityIntentKinds.contains("acquire_observation") }
+
+        let renderedLive = collectAllTextStrings(in: root.jobsController.view).joined(separator: "\n")
+        XCTAssertTrue(renderedLive.contains("25%"))
+        XCTAssertTrue(renderedLive.contains("100 MiB / 400 MiB"))
+        XCTAssertTrue(renderedLive.contains("12.0 MiB/s"))
+        XCTAssertTrue(renderedLive.contains("ETA 25s (download)"))
+        XCTAssertTrue(renderedLive.contains("Retried: 10 MiB"))
+        // Parallel stages displayed separately!
+        XCTAssertTrue(renderedLive.contains("Stage [download]"))
+        XCTAssertTrue(renderedLive.contains("Stage [write]"))
+        // Child targets A (40%), B (~27% estimated), C (Queued)!
+        XCTAssertTrue(renderedLive.contains("Clip A.mp4"))
+        XCTAssertTrue(renderedLive.contains("40%"))
+        XCTAssertTrue(renderedLive.contains("~27%"))
+        XCTAssertTrue(renderedLive.contains("Queued"))
+
+        // Mark observation stale (`observation_stale == true`) -> MUST display Stale badge and STOP ETA countdown!
+        mgmtDriver.updateSnapshot { snap in
+            let staleProg = JobProgressView(
+                state: .running, phase: "download", completed: 100, total: 400, totalKind: .exact,
+                displayPercent: 25, bytesRetried: 10, ratePerSec: nil, etaSeconds: 25, etaBasis: "download",
+                waitingReason: .disconnected, observationStale: true, targetsKnown: 3, targetsDone: 0, targetsFinal: true
+            )
+            let staleJob = JobRowState(
+                runCommandId: "run-d01", name: "Sync Alpha Batch", providerId: "provider.alpha",
+                progress: staleProg, expanded: true, targets: ["t-a": targetA],
+                supportsPause: true, supportsCancel: true
+            )
+            return ManagementSnapshot(
+                subscriptions: snap.subscriptions, routes: snap.routes,
+                activity: ActivitySnapshot(jobs: [staleJob], badge: JobsBadge(activeCount: 1, hasError: true))
+            )
+        }
+        try await eventually {
+            let text = collectAllTextStrings(in: root.jobsController.view).joined(separator: "\n")
+            return text.contains("Stale — Disconnected") && !text.contains("ETA 25s")
+        }
+
+        // Switching back to a library tab unmounts JobsViewController -> MUST release observation WITHOUT cancelling job!
+        _ = await host.dispatchWorkspace(.selectTab(tabId: "recent_imports"))
+        try await eventually { mgmtDriver.activityIntentKinds.contains("release_observation") }
+        XCTAssertFalse(mgmtDriver.activityIntentKinds.contains("cancel_job"), "Leaving Jobs view MUST NEVER cancel running backend jobs!")
+    }
+
+    func testBatchResultsDisplaysSeparateFileAndWorkCountsSkipsSyncLagAndExpired() async throws {
+        let mgmtDriver = ContractManagementDriver(initial: ManagementSnapshot(
+            activity: ActivitySnapshot(jobs: [JobRowState(runCommandId: "run-empty", name: "Zero Import Run")])
+        ))
+        let appDriver = P3P4AppDriver(workspace: P3P4WorkspaceDriver(initial: makeDefaultWorkspace()))
+        let host = try UiHostController(appDriver: appDriver)
+        self.host = host
+        host.attachManagementDriver(mgmtDriver)
+
+        let root = WorkspaceRootViewController(host: host)
+        _ = try mountInWindow(root, size: CGSize(width: 1100, height: 740))
+
+        // Case 1 (D06): 124 processed, 119 confirmed skips, 5 failed -> 0 distinct files, 0 distinct works!
+        mgmtDriver.setBatchState(ViewThisBatchState(
+            runCommandId: "run-empty",
+            coverage: .complete,
+            status: .empty,
+            processedCount: 124,
+            confirmedSkipCount: 119,
+            skippedCount: 119,
+            failedCount: 5,
+            totalTargets: 124,
+            importedFileTotal: 0,
+            importedWorkTotal: 0,
+            hasAuthoritativeSummary: true
+        ), for: "run-empty")
+
+        let batchVC = await root.jobsController.openViewThisBatch(runCommandId: "run-empty")
+        batchVC.loadViewIfNeeded()
+        XCTAssertEqual(batchVC.importedFilesCountLabel.text, "0")
+        XCTAssertEqual(batchVC.importedWorksCountLabel.text, "0")
+        XCTAssertTrue(batchVC.breakdownLabel.text?.contains("Confirmed skips: 119") == true)
+        XCTAssertTrue(batchVC.breakdownLabel.text?.contains("Failed: 5") == true)
+        XCTAssertFalse(batchVC.openImportedWorksButton.isEnabled)
+
+        // Case 2 (D06): Ready batch with 5 distinct files across 2 distinct works!
+        mgmtDriver.setBatchState(ViewThisBatchState(
+            runCommandId: "run-ready",
+            coverage: .complete,
+            status: .ready,
+            processedCount: 5,
+            addedProjectedFiles: 5,
+            totalTargets: 5,
+            importedFileTotal: 5,
+            importedWorkTotal: 2,
+            hasAuthoritativeSummary: true,
+            importedFileIds: ["f1", "f2", "f3", "f4", "f5"],
+            importedWorkIds: ["work-A", "work-B"]
+        ), for: "run-ready")
+        _ = await host.dispatchActivity(.openViewThisBatch(runCommandId: "run-ready"))
+        try await eventually { batchVC.importedFilesCountLabel.text == "5" && batchVC.importedWorksCountLabel.text == "2" }
+        XCTAssertTrue(batchVC.openImportedWorksButton.isEnabled)
+        batchVC.triggerOpenImportedWorks()
+        XCTAssertEqual(root.lastOpenedBatchWorkIds, ["work-A", "work-B"])
+
+        // Case 3 (D06): SyncLag shows explicit Recheck Visibility button -> transitions to Ready on recheck!
+        mgmtDriver.setBatchState(ViewThisBatchState(
+            runCommandId: "run-lag",
+            coverage: .complete,
+            status: .syncLag,
+            processedCount: 2,
+            addedProjectedFiles: 2,
+            totalTargets: 2,
+            importedFileTotal: 2,
+            importedWorkTotal: 0,
+            hasAuthoritativeSummary: true,
+            importedFileIds: ["f10", "f11"],
+            importedWorkIds: [],
+            syncLagFileIds: ["f10", "f11"]
+        ), for: "run-lag")
+        mgmtDriver.setRecheckedBatch(ViewThisBatchState(
+            runCommandId: "run-lag",
+            coverage: .complete,
+            status: .ready,
+            processedCount: 2,
+            addedProjectedFiles: 2,
+            totalTargets: 2,
+            importedFileTotal: 2,
+            importedWorkTotal: 1,
+            hasAuthoritativeSummary: true,
+            importedFileIds: ["f10", "f11"],
+            importedWorkIds: ["work-caught-up"]
+        ))
+        _ = await host.dispatchActivity(.openViewThisBatch(runCommandId: "run-lag"))
+        try await eventually { !batchVC.recheckVisibilityButton.isHidden }
+        await batchVC.triggerRecheckVisibility()
+        try await eventually { batchVC.currentBatch?.status == .ready && batchVC.importedWorksCountLabel.text == "1" }
+        XCTAssertTrue(mgmtDriver.activityIntentKinds.contains("recheck_batch_local_visibility"))
+
+        // Case 4 (D06): ResultsExpired explicitly refuses date-guessing and disables Open Imported Works!
+        mgmtDriver.setBatchState(ViewThisBatchState(
+            runCommandId: "run-expired",
+            coverage: .expired,
+            status: .resultsExpired,
+            processedCount: 10,
+            totalTargets: 10
+        ), for: "run-expired")
+        _ = await host.dispatchActivity(.openViewThisBatch(runCommandId: "run-expired"))
+        try await eventually { batchVC.currentBatch?.status == .resultsExpired }
+        XCTAssertTrue(batchVC.statusBannerLabel.text?.contains("never guesses") == true)
+        XCTAssertFalse(batchVC.openImportedWorksButton.isEnabled)
+    }
+
+    // MARK: - Dual Simultaneous MPVVideoBackend Clean Close Contract (B04 EGLDisplay Refcount Verification)
+
+    func testDualSimultaneousMPVVideoBackendCleanCloseZeroEGLErrors() async throws {
+        let mp4A = FileManager.default.temporaryDirectory.appendingPathComponent("trove-p3p4-dual-a-\(UUID().uuidString).mp4")
+        let mp4B = FileManager.default.temporaryDirectory.appendingPathComponent("trove-p3p4-dual-b-\(UUID().uuidString).mp4")
+        try await VideoFixture.write(to: mp4A)
+        try await VideoFixture.write(to: mp4B)
+        tempURLs.append(contentsOf: [mp4A, mp4B])
+
+        let splitTab = WorkspaceTab(
+            tabId: "tab-dual",
+            title: "Dual Video",
+            pinState: .unpinned,
+            kind: .split(sourceTabId: "recent_imports", sourceViewId: "recent_imports"),
+            root: .split(
+                id: "split-dual",
+                axis: .horizontal,
+                ratio: 0.5,
+                first: .leaf(Pane(paneId: "pane-media-1", kind: .media(MediaPaneState(
+                    binding: nil, positionMs: 0, isPlaying: true, wasPlayingBeforeLeave: false,
+                    playerPinned: false, volume: 1.0, userMuted: false
+                )))),
+                second: .leaf(Pane(paneId: "pane-media-2", kind: .media(MediaPaneState(
+                    binding: nil, positionMs: 0, isPlaying: true, wasPlayingBeforeLeave: false,
+                    playerPinned: false, volume: 1.0, userMuted: false
+                ))))
+            )
+        )
+        let ws = WorkspaceSnapshot(
+            workspaceId: "default",
+            activeTabId: "tab-dual",
+            activeFixedEntry: nil,
+            focusedPaneId: "pane-media-1",
+            activeAudioPaneId: "pane-media-1",
+            iconOnlyTabs: [],
+            normalTabs: [],
+            unpinnedTabs: ["tab-dual"],
+            fixedBottom: [],
+            tabs: ["tab-dual": splitTab],
+            closed: false
+        )
+        let appDriver = P3P4AppDriver(workspace: P3P4WorkspaceDriver(initial: ws))
+        let host = try UiHostController(appDriver: appDriver)
+        self.host = host
+
+        let treeVC = PaneTreeContainerViewController(host: host, layoutChrome: .zeroDividerNet)
+        _ = try mountInWindow(treeVC, size: CGSize(width: 1000, height: 600))
+
+        let stage1 = try XCTUnwrap(treeVC.mediaStageController(for: "pane-media-1"))
+        let stage2 = try XCTUnwrap(treeVC.mediaStageController(for: "pane-media-2"))
+
+        try await stage1.attachLocalFileSession(url: mp4A, autoPlay: true)
+        try await stage2.attachLocalFileSession(url: mp4B, autoPlay: true)
+        XCTAssertNotNil(stage1.videoBackend)
+        XCTAssertNotNil(stage2.videoBackend)
+        XCTAssertFalse(stage1.videoBackend === stage2.videoBackend)
+
+        // Cooperative close of BOTH simultaneous MPVVideoBackend instances MUST succeed cleanly with ZERO EGL errors!
+        let report = await host.closeAll()
+        self.host = nil
+        XCTAssertTrue(report.clean, "Dual simultaneous MPVVideoBackend close must have zero EGL or cleanup errors: \(report.errors)")
+        XCTAssertTrue(report.errors.isEmpty)
+        XCTAssertNil(stage1.videoBackend)
+        XCTAssertNil(stage2.videoBackend)
+    }
+}

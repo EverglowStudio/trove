@@ -145,10 +145,22 @@ final class UiHostController {
     private(set) var actionCenterSnapshot: ActionCenterSnapshot?
     private(set) var connectionSnapshot: ConnectionSnapshot?
     private(set) var thumbnailSnapshot: ThumbnailWindowSnapshot?
+    private(set) var managementSnapshot: ManagementSnapshot?
     private(set) var viewsCatalog: ViewListEnvelope = .init()
     private(set) var lastErrorMessage: String?
     private(set) var isClosed = false
     private var isClosing = false
+
+    private(set) var managementDriver: (any UiManagementDriver)?
+    private var managementWatermark = EnvelopeWatermark()
+    private var managementTasks: [Task<Void, Never>] = []
+    private var lastSyncedJobsBadge: JobsBadge?
+
+    /// Optional injectable factory for `UiViewEditorDriver` (production defaults to `appDriver.openViewEditorDriver`).
+    var viewEditorDriverFactory: ((String?, Bool) async throws -> any UiViewEditorDriver)?
+
+    /// Whether the current workspace/user is permitted to publish Finder directory mounts in the View Editor.
+    var canPublishMounts: Bool = false
 
     /// Ordered execution log of workspace audio/playback work directives (verified in tests for B04).
     private(set) var audioEventLog: [AudioDirectiveEvent] = []
@@ -184,6 +196,7 @@ final class UiHostController {
     private var actionCenterObservers: [UUID: (ActionCenterSnapshot) -> Void] = [:]
     private var connectionObservers: [UUID: (ConnectionSnapshot) -> Void] = [:]
     private var thumbnailObservers: [UUID: (ThumbnailWindowSnapshot) -> Void] = [:]
+    private var managementObservers: [UUID: (ManagementSnapshot) -> Void] = [:]
     private var viewsCatalogObservers: [UUID: (ViewListEnvelope) -> Void] = [:]
     private var conflictObservers: [UUID: (ConflictRequiresReloadFact) -> Void] = [:]
     private var authRevokedObservers: [UUID: (String) -> Void] = [:]
@@ -507,6 +520,20 @@ final class UiHostController {
 
     func removeThumbnailObserver(_ token: UUID) {
         thumbnailObservers.removeValue(forKey: token)
+    }
+
+    @discardableResult
+    func observeManagement(_ handler: @escaping (ManagementSnapshot) -> Void) -> UUID {
+        let token = UUID()
+        managementObservers[token] = handler
+        if let snapshot = managementSnapshot {
+            handler(snapshot)
+        }
+        return token
+    }
+
+    func removeManagementObserver(_ token: UUID) {
+        managementObservers.removeValue(forKey: token)
     }
 
     @discardableResult
@@ -957,21 +984,164 @@ final class UiHostController {
     }
 
     /// Wave 3B handoff: attach local Unix management socket session on top of `TroveUiApp`.
+    @discardableResult
     func attachManagementUnix(managementSock: String, workspaceId: String) throws -> TroveUiManagement {
         guard let uiApp else { throw UiHostError.managementUnavailable }
-        return try uiApp.attachManagementUnix(managementSock: managementSock, workspaceId: workspaceId)
+        let handle = try uiApp.attachManagementUnix(managementSock: managementSock, workspaceId: workspaceId)
+        attachManagementDriver(handle)
+        return handle
     }
 
     /// Wave 3B handoff: attach paired remote management session on top of `TroveUiApp`.
+    @discardableResult
     func attachManagementPaired(managementToken: String, workspaceId: String) throws -> TroveUiManagement {
         guard let uiApp else { throw UiHostError.managementUnavailable }
-        return try uiApp.attachManagementPaired(managementToken: managementToken, workspaceId: workspaceId)
+        let handle = try uiApp.attachManagementPaired(managementToken: managementToken, workspaceId: workspaceId)
+        attachManagementDriver(handle)
+        return handle
+    }
+
+    /// Attaches any `UiManagementDriver` (production `TroveUiManagement` or deterministic test driver),
+    /// starts streaming its snapshots & facts, and syncs live `JobsBadge` counts to the sidebar.
+    func attachManagementDriver(_ driver: any UiManagementDriver) {
+        managementTasks.forEach { $0.cancel() }
+        managementTasks.removeAll()
+        managementWatermark = EnvelopeWatermark()
+        managementDriver = driver
+
+        if let initial = try? driver.snapshot() {
+            applyManagementEnvelope(initial)
+        }
+
+        let states = driver.states()
+        let stateTask = Task { @MainActor [weak self] in
+            do {
+                for try await envelope in states {
+                    guard let self, !Task.isCancelled else { break }
+                    self.applyManagementEnvelope(envelope)
+                }
+            } catch {}
+        }
+        let facts = driver.facts()
+        let factTask = Task { @MainActor [weak self] in
+            do {
+                for try await _ in facts {
+                    guard let self, !Task.isCancelled else { break }
+                    if let current = try? driver.snapshot() {
+                        self.applyManagementEnvelope(current)
+                    }
+                }
+            } catch {}
+        }
+        managementTasks = [stateTask, factTask]
+    }
+
+    /// Returns the attached `UiManagementDriver` or attaches via `launchConfiguration.managementSock` if configured.
+    @discardableResult
+    func ensureManagementSession() throws -> any UiManagementDriver {
+        if let existing = managementDriver {
+            return existing
+        }
+        if let config = launchConfiguration, let sock = config.managementSock {
+            let driver = try appDriver.attachManagementUnixDriver(
+                managementSock: sock,
+                workspaceId: config.workspaceId
+            )
+            attachManagementDriver(driver)
+            return driver
+        }
+        throw UiHostError.managementUnavailable
+    }
+
+    private func applyManagementEnvelope(_ envelope: UiSnapshotEnvelope) {
+        guard managementWatermark.shouldAccept(revision: envelope.revision, generation: envelope.generation) else {
+            return
+        }
+        guard let decoded = try? UiJson.decode(ManagementSnapshot.self, from: envelope.json) else {
+            return
+        }
+        managementSnapshot = decoded
+        for observer in managementObservers.values {
+            observer(decoded)
+        }
+        let badge = decoded.activity.badge
+        if badge != lastSyncedJobsBadge {
+            lastSyncedJobsBadge = badge
+            Task { @MainActor [weak self] in
+                guard let self, !self.isClosed else { return }
+                _ = await self.dispatchWorkspace(.updateJobsBadge(badge: badge))
+            }
+        }
+    }
+
+    @discardableResult
+    func dispatchSubscription(_ intent: SubscriptionOpsIntent) async -> ManagementSnapshot? {
+        guard !isClosed else { return managementSnapshot }
+        guard let driver = try? ensureManagementSession() else {
+            recordError(UiHostError.managementUnavailable)
+            return managementSnapshot
+        }
+        do {
+            let json = try UiJson.encode(intent)
+            let envelope = try await driver.dispatchSubscriptionJson(intentJson: json)
+            applyManagementEnvelope(envelope)
+            return managementSnapshot
+        } catch {
+            recordError(error)
+            return managementSnapshot
+        }
+    }
+
+    @discardableResult
+    func dispatchRoute(_ intent: RouteOpsIntent) async -> ManagementSnapshot? {
+        guard !isClosed else { return managementSnapshot }
+        guard let driver = try? ensureManagementSession() else {
+            recordError(UiHostError.managementUnavailable)
+            return managementSnapshot
+        }
+        do {
+            let json = try UiJson.encode(intent)
+            let envelope = try await driver.dispatchRouteJson(intentJson: json)
+            applyManagementEnvelope(envelope)
+            return managementSnapshot
+        } catch {
+            recordError(error)
+            return managementSnapshot
+        }
+    }
+
+    @discardableResult
+    func dispatchActivity(_ intent: ActivityIntent) async -> ManagementSnapshot? {
+        guard !isClosed else { return managementSnapshot }
+        guard let driver = try? ensureManagementSession() else {
+            recordError(UiHostError.managementUnavailable)
+            return managementSnapshot
+        }
+        do {
+            let json = try UiJson.encode(intent)
+            let envelope = try await driver.dispatchActivityJson(intentJson: json)
+            applyManagementEnvelope(envelope)
+            return managementSnapshot
+        } catch {
+            recordError(error)
+            return managementSnapshot
+        }
     }
 
     /// Wave 3B handoff: open a `TroveUiViewEditor` session for creating or editing a `trove:view`.
-    func openViewEditor(existingViewId: String? = nil, canPublishMounts: Bool = false) async throws -> TroveUiViewEditor {
+    func openViewEditor(existingViewId: String? = nil, canPublishMounts: Bool? = nil) async throws -> TroveUiViewEditor {
         guard let uiApp else { throw UiHostError.viewEditorUnavailable }
-        return try await uiApp.openViewEditor(existingViewId: existingViewId, canPublishMounts: canPublishMounts)
+        let allowPublish = canPublishMounts ?? self.canPublishMounts
+        return try await uiApp.openViewEditor(existingViewId: existingViewId, canPublishMounts: allowPublish)
+    }
+
+    /// Opens a `UiViewEditorDriver` using the injectable factory (for tests) or `appDriver.openViewEditorDriver`.
+    func openViewEditorDriver(existingViewId: String? = nil, canPublishMounts: Bool? = nil) async throws -> any UiViewEditorDriver {
+        let allowPublish = canPublishMounts ?? self.canPublishMounts
+        if let factory = viewEditorDriverFactory {
+            return try await factory(existingViewId, allowPublish)
+        }
+        return try await appDriver.openViewEditorDriver(existingViewId: existingViewId, canPublishMounts: allowPublish)
     }
 
     // MARK: - Cross-Session Fact Handling (Ordered Audio, Rating Propagation, Media Open, Auth)
@@ -1290,6 +1460,19 @@ final class UiHostController {
             if !report.clean { errors.append(contentsOf: report.errors) }
         } catch {
             errors.append("connection: \(error.localizedDescription)")
+        }
+
+        // Stop management observation streams WITHOUT cancelling running backend jobs!
+        managementTasks.forEach { $0.cancel() }
+        managementTasks.removeAll()
+        if let mgmt = managementDriver {
+            managementDriver = nil
+            do {
+                let report = try await mgmt.close()
+                if !report.clean { errors.append(contentsOf: report.errors) }
+            } catch {
+                errors.append("management: \(error.localizedDescription)")
+            }
         }
 
         coreTasks.forEach { $0.cancel() }

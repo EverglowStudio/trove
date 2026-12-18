@@ -258,6 +258,19 @@ enum ViewSource: Sendable, Codable, Equatable, Hashable {
         case .jobTargets: try c.encode("JobTargets", forKey: .kind)
         }
     }
+
+    var kind: ViewSourceKind {
+        switch self {
+        case .items: return .items
+        case .works: return .works
+        case .directory: return .directory
+        case .search: return .search
+        case .similar: return .similar
+        case .subscriptions: return .subscriptions
+        case .jobs: return .jobs
+        case .jobTargets: return .jobTargets
+        }
+    }
 }
 
 enum FieldFormat: String, Sendable, Codable, Equatable, Hashable {
@@ -344,8 +357,282 @@ struct ScopedOrder: Sendable, Codable, Equatable, Hashable {
     }
 }
 
+enum FieldOp: String, Sendable, Codable, Equatable, Hashable, CaseIterable {
+    case eq
+    case ne
+    case gt
+    case gte
+    case lt
+    case lte
+    case `in`
+    case contains
+    case missing
+    case present
+}
+
+struct FieldPredicate: Sendable, Codable, Equatable, Hashable {
+    let field: String
+    let op: FieldOp
+    let value: JSONValue?
+
+    enum CodingKeys: String, CodingKey { case field, op, value }
+
+    init(field: String, op: FieldOp, value: JSONValue? = nil) {
+        self.field = field
+        self.op = op
+        self.value = value
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        field = try c.decode(String.self, forKey: .field)
+        op = try c.decode(FieldOp.self, forKey: .op)
+        value = try c.decodeIfPresent(JSONValue.self, forKey: .value)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(field, forKey: .field)
+        try c.encode(op, forKey: .op)
+        try c.encodeIfPresent(value, forKey: .value)
+    }
+}
+
+enum TimeBound: Sendable, Codable, Equatable, Hashable {
+    case instantMs(value: Int64)
+    case civilDay(year: Int32, month: UInt8, day: UInt8)
+
+    enum CodingKeys: String, CodingKey { case kind, value, year, month, day }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let kind = try c.decode(String.self, forKey: .kind)
+        switch kind {
+        case "instant_ms":
+            self = .instantMs(value: try c.decode(Int64.self, forKey: .value))
+        case "civil_day":
+            self = .civilDay(
+                year: try c.decode(Int32.self, forKey: .year),
+                month: try c.decode(UInt8.self, forKey: .month),
+                day: try c.decode(UInt8.self, forKey: .day)
+            )
+        default:
+            throw DecodingError.dataCorruptedError(forKey: .kind, in: c, debugDescription: "Unknown TimeBound kind \(kind)")
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case let .instantMs(value):
+            try c.encode("instant_ms", forKey: .kind)
+            try c.encode(value, forKey: .value)
+        case let .civilDay(year, month, day):
+            try c.encode("civil_day", forKey: .kind)
+            try c.encode(year, forKey: .year)
+            try c.encode(month, forKey: .month)
+            try c.encode(day, forKey: .day)
+        }
+    }
+}
+
+struct TimeRangePredicate: Sendable, Codable, Equatable, Hashable {
+    let field: String
+    let timezone: String
+    let start: TimeBound?
+    let end: TimeBound?
+
+    enum CodingKeys: String, CodingKey { case field, timezone, start, end }
+
+    init(field: String, timezone: String = "Asia/Shanghai", start: TimeBound? = nil, end: TimeBound? = nil) {
+        self.field = field
+        self.timezone = timezone
+        self.start = start
+        self.end = end
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        field = try c.decode(String.self, forKey: .field)
+        timezone = try c.decode(String.self, forKey: .timezone)
+        start = try c.decodeIfPresent(TimeBound.self, forKey: .start)
+        end = try c.decodeIfPresent(TimeBound.self, forKey: .end)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(field, forKey: .field)
+        try c.encode(timezone, forKey: .timezone)
+        try c.encodeIfPresent(start, forKey: .start)
+        try c.encodeIfPresent(end, forKey: .end)
+    }
+}
+
+/// Composable Boolean filter AST mirroring `trove_core::library::views::AppPredicate` (`#[serde(untagged)]`).
+indirect enum AppPredicate: Sendable, Codable, Equatable, Hashable {
+    case all([AppPredicate])
+    case any([AppPredicate])
+    case not(AppPredicate)
+    case timeRange(TimeRangePredicate)
+    case field(FieldPredicate)
+
+    enum CodingKeys: String, CodingKey {
+        case all, any, not
+        case timeRange = "time_range"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if c.contains(.all) {
+            self = .all(try c.decode([AppPredicate].self, forKey: .all))
+            return
+        }
+        if c.contains(.any) {
+            self = .any(try c.decode([AppPredicate].self, forKey: .any))
+            return
+        }
+        if c.contains(.not) {
+            self = .not(try c.decode(AppPredicate.self, forKey: .not))
+            return
+        }
+        if c.contains(.timeRange) {
+            self = .timeRange(try c.decode(TimeRangePredicate.self, forKey: .timeRange))
+            return
+        }
+        self = .field(try FieldPredicate(from: decoder))
+    }
+
+    func encode(to encoder: Encoder) throws {
+        switch self {
+        case let .all(items):
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(items, forKey: .all)
+        case let .any(items):
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(items, forKey: .any)
+        case let .not(child):
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(child, forKey: .not)
+        case let .timeRange(range):
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(range, forKey: .timeRange)
+        case let .field(fp):
+            try fp.encode(to: encoder)
+        }
+    }
+
+    /// Flattens top-level `all([...])` into a linear list for form editing.
+    var flattenedClauses: [AppPredicate] {
+        switch self {
+        case let .all(children): return children
+        default: return [self]
+        }
+    }
+
+    static func combining(_ clauses: [AppPredicate]) -> AppPredicate? {
+        switch clauses.count {
+        case 0: return nil
+        case 1: return clauses[0]
+        default: return .all(clauses)
+        }
+    }
+
+    var displaySummary: String {
+        switch self {
+        case let .all(children):
+            return children.map(\.displaySummary).joined(separator: " AND ")
+        case let .any(children):
+            return "(" + children.map(\.displaySummary).joined(separator: " OR ") + ")"
+        case let .not(child):
+            return "NOT (\(child.displaySummary))"
+        case let .timeRange(range):
+            let s = range.start.map { bound -> String in
+                switch bound {
+                case let .instantMs(v): return "\(v)ms"
+                case let .civilDay(y, m, d): return String(format: "%04d-%02d-%02d", y, m, d)
+                }
+            } ?? "-∞"
+            let e = range.end.map { bound -> String in
+                switch bound {
+                case let .instantMs(v): return "\(v)ms"
+                case let .civilDay(y, m, d): return String(format: "%04d-%02d-%02d", y, m, d)
+                }
+            } ?? "+∞"
+            return "\(range.field) in [\(s), \(e)) (\(range.timezone))"
+        case let .field(fp):
+            switch fp.op {
+            case .missing: return "\(fp.field) is missing"
+            case .present: return "\(fp.field) is present"
+            default:
+                let val: String
+                if let v = fp.value {
+                    switch v {
+                    case let .bool(b): val = b ? "true" : "false"
+                    case let .int(i): val = "\(i)"
+                    case let .double(d): val = "\(d)"
+                    case let .string(s): val = "\"\(s)\""
+                    default: val = (try? UiJson.encode(v)) ?? ""
+                    }
+                } else {
+                    val = "null"
+                }
+                return "\(fp.field) \(fp.op.rawValue) \(val)"
+            }
+        }
+    }
+}
+
+/// Optional directory-mount specification mirroring `trove_core::library::views::ViewMountSpec`.
+struct ViewMountSpec: Sendable, Codable, Equatable, Hashable {
+    let definition: JSONValue
+    let matching: JSONValue
+    let subroot: [String]
+    let publish: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case definition, matching, subroot, publish
+    }
+
+    init(
+        definition: JSONValue = .object([:]),
+        matching: JSONValue = .object([:]),
+        subroot: [String] = [],
+        publish: Bool = false
+    ) {
+        self.definition = definition
+        self.matching = matching
+        self.subroot = subroot
+        self.publish = publish
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        definition = try c.decode(JSONValue.self, forKey: .definition)
+        matching = try c.decode(JSONValue.self, forKey: .matching)
+        subroot = try c.decodeIfPresent([String].self, forKey: .subroot) ?? []
+        publish = try c.decodeIfPresent(Bool.self, forKey: .publish) ?? false
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(definition, forKey: .definition)
+        try c.encode(matching, forKey: .matching)
+        if !subroot.isEmpty { try c.encode(subroot, forKey: .subroot) }
+        try c.encode(publish, forKey: .publish)
+    }
+
+    func with(subroot: [String]? = nil, publish: Bool? = nil) -> ViewMountSpec {
+        ViewMountSpec(
+            definition: definition,
+            matching: matching,
+            subroot: subroot ?? self.subroot,
+            publish: publish ?? self.publish
+        )
+    }
+}
+
 struct AppViewQuery: Sendable, Codable, Equatable, Hashable {
-    let predicate: JSONValue?
+    let predicate: AppPredicate?
     let groups: [String]
     let orders: [ScopedOrder]
     let groupTz: String?
@@ -356,7 +643,7 @@ struct AppViewQuery: Sendable, Codable, Equatable, Hashable {
         case groupTz = "group_tz"
     }
 
-    init(predicate: JSONValue? = nil, groups: [String] = [], orders: [ScopedOrder] = [], groupTz: String? = nil) {
+    init(predicate: AppPredicate? = nil, groups: [String] = [], orders: [ScopedOrder] = [], groupTz: String? = nil) {
         self.predicate = predicate
         self.groups = groups
         self.orders = orders
@@ -365,7 +652,7 @@ struct AppViewQuery: Sendable, Codable, Equatable, Hashable {
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        predicate = try c.decodeIfPresent(JSONValue.self, forKey: .predicate)
+        predicate = try c.decodeIfPresent(AppPredicate.self, forKey: .predicate)
         groups = try c.decodeIfPresent([String].self, forKey: .groups) ?? []
         orders = try c.decodeIfPresent([ScopedOrder].self, forKey: .orders) ?? []
         groupTz = try c.decodeIfPresent(String.self, forKey: .groupTz)
@@ -404,6 +691,13 @@ struct ViewPresentation: Sendable, Codable, Equatable, Hashable {
         fields = try c.decodeIfPresent([ViewFieldDisplay].self, forKey: .fields) ?? []
         inspector = try c.decodeIfPresent([String].self, forKey: .inspector) ?? []
     }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(layout, forKey: .layout)
+        if !fields.isEmpty { try c.encode(fields, forKey: .fields) }
+        if !inspector.isEmpty { try c.encode(inspector, forKey: .inspector) }
+    }
 }
 
 struct ViewActionSpec: Sendable, Codable, Equatable, Hashable {
@@ -428,6 +722,14 @@ struct ViewActionSpec: Sendable, Codable, Equatable, Hashable {
         input = try c.decodeIfPresent(String.self, forKey: .input)
         params = try c.decodeIfPresent([String: JSONValue].self, forKey: .params) ?? [:]
     }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(key, forKey: .key)
+        try c.encode(scope, forKey: .scope)
+        try c.encodeIfPresent(input, forKey: .input)
+        if !params.isEmpty { try c.encode(params, forKey: .params) }
+    }
 }
 
 struct ViewSpec: Sendable, Codable, Equatable, Hashable {
@@ -437,7 +739,7 @@ struct ViewSpec: Sendable, Codable, Equatable, Hashable {
     let query: AppViewQuery
     let presentation: ViewPresentation
     let actions: [ViewActionSpec]
-    let mount: JSONValue?
+    let mount: ViewMountSpec?
 
     enum CodingKeys: String, CodingKey { case version, name, source, query, presentation, actions, mount }
 
@@ -448,7 +750,7 @@ struct ViewSpec: Sendable, Codable, Equatable, Hashable {
         query: AppViewQuery = .init(),
         presentation: ViewPresentation,
         actions: [ViewActionSpec] = [],
-        mount: JSONValue? = nil
+        mount: ViewMountSpec? = nil
     ) {
         self.version = version
         self.name = name
@@ -467,7 +769,18 @@ struct ViewSpec: Sendable, Codable, Equatable, Hashable {
         query = try c.decodeIfPresent(AppViewQuery.self, forKey: .query) ?? .init()
         presentation = try c.decode(ViewPresentation.self, forKey: .presentation)
         actions = try c.decodeIfPresent([ViewActionSpec].self, forKey: .actions) ?? []
-        mount = try c.decodeIfPresent(JSONValue.self, forKey: .mount)
+        mount = try c.decodeIfPresent(ViewMountSpec.self, forKey: .mount)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(version, forKey: .version)
+        try c.encode(name, forKey: .name)
+        try c.encode(source, forKey: .source)
+        try c.encode(query, forKey: .query)
+        try c.encode(presentation, forKey: .presentation)
+        if !actions.isEmpty { try c.encode(actions, forKey: .actions) }
+        try c.encodeIfPresent(mount, forKey: .mount)
     }
 }
 
@@ -4064,13 +4377,780 @@ enum ConnectionIntent: Sendable, Encodable, Equatable {
     }
 }
 
-// MARK: - Management Models (Ready for Wave 3B)
+// MARK: - P3 View Editor Models (Exact Rust Serde Schema: trove_ui::view_editor)
+
+struct EditorPermissions: Sendable, Codable, Equatable, Hashable {
+    let canWriteViews: Bool
+    let canPublishMounts: Bool
+    let grantedActionPermissions: [String]
+    let deniedFieldKeys: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case canWriteViews = "can_write_views"
+        case canPublishMounts = "can_publish_mounts"
+        case grantedActionPermissions = "granted_action_permissions"
+        case deniedFieldKeys = "denied_field_keys"
+    }
+
+    init(
+        canWriteViews: Bool = true,
+        canPublishMounts: Bool = false,
+        grantedActionPermissions: [String] = ["library.read", "library.write", "view.write", "management.read", "management.write"],
+        deniedFieldKeys: [String] = []
+    ) {
+        self.canWriteViews = canWriteViews
+        self.canPublishMounts = canPublishMounts
+        self.grantedActionPermissions = grantedActionPermissions
+        self.deniedFieldKeys = deniedFieldKeys
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        canWriteViews = try c.decodeIfPresent(Bool.self, forKey: .canWriteViews) ?? true
+        canPublishMounts = try c.decodeIfPresent(Bool.self, forKey: .canPublishMounts) ?? false
+        grantedActionPermissions = try c.decodeIfPresent([String].self, forKey: .grantedActionPermissions) ?? []
+        deniedFieldKeys = try c.decodeIfPresent([String].self, forKey: .deniedFieldKeys) ?? []
+    }
+}
+
+struct SourceChangeImpact: Sendable, Codable, Equatable, Hashable {
+    let invalidPredicateFields: [String]
+    let invalidGroups: [String]
+    let invalidOrderIndices: [Int]
+    let invalidPresentationFields: [String]
+    let invalidInspectorFields: [String]
+    let invalidActions: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case invalidPredicateFields = "invalid_predicate_fields"
+        case invalidGroups = "invalid_groups"
+        case invalidOrderIndices = "invalid_order_indices"
+        case invalidPresentationFields = "invalid_presentation_fields"
+        case invalidInspectorFields = "invalid_inspector_fields"
+        case invalidActions = "invalid_actions"
+    }
+
+    init(
+        invalidPredicateFields: [String] = [],
+        invalidGroups: [String] = [],
+        invalidOrderIndices: [Int] = [],
+        invalidPresentationFields: [String] = [],
+        invalidInspectorFields: [String] = [],
+        invalidActions: [String] = []
+    ) {
+        self.invalidPredicateFields = invalidPredicateFields
+        self.invalidGroups = invalidGroups
+        self.invalidOrderIndices = invalidOrderIndices
+        self.invalidPresentationFields = invalidPresentationFields
+        self.invalidInspectorFields = invalidInspectorFields
+        self.invalidActions = invalidActions
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        invalidPredicateFields = try c.decodeIfPresent([String].self, forKey: .invalidPredicateFields) ?? []
+        invalidGroups = try c.decodeIfPresent([String].self, forKey: .invalidGroups) ?? []
+        invalidOrderIndices = try c.decodeIfPresent([Int].self, forKey: .invalidOrderIndices) ?? []
+        invalidPresentationFields = try c.decodeIfPresent([String].self, forKey: .invalidPresentationFields) ?? []
+        invalidInspectorFields = try c.decodeIfPresent([String].self, forKey: .invalidInspectorFields) ?? []
+        invalidActions = try c.decodeIfPresent([String].self, forKey: .invalidActions) ?? []
+    }
+
+    var isEmpty: Bool {
+        invalidPredicateFields.isEmpty
+            && invalidGroups.isEmpty
+            && invalidOrderIndices.isEmpty
+            && invalidPresentationFields.isEmpty
+            && invalidInspectorFields.isEmpty
+            && invalidActions.isEmpty
+    }
+
+    var summaryLines: [String] {
+        var lines: [String] = []
+        if !invalidPredicateFields.isEmpty {
+            lines.append("Invalid filters: \(invalidPredicateFields.joined(separator: ", "))")
+        }
+        if !invalidGroups.isEmpty {
+            lines.append("Invalid groups: \(invalidGroups.joined(separator: ", "))")
+        }
+        if !invalidOrderIndices.isEmpty {
+            let indices = invalidOrderIndices.map { "#\($0 + 1)" }.joined(separator: ", ")
+            lines.append("Invalid order rules: \(indices)")
+        }
+        if !invalidPresentationFields.isEmpty {
+            lines.append("Invalid visible fields: \(invalidPresentationFields.joined(separator: ", "))")
+        }
+        if !invalidInspectorFields.isEmpty {
+            lines.append("Invalid inspector fields: \(invalidInspectorFields.joined(separator: ", "))")
+        }
+        if !invalidActions.isEmpty {
+            lines.append("Invalid actions: \(invalidActions.joined(separator: ", "))")
+        }
+        return lines
+    }
+}
+
+struct OrderTargetDescription: Sendable, Codable, Equatable, Hashable {
+    let orderIndex: Int
+    let scope: [String]
+    let sortsGroupField: String?
+    let scopeValid: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case orderIndex = "order_index"
+        case scope
+        case sortsGroupField = "sorts_group_field"
+        case scopeValid = "scope_valid"
+    }
+
+    init(orderIndex: Int, scope: [String] = [], sortsGroupField: String? = nil, scopeValid: Bool = true) {
+        self.orderIndex = orderIndex
+        self.scope = scope
+        self.sortsGroupField = sortsGroupField
+        self.scopeValid = scopeValid
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        orderIndex = try c.decode(Int.self, forKey: .orderIndex)
+        scope = try c.decodeIfPresent([String].self, forKey: .scope) ?? []
+        sortsGroupField = try c.decodeIfPresent(String.self, forKey: .sortsGroupField)
+        scopeValid = try c.decode(Bool.self, forKey: .scopeValid)
+    }
+
+    var humanLabel: String {
+        let scopeDesc = scope.isEmpty ? "Root []" : "[\(scope.joined(separator: " › "))]"
+        if !scopeValid {
+            return "\(scopeDesc) — Invalid scope (must match group prefix)"
+        }
+        if let groupField = sortsGroupField {
+            return "\(scopeDesc) → sorts `\(groupField)` groups"
+        }
+        return "\(scopeDesc) → sorts items"
+    }
+}
+
+/// Wire tuple `(String, String)` serialized by Rust as a 2-element JSON array `["old", "new"]`.
+struct RenamedPathPair: Sendable, Codable, Equatable, Hashable {
+    let fromPath: String
+    let toPath: String
+
+    init(fromPath: String, toPath: String) {
+        self.fromPath = fromPath
+        self.toPath = toPath
+    }
+
+    init(from decoder: Decoder) throws {
+        var c = try decoder.unkeyedContainer()
+        fromPath = try c.decode(String.self)
+        toPath = try c.decode(String.self)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.unkeyedContainer()
+        try c.encode(fromPath)
+        try c.encode(toPath)
+    }
+}
+
+struct MountDiffPreview: Sendable, Codable, Equatable, Hashable {
+    let currentDigest: String?
+    let proposedDigest: String?
+    let mountChanged: Bool
+    let publishChanged: Bool
+    let addedPaths: [String]
+    let removedPaths: [String]
+    let renamedPaths: [RenamedPathPair]
+    let conflicts: [String]
+    let truncated: Bool
+    let requiresConfirmation: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case currentDigest = "current_digest"
+        case proposedDigest = "proposed_digest"
+        case mountChanged = "mount_changed"
+        case publishChanged = "publish_changed"
+        case addedPaths = "added_paths"
+        case removedPaths = "removed_paths"
+        case renamedPaths = "renamed_paths"
+        case conflicts, truncated
+        case requiresConfirmation = "requires_confirmation"
+    }
+
+    init(
+        currentDigest: String? = nil,
+        proposedDigest: String? = nil,
+        mountChanged: Bool = false,
+        publishChanged: Bool = false,
+        addedPaths: [String] = [],
+        removedPaths: [String] = [],
+        renamedPaths: [RenamedPathPair] = [],
+        conflicts: [String] = [],
+        truncated: Bool = false,
+        requiresConfirmation: Bool = false
+    ) {
+        self.currentDigest = currentDigest
+        self.proposedDigest = proposedDigest
+        self.mountChanged = mountChanged
+        self.publishChanged = publishChanged
+        self.addedPaths = addedPaths
+        self.removedPaths = removedPaths
+        self.renamedPaths = renamedPaths
+        self.conflicts = conflicts
+        self.truncated = truncated
+        self.requiresConfirmation = requiresConfirmation
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        currentDigest = try c.decodeIfPresent(String.self, forKey: .currentDigest)
+        proposedDigest = try c.decodeIfPresent(String.self, forKey: .proposedDigest)
+        mountChanged = try c.decodeIfPresent(Bool.self, forKey: .mountChanged) ?? false
+        publishChanged = try c.decodeIfPresent(Bool.self, forKey: .publishChanged) ?? false
+        addedPaths = try c.decodeIfPresent([String].self, forKey: .addedPaths) ?? []
+        removedPaths = try c.decodeIfPresent([String].self, forKey: .removedPaths) ?? []
+        renamedPaths = try c.decodeIfPresent([RenamedPathPair].self, forKey: .renamedPaths) ?? []
+        conflicts = try c.decodeIfPresent([String].self, forKey: .conflicts) ?? []
+        truncated = try c.decodeIfPresent(Bool.self, forKey: .truncated) ?? false
+        requiresConfirmation = try c.decodeIfPresent(Bool.self, forKey: .requiresConfirmation) ?? false
+    }
+}
+
+typealias MountDiffPreviewState = MountDiffPreview
+
+struct ViewPreviewResult: Sendable, Codable, Equatable, Hashable {
+    let sections: [SectionSnapshot]
+    let rows: [ViewRow]
+    let totalRows: UInt64
+    let mountDiff: MountDiffPreview?
+
+    enum CodingKeys: String, CodingKey {
+        case sections, rows
+        case totalRows = "total_rows"
+        case mountDiff = "mount_diff"
+    }
+
+    init(
+        sections: [SectionSnapshot] = [],
+        rows: [ViewRow] = [],
+        totalRows: UInt64 = 0,
+        mountDiff: MountDiffPreview? = nil
+    ) {
+        self.sections = sections
+        self.rows = rows
+        self.totalRows = totalRows
+        self.mountDiff = mountDiff
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        sections = try c.decodeIfPresent([SectionSnapshot].self, forKey: .sections) ?? []
+        rows = try c.decodeIfPresent([ViewRow].self, forKey: .rows) ?? []
+        totalRows = try c.decodeIfPresent(UInt64.self, forKey: .totalRows) ?? 0
+        mountDiff = try c.decodeIfPresent(MountDiffPreview.self, forKey: .mountDiff)
+    }
+}
+
+struct ConflictResolution: Sendable, Codable, Equatable, Hashable {
+    let currentRemote: ViewRecord
+    let remoteVersion: ItemVersion
+    let localDraft: ViewSpec
+
+    enum CodingKeys: String, CodingKey {
+        case currentRemote = "current_remote"
+        case remoteVersion = "remote_version"
+        case localDraft = "local_draft"
+    }
+}
+
+typealias ViewConflictState = ConflictResolution
+
+enum ViewEditorPhase: Sendable, Codable, Equatable, Hashable {
+    case editing
+    case previewing
+    case saving
+    case conflict(resolution: ConflictResolution)
+    case saved
+    case cancelled
+    case error(error: UiError)
+
+    enum CodingKeys: String, CodingKey {
+        case phase, resolution, error
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let phase = try c.decode(String.self, forKey: .phase)
+        switch phase {
+        case "editing": self = .editing
+        case "previewing": self = .previewing
+        case "saving": self = .saving
+        case "conflict": self = .conflict(resolution: try c.decode(ConflictResolution.self, forKey: .resolution))
+        case "saved": self = .saved
+        case "cancelled": self = .cancelled
+        case "error": self = .error(error: try c.decode(UiError.self, forKey: .error))
+        default:
+            throw DecodingError.dataCorruptedError(forKey: .phase, in: c, debugDescription: "Unknown ViewEditorPhase \(phase)")
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .editing: try c.encode("editing", forKey: .phase)
+        case .previewing: try c.encode("previewing", forKey: .phase)
+        case .saving: try c.encode("saving", forKey: .phase)
+        case let .conflict(resolution):
+            try c.encode("conflict", forKey: .phase)
+            try c.encode(resolution, forKey: .resolution)
+        case .saved: try c.encode("saved", forKey: .phase)
+        case .cancelled: try c.encode("cancelled", forKey: .phase)
+        case let .error(error):
+            try c.encode("error", forKey: .phase)
+            try c.encode(error, forKey: .error)
+        }
+    }
+}
+
+struct ViewEditorSnapshot: Sendable, Codable, Equatable, Hashable {
+    let originalItemId: String?
+    let phase: ViewEditorPhase
+    let draft: ViewSpec
+    let dirty: Bool
+    let permissions: EditorPermissions
+    let validationErrors: [String]
+    let sourceChangeImpact: SourceChangeImpact
+    let invalidatedOrderIndices: [Int]
+    let orderTargets: [OrderTargetDescription]
+    let mountPlanChanged: Bool
+    let mountConfirmationRequired: Bool
+    let mountChangesConfirmed: Bool
+    let preview: ViewPreviewResult?
+    let lastRerandomizedScope: [String]?
+
+    enum CodingKeys: String, CodingKey {
+        case originalItemId = "original_item_id"
+        case phase, draft, dirty, permissions
+        case validationErrors = "validation_errors"
+        case sourceChangeImpact = "source_change_impact"
+        case invalidatedOrderIndices = "invalidated_order_indices"
+        case orderTargets = "order_targets"
+        case mountPlanChanged = "mount_plan_changed"
+        case mountConfirmationRequired = "mount_confirmation_required"
+        case mountChangesConfirmed = "mount_changes_confirmed"
+        case preview
+        case lastRerandomizedScope = "last_rerandomized_scope"
+    }
+
+    init(
+        originalItemId: String? = nil,
+        phase: ViewEditorPhase = .editing,
+        draft: ViewSpec,
+        dirty: Bool = false,
+        permissions: EditorPermissions = .init(),
+        validationErrors: [String] = [],
+        sourceChangeImpact: SourceChangeImpact = .init(),
+        invalidatedOrderIndices: [Int] = [],
+        orderTargets: [OrderTargetDescription] = [],
+        mountPlanChanged: Bool = false,
+        mountConfirmationRequired: Bool = false,
+        mountChangesConfirmed: Bool = false,
+        preview: ViewPreviewResult? = nil,
+        lastRerandomizedScope: [String]? = nil
+    ) {
+        self.originalItemId = originalItemId
+        self.phase = phase
+        self.draft = draft
+        self.dirty = dirty
+        self.permissions = permissions
+        self.validationErrors = validationErrors
+        self.sourceChangeImpact = sourceChangeImpact
+        self.invalidatedOrderIndices = invalidatedOrderIndices
+        self.orderTargets = orderTargets
+        self.mountPlanChanged = mountPlanChanged
+        self.mountConfirmationRequired = mountConfirmationRequired
+        self.mountChangesConfirmed = mountChangesConfirmed
+        self.preview = preview
+        self.lastRerandomizedScope = lastRerandomizedScope
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        originalItemId = try c.decodeIfPresent(String.self, forKey: .originalItemId)
+        phase = try c.decode(ViewEditorPhase.self, forKey: .phase)
+        draft = try c.decode(ViewSpec.self, forKey: .draft)
+        dirty = try c.decodeIfPresent(Bool.self, forKey: .dirty) ?? false
+        permissions = try c.decodeIfPresent(EditorPermissions.self, forKey: .permissions) ?? .init()
+        validationErrors = try c.decodeIfPresent([String].self, forKey: .validationErrors) ?? []
+        sourceChangeImpact = try c.decodeIfPresent(SourceChangeImpact.self, forKey: .sourceChangeImpact) ?? .init()
+        invalidatedOrderIndices = try c.decodeIfPresent([Int].self, forKey: .invalidatedOrderIndices) ?? []
+        orderTargets = try c.decodeIfPresent([OrderTargetDescription].self, forKey: .orderTargets) ?? []
+        mountPlanChanged = try c.decodeIfPresent(Bool.self, forKey: .mountPlanChanged) ?? false
+        mountConfirmationRequired = try c.decodeIfPresent(Bool.self, forKey: .mountConfirmationRequired) ?? false
+        mountChangesConfirmed = try c.decodeIfPresent(Bool.self, forKey: .mountChangesConfirmed) ?? false
+        preview = try c.decodeIfPresent(ViewPreviewResult.self, forKey: .preview)
+        lastRerandomizedScope = try c.decodeIfPresent([String].self, forKey: .lastRerandomizedScope)
+    }
+}
+
+/// Typed intents driving Rust `ViewEditorSession` (`#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]`).
+enum ViewEditorIntent: Sendable, Encodable, Equatable {
+    case setName(name: String)
+    case changeSource(source: ViewSource)
+    case stripInvalidForSource
+    case setPredicate(predicate: AppPredicate?)
+    case addMinStarsFilter(minStars: UInt8)
+    case addUnratedFilter
+    case addMediaPresenceFilter(field: String, required: Bool)
+    case addTimeRangeFilter(range: TimeRangePredicate)
+    case setGroups(groups: [String])
+    case reorderGroup(fromIndex: Int, toIndex: Int)
+    case addOrder(order: ScopedOrder)
+    case addRandomOrder(scope: [String], seed: String?)
+    case removeOrder(index: Int)
+    case reorderOrder(fromIndex: Int, toIndex: Int)
+    case setOrderDirection(index: Int, direction: OrderDirection)
+    case setOrderScope(index: Int, scope: [String])
+    case reRandomize(orderIndex: Int, newSeed: String?)
+    case setLayout(layout: ViewLayout)
+    case setPresentation(presentation: ViewPresentation)
+    case reorderPresentationField(fromIndex: Int, toIndex: Int)
+    case setActions(actions: [ViewActionSpec])
+    case addAction(action: ViewActionSpec)
+    case setMount(mount: ViewMountSpec?)
+    case requestPreview
+    case confirmMountChanges
+    case save(commandId: String)
+    case resolveConflictRebaseRetry(commandId: String, resolvedSpec: ViewSpec)
+    case saveAs(newName: String)
+    case cancel
+
+    enum CodingKeys: String, CodingKey {
+        case kind, name, source, predicate, field, required, range, groups, order, scope, seed, index, direction
+        case layout, presentation, actions, action, mount
+        case minStars = "min_stars"
+        case fromIndex = "from_index"
+        case toIndex = "to_index"
+        case orderIndex = "order_index"
+        case newSeed = "new_seed"
+        case commandId = "command_id"
+        case resolvedSpec = "resolved_spec"
+        case newName = "new_name"
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case let .setName(name):
+            try c.encode("set_name", forKey: .kind)
+            try c.encode(name, forKey: .name)
+        case let .changeSource(source):
+            try c.encode("change_source", forKey: .kind)
+            try c.encode(source, forKey: .source)
+        case .stripInvalidForSource:
+            try c.encode("strip_invalid_for_source", forKey: .kind)
+        case let .setPredicate(predicate):
+            try c.encode("set_predicate", forKey: .kind)
+            try c.encode(predicate, forKey: .predicate)
+        case let .addMinStarsFilter(minStars):
+            try c.encode("add_min_stars_filter", forKey: .kind)
+            try c.encode(minStars, forKey: .minStars)
+        case .addUnratedFilter:
+            try c.encode("add_unrated_filter", forKey: .kind)
+        case let .addMediaPresenceFilter(field, required):
+            try c.encode("add_media_presence_filter", forKey: .kind)
+            try c.encode(field, forKey: .field)
+            try c.encode(required, forKey: .required)
+        case let .addTimeRangeFilter(range):
+            try c.encode("add_time_range_filter", forKey: .kind)
+            try c.encode(range, forKey: .range)
+        case let .setGroups(groups):
+            try c.encode("set_groups", forKey: .kind)
+            try c.encode(groups, forKey: .groups)
+        case let .reorderGroup(fromIndex, toIndex):
+            try c.encode("reorder_group", forKey: .kind)
+            try c.encode(fromIndex, forKey: .fromIndex)
+            try c.encode(toIndex, forKey: .toIndex)
+        case let .addOrder(order):
+            try c.encode("add_order", forKey: .kind)
+            try c.encode(order, forKey: .order)
+        case let .addRandomOrder(scope, seed):
+            try c.encode("add_random_order", forKey: .kind)
+            try c.encode(scope, forKey: .scope)
+            try c.encode(seed, forKey: .seed)
+        case let .removeOrder(index):
+            try c.encode("remove_order", forKey: .kind)
+            try c.encode(index, forKey: .index)
+        case let .reorderOrder(fromIndex, toIndex):
+            try c.encode("reorder_order", forKey: .kind)
+            try c.encode(fromIndex, forKey: .fromIndex)
+            try c.encode(toIndex, forKey: .toIndex)
+        case let .setOrderDirection(index, direction):
+            try c.encode("set_order_direction", forKey: .kind)
+            try c.encode(index, forKey: .index)
+            try c.encode(direction, forKey: .direction)
+        case let .setOrderScope(index, scope):
+            try c.encode("set_order_scope", forKey: .kind)
+            try c.encode(index, forKey: .index)
+            try c.encode(scope, forKey: .scope)
+        case let .reRandomize(orderIndex, newSeed):
+            try c.encode("re_randomize", forKey: .kind)
+            try c.encode(orderIndex, forKey: .orderIndex)
+            try c.encode(newSeed, forKey: .newSeed)
+        case let .setLayout(layout):
+            try c.encode("set_layout", forKey: .kind)
+            try c.encode(layout, forKey: .layout)
+        case let .setPresentation(presentation):
+            try c.encode("set_presentation", forKey: .kind)
+            try c.encode(presentation, forKey: .presentation)
+        case let .reorderPresentationField(fromIndex, toIndex):
+            try c.encode("reorder_presentation_field", forKey: .kind)
+            try c.encode(fromIndex, forKey: .fromIndex)
+            try c.encode(toIndex, forKey: .toIndex)
+        case let .setActions(actions):
+            try c.encode("set_actions", forKey: .kind)
+            try c.encode(actions, forKey: .actions)
+        case let .addAction(action):
+            try c.encode("add_action", forKey: .kind)
+            try c.encode(action, forKey: .action)
+        case let .setMount(mount):
+            try c.encode("set_mount", forKey: .kind)
+            try c.encode(mount, forKey: .mount)
+        case .requestPreview:
+            try c.encode("request_preview", forKey: .kind)
+        case .confirmMountChanges:
+            try c.encode("confirm_mount_changes", forKey: .kind)
+        case let .save(commandId):
+            try c.encode("save", forKey: .kind)
+            try c.encode(commandId, forKey: .commandId)
+        case let .resolveConflictRebaseRetry(commandId, resolvedSpec):
+            try c.encode("resolve_conflict_rebase_retry", forKey: .kind)
+            try c.encode(commandId, forKey: .commandId)
+            try c.encode(resolvedSpec, forKey: .resolvedSpec)
+        case let .saveAs(newName):
+            try c.encode("save_as", forKey: .kind)
+            try c.encode(newName, forKey: .newName)
+        case .cancel:
+            try c.encode("cancel", forKey: .kind)
+        }
+    }
+}
+
+enum ViewEditorFactEvent: Sendable, Decodable, Equatable {
+    case savedInPlace(itemId: String, spec: ViewSpec, newVersion: ItemVersion)
+    case savedAsNewView(itemId: String, record: ViewRecord, openUnpinnedTab: Bool)
+    case mountConfirmationRequired(currentDigest: String?, proposedDigest: String?)
+    case validationBlocked(errors: [String])
+    case cancelled
+    case unknown(kind: String)
+
+    enum CodingKeys: String, CodingKey {
+        case kind, spec, record, errors
+        case itemId = "item_id"
+        case newVersion = "new_version"
+        case openUnpinnedTab = "open_unpinned_tab"
+        case currentDigest = "current_digest"
+        case proposedDigest = "proposed_digest"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let kind = try c.decode(String.self, forKey: .kind)
+        switch kind {
+        case "saved_in_place":
+            self = .savedInPlace(
+                itemId: try c.decode(String.self, forKey: .itemId),
+                spec: try c.decode(ViewSpec.self, forKey: .spec),
+                newVersion: try c.decode(ItemVersion.self, forKey: .newVersion)
+            )
+        case "saved_as_new_view":
+            self = .savedAsNewView(
+                itemId: try c.decode(String.self, forKey: .itemId),
+                record: try c.decode(ViewRecord.self, forKey: .record),
+                openUnpinnedTab: try c.decodeIfPresent(Bool.self, forKey: .openUnpinnedTab) ?? true
+            )
+        case "mount_confirmation_required":
+            self = .mountConfirmationRequired(
+                currentDigest: try c.decodeIfPresent(String.self, forKey: .currentDigest),
+                proposedDigest: try c.decodeIfPresent(String.self, forKey: .proposedDigest)
+            )
+        case "validation_blocked":
+            self = .validationBlocked(errors: try c.decodeIfPresent([String].self, forKey: .errors) ?? [])
+        case "cancelled":
+            self = .cancelled
+        default:
+            self = .unknown(kind: kind)
+        }
+    }
+}
+
+/// Static UI option catalog mirroring `trove_core::library::views::registry` for editor dropdowns.
+/// Authoritative validation always runs in Rust `ViewEditorSession`.
+struct ViewEditorFieldOption: Sendable, Equatable, Hashable {
+    let key: String
+    let label: String
+    let defaultFormat: FieldFormat
+    let filterable: Bool
+    let groupable: Bool
+    let sortable: Bool
+    let isLive: Bool
+}
+
+struct ViewEditorActionOption: Sendable, Equatable, Hashable {
+    let key: String
+    let label: String
+    let defaultScope: ActionScope
+    let defaultInput: String?
+}
+
+enum ViewEditorCatalog {
+    static func fields(for source: ViewSourceKind) -> [ViewEditorFieldOption] {
+        switch source {
+        case .works:
+            return [
+                .init(key: "work.title", label: "Title", defaultFormat: .text, filterable: true, groupable: true, sortable: true, isLive: false),
+                .init(key: "work.rating100", label: "Rating", defaultFormat: .rating, filterable: true, groupable: true, sortable: true, isLive: false),
+                .init(key: "work.hasVideo", label: "Has Video", defaultFormat: .toggle, filterable: true, groupable: true, sortable: true, isLive: false),
+                .init(key: "work.hasImage", label: "Has Image", defaultFormat: .toggle, filterable: true, groupable: true, sortable: true, isLive: false),
+                .init(key: "work.latestImport", label: "Latest Import", defaultFormat: .date, filterable: true, groupable: false, sortable: true, isLive: false),
+                .init(key: "work.importDay", label: "Import Day", defaultFormat: .date, filterable: true, groupable: true, sortable: true, isLive: false),
+                .init(key: "work.source", label: "Source", defaultFormat: .badge, filterable: true, groupable: true, sortable: true, isLive: false),
+                .init(key: "work.sourceProvider", label: "Source Provider", defaultFormat: .badge, filterable: true, groupable: true, sortable: true, isLive: false),
+                .init(key: "work.mediaCount", label: "Media Count", defaultFormat: .number, filterable: true, groupable: false, sortable: true, isLive: false),
+                .init(key: "work.durationMs", label: "Duration", defaultFormat: .duration, filterable: true, groupable: false, sortable: true, isLive: false),
+                .init(key: "work.authors", label: "Authors", defaultFormat: .text, filterable: true, groupable: true, sortable: false, isLive: false),
+                .init(key: "work.tags", label: "Tags", defaultFormat: .badge, filterable: true, groupable: true, sortable: false, isLive: false),
+                .init(key: "work.collection", label: "Collection", defaultFormat: .badge, filterable: true, groupable: true, sortable: true, isLive: false),
+                .init(key: "work.members", label: "Members", defaultFormat: .text, filterable: false, groupable: false, sortable: false, isLive: false),
+            ]
+        case .similar:
+            return [
+                .init(key: "similarity", label: "Similarity Tier", defaultFormat: .badge, filterable: true, groupable: true, sortable: true, isLive: false),
+                .init(key: "tierOrder", label: "Tier Order", defaultFormat: .number, filterable: false, groupable: false, sortable: true, isLive: false),
+                .init(key: "savingsBand", label: "Savings Band", defaultFormat: .badge, filterable: true, groupable: true, sortable: true, isLive: false),
+                .init(key: "savingsBandOrder", label: "Savings Band Order", defaultFormat: .number, filterable: false, groupable: false, sortable: true, isLive: false),
+                .init(key: "cluster", label: "Cluster", defaultFormat: .badge, filterable: true, groupable: true, sortable: true, isLive: false),
+                .init(key: "clarityRank", label: "Clarity Rank", defaultFormat: .number, filterable: false, groupable: false, sortable: true, isLive: false),
+                .init(key: "clarityScore", label: "Clarity Score", defaultFormat: .number, filterable: true, groupable: false, sortable: true, isLive: false),
+                .init(key: "reclaimableBytes", label: "Reclaimable Bytes", defaultFormat: .number, filterable: true, groupable: false, sortable: true, isLive: false),
+                .init(key: "fileSize", label: "File Size", defaultFormat: .number, filterable: true, groupable: false, sortable: true, isLive: false),
+                .init(key: "file.latestImport", label: "File Latest Import", defaultFormat: .date, filterable: true, groupable: false, sortable: true, isLive: false),
+                .init(key: "file.title", label: "File Title", defaultFormat: .text, filterable: true, groupable: false, sortable: true, isLive: false),
+                .init(key: "work.title", label: "Work Title", defaultFormat: .text, filterable: true, groupable: true, sortable: true, isLive: false),
+                .init(key: "work.rating100", label: "Work Rating", defaultFormat: .rating, filterable: true, groupable: true, sortable: true, isLive: false),
+            ]
+        case .directory:
+            return [
+                .init(key: "dir.name", label: "Name", defaultFormat: .text, filterable: true, groupable: false, sortable: true, isLive: false),
+                .init(key: "dir.kind", label: "Kind", defaultFormat: .badge, filterable: true, groupable: true, sortable: true, isLive: false),
+                .init(key: "dir.path", label: "Path", defaultFormat: .text, filterable: true, groupable: false, sortable: true, isLive: false),
+                .init(key: "dir.mtime", label: "Modified Time", defaultFormat: .date, filterable: true, groupable: false, sortable: true, isLive: false),
+                .init(key: "dir.fileSize", label: "File Size", defaultFormat: .number, filterable: true, groupable: false, sortable: true, isLive: false),
+                .init(key: "dir.mediaKind", label: "Media Kind", defaultFormat: .badge, filterable: true, groupable: true, sortable: true, isLive: false),
+                .init(key: "dir.workTitle", label: "Work Title", defaultFormat: .text, filterable: true, groupable: false, sortable: true, isLive: false),
+                .init(key: "dir.rating100", label: "Rating", defaultFormat: .rating, filterable: true, groupable: false, sortable: true, isLive: false),
+            ]
+        case .items:
+            return [
+                .init(key: "item.title", label: "Title", defaultFormat: .text, filterable: true, groupable: false, sortable: true, isLive: false),
+                .init(key: "item.kind", label: "Kind", defaultFormat: .badge, filterable: true, groupable: true, sortable: true, isLive: false),
+                .init(key: "item.sourceProvider", label: "Source Provider", defaultFormat: .badge, filterable: true, groupable: true, sortable: true, isLive: false),
+                .init(key: "item.fileSize", label: "File Size", defaultFormat: .number, filterable: true, groupable: false, sortable: true, isLive: false),
+                .init(key: "item.recordModified", label: "Record Modified", defaultFormat: .date, filterable: true, groupable: false, sortable: true, isLive: false),
+            ]
+        case .subscriptions:
+            return [
+                .init(key: "subscription.provider", label: "Provider", defaultFormat: .badge, filterable: true, groupable: true, sortable: true, isLive: false),
+                .init(key: "subscription.name", label: "Name", defaultFormat: .text, filterable: true, groupable: false, sortable: true, isLive: false),
+                .init(key: "subscription.enabled", label: "Enabled", defaultFormat: .toggle, filterable: true, groupable: true, sortable: true, isLive: false),
+                .init(key: "subscription.interval", label: "Interval", defaultFormat: .duration, filterable: true, groupable: false, sortable: true, isLive: false),
+                .init(key: "schedule.nextRun", label: "Next Run", defaultFormat: .date, filterable: true, groupable: false, sortable: true, isLive: false),
+                .init(key: "route.effective", label: "Effective Route", defaultFormat: .badge, filterable: true, groupable: false, sortable: false, isLive: false),
+                .init(key: "history.lastImported", label: "Last Imported", defaultFormat: .number, filterable: true, groupable: false, sortable: true, isLive: false),
+                .init(key: "run.progress", label: "Live Progress", defaultFormat: .progress, filterable: false, groupable: false, sortable: false, isLive: true),
+                .init(key: "run.rate", label: "Live Rate (Unsortable)", defaultFormat: .number, filterable: false, groupable: false, sortable: false, isLive: true),
+            ]
+        case .jobs:
+            return [
+                .init(key: "job.name", label: "Job Name", defaultFormat: .text, filterable: true, groupable: false, sortable: true, isLive: false),
+                .init(key: "job.status", label: "Status", defaultFormat: .badge, filterable: true, groupable: true, sortable: true, isLive: false),
+                .init(key: "job.createdAt", label: "Created At", defaultFormat: .date, filterable: true, groupable: false, sortable: true, isLive: false),
+                .init(key: "job.importedCount", label: "Imported Count", defaultFormat: .number, filterable: true, groupable: false, sortable: true, isLive: false),
+                .init(key: "run.progress", label: "Live Progress", defaultFormat: .progress, filterable: false, groupable: false, sortable: false, isLive: true),
+                .init(key: "run.rate", label: "Live Rate (Unsortable)", defaultFormat: .number, filterable: false, groupable: false, sortable: false, isLive: true),
+            ]
+        case .jobTargets:
+            return [
+                .init(key: "target.name", label: "Target Name", defaultFormat: .text, filterable: true, groupable: false, sortable: true, isLive: false),
+                .init(key: "target.status", label: "Status", defaultFormat: .badge, filterable: true, groupable: true, sortable: true, isLive: false),
+                .init(key: "target.mediaKind", label: "Media Kind", defaultFormat: .badge, filterable: true, groupable: true, sortable: true, isLive: false),
+                .init(key: "run.progress", label: "Live Progress", defaultFormat: .progress, filterable: false, groupable: false, sortable: false, isLive: true),
+            ]
+        case .search:
+            return [
+                .init(key: "search.title", label: "Title", defaultFormat: .text, filterable: false, groupable: false, sortable: false, isLive: false),
+                .init(key: "search.relevance", label: "Relevance", defaultFormat: .number, filterable: false, groupable: false, sortable: true, isLive: false),
+                .init(key: "search.rating100", label: "Rating", defaultFormat: .rating, filterable: true, groupable: false, sortable: false, isLive: false),
+                .init(key: "search.mediaKind", label: "Media Kind", defaultFormat: .badge, filterable: true, groupable: false, sortable: false, isLive: false),
+            ]
+        }
+    }
+
+    static func actions(for source: ViewSourceKind) -> [ViewEditorActionOption] {
+        switch source {
+        case .works, .similar, .directory, .search:
+            var list: [ViewEditorActionOption] = [
+                .init(key: "item.open", label: "Open Media", defaultScope: .row, defaultInput: nil),
+                .init(key: "item.preview", label: "Quick Preview", defaultScope: .row, defaultInput: nil),
+                .init(key: "item.inspect", label: "Inspect", defaultScope: .row, defaultInput: nil),
+                .init(key: "work.rate", label: "Rate Work (Stars)", defaultScope: .row, defaultInput: "stars"),
+                .init(key: "work.clearRating", label: "Clear Work Rating", defaultScope: .row, defaultInput: nil),
+            ]
+            if source == .works || source == .similar {
+                list.append(.init(key: "view.rerandomize", label: "Re-randomize Order", defaultScope: .view, defaultInput: nil))
+            }
+            return list
+        case .items:
+            return [
+                .init(key: "item.open", label: "Open Media", defaultScope: .row, defaultInput: nil),
+                .init(key: "item.inspect", label: "Inspect", defaultScope: .row, defaultInput: nil),
+                .init(key: "view.rerandomize", label: "Re-randomize Order", defaultScope: .view, defaultInput: nil),
+            ]
+        case .subscriptions:
+            return [
+                .init(key: "subscription.add", label: "Add Subscription", defaultScope: .group, defaultInput: nil),
+                .init(key: "subscription.edit", label: "Edit Subscription", defaultScope: .row, defaultInput: nil),
+                .init(key: "subscription.toggleEnabled", label: "Toggle Schedule", defaultScope: .row, defaultInput: nil),
+                .init(key: "subscription.syncPaid", label: "Sync Paid Subscriptions", defaultScope: .group, defaultInput: nil),
+                .init(key: "subscription.runNow", label: "Run Now", defaultScope: .row, defaultInput: nil),
+                .init(key: "job.viewResults", label: "View Batch Results", defaultScope: .row, defaultInput: nil),
+            ]
+        case .jobs:
+            return [
+                .init(key: "job.pause", label: "Pause Job", defaultScope: .row, defaultInput: nil),
+                .init(key: "job.resume", label: "Resume Job", defaultScope: .row, defaultInput: nil),
+                .init(key: "job.cancel", label: "Cancel Job", defaultScope: .row, defaultInput: nil),
+                .init(key: "job.retry", label: "Retry Job", defaultScope: .row, defaultInput: nil),
+                .init(key: "job.viewResults", label: "View This Batch", defaultScope: .row, defaultInput: nil),
+            ]
+        case .jobTargets:
+            return [
+                .init(key: "item.open", label: "Open Target", defaultScope: .row, defaultInput: nil),
+                .init(key: "job.retry", label: "Retry Target", defaultScope: .row, defaultInput: nil),
+            ]
+        }
+    }
+}
+
+// MARK: - P4 Management Models (Routes, Subscriptions, Activity / Jobs / ViewThisBatch)
 
 enum ManagementSection: String, Sendable, Codable, Equatable, Hashable {
     case subscriptions
     case routes
     case jobs
 }
+
+// MARK: Routes (`trove_ui::management_ops::routes`)
 
 enum RouteChoiceValue: Sendable, Codable, Equatable, Hashable {
     case inherit
@@ -4108,11 +5188,223 @@ enum RouteChoiceValue: Sendable, Codable, Equatable, Hashable {
         case let .pool(id): try c.encode("pool", forKey: .kind); try c.encode(id, forKey: .poolId)
         }
     }
+
+    var displayLabel: String {
+        switch self {
+        case .inherit: return "Inherit"
+        case .local: return "Local"
+        case .direct: return "Direct"
+        case let .node(id): return "Node: \(id)"
+        case let .pool(id): return "Pool: \(id)"
+        }
+    }
+}
+
+enum EffectiveRouteSource: String, Sendable, Codable, Equatable, Hashable {
+    case providerOverride = "provider_override"
+    case subscriptionConfig = "subscription_config"
+    case unconfigured
+
+    var displayLabel: String {
+        switch self {
+        case .providerOverride: return "Provider Override"
+        case .subscriptionConfig: return "Subscription Config"
+        case .unconfigured: return "Unconfigured"
+        }
+    }
+}
+
+struct EffectiveRouteDisplay: Sendable, Codable, Equatable, Hashable {
+    let source: EffectiveRouteSource
+    let choice: RouteChoiceValue?
+    let ready: Bool
+    let unavailableReason: String?
+
+    enum CodingKeys: String, CodingKey {
+        case source, choice, ready
+        case unavailableReason = "unavailable_reason"
+    }
+
+    init(
+        source: EffectiveRouteSource = .unconfigured,
+        choice: RouteChoiceValue? = nil,
+        ready: Bool = false,
+        unavailableReason: String? = nil
+    ) {
+        self.source = source
+        self.choice = choice
+        self.ready = ready
+        self.unavailableReason = unavailableReason
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        source = try c.decode(EffectiveRouteSource.self, forKey: .source)
+        choice = try c.decodeIfPresent(RouteChoiceValue.self, forKey: .choice)
+        ready = try c.decodeIfPresent(Bool.self, forKey: .ready) ?? false
+        unavailableReason = try c.decodeIfPresent(String.self, forKey: .unavailableReason)
+    }
+
+    var summaryText: String {
+        let routeName = choice?.displayLabel ?? "Unconfigured"
+        if let reason = unavailableReason, !ready {
+            return "\(routeName) [\(source.displayLabel)] — \(reason)"
+        }
+        return "\(routeName) [\(source.displayLabel)]"
+    }
+}
+
+struct RouteSubscriptionDisplay: Sendable, Codable, Equatable, Hashable {
+    let subscriptionId: String
+    let maskedLabel: String
+    let nodeCount: UInt32
+    let refreshPending: Bool
+    let lastRefreshedAtMs: UInt64?
+    let lastError: String?
+
+    enum CodingKeys: String, CodingKey {
+        case subscriptionId = "subscription_id"
+        case maskedLabel = "masked_label"
+        case nodeCount = "node_count"
+        case refreshPending = "refresh_pending"
+        case lastRefreshedAtMs = "last_refreshed_at_ms"
+        case lastError = "last_error"
+    }
+
+    init(
+        subscriptionId: String,
+        maskedLabel: String,
+        nodeCount: UInt32 = 0,
+        refreshPending: Bool = false,
+        lastRefreshedAtMs: UInt64? = nil,
+        lastError: String? = nil
+    ) {
+        self.subscriptionId = subscriptionId
+        self.maskedLabel = maskedLabel
+        self.nodeCount = nodeCount
+        self.refreshPending = refreshPending
+        self.lastRefreshedAtMs = lastRefreshedAtMs
+        self.lastError = lastError
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        subscriptionId = try c.decode(String.self, forKey: .subscriptionId)
+        maskedLabel = try c.decode(String.self, forKey: .maskedLabel)
+        nodeCount = try c.decodeIfPresent(UInt32.self, forKey: .nodeCount) ?? 0
+        refreshPending = try c.decodeIfPresent(Bool.self, forKey: .refreshPending) ?? false
+        lastRefreshedAtMs = try c.decodeIfPresent(UInt64.self, forKey: .lastRefreshedAtMs)
+        lastError = try c.decodeIfPresent(String.self, forKey: .lastError)
+    }
+}
+
+typealias RouteSubscriptionSummary = RouteSubscriptionDisplay
+
+struct RouteNodeDisplay: Sendable, Codable, Equatable, Hashable {
+    let id: String
+    let name: String
+    let enabled: Bool
+    let subscriptionId: String
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, enabled
+        case subscriptionId = "subscription_id"
+    }
+}
+
+typealias RouteNodeSummary = RouteNodeDisplay
+
+struct RoutePoolDisplay: Sendable, Codable, Equatable, Hashable {
+    let id: String
+    let nodeIds: [String]
+    let selectedNode: String
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case nodeIds = "node_ids"
+        case selectedNode = "selected_node"
+    }
+
+    init(id: String, nodeIds: [String] = [], selectedNode: String = "") {
+        self.id = id
+        self.nodeIds = nodeIds
+        self.selectedNode = selectedNode
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        nodeIds = try c.decodeIfPresent([String].self, forKey: .nodeIds) ?? []
+        selectedNode = try c.decodeIfPresent(String.self, forKey: .selectedNode) ?? ""
+    }
+}
+
+typealias RoutePoolSummary = RoutePoolDisplay
+
+struct RouteCatalogSnapshot: Sendable, Codable, Equatable, Hashable {
+    let generation: UInt64
+    let directEnabled: Bool
+    let activeLeases: UInt64
+    let queuedLeases: UInt64
+    let closed: Bool
+    let candidatePending: Bool
+    let failure: String?
+    let subscriptions: [RouteSubscriptionDisplay]
+    let nodes: [RouteNodeDisplay]
+    let pools: [RoutePoolDisplay]
+
+    enum CodingKeys: String, CodingKey {
+        case generation
+        case directEnabled = "direct_enabled"
+        case activeLeases = "active_leases"
+        case queuedLeases = "queued_leases"
+        case closed
+        case candidatePending = "candidate_pending"
+        case failure, subscriptions, nodes, pools
+    }
+
+    init(
+        generation: UInt64 = 0,
+        directEnabled: Bool = false,
+        activeLeases: UInt64 = 0,
+        queuedLeases: UInt64 = 0,
+        closed: Bool = false,
+        candidatePending: Bool = false,
+        failure: String? = nil,
+        subscriptions: [RouteSubscriptionDisplay] = [],
+        nodes: [RouteNodeDisplay] = [],
+        pools: [RoutePoolDisplay] = []
+    ) {
+        self.generation = generation
+        self.directEnabled = directEnabled
+        self.activeLeases = activeLeases
+        self.queuedLeases = queuedLeases
+        self.closed = closed
+        self.candidatePending = candidatePending
+        self.failure = failure
+        self.subscriptions = subscriptions
+        self.nodes = nodes
+        self.pools = pools
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        generation = try c.decodeIfPresent(UInt64.self, forKey: .generation) ?? 0
+        directEnabled = try c.decodeIfPresent(Bool.self, forKey: .directEnabled) ?? false
+        activeLeases = try c.decodeIfPresent(UInt64.self, forKey: .activeLeases) ?? 0
+        queuedLeases = try c.decodeIfPresent(UInt64.self, forKey: .queuedLeases) ?? 0
+        closed = try c.decodeIfPresent(Bool.self, forKey: .closed) ?? false
+        candidatePending = try c.decodeIfPresent(Bool.self, forKey: .candidatePending) ?? false
+        failure = try c.decodeIfPresent(String.self, forKey: .failure)
+        subscriptions = try c.decodeIfPresent([RouteSubscriptionDisplay].self, forKey: .subscriptions) ?? []
+        nodes = try c.decodeIfPresent([RouteNodeDisplay].self, forKey: .nodes) ?? []
+        pools = try c.decodeIfPresent([RoutePoolDisplay].self, forKey: .pools) ?? []
+    }
 }
 
 struct RouteOpsSnapshot: Sendable, Codable, Equatable {
     let nodeId: String
-    let catalog: JSONValue
+    let catalog: RouteCatalogSnapshot
     let providerOverrides: [String: RouteChoiceValue]
     let frozenRunRoutes: [String: RouteChoiceValue]
     let refreshingSubscriptions: [String]
@@ -4131,10 +5423,30 @@ struct RouteOpsSnapshot: Sendable, Codable, Equatable {
         case closed
     }
 
+    init(
+        nodeId: String = "local",
+        catalog: RouteCatalogSnapshot = .init(),
+        providerOverrides: [String: RouteChoiceValue] = [:],
+        frozenRunRoutes: [String: RouteChoiceValue] = [:],
+        refreshingSubscriptions: [String] = [],
+        loading: Bool = false,
+        lastError: UiError? = nil,
+        closed: Bool = false
+    ) {
+        self.nodeId = nodeId
+        self.catalog = catalog
+        self.providerOverrides = providerOverrides
+        self.frozenRunRoutes = frozenRunRoutes
+        self.refreshingSubscriptions = refreshingSubscriptions
+        self.loading = loading
+        self.lastError = lastError
+        self.closed = closed
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         nodeId = try c.decode(String.self, forKey: .nodeId)
-        catalog = try c.decode(JSONValue.self, forKey: .catalog)
+        catalog = try c.decodeIfPresent(RouteCatalogSnapshot.self, forKey: .catalog) ?? .init()
         providerOverrides = try c.decodeIfPresent([String: RouteChoiceValue].self, forKey: .providerOverrides) ?? [:]
         frozenRunRoutes = try c.decodeIfPresent([String: RouteChoiceValue].self, forKey: .frozenRunRoutes) ?? [:]
         refreshingSubscriptions = try c.decodeIfPresent([String].self, forKey: .refreshingSubscriptions) ?? []
@@ -4144,12 +5456,1212 @@ struct RouteOpsSnapshot: Sendable, Codable, Equatable {
     }
 }
 
+enum RouteOpsIntent: Sendable, Encodable, Equatable {
+    case loadRoutes
+    case subscribeRouteFeed(subscriptionId: String, url: String, firstPort: UInt32, fetchRoute: RouteChoiceValue)
+    case importRouteFeed(subscriptionId: String, url: String, content: [UInt8], firstPort: UInt32)
+    case refreshRouteFeed(subscriptionId: String, fetchRoute: RouteChoiceValue)
+    case enableRouteNode(nodeId: String, enabled: Bool)
+    case putRoutePool(pool: RoutePoolDisplay)
+    case setProviderOverride(providerId: String, route: RouteChoiceValue)
+    case freezeRunRoute(runCommandId: String, route: RouteChoiceValue)
+    case releaseRunRoute(runCommandId: String)
+    case close
+
+    enum CodingKeys: String, CodingKey {
+        case kind, url, content, enabled, pool, route
+        case subscriptionId = "subscription_id"
+        case firstPort = "first_port"
+        case fetchRoute = "fetch_route"
+        case nodeId = "node_id"
+        case providerId = "provider_id"
+        case runCommandId = "run_command_id"
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .loadRoutes:
+            try c.encode("load_routes", forKey: .kind)
+        case let .subscribeRouteFeed(subscriptionId, url, firstPort, fetchRoute):
+            try c.encode("subscribe_route_feed", forKey: .kind)
+            try c.encode(subscriptionId, forKey: .subscriptionId)
+            try c.encode(url, forKey: .url)
+            try c.encode(firstPort, forKey: .firstPort)
+            try c.encode(fetchRoute, forKey: .fetchRoute)
+        case let .importRouteFeed(subscriptionId, url, content, firstPort):
+            try c.encode("import_route_feed", forKey: .kind)
+            try c.encode(subscriptionId, forKey: .subscriptionId)
+            try c.encode(url, forKey: .url)
+            try c.encode(content, forKey: .content)
+            try c.encode(firstPort, forKey: .firstPort)
+        case let .refreshRouteFeed(subscriptionId, fetchRoute):
+            try c.encode("refresh_route_feed", forKey: .kind)
+            try c.encode(subscriptionId, forKey: .subscriptionId)
+            try c.encode(fetchRoute, forKey: .fetchRoute)
+        case let .enableRouteNode(nodeId, enabled):
+            try c.encode("enable_route_node", forKey: .kind)
+            try c.encode(nodeId, forKey: .nodeId)
+            try c.encode(enabled, forKey: .enabled)
+        case let .putRoutePool(pool):
+            try c.encode("put_route_pool", forKey: .kind)
+            try c.encode(pool, forKey: .pool)
+        case let .setProviderOverride(providerId, route):
+            try c.encode("set_provider_override", forKey: .kind)
+            try c.encode(providerId, forKey: .providerId)
+            try c.encode(route, forKey: .route)
+        case let .freezeRunRoute(runCommandId, route):
+            try c.encode("freeze_run_route", forKey: .kind)
+            try c.encode(runCommandId, forKey: .runCommandId)
+            try c.encode(route, forKey: .route)
+        case let .releaseRunRoute(runCommandId):
+            try c.encode("release_run_route", forKey: .kind)
+            try c.encode(runCommandId, forKey: .runCommandId)
+        case .close:
+            try c.encode("close", forKey: .kind)
+        }
+    }
+}
+
+// MARK: Subscriptions (`trove_ui::management_ops::subscriptions` + `trove_core::library::catalog::subscription`)
+
+enum SubscriptionKind: String, Sendable, Codable, Equatable, Hashable {
+    case publicIdentity = "public_identity"
+    case collection
+}
+
+struct ExternalId: Sendable, Codable, Equatable, Hashable {
+    let namespace: String
+    let value: String
+}
+
+enum IncludeTagMode: String, Sendable, Codable, Equatable, Hashable {
+    case all
+    case any
+}
+
+enum TagMatch: String, Sendable, Codable, Equatable, Hashable {
+    case exact
+    case contains
+    case partial
+}
+
+enum SubscriptionRating: String, Sendable, Codable, Equatable, Hashable {
+    case exclude
+    case include
+    case only
+    case r18gOnly = "r18g_only"
+}
+
+enum SubscriptionPrice: String, Sendable, Codable, Equatable, Hashable {
+    case include
+    case freeOnly = "free_only"
+    case paidOnly = "paid_only"
+}
+
+enum SubscriptionVideoQuality: String, Sendable, Codable, Equatable, Hashable {
+    case all
+    case best
+}
+
+enum CatalogMediaKind: String, Sendable, Codable, Equatable, Hashable {
+    case video
+    case image
+    case imageSet = "image_set"
+    case audio
+    case archive
+    case document
+    case file
+    case unknown
+}
+
+struct SubscriptionFilters: Sendable, Codable, Equatable, Hashable {
+    let includeTags: [String]
+    let excludeTags: [String]
+    let titleInclude: String?
+    let titleExclude: String?
+    let includeTagMode: IncludeTagMode?
+    let tagMatch: TagMatch?
+    let mediaKinds: [CatalogMediaKind]
+    let r18: SubscriptionRating?
+    let accessibleOnly: Bool?
+    let paid: SubscriptionPrice?
+    let includeAttachments: Bool?
+    let videoQuality: SubscriptionVideoQuality?
+
+    enum CodingKeys: String, CodingKey {
+        case includeTags = "include_tags"
+        case excludeTags = "exclude_tags"
+        case titleInclude = "title_include"
+        case titleExclude = "title_exclude"
+        case includeTagMode = "include_tag_mode"
+        case tagMatch = "tag_match"
+        case mediaKinds = "media_kinds"
+        case r18
+        case accessibleOnly = "accessible_only"
+        case paid
+        case includeAttachments = "include_attachments"
+        case videoQuality = "video_quality"
+    }
+
+    init(
+        includeTags: [String] = [],
+        excludeTags: [String] = [],
+        titleInclude: String? = nil,
+        titleExclude: String? = nil,
+        includeTagMode: IncludeTagMode? = nil,
+        tagMatch: TagMatch? = nil,
+        mediaKinds: [CatalogMediaKind] = [],
+        r18: SubscriptionRating? = nil,
+        accessibleOnly: Bool? = nil,
+        paid: SubscriptionPrice? = nil,
+        includeAttachments: Bool? = nil,
+        videoQuality: SubscriptionVideoQuality? = nil
+    ) {
+        self.includeTags = includeTags
+        self.excludeTags = excludeTags
+        self.titleInclude = titleInclude
+        self.titleExclude = titleExclude
+        self.includeTagMode = includeTagMode
+        self.tagMatch = tagMatch
+        self.mediaKinds = mediaKinds
+        self.r18 = r18
+        self.accessibleOnly = accessibleOnly
+        self.paid = paid
+        self.includeAttachments = includeAttachments
+        self.videoQuality = videoQuality
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        includeTags = try c.decodeIfPresent([String].self, forKey: .includeTags) ?? []
+        excludeTags = try c.decodeIfPresent([String].self, forKey: .excludeTags) ?? []
+        titleInclude = try c.decodeIfPresent(String.self, forKey: .titleInclude)
+        titleExclude = try c.decodeIfPresent(String.self, forKey: .titleExclude)
+        includeTagMode = try c.decodeIfPresent(IncludeTagMode.self, forKey: .includeTagMode)
+        tagMatch = try c.decodeIfPresent(TagMatch.self, forKey: .tagMatch)
+        mediaKinds = try c.decodeIfPresent([CatalogMediaKind].self, forKey: .mediaKinds) ?? []
+        r18 = try c.decodeIfPresent(SubscriptionRating.self, forKey: .r18)
+        accessibleOnly = try c.decodeIfPresent(Bool.self, forKey: .accessibleOnly)
+        paid = try c.decodeIfPresent(SubscriptionPrice.self, forKey: .paid)
+        includeAttachments = try c.decodeIfPresent(Bool.self, forKey: .includeAttachments)
+        videoQuality = try c.decodeIfPresent(SubscriptionVideoQuality.self, forKey: .videoQuality)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        if !includeTags.isEmpty { try c.encode(includeTags, forKey: .includeTags) }
+        if !excludeTags.isEmpty { try c.encode(excludeTags, forKey: .excludeTags) }
+        try c.encodeIfPresent(titleInclude, forKey: .titleInclude)
+        try c.encodeIfPresent(titleExclude, forKey: .titleExclude)
+        try c.encodeIfPresent(includeTagMode, forKey: .includeTagMode)
+        try c.encodeIfPresent(tagMatch, forKey: .tagMatch)
+        if !mediaKinds.isEmpty { try c.encode(mediaKinds, forKey: .mediaKinds) }
+        try c.encodeIfPresent(r18, forKey: .r18)
+        try c.encodeIfPresent(accessibleOnly, forKey: .accessibleOnly)
+        try c.encodeIfPresent(paid, forKey: .paid)
+        try c.encodeIfPresent(includeAttachments, forKey: .includeAttachments)
+        try c.encodeIfPresent(videoQuality, forKey: .videoQuality)
+    }
+}
+
+enum SubscriptionInitialWindowKind: String, Sendable, Codable, Equatable, Hashable {
+    case currentMonth = "current_month"
+    case currentYear = "current_year"
+    case since
+    case all
+    case headOnly = "head_only"
+
+    var displayLabel: String {
+        switch self {
+        case .currentMonth: return "Current Month"
+        case .currentYear: return "Current Year"
+        case .since: return "Since Date"
+        case .all: return "All History"
+        case .headOnly: return "Head Only"
+        }
+    }
+}
+
+/// Externally tagged snake_case enum mirroring `trove_core::library::catalog::SubscriptionInitialWindow`.
+enum SubscriptionInitialWindow: Sendable, Codable, Equatable, Hashable {
+    case currentMonth
+    case currentYear
+    case since(String)
+    case all
+    case headOnly
+
+    enum CodingKeys: String, CodingKey { case since }
+
+    init(from decoder: Decoder) throws {
+        if let single = try? decoder.singleValueContainer(),
+           let raw = try? single.decode(String.self)
+        {
+            switch raw {
+            case "current_month": self = .currentMonth; return
+            case "current_year": self = .currentYear; return
+            case "all": self = .all; return
+            case "head_only": self = .headOnly; return
+            default:
+                throw DecodingError.dataCorruptedError(in: single, debugDescription: "Unknown SubscriptionInitialWindow \(raw)")
+            }
+        }
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self = .since(try c.decode(String.self, forKey: .since))
+    }
+
+    func encode(to encoder: Encoder) throws {
+        switch self {
+        case .currentMonth:
+            var s = encoder.singleValueContainer()
+            try s.encode("current_month")
+        case .currentYear:
+            var s = encoder.singleValueContainer()
+            try s.encode("current_year")
+        case let .since(value):
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(value, forKey: .since)
+        case .all:
+            var s = encoder.singleValueContainer()
+            try s.encode("all")
+        case .headOnly:
+            var s = encoder.singleValueContainer()
+            try s.encode("head_only")
+        }
+    }
+
+    var kind: SubscriptionInitialWindowKind {
+        switch self {
+        case .currentMonth: return .currentMonth
+        case .currentYear: return .currentYear
+        case .since: return .since
+        case .all: return .all
+        case .headOnly: return .headOnly
+        }
+    }
+}
+
+/// Externally tagged snake_case enum mirroring `trove_core::library::catalog::SubscriptionRoute`.
+enum SubscriptionRoute: Sendable, Codable, Equatable, Hashable {
+    case inherit
+    case local
+    case direct
+    case node(String)
+    case pool(String)
+
+    enum CodingKeys: String, CodingKey { case node, pool }
+
+    init(from decoder: Decoder) throws {
+        if let single = try? decoder.singleValueContainer(),
+           let raw = try? single.decode(String.self)
+        {
+            switch raw {
+            case "inherit": self = .inherit; return
+            case "local": self = .local; return
+            case "direct": self = .direct; return
+            default:
+                throw DecodingError.dataCorruptedError(in: single, debugDescription: "Unknown SubscriptionRoute \(raw)")
+            }
+        }
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        if c.contains(.node) {
+            self = .node(try c.decode(String.self, forKey: .node))
+        } else if c.contains(.pool) {
+            self = .pool(try c.decode(String.self, forKey: .pool))
+        } else {
+            throw DecodingError.dataCorrupted(
+                DecodingError.Context(codingPath: decoder.codingPath, debugDescription: "Invalid SubscriptionRoute object")
+            )
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        switch self {
+        case .inherit:
+            var s = encoder.singleValueContainer()
+            try s.encode("inherit")
+        case .local:
+            var s = encoder.singleValueContainer()
+            try s.encode("local")
+        case .direct:
+            var s = encoder.singleValueContainer()
+            try s.encode("direct")
+        case let .node(id):
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(id, forKey: .node)
+        case let .pool(id):
+            var c = encoder.container(keyedBy: CodingKeys.self)
+            try c.encode(id, forKey: .pool)
+        }
+    }
+
+    var asRouteChoiceValue: RouteChoiceValue {
+        switch self {
+        case .inherit: return .inherit
+        case .local: return .local
+        case .direct: return .direct
+        case let .node(id): return .node(nodeId: id)
+        case let .pool(id): return .pool(poolId: id)
+        }
+    }
+
+    init(routeChoice: RouteChoiceValue) {
+        switch routeChoice {
+        case .inherit: self = .inherit
+        case .local: self = .local
+        case .direct: self = .direct
+        case let .node(id): self = .node(id)
+        case let .pool(id): self = .pool(id)
+        }
+    }
+}
+
+struct SubscriptionConfig: Sendable, Codable, Equatable, Hashable {
+    let enabled: Bool
+    let intervalSecs: UInt32
+    let filters: SubscriptionFilters
+    let routePolicy: SubscriptionRoute
+    let executionNodeId: String
+    let parentItemId: String?
+    let accountRef: String?
+    let initialWindow: SubscriptionInitialWindow?
+
+    enum CodingKeys: String, CodingKey {
+        case enabled
+        case intervalSecs = "interval_secs"
+        case filters
+        case routePolicy = "route_policy"
+        case executionNodeId = "execution_node_id"
+        case parentItemId = "parent_item_id"
+        case accountRef = "account_ref"
+        case initialWindow = "initial_window"
+    }
+
+    init(
+        enabled: Bool = true,
+        intervalSecs: UInt32 = 3600,
+        filters: SubscriptionFilters = .init(),
+        routePolicy: SubscriptionRoute = .inherit,
+        executionNodeId: String = "local",
+        parentItemId: String? = nil,
+        accountRef: String? = nil,
+        initialWindow: SubscriptionInitialWindow? = nil
+    ) {
+        self.enabled = enabled
+        self.intervalSecs = intervalSecs
+        self.filters = filters
+        self.routePolicy = routePolicy
+        self.executionNodeId = executionNodeId
+        self.parentItemId = parentItemId
+        self.accountRef = accountRef
+        self.initialWindow = initialWindow
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        enabled = try c.decode(Bool.self, forKey: .enabled)
+        intervalSecs = try c.decode(UInt32.self, forKey: .intervalSecs)
+        filters = try c.decodeIfPresent(SubscriptionFilters.self, forKey: .filters) ?? .init()
+        routePolicy = try c.decodeIfPresent(SubscriptionRoute.self, forKey: .routePolicy) ?? .inherit
+        executionNodeId = try c.decode(String.self, forKey: .executionNodeId)
+        parentItemId = try c.decodeIfPresent(String.self, forKey: .parentItemId)
+        accountRef = try c.decodeIfPresent(String.self, forKey: .accountRef)
+        initialWindow = try c.decodeIfPresent(SubscriptionInitialWindow.self, forKey: .initialWindow)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(enabled, forKey: .enabled)
+        try c.encode(intervalSecs, forKey: .intervalSecs)
+        try c.encode(filters, forKey: .filters)
+        if routePolicy != .inherit {
+            try c.encode(routePolicy, forKey: .routePolicy)
+        }
+        try c.encode(executionNodeId, forKey: .executionNodeId)
+        try c.encode(parentItemId, forKey: .parentItemId)
+        try c.encode(accountRef, forKey: .accountRef)
+        try c.encodeIfPresent(initialWindow, forKey: .initialWindow)
+    }
+}
+
+struct SubscriptionDraft: Sendable, Codable, Equatable, Hashable {
+    let kind: SubscriptionKind
+    let title: String
+    let externalId: ExternalId
+    let sourceProvider: String
+    let config: SubscriptionConfig
+
+    enum CodingKeys: String, CodingKey {
+        case kind, title
+        case externalId = "external_id"
+        case sourceProvider = "source_provider"
+        case config
+    }
+}
+
+struct SubscriptionTargetCapabilities: Sendable, Codable, Equatable, Hashable {
+    let kind: SubscriptionKind
+    let targetPrefix: String?
+    let initialWindows: [SubscriptionInitialWindowKind]
+    let defaultInitialWindow: SubscriptionInitialWindowKind?
+    let videoQualities: [SubscriptionVideoQuality]
+    let filterRebind: Bool
+    let authorUsername: Bool
+    let retryScan: Bool
+    let continuousHistory: Bool
+    let historyTarget: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case kind
+        case targetPrefix = "target_prefix"
+        case initialWindows = "initial_windows"
+        case defaultInitialWindow = "default_initial_window"
+        case videoQualities = "video_qualities"
+        case filterRebind = "filter_rebind"
+        case authorUsername = "author_username"
+        case retryScan = "retry_scan"
+        case continuousHistory = "continuous_history"
+        case historyTarget = "history_target"
+    }
+
+    init(
+        kind: SubscriptionKind = .publicIdentity,
+        targetPrefix: String? = nil,
+        initialWindows: [SubscriptionInitialWindowKind] = [],
+        defaultInitialWindow: SubscriptionInitialWindowKind? = nil,
+        videoQualities: [SubscriptionVideoQuality] = [],
+        filterRebind: Bool = false,
+        authorUsername: Bool = false,
+        retryScan: Bool = false,
+        continuousHistory: Bool = false,
+        historyTarget: Bool = false
+    ) {
+        self.kind = kind
+        self.targetPrefix = targetPrefix
+        self.initialWindows = initialWindows
+        self.defaultInitialWindow = defaultInitialWindow
+        self.videoQualities = videoQualities
+        self.filterRebind = filterRebind
+        self.authorUsername = authorUsername
+        self.retryScan = retryScan
+        self.continuousHistory = continuousHistory
+        self.historyTarget = historyTarget
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        kind = try c.decode(SubscriptionKind.self, forKey: .kind)
+        targetPrefix = try c.decodeIfPresent(String.self, forKey: .targetPrefix)
+        initialWindows = try c.decodeIfPresent([SubscriptionInitialWindowKind].self, forKey: .initialWindows) ?? []
+        defaultInitialWindow = try c.decodeIfPresent(SubscriptionInitialWindowKind.self, forKey: .defaultInitialWindow)
+        videoQualities = try c.decodeIfPresent([SubscriptionVideoQuality].self, forKey: .videoQualities) ?? []
+        filterRebind = try c.decodeIfPresent(Bool.self, forKey: .filterRebind) ?? false
+        authorUsername = try c.decodeIfPresent(Bool.self, forKey: .authorUsername) ?? false
+        retryScan = try c.decodeIfPresent(Bool.self, forKey: .retryScan) ?? false
+        continuousHistory = try c.decodeIfPresent(Bool.self, forKey: .continuousHistory) ?? false
+        historyTarget = try c.decodeIfPresent(Bool.self, forKey: .historyTarget) ?? false
+    }
+}
+
+struct ProviderSubscriptionCapabilities: Sendable, Codable, Equatable, Hashable {
+    let targets: [SubscriptionTargetCapabilities]
+
+    init(targets: [SubscriptionTargetCapabilities] = []) {
+        self.targets = targets
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        targets = try c.decodeIfPresent([SubscriptionTargetCapabilities].self, forKey: .targets) ?? []
+    }
+
+    func forTarget(kind: SubscriptionKind, target: String) -> SubscriptionTargetCapabilities? {
+        targets
+            .filter { rule in
+                rule.kind == kind && (rule.targetPrefix.map { target.hasPrefix($0) } ?? true)
+            }
+            .max(by: { ($0.targetPrefix?.count ?? 0) < ($1.targetPrefix?.count ?? 0) })
+    }
+}
+
+struct ProviderManifestMetadata: Sendable, Codable, Equatable, Hashable {
+    let view: JSONValue?
+    let diagnostics: [JSONValue]
+    let subscriptions: ProviderSubscriptionCapabilities?
+    let discoveryStats: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case view, diagnostics, subscriptions
+        case discoveryStats = "discovery_stats"
+    }
+
+    init(
+        view: JSONValue? = nil,
+        diagnostics: [JSONValue] = [],
+        subscriptions: ProviderSubscriptionCapabilities? = nil,
+        discoveryStats: Bool = false
+    ) {
+        self.view = view
+        self.diagnostics = diagnostics
+        self.subscriptions = subscriptions
+        self.discoveryStats = discoveryStats
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        view = try c.decodeIfPresent(JSONValue.self, forKey: .view)
+        diagnostics = try c.decodeIfPresent([JSONValue].self, forKey: .diagnostics) ?? []
+        subscriptions = try c.decodeIfPresent(ProviderSubscriptionCapabilities.self, forKey: .subscriptions)
+        discoveryStats = try c.decodeIfPresent(Bool.self, forKey: .discoveryStats) ?? false
+    }
+}
+
+struct ProviderAccountOption: Sendable, Codable, Equatable, Hashable {
+    let accountId: String
+    let provider: String
+    let label: String
+    let enabled: Bool
+    let credentialReady: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case accountId = "account_id"
+        case provider, label, enabled
+        case credentialReady = "credential_ready"
+    }
+}
+
+struct SettledRunSummary: Sendable, Codable, Equatable, Hashable {
+    let commandId: String
+    let startedAtMs: Int64
+    let finishedAtMs: Int64?
+    let state: String
+    let published: UInt64
+    let failed: UInt64
+    let skipped: UInt64
+    let projectionQuarantined: UInt64
+    let diagnosticLabel: String?
+
+    enum CodingKeys: String, CodingKey {
+        case commandId = "command_id"
+        case startedAtMs = "started_at_ms"
+        case finishedAtMs = "finished_at_ms"
+        case state, published, failed, skipped
+        case projectionQuarantined = "projection_quarantined"
+        case diagnosticLabel = "diagnostic_label"
+    }
+
+    init(
+        commandId: String,
+        startedAtMs: Int64,
+        finishedAtMs: Int64? = nil,
+        state: String,
+        published: UInt64 = 0,
+        failed: UInt64 = 0,
+        skipped: UInt64 = 0,
+        projectionQuarantined: UInt64 = 0,
+        diagnosticLabel: String? = nil
+    ) {
+        self.commandId = commandId
+        self.startedAtMs = startedAtMs
+        self.finishedAtMs = finishedAtMs
+        self.state = state
+        self.published = published
+        self.failed = failed
+        self.skipped = skipped
+        self.projectionQuarantined = projectionQuarantined
+        self.diagnosticLabel = diagnosticLabel
+    }
+}
+
+struct SubscriptionLiveProgress: Sendable, Codable, Equatable {
+    let runCommandId: String
+    let phase: String
+    let percent: UInt32?
+    let ratePerSec: Double?
+    let etaSeconds: UInt64?
+    let stale: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case runCommandId = "run_command_id"
+        case phase, percent
+        case ratePerSec = "rate_per_sec"
+        case etaSeconds = "eta_seconds"
+        case stale
+    }
+}
+
+/// Mirrors `trove_ui::management_ops::subscriptions::RunNowState` (`#[serde(tag = "status", rename_all = "snake_case")]`).
+enum RunNowState: Sendable, Codable, Equatable, Hashable {
+    case pending(requestId: String)
+    case accepted(requestId: String, runCommandId: String)
+    case reused(requestId: String, runCommandId: String)
+    case deferred(requestId: String, reason: String, blockingRunId: String?, earliestAtMs: Int64?, pendingWakeup: Bool)
+    case rejected(requestId: String, reason: String)
+    case cancelled(requestId: String)
+    case unknownAwaitingReconcile(requestId: String)
+
+    enum CodingKeys: String, CodingKey {
+        case status, reason
+        case requestId = "request_id"
+        case runCommandId = "run_command_id"
+        case blockingRunId = "blocking_run_id"
+        case earliestAtMs = "earliest_at_ms"
+        case pendingWakeup = "pending_wakeup"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let status = try c.decode(String.self, forKey: .status)
+        let requestId = try c.decode(String.self, forKey: .requestId)
+        switch status {
+        case "pending":
+            self = .pending(requestId: requestId)
+        case "accepted":
+            self = .accepted(requestId: requestId, runCommandId: try c.decode(String.self, forKey: .runCommandId))
+        case "reused":
+            self = .reused(requestId: requestId, runCommandId: try c.decode(String.self, forKey: .runCommandId))
+        case "deferred":
+            self = .deferred(
+                requestId: requestId,
+                reason: try c.decode(String.self, forKey: .reason),
+                blockingRunId: try c.decodeIfPresent(String.self, forKey: .blockingRunId),
+                earliestAtMs: try c.decodeIfPresent(Int64.self, forKey: .earliestAtMs),
+                pendingWakeup: try c.decodeIfPresent(Bool.self, forKey: .pendingWakeup) ?? false
+            )
+        case "rejected":
+            self = .rejected(requestId: requestId, reason: try c.decode(String.self, forKey: .reason))
+        case "cancelled":
+            self = .cancelled(requestId: requestId)
+        case "unknown_awaiting_reconcile":
+            self = .unknownAwaitingReconcile(requestId: requestId)
+        default:
+            throw DecodingError.dataCorruptedError(forKey: .status, in: c, debugDescription: "Unknown RunNowState \(status)")
+        }
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case let .pending(requestId):
+            try c.encode("pending", forKey: .status)
+            try c.encode(requestId, forKey: .requestId)
+        case let .accepted(requestId, runCommandId):
+            try c.encode("accepted", forKey: .status)
+            try c.encode(requestId, forKey: .requestId)
+            try c.encode(runCommandId, forKey: .runCommandId)
+        case let .reused(requestId, runCommandId):
+            try c.encode("reused", forKey: .status)
+            try c.encode(requestId, forKey: .requestId)
+            try c.encode(runCommandId, forKey: .runCommandId)
+        case let .deferred(requestId, reason, blockingRunId, earliestAtMs, pendingWakeup):
+            try c.encode("deferred", forKey: .status)
+            try c.encode(requestId, forKey: .requestId)
+            try c.encode(reason, forKey: .reason)
+            try c.encodeIfPresent(blockingRunId, forKey: .blockingRunId)
+            try c.encodeIfPresent(earliestAtMs, forKey: .earliestAtMs)
+            try c.encode(pendingWakeup, forKey: .pendingWakeup)
+        case let .rejected(requestId, reason):
+            try c.encode("rejected", forKey: .status)
+            try c.encode(requestId, forKey: .requestId)
+            try c.encode(reason, forKey: .reason)
+        case let .cancelled(requestId):
+            try c.encode("cancelled", forKey: .status)
+            try c.encode(requestId, forKey: .requestId)
+        case let .unknownAwaitingReconcile(requestId):
+            try c.encode("unknown_awaiting_reconcile", forKey: .status)
+            try c.encode(requestId, forKey: .requestId)
+        }
+    }
+
+    var requestId: String {
+        switch self {
+        case let .pending(id),
+             let .accepted(id, _),
+             let .reused(id, _),
+             let .deferred(id, _, _, _, _),
+             let .rejected(id, _),
+             let .cancelled(id),
+             let .unknownAwaitingReconcile(id):
+            return id
+        }
+    }
+
+    var canWithdrawPending: Bool {
+        switch self {
+        case .pending: return true
+        case let .deferred(_, _, _, _, pendingWakeup): return pendingWakeup
+        default: return false
+        }
+    }
+
+    var runCommandId: String? {
+        switch self {
+        case let .accepted(_, runId), let .reused(_, runId): return runId
+        default: return nil
+        }
+    }
+
+    var displayLabel: String {
+        switch self {
+        case let .pending(req):
+            return "Pending (req: \(req))"
+        case let .accepted(req, run):
+            return "Accepted (req: \(req) → job: \(run))"
+        case let .reused(req, run):
+            return "Reused (req: \(req) → job: \(run))"
+        case let .deferred(req, reason, blocking, earliest, wakeup):
+            var parts = ["Deferred: \(reason) (req: \(req))"]
+            if let blocking { parts.append("blocking: \(blocking)") }
+            if let earliest { parts.append("earliest: \(earliest)ms") }
+            if wakeup { parts.append("wakeup queued") }
+            return parts.joined(separator: " · ")
+        case let .rejected(req, reason):
+            return "Rejected: \(reason) (req: \(req))"
+        case let .cancelled(req):
+            return "Withdrawn (req: \(req))"
+        case let .unknownAwaitingReconcile(req):
+            return "Awaiting Reconcile (req: \(req))"
+        }
+    }
+}
+
+struct SubscriptionRowState: Sendable, Codable, Equatable {
+    let subscriptionId: String
+    let revision: UInt64
+    let draft: SubscriptionDraft
+    let nextCheckAtMs: Int64?
+    let blockedReason: String?
+    let effectiveRoute: EffectiveRouteDisplay
+    let activeRunCommandId: String?
+    let activeRouteChoice: RouteChoiceValue?
+    let liveProgress: SubscriptionLiveProgress?
+    let runNow: RunNowState?
+    let lastSettledRun: SettledRunSummary?
+    let settledQuarantineCount: UInt64
+    let runHistory: [SettledRunSummary]
+
+    enum CodingKeys: String, CodingKey {
+        case subscriptionId = "subscription_id"
+        case revision, draft
+        case nextCheckAtMs = "next_check_at_ms"
+        case blockedReason = "blocked_reason"
+        case effectiveRoute = "effective_route"
+        case activeRunCommandId = "active_run_command_id"
+        case activeRouteChoice = "active_route_choice"
+        case liveProgress = "live_progress"
+        case runNow = "run_now"
+        case lastSettledRun = "last_settled_run"
+        case settledQuarantineCount = "settled_quarantine_count"
+        case runHistory = "run_history"
+    }
+
+    init(
+        subscriptionId: String,
+        revision: UInt64 = 1,
+        draft: SubscriptionDraft,
+        nextCheckAtMs: Int64? = nil,
+        blockedReason: String? = nil,
+        effectiveRoute: EffectiveRouteDisplay = .init(),
+        activeRunCommandId: String? = nil,
+        activeRouteChoice: RouteChoiceValue? = nil,
+        liveProgress: SubscriptionLiveProgress? = nil,
+        runNow: RunNowState? = nil,
+        lastSettledRun: SettledRunSummary? = nil,
+        settledQuarantineCount: UInt64 = 0,
+        runHistory: [SettledRunSummary] = []
+    ) {
+        self.subscriptionId = subscriptionId
+        self.revision = revision
+        self.draft = draft
+        self.nextCheckAtMs = nextCheckAtMs
+        self.blockedReason = blockedReason
+        self.effectiveRoute = effectiveRoute
+        self.activeRunCommandId = activeRunCommandId
+        self.activeRouteChoice = activeRouteChoice
+        self.liveProgress = liveProgress
+        self.runNow = runNow
+        self.lastSettledRun = lastSettledRun
+        self.settledQuarantineCount = settledQuarantineCount
+        self.runHistory = runHistory
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        subscriptionId = try c.decode(String.self, forKey: .subscriptionId)
+        revision = try c.decode(UInt64.self, forKey: .revision)
+        draft = try c.decode(SubscriptionDraft.self, forKey: .draft)
+        nextCheckAtMs = try c.decodeIfPresent(Int64.self, forKey: .nextCheckAtMs)
+        blockedReason = try c.decodeIfPresent(String.self, forKey: .blockedReason)
+        effectiveRoute = try c.decodeIfPresent(EffectiveRouteDisplay.self, forKey: .effectiveRoute) ?? .init()
+        activeRunCommandId = try c.decodeIfPresent(String.self, forKey: .activeRunCommandId)
+        activeRouteChoice = try c.decodeIfPresent(RouteChoiceValue.self, forKey: .activeRouteChoice)
+        liveProgress = try c.decodeIfPresent(SubscriptionLiveProgress.self, forKey: .liveProgress)
+        runNow = try c.decodeIfPresent(RunNowState.self, forKey: .runNow)
+        lastSettledRun = try c.decodeIfPresent(SettledRunSummary.self, forKey: .lastSettledRun)
+        settledQuarantineCount = try c.decodeIfPresent(UInt64.self, forKey: .settledQuarantineCount) ?? 0
+        runHistory = try c.decodeIfPresent([SettledRunSummary].self, forKey: .runHistory) ?? []
+    }
+}
+
+struct ProviderGroupState: Sendable, Codable, Equatable {
+    let providerId: String
+    let label: String
+    let pluginAvailable: Bool
+    let authorized: Bool
+    let unavailableReason: String?
+    let totalSubscriptionCount: UInt64
+    let supportsPaidSync: Bool
+    let providerRouteOverride: RouteChoiceValue?
+    let routeReady: Bool
+    let routeUnavailableReason: String?
+    let accounts: [ProviderAccountOption]
+    let manifestMetadata: ProviderManifestMetadata?
+    let entries: [SubscriptionRowState]
+    let nextCursor: String?
+    let hasMore: Bool
+    let loadingPage: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case providerId = "provider_id"
+        case label
+        case pluginAvailable = "plugin_available"
+        case authorized
+        case unavailableReason = "unavailable_reason"
+        case totalSubscriptionCount = "total_subscription_count"
+        case supportsPaidSync = "supports_paid_sync"
+        case providerRouteOverride = "provider_route_override"
+        case routeReady = "route_ready"
+        case routeUnavailableReason = "route_unavailable_reason"
+        case accounts
+        case manifestMetadata = "manifest_metadata"
+        case entries
+        case nextCursor = "next_cursor"
+        case hasMore = "has_more"
+        case loadingPage = "loading_page"
+    }
+
+    init(
+        providerId: String,
+        label: String,
+        pluginAvailable: Bool = true,
+        authorized: Bool = true,
+        unavailableReason: String? = nil,
+        totalSubscriptionCount: UInt64 = 0,
+        supportsPaidSync: Bool = false,
+        providerRouteOverride: RouteChoiceValue? = nil,
+        routeReady: Bool = true,
+        routeUnavailableReason: String? = nil,
+        accounts: [ProviderAccountOption] = [],
+        manifestMetadata: ProviderManifestMetadata? = nil,
+        entries: [SubscriptionRowState] = [],
+        nextCursor: String? = nil,
+        hasMore: Bool = false,
+        loadingPage: Bool = false
+    ) {
+        self.providerId = providerId
+        self.label = label
+        self.pluginAvailable = pluginAvailable
+        self.authorized = authorized
+        self.unavailableReason = unavailableReason
+        self.totalSubscriptionCount = totalSubscriptionCount
+        self.supportsPaidSync = supportsPaidSync
+        self.providerRouteOverride = providerRouteOverride
+        self.routeReady = routeReady
+        self.routeUnavailableReason = routeUnavailableReason
+        self.accounts = accounts
+        self.manifestMetadata = manifestMetadata
+        self.entries = entries
+        self.nextCursor = nextCursor
+        self.hasMore = hasMore
+        self.loadingPage = loadingPage
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        providerId = try c.decode(String.self, forKey: .providerId)
+        label = try c.decode(String.self, forKey: .label)
+        pluginAvailable = try c.decodeIfPresent(Bool.self, forKey: .pluginAvailable) ?? true
+        authorized = try c.decodeIfPresent(Bool.self, forKey: .authorized) ?? true
+        unavailableReason = try c.decodeIfPresent(String.self, forKey: .unavailableReason)
+        totalSubscriptionCount = try c.decodeIfPresent(UInt64.self, forKey: .totalSubscriptionCount) ?? 0
+        supportsPaidSync = try c.decodeIfPresent(Bool.self, forKey: .supportsPaidSync) ?? false
+        providerRouteOverride = try c.decodeIfPresent(RouteChoiceValue.self, forKey: .providerRouteOverride)
+        routeReady = try c.decodeIfPresent(Bool.self, forKey: .routeReady) ?? false
+        routeUnavailableReason = try c.decodeIfPresent(String.self, forKey: .routeUnavailableReason)
+        accounts = try c.decodeIfPresent([ProviderAccountOption].self, forKey: .accounts) ?? []
+        manifestMetadata = try c.decodeIfPresent(ProviderManifestMetadata.self, forKey: .manifestMetadata)
+        entries = try c.decodeIfPresent([SubscriptionRowState].self, forKey: .entries) ?? []
+        nextCursor = try c.decodeIfPresent(String.self, forKey: .nextCursor)
+        hasMore = try c.decodeIfPresent(Bool.self, forKey: .hasMore) ?? false
+        loadingPage = try c.decodeIfPresent(Bool.self, forKey: .loadingPage) ?? false
+    }
+
+    var canAddSubscription: Bool {
+        pluginAvailable && authorized
+    }
+
+    /// Accounts strictly scoped to this provider group (enforcing zero cross-provider leakage).
+    var scopedAccounts: [ProviderAccountOption] {
+        accounts.filter { $0.provider == providerId }
+    }
+}
+
+enum PaidSyncItemStatus: String, Sendable, Codable, Equatable, Hashable {
+    case added
+    case existing
+    case conflict
+    case mayPause = "may_pause"
+
+    var displayLabel: String {
+        switch self {
+        case .added: return "Added"
+        case .existing: return "Existing"
+        case .conflict: return "Conflict"
+        case .mayPause: return "May Pause"
+        }
+    }
+}
+
+struct PaidSyncPreviewItemState: Sendable, Codable, Equatable, Hashable {
+    let targetKey: String
+    let displayName: String
+    let status: PaidSyncItemStatus
+    let existingSubscriptionId: String?
+    let conflictReason: String?
+    let expiresAtMs: Int64?
+    let paid: Bool
+    let planLabel: String?
+
+    enum CodingKeys: String, CodingKey {
+        case targetKey = "target_key"
+        case displayName = "display_name"
+        case status
+        case existingSubscriptionId = "existing_subscription_id"
+        case conflictReason = "conflict_reason"
+        case expiresAtMs = "expires_at_ms"
+        case paid
+        case planLabel = "plan_label"
+    }
+
+    init(
+        targetKey: String,
+        displayName: String,
+        status: PaidSyncItemStatus,
+        existingSubscriptionId: String? = nil,
+        conflictReason: String? = nil,
+        expiresAtMs: Int64? = nil,
+        paid: Bool = true,
+        planLabel: String? = nil
+    ) {
+        self.targetKey = targetKey
+        self.displayName = displayName
+        self.status = status
+        self.existingSubscriptionId = existingSubscriptionId
+        self.conflictReason = conflictReason
+        self.expiresAtMs = expiresAtMs
+        self.paid = paid
+        self.planLabel = planLabel
+    }
+}
+
+typealias PaidSyncItemPreview = PaidSyncPreviewItemState
+
+enum PaidSyncReconcileOutcome: String, Sendable, Codable, Equatable, Hashable {
+    case created
+    case reused
+    case paused
+    case conflict
+    case skippedIncomplete = "skipped_incomplete"
+    case skippedPolicy = "skipped_policy"
+}
+
+struct PaidSyncReconcileItemState: Sendable, Codable, Equatable, Hashable {
+    let targetKey: String
+    let outcome: PaidSyncReconcileOutcome
+    let subscriptionId: String?
+    let reason: String?
+
+    enum CodingKeys: String, CodingKey {
+        case targetKey = "target_key"
+        case outcome
+        case subscriptionId = "subscription_id"
+        case reason
+    }
+}
+
+struct PaidSyncApplyReceiptState: Sendable, Codable, Equatable, Hashable {
+    let commandId: String
+    let previewId: String
+    let complete: Bool
+    let pauseMissing: Bool
+    let duplicate: Bool
+    let createdCount: UInt64
+    let reusedCount: UInt64
+    let pausedCount: UInt64
+    let conflictCount: UInt64
+    let items: [PaidSyncReconcileItemState]
+
+    enum CodingKeys: String, CodingKey {
+        case commandId = "command_id"
+        case previewId = "preview_id"
+        case complete
+        case pauseMissing = "pause_missing"
+        case duplicate
+        case createdCount = "created_count"
+        case reusedCount = "reused_count"
+        case pausedCount = "paused_count"
+        case conflictCount = "conflict_count"
+        case items
+    }
+
+    init(
+        commandId: String,
+        previewId: String,
+        complete: Bool,
+        pauseMissing: Bool,
+        duplicate: Bool = false,
+        createdCount: UInt64 = 0,
+        reusedCount: UInt64 = 0,
+        pausedCount: UInt64 = 0,
+        conflictCount: UInt64 = 0,
+        items: [PaidSyncReconcileItemState] = []
+    ) {
+        self.commandId = commandId
+        self.previewId = previewId
+        self.complete = complete
+        self.pauseMissing = pauseMissing
+        self.duplicate = duplicate
+        self.createdCount = createdCount
+        self.reusedCount = reusedCount
+        self.pausedCount = pausedCount
+        self.conflictCount = conflictCount
+        self.items = items
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        commandId = try c.decode(String.self, forKey: .commandId)
+        previewId = try c.decode(String.self, forKey: .previewId)
+        complete = try c.decode(Bool.self, forKey: .complete)
+        pauseMissing = try c.decode(Bool.self, forKey: .pauseMissing)
+        duplicate = try c.decodeIfPresent(Bool.self, forKey: .duplicate) ?? false
+        createdCount = try c.decodeIfPresent(UInt64.self, forKey: .createdCount) ?? 0
+        reusedCount = try c.decodeIfPresent(UInt64.self, forKey: .reusedCount) ?? 0
+        pausedCount = try c.decodeIfPresent(UInt64.self, forKey: .pausedCount) ?? 0
+        conflictCount = try c.decodeIfPresent(UInt64.self, forKey: .conflictCount) ?? 0
+        items = try c.decodeIfPresent([PaidSyncReconcileItemState].self, forKey: .items) ?? []
+    }
+}
+
+struct PaidSyncPreviewState: Sendable, Codable, Equatable, Hashable {
+    let previewId: String
+    let nodeId: String
+    let workspaceId: String
+    let provider: String
+    let accountId: String
+    let batchId: String
+    let ruleVersion: UInt64
+    let createdAtMs: UInt64
+    let expiresAtMs: UInt64
+    let complete: Bool
+    let incompleteReason: String?
+    let items: [PaidSyncPreviewItemState]
+    let addedCount: UInt64
+    let existingCount: UInt64
+    let conflictCount: UInt64
+    let mayPauseCount: UInt64
+    let lastReceipt: PaidSyncApplyReceiptState?
+
+    enum CodingKeys: String, CodingKey {
+        case previewId = "preview_id"
+        case nodeId = "node_id"
+        case workspaceId = "workspace_id"
+        case provider
+        case accountId = "account_id"
+        case batchId = "batch_id"
+        case ruleVersion = "rule_version"
+        case createdAtMs = "created_at_ms"
+        case expiresAtMs = "expires_at_ms"
+        case complete
+        case incompleteReason = "incomplete_reason"
+        case items
+        case addedCount = "added_count"
+        case existingCount = "existing_count"
+        case conflictCount = "conflict_count"
+        case mayPauseCount = "may_pause_count"
+        case lastReceipt = "last_receipt"
+    }
+
+    init(
+        previewId: String,
+        nodeId: String = "local",
+        workspaceId: String = "default",
+        provider: String,
+        accountId: String,
+        batchId: String = "batch-1",
+        ruleVersion: UInt64 = 1,
+        createdAtMs: UInt64 = 0,
+        expiresAtMs: UInt64,
+        complete: Bool,
+        incompleteReason: String? = nil,
+        items: [PaidSyncPreviewItemState] = [],
+        addedCount: UInt64 = 0,
+        existingCount: UInt64 = 0,
+        conflictCount: UInt64 = 0,
+        mayPauseCount: UInt64 = 0,
+        lastReceipt: PaidSyncApplyReceiptState? = nil
+    ) {
+        self.previewId = previewId
+        self.nodeId = nodeId
+        self.workspaceId = workspaceId
+        self.provider = provider
+        self.accountId = accountId
+        self.batchId = batchId
+        self.ruleVersion = ruleVersion
+        self.createdAtMs = createdAtMs
+        self.expiresAtMs = expiresAtMs
+        self.complete = complete
+        self.incompleteReason = incompleteReason
+        self.items = items
+        self.addedCount = addedCount
+        self.existingCount = existingCount
+        self.conflictCount = conflictCount
+        self.mayPauseCount = mayPauseCount
+        self.lastReceipt = lastReceipt
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        previewId = try c.decode(String.self, forKey: .previewId)
+        nodeId = try c.decode(String.self, forKey: .nodeId)
+        workspaceId = try c.decode(String.self, forKey: .workspaceId)
+        provider = try c.decode(String.self, forKey: .provider)
+        accountId = try c.decode(String.self, forKey: .accountId)
+        batchId = try c.decode(String.self, forKey: .batchId)
+        ruleVersion = try c.decodeIfPresent(UInt64.self, forKey: .ruleVersion) ?? 1
+        createdAtMs = try c.decodeIfPresent(UInt64.self, forKey: .createdAtMs) ?? 0
+        expiresAtMs = try c.decode(UInt64.self, forKey: .expiresAtMs)
+        complete = try c.decode(Bool.self, forKey: .complete)
+        incompleteReason = try c.decodeIfPresent(String.self, forKey: .incompleteReason)
+        items = try c.decodeIfPresent([PaidSyncPreviewItemState].self, forKey: .items) ?? []
+        addedCount = try c.decodeIfPresent(UInt64.self, forKey: .addedCount) ?? 0
+        existingCount = try c.decodeIfPresent(UInt64.self, forKey: .existingCount) ?? 0
+        conflictCount = try c.decodeIfPresent(UInt64.self, forKey: .conflictCount) ?? 0
+        mayPauseCount = try c.decodeIfPresent(UInt64.self, forKey: .mayPauseCount) ?? 0
+        lastReceipt = try c.decodeIfPresent(PaidSyncApplyReceiptState.self, forKey: .lastReceipt)
+    }
+
+    func isExpired(nowMs: UInt64) -> Bool {
+        nowMs >= expiresAtMs
+    }
+}
+
 struct SubscriptionOpsSnapshot: Sendable, Codable, Equatable {
     let nodeId: String
     let workspaceId: String
-    let groups: [JSONValue]
-    let paidSyncPreview: JSONValue?
-    let lastPaidSyncReceipt: JSONValue?
+    let groups: [ProviderGroupState]
+    let paidSyncPreview: PaidSyncPreviewState?
+    let lastPaidSyncReceipt: PaidSyncApplyReceiptState?
     let inFlightPaidSyncApplies: [String]
     let loadingGroups: Bool
     let lastError: UiError?
@@ -4167,13 +6679,35 @@ struct SubscriptionOpsSnapshot: Sendable, Codable, Equatable {
         case closed
     }
 
+    init(
+        nodeId: String = "local",
+        workspaceId: String = "default",
+        groups: [ProviderGroupState] = [],
+        paidSyncPreview: PaidSyncPreviewState? = nil,
+        lastPaidSyncReceipt: PaidSyncApplyReceiptState? = nil,
+        inFlightPaidSyncApplies: [String] = [],
+        loadingGroups: Bool = false,
+        lastError: UiError? = nil,
+        closed: Bool = false
+    ) {
+        self.nodeId = nodeId
+        self.workspaceId = workspaceId
+        self.groups = groups
+        self.paidSyncPreview = paidSyncPreview
+        self.lastPaidSyncReceipt = lastPaidSyncReceipt
+        self.inFlightPaidSyncApplies = inFlightPaidSyncApplies
+        self.loadingGroups = loadingGroups
+        self.lastError = lastError
+        self.closed = closed
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         nodeId = try c.decode(String.self, forKey: .nodeId)
         workspaceId = try c.decode(String.self, forKey: .workspaceId)
-        groups = try c.decodeIfPresent([JSONValue].self, forKey: .groups) ?? []
-        paidSyncPreview = try c.decodeIfPresent(JSONValue.self, forKey: .paidSyncPreview)
-        lastPaidSyncReceipt = try c.decodeIfPresent(JSONValue.self, forKey: .lastPaidSyncReceipt)
+        groups = try c.decodeIfPresent([ProviderGroupState].self, forKey: .groups) ?? []
+        paidSyncPreview = try c.decodeIfPresent(PaidSyncPreviewState.self, forKey: .paidSyncPreview)
+        lastPaidSyncReceipt = try c.decodeIfPresent(PaidSyncApplyReceiptState.self, forKey: .lastPaidSyncReceipt)
         inFlightPaidSyncApplies = try c.decodeIfPresent([String].self, forKey: .inFlightPaidSyncApplies) ?? []
         loadingGroups = try c.decodeIfPresent(Bool.self, forKey: .loadingGroups) ?? false
         lastError = try c.decodeIfPresent(UiError.self, forKey: .lastError)
@@ -4181,15 +6715,892 @@ struct SubscriptionOpsSnapshot: Sendable, Codable, Equatable {
     }
 }
 
+enum SubscriptionOpsIntent: Sendable, Encodable, Equatable {
+    case loadProviderGroups
+    case loadGroupPage(providerId: String, reset: Bool)
+    case createSubscription(commandId: String, providerId: String, draft: SubscriptionDraft)
+    case updateSubscription(commandId: String, providerId: String, subscriptionId: String, expectedRevision: UInt64, config: SubscriptionConfig)
+    case toggleEnabled(commandId: String, subscriptionId: String, enabled: Bool, clearCredentialPause: Bool)
+    case runNow(requestId: String, subscriptionId: String, expectedRevision: UInt64, deferExecution: Bool)
+    case withdrawPendingRunNow(subscriptionId: String, requestId: String, expectedRevision: UInt64)
+    case connectionInterrupted(reason: String)
+    case reconcileRunNow
+    case syncLiveProgress(subscriptionId: String, progress: SubscriptionLiveProgress?)
+    case requestPaidSyncPreview(providerId: String, accountId: String, route: RouteChoiceValue)
+    case confirmApplyPaidSync(commandId: String, previewId: String, accountId: String, pauseMissing: Bool)
+    case cancelPaidSyncPreview
+    case loadSubscriptionRuns(subscriptionId: String)
+    case close
+
+    enum CodingKeys: String, CodingKey {
+        case kind, reset, draft, config, enabled, reason, progress, route
+        case providerId = "provider_id"
+        case commandId = "command_id"
+        case subscriptionId = "subscription_id"
+        case expectedRevision = "expected_revision"
+        case clearCredentialPause = "clear_credential_pause"
+        case requestId = "request_id"
+        case deferExecution = "defer"
+        case accountId = "account_id"
+        case previewId = "preview_id"
+        case pauseMissing = "pause_missing"
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case .loadProviderGroups:
+            try c.encode("load_provider_groups", forKey: .kind)
+        case let .loadGroupPage(providerId, reset):
+            try c.encode("load_group_page", forKey: .kind)
+            try c.encode(providerId, forKey: .providerId)
+            try c.encode(reset, forKey: .reset)
+        case let .createSubscription(commandId, providerId, draft):
+            try c.encode("create_subscription", forKey: .kind)
+            try c.encode(commandId, forKey: .commandId)
+            try c.encode(providerId, forKey: .providerId)
+            try c.encode(draft, forKey: .draft)
+        case let .updateSubscription(commandId, providerId, subscriptionId, expectedRevision, config):
+            try c.encode("update_subscription", forKey: .kind)
+            try c.encode(commandId, forKey: .commandId)
+            try c.encode(providerId, forKey: .providerId)
+            try c.encode(subscriptionId, forKey: .subscriptionId)
+            try c.encode(expectedRevision, forKey: .expectedRevision)
+            try c.encode(config, forKey: .config)
+        case let .toggleEnabled(commandId, subscriptionId, enabled, clearCredentialPause):
+            try c.encode("toggle_enabled", forKey: .kind)
+            try c.encode(commandId, forKey: .commandId)
+            try c.encode(subscriptionId, forKey: .subscriptionId)
+            try c.encode(enabled, forKey: .enabled)
+            try c.encode(clearCredentialPause, forKey: .clearCredentialPause)
+        case let .runNow(requestId, subscriptionId, expectedRevision, deferExecution):
+            try c.encode("run_now", forKey: .kind)
+            try c.encode(requestId, forKey: .requestId)
+            try c.encode(subscriptionId, forKey: .subscriptionId)
+            try c.encode(expectedRevision, forKey: .expectedRevision)
+            try c.encode(deferExecution, forKey: .deferExecution)
+        case let .withdrawPendingRunNow(subscriptionId, requestId, expectedRevision):
+            try c.encode("withdraw_pending_run_now", forKey: .kind)
+            try c.encode(subscriptionId, forKey: .subscriptionId)
+            try c.encode(requestId, forKey: .requestId)
+            try c.encode(expectedRevision, forKey: .expectedRevision)
+        case let .connectionInterrupted(reason):
+            try c.encode("connection_interrupted", forKey: .kind)
+            try c.encode(reason, forKey: .reason)
+        case .reconcileRunNow:
+            try c.encode("reconcile_run_now", forKey: .kind)
+        case let .syncLiveProgress(subscriptionId, progress):
+            try c.encode("sync_live_progress", forKey: .kind)
+            try c.encode(subscriptionId, forKey: .subscriptionId)
+            try c.encode(progress, forKey: .progress)
+        case let .requestPaidSyncPreview(providerId, accountId, route):
+            try c.encode("request_paid_sync_preview", forKey: .kind)
+            try c.encode(providerId, forKey: .providerId)
+            try c.encode(accountId, forKey: .accountId)
+            try c.encode(route, forKey: .route)
+        case let .confirmApplyPaidSync(commandId, previewId, accountId, pauseMissing):
+            try c.encode("confirm_apply_paid_sync", forKey: .kind)
+            try c.encode(commandId, forKey: .commandId)
+            try c.encode(previewId, forKey: .previewId)
+            try c.encode(accountId, forKey: .accountId)
+            try c.encode(pauseMissing, forKey: .pauseMissing)
+        case .cancelPaidSyncPreview:
+            try c.encode("cancel_paid_sync_preview", forKey: .kind)
+        case let .loadSubscriptionRuns(subscriptionId):
+            try c.encode("load_subscription_runs", forKey: .kind)
+            try c.encode(subscriptionId, forKey: .subscriptionId)
+        case .close:
+            try c.encode("close", forKey: .kind)
+        }
+    }
+}
+
+// MARK: Activity / Jobs / JobTargets / ViewThisBatch (`trove_ui::management_ops::activity`)
+
+enum ObservationLifecycleStatus: String, Sendable, Codable, Equatable, Hashable {
+    case live
+    case completed
+    case inactiveUnobserved = "inactive_unobserved"
+}
+
+struct JobObservationKey: Sendable, Codable, Equatable, Hashable {
+    let nodeId: String
+    let workspaceId: String
+    let namespace: String
+    let runCommandId: String
+
+    enum CodingKeys: String, CodingKey {
+        case nodeId = "node_id"
+        case workspaceId = "workspace_id"
+        case namespace
+        case runCommandId = "run_command_id"
+    }
+}
+
+enum WaitingReason: String, Sendable, Codable, Equatable, Hashable {
+    case none
+    case queued
+    case paused
+    case backoff
+    case stalled
+    case reused
+    case disconnected
+    case estimating
+
+    var displayLabel: String? {
+        switch self {
+        case .none: return nil
+        case .queued: return "Queued"
+        case .paused: return "Paused"
+        case .backoff: return "Backoff"
+        case .stalled: return "Stalled"
+        case .reused: return "Reused"
+        case .disconnected: return "Disconnected"
+        case .estimating: return "Estimating…"
+        }
+    }
+}
+
+enum TotalKind: String, Sendable, Codable, Equatable, Hashable {
+    case unknown
+    case exact
+    case estimated
+}
+
+enum ObservedJobState: String, Sendable, Codable, Equatable, Hashable {
+    case unobserved
+    case pending
+    case running
+    case draining
+    case paused
+    case succeeded
+    case cancelled
+    case failed
+
+    var isTerminal: Bool {
+        switch self {
+        case .succeeded, .cancelled, .failed: return true
+        default: return false
+        }
+    }
+
+    var isActive: Bool {
+        switch self {
+        case .pending, .running, .draining: return true
+        default: return false
+        }
+    }
+
+    var displayLabel: String {
+        rawValue.capitalized
+    }
+}
+
+struct StageMeterView: Sendable, Codable, Equatable {
+    let phase: String
+    let unit: String
+    let stageInstance: UInt64
+    let completed: UInt64
+    let total: UInt64?
+    let totalKind: TotalKind
+    let percent: Double?
+    let ratePerSec: Double?
+    let etaSeconds: UInt64?
+    let etaBasis: String
+    let waitingReason: WaitingReason
+    let bytesRetried: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case phase, unit
+        case stageInstance = "stage_instance"
+        case completed, total
+        case totalKind = "total_kind"
+        case percent
+        case ratePerSec = "rate_per_sec"
+        case etaSeconds = "eta_seconds"
+        case etaBasis = "eta_basis"
+        case waitingReason = "waiting_reason"
+        case bytesRetried = "bytes_retried"
+    }
+
+    init(
+        phase: String,
+        unit: String = "bytes",
+        stageInstance: UInt64 = 1,
+        completed: UInt64 = 0,
+        total: UInt64? = nil,
+        totalKind: TotalKind = .unknown,
+        percent: Double? = nil,
+        ratePerSec: Double? = nil,
+        etaSeconds: UInt64? = nil,
+        etaBasis: String = "",
+        waitingReason: WaitingReason = .none,
+        bytesRetried: UInt64 = 0
+    ) {
+        self.phase = phase
+        self.unit = unit
+        self.stageInstance = stageInstance
+        self.completed = completed
+        self.total = total
+        self.totalKind = totalKind
+        self.percent = percent
+        self.ratePerSec = ratePerSec
+        self.etaSeconds = etaSeconds
+        self.etaBasis = etaBasis
+        self.waitingReason = waitingReason
+        self.bytesRetried = bytesRetried
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        phase = try c.decode(String.self, forKey: .phase)
+        unit = try c.decode(String.self, forKey: .unit)
+        stageInstance = try c.decodeIfPresent(UInt64.self, forKey: .stageInstance) ?? 0
+        completed = try c.decodeIfPresent(UInt64.self, forKey: .completed) ?? 0
+        total = try c.decodeIfPresent(UInt64.self, forKey: .total)
+        totalKind = try c.decodeIfPresent(TotalKind.self, forKey: .totalKind) ?? .unknown
+        percent = try c.decodeIfPresent(Double.self, forKey: .percent)
+        ratePerSec = try c.decodeIfPresent(Double.self, forKey: .ratePerSec)
+        etaSeconds = try c.decodeIfPresent(UInt64.self, forKey: .etaSeconds)
+        etaBasis = try c.decodeIfPresent(String.self, forKey: .etaBasis) ?? ""
+        waitingReason = try c.decodeIfPresent(WaitingReason.self, forKey: .waitingReason) ?? .none
+        bytesRetried = try c.decodeIfPresent(UInt64.self, forKey: .bytesRetried) ?? 0
+    }
+}
+
+struct ObservationWatermark: Sendable, Codable, Equatable, Hashable {
+    let attempt: UInt32
+    let generation: UInt64
+    let sequence: UInt64
+    let stageInstance: UInt64
+    let observationId: String
+
+    enum CodingKeys: String, CodingKey {
+        case attempt, generation, sequence
+        case stageInstance = "stage_instance"
+        case observationId = "observation_id"
+    }
+
+    init(
+        attempt: UInt32 = 0,
+        generation: UInt64 = 0,
+        sequence: UInt64 = 0,
+        stageInstance: UInt64 = 0,
+        observationId: String = ""
+    ) {
+        self.attempt = attempt
+        self.generation = generation
+        self.sequence = sequence
+        self.stageInstance = stageInstance
+        self.observationId = observationId
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        attempt = try c.decodeIfPresent(UInt32.self, forKey: .attempt) ?? 0
+        generation = try c.decodeIfPresent(UInt64.self, forKey: .generation) ?? 0
+        sequence = try c.decodeIfPresent(UInt64.self, forKey: .sequence) ?? 0
+        stageInstance = try c.decodeIfPresent(UInt64.self, forKey: .stageInstance) ?? 0
+        observationId = try c.decodeIfPresent(String.self, forKey: .observationId) ?? ""
+    }
+}
+
+struct JobTargetRowState: Sendable, Codable, Equatable {
+    let targetKey: String
+    let name: String
+    let mediaKind: String
+    let directory: Bool
+    let watermark: ObservationWatermark
+    let phase: String
+    let unit: String
+    let completed: UInt64
+    let total: UInt64?
+    let totalKind: TotalKind
+    let percent: Double?
+    let ratePerSec: Double?
+    let etaSeconds: UInt64?
+    let etaBasis: String
+    let waitingReason: WaitingReason
+    let bytesRetried: UInt64
+    let sealed: Bool
+    let projected: Bool
+    let excluded: Bool
+    let observationStale: Bool
+    let failureLabel: String?
+    let stageMeters: [StageMeterView]
+
+    enum CodingKeys: String, CodingKey {
+        case targetKey = "target_key"
+        case name
+        case mediaKind = "media_kind"
+        case directory, watermark, phase, unit, completed, total
+        case totalKind = "total_kind"
+        case percent
+        case ratePerSec = "rate_per_sec"
+        case etaSeconds = "eta_seconds"
+        case etaBasis = "eta_basis"
+        case waitingReason = "waiting_reason"
+        case bytesRetried = "bytes_retried"
+        case sealed, projected, excluded
+        case observationStale = "observation_stale"
+        case failureLabel = "failure_label"
+        case stageMeters = "stage_meters"
+    }
+
+    init(
+        targetKey: String,
+        name: String,
+        mediaKind: String = "video",
+        directory: Bool = false,
+        watermark: ObservationWatermark = .init(),
+        phase: String = "download",
+        unit: String = "bytes",
+        completed: UInt64 = 0,
+        total: UInt64? = nil,
+        totalKind: TotalKind = .exact,
+        percent: Double? = nil,
+        ratePerSec: Double? = nil,
+        etaSeconds: UInt64? = nil,
+        etaBasis: String = "",
+        waitingReason: WaitingReason = .none,
+        bytesRetried: UInt64 = 0,
+        sealed: Bool = false,
+        projected: Bool = false,
+        excluded: Bool = false,
+        observationStale: Bool = false,
+        failureLabel: String? = nil,
+        stageMeters: [StageMeterView] = []
+    ) {
+        self.targetKey = targetKey
+        self.name = name
+        self.mediaKind = mediaKind
+        self.directory = directory
+        self.watermark = watermark
+        self.phase = phase
+        self.unit = unit
+        self.completed = completed
+        self.total = total
+        self.totalKind = totalKind
+        self.percent = percent
+        self.ratePerSec = ratePerSec
+        self.etaSeconds = etaSeconds
+        self.etaBasis = etaBasis
+        self.waitingReason = waitingReason
+        self.bytesRetried = bytesRetried
+        self.sealed = sealed
+        self.projected = projected
+        self.excluded = excluded
+        self.observationStale = observationStale
+        self.failureLabel = failureLabel
+        self.stageMeters = stageMeters
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        targetKey = try c.decode(String.self, forKey: .targetKey)
+        name = try c.decode(String.self, forKey: .name)
+        mediaKind = try c.decodeIfPresent(String.self, forKey: .mediaKind) ?? ""
+        directory = try c.decodeIfPresent(Bool.self, forKey: .directory) ?? false
+        watermark = try c.decodeIfPresent(ObservationWatermark.self, forKey: .watermark) ?? .init()
+        phase = try c.decodeIfPresent(String.self, forKey: .phase) ?? ""
+        unit = try c.decodeIfPresent(String.self, forKey: .unit) ?? ""
+        completed = try c.decodeIfPresent(UInt64.self, forKey: .completed) ?? 0
+        total = try c.decodeIfPresent(UInt64.self, forKey: .total)
+        totalKind = try c.decodeIfPresent(TotalKind.self, forKey: .totalKind) ?? .unknown
+        percent = try c.decodeIfPresent(Double.self, forKey: .percent)
+        ratePerSec = try c.decodeIfPresent(Double.self, forKey: .ratePerSec)
+        etaSeconds = try c.decodeIfPresent(UInt64.self, forKey: .etaSeconds)
+        etaBasis = try c.decodeIfPresent(String.self, forKey: .etaBasis) ?? ""
+        waitingReason = try c.decodeIfPresent(WaitingReason.self, forKey: .waitingReason) ?? .none
+        bytesRetried = try c.decodeIfPresent(UInt64.self, forKey: .bytesRetried) ?? 0
+        sealed = try c.decodeIfPresent(Bool.self, forKey: .sealed) ?? false
+        projected = try c.decodeIfPresent(Bool.self, forKey: .projected) ?? false
+        excluded = try c.decodeIfPresent(Bool.self, forKey: .excluded) ?? false
+        observationStale = try c.decodeIfPresent(Bool.self, forKey: .observationStale) ?? false
+        failureLabel = try c.decodeIfPresent(String.self, forKey: .failureLabel)
+        stageMeters = try c.decodeIfPresent([StageMeterView].self, forKey: .stageMeters) ?? []
+    }
+}
+
+struct JobProgressView: Sendable, Codable, Equatable {
+    let watermark: ObservationWatermark
+    let observationStatus: ObservationLifecycleStatus
+    let state: ObservedJobState
+    let phase: String
+    let completed: UInt64
+    let total: UInt64?
+    let totalKind: TotalKind
+    let exactPercent: Double?
+    let displayPercent: UInt32?
+    let bytesRetried: UInt64
+    let ratePerSec: Double?
+    let etaSeconds: UInt64?
+    let etaBasis: String
+    let waitingReason: WaitingReason
+    let observationStale: Bool
+    let targetsKnown: UInt64
+    let targetsDone: UInt64
+    let targetsFinal: Bool
+    let lastSampleAtMs: UInt64
+    let stageMeters: [StageMeterView]
+
+    enum CodingKeys: String, CodingKey {
+        case watermark
+        case observationStatus = "observation_status"
+        case state, phase, completed, total
+        case totalKind = "total_kind"
+        case exactPercent = "exact_percent"
+        case displayPercent = "display_percent"
+        case bytesRetried = "bytes_retried"
+        case ratePerSec = "rate_per_sec"
+        case etaSeconds = "eta_seconds"
+        case etaBasis = "eta_basis"
+        case waitingReason = "waiting_reason"
+        case observationStale = "observation_stale"
+        case targetsKnown = "targets_known"
+        case targetsDone = "targets_done"
+        case targetsFinal = "targets_final"
+        case lastSampleAtMs = "last_sample_at_ms"
+        case stageMeters = "stage_meters"
+    }
+
+    init(
+        watermark: ObservationWatermark = .init(),
+        observationStatus: ObservationLifecycleStatus = .live,
+        state: ObservedJobState = .unobserved,
+        phase: String = "",
+        completed: UInt64 = 0,
+        total: UInt64? = nil,
+        totalKind: TotalKind = .unknown,
+        exactPercent: Double? = nil,
+        displayPercent: UInt32? = nil,
+        bytesRetried: UInt64 = 0,
+        ratePerSec: Double? = nil,
+        etaSeconds: UInt64? = nil,
+        etaBasis: String = "",
+        waitingReason: WaitingReason = .none,
+        observationStale: Bool = false,
+        targetsKnown: UInt64 = 0,
+        targetsDone: UInt64 = 0,
+        targetsFinal: Bool = false,
+        lastSampleAtMs: UInt64 = 0,
+        stageMeters: [StageMeterView] = []
+    ) {
+        self.watermark = watermark
+        self.observationStatus = observationStatus
+        self.state = state
+        self.phase = phase
+        self.completed = completed
+        self.total = total
+        self.totalKind = totalKind
+        self.exactPercent = exactPercent
+        self.displayPercent = displayPercent
+        self.bytesRetried = bytesRetried
+        self.ratePerSec = ratePerSec
+        self.etaSeconds = etaSeconds
+        self.etaBasis = etaBasis
+        self.waitingReason = waitingReason
+        self.observationStale = observationStale
+        self.targetsKnown = targetsKnown
+        self.targetsDone = targetsDone
+        self.targetsFinal = targetsFinal
+        self.lastSampleAtMs = lastSampleAtMs
+        self.stageMeters = stageMeters
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        watermark = try c.decodeIfPresent(ObservationWatermark.self, forKey: .watermark) ?? .init()
+        observationStatus = try c.decodeIfPresent(ObservationLifecycleStatus.self, forKey: .observationStatus) ?? .live
+        state = try c.decodeIfPresent(ObservedJobState.self, forKey: .state) ?? .unobserved
+        phase = try c.decodeIfPresent(String.self, forKey: .phase) ?? ""
+        completed = try c.decodeIfPresent(UInt64.self, forKey: .completed) ?? 0
+        total = try c.decodeIfPresent(UInt64.self, forKey: .total)
+        totalKind = try c.decodeIfPresent(TotalKind.self, forKey: .totalKind) ?? .unknown
+        exactPercent = try c.decodeIfPresent(Double.self, forKey: .exactPercent)
+        displayPercent = try c.decodeIfPresent(UInt32.self, forKey: .displayPercent)
+        bytesRetried = try c.decodeIfPresent(UInt64.self, forKey: .bytesRetried) ?? 0
+        ratePerSec = try c.decodeIfPresent(Double.self, forKey: .ratePerSec)
+        etaSeconds = try c.decodeIfPresent(UInt64.self, forKey: .etaSeconds)
+        etaBasis = try c.decodeIfPresent(String.self, forKey: .etaBasis) ?? ""
+        waitingReason = try c.decodeIfPresent(WaitingReason.self, forKey: .waitingReason) ?? .none
+        observationStale = try c.decodeIfPresent(Bool.self, forKey: .observationStale) ?? false
+        targetsKnown = try c.decodeIfPresent(UInt64.self, forKey: .targetsKnown) ?? 0
+        targetsDone = try c.decodeIfPresent(UInt64.self, forKey: .targetsDone) ?? 0
+        targetsFinal = try c.decodeIfPresent(Bool.self, forKey: .targetsFinal) ?? false
+        lastSampleAtMs = try c.decodeIfPresent(UInt64.self, forKey: .lastSampleAtMs) ?? 0
+        stageMeters = try c.decodeIfPresent([StageMeterView].self, forKey: .stageMeters) ?? []
+    }
+}
+
+struct JobRowState: Sendable, Codable, Equatable {
+    let runCommandId: String
+    let namespace: String
+    let workspaceId: String
+    let nodeId: String
+    let name: String
+    let providerId: String
+    let durableRevision: UInt64?
+    let progress: JobProgressView
+    let expanded: Bool
+    let targets: [String: JobTargetRowState]
+    let nextTargetCursor: String?
+    let hasMoreTargets: Bool
+    let supportsPause: Bool
+    let supportsResume: Bool
+    let supportsCancel: Bool
+    let supportsRetry: Bool
+    let errorId: String?
+
+    enum CodingKeys: String, CodingKey {
+        case runCommandId = "run_command_id"
+        case namespace
+        case workspaceId = "workspace_id"
+        case nodeId = "node_id"
+        case name
+        case providerId = "provider_id"
+        case durableRevision = "durable_revision"
+        case progress, expanded, targets
+        case nextTargetCursor = "next_target_cursor"
+        case hasMoreTargets = "has_more_targets"
+        case supportsPause = "supports_pause"
+        case supportsResume = "supports_resume"
+        case supportsCancel = "supports_cancel"
+        case supportsRetry = "supports_retry"
+        case errorId = "error_id"
+    }
+
+    init(
+        runCommandId: String,
+        namespace: String = "default",
+        workspaceId: String = "default",
+        nodeId: String = "local",
+        name: String,
+        providerId: String = "provider.test",
+        durableRevision: UInt64? = nil,
+        progress: JobProgressView = .init(),
+        expanded: Bool = false,
+        targets: [String: JobTargetRowState] = [:],
+        nextTargetCursor: String? = nil,
+        hasMoreTargets: Bool = false,
+        supportsPause: Bool = false,
+        supportsResume: Bool = false,
+        supportsCancel: Bool = true,
+        supportsRetry: Bool = false,
+        errorId: String? = nil
+    ) {
+        self.runCommandId = runCommandId
+        self.namespace = namespace
+        self.workspaceId = workspaceId
+        self.nodeId = nodeId
+        self.name = name
+        self.providerId = providerId
+        self.durableRevision = durableRevision
+        self.progress = progress
+        self.expanded = expanded
+        self.targets = targets
+        self.nextTargetCursor = nextTargetCursor
+        self.hasMoreTargets = hasMoreTargets
+        self.supportsPause = supportsPause
+        self.supportsResume = supportsResume
+        self.supportsCancel = supportsCancel
+        self.supportsRetry = supportsRetry
+        self.errorId = errorId
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        runCommandId = try c.decode(String.self, forKey: .runCommandId)
+        namespace = try c.decode(String.self, forKey: .namespace)
+        workspaceId = try c.decode(String.self, forKey: .workspaceId)
+        nodeId = try c.decode(String.self, forKey: .nodeId)
+        name = try c.decode(String.self, forKey: .name)
+        providerId = try c.decode(String.self, forKey: .providerId)
+        durableRevision = try c.decodeIfPresent(UInt64.self, forKey: .durableRevision)
+        progress = try c.decodeIfPresent(JobProgressView.self, forKey: .progress) ?? .init()
+        expanded = try c.decodeIfPresent(Bool.self, forKey: .expanded) ?? false
+        targets = try c.decodeIfPresent([String: JobTargetRowState].self, forKey: .targets) ?? [:]
+        nextTargetCursor = try c.decodeIfPresent(String.self, forKey: .nextTargetCursor)
+        hasMoreTargets = try c.decodeIfPresent(Bool.self, forKey: .hasMoreTargets) ?? false
+        supportsPause = try c.decodeIfPresent(Bool.self, forKey: .supportsPause) ?? false
+        supportsResume = try c.decodeIfPresent(Bool.self, forKey: .supportsResume) ?? false
+        supportsCancel = try c.decodeIfPresent(Bool.self, forKey: .supportsCancel) ?? false
+        supportsRetry = try c.decodeIfPresent(Bool.self, forKey: .supportsRetry) ?? false
+        errorId = try c.decodeIfPresent(String.self, forKey: .errorId)
+    }
+
+    var observationKey: JobObservationKey {
+        JobObservationKey(nodeId: nodeId, workspaceId: workspaceId, namespace: namespace, runCommandId: runCommandId)
+    }
+
+    var orderedTargets: [JobTargetRowState] {
+        targets.keys.sorted().compactMap { targets[$0] }
+    }
+}
+
+enum BatchResultOutcome: String, Sendable, Codable, Equatable, Hashable {
+    case added
+    case updated
+    case unchanged
+    case skipped
+    case failed
+    case directory
+    case quarantined
+}
+
+struct BatchResultEntry: Sendable, Codable, Equatable, Hashable {
+    let targetKey: String
+    let outcome: BatchResultOutcome
+    let projected: Bool
+    let quarantined: Bool
+    let directory: Bool
+    let fileId: String?
+    let workId: String?
+    let workIds: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case targetKey = "target_key"
+        case outcome, projected, quarantined, directory
+        case fileId = "file_id"
+        case workId = "work_id"
+        case workIds = "work_ids"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        targetKey = try c.decode(String.self, forKey: .targetKey)
+        outcome = try c.decode(BatchResultOutcome.self, forKey: .outcome)
+        projected = try c.decodeIfPresent(Bool.self, forKey: .projected) ?? false
+        quarantined = try c.decodeIfPresent(Bool.self, forKey: .quarantined) ?? false
+        directory = try c.decodeIfPresent(Bool.self, forKey: .directory) ?? false
+        fileId = try c.decodeIfPresent(String.self, forKey: .fileId)
+        workId = try c.decodeIfPresent(String.self, forKey: .workId)
+        workIds = try c.decodeIfPresent([String].self, forKey: .workIds) ?? []
+    }
+}
+
+struct BatchResultsSummary: Sendable, Codable, Equatable, Hashable {
+    let processedCount: UInt64
+    let addedProjectedFiles: UInt64
+    let updatedProjectedFiles: UInt64
+    let importedFileCount: UInt64
+    let importedWorkCount: UInt64
+    let unchangedCount: UInt64
+    let confirmedSkipCount: UInt64
+    let skippedCount: UInt64
+    let failedCount: UInt64
+    let quarantinedCount: UInt64
+    let directoryCount: UInt64
+    let missingMappingCount: UInt64
+    let totalTargets: UInt64
+    let resultsExpired: Bool
+    let importedFileIds: [String]
+    let importedWorkIds: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case processedCount = "processed_count"
+        case addedProjectedFiles = "added_projected_files"
+        case updatedProjectedFiles = "updated_projected_files"
+        case importedFileCount = "imported_file_count"
+        case importedWorkCount = "imported_work_count"
+        case unchangedCount = "unchanged_count"
+        case confirmedSkipCount = "confirmed_skip_count"
+        case skippedCount = "skipped_count"
+        case failedCount = "failed_count"
+        case quarantinedCount = "quarantined_count"
+        case directoryCount = "directory_count"
+        case missingMappingCount = "missing_mapping_count"
+        case totalTargets = "total_targets"
+        case resultsExpired = "results_expired"
+        case importedFileIds = "imported_file_ids"
+        case importedWorkIds = "imported_work_ids"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        processedCount = try c.decodeIfPresent(UInt64.self, forKey: .processedCount) ?? 0
+        addedProjectedFiles = try c.decodeIfPresent(UInt64.self, forKey: .addedProjectedFiles) ?? 0
+        updatedProjectedFiles = try c.decodeIfPresent(UInt64.self, forKey: .updatedProjectedFiles) ?? 0
+        importedFileCount = try c.decodeIfPresent(UInt64.self, forKey: .importedFileCount) ?? 0
+        importedWorkCount = try c.decodeIfPresent(UInt64.self, forKey: .importedWorkCount) ?? 0
+        unchangedCount = try c.decodeIfPresent(UInt64.self, forKey: .unchangedCount) ?? 0
+        confirmedSkipCount = try c.decodeIfPresent(UInt64.self, forKey: .confirmedSkipCount) ?? 0
+        skippedCount = try c.decodeIfPresent(UInt64.self, forKey: .skippedCount) ?? 0
+        failedCount = try c.decodeIfPresent(UInt64.self, forKey: .failedCount) ?? 0
+        quarantinedCount = try c.decodeIfPresent(UInt64.self, forKey: .quarantinedCount) ?? 0
+        directoryCount = try c.decodeIfPresent(UInt64.self, forKey: .directoryCount) ?? 0
+        missingMappingCount = try c.decodeIfPresent(UInt64.self, forKey: .missingMappingCount) ?? 0
+        totalTargets = try c.decodeIfPresent(UInt64.self, forKey: .totalTargets) ?? 0
+        resultsExpired = try c.decodeIfPresent(Bool.self, forKey: .resultsExpired) ?? false
+        importedFileIds = try c.decodeIfPresent([String].self, forKey: .importedFileIds) ?? []
+        importedWorkIds = try c.decodeIfPresent([String].self, forKey: .importedWorkIds) ?? []
+    }
+}
+
+enum ResultsCoverage: String, Sendable, Codable, Equatable, Hashable {
+    case live
+    case complete
+    case partial
+    case expired
+    case evicted
+    case unavailable
+}
+
+enum BatchViewStatus: String, Sendable, Codable, Equatable, Hashable {
+    case loading
+    case ready
+    case empty
+    case resultsExpired = "results_expired"
+    case missingMapping = "missing_mapping"
+    case unowned
+    case syncLag = "sync_lag"
+}
+
+struct ViewThisBatchState: Sendable, Codable, Equatable, Hashable {
+    let runCommandId: String
+    let coverage: ResultsCoverage
+    let status: BatchViewStatus
+    let processedCount: UInt64
+    let addedProjectedFiles: UInt64
+    let updatedProjectedFiles: UInt64
+    let unchangedCount: UInt64
+    let confirmedSkipCount: UInt64
+    let skippedCount: UInt64
+    let failedCount: UInt64
+    let quarantinedCount: UInt64
+    let directoryCount: UInt64
+    let totalTargets: UInt64
+    let importedFileTotal: UInt64
+    let importedWorkTotal: UInt64
+    let hasAuthoritativeSummary: Bool
+    let importedFileIds: [String]
+    let importedWorkIds: [String]
+    let missingMappingTargets: [String]
+    let unownedFileIds: [String]
+    let syncLagFileIds: [String]
+    let nextCursor: String?
+    let hasMore: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case runCommandId = "run_command_id"
+        case coverage, status
+        case processedCount = "processed_count"
+        case addedProjectedFiles = "added_projected_files"
+        case updatedProjectedFiles = "updated_projected_files"
+        case unchangedCount = "unchanged_count"
+        case confirmedSkipCount = "confirmed_skip_count"
+        case skippedCount = "skipped_count"
+        case failedCount = "failed_count"
+        case quarantinedCount = "quarantined_count"
+        case directoryCount = "directory_count"
+        case totalTargets = "total_targets"
+        case importedFileTotal = "imported_file_total"
+        case importedWorkTotal = "imported_work_total"
+        case hasAuthoritativeSummary = "has_authoritative_summary"
+        case importedFileIds = "imported_file_ids"
+        case importedWorkIds = "imported_work_ids"
+        case missingMappingTargets = "missing_mapping_targets"
+        case unownedFileIds = "unowned_file_ids"
+        case syncLagFileIds = "sync_lag_file_ids"
+        case nextCursor = "next_cursor"
+        case hasMore = "has_more"
+    }
+
+    init(
+        runCommandId: String,
+        coverage: ResultsCoverage = .complete,
+        status: BatchViewStatus = .ready,
+        processedCount: UInt64 = 0,
+        addedProjectedFiles: UInt64 = 0,
+        updatedProjectedFiles: UInt64 = 0,
+        unchangedCount: UInt64 = 0,
+        confirmedSkipCount: UInt64 = 0,
+        skippedCount: UInt64 = 0,
+        failedCount: UInt64 = 0,
+        quarantinedCount: UInt64 = 0,
+        directoryCount: UInt64 = 0,
+        totalTargets: UInt64 = 0,
+        importedFileTotal: UInt64 = 0,
+        importedWorkTotal: UInt64 = 0,
+        hasAuthoritativeSummary: Bool = true,
+        importedFileIds: [String] = [],
+        importedWorkIds: [String] = [],
+        missingMappingTargets: [String] = [],
+        unownedFileIds: [String] = [],
+        syncLagFileIds: [String] = [],
+        nextCursor: String? = nil,
+        hasMore: Bool = false
+    ) {
+        self.runCommandId = runCommandId
+        self.coverage = coverage
+        self.status = status
+        self.processedCount = processedCount
+        self.addedProjectedFiles = addedProjectedFiles
+        self.updatedProjectedFiles = updatedProjectedFiles
+        self.unchangedCount = unchangedCount
+        self.confirmedSkipCount = confirmedSkipCount
+        self.skippedCount = skippedCount
+        self.failedCount = failedCount
+        self.quarantinedCount = quarantinedCount
+        self.directoryCount = directoryCount
+        self.totalTargets = totalTargets
+        self.importedFileTotal = importedFileTotal
+        self.importedWorkTotal = importedWorkTotal
+        self.hasAuthoritativeSummary = hasAuthoritativeSummary
+        self.importedFileIds = importedFileIds
+        self.importedWorkIds = importedWorkIds
+        self.missingMappingTargets = missingMappingTargets
+        self.unownedFileIds = unownedFileIds
+        self.syncLagFileIds = syncLagFileIds
+        self.nextCursor = nextCursor
+        self.hasMore = hasMore
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        runCommandId = try c.decode(String.self, forKey: .runCommandId)
+        coverage = try c.decodeIfPresent(ResultsCoverage.self, forKey: .coverage) ?? .live
+        status = try c.decodeIfPresent(BatchViewStatus.self, forKey: .status) ?? .loading
+        processedCount = try c.decodeIfPresent(UInt64.self, forKey: .processedCount) ?? 0
+        addedProjectedFiles = try c.decodeIfPresent(UInt64.self, forKey: .addedProjectedFiles) ?? 0
+        updatedProjectedFiles = try c.decodeIfPresent(UInt64.self, forKey: .updatedProjectedFiles) ?? 0
+        unchangedCount = try c.decodeIfPresent(UInt64.self, forKey: .unchangedCount) ?? 0
+        confirmedSkipCount = try c.decodeIfPresent(UInt64.self, forKey: .confirmedSkipCount) ?? 0
+        skippedCount = try c.decodeIfPresent(UInt64.self, forKey: .skippedCount) ?? 0
+        failedCount = try c.decodeIfPresent(UInt64.self, forKey: .failedCount) ?? 0
+        quarantinedCount = try c.decodeIfPresent(UInt64.self, forKey: .quarantinedCount) ?? 0
+        directoryCount = try c.decodeIfPresent(UInt64.self, forKey: .directoryCount) ?? 0
+        totalTargets = try c.decodeIfPresent(UInt64.self, forKey: .totalTargets) ?? 0
+        importedFileTotal = try c.decodeIfPresent(UInt64.self, forKey: .importedFileTotal) ?? 0
+        importedWorkTotal = try c.decodeIfPresent(UInt64.self, forKey: .importedWorkTotal) ?? 0
+        hasAuthoritativeSummary = try c.decodeIfPresent(Bool.self, forKey: .hasAuthoritativeSummary) ?? false
+        importedFileIds = try c.decodeIfPresent([String].self, forKey: .importedFileIds) ?? []
+        importedWorkIds = try c.decodeIfPresent([String].self, forKey: .importedWorkIds) ?? []
+        missingMappingTargets = try c.decodeIfPresent([String].self, forKey: .missingMappingTargets) ?? []
+        unownedFileIds = try c.decodeIfPresent([String].self, forKey: .unownedFileIds) ?? []
+        syncLagFileIds = try c.decodeIfPresent([String].self, forKey: .syncLagFileIds) ?? []
+        nextCursor = try c.decodeIfPresent(String.self, forKey: .nextCursor)
+        hasMore = try c.decodeIfPresent(Bool.self, forKey: .hasMore) ?? false
+    }
+
+    var distinctFileCount: UInt64 {
+        hasAuthoritativeSummary ? max(importedFileTotal, UInt64(importedFileIds.count)) : UInt64(importedFileIds.count)
+    }
+
+    var distinctWorkCount: UInt64 {
+        hasAuthoritativeSummary ? max(importedWorkTotal, UInt64(importedWorkIds.count)) : UInt64(importedWorkIds.count)
+    }
+}
+
 struct ActivitySnapshot: Sendable, Codable, Equatable {
     let nodeId: String
     let workspaceId: String
-    let jobs: [JSONValue]
+    let jobs: [JobRowState]
     let nextCursor: String?
     let hasMore: Bool
     let badge: JobsBadge
     let activeObservationCounts: [String: Int]
-    let viewThisBatch: JSONValue?
+    let viewThisBatch: ViewThisBatchState?
     let loading: Bool
     let lastError: UiError?
     let closed: Bool
@@ -4208,19 +7619,134 @@ struct ActivitySnapshot: Sendable, Codable, Equatable {
         case closed
     }
 
+    init(
+        nodeId: String = "local",
+        workspaceId: String = "default",
+        jobs: [JobRowState] = [],
+        nextCursor: String? = nil,
+        hasMore: Bool = false,
+        badge: JobsBadge = .init(),
+        activeObservationCounts: [String: Int] = [:],
+        viewThisBatch: ViewThisBatchState? = nil,
+        loading: Bool = false,
+        lastError: UiError? = nil,
+        closed: Bool = false
+    ) {
+        self.nodeId = nodeId
+        self.workspaceId = workspaceId
+        self.jobs = jobs
+        self.nextCursor = nextCursor
+        self.hasMore = hasMore
+        self.badge = badge
+        self.activeObservationCounts = activeObservationCounts
+        self.viewThisBatch = viewThisBatch
+        self.loading = loading
+        self.lastError = lastError
+        self.closed = closed
+    }
+
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
         nodeId = try c.decode(String.self, forKey: .nodeId)
         workspaceId = try c.decode(String.self, forKey: .workspaceId)
-        jobs = try c.decodeIfPresent([JSONValue].self, forKey: .jobs) ?? []
+        jobs = try c.decodeIfPresent([JobRowState].self, forKey: .jobs) ?? []
         nextCursor = try c.decodeIfPresent(String.self, forKey: .nextCursor)
         hasMore = try c.decodeIfPresent(Bool.self, forKey: .hasMore) ?? false
         badge = try c.decodeIfPresent(JobsBadge.self, forKey: .badge) ?? .init()
         activeObservationCounts = try c.decodeIfPresent([String: Int].self, forKey: .activeObservationCounts) ?? [:]
-        viewThisBatch = try c.decodeIfPresent(JSONValue.self, forKey: .viewThisBatch)
+        viewThisBatch = try c.decodeIfPresent(ViewThisBatchState.self, forKey: .viewThisBatch)
         loading = try c.decodeIfPresent(Bool.self, forKey: .loading) ?? false
         lastError = try c.decodeIfPresent(UiError.self, forKey: .lastError)
         closed = try c.decodeIfPresent(Bool.self, forKey: .closed) ?? false
+    }
+}
+
+enum ActivityIntent: Sendable, Encodable, Equatable {
+    case loadJobs(statusFilter: String?, providerFilter: String?, reset: Bool)
+    case acquireObservation(key: JobObservationKey, observerId: String)
+    case releaseObservation(key: JobObservationKey, observerId: String)
+    case receiveProgressFrame(key: JobObservationKey, progress: JobProgressView, activeTargets: [JobTargetRowState])
+    case streamDisconnected(key: JobObservationKey)
+    case streamCompleted(key: JobObservationKey, status: ObservationLifecycleStatus)
+    case tickStaleness
+    case setJobExpanded(runCommandId: String, expanded: Bool)
+    case loadMoreTargets(runCommandId: String)
+    case pauseJob(runCommandId: String)
+    case resumeJob(runCommandId: String)
+    case cancelJob(runCommandId: String)
+    case openViewThisBatch(runCommandId: String)
+    case loadNextBatchResultsPage
+    case recheckBatchLocalVisibility
+    case closeViewThisBatch
+    case close
+
+    enum CodingKeys: String, CodingKey {
+        case kind, reset, key, progress, status, expanded
+        case statusFilter = "status_filter"
+        case providerFilter = "provider_filter"
+        case observerId = "observer_id"
+        case activeTargets = "active_targets"
+        case runCommandId = "run_command_id"
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case let .loadJobs(statusFilter, providerFilter, reset):
+            try c.encode("load_jobs", forKey: .kind)
+            try c.encode(statusFilter, forKey: .statusFilter)
+            try c.encode(providerFilter, forKey: .providerFilter)
+            try c.encode(reset, forKey: .reset)
+        case let .acquireObservation(key, observerId):
+            try c.encode("acquire_observation", forKey: .kind)
+            try c.encode(key, forKey: .key)
+            try c.encode(observerId, forKey: .observerId)
+        case let .releaseObservation(key, observerId):
+            try c.encode("release_observation", forKey: .kind)
+            try c.encode(key, forKey: .key)
+            try c.encode(observerId, forKey: .observerId)
+        case let .receiveProgressFrame(key, progress, activeTargets):
+            try c.encode("receive_progress_frame", forKey: .kind)
+            try c.encode(key, forKey: .key)
+            try c.encode(progress, forKey: .progress)
+            try c.encode(activeTargets, forKey: .activeTargets)
+        case let .streamDisconnected(key):
+            try c.encode("stream_disconnected", forKey: .kind)
+            try c.encode(key, forKey: .key)
+        case let .streamCompleted(key, status):
+            try c.encode("stream_completed", forKey: .kind)
+            try c.encode(key, forKey: .key)
+            try c.encode(status, forKey: .status)
+        case .tickStaleness:
+            try c.encode("tick_staleness", forKey: .kind)
+        case let .setJobExpanded(runCommandId, expanded):
+            try c.encode("set_job_expanded", forKey: .kind)
+            try c.encode(runCommandId, forKey: .runCommandId)
+            try c.encode(expanded, forKey: .expanded)
+        case let .loadMoreTargets(runCommandId):
+            try c.encode("load_more_targets", forKey: .kind)
+            try c.encode(runCommandId, forKey: .runCommandId)
+        case let .pauseJob(runCommandId):
+            try c.encode("pause_job", forKey: .kind)
+            try c.encode(runCommandId, forKey: .runCommandId)
+        case let .resumeJob(runCommandId):
+            try c.encode("resume_job", forKey: .kind)
+            try c.encode(runCommandId, forKey: .runCommandId)
+        case let .cancelJob(runCommandId):
+            try c.encode("cancel_job", forKey: .kind)
+            try c.encode(runCommandId, forKey: .runCommandId)
+        case let .openViewThisBatch(runCommandId):
+            try c.encode("open_view_this_batch", forKey: .kind)
+            try c.encode(runCommandId, forKey: .runCommandId)
+        case .loadNextBatchResultsPage:
+            try c.encode("load_next_batch_results_page", forKey: .kind)
+        case .recheckBatchLocalVisibility:
+            try c.encode("recheck_batch_local_visibility", forKey: .kind)
+        case .closeViewThisBatch:
+            try c.encode("close_view_this_batch", forKey: .kind)
+        case .close:
+            try c.encode("close", forKey: .kind)
+        }
     }
 }
 
@@ -4236,5 +7762,21 @@ struct ManagementSnapshot: Sendable, Codable, Equatable {
         case nodeId = "node_id"
         case workspaceId = "workspace_id"
         case subscriptions, routes, activity, closed
+    }
+
+    init(
+        nodeId: String = "local",
+        workspaceId: String = "default",
+        subscriptions: SubscriptionOpsSnapshot = .init(),
+        routes: RouteOpsSnapshot = .init(),
+        activity: ActivitySnapshot = .init(),
+        closed: Bool = false
+    ) {
+        self.nodeId = nodeId
+        self.workspaceId = workspaceId
+        self.subscriptions = subscriptions
+        self.routes = routes
+        self.activity = activity
+        self.closed = closed
     }
 }

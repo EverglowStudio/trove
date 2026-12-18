@@ -1,0 +1,1640 @@
+import TroveFfiApple
+import UIKit
+
+/// Pure-UIKit P3 View Editor driven exclusively by Rust `TroveUiViewEditor` (`UiViewEditorDriver`).
+/// Owns zero business validation, mount digest math, or conflict detection: it renders immutable
+/// `ViewEditorSnapshot`s and dispatches typed `ViewEditorIntent`s over JSON.
+@MainActor
+final class ViewEditorViewController: UIViewController {
+    static let sourceOptions: [(title: String, source: ViewSource)] = [
+        ("Works", .works),
+        ("Similar", .similar),
+        ("Directory", .directory(viewId: nil, subroot: [])),
+        ("Items", .items(types: [])),
+        ("Subscriptions", .subscriptions),
+        ("Jobs", .jobs),
+    ]
+
+    let host: UiHostController
+    let driver: any UiViewEditorDriver
+
+    private(set) var currentSnapshot: ViewEditorSnapshot?
+    private(set) var currentConnection: ConnectionSnapshot?
+    private(set) var presentedMountDiffController: MountDiffConfirmationViewController?
+    private(set) var isClosed = false
+
+    private var watermark = EnvelopeWatermark()
+    private var streamTasks: [Task<Void, Never>] = []
+    private var connectionToken: UUID?
+    private var pendingMountDiffPresentation = false
+    private var saveAfterMountConfirm = false
+    private var isApplyingSnapshot = false
+
+    /// Callbacks invoked when Rust confirms a Save, Save-As, or Cancel/Close.
+    var onSavedInPlace: ((String, ViewSpec) -> Void)?
+    var onSavedAsNewView: ((ViewRecord, Bool) -> Void)?
+    var onDismissed: (() -> Void)?
+
+    // MARK: - Exposed UI Controls (Accessible & Inspectable in XCTest)
+
+    let syncStatusBadgeLabel = UILabel()
+    let previewButton = UIButton(type: .system)
+    let saveAsButton = UIButton(type: .system)
+    let saveButton = UIButton(type: .system)
+    let cancelButton = UIButton(type: .system)
+
+    let validationBannerView = UIView()
+    let validationBannerLabel = UILabel()
+
+    let conflictBannerView = UIView()
+    let conflictComparisonLabel = UILabel()
+    let conflictRebaseRetryButton = UIButton(type: .system)
+    let conflictSaveAsButton = UIButton(type: .system)
+    let conflictDiscardButton = UIButton(type: .system)
+
+    let sourceImpactBannerView = UIView()
+    let sourceImpactLabel = UILabel()
+    let stripInvalidForSourceButton = UIButton(type: .system)
+
+    let nameTextField = UITextField()
+    let sourceSegmentedControl = UISegmentedControl(items: ViewEditorViewController.sourceOptions.map(\.title))
+
+    let filtersListStack = UIStackView()
+    let minStarsStepper = UIStepper()
+    let minStarsButton = UIButton(type: .system)
+    let unratedFilterButton = UIButton(type: .system)
+    let hasVideoFilterButton = UIButton(type: .system)
+    let hasImageFilterButton = UIButton(type: .system)
+    let clearFiltersButton = UIButton(type: .system)
+    let customFilterFieldInput = UITextField()
+    let customFilterOpControl = UISegmentedControl(items: ["eq", "gte", "contains", "present", "missing"])
+    let customFilterValueInput = UITextField()
+    let addCustomFilterButton = UIButton(type: .system)
+
+    let groupsListStack = UIStackView()
+    let addGroupButton = UIButton(type: .system)
+
+    let ordersTableView = UITableView(frame: .zero, style: .plain)
+    private var ordersTableHeightConstraint: NSLayoutConstraint!
+    let addFieldOrderButton = UIButton(type: .system)
+    let addRandomOrderButton = UIButton(type: .system)
+    let rerandomizeNoticeLabel = UILabel()
+
+    let layoutSegmentedControl = UISegmentedControl(items: ["List", "Gallery", "Column"])
+    let presentationFieldsStack = UIStackView()
+    let inspectorFieldsStack = UIStackView()
+    let actionsListStack = UIStackView()
+
+    let mountPublishSwitch = UISwitch()
+    let mountPermissionReasonLabel = UILabel()
+    let mountSubrootField = UITextField()
+    let mountStatusLabel = UILabel()
+    let reviewMountDiffButton = UIButton(type: .system)
+
+    let previewHeaderLabel = UILabel()
+    let previewMountDiffSummaryLabel = UILabel()
+    let previewTableView = UITableView(frame: .zero, style: .plain)
+
+    private let mainSplitStack = UIStackView()
+    private let formScrollView = UIScrollView()
+    private let formStack = UIStackView()
+    private let previewContainer = UIView()
+
+    init(host: UiHostController, driver: any UiViewEditorDriver) {
+        self.host = host
+        self.driver = driver
+        super.init(nibName: nil, bundle: nil)
+        title = "View Editor"
+        modalPresentationStyle = .pageSheet
+        preferredContentSize = CGSize(width: 980, height: 720)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        streamTasks.forEach { $0.cancel() }
+        let host = self.host
+        let token = connectionToken
+        Task { @MainActor in
+            if let token { host.removeConnectionObserver(token) }
+        }
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+        view.accessibilityIdentifier = "trove.view-editor"
+
+        configureNavigationChrome()
+        buildLayout()
+        startDriverStreams()
+
+        connectionToken = host.observeConnection { [weak self] conn in
+            self?.applyConnection(conn)
+        }
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        let shouldBeHorizontal = view.bounds.width >= 760
+        let targetAxis: NSLayoutConstraint.Axis = shouldBeHorizontal ? .horizontal : .vertical
+        if mainSplitStack.axis != targetAxis {
+            mainSplitStack.axis = targetAxis
+        }
+    }
+
+    // MARK: - Public Programmatic / Interactive Dispatch API
+
+    @discardableResult
+    func dispatch(_ intent: ViewEditorIntent) async -> ViewEditorSnapshot? {
+        guard !isClosed else { return currentSnapshot }
+        do {
+            let json = try UiJson.encode(intent)
+            let envelope = try await driver.dispatchJson(intentJson: json)
+            applyEnvelope(envelope)
+            return currentSnapshot
+        } catch {
+            validationBannerView.isHidden = false
+            validationBannerLabel.text = "Editor dispatch error: \(error.localizedDescription)"
+            return currentSnapshot
+        }
+    }
+
+    /// Programmatic & drag-and-drop reorder entry point for scoped ordering rules.
+    func reorderOrder(from fromIndex: Int, to toIndex: Int) async {
+        guard fromIndex != toIndex else { return }
+        _ = await dispatch(.reorderOrder(fromIndex: fromIndex, toIndex: toIndex))
+    }
+
+    /// Explicit Re-randomize trigger for a single random order rule (G02 — never invoked automatically!).
+    func triggerRerandomize(orderIndex: Int, newSeed: String? = nil) async {
+        _ = await dispatch(.reRandomize(orderIndex: orderIndex, newSeed: newSeed))
+    }
+
+    /// Primary Save flow respecting Rust's `mount_confirmation_required` gate (F01 / A05).
+    func triggerSave(commandId: String = "cmd-save-view-\(UUID().uuidString)") async {
+        guard let snap = currentSnapshot else { return }
+        if snap.mountConfirmationRequired {
+            saveAfterMountConfirm = true
+            if let diff = snap.preview?.mountDiff {
+                presentMountDiffConfirmation(diff: diff, draft: snap.draft)
+            } else {
+                pendingMountDiffPresentation = true
+                _ = await dispatch(.requestPreview)
+                if let updated = currentSnapshot, let diff = updated.preview?.mountDiff, pendingMountDiffPresentation {
+                    pendingMountDiffPresentation = false
+                    presentMountDiffConfirmation(diff: diff, draft: updated.draft)
+                }
+            }
+            return
+        }
+        _ = await dispatch(.save(commandId: commandId))
+    }
+
+    func triggerSaveAs(newName: String) async {
+        let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        _ = await dispatch(.saveAs(newName: trimmed))
+    }
+
+    func triggerConflictRebaseRetry(commandId: String = "cmd-rebase-view-\(UUID().uuidString)") async {
+        guard let snap = currentSnapshot else { return }
+        _ = await dispatch(.resolveConflictRebaseRetry(commandId: commandId, resolvedSpec: snap.draft))
+    }
+
+    func triggerConflictDiscard() async {
+        _ = await dispatch(.cancel)
+        await closeEditorAndDismiss()
+    }
+
+    func closeEditorAndDismiss() async {
+        guard !isClosed else { return }
+        isClosed = true
+        streamTasks.forEach { $0.cancel() }
+        streamTasks.removeAll()
+        _ = try? await driver.close()
+        onDismissed?()
+        if presentingViewController != nil {
+            dismiss(animated: true)
+        }
+    }
+
+    // MARK: - Streams & Fact Handling
+
+    private func startDriverStreams() {
+        if let initial = try? driver.snapshot() {
+            applyEnvelope(initial)
+        }
+        let states = driver.states()
+        streamTasks.append(Task { @MainActor [weak self] in
+            do {
+                for try await env in states {
+                    guard let self, !Task.isCancelled else { break }
+                    self.applyEnvelope(env)
+                }
+            } catch {}
+        })
+        let facts = driver.facts()
+        streamTasks.append(Task { @MainActor [weak self] in
+            do {
+                for try await fact in facts {
+                    guard let self, !Task.isCancelled else { break }
+                    await self.handleFact(fact)
+                }
+            } catch {}
+        })
+    }
+
+    private func applyEnvelope(_ envelope: UiSnapshotEnvelope) {
+        guard watermark.shouldAccept(revision: envelope.revision, generation: envelope.generation) else {
+            return
+        }
+        guard let decoded = try? UiJson.decode(ViewEditorSnapshot.self, from: envelope.json) else {
+            return
+        }
+        currentSnapshot = decoded
+        renderSnapshot(decoded)
+
+        if pendingMountDiffPresentation, let diff = decoded.preview?.mountDiff {
+            pendingMountDiffPresentation = false
+            presentMountDiffConfirmation(diff: diff, draft: decoded.draft)
+        }
+    }
+
+    private func handleFact(_ fact: UiFactEvent) async {
+        guard let decoded = try? UiJson.decode(ViewEditorFactEvent.self, from: fact.json) else { return }
+        switch decoded {
+        case let .savedInPlace(itemId, spec, _):
+            await host.reloadViewsCatalog()
+            onSavedInPlace?(itemId, spec)
+            await closeEditorAndDismiss()
+
+        case let .savedAsNewView(_, record, openUnpinnedTab):
+            await host.reloadViewsCatalog()
+            if openUnpinnedTab {
+                let tabId = "tab-saveas-\(record.itemId)-\(UUID().uuidString.prefix(6))"
+                _ = await host.dispatchWorkspace(.addViewTab(
+                    tabId: tabId,
+                    viewId: record.itemId,
+                    title: record.spec.name,
+                    layout: record.spec.presentation.layout,
+                    select: true
+                ))
+            }
+            onSavedAsNewView?(record, openUnpinnedTab)
+            await closeEditorAndDismiss()
+
+        case .mountConfirmationRequired:
+            if let snap = currentSnapshot, let diff = snap.preview?.mountDiff {
+                presentMountDiffConfirmation(diff: diff, draft: snap.draft)
+            } else {
+                pendingMountDiffPresentation = true
+                _ = await dispatch(.requestPreview)
+            }
+
+        case let .validationBlocked(errors):
+            validationBannerView.isHidden = false
+            validationBannerLabel.text = errors.joined(separator: "\n")
+
+        case .cancelled:
+            await closeEditorAndDismiss()
+
+        case .unknown:
+            break
+        }
+    }
+
+    private func presentMountDiffConfirmation(diff: MountDiffPreview, draft: ViewSpec) {
+        let sheet = MountDiffConfirmationViewController(
+            diff: diff,
+            proposedSubroot: draft.mount?.subroot ?? [],
+            proposedPublish: draft.mount?.publish ?? false,
+            onConfirm: { [weak self] in
+                guard let self else { return }
+                let shouldSave = self.saveAfterMountConfirm
+                self.saveAfterMountConfirm = false
+                self.dismissMountDiffSheet()
+                Task { @MainActor in
+                    _ = await self.dispatch(.confirmMountChanges)
+                    if shouldSave, let updated = self.currentSnapshot, !updated.mountConfirmationRequired {
+                        _ = await self.dispatch(.save(commandId: "cmd-save-confirmed-\(UUID().uuidString)"))
+                    }
+                }
+            },
+            onCancel: { [weak self] in
+                self?.saveAfterMountConfirm = false
+                self?.dismissMountDiffSheet()
+            }
+        )
+        presentedMountDiffController = sheet
+        let nav = UINavigationController(rootViewController: sheet)
+        nav.modalPresentationStyle = .formSheet
+        if presentedViewController == nil && view.window != nil {
+            present(nav, animated: true)
+        }
+    }
+
+    private func dismissMountDiffSheet() {
+        let sheet = presentedMountDiffController
+        presentedMountDiffController = nil
+        if let nav = sheet?.navigationController, nav.presentingViewController != nil {
+            nav.dismiss(animated: true)
+        } else if sheet?.presentingViewController != nil {
+            sheet?.dismiss(animated: true)
+        }
+    }
+
+    // MARK: - Rendering Immutable Snapshots
+
+    private func applyConnection(_ connection: ConnectionSnapshot) {
+        currentConnection = connection
+        syncStatusBadgeLabel.text = "  \(connection.badgeText)  "
+        switch connection.phase {
+        case .offline, .daemonUnavailable, .unauthorized:
+            syncStatusBadgeLabel.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.2)
+            syncStatusBadgeLabel.textColor = .systemOrange
+        case .connecting, .reconnecting:
+            syncStatusBadgeLabel.backgroundColor = UIColor.systemYellow.withAlphaComponent(0.2)
+            syncStatusBadgeLabel.textColor = .systemYellow
+        case .connected:
+            let badge = connection.badgeText
+            if badge == "Sync Conflict" {
+                syncStatusBadgeLabel.backgroundColor = UIColor.systemRed.withAlphaComponent(0.2)
+                syncStatusBadgeLabel.textColor = .systemRed
+            } else if badge == "Pending Sync" || badge == "Local Saved" {
+                syncStatusBadgeLabel.backgroundColor = UIColor.systemBlue.withAlphaComponent(0.18)
+                syncStatusBadgeLabel.textColor = .systemBlue
+            } else {
+                syncStatusBadgeLabel.backgroundColor = UIColor.systemGreen.withAlphaComponent(0.18)
+                syncStatusBadgeLabel.textColor = .systemGreen
+            }
+        }
+    }
+
+    private func renderSnapshot(_ snap: ViewEditorSnapshot) {
+        isApplyingSnapshot = true
+        defer { isApplyingSnapshot = false }
+
+        let baseTitle = snap.originalItemId == nil ? "New View" : "Edit View"
+        title = snap.dirty ? "\(baseTitle) •" : baseTitle
+
+        // Validation & error banner
+        var errorLines = snap.validationErrors
+        if case let .error(err) = snap.phase {
+            errorLines.append("[\(err.code.rawValue)] \(err.message)")
+        }
+        validationBannerView.isHidden = errorLines.isEmpty
+        validationBannerLabel.text = errorLines.joined(separator: "\n")
+
+        // OCC Conflict banner
+        if case let .conflict(resolution) = snap.phase {
+            conflictBannerView.isHidden = false
+            let remoteVer = resolution.remoteVersion.map { "\($0.peerId):\($0.counter)" }.joined(separator: ",")
+            conflictComparisonLabel.text = """
+            Concurrent edit detected on server (remote version: \(remoteVer)).
+            Local draft: "\(resolution.localDraft.name)" · \(resolution.localDraft.presentation.layout.rawValue) · \(resolution.localDraft.query.orders.count) order(s)
+            Remote latest: "\(resolution.currentRemote.spec.name)" · \(resolution.currentRemote.spec.presentation.layout.rawValue) · \(resolution.currentRemote.spec.query.orders.count) order(s)
+            Choose how to resolve without overwriting remote changes:
+            """
+        } else {
+            conflictBannerView.isHidden = true
+        }
+
+        // Source change invalidation banner
+        if !snap.sourceChangeImpact.isEmpty {
+            sourceImpactBannerView.isHidden = false
+            sourceImpactLabel.text = "Changing source invalidated existing rules:\n" + snap.sourceChangeImpact.summaryLines.joined(separator: "\n")
+        } else {
+            sourceImpactBannerView.isHidden = true
+        }
+
+        // Name & Source
+        if nameTextField.text != snap.draft.name {
+            nameTextField.text = snap.draft.name
+        }
+        if let srcIdx = Self.sourceOptions.firstIndex(where: { $0.source.kind == snap.draft.source.kind }) {
+            sourceSegmentedControl.selectedSegmentIndex = srcIdx
+        }
+
+        // Filters
+        renderFilters(snap.draft.query.predicate)
+
+        // Groups
+        renderGroups(snap.draft.query.groups, source: snap.draft.source.kind)
+
+        // Scoped Orders
+        ordersTableView.reloadData()
+        let orderRowsHeight = CGFloat(max(1, snap.draft.query.orders.count)) * 56.0
+        ordersTableHeightConstraint.constant = min(320, orderRowsHeight)
+        if let rerandScope = snap.lastRerandomizedScope {
+            rerandomizeNoticeLabel.isHidden = false
+            let scopeStr = rerandScope.isEmpty ? "Root []" : "[\(rerandScope.joined(separator: ", "))]"
+            rerandomizeNoticeLabel.text = "Last explicitly re-randomized scope: \(scopeStr)"
+        } else {
+            rerandomizeNoticeLabel.isHidden = true
+        }
+
+        // Layout, Fields & Actions
+        switch snap.draft.presentation.layout {
+        case .list: layoutSegmentedControl.selectedSegmentIndex = 0
+        case .gallery: layoutSegmentedControl.selectedSegmentIndex = 1
+        case .column: layoutSegmentedControl.selectedSegmentIndex = 2
+        }
+        renderPresentationFields(snap)
+        renderInspectorFields(snap)
+        renderActions(snap)
+
+        // Finder Mount Publication
+        let mount = snap.draft.mount
+        mountPublishSwitch.isOn = mount?.publish ?? false
+        let canTogglePublish = snap.permissions.canPublishMounts && mount != nil
+        mountPublishSwitch.isEnabled = canTogglePublish
+        if !snap.permissions.canPublishMounts {
+            mountPermissionReasonLabel.isHidden = false
+            mountPermissionReasonLabel.text = "Disabled: this workspace/account does not have Finder mount publish permission."
+        } else if mount == nil {
+            mountPermissionReasonLabel.isHidden = false
+            mountPermissionReasonLabel.text = "No mount specification attached to this view (app presentation view only)."
+        } else {
+            mountPermissionReasonLabel.isHidden = true
+        }
+        let subrootText = mount?.subroot.joined(separator: "/") ?? ""
+        if mountSubrootField.text != subrootText {
+            mountSubrootField.text = subrootText
+        }
+        mountSubrootField.isEnabled = mount != nil
+
+        if snap.mountConfirmationRequired {
+            mountStatusLabel.text = "Mount changes require diff confirmation before Save."
+            mountStatusLabel.textColor = .systemOrange
+        } else if snap.mountChangesConfirmed {
+            mountStatusLabel.text = "Mount changes confirmed and ready to Save."
+            mountStatusLabel.textColor = .systemGreen
+        } else if snap.mountPlanChanged {
+            mountStatusLabel.text = "Mount plan modified."
+            mountStatusLabel.textColor = .systemOrange
+        } else {
+            mountStatusLabel.text = "Mount plan unchanged."
+            mountStatusLabel.textColor = .secondaryLabel
+        }
+        reviewMountDiffButton.isEnabled = mount != nil
+
+        // Save button state
+        let isBusy: Bool
+        switch snap.phase {
+        case .saving, .previewing: isBusy = true
+        default: isBusy = false
+        }
+        saveButton.isEnabled = !isBusy && snap.permissions.canWriteViews && snap.validationErrors.isEmpty
+        saveAsButton.isEnabled = !isBusy
+        previewButton.isEnabled = !isBusy
+
+        // Isolated Live Preview
+        renderPreview(snap)
+    }
+
+    private func renderFilters(_ predicate: AppPredicate?) {
+        filtersListStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        let clauses = predicate?.flattenedClauses ?? []
+        if clauses.isEmpty {
+            let empty = UILabel()
+            empty.font = .systemFont(ofSize: 12)
+            empty.textColor = .secondaryLabel
+            empty.text = "No active filters (matches all rows from source)."
+            filtersListStack.addArrangedSubview(empty)
+            clearFiltersButton.isEnabled = false
+            return
+        }
+        clearFiltersButton.isEnabled = true
+        for (idx, clause) in clauses.enumerated() {
+            let row = UIStackView()
+            row.axis = .horizontal
+            row.spacing = 8
+            row.alignment = .center
+
+            let label = UILabel()
+            label.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+            label.text = clause.displaySummary
+            label.numberOfLines = 0
+            label.accessibilityIdentifier = "trove.editor.filter.\(idx)"
+
+            let removeBtn = UIButton(type: .system)
+            removeBtn.setImage(UIImage(systemName: "xmark.circle"), for: .normal)
+            removeBtn.tintColor = .systemRed
+            removeBtn.accessibilityIdentifier = "trove.editor.filter.remove.\(idx)"
+            removeBtn.addAction(UIAction { [weak self] _ in
+                guard let self else { return }
+                var next = clauses
+                guard next.indices.contains(idx) else { return }
+                next.remove(at: idx)
+                Task { @MainActor in
+                    _ = await self.dispatch(.setPredicate(predicate: AppPredicate.combining(next)))
+                }
+            }, for: .touchUpInside)
+
+            row.addArrangedSubview(label)
+            row.addArrangedSubview(removeBtn)
+            filtersListStack.addArrangedSubview(row)
+        }
+    }
+
+    private func renderGroups(_ groups: [String], source: ViewSourceKind) {
+        groupsListStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        if groups.isEmpty {
+            let empty = UILabel()
+            empty.font = .systemFont(ofSize: 12)
+            empty.textColor = .secondaryLabel
+            empty.text = "Flat list (no grouping)."
+            groupsListStack.addArrangedSubview(empty)
+        } else {
+            for (idx, group) in groups.enumerated() {
+                let row = UIStackView()
+                row.axis = .horizontal
+                row.spacing = 6
+                row.alignment = .center
+
+                let label = UILabel()
+                label.font = .systemFont(ofSize: 13, weight: .medium)
+                label.text = "Level \(idx + 1): \(group)"
+                label.accessibilityIdentifier = "trove.editor.group.\(idx)"
+
+                let upBtn = UIButton(type: .system)
+                upBtn.setImage(UIImage(systemName: "arrow.up"), for: .normal)
+                upBtn.isEnabled = idx > 0
+                upBtn.addAction(UIAction { [weak self] _ in
+                    Task { @MainActor in
+                        _ = await self?.dispatch(.reorderGroup(fromIndex: idx, toIndex: idx - 1))
+                    }
+                }, for: .touchUpInside)
+
+                let downBtn = UIButton(type: .system)
+                downBtn.setImage(UIImage(systemName: "arrow.down"), for: .normal)
+                downBtn.isEnabled = idx + 1 < groups.count
+                downBtn.addAction(UIAction { [weak self] _ in
+                    Task { @MainActor in
+                        _ = await self?.dispatch(.reorderGroup(fromIndex: idx, toIndex: idx + 1))
+                    }
+                }, for: .touchUpInside)
+
+                let removeBtn = UIButton(type: .system)
+                removeBtn.setImage(UIImage(systemName: "trash"), for: .normal)
+                removeBtn.tintColor = .systemRed
+                removeBtn.addAction(UIAction { [weak self] _ in
+                    var next = groups
+                    next.remove(at: idx)
+                    Task { @MainActor in
+                        _ = await self?.dispatch(.setGroups(groups: next))
+                    }
+                }, for: .touchUpInside)
+
+                row.addArrangedSubview(label)
+                row.addArrangedSubview(upBtn)
+                row.addArrangedSubview(downBtn)
+                row.addArrangedSubview(removeBtn)
+                groupsListStack.addArrangedSubview(row)
+            }
+        }
+
+        let groupable = ViewEditorCatalog.fields(for: source).filter { $0.groupable && !groups.contains($0.key) }
+        addGroupButton.showsMenuAsPrimaryAction = true
+        addGroupButton.isEnabled = !groupable.isEmpty
+        addGroupButton.menu = UIMenu(
+            title: "Add Group Level",
+            children: groupable.map { opt in
+                UIAction(title: "\(opt.label) (\(opt.key))") { [weak self] _ in
+                    var next = groups
+                    next.append(opt.key)
+                    Task { @MainActor in
+                        _ = await self?.dispatch(.setGroups(groups: next))
+                    }
+                }
+            }
+        )
+
+        let sortable = ViewEditorCatalog.fields(for: source)
+        addFieldOrderButton.showsMenuAsPrimaryAction = true
+        addFieldOrderButton.menu = UIMenu(
+            title: "Add Field Order Rule",
+            children: sortable.map { opt in
+                let suffix = opt.isLive ? " [Live — Unsortable]" : ""
+                return UIAction(title: "\(opt.label) (\(opt.key))\(suffix)") { [weak self] _ in
+                    let order = ScopedOrder(scope: groups, kind: .field(field: opt.key, direction: .desc))
+                    Task { @MainActor in
+                        _ = await self?.dispatch(.addOrder(order: order))
+                    }
+                }
+            }
+        )
+    }
+
+    private func renderPresentationFields(_ snap: ViewEditorSnapshot) {
+        presentationFieldsStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        let selectedKeys = Set(snap.draft.presentation.fields.map(\.key))
+        let options = ViewEditorCatalog.fields(for: snap.draft.source.kind)
+
+        for opt in options {
+            let isSelected = selectedKeys.contains(opt.key)
+            let isDenied = snap.permissions.deniedFieldKeys.contains(opt.key)
+            let btn = makeChecklistButton(
+                title: "\(opt.label) (\(opt.key))" + (isDenied ? " [Denied]" : ""),
+                checked: isSelected,
+                id: "trove.editor.field.\(opt.key)"
+            ) { [weak self] in
+                guard let self, let current = self.currentSnapshot else { return }
+                var fields = current.draft.presentation.fields
+                if let existingIdx = fields.firstIndex(where: { $0.key == opt.key }) {
+                    fields.remove(at: existingIdx)
+                } else {
+                    fields.append(ViewFieldDisplay(key: opt.key, format: opt.defaultFormat))
+                }
+                let updated = ViewPresentation(
+                    layout: current.draft.presentation.layout,
+                    fields: fields,
+                    inspector: current.draft.presentation.inspector
+                )
+                Task { @MainActor in
+                    _ = await self.dispatch(.setPresentation(presentation: updated))
+                }
+            }
+            presentationFieldsStack.addArrangedSubview(btn)
+        }
+    }
+
+    private func renderInspectorFields(_ snap: ViewEditorSnapshot) {
+        inspectorFieldsStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        let selected = Set(snap.draft.presentation.inspector)
+        let options = ViewEditorCatalog.fields(for: snap.draft.source.kind)
+        for opt in options {
+            let btn = makeChecklistButton(
+                title: "\(opt.label) (\(opt.key))",
+                checked: selected.contains(opt.key),
+                id: "trove.editor.inspector.\(opt.key)"
+            ) { [weak self] in
+                guard let self, let current = self.currentSnapshot else { return }
+                var insp = current.draft.presentation.inspector
+                if let idx = insp.firstIndex(of: opt.key) {
+                    insp.remove(at: idx)
+                } else {
+                    insp.append(opt.key)
+                }
+                let updated = ViewPresentation(
+                    layout: current.draft.presentation.layout,
+                    fields: current.draft.presentation.fields,
+                    inspector: insp
+                )
+                Task { @MainActor in
+                    _ = await self.dispatch(.setPresentation(presentation: updated))
+                }
+            }
+            inspectorFieldsStack.addArrangedSubview(btn)
+        }
+    }
+
+    private func renderActions(_ snap: ViewEditorSnapshot) {
+        actionsListStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        let selectedKeys = Set(snap.draft.actions.map(\.key))
+        let options = ViewEditorCatalog.actions(for: snap.draft.source.kind)
+        for opt in options {
+            let btn = makeChecklistButton(
+                title: "\(opt.label) (\(opt.key))",
+                checked: selectedKeys.contains(opt.key),
+                id: "trove.editor.action.\(opt.key)"
+            ) { [weak self] in
+                guard let self, let current = self.currentSnapshot else { return }
+                var acts = current.draft.actions
+                if let idx = acts.firstIndex(where: { $0.key == opt.key }) {
+                    acts.remove(at: idx)
+                } else {
+                    acts.append(ViewActionSpec(key: opt.key, scope: opt.defaultScope, input: opt.defaultInput))
+                }
+                Task { @MainActor in
+                    _ = await self.dispatch(.setActions(actions: acts))
+                }
+            }
+            actionsListStack.addArrangedSubview(btn)
+        }
+    }
+
+    private func renderPreview(_ snap: ViewEditorSnapshot) {
+        if case .previewing = snap.phase {
+            previewHeaderLabel.text = "Isolated Preview — Running query…"
+        } else if let preview = snap.preview {
+            previewHeaderLabel.text = "Isolated Preview — \(preview.totalRows) row(s), \(preview.sections.count) section(s)"
+        } else {
+            previewHeaderLabel.text = "Isolated Preview — Click Preview to inspect live results"
+        }
+
+        if let diff = snap.preview?.mountDiff {
+            previewMountDiffSummaryLabel.isHidden = false
+            previewMountDiffSummaryLabel.text = "Mount Diff: +\(diff.addedPaths.count) / -\(diff.removedPaths.count) / ~\(diff.renamedPaths.count) renamed · \(diff.conflicts.count) conflict(s)"
+        } else {
+            previewMountDiffSummaryLabel.isHidden = true
+        }
+        previewTableView.reloadData()
+    }
+
+    // MARK: - View Construction
+
+    private func configureNavigationChrome() {
+        syncStatusBadgeLabel.font = .systemFont(ofSize: 11, weight: .semibold)
+        syncStatusBadgeLabel.layer.cornerRadius = 8
+        syncStatusBadgeLabel.clipsToBounds = true
+        syncStatusBadgeLabel.text = "  Connected  "
+        syncStatusBadgeLabel.accessibilityIdentifier = "trove.editor.sync-badge"
+
+        cancelButton.setTitle("Cancel", for: .normal)
+        cancelButton.accessibilityIdentifier = "trove.editor.cancel"
+        cancelButton.addTarget(self, action: #selector(handleCancelTapped), for: .touchUpInside)
+
+        var previewCfg = UIButton.Configuration.tinted()
+        previewCfg.title = "Preview"
+        previewButton.configuration = previewCfg
+        previewButton.accessibilityIdentifier = "trove.editor.preview"
+        previewButton.addTarget(self, action: #selector(handlePreviewTapped), for: .touchUpInside)
+
+        var saveAsCfg = UIButton.Configuration.tinted()
+        saveAsCfg.title = "Save As…"
+        saveAsButton.configuration = saveAsCfg
+        saveAsButton.accessibilityIdentifier = "trove.editor.save-as"
+        saveAsButton.addTarget(self, action: #selector(handleSaveAsTapped), for: .touchUpInside)
+
+        var saveCfg = UIButton.Configuration.filled()
+        saveCfg.title = "Save"
+        saveButton.configuration = saveCfg
+        saveButton.accessibilityIdentifier = "trove.editor.save"
+        saveButton.addTarget(self, action: #selector(handleSaveTapped), for: .touchUpInside)
+
+        navigationItem.leftBarButtonItem = UIBarButtonItem(customView: cancelButton)
+        let rightStack = UIStackView(arrangedSubviews: [syncStatusBadgeLabel, previewButton, saveAsButton, saveButton])
+        rightStack.axis = .horizontal
+        rightStack.spacing = 8
+        rightStack.alignment = .center
+        navigationItem.rightBarButtonItem = UIBarButtonItem(customView: rightStack)
+    }
+
+    private func buildLayout() {
+        mainSplitStack.axis = .horizontal
+        mainSplitStack.spacing = 12
+        mainSplitStack.distribution = .fill
+        mainSplitStack.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(mainSplitStack)
+
+        formScrollView.translatesAutoresizingMaskIntoConstraints = false
+        formStack.axis = .vertical
+        formStack.spacing = 14
+        formStack.translatesAutoresizingMaskIntoConstraints = false
+        formScrollView.addSubview(formStack)
+
+        previewContainer.translatesAutoresizingMaskIntoConstraints = false
+        previewContainer.backgroundColor = .secondarySystemBackground
+        previewContainer.layer.cornerRadius = 10
+        previewContainer.accessibilityIdentifier = "trove.editor.preview-pane"
+
+        mainSplitStack.addArrangedSubview(formScrollView)
+        mainSplitStack.addArrangedSubview(previewContainer)
+
+        NSLayoutConstraint.activate([
+            mainSplitStack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
+            mainSplitStack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
+            mainSplitStack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            mainSplitStack.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -8),
+
+            formStack.topAnchor.constraint(equalTo: formScrollView.contentLayoutGuide.topAnchor, constant: 4),
+            formStack.leadingAnchor.constraint(equalTo: formScrollView.frameLayoutGuide.leadingAnchor, constant: 4),
+            formStack.trailingAnchor.constraint(equalTo: formScrollView.frameLayoutGuide.trailingAnchor, constant: -4),
+            formStack.bottomAnchor.constraint(equalTo: formScrollView.contentLayoutGuide.bottomAnchor, constant: -16),
+
+            previewContainer.widthAnchor.constraint(greaterThanOrEqualToConstant: 280),
+        ])
+
+        let previewWidthPref = previewContainer.widthAnchor.constraint(equalTo: mainSplitStack.widthAnchor, multiplier: 0.36)
+        previewWidthPref.priority = .defaultHigh
+        previewWidthPref.isActive = true
+
+        buildBanners()
+        buildIdentityCard()
+        buildFiltersCard()
+        buildGroupsCard()
+        buildOrdersCard()
+        buildPresentationCard()
+        buildMountCard()
+        buildPreviewPane()
+    }
+
+    private func buildBanners() {
+        // Validation Banner
+        validationBannerView.backgroundColor = UIColor.systemRed.withAlphaComponent(0.12)
+        validationBannerView.layer.cornerRadius = 8
+        validationBannerView.layer.borderWidth = 1
+        validationBannerView.layer.borderColor = UIColor.systemRed.withAlphaComponent(0.4).cgColor
+        validationBannerView.isHidden = true
+        validationBannerView.accessibilityIdentifier = "trove.editor.validation-banner"
+        validationBannerLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        validationBannerLabel.textColor = .systemRed
+        validationBannerLabel.numberOfLines = 0
+        validationBannerLabel.translatesAutoresizingMaskIntoConstraints = false
+        validationBannerView.addSubview(validationBannerLabel)
+        NSLayoutConstraint.activate([
+            validationBannerLabel.topAnchor.constraint(equalTo: validationBannerView.topAnchor, constant: 10),
+            validationBannerLabel.leadingAnchor.constraint(equalTo: validationBannerView.leadingAnchor, constant: 10),
+            validationBannerLabel.trailingAnchor.constraint(equalTo: validationBannerView.trailingAnchor, constant: -10),
+            validationBannerLabel.bottomAnchor.constraint(equalTo: validationBannerView.bottomAnchor, constant: -10),
+        ])
+        formStack.addArrangedSubview(validationBannerView)
+
+        // OCC Conflict Banner
+        conflictBannerView.backgroundColor = UIColor.systemOrange.withAlphaComponent(0.14)
+        conflictBannerView.layer.cornerRadius = 8
+        conflictBannerView.layer.borderWidth = 1
+        conflictBannerView.layer.borderColor = UIColor.systemOrange.withAlphaComponent(0.5).cgColor
+        conflictBannerView.isHidden = true
+        conflictBannerView.accessibilityIdentifier = "trove.editor.conflict-banner"
+
+        conflictComparisonLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        conflictComparisonLabel.numberOfLines = 0
+        conflictComparisonLabel.accessibilityIdentifier = "trove.editor.conflict.comparison"
+
+        var rebaseCfg = UIButton.Configuration.filled()
+        rebaseCfg.title = "Rebase & Retry"
+        conflictRebaseRetryButton.configuration = rebaseCfg
+        conflictRebaseRetryButton.accessibilityIdentifier = "trove.editor.conflict.rebase-retry"
+        conflictRebaseRetryButton.addTarget(self, action: #selector(handleConflictRebaseRetry), for: .touchUpInside)
+
+        var saveAsCfg = UIButton.Configuration.tinted()
+        saveAsCfg.title = "Save As New View"
+        conflictSaveAsButton.configuration = saveAsCfg
+        conflictSaveAsButton.accessibilityIdentifier = "trove.editor.conflict.save-as"
+        conflictSaveAsButton.addTarget(self, action: #selector(handleConflictSaveAs), for: .touchUpInside)
+
+        var discardCfg = UIButton.Configuration.plain()
+        discardCfg.title = "Discard Local Changes"
+        discardCfg.baseForegroundColor = .systemRed
+        conflictDiscardButton.configuration = discardCfg
+        conflictDiscardButton.accessibilityIdentifier = "trove.editor.conflict.discard"
+        conflictDiscardButton.addTarget(self, action: #selector(handleConflictDiscard), for: .touchUpInside)
+
+        let conflictBtns = UIStackView(arrangedSubviews: [conflictRebaseRetryButton, conflictSaveAsButton, conflictDiscardButton])
+        conflictBtns.axis = .horizontal
+        conflictBtns.spacing = 8
+
+        let conflictStack = UIStackView(arrangedSubviews: [conflictComparisonLabel, conflictBtns])
+        conflictStack.axis = .vertical
+        conflictStack.spacing = 8
+        conflictStack.translatesAutoresizingMaskIntoConstraints = false
+        conflictBannerView.addSubview(conflictStack)
+        NSLayoutConstraint.activate([
+            conflictStack.topAnchor.constraint(equalTo: conflictBannerView.topAnchor, constant: 10),
+            conflictStack.leadingAnchor.constraint(equalTo: conflictBannerView.leadingAnchor, constant: 10),
+            conflictStack.trailingAnchor.constraint(equalTo: conflictBannerView.trailingAnchor, constant: -10),
+            conflictStack.bottomAnchor.constraint(equalTo: conflictBannerView.bottomAnchor, constant: -10),
+        ])
+        formStack.addArrangedSubview(conflictBannerView)
+
+        // Source Invalidation Banner
+        sourceImpactBannerView.backgroundColor = UIColor.systemYellow.withAlphaComponent(0.14)
+        sourceImpactBannerView.layer.cornerRadius = 8
+        sourceImpactBannerView.layer.borderWidth = 1
+        sourceImpactBannerView.layer.borderColor = UIColor.systemOrange.withAlphaComponent(0.4).cgColor
+        sourceImpactBannerView.isHidden = true
+        sourceImpactBannerView.accessibilityIdentifier = "trove.editor.source-impact-banner"
+
+        sourceImpactLabel.font = .systemFont(ofSize: 12)
+        sourceImpactLabel.numberOfLines = 0
+
+        var stripCfg = UIButton.Configuration.tinted()
+        stripCfg.title = "Strip Invalid Rules"
+        stripInvalidForSourceButton.configuration = stripCfg
+        stripInvalidForSourceButton.accessibilityIdentifier = "trove.editor.source.strip-invalid"
+        stripInvalidForSourceButton.addTarget(self, action: #selector(handleStripInvalidForSource), for: .touchUpInside)
+
+        let impactStack = UIStackView(arrangedSubviews: [sourceImpactLabel, stripInvalidForSourceButton])
+        impactStack.axis = .vertical
+        impactStack.spacing = 8
+        impactStack.alignment = .leading
+        impactStack.translatesAutoresizingMaskIntoConstraints = false
+        sourceImpactBannerView.addSubview(impactStack)
+        NSLayoutConstraint.activate([
+            impactStack.topAnchor.constraint(equalTo: sourceImpactBannerView.topAnchor, constant: 10),
+            impactStack.leadingAnchor.constraint(equalTo: sourceImpactBannerView.leadingAnchor, constant: 10),
+            impactStack.trailingAnchor.constraint(equalTo: sourceImpactBannerView.trailingAnchor, constant: -10),
+            impactStack.bottomAnchor.constraint(equalTo: sourceImpactBannerView.bottomAnchor, constant: -10),
+        ])
+        formStack.addArrangedSubview(sourceImpactBannerView)
+    }
+
+    private func buildIdentityCard() {
+        nameTextField.borderStyle = .roundedRect
+        nameTextField.placeholder = "View Name"
+        nameTextField.accessibilityIdentifier = "trove.editor.name-field"
+        nameTextField.addTarget(self, action: #selector(handleNameChanged), for: .editingChanged)
+
+        sourceSegmentedControl.selectedSegmentIndex = 0
+        sourceSegmentedControl.accessibilityIdentifier = "trove.editor.source-segment"
+        sourceSegmentedControl.addTarget(self, action: #selector(handleSourceChanged), for: .valueChanged)
+
+        formStack.addArrangedSubview(makeCard(title: "Identity & Data Source", views: [
+            nameTextField,
+            sourceSegmentedControl,
+        ]))
+    }
+
+    private func buildFiltersCard() {
+        filtersListStack.axis = .vertical
+        filtersListStack.spacing = 6
+
+        minStarsStepper.minimumValue = 1
+        minStarsStepper.maximumValue = 5
+        minStarsStepper.value = 4
+        minStarsStepper.addTarget(self, action: #selector(handleMinStarsStepperChanged), for: .valueChanged)
+
+        var starsCfg = UIButton.Configuration.tinted()
+        starsCfg.title = "+ ≥ 4 ★"
+        minStarsButton.configuration = starsCfg
+        minStarsButton.accessibilityIdentifier = "trove.editor.filter.add-min-stars"
+        minStarsButton.addTarget(self, action: #selector(handleAddMinStars), for: .touchUpInside)
+
+        var unratedCfg = UIButton.Configuration.tinted()
+        unratedCfg.title = "+ Unrated"
+        unratedFilterButton.configuration = unratedCfg
+        unratedFilterButton.accessibilityIdentifier = "trove.editor.filter.add-unrated"
+        unratedFilterButton.addTarget(self, action: #selector(handleAddUnrated), for: .touchUpInside)
+
+        var videoCfg = UIButton.Configuration.tinted()
+        videoCfg.title = "+ Has Video"
+        hasVideoFilterButton.configuration = videoCfg
+        hasVideoFilterButton.accessibilityIdentifier = "trove.editor.filter.add-has-video"
+        hasVideoFilterButton.addTarget(self, action: #selector(handleAddHasVideo), for: .touchUpInside)
+
+        var imgCfg = UIButton.Configuration.tinted()
+        imgCfg.title = "+ Has Image"
+        hasImageFilterButton.configuration = imgCfg
+        hasImageFilterButton.accessibilityIdentifier = "trove.editor.filter.add-has-image"
+        hasImageFilterButton.addTarget(self, action: #selector(handleAddHasImage), for: .touchUpInside)
+
+        clearFiltersButton.setTitle("Clear All", for: .normal)
+        clearFiltersButton.tintColor = .systemRed
+        clearFiltersButton.accessibilityIdentifier = "trove.editor.filter.clear-all"
+        clearFiltersButton.addTarget(self, action: #selector(handleClearFilters), for: .touchUpInside)
+
+        let quickRow = UIStackView(arrangedSubviews: [minStarsStepper, minStarsButton, unratedFilterButton, hasVideoFilterButton, hasImageFilterButton, clearFiltersButton])
+        quickRow.axis = .horizontal
+        quickRow.spacing = 6
+        quickRow.alignment = .center
+
+        customFilterFieldInput.borderStyle = .roundedRect
+        customFilterFieldInput.placeholder = "Field key (e.g. work.sourceProvider)"
+        customFilterFieldInput.accessibilityIdentifier = "trove.editor.filter.custom-field"
+        customFilterOpControl.selectedSegmentIndex = 0
+        customFilterValueInput.borderStyle = .roundedRect
+        customFilterValueInput.placeholder = "Value"
+        customFilterValueInput.accessibilityIdentifier = "trove.editor.filter.custom-value"
+
+        var addCustomCfg = UIButton.Configuration.bordered()
+        addCustomCfg.title = "Add Predicate"
+        addCustomFilterButton.configuration = addCustomCfg
+        addCustomFilterButton.accessibilityIdentifier = "trove.editor.filter.add-custom"
+        addCustomFilterButton.addTarget(self, action: #selector(handleAddCustomFilter), for: .touchUpInside)
+
+        let customRow = UIStackView(arrangedSubviews: [customFilterFieldInput, customFilterOpControl, customFilterValueInput, addCustomFilterButton])
+        customRow.axis = .horizontal
+        customRow.spacing = 6
+
+        formStack.addArrangedSubview(makeCard(title: "Typed Filters", views: [
+            filtersListStack,
+            quickRow,
+            customRow,
+        ]))
+    }
+
+    private func buildGroupsCard() {
+        groupsListStack.axis = .vertical
+        groupsListStack.spacing = 6
+
+        var addGroupCfg = UIButton.Configuration.tinted()
+        addGroupCfg.title = "+ Add Group Level"
+        addGroupButton.configuration = addGroupCfg
+        addGroupButton.accessibilityIdentifier = "trove.editor.group.add"
+
+        formStack.addArrangedSubview(makeCard(title: "Multi-Level Grouping", views: [
+            groupsListStack,
+            addGroupButton,
+        ]))
+    }
+
+    private func buildOrdersCard() {
+        ordersTableView.dataSource = self
+        ordersTableView.delegate = self
+        ordersTableView.dragDelegate = self
+        ordersTableView.dropDelegate = self
+        ordersTableView.dragInteractionEnabled = true
+        ordersTableView.rowHeight = 56
+        ordersTableView.layer.cornerRadius = 6
+        ordersTableView.layer.borderColor = UIColor.separator.cgColor
+        ordersTableView.layer.borderWidth = 0.5
+        ordersTableView.translatesAutoresizingMaskIntoConstraints = false
+        ordersTableView.accessibilityIdentifier = "trove.editor.orders-table"
+        ordersTableView.register(ScopedOrderCell.self, forCellReuseIdentifier: ScopedOrderCell.reuseId)
+        ordersTableHeightConstraint = ordersTableView.heightAnchor.constraint(equalToConstant: 112)
+        ordersTableHeightConstraint.isActive = true
+
+        var addFieldCfg = UIButton.Configuration.tinted()
+        addFieldCfg.title = "+ Add Field Order"
+        addFieldOrderButton.configuration = addFieldCfg
+        addFieldOrderButton.accessibilityIdentifier = "trove.editor.order.add-field"
+
+        var addRandCfg = UIButton.Configuration.tinted()
+        addRandCfg.title = "+ Add Random Order"
+        addRandomOrderButton.configuration = addRandCfg
+        addRandomOrderButton.accessibilityIdentifier = "trove.editor.order.add-random"
+        addRandomOrderButton.addTarget(self, action: #selector(handleAddRandomOrder), for: .touchUpInside)
+
+        rerandomizeNoticeLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        rerandomizeNoticeLabel.textColor = .secondaryLabel
+        rerandomizeNoticeLabel.isHidden = true
+        rerandomizeNoticeLabel.accessibilityIdentifier = "trove.editor.order.rerandomize-notice"
+
+        let orderButtons = UIStackView(arrangedSubviews: [addFieldOrderButton, addRandomOrderButton])
+        orderButtons.axis = .horizontal
+        orderButtons.spacing = 8
+
+        formStack.addArrangedSubview(makeCard(title: "Scoped Ordering (Drag to Reorder)", views: [
+            ordersTableView,
+            orderButtons,
+            rerandomizeNoticeLabel,
+        ]))
+    }
+
+    private func buildPresentationCard() {
+        layoutSegmentedControl.selectedSegmentIndex = 0
+        layoutSegmentedControl.accessibilityIdentifier = "trove.editor.layout-segment"
+        layoutSegmentedControl.addTarget(self, action: #selector(handleLayoutChanged), for: .valueChanged)
+
+        presentationFieldsStack.axis = .vertical
+        presentationFieldsStack.spacing = 4
+        inspectorFieldsStack.axis = .vertical
+        inspectorFieldsStack.spacing = 4
+        actionsListStack.axis = .vertical
+        actionsListStack.spacing = 4
+
+        let fieldsHeader = makeSubheader("Visible Presentation Fields")
+        let inspectorHeader = makeSubheader("Inspector Fields")
+        let actionsHeader = makeSubheader("Registered Actions")
+
+        formStack.addArrangedSubview(makeCard(title: "Presentation, Fields & Actions", views: [
+            layoutSegmentedControl,
+            fieldsHeader,
+            presentationFieldsStack,
+            inspectorHeader,
+            inspectorFieldsStack,
+            actionsHeader,
+            actionsListStack,
+        ]))
+    }
+
+    private func buildMountCard() {
+        let publishLabel = UILabel()
+        publishLabel.font = .systemFont(ofSize: 13, weight: .medium)
+        publishLabel.text = "Publish Finder Directory Mount"
+
+        mountPublishSwitch.accessibilityIdentifier = "trove.editor.mount.publish-switch"
+        mountPublishSwitch.addTarget(self, action: #selector(handleMountPublishToggled), for: .valueChanged)
+
+        let publishRow = UIStackView(arrangedSubviews: [publishLabel, mountPublishSwitch])
+        publishRow.axis = .horizontal
+        publishRow.alignment = .center
+
+        mountPermissionReasonLabel.font = .systemFont(ofSize: 11)
+        mountPermissionReasonLabel.textColor = .systemOrange
+        mountPermissionReasonLabel.numberOfLines = 0
+        mountPermissionReasonLabel.accessibilityIdentifier = "trove.editor.mount.permission-reason"
+
+        mountSubrootField.borderStyle = .roundedRect
+        mountSubrootField.placeholder = "Mount subroot path (e.g. imported-files)"
+        mountSubrootField.accessibilityIdentifier = "trove.editor.mount.subroot-field"
+        mountSubrootField.addTarget(self, action: #selector(handleMountSubrootChanged), for: .editingDidEnd)
+
+        mountStatusLabel.font = .systemFont(ofSize: 12, weight: .medium)
+        mountStatusLabel.numberOfLines = 0
+        mountStatusLabel.accessibilityIdentifier = "trove.editor.mount.status"
+
+        var diffCfg = UIButton.Configuration.tinted()
+        diffCfg.title = "Review Mount Diff…"
+        reviewMountDiffButton.configuration = diffCfg
+        reviewMountDiffButton.accessibilityIdentifier = "trove.editor.mount.review-diff"
+        reviewMountDiffButton.addTarget(self, action: #selector(handleReviewMountDiff), for: .touchUpInside)
+
+        formStack.addArrangedSubview(makeCard(title: "Finder Mount Publication", views: [
+            publishRow,
+            mountPermissionReasonLabel,
+            mountSubrootField,
+            mountStatusLabel,
+            reviewMountDiffButton,
+        ]))
+    }
+
+    private func buildPreviewPane() {
+        previewHeaderLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        previewHeaderLabel.numberOfLines = 0
+        previewHeaderLabel.translatesAutoresizingMaskIntoConstraints = false
+        previewHeaderLabel.accessibilityIdentifier = "trove.editor.preview.header"
+
+        previewMountDiffSummaryLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        previewMountDiffSummaryLabel.textColor = .systemOrange
+        previewMountDiffSummaryLabel.numberOfLines = 0
+        previewMountDiffSummaryLabel.isHidden = true
+        previewMountDiffSummaryLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        previewTableView.dataSource = self
+        previewTableView.delegate = self
+        previewTableView.backgroundColor = .clear
+        previewTableView.translatesAutoresizingMaskIntoConstraints = false
+        previewTableView.accessibilityIdentifier = "trove.editor.preview.table"
+        previewTableView.register(UITableViewCell.self, forCellReuseIdentifier: "PreviewRowCell")
+
+        let stack = UIStackView(arrangedSubviews: [previewHeaderLabel, previewMountDiffSummaryLabel, previewTableView])
+        stack.axis = .vertical
+        stack.spacing = 8
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        previewContainer.addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: previewContainer.topAnchor, constant: 12),
+            stack.leadingAnchor.constraint(equalTo: previewContainer.leadingAnchor, constant: 12),
+            stack.trailingAnchor.constraint(equalTo: previewContainer.trailingAnchor, constant: -12),
+            stack.bottomAnchor.constraint(equalTo: previewContainer.bottomAnchor, constant: -12),
+        ])
+    }
+
+    private func makeCard(title: String, views: [UIView]) -> UIView {
+        let card = UIView()
+        card.backgroundColor = .secondarySystemBackground
+        card.layer.cornerRadius = 10
+
+        let titleLabel = UILabel()
+        titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        titleLabel.textColor = .label
+        titleLabel.text = title
+
+        let stack = UIStackView(arrangedSubviews: [titleLabel] + views)
+        stack.axis = .vertical
+        stack.spacing = 8
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        card.addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: card.topAnchor, constant: 12),
+            stack.leadingAnchor.constraint(equalTo: card.leadingAnchor, constant: 12),
+            stack.trailingAnchor.constraint(equalTo: card.trailingAnchor, constant: -12),
+            stack.bottomAnchor.constraint(equalTo: card.bottomAnchor, constant: -12),
+        ])
+        return card
+    }
+
+    private func makeSubheader(_ text: String) -> UILabel {
+        let label = UILabel()
+        label.font = .systemFont(ofSize: 12, weight: .semibold)
+        label.textColor = .secondaryLabel
+        label.text = text
+        return label
+    }
+
+    private func makeChecklistButton(title: String, checked: Bool, id: String, onTap: @escaping () -> Void) -> UIButton {
+        let btn = UIButton(type: .system)
+        var cfg = UIButton.Configuration.plain()
+        cfg.title = title
+        cfg.image = UIImage(systemName: checked ? "checkmark.square.fill" : "square")
+        cfg.imagePadding = 6
+        cfg.contentInsets = NSDirectionalEdgeInsets(top: 3, leading: 4, bottom: 3, trailing: 4)
+        cfg.baseForegroundColor = checked ? .tintColor : .label
+        btn.configuration = cfg
+        btn.contentHorizontalAlignment = .leading
+        btn.accessibilityIdentifier = id
+        btn.addAction(UIAction { _ in onTap() }, for: .touchUpInside)
+        return btn
+    }
+
+    // MARK: - Actions
+
+    @objc private func handleCancelTapped() {
+        Task { @MainActor in
+            _ = await dispatch(.cancel)
+            await closeEditorAndDismiss()
+        }
+    }
+
+    @objc private func handlePreviewTapped() {
+        Task { @MainActor in
+            _ = await dispatch(.requestPreview)
+        }
+    }
+
+    @objc private func handleSaveTapped() {
+        Task { @MainActor in
+            await triggerSave()
+        }
+    }
+
+    @objc private func handleSaveAsTapped() {
+        let defaultName = (currentSnapshot?.draft.name ?? "View") + " Copy"
+        if view.window == nil {
+            Task { @MainActor in await triggerSaveAs(newName: defaultName) }
+            return
+        }
+        let alert = UIAlertController(
+            title: "Save As New View",
+            message: "Creates an independent view in an unpinned tab without Finder mount publication.",
+            preferredStyle: .alert
+        )
+        alert.addTextField { tf in
+            tf.text = defaultName
+            tf.placeholder = "New View Name"
+        }
+        alert.addAction(UIAlertAction(title: "Cancel", style: .cancel))
+        alert.addAction(UIAlertAction(title: "Save As", style: .default) { [weak self] _ in
+            let chosen = alert.textFields?.first?.text ?? defaultName
+            Task { @MainActor in
+                await self?.triggerSaveAs(newName: chosen)
+            }
+        })
+        present(alert, animated: true)
+    }
+
+    @objc private func handleConflictRebaseRetry() {
+        Task { @MainActor in
+            await triggerConflictRebaseRetry()
+        }
+    }
+
+    @objc private func handleConflictSaveAs() {
+        let name = (currentSnapshot?.draft.name ?? "View") + " (Local Copy)"
+        Task { @MainActor in
+            await triggerSaveAs(newName: name)
+        }
+    }
+
+    @objc private func handleConflictDiscard() {
+        Task { @MainActor in
+            await triggerConflictDiscard()
+        }
+    }
+
+    @objc private func handleStripInvalidForSource() {
+        Task { @MainActor in
+            _ = await dispatch(.stripInvalidForSource)
+        }
+    }
+
+    @objc private func handleNameChanged() {
+        guard !isApplyingSnapshot else { return }
+        let next = nameTextField.text ?? ""
+        Task { @MainActor in
+            _ = await dispatch(.setName(name: next))
+        }
+    }
+
+    @objc private func handleSourceChanged() {
+        guard !isApplyingSnapshot else { return }
+        let idx = sourceSegmentedControl.selectedSegmentIndex
+        guard Self.sourceOptions.indices.contains(idx) else { return }
+        let source = Self.sourceOptions[idx].source
+        Task { @MainActor in
+            _ = await dispatch(.changeSource(source: source))
+        }
+    }
+
+    @objc private func handleMinStarsStepperChanged() {
+        let stars = Int(minStarsStepper.value)
+        minStarsButton.configuration?.title = "+ ≥ \(stars) ★"
+    }
+
+    @objc private func handleAddMinStars() {
+        let stars = UInt8(clamping: Int(minStarsStepper.value))
+        Task { @MainActor in
+            _ = await dispatch(.addMinStarsFilter(minStars: stars))
+        }
+    }
+
+    @objc private func handleAddUnrated() {
+        Task { @MainActor in
+            _ = await dispatch(.addUnratedFilter)
+        }
+    }
+
+    @objc private func handleAddHasVideo() {
+        Task { @MainActor in
+            _ = await dispatch(.addMediaPresenceFilter(field: "work.hasVideo", required: true))
+        }
+    }
+
+    @objc private func handleAddHasImage() {
+        Task { @MainActor in
+            _ = await dispatch(.addMediaPresenceFilter(field: "work.hasImage", required: true))
+        }
+    }
+
+    @objc private func handleClearFilters() {
+        Task { @MainActor in
+            _ = await dispatch(.setPredicate(predicate: nil))
+        }
+    }
+
+    @objc private func handleAddCustomFilter() {
+        let field = (customFilterFieldInput.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !field.isEmpty else { return }
+        let ops: [FieldOp] = [.eq, .gte, .contains, .present, .missing]
+        let op = ops[safe: customFilterOpControl.selectedSegmentIndex] ?? .eq
+        let rawValue = (customFilterValueInput.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let jsonValue: JSONValue?
+        switch op {
+        case .present, .missing:
+            jsonValue = nil
+        default:
+            if rawValue == "true" { jsonValue = .bool(true) }
+            else if rawValue == "false" { jsonValue = .bool(false) }
+            else if let i = Int64(rawValue) { jsonValue = .int(i) }
+            else { jsonValue = .string(rawValue) }
+        }
+        var clauses = currentSnapshot?.draft.query.predicate?.flattenedClauses ?? []
+        clauses.append(.field(FieldPredicate(field: field, op: op, value: jsonValue)))
+        Task { @MainActor in
+            _ = await dispatch(.setPredicate(predicate: AppPredicate.combining(clauses)))
+        }
+    }
+
+    @objc private func handleAddRandomOrder() {
+        let scope = currentSnapshot?.draft.query.groups ?? []
+        Task { @MainActor in
+            _ = await dispatch(.addRandomOrder(scope: scope, seed: nil))
+        }
+    }
+
+    @objc private func handleLayoutChanged() {
+        guard !isApplyingSnapshot else { return }
+        let layouts: [ViewLayout] = [.list, .gallery, .column]
+        let layout = layouts[safe: layoutSegmentedControl.selectedSegmentIndex] ?? .list
+        Task { @MainActor in
+            _ = await dispatch(.setLayout(layout: layout))
+        }
+    }
+
+    @objc private func handleMountPublishToggled() {
+        guard !isApplyingSnapshot,
+              let snap = currentSnapshot,
+              snap.permissions.canPublishMounts,
+              let mount = snap.draft.mount
+        else { return }
+        let updated = mount.with(publish: mountPublishSwitch.isOn)
+        Task { @MainActor in
+            _ = await dispatch(.setMount(mount: updated))
+        }
+    }
+
+    @objc private func handleMountSubrootChanged() {
+        guard !isApplyingSnapshot, let mount = currentSnapshot?.draft.mount else { return }
+        let raw = (mountSubrootField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let components = raw.isEmpty ? [] : raw.split(separator: "/").map(String.init)
+        let updated = mount.with(subroot: components)
+        Task { @MainActor in
+            _ = await dispatch(.setMount(mount: updated))
+        }
+    }
+
+    @objc private func handleReviewMountDiff() {
+        guard let snap = currentSnapshot else { return }
+        saveAfterMountConfirm = false
+        if let diff = snap.preview?.mountDiff {
+            presentMountDiffConfirmation(diff: diff, draft: snap.draft)
+        } else {
+            pendingMountDiffPresentation = true
+            Task { @MainActor in
+                _ = await dispatch(.requestPreview)
+            }
+        }
+    }
+}
+
+// MARK: - UITableViewDataSource, Delegate & Native Drag/Drop Reorder
+
+extension ViewEditorViewController: UITableViewDataSource, UITableViewDelegate, UITableViewDragDelegate, UITableViewDropDelegate {
+    func tableView(_ tableView: UITableView, numberOfRowsInSection section: Int) -> Int {
+        if tableView === ordersTableView {
+            return currentSnapshot?.draft.query.orders.count ?? 0
+        }
+        return currentSnapshot?.preview?.rows.count ?? 0
+    }
+
+    func tableView(_ tableView: UITableView, cellForRowAt indexPath: IndexPath) -> UITableViewCell {
+        if tableView === ordersTableView {
+            guard let cell = tableView.dequeueReusableCell(withIdentifier: ScopedOrderCell.reuseId, for: indexPath) as? ScopedOrderCell,
+                  let snap = currentSnapshot,
+                  snap.draft.query.orders.indices.contains(indexPath.row)
+            else {
+                return UITableViewCell()
+            }
+            let idx = indexPath.row
+            let order = snap.draft.query.orders[idx]
+            let targetDesc = snap.orderTargets.first(where: { $0.orderIndex == idx })
+            let groups = snap.draft.query.groups
+            var validScopes: [[String]] = [[]]
+            for depth in 0 ..< groups.count {
+                validScopes.append(Array(groups.prefix(depth + 1)))
+            }
+            cell.configure(
+                index: idx,
+                order: order,
+                targetDescription: targetDesc,
+                validScopes: validScopes,
+                onSelectScope: { [weak self] newScope in
+                    Task { @MainActor in
+                        _ = await self?.dispatch(.setOrderScope(index: idx, scope: newScope))
+                    }
+                },
+                onToggleDirection: { [weak self] nextDir in
+                    Task { @MainActor in
+                        _ = await self?.dispatch(.setOrderDirection(index: idx, direction: nextDir))
+                    }
+                },
+                onRerandomize: { [weak self] in
+                    Task { @MainActor in
+                        await self?.triggerRerandomize(orderIndex: idx)
+                    }
+                },
+                onRemove: { [weak self] in
+                    Task { @MainActor in
+                        _ = await self?.dispatch(.removeOrder(index: idx))
+                    }
+                }
+            )
+            return cell
+        }
+
+        let cell = tableView.dequeueReusableCell(withIdentifier: "PreviewRowCell", for: indexPath)
+        var config = cell.defaultContentConfiguration()
+        if let row = currentSnapshot?.preview?.rows[safe: indexPath.row] {
+            config.text = row.title
+            let badgesText = row.badges.map(\.label).joined(separator: " · ")
+            config.secondaryText = [row.subtitle, badgesText.isEmpty ? nil : badgesText]
+                .compactMap { $0 }
+                .joined(separator: " — ")
+        }
+        cell.contentConfiguration = config
+        cell.backgroundColor = .clear
+        return cell
+    }
+
+    func tableView(_ tableView: UITableView, itemsForBeginning session: any UIDragSession, at indexPath: IndexPath) -> [UIDragItem] {
+        guard tableView === ordersTableView else { return [] }
+        let provider = NSItemProvider(object: "\(indexPath.row)" as NSString)
+        let item = UIDragItem(itemProvider: provider)
+        item.localObject = indexPath.row
+        return [item]
+    }
+
+    func tableView(
+        _ tableView: UITableView,
+        dropSessionDidUpdate session: any UIDropSession,
+        withDestinationIndexPath destinationIndexPath: IndexPath?
+    ) -> UITableViewDropProposal {
+        guard tableView === ordersTableView, session.localDragSession != nil else {
+            return UITableViewDropProposal(operation: .forbidden)
+        }
+        return UITableViewDropProposal(operation: .move, intent: .insertAtDestinationIndexPath)
+    }
+
+    func tableView(_ tableView: UITableView, performDropWith coordinator: any UITableViewDropCoordinator) {
+        guard tableView === ordersTableView,
+              let dropItem = coordinator.items.first,
+              let sourceIndex = dropItem.dragItem.localObject as? Int
+        else { return }
+        let count = currentSnapshot?.draft.query.orders.count ?? 0
+        let destRow = min(max(0, coordinator.destinationIndexPath?.row ?? max(0, count - 1)), max(0, count - 1))
+        Task { @MainActor in
+            await reorderOrder(from: sourceIndex, to: destRow)
+        }
+    }
+}
+
+// MARK: - Scoped Order Cell
+
+private final class ScopedOrderCell: UITableViewCell {
+    static let reuseId = "TroveScopedOrderCell"
+
+    private let titleLabel = UILabel()
+    private let targetLabel = UILabel()
+    private let scopeButton = UIButton(type: .system)
+    private let actionButton = UIButton(type: .system)
+    private let removeButton = UIButton(type: .system)
+
+    private var onToggleDirection: ((OrderDirection) -> Void)?
+    private var onRerandomize: (() -> Void)?
+    private var onRemove: (() -> Void)?
+    private var currentOrder: ScopedOrder?
+
+    override init(style: UITableViewCell.CellStyle, reuseIdentifier: String?) {
+        super.init(style: style, reuseIdentifier: reuseIdentifier)
+        selectionStyle = .none
+
+        titleLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        targetLabel.font = .systemFont(ofSize: 11)
+        targetLabel.textColor = .secondaryLabel
+
+        let textStack = UIStackView(arrangedSubviews: [titleLabel, targetLabel])
+        textStack.axis = .vertical
+        textStack.spacing = 2
+
+        scopeButton.showsMenuAsPrimaryAction = true
+        actionButton.addTarget(self, action: #selector(handlePrimaryAction), for: .touchUpInside)
+
+        removeButton.setImage(UIImage(systemName: "minus.circle"), for: .normal)
+        removeButton.tintColor = .systemRed
+        removeButton.addTarget(self, action: #selector(handleRemove), for: .touchUpInside)
+
+        let row = UIStackView(arrangedSubviews: [textStack, scopeButton, actionButton, removeButton])
+        row.axis = .horizontal
+        row.spacing = 8
+        row.alignment = .center
+        row.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(row)
+
+        NSLayoutConstraint.activate([
+            row.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 6),
+            row.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 10),
+            row.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -10),
+            row.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -6),
+        ])
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func configure(
+        index: Int,
+        order: ScopedOrder,
+        targetDescription: OrderTargetDescription?,
+        validScopes: [[String]],
+        onSelectScope: @escaping ([String]) -> Void,
+        onToggleDirection: @escaping (OrderDirection) -> Void,
+        onRerandomize: @escaping () -> Void,
+        onRemove: @escaping () -> Void
+    ) {
+        self.currentOrder = order
+        self.onToggleDirection = onToggleDirection
+        self.onRerandomize = onRerandomize
+        self.onRemove = onRemove
+
+        let scopeText = order.scope.isEmpty ? "[]" : "[\(order.scope.joined(separator: ", "))]"
+        scopeButton.setTitle("Scope \(scopeText)", for: .normal)
+        scopeButton.menu = UIMenu(
+            title: "Select Order Scope",
+            children: validScopes.map { candidate in
+                let label = candidate.isEmpty ? "Root []" : "[\(candidate.joined(separator: " › "))]"
+                return UIAction(title: label, state: candidate == order.scope ? .on : .off) { _ in
+                    onSelectScope(candidate)
+                }
+            }
+        )
+
+        if let desc = targetDescription {
+            targetLabel.text = desc.humanLabel
+            targetLabel.textColor = desc.scopeValid ? .secondaryLabel : .systemRed
+        } else {
+            targetLabel.text = "Scope \(scopeText)"
+            targetLabel.textColor = .secondaryLabel
+        }
+
+        switch order.kind {
+        case let .field(field, direction):
+            titleLabel.text = "#\(index + 1) \(field) (\(direction.rawValue.uppercased()))"
+            actionButton.setTitle(direction == .asc ? "ASC ↑" : "DESC ↓", for: .normal)
+            actionButton.accessibilityIdentifier = "trove.editor.order.direction.\(index)"
+        case let .random(seed):
+            titleLabel.text = "#\(index + 1) Random (seed: \(seed))"
+            actionButton.setTitle("Re-randomize", for: .normal)
+            actionButton.accessibilityIdentifier = "trove.editor.order.rerandomize.\(index)"
+        }
+        removeButton.accessibilityIdentifier = "trove.editor.order.remove.\(index)"
+    }
+
+    @objc private func handlePrimaryAction() {
+        guard let order = currentOrder else { return }
+        switch order.kind {
+        case let .field(_, dir):
+            onToggleDirection?(dir == .asc ? .desc : .asc)
+        case .random:
+            onRerandomize?()
+        }
+    }
+
+    @objc private func handleRemove() {
+        onRemove?()
+    }
+}
+
+private extension Array {
+    subscript(safe index: Int) -> Element? {
+        indices.contains(index) ? self[index] : nil
+    }
+}

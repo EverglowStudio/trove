@@ -18,6 +18,33 @@ final class WorkspaceRootViewController: UIViewController {
     private let managementOverlayContainer = UIView()
     private var mountedManagementController: UIViewController?
     private let managementPlaceholderLabel = UILabel()
+    private var mountedManagementSection: ManagementSection?
+
+    private(set) lazy var subscriptionsController: SubscriptionsViewController = {
+        let vc = SubscriptionsViewController(host: host)
+        vc.onJumpToJob = { [weak self] runId in
+            guard let self else { return }
+            Task { @MainActor in
+                _ = await self.host.dispatchWorkspace(.selectFixedBottom(entry: .jobs))
+                self.showManagementSection(.jobs)
+                self.jobsController.focusJob(runCommandId: runId)
+            }
+        }
+        return vc
+    }()
+
+    private(set) lazy var routesController: RoutesViewController = RoutesViewController(host: host)
+
+    private(set) lazy var jobsController: JobsViewController = {
+        let vc = JobsViewController(host: host)
+        vc.onOpenImportedWorks = { [weak self] workIds, runId in
+            self?.openImportedWorksBatch(workIds: workIds, runCommandId: runId)
+        }
+        return vc
+    }()
+
+    private(set) var activeViewEditorController: ViewEditorViewController?
+    private(set) var lastOpenedBatchWorkIds: [String] = []
 
     private var sidebarWidthConstraint: NSLayoutConstraint!
 
@@ -57,6 +84,21 @@ final class WorkspaceRootViewController: UIViewController {
             self?.updateSidebarWidth(mode.preferredWidth)
         }
 
+        if host.onOpenViewEditor == nil {
+            host.onOpenViewEditor = { [weak self] existingViewId in
+                guard let self else { return }
+                Task { @MainActor in
+                    _ = await self.openViewEditor(existingViewId: existingViewId)
+                }
+            }
+        }
+
+        if host.onOpenManagementSection == nil {
+            host.onOpenManagementSection = { [weak self] section in
+                self?.showManagementSection(section)
+            }
+        }
+
         workspaceToken = host.observeWorkspace { [weak self] snapshot in
             self?.applyWorkspaceSnapshot(snapshot)
         }
@@ -93,8 +135,71 @@ final class WorkspaceRootViewController: UIViewController {
             existing.view.removeFromSuperview()
             existing.removeFromParent()
             mountedManagementController = nil
+            mountedManagementSection = nil
         }
         managementPlaceholderLabel.isHidden = false
+    }
+
+    /// Mounts and reveals the requested P4 pure-UIKit management controller (`Subscriptions`, `Routes`, or `Jobs`).
+    func showManagementSection(_ section: ManagementSection) {
+        managementOverlayContainer.isHidden = false
+        if mountedManagementSection == section, mountedManagementController != nil {
+            return
+        }
+        let target: UIViewController
+        switch section {
+        case .subscriptions: target = subscriptionsController
+        case .routes: target = routesController
+        case .jobs: target = jobsController
+        }
+        mountManagementViewController(target)
+        mountedManagementSection = section
+    }
+
+    /// Opens a live P3 pure-UIKit `ViewEditorViewController` modal sheet backed by `UiViewEditorDriver`.
+    @discardableResult
+    func openViewEditor(
+        existingViewId: String? = nil,
+        canPublishMounts: Bool? = nil
+    ) async -> ViewEditorViewController? {
+        do {
+            let driver = try await host.openViewEditorDriver(
+                existingViewId: existingViewId,
+                canPublishMounts: canPublishMounts
+            )
+            let editor = ViewEditorViewController(host: host, driver: driver)
+            editor.onDismissed = { [weak self] in
+                if self?.activeViewEditorController === editor {
+                    self?.activeViewEditorController = nil
+                }
+            }
+            activeViewEditorController = editor
+            let nav = UINavigationController(rootViewController: editor)
+            nav.modalPresentationStyle = .pageSheet
+            nav.preferredContentSize = CGSize(width: 980, height: 720)
+            if presentedViewController == nil && view.window != nil {
+                present(nav, animated: true)
+            }
+            return editor
+        } catch {
+            host.onErrorPresented?(error.localizedDescription)
+            return nil
+        }
+    }
+
+    private func openImportedWorksBatch(workIds: [String], runCommandId: String) {
+        lastOpenedBatchWorkIds = workIds
+        guard !workIds.isEmpty else { return }
+        let tabId = "tab-batch-\(runCommandId)-\(UUID().uuidString.prefix(6))"
+        Task { @MainActor in
+            _ = await host.dispatchWorkspace(.addViewTab(
+                tabId: tabId,
+                viewId: "batch:\(runCommandId)",
+                title: "Batch \(runCommandId.prefix(8)) (\(workIds.count) works)",
+                layout: .list,
+                select: true
+            ))
+        }
     }
 
     // MARK: - Hierarchy Setup
@@ -186,12 +291,15 @@ final class WorkspaceRootViewController: UIViewController {
     private func applyWorkspaceSnapshot(_ snapshot: WorkspaceSnapshot) {
         currentWorkspace = snapshot
         if let fixed = snapshot.activeFixedEntry {
-            managementOverlayContainer.isHidden = false
-            managementPlaceholderLabel.text = fixed == .routes
-                ? "Routes Management"
-                : "Jobs & Activity"
+            let section: ManagementSection = (fixed == .routes) ? .routes : .jobs
+            showManagementSection(section)
+        } else if case let .independent(viewId) = snapshot.activeTab?.kind,
+                  viewId == "subscriptions"
+        {
+            showManagementSection(.subscriptions)
         } else {
             managementOverlayContainer.isHidden = true
+            clearManagementViewController()
         }
     }
 
