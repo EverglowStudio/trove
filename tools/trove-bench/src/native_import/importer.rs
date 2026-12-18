@@ -11,7 +11,7 @@ use super::{
     snapshot::is_valid_cas_hash,
     state::{ImportState, ResumeFingerprint, TRANSFORM_VERSION},
     version_pins::{build_scope_context, register_offline_version_pins},
-    views::{SavedDailyView, save_daily_views},
+    views::{DailyViewEntry, save_daily_views},
 };
 use clap::{ArgAction, Args};
 use sea_orm::{
@@ -246,7 +246,7 @@ pub struct ImportReport {
     pub version_pin_inserted: usize,
     pub version_pin_already_present: usize,
     pub version_pin_conflicts: usize,
-    pub views: Vec<SavedDailyView>,
+    pub views: Vec<DailyViewEntry>,
     pub timings: PhaseTimingsMs,
     pub peak_rss_kib: Option<u64>,
 }

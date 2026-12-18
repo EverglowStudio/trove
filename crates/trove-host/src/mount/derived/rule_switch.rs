@@ -14,10 +14,10 @@ use tokio_util::sync::CancellationToken;
 use trove_core::library::{
     ItemScalar,
     views::{
-        GroupBinding, GroupValue, Operation, ProviderViewSpec, SavedView,
+        GroupBinding, GroupValue, MountPresetKind, Operation, ProviderViewSpec, ViewMountSpec,
+        ViewRecord,
         presets::{self, NATIVE_VIEW},
         read::ViewReadState,
-        saved::SavedPresetKind,
     },
 };
 use weft_file_host::{
@@ -36,8 +36,32 @@ const MAX_RULE_SWITCH_RETRIES: usize = 3;
 const MAX_PROMOTE_STEPS: usize = 64;
 const MAX_PRUNE_BATCHES: usize = 64;
 
+/// Only enabled `trove:view` records declaring `mount.publish == true` are
+/// publishable as Finder / FSKit mount trees (§05).
+pub fn is_publishable_mount(record: &ViewRecord) -> bool {
+    record.enabled && record.spec.mount.as_ref().is_some_and(|m| m.publish)
+}
+
+/// Borrow the publishable `ViewMountSpec` of `record`, or fail closed when the
+/// view is disabled, has no mount configuration, or has `publish == false`.
+pub fn publishable_mount(record: &ViewRecord) -> crate::Result<&ViewMountSpec> {
+    if !record.enabled {
+        return Err(crate::Error::Invalid(
+            "trove:view must be enabled to publish as a mount",
+        ));
+    }
+    record
+        .spec
+        .mount
+        .as_ref()
+        .filter(|mount| mount.publish)
+        .ok_or(crate::Error::Invalid(
+            "trove:view must declare a publishable mount specification",
+        ))
+}
+
 /// Overlay live runtime plugin `ProviderViewSpec`s onto an authoritative base
-/// provider list (from the CRDT `SavedView` definition) in canonical `id` order.
+/// provider list (from the CRDT `trove:view` mount definition) in canonical `id` order.
 ///
 /// Because this function is completely stateless (never reading stale runtime
 /// providers persisted inside a mounted `ViewPlan` or in-memory process history),
@@ -57,7 +81,7 @@ pub fn overlay_runtime_providers(
     merged.into_values().collect()
 }
 
-/// Decide whether a startup `BoundaryAction::HotSwap` on a saved preset view
+/// Decide whether a startup `BoundaryAction::HotSwap` on a preset mount view
 /// can be safely deferred to background `rule_switch::maintain` (which keeps
 /// the live `Current` generation readable and uses CoW reuse).
 ///
@@ -71,24 +95,24 @@ pub fn can_defer_startup_rule_switch(
     current_encoded: &DerivedPlan,
     opened_plan: &ViewPlan,
 ) -> bool {
-    let opened_saved = SavedView {
-        item_id: String::new(),
+    let opened_mount = ViewMountSpec {
         definition: opened_plan.definition.clone(),
         matching: opened_plan.matching.clone(),
-        enabled: true,
+        subroot: Vec::new(),
+        publish: true,
     };
-    let Some(opened_kind) = opened_saved.preset_kind() else {
+    let Some(opened_kind) = opened_mount.preset_kind() else {
         return false;
     };
     let (old_plan, old_kind) = match decode_plan(current_encoded) {
         Ok(plan) => {
-            let saved = SavedView {
-                item_id: String::new(),
+            let mount = ViewMountSpec {
                 definition: plan.definition.clone(),
                 matching: plan.matching.clone(),
-                enabled: true,
+                subroot: Vec::new(),
+                publish: true,
             };
-            let Some(kind) = saved.preset_kind() else {
+            let Some(kind) = mount.preset_kind() else {
                 return false;
             };
             (plan, kind)
@@ -108,42 +132,50 @@ pub fn can_defer_startup_rule_switch(
         && old_plan.matching == opened_plan.matching
 }
 
-/// Resolve a retained boundary to one authoritative saved program. The
-/// mounted plan only identifies the program. Its provider overlay may be
-/// stale, and two different matching definitions are ambiguous.
-async fn resolve_saved_program(
+/// Resolve a retained boundary to one authoritative publishable `trove:view` mount.
+/// Only enabled views with `spec.mount.as_ref().is_some_and(|m| m.publish)` are matched;
+/// app-only views and Save-As display copies are ignored. The mounted plan only identifies
+/// the program; its provider overlay may be stale, and two distinct matching mount
+/// definitions are ambiguous.
+async fn resolve_view_record(
     files: &FileHost,
     old_plan: &ViewPlan,
-    kind: Option<SavedPresetKind>,
-) -> std::result::Result<Option<SavedView>, ConnectError> {
+    kind: Option<MountPresetKind>,
+) -> std::result::Result<Option<ViewRecord>, ConnectError> {
     let library =
         trove_core::library::Library::local(files.owner(), &old_plan.root.library.workspace_id);
-    let saved_views = library.saved_views();
+    let views = library.view_store();
     for attempt in 0..3usize {
         let mut after = String::new();
-        let mut found: Option<SavedView> = None;
+        let mut found: Option<ViewRecord> = None;
         let mut retry = false;
         loop {
-            match saved_views.list(after, 128).await {
+            match views.list(after, 128).await {
                 Ok(page) => {
-                    for saved in page.entries {
-                        if saved.preset_kind() == kind
-                            && (kind.is_some() || saved.definition == old_plan.definition)
-                            && saved.definition.identity == old_plan.definition.identity
-                            && saved.definition.query == old_plan.definition.query
-                            && saved.definition.unit == old_plan.definition.unit
-                            && saved.definition.dates == old_plan.definition.dates
-                            && saved.definition.minimum_date == old_plan.definition.minimum_date
-                            && saved.definition.order == old_plan.definition.order
-                            && saved.matching == old_plan.matching
+                    for record in page.entries {
+                        if !is_publishable_mount(&record) {
+                            continue;
+                        }
+                        let Some(mount) = record.spec.mount.as_ref() else {
+                            continue;
+                        };
+                        if mount.preset_kind() == kind
+                            && (kind.is_some() || mount.definition == old_plan.definition)
+                            && mount.definition.identity == old_plan.definition.identity
+                            && mount.definition.query == old_plan.definition.query
+                            && mount.definition.unit == old_plan.definition.unit
+                            && mount.definition.dates == old_plan.definition.dates
+                            && mount.definition.minimum_date == old_plan.definition.minimum_date
+                            && mount.definition.order == old_plan.definition.order
+                            && mount.matching == old_plan.matching
                         {
-                            if found
-                                .as_ref()
-                                .is_some_and(|other| other.definition != saved.definition)
-                            {
+                            if found.as_ref().is_some_and(|other| {
+                                other.spec.mount.as_ref().map(|m| &m.definition)
+                                    != Some(&mount.definition)
+                            }) {
                                 return Ok(None);
                             }
-                            found = Some(saved);
+                            found = Some(record);
                         }
                     }
                     if !page.has_more || page.through.is_empty() {
@@ -168,23 +200,23 @@ async fn resolve_saved_program(
         return Ok(found);
     }
     Err(ConnectError::aborted(
-        "saved view listing contended during rule reconciliation",
+        "trove:view listing contended during rule reconciliation",
     ))
 }
 
 /// Rebuild a `ViewPlan` against runtime plugin manifest specs via
-/// `SavedView::compile_with_runtime_providers` with zero CRDT writes.
+/// `ViewMountSpec::compile_with_runtime_providers` with zero CRDT writes.
 /// Preset views re-expand in canonical provider-id order while preserving user
 /// overrides; inline views remain untouched.
 pub fn with_runtime_providers(
     plan: &ViewPlan,
     providers: &[ProviderViewSpec],
 ) -> CatalogResult<ViewPlan> {
-    let saved = SavedView {
-        item_id: String::new(),
+    let mount = ViewMountSpec {
         definition: plan.definition.clone(),
         matching: plan.matching.clone(),
-        enabled: true,
+        subroot: Vec::new(),
+        publish: true,
     };
     let state = ViewReadState {
         space: plan.root.library.clone(),
@@ -193,7 +225,7 @@ pub fn with_runtime_providers(
             change_head: plan.generation.change_head,
         },
     };
-    saved
+    mount
         .compile_with_runtime_providers(providers, &state)
         .map_err(catalog_error)
 }
@@ -603,7 +635,7 @@ pub(crate) async fn prepare_rule_switch_candidate(
                 &preparing.binding.input.version,
             )
             .map_err(catalog_error)?;
-        let prepared_plan = saved_plan(&rebound, &root)?;
+        let prepared_plan = mount_plan(&rebound, &root)?;
         if prepared_plan.digest != desired.plan.digest || prepared_plan.root != desired.plan.root {
             return Err(CatalogError::Conflict);
         }
@@ -737,11 +769,11 @@ pub(super) async fn plan_rule_switch(
     if old_plan.root.library != input.space || old_plan.node(&root).is_err() {
         return Err(crate::Error::Invalid("invalid retained view root"));
     }
-    let mounted = SavedView {
-        item_id: String::new(),
+    let mounted = ViewMountSpec {
         definition: old_plan.definition.clone(),
         matching: old_plan.matching.clone(),
-        enabled: true,
+        subroot: Vec::new(),
+        publish: true,
     };
     let migrated = (!verified)
         .then(|| old_plan.legacy_preset_kind_for_migration(FORMAT, &root, &encoded.digest))
@@ -751,22 +783,42 @@ pub(super) async fn plan_rule_switch(
         // Inline programs, including pure FileHash, have no runtime rules.
         return Ok(None);
     }
-    let (saved, effective) = match resolve_saved_program(files, &old_plan, kind).await? {
-        Some(saved) => {
-            let effective =
-                overlay_runtime_providers(&saved.definition.providers, runtime_providers);
-            (saved, effective)
+    let (base_mount, effective) = match resolve_view_record(files, &old_plan, kind).await? {
+        Some(record) => {
+            let Some(mount) = record
+                .spec
+                .mount
+                .filter(|m| record.enabled && m.publish)
+            else {
+                return Ok(None);
+            };
+            let effective = overlay_runtime_providers(&mount.definition.providers, runtime_providers);
+            (mount, effective)
         }
-        // A verified standalone preset has no saved base providers.
-        None if verified => (mounted, overlay_runtime_providers(&[], runtime_providers)),
+        // A verified standalone preset has no persisted base providers.
+        None if verified => (mounted.clone(), overlay_runtime_providers(&[], runtime_providers)),
         None => return Ok(None),
     };
+    let target_mount = base_mount.with_runtime_providers(&effective)?;
+    if verified {
+        let current_mount = ViewMountSpec {
+            definition: old_plan.definition.clone(),
+            matching: old_plan.matching.clone(),
+            subroot: base_mount.subroot.clone(),
+            publish: true,
+        };
+        // Use the dedicated mount-only digest (§05) so app-level edits to `name`,
+        // `presentation`, `actions`, or app `query`/random seeds NEVER trigger a mount rebuild.
+        if current_mount.mount_plan_digest()? == target_mount.mount_plan_digest()? {
+            return Ok(None);
+        }
+    }
     let state = ViewReadState {
         space: input.space.clone(),
         version: input.version.clone(),
     };
-    let new_plan = saved.compile_with_runtime_providers(&effective, &state)?;
-    let plan = saved_plan(&new_plan, &root).map_err(weft_file_host::Error::from)?;
+    let new_plan = target_mount.compile_with_runtime_providers(&effective, &state)?;
+    let plan = mount_plan(&new_plan, &root).map_err(weft_file_host::Error::from)?;
     if plan.root != encoded.root {
         return Err(crate::Error::Invalid("retained view root changed"));
     }

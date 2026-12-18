@@ -51,7 +51,7 @@ fn binding_for(plan: &ViewPlan, input: DerivedInputVersion) -> DerivedBinding {
     DerivedBinding {
         generation_id: new_id(),
         input,
-        plan: saved_plan(plan, &plan.root).unwrap(),
+        plan: mount_plan(plan, &plan.root).unwrap(),
     }
 }
 
@@ -908,16 +908,21 @@ async fn exercise_similar_media_bucket_cow_refresh() {
     )
     .await;
 
-    let saved = library.saved_views();
-    saved.initialize().await.unwrap();
+    let views = library.view_store();
+    views.initialize().await.unwrap();
     let (def, matching) = presets::similar_media_program().unwrap();
-    let view_item = saved
-        .create("similar-media".into(), None, def, matching, true)
+    let view_item = views
+        .create(
+            "similar-media".into(),
+            None,
+            ViewSpec::for_mount("similar-media", def, matching, Vec::new(), true),
+            true,
+        )
         .await
         .unwrap()
-        .created_items["view"]
+        .created_items[CREATED_VIEW]
         .clone();
-    let plan = saved.open(view_item).await.unwrap();
+    let plan = views.open_mount(view_item).await.unwrap();
 
     let ns = Arc::new(Namespace::for_mount(owner.clone(), host.management(), None));
     let mut options = config.options();
@@ -933,7 +938,7 @@ async fn exercise_similar_media_bucket_cow_refresh() {
         boundary_id: new_id(),
         parent: OccurrenceId::ROOT,
         name: "similar-media".into(),
-        plan: saved_plan(&plan, &plan.root).unwrap(),
+        plan: mount_plan(&plan, &plan.root).unwrap(),
     };
     let initial_ref = Box::pin(mount.prepare_derived(request.clone()))
         .await
@@ -1266,16 +1271,21 @@ async fn similar_media_managed_soft_delete_handles_identical_duplicates_and_rest
     )
     .await;
 
-    let saved = library.saved_views();
-    saved.initialize().await.unwrap();
+    let views = library.view_store();
+    views.initialize().await.unwrap();
     let (def, matching) = presets::similar_media_program().unwrap();
-    let view_item = saved
-        .create("similar-media".into(), None, def, matching, true)
+    let view_item = views
+        .create(
+            "similar-media".into(),
+            None,
+            ViewSpec::for_mount("similar-media", def, matching, Vec::new(), true),
+            true,
+        )
         .await
         .unwrap()
-        .created_items["view"]
+        .created_items[CREATED_VIEW]
         .clone();
-    let plan = saved.open(view_item.clone()).await.unwrap();
+    let plan = views.open_mount(view_item.clone()).await.unwrap();
 
     let ns = Arc::new(Namespace::for_mount(owner.clone(), host.management(), None));
     let mut options = config.options();
@@ -1294,7 +1304,7 @@ async fn similar_media_managed_soft_delete_handles_identical_duplicates_and_rest
                 boundary_id: boundary_id.clone(),
                 parent: OccurrenceId::ROOT,
                 name: "similar-media".into(),
-                plan: saved_plan(&plan, &plan.root).unwrap(),
+                plan: mount_plan(&plan, &plan.root).unwrap(),
             })
             .await
             .unwrap(),
@@ -1442,9 +1452,10 @@ async fn similar_media_managed_soft_delete_handles_identical_duplicates_and_rest
             .unwrap(),
         band_directory_key
     );
-    let refreshed_plan = saved.open(view_item.clone()).await.unwrap();
-    let exact_after_delete = saved
-        .page(
+    let view_store = library.view_store();
+    let refreshed_plan = view_store.open_mount(view_item.clone()).await.unwrap();
+    let exact_after_delete = view_store
+        .page_mount(
             view_item.clone(),
             ViewPageRequest {
                 view: refreshed_plan.definition.identity.clone(),
@@ -1484,9 +1495,9 @@ async fn similar_media_managed_soft_delete_handles_identical_duplicates_and_rest
         None,
     )
     .await;
-    let after_recluster_plan = saved.open(view_item.clone()).await.unwrap();
-    let exact_while_deleted = saved
-        .page(
+    let after_recluster_plan = view_store.open_mount(view_item.clone()).await.unwrap();
+    let exact_while_deleted = view_store
+        .page_mount(
             view_item.clone(),
             ViewPageRequest {
                 view: after_recluster_plan.definition.identity.clone(),
@@ -1517,9 +1528,9 @@ async fn similar_media_managed_soft_delete_handles_identical_duplicates_and_rest
         )
         .await
         .unwrap();
-    let restored_plan = saved.open(view_item.clone()).await.unwrap();
-    let exact_after_restore = saved
-        .page(
+    let restored_plan = view_store.open_mount(view_item.clone()).await.unwrap();
+    let exact_after_restore = view_store
+        .page_mount(
             view_item,
             ViewPageRequest {
                 view: restored_plan.definition.identity.clone(),

@@ -134,7 +134,7 @@ async fn bind(lib: &Library, ns: &Namespace, rated: bool) -> DerivedBinding {
         .unwrap();
     let input = input(lib).await;
     let plan = ns
-        .prepare(&saved_plan(&plan, &plan.root).unwrap(), &input)
+        .prepare(&mount_plan(&plan, &plan.root).unwrap(), &input)
         .await
         .unwrap();
     DerivedBinding {
@@ -525,7 +525,7 @@ async fn fresh_query_files(
         .unwrap();
     let input = input(lib).await;
     let prepared = ns
-        .prepare(&saved_plan(&plan, &plan.root).unwrap(), &input)
+        .prepare(&mount_plan(&plan, &plan.root).unwrap(), &input)
         .await
         .unwrap();
     let binding = DerivedBinding {
@@ -662,7 +662,7 @@ async fn source_tree_non_local_step_predicate_forces_full_refresh_and_drops_stal
         boundary_id: uuid::Uuid::now_v7().to_string(),
         parent: OccurrenceId::ROOT,
         name: "sources".into(),
-        plan: saved_plan(&plan, &plan.root).unwrap(),
+        plan: mount_plan(&plan, &plan.root).unwrap(),
     };
     let initial_root = mount.prepare_derived(request.clone()).await.unwrap();
     let published = generation::install_generation(&catalog, initial_root, None).await;
@@ -859,7 +859,7 @@ async fn source_tree_local_insert_narrows_and_creator_relation_forces_full_refre
         boundary_id: uuid::Uuid::now_v7().to_string(),
         parent: OccurrenceId::ROOT,
         name: "local-sources".into(),
-        plan: saved_plan(&local_plan, &local_plan.root).unwrap(),
+        plan: mount_plan(&local_plan, &local_plan.root).unwrap(),
     };
     let initial_root = mount.prepare_derived(request.clone()).await.unwrap();
     let published = generation::install_generation(&catalog, initial_root, None).await;
@@ -951,7 +951,7 @@ async fn source_tree_local_insert_narrows_and_creator_relation_forces_full_refre
     let creator_input = input(&lib).await;
     let creator_prepared = ns
         .prepare(
-            &saved_plan(&creator_plan, &creator_plan.root).unwrap(),
+            &mount_plan(&creator_plan, &creator_plan.root).unwrap(),
             &creator_input,
         )
         .await
@@ -1062,7 +1062,7 @@ async fn imported_file_binding(lib: &Library, ns: &Namespace) -> DerivedBinding 
     let plan = imported_file_plan(lib).await;
     let input = input(lib).await;
     let plan = ns
-        .prepare(&saved_plan(&plan, &plan.root).unwrap(), &input)
+        .prepare(&mount_plan(&plan, &plan.root).unwrap(), &input)
         .await
         .unwrap();
     DerivedBinding {
@@ -1746,7 +1746,7 @@ async fn objects_view_localizes_representation_edges_and_matches_full_rebuild() 
     let ns = Namespace::new(owner.clone());
     let initial_input = input(&lib).await;
     let prepared = ns
-        .prepare(&saved_plan(&plan, &plan.root).unwrap(), &initial_input)
+        .prepare(&mount_plan(&plan, &plan.root).unwrap(), &initial_input)
         .await
         .unwrap();
     let mut binding = DerivedBinding {
@@ -2156,7 +2156,7 @@ async fn location_tree_with_related_author_exists_predicate_invalidates_on_autho
     let ns = Namespace::new(owner.clone());
     let initial_input = input(&lib).await;
     let prepared = ns
-        .prepare(&saved_plan(&plan, &plan.root).unwrap(), &initial_input)
+        .prepare(&mount_plan(&plan, &plan.root).unwrap(), &initial_input)
         .await
         .unwrap();
     let mut binding = DerivedBinding {
@@ -2394,7 +2394,7 @@ async fn objects_view_multi_page_first_links_merges_candidates_before_visibility
     let ns = Namespace::new(owner.clone());
     let initial_input = input(&lib).await;
     let prepared = ns
-        .prepare(&saved_plan(&plan, &plan.root).unwrap(), &initial_input)
+        .prepare(&mount_plan(&plan, &plan.root).unwrap(), &initial_input)
         .await
         .unwrap();
     let mut binding = DerivedBinding {

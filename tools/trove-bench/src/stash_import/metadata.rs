@@ -427,7 +427,7 @@ pub async fn audit(source: &Source, library: &Library, owner: &Arc<Owner>) -> Re
     })
 }
 
-/// Explicit generic indexed source restriction, shared by audits and saved views.
+/// Explicit generic indexed source restriction, shared by audits and views.
 pub fn snapshot_predicate(snapshot: &str) -> ItemPredicate {
     ItemFilter {
         types: Vec::new(),

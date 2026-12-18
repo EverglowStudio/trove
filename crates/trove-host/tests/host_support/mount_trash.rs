@@ -14,7 +14,7 @@ use std::{
 };
 use trove_core::library::{
     Library,
-    views::{ViewLookupRequest, presets, saved::CREATED_VIEW},
+    views::{CREATED_VIEW, ViewLookupRequest, ViewSpec, presets},
 };
 use trove_host::{TroveHost, mount::derived};
 use trove_management::{
@@ -82,7 +82,7 @@ async fn select(
         })
         .await
         .unwrap();
-    let view = library.saved_views().open(view.to_owned()).await.unwrap();
+    let view = library.view_store().open_mount(view.to_owned()).await.unwrap();
     let candidate = catalog
         .begin_derived(
             &mount_id,
@@ -90,7 +90,7 @@ async fn select(
                 boundary_id: id(),
                 parent: OccurrenceId::ROOT,
                 name: "date-type".into(),
-                plan: derived::saved_plan(&view, &view.root).unwrap(),
+                plan: derived::mount_plan(&view, &view.root).unwrap(),
             },
         )
         .await
@@ -192,15 +192,20 @@ async fn round_trip(signed: bool) {
     let node = nas.owner().identity().to_owned();
     let library = Library::local(nas.owner(), workspace);
     library.catalog().initialize().await.unwrap();
-    library.saved_views().initialize().await.unwrap();
+    library.view_store().initialize().await.unwrap();
     let definition = presets::date_type();
     let query = presets::registry()
         .unwrap()
         .compile(&definition.query)
         .unwrap();
     let view = library
-        .saved_views()
-        .create(id(), None, definition, query, true)
+        .view_store()
+        .create(
+            id(),
+            None,
+            ViewSpec::for_mount("date-type", definition, query, Vec::new(), true),
+            true,
+        )
         .await
         .unwrap()
         .created_items[CREATED_VIEW]
@@ -343,11 +348,11 @@ async fn round_trip(signed: bool) {
         library.state().await.unwrap().applied_version,
     )
     .await;
-    let hidden = replica.saved_views().open(view.clone()).await.unwrap();
+    let hidden = replica.view_store().open_mount(view.clone()).await.unwrap();
     assert!(
         replica
-            .saved_views()
-            .lookup(
+            .view_store()
+            .lookup_mount(
                 view.clone(),
                 ViewLookupRequest {
                     view: hidden.definition.identity,

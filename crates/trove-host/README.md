@@ -23,9 +23,16 @@ remote/pair headers. The ordinary `run` command adds no TCP listener.
 Same-instance callers use Rust; IPC callers use the existing typed
 Connect API and `trove --socket …` CLI.
 
-The platform socket serves existing Item/route/relay controls. File-byte reads
-use the same-instance Rust API below. macOS mounting is an explicit additional
-lifetime, described below; no HTTP player listener is added.
+The platform socket serves existing Item/route/relay controls, `CatalogSearch`
+(including `CatalogSearch/Readiness`), and authorized local `FileHttp` / `FileService`
+blob reads (`weft_core::server::serve_unix_service_with_files`). The UDS file
+authorizer verifies on the local `Owner` that the requested BLAKE3 blob hash belongs
+to an alive, `Ready` `File` Item in an authorized workspace (or the explicit
+`x-trove-workspace` header) and rejects forwarded `x-weft-pair` / `x-weft-remote`
+headers. `TroveHost::revoke_file_hash(&hash)` immediately invalidates previously
+issued `FileHttp` read tickets (also invoked when managed trash deletes a file).
+Same-instance callers may also use `read_file` directly. macOS mounting is an
+explicit additional lifetime, described below; no HTTP player listener is added.
 
 Account-private RPCs use the same platform socket with an explicit host
 authorizer. The private OS boundary does not replace the per-account capability;
@@ -557,25 +564,30 @@ paths plus `mount_path`, `mount_id` and `mount_session`. SIGINT/SIGTERM during
 startup or operation enters the same owned close path. The original `init`
 and `run` command contracts remain available on native Unix.
 
-Both mount commands accept repeated `--view SAVED_ITEM_UUID[/PATH]=NAME` selections:
+Both mount commands accept repeated `--view VIEW_ITEM_UUID[/PATH]=NAME` selections:
 
 ```sh
 trove-daemon --data-root /private/path/library --cas-root /private/path/cas mount \
   --workspace-id library --root-item-id ROOT_ITEM_UUID \
   --mount-id MOUNT_UUID --mount-path '/Volumes/Trove Library' \
   --volume-name 'Trove Library' --uid 501 --gid 20 \
-  --view 'FIRST_SAVED_ITEM_UUID=rated' \
-  --view 'SECOND_SAVED_ITEM_UUID/Stash %2F/data=stash'
+  --view 'FIRST_VIEW_ITEM_UUID=rated' \
+  --view 'SECOND_VIEW_ITEM_UUID/Stash %2F/data=stash'
 ```
 
-Each ID identifies an existing `Library::saved_views()` Metadata Item in the
-selected workspace. The command opens its exact saved program on the same Owner
-and publishes its root through `TroveHost::publish_view` beneath the attached
-mount's actual root occurrence. It creates no View definition or query. Each
-published child is read-only; ordinary root entries retain their usual behavior.
-An optional visible subdirectory path is resolved through the saved View's exact
-lookup API. The selected directory becomes the publication root; its ancestors
-are omitted from the mount. Missing paths and file leaves fail explicitly.
+Each ID identifies an existing `Library::view_store()` (`trove:view`) Metadata Item in the
+selected workspace whose record is enabled (`enabled == true`) and carries a publishable
+mount specification (`spec.mount.publish == true`). The command opens its exact mount
+program on the same Owner and publishes its root through `TroveHost::publish_view`
+beneath the attached mount's actual root occurrence. It creates no View definition or
+query. Each published child is read-only; ordinary root entries retain their usual
+behavior. Mount change detection tracks `mount.mount_plan_digest()` so edits to
+app-level `name`, `presentation`, `actions`, or app `query`/random seeds never rebuild
+a mount boundary.
+An optional visible subdirectory path (composed after any `spec.mount.subroot`) is
+resolved through the view's exact `lookup_mount` API. The selected directory becomes
+the publication root; its ancestors are omitted from the mount. Missing paths and file
+leaves fail explicitly.
 Names are NFC-normalized single UTF-8 components, including Chinese. Empty or
 whitespace-only names, control characters, path separators, dot components,
 reserved publisher names, and names over 255 UTF-8 bytes are rejected. Duplicate
@@ -583,16 +595,32 @@ Item UUIDs or normalized names and more than 32 selections fail before host open
 Diagnostics do not echo the supplied View values.
 
 The management store reserves publication and boundary UUIDv7s once for each
-mount, root occurrence and saved Item. Reopening the same mapping reuses its
+mount, root occurrence and `trove:view` Item. Reopening the same mapping reuses its
 current boundary, materialized generation and directory identity.
 Library input changes remain the shared host's refresh responsibility. A changed
-entry name or saved program conflicts with the existing boundary, and an
+entry name or mount program conflicts with the existing boundary, and an
 unfinished candidate fails explicitly. Omitting `--view` preserves ordinary
 mount behavior, including already persisted boundaries; it does not remove them.
 Selections publish in argument order; completed boundaries remain durable if a
 later selection fails.
 Startup publication errors, signals and host failures all await normal close,
 retaining both the operation and cleanup errors.
+
+### Isolated legacy view migration rehearsal
+
+```sh
+trove-daemon views migrate-rehearsal \
+  --snapshot /private/path/legacy-views.json \
+  --target-root /private/path/empty-rehearsal-dir \
+  --workspace rehearsal-workspace
+```
+
+`views migrate-rehearsal` exercises `trove_core::library::views::migration_tool`
+against an isolated fresh database (strictly refusing non-empty directories, symlinks,
+default daily data roots, or any ancestor containing an existing library). It plans,
+executes, verifies idempotent replay, reconciles every converted `trove:view` item and
+optional recovery map (`--recovery`), cleanly closes the rehearsal host, and prints a
+JSON verification report.
 
 ### Daily Mac: local library and CAS, remote reads
 
@@ -618,7 +646,7 @@ absolute paths to regular files. Neither JSON file nor the token may have group
 or other permissions (`0400` works).
 
 The daemon validates the mapping, HTTPS origin, trust certificate and token
-locally before opening the library. Startup, browsing the six saved Views and
+locally before opening the library. Startup, browsing the six published Views and
 reading locally available data need no connection to the NAS. On a remote block
 cache miss, Weft checks the peer's identity over the authenticated connection
 before requesting bytes. An unreachable peer, denial or identity mismatch
@@ -630,7 +658,7 @@ mount command and use the same workspace ID on both sides of the mapping.
 The host reserves the configured Pair ID before opening local services and
 verifies the NAS node on every connection. It keeps the credentials in the
 supplied private files. On a cold replica it waits up to 120 seconds for the
-specified root and saved View Items. A warm replica can publish its existing
+specified root and `trove:view` Items. A warm replica can publish its existing
 Views while offline. Committed Item updates reach the existing local View
 publisher, and file bytes are read through the block cache on demand.
 
@@ -690,11 +718,11 @@ multiple View selections, name/UUID validation and stable publication identities
 The macOS `remote_read_tests` validate both commands with local credential files
 and a loopback socket that records unexpected connections. The
 `mount::tests::offline` contracts use a temporary library to reopen and page
-six saved Views (including selected subdirectories), check multi-parent file identity across cutover and exercise
+six `trove:view` items (including selected subdirectories), check multi-parent file identity across cutover and exercise
 real file-host directory pages during and after a failed cold read. Neither
 contract attaches an OS volume or needs media or a NAS.
 The external-CAS subprocess contract uses real SQLite/CAS and normal daemon
-signal shutdown. The separately ignored SavedView contract requires the enabled
+signal shutdown. The separately ignored `trove:view` contract requires the enabled
 production `weftfs` extension and `TROVE_DAEMON_VIEW_RUN_ROOT` pointing at an
 existing directory reserved for central native validation. Use a short canonical
 path such as `/private/tmp/trove-views` to fit Darwin's Unix socket limit.

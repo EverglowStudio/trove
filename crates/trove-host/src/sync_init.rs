@@ -570,7 +570,7 @@ pub struct SyncInitOptions {
     pub workspace_id: String,
     pub frozen_target: Option<FrozenTarget>,
     pub root_item_id: Option<String>,
-    pub saved_view_ids: Vec<String>,
+    pub view_ids: Vec<String>,
     pub work_body_ids: Vec<String>,
     pub select_all_work_bodies: bool,
     pub timeout: Duration,
@@ -592,11 +592,9 @@ impl SyncInitOptions {
                 "--root-item-id requires a canonical UUID",
             ));
         }
-        for id in &self.saved_view_ids {
+        for id in &self.view_ids {
             if !is_canonical_uuid(id) {
-                return Err(SyncError::InvalidInput(
-                    "--saved-view requires a canonical UUID",
-                ));
+                return Err(SyncError::InvalidInput("--view requires a canonical UUID"));
             }
         }
         for id in &self.work_body_ids {
@@ -674,21 +672,21 @@ pub struct RootCheckReport {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct VerifiedSavedView {
+pub struct VerifiedView {
     pub item_id: String,
     pub view_id: String,
     pub enabled: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SavedViewsCheckReport {
+pub struct ViewsCheckReport {
     pub checked: bool,
     pub ready: bool,
     pub expected_count: usize,
     pub verified_count: usize,
     pub total_discovered: usize,
     pub missing_ids: Vec<String>,
-    pub views: Vec<VerifiedSavedView>,
+    pub views: Vec<VerifiedView>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -704,7 +702,7 @@ pub struct WorkBodiesCheckReport {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VerificationReport {
     pub root: RootCheckReport,
-    pub saved_views: SavedViewsCheckReport,
+    pub views: ViewsCheckReport,
     pub work_bodies: WorkBodiesCheckReport,
 }
 
@@ -1002,16 +1000,16 @@ pub async fn run_sync_init(
             "root item check failed",
         )));
     }
-    if !checks.saved_views.ready {
+    if !checks.views.ready {
         emit_failed(
             progress,
-            FailureCursor::SavedViewsCheckFailed,
+            FailureCursor::ViewsCheckFailed,
             converged.local_applied_ops,
             converged.local_change_head,
             converged.local_pending,
         );
         return Err(Error::from(SyncError::VerificationFailed(
-            "saved_view check failed",
+            "view check failed",
         )));
     }
     if !checks.work_bodies.ready {
@@ -1517,27 +1515,27 @@ async fn drive_verified_session(
 
         if let Some(emitter) = progress {
             emitter.emit(ProgressUpdate {
-                phase: "verifying_saved_views",
+                phase: "verifying_views",
                 view: None,
                 items_done: converged.local_applied_ops,
                 pages_done: converged.local_change_head,
                 pending: converged.local_pending,
-                cursor: ProgressCursor::VerifyingSavedViews {
+                cursor: ProgressCursor::VerifyingViews {
                     route_generation: attempt_generation,
-                    expected: options.saved_view_ids.len(),
+                    expected: options.view_ids.len(),
                 },
             })?;
         }
-        let saved_views_check = await_bounded(
+        let views_check = await_bounded(
             host,
             cancel,
             deadline,
-            "verifying_saved_views",
+            "verifying_views",
             DeadlineCounters {
                 local_pending: converged.local_pending,
                 ..Default::default()
             },
-            verify_saved_views(owner, &options.workspace_id, &options.saved_view_ids),
+            verify_views(owner, &options.workspace_id, &options.view_ids),
         )
         .await?;
 
@@ -1561,7 +1559,7 @@ async fn drive_verified_session(
 
         let checks = VerificationReport {
             root: root_check,
-            saved_views: saved_views_check,
+            views: views_check,
             work_bodies: work_bodies_check,
         };
 
@@ -1989,19 +1987,19 @@ async fn verify_root(
     }
 }
 
-async fn verify_saved_views(
+async fn verify_views(
     owner: &Arc<Owner>,
     workspace_id: &str,
     expected_ids: &[String],
-) -> Result<SavedViewsCheckReport> {
+) -> Result<ViewsCheckReport> {
     let library = Library::local(owner.clone(), workspace_id);
-    let saved_views = library.saved_views();
+    let views = library.view_store();
 
     // Retry briefly if a concurrent replication batch advances change_head mid-page.
     let discovered = {
         let mut attempt = 0u8;
         loop {
-            match list_all_saved_views(&saved_views).await {
+            match list_all_views(&views).await {
                 Ok(list) => break list,
                 Err(error) if error.code == ErrorCode::Aborted && attempt < 3 => {
                     attempt += 1;
@@ -2011,7 +2009,7 @@ async fn verify_saved_views(
         }
     };
 
-    let by_id: BTreeMap<String, VerifiedSavedView> = discovered
+    let by_id: BTreeMap<String, VerifiedView> = discovered
         .into_iter()
         .map(|view| (view.item_id.clone(), view))
         .collect();
@@ -2023,7 +2021,7 @@ async fn verify_saved_views(
         if by_id.contains_key(*id) {
             verified_expected += 1;
         } else {
-            match saved_views.get((*id).to_owned()).await {
+            match views.get((*id).to_owned()).await {
                 Ok(_) => verified_expected += 1,
                 Err(error)
                     if matches!(
@@ -2044,7 +2042,7 @@ async fn verify_saved_views(
     } else {
         verified_expected
     };
-    Ok(SavedViewsCheckReport {
+    Ok(ViewsCheckReport {
         checked: true,
         ready: missing_ids.is_empty(),
         expected_count: unique_expected.len(),
@@ -2055,18 +2053,24 @@ async fn verify_saved_views(
     })
 }
 
-async fn list_all_saved_views(
-    saved_views: &trove_core::library::views::saved::SavedViews<'_>,
-) -> std::result::Result<Vec<VerifiedSavedView>, ConnectError> {
+async fn list_all_views(
+    views: &trove_core::library::views::ViewStore<'_>,
+) -> std::result::Result<Vec<VerifiedView>, ConnectError> {
     let mut after = String::new();
     let mut out = Vec::new();
     loop {
-        let page = saved_views.list(after.clone(), 128).await?;
-        for view in page.entries {
-            out.push(VerifiedSavedView {
-                item_id: view.item_id,
-                view_id: view.definition.identity.id,
-                enabled: view.enabled,
+        let page = views.list(after.clone(), 128).await?;
+        for record in page.entries {
+            let view_id = record
+                .spec
+                .mount
+                .as_ref()
+                .map(|mount| mount.definition.identity.id.clone())
+                .unwrap_or_else(|| record.spec.name.clone());
+            out.push(VerifiedView {
+                item_id: record.item_id,
+                view_id,
+                enabled: record.enabled,
             });
         }
         if !page.has_more {
@@ -2929,7 +2933,7 @@ mod tests {
             workspace_id: "ws-expected".into(),
             frozen_target: None,
             root_item_id: None,
-            saved_view_ids: Vec::new(),
+            view_ids: Vec::new(),
             work_body_ids: Vec::new(),
             select_all_work_bodies: false,
             timeout: Duration::from_secs(30),
@@ -3008,7 +3012,7 @@ mod tests {
             workspace_id: "sync-unit".into(),
             frozen_target: None,
             root_item_id: None,
-            saved_view_ids: Vec::new(),
+            view_ids: Vec::new(),
             work_body_ids: Vec::new(),
             select_all_work_bodies: false,
             timeout: Duration::from_secs(60),

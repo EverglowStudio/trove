@@ -9,7 +9,7 @@ use trove_core::library::{
             SOURCE_ROOT_ID, fact_properties,
         },
     },
-    views::saved::CREATED_VIEW,
+    views::{CREATED_VIEW, ViewSpec},
 };
 use weft_core::{
     items::{ItemPropertyDefinition, ItemSchemaValueType, PROPERTY_SCHEMA_TYPE},
@@ -126,32 +126,32 @@ async fn work_sources(library: &Library, work: &str) -> BTreeSet<String> {
 }
 
 async fn save(library: &Library, snapshot: &str) -> String {
-    let saved = library.saved_views();
-    metadata::check_receipt(&saved.initialize().await.unwrap()).unwrap();
+    let views = library.view_store();
+    metadata::check_receipt(&views.initialize().await.unwrap()).unwrap();
     let (definition, matching) = program(snapshot, snapshot).unwrap();
     let command = format!("save:{snapshot}");
-    let first = saved
-        .create(
-            command.clone(),
-            None,
-            definition.clone(),
-            matching.clone(),
-            true,
-        )
+    let spec = ViewSpec::for_mount(
+        "source-tree",
+        definition.clone(),
+        matching.clone(),
+        Vec::new(),
+        true,
+    );
+    let first = views
+        .create(command.clone(), None, spec.clone(), true)
         .await
         .unwrap();
-    let repeated = saved
-        .create(command, None, definition.clone(), matching.clone(), true)
-        .await
-        .unwrap();
+    let repeated = views.create(command, None, spec, true).await.unwrap();
     metadata::check_receipt(&first).unwrap();
     metadata::check_receipt(&repeated).unwrap();
     assert!(repeated.receipt.duplicate);
     assert_eq!(first.created_items, repeated.created_items);
     let id = first.created_items[CREATED_VIEW].clone();
-    let stored = saved.get(id.clone()).await.unwrap();
-    assert_eq!(stored.definition, definition);
-    assert_eq!(stored.matching, matching);
+    let stored = views.get(id.clone()).await.unwrap();
+    let mount = stored.spec.mount.as_ref().expect("source-tree mount spec");
+    assert_eq!(mount.definition, definition);
+    assert_eq!(mount.matching, matching);
+    assert!(mount.publish);
     assert!(stored.enabled);
     id
 }
@@ -160,8 +160,8 @@ async fn save(library: &Library, snapshot: &str) -> String {
 // Verify complete names through lookup rather than treating a page count as
 // proof that the source graph is reachable.
 async fn walk(library: &Library, id: &str) -> Vec<(DirectoryKey, ViewEntry)> {
-    let saved = library.saved_views();
-    let plan = saved.open(id.into()).await.unwrap();
+    let views = library.view_store();
+    let plan = views.open_mount(id.into()).await.unwrap();
     let mut pending = vec![plan.root.clone()];
     let mut visited = BTreeSet::new();
     let mut rows = Vec::new();
@@ -172,8 +172,8 @@ async fn walk(library: &Library, id: &str) -> Vec<(DirectoryKey, ViewEntry)> {
         let mut after = String::new();
         loop {
             assert!(cursors.insert(after.clone()), "repeated page cursor");
-            let page = saved
-                .page(
+            let page = views
+                .page_mount(
                     id.into(),
                     ViewPageRequest {
                         view: plan.definition.identity.clone(),
@@ -198,12 +198,16 @@ async fn walk(library: &Library, id: &str) -> Vec<(DirectoryKey, ViewEntry)> {
                     name: entry.name.clone(),
                 };
                 assert_eq!(
-                    saved.lookup(id.into(), lookup.clone()).await.unwrap().entry,
+                    views
+                        .lookup_mount(id.into(), lookup.clone())
+                        .await
+                        .unwrap()
+                        .entry,
                     Some(entry.clone())
                 );
                 assert!(
-                    saved
-                        .lookup(
+                    views
+                        .lookup_mount(
                             id.into(),
                             ViewLookupRequest {
                                 name: format!("wrong-{}", entry.name),
@@ -861,15 +865,16 @@ async fn saved_program_reads_native_and_stash_leaves_without_creator_groups() {
         &file_definition.tree.operation,
         Operation::LocationTree { .. }
     ));
-    let saved = library.saved_views();
-    saved.initialize().await.unwrap();
+    let views = library.view_store();
+    views.initialize().await.unwrap();
     let mut rows = Vec::new();
     for (key, definition, matching) in [
         ("stash-tree", stash_definition, stash_matching),
         ("file-tree", file_definition, file_matching),
     ] {
-        let receipt = saved
-            .create(key.into(), None, definition, matching, true)
+        let spec = ViewSpec::for_mount(key, definition, matching, Vec::new(), true);
+        let receipt = views
+            .create(key.into(), None, spec, true)
             .await
             .unwrap();
         rows.extend(walk(&library, &receipt.created_items[CREATED_VIEW]).await);

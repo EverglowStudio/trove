@@ -85,7 +85,7 @@ async fn compilation_rejects_stale_input_and_rebinds_the_saved_definition_after_
     };
     let views = Views::new(&library, registry.clone(), vec![definition.clone()]).unwrap();
     let plan = views.open(&definition.identity).await.unwrap();
-    let saved = saved_plan(&plan, &plan.root).unwrap();
+    let saved = mount_plan(&plan, &plan.root).unwrap();
     let input = DerivedInputVersion {
         space: library.space(),
         version: (&library.state().await.unwrap()).into(),
@@ -335,7 +335,7 @@ async fn check_published_directory(duplicates: usize, suffix_match: bool) {
                 boundary_id: uuid::Uuid::now_v7().to_string(),
                 parent: OccurrenceId::ROOT,
                 name: "Works".into(),
-                plan: saved_plan(&plan, &plan.root).unwrap(),
+                plan: mount_plan(&plan, &plan.root).unwrap(),
             },
         )
         .await
@@ -595,18 +595,18 @@ async fn view_priority_classification_and_entry_guardrail_separate_foreground_fr
         .await
         .unwrap();
 
-    let enc_date = saved_plan(&date_plan, &date_plan.root).unwrap();
-    let enc_native = saved_plan(&native_plan, &native_plan.root).unwrap();
-    let enc_rated = saved_plan(&rated_plan, &rated_plan.root).unwrap();
-    let enc_imported = saved_plan(&imported_plan, &imported_plan.root).unwrap();
-    let enc_objects = saved_plan(&objects_plan, &objects_plan.root).unwrap();
+    let enc_date = mount_plan(&date_plan, &date_plan.root).unwrap();
+    let enc_native = mount_plan(&native_plan, &native_plan.root).unwrap();
+    let enc_rated = mount_plan(&rated_plan, &rated_plan.root).unwrap();
+    let enc_imported = mount_plan(&imported_plan, &imported_plan.root).unwrap();
+    let enc_objects = mount_plan(&objects_plan, &objects_plan.root).unwrap();
     let sim_plan = library
         .views()
         .unwrap()
         .open(&presets::similar_media().identity)
         .await
         .unwrap();
-    let enc_similar = saved_plan(&sim_plan, &sim_plan.root).unwrap();
+    let enc_similar = mount_plan(&sim_plan, &sim_plan.root).unwrap();
 
     // Foreground refresh lane strictly includes rated, date-type, native, and
     // similar-media, keeping heavy imported-file and _objects on background.
@@ -727,13 +727,13 @@ async fn derived_candidate_failure_logs_structured_context_and_cleans_orphan_pre
         boundary_id: failed_boundary_id.clone(),
         parent: OccurrenceId::ROOT,
         name: "date-type".into(),
-        plan: saved_plan(&date_plan, &date_plan.root).unwrap(),
+        plan: mount_plan(&date_plan, &date_plan.root).unwrap(),
     };
     let req_active = DerivedMount {
         boundary_id: active_boundary_id.clone(),
         parent: OccurrenceId::ROOT,
         name: "native".into(),
-        plan: saved_plan(&native_plan, &native_plan.root).unwrap(),
+        plan: mount_plan(&native_plan, &native_plan.root).unwrap(),
     };
     let _ = generation::install_generation(
         &catalog,

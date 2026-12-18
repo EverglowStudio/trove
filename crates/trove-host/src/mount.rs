@@ -27,16 +27,16 @@ pub use weft_file_cache::CacheLimits;
 use weft_file_host::{FileHost, mount::MountHost};
 pub use weft_writeback::Limits as WritebackLimits;
 
-/// Wait for the exact mount root and selected saved View Items on the local replica.
+/// Wait for the exact mount root and selected `trove:view` Items on the local replica.
 /// A warm reopen reads them immediately even when its metadata peer is offline.
 pub async fn wait_for_inputs(
     host: &TroveHost,
     workspace: &str,
     root: &str,
-    saved_views: &[&str],
+    views: &[&str],
     deadline: std::time::Duration,
 ) -> Result<()> {
-    use trove_core::library::views::saved::SAVED_VIEW_TYPE;
+    use trove_core::library::views::VIEW_TYPE;
     use weft_core::items::{DIRECTORY_TYPE, GetItem, ItemContentKind, ItemSpaceKey};
     let owner = host.files().owner();
     let space = ItemSpaceKey {
@@ -46,11 +46,11 @@ pub async fn wait_for_inputs(
     let mut changes = owner.changes();
     let started = std::time::Instant::now();
     let mut ready = 0usize;
-    let inputs = saved_views.len() + 1;
+    let inputs = views.len() + 1;
     tracing::info!(target: "trove::sync", operation = "mount_inputs", outcome = "waiting", inputs);
     let result = tokio::time::timeout(deadline, async {
         let inputs = std::iter::once((root, DIRECTORY_TYPE))
-            .chain(saved_views.iter().map(|id| (*id, SAVED_VIEW_TYPE)));
+            .chain(views.iter().map(|id| (*id, VIEW_TYPE)));
         for (id, required_type) in inputs {
             loop {
                 changes.borrow_and_update().clone()?;
@@ -69,7 +69,7 @@ pub async fn wait_for_inputs(
                         break;
                     }
                     Ok(_) => {
-                        return Err(Error::Invalid("unexpected mount root or saved View type"));
+                        return Err(Error::Invalid("unexpected mount root or view type"));
                     }
                     Err(error) if error.code == weft_core::ErrorCode::NotFound => {}
                     Err(error) => return Err(error.into()),
@@ -212,6 +212,7 @@ impl Lifetime {
         files: Arc<FileHost>,
         management: Arc<trove_management::Management>,
         derived_activity: Arc<crate::search_warmup::DerivedActivity>,
+        file_http: Arc<std::sync::Mutex<Option<weft_core::file_http::FileHttp>>>,
         startup_views: watch::Receiver<bool>,
         config: Config,
         initialize: bool,
@@ -222,6 +223,7 @@ impl Lifetime {
                 &files,
                 management,
                 derived_activity,
+                file_http,
                 startup_views,
                 config,
                 initialize,
@@ -325,7 +327,7 @@ impl Drop for ViewPublicationWindow {
 }
 
 impl TroveHost {
-    /// Hold off background rule reconciliation until startup saved-view
+    /// Hold off background rule reconciliation until startup view
     /// publication completes, then wake rule reconciliation on drop.
     pub fn begin_view_publication_window(self: &Arc<Self>) -> ViewPublicationWindow {
         self.startup_views.send_replace(true);
@@ -369,7 +371,7 @@ impl TroveHost {
         )
     }
 
-    /// Publish one saved derived boundary through the attached shared host.
+    /// Publish one derived `trove:view` boundary through the attached shared host.
     /// Expected stamps and retained-input lifetime are checked by that host.
     pub async fn publish_view(
         &self,
@@ -384,7 +386,7 @@ impl TroveHost {
             .map_err(Error::from)
     }
 
-    /// Unpublish an active saved derived boundary from the attached mount host.
+    /// Unpublish an active derived `trove:view` boundary from the attached mount host.
     pub async fn unpublish_view(&self, boundary_id: String) -> Result<bool> {
         let attached = self.attached_mount_context()?;
         attached
@@ -494,6 +496,7 @@ impl TroveHost {
                 self.files.clone(),
                 self.management(),
                 self.derived_activity.clone(),
+                self.file_http.clone(),
                 self.startup_views.subscribe(),
                 config,
                 initialize,
@@ -535,6 +538,7 @@ async fn run<M, U, R>(
     files: &FileHost,
     management: Arc<trove_management::Management>,
     derived_activity: Arc<crate::search_warmup::DerivedActivity>,
+    file_http: Arc<std::sync::Mutex<Option<weft_core::file_http::FileHttp>>>,
     startup_views: watch::Receiver<bool>,
     config: Config,
     initialize: bool,
@@ -569,7 +573,8 @@ where
     let namespace = Arc::new(
         derived::Namespace::for_mount(files.owner(), management.clone(), config.remote.as_ref())
             .with_pacer(Arc::new(pacer))
-            .with_derived_activity(derived_activity),
+            .with_derived_activity(derived_activity)
+            .with_file_http(file_http),
     );
     let result = async {
         cancelled(&stop)?;

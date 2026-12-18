@@ -161,7 +161,7 @@ async fn binding(
     };
     let views = Views::new(library, registry, vec![definition.clone()]).unwrap();
     let plan = views.open(&definition.identity).await.unwrap();
-    let saved = saved_plan(&plan, &plan.root).unwrap();
+    let saved = mount_plan(&plan, &plan.root).unwrap();
     let input = DerivedInputVersion {
         space: library.space(),
         version: (&library.state().await.unwrap()).into(),

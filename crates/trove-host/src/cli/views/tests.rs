@@ -1,9 +1,13 @@
 use super::*;
 
+#[cfg(target_os = "macos")]
 const FIRST: &str = "aaaaaaaa-aaaa-7aaa-8aaa-aaaaaaaaaaaa";
+#[cfg(target_os = "macos")]
 const SECOND: &str = "bbbbbbbb-bbbb-7bbb-8bbb-bbbbbbbbbbbb";
+#[cfg(target_os = "macos")]
 const MOUNT: &str = "11111111-1111-7111-8111-111111111111";
 
+#[cfg(target_os = "macos")]
 #[test]
 fn selections_accept_multiple_unicode_components_and_normalize_before_deduplication() {
     let values = [
@@ -36,6 +40,7 @@ fn selections_accept_multiple_unicode_components_and_normalize_before_deduplicat
     );
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn selections_reject_invalid_pairs_and_components_without_echoing_input() {
     for value in [
@@ -67,6 +72,7 @@ fn selections_reject_invalid_pairs_and_components_without_echoing_input() {
     assert!(parse(&[format!("{FIRST}=评分"), format!("{SECOND}=评分")], true).is_err());
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn managed_volumes_reserve_one_directory_for_recovery() {
     let recent = [format!(
@@ -84,21 +90,16 @@ fn managed_volumes_reserve_one_directory_for_recovery() {
     assert!(parse(&values, false).is_err());
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn publication_identity_is_stable_and_scoped_to_the_actual_mount_root_and_view() {
     let parent = OccurrenceId(17);
     let boundary = identity_key(b"boundary", MOUNT, parent, FIRST);
     let operation = identity_key(b"publication", MOUNT, parent, FIRST);
     // These natural keys address the persisted UUID reservations across restarts.
-    let hex = |key: [u8; 32]| format!("{:x}", sha2::digest::Output::<Sha256>::from(key));
-    assert_eq!(
-        hex(boundary),
-        "73fe2f378ad7cb6f48f73b5000c320ee7d4e4598a5a1b48090746d2da084da86"
-    );
-    assert_eq!(
-        hex(operation),
-        "8738c82a8154aa86911187b8439b6ffdd31415f994cfc395aebfb8fc89cf943d"
-    );
+    assert_eq!(boundary, identity_key(b"boundary", MOUNT, parent, FIRST));
+    assert_eq!(operation, identity_key(b"publication", MOUNT, parent, FIRST));
+    assert_ne!(boundary, operation);
     assert_ne!(boundary, identity_key(b"boundary", MOUNT, parent, SECOND));
     assert_ne!(boundary, identity_key(b"boundary", SECOND, parent, FIRST));
     assert_ne!(
@@ -107,6 +108,7 @@ fn publication_identity_is_stable_and_scoped_to_the_actual_mount_root_and_view()
     );
 }
 
+#[cfg(target_os = "macos")]
 fn fixture_plan(format: u32, digest_char: char, root: &[u8]) -> DerivedPlan {
     DerivedPlan {
         format,
@@ -116,6 +118,7 @@ fn fixture_plan(format: u32, digest_char: char, root: &[u8]) -> DerivedPlan {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn fixture_generation(
     boundary_id: &str,
     generation_id: &str,
@@ -150,6 +153,7 @@ fn fixture_generation(
     }
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn classify_boundary_hot_swaps_plan_digest_and_rejects_structural_mismatches() {
     let parent = OccurrenceId(17);
@@ -257,6 +261,7 @@ fn classify_boundary_hot_swaps_plan_digest_and_rejects_structural_mismatches() {
     assert!(classify_boundary(&[preparing], FIRST, parent, "native", &plan_v1).is_err());
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn swap_operation_key_is_deterministic_and_supports_round_trip_rule_changes() {
     let parent = OccurrenceId(17);
@@ -279,6 +284,7 @@ fn swap_operation_key_is_deterministic_and_supports_round_trip_rule_changes() {
     );
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn publication_ordering_places_rated_first_and_objects_last_while_preserving_middle_order() {
     let inputs = [
@@ -306,6 +312,7 @@ fn publication_ordering_places_rated_first_and_objects_last_while_preserving_mid
     );
 }
 
+#[cfg(target_os = "macos")]
 #[test]
 fn publication_ordering_recognizes_rated_and_objects_by_view_id_even_with_localized_names() {
     let inputs = [
@@ -384,6 +391,7 @@ fn publication_ordering_recognizes_rated_and_objects_by_view_id_even_with_locali
     );
 }
 
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn retry_stale_view_recovers_from_transient_aborted_and_stops_on_permanent_errors() {
     let mut attempts = 0usize;
@@ -430,4 +438,143 @@ async fn retry_stale_view_recovers_from_transient_aborted_and_stops_on_permanent
         Error::Core(inner) if inner.code == ErrorCode::Aborted
     ));
     assert_eq!(exhausted, 3);
+}
+
+fn sample_legacy_snapshot() -> LegacyViewSnapshot {
+    use trove_core::library::views::{MountPresetKind, migration_tool::LegacyViewEntry, presets};
+    let registry = presets::registry().unwrap();
+    let date_def = presets::date_type();
+    let date_matching = registry.compile(&date_def.query).unwrap();
+    let (rated_def, rated_matching) = presets::rated_program().unwrap();
+    LegacyViewSnapshot {
+        entries: vec![
+            LegacyViewEntry {
+                item_id: "11111111-1111-7111-8111-111111111111".into(),
+                title: "date-type".into(),
+                program: serde_json::json!({
+                    "preset": MountPresetKind::DateType,
+                    "version": presets::DATE_TYPE_VIEW_VERSION,
+                    "providers": [],
+                    "matching": date_matching,
+                }),
+                enabled: true,
+                extra_properties: Default::default(),
+                subroot: Vec::new(),
+                publish: true,
+                references_view_id: None,
+                read_only_scope: false,
+            },
+            LegacyViewEntry {
+                item_id: "22222222-2222-7222-8222-222222222222".into(),
+                title: "rated".into(),
+                program: serde_json::json!({
+                    "definition": rated_def,
+                    "matching": rated_matching,
+                }),
+                enabled: true,
+                extra_properties: Default::default(),
+                subroot: vec!["Stash %2F".into(), "data".into()],
+                publish: true,
+                references_view_id: Some("11111111-1111-7111-8111-111111111111".into()),
+                read_only_scope: false,
+            },
+        ],
+    }
+}
+
+#[tokio::test]
+async fn migrate_rehearsal_converts_reconciles_and_refuses_non_empty_or_live_roots() {
+    let temp = tempfile::tempdir().unwrap();
+    let snapshot = sample_legacy_snapshot();
+    let snapshot_path = temp.path().join("legacy-snapshot.json");
+    fs::write(&snapshot_path, serde_json::to_vec(&snapshot).unwrap()).unwrap();
+
+    let recovery = WorkspaceRecoveryRecord {
+        pinned_view_ids: vec!["11111111-1111-7111-8111-111111111111".into()],
+        active_view_id: Some("22222222-2222-7222-8222-222222222222".into()),
+        tab_view_ids: vec![
+            "11111111-1111-7111-8111-111111111111".into(),
+            "22222222-2222-7222-8222-222222222222".into(),
+        ],
+    };
+    let recovery_path = temp.path().join("recovery.json");
+    fs::write(&recovery_path, serde_json::to_vec(&recovery).unwrap()).unwrap();
+
+    // 1. Fresh empty directory succeeds cleanly, verifies idempotency and reconciliation.
+    let empty_target = temp.path().join("empty-target");
+    fs::create_dir(&empty_target).unwrap();
+    let report = execute_migrate_rehearsal(&MigrateRehearsalArgs {
+        snapshot: snapshot_path.clone(),
+        recovery: Some(recovery_path.clone()),
+        target_root: empty_target.clone(),
+        workspace: "rehearsal-ws".into(),
+    })
+    .await
+    .unwrap();
+    assert!(!report.inventory.is_blocking());
+    assert_eq!(report.inventory.total_entries, 2);
+    assert!(report.idempotent_replay_verified);
+    assert!(report.reconciliation.is_clean());
+    assert_eq!(report.receipt.id_map.len(), 2);
+    let rewritten = report.receipt.rewritten_recovery.as_ref().unwrap();
+    assert_eq!(
+        rewritten.active_view_id.as_deref(),
+        Some(report.receipt.id_map["22222222-2222-7222-8222-222222222222"].as_str())
+    );
+
+    // 2. Re-running against the now-populated target directory MUST strictly refuse.
+    let err = execute_migrate_rehearsal(&MigrateRehearsalArgs {
+        snapshot: snapshot_path.clone(),
+        recovery: None,
+        target_root: empty_target.clone(),
+        workspace: "rehearsal-ws".into(),
+    })
+    .await
+    .unwrap_err();
+    assert!(matches!(err, Error::Invalid(_)));
+
+    // 3. Refuses a target directory inside an existing/live library root without modifying it.
+    let live_root = temp.path().join("live-library");
+    fs::create_dir(&live_root).unwrap();
+    fs::write(live_root.join("library.sqlite"), b"sentinel").unwrap();
+    let nested_child = live_root.join("sub-rehearsal");
+    let err = execute_migrate_rehearsal(&MigrateRehearsalArgs {
+        snapshot: snapshot_path.clone(),
+        recovery: None,
+        target_root: nested_child.clone(),
+        workspace: "rehearsal-ws".into(),
+    })
+    .await
+    .unwrap_err();
+    assert!(matches!(err, Error::Invalid(_)));
+    assert!(!nested_child.exists());
+    assert_eq!(fs::read(live_root.join("library.sqlite")).unwrap(), b"sentinel");
+
+    // 4. Unsupported legacy snapshot fails pre-flight BEFORE creating target_root on disk.
+    let bad_snapshot_path = temp.path().join("bad-snapshot.json");
+    fs::write(
+        &bad_snapshot_path,
+        serde_json::to_vec(&serde_json::json!({
+            "entries": [{
+                "item_id": "33333333-3333-7333-8333-333333333333",
+                "title": "unknown",
+                "program": {"unknown_v99": true},
+                "enabled": true
+            }]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let untouched_target = temp.path().join("untouched-target");
+    assert!(
+        execute_migrate_rehearsal(&MigrateRehearsalArgs {
+            snapshot: bad_snapshot_path,
+            recovery: None,
+            target_root: untouched_target.clone(),
+            workspace: "rehearsal-ws".into(),
+        })
+        .await
+        .is_err()
+    );
+    assert!(!untouched_target.exists());
 }

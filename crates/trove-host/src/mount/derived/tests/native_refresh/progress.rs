@@ -204,7 +204,7 @@ async fn an_epoch_change_has_no_comparable_remaining_change_count() {
             space: old.space(),
             version: (&old.state().await.unwrap()).into(),
         },
-        plan: saved_plan(&plan, &plan.root).unwrap(),
+        plan: mount_plan(&plan, &plan.root).unwrap(),
         generation_id: id(),
     };
     let target = DerivedInputVersion {

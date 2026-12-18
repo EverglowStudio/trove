@@ -27,10 +27,10 @@ async fn lookup_member(
     parent: &DirectoryKey,
     name: &str,
 ) -> Option<ViewEntry> {
-    let saved = library.saved_views();
-    let plan = saved.open(view.to_owned()).await.unwrap();
-    saved
-        .lookup(
+    let views = library.view_store();
+    let plan = views.open_mount(view.to_owned()).await.unwrap();
+    views
+        .lookup_mount(
             view.to_owned(),
             ViewLookupRequest {
                 view: plan.definition.identity,
@@ -123,17 +123,22 @@ async fn selected_occurrence() {
     }
     let file_id = &file_ids[0];
     let second_file_id = &file_ids[1];
-    let saved = library.saved_views();
-    saved.initialize().await.unwrap();
+    let views = library.view_store();
+    views.initialize().await.unwrap();
     let date = presets::date_type();
     let query = presets::registry().unwrap().compile(&date.query).unwrap();
-    let view = saved
-        .create("date-type".into(), None, date, query, true)
+    let view = views
+        .create(
+            "date-type".into(),
+            None,
+            ViewSpec::for_mount("date-type", date, query, Vec::new(), true),
+            true,
+        )
         .await
         .unwrap()
-        .created_items[saved::CREATED_VIEW]
+        .created_items[CREATED_VIEW]
         .clone();
-    let plan = saved.open(view.clone()).await.unwrap();
+    let plan = views.open_mount(view.clone()).await.unwrap();
     let mut parent = plan.root.clone();
     for name in ["2026-06-02", "other"] {
         let entry = lookup_member(&library, &view, &parent, name).await.unwrap();
@@ -142,8 +147,8 @@ async fn selected_occurrence() {
         };
         parent = key;
     }
-    let before = saved
-        .page(
+    let before = views
+        .page_mount(
             view.clone(),
             ViewPageRequest {
                 view: plan.definition.identity,
@@ -161,7 +166,7 @@ async fn selected_occurrence() {
         .find(|entry| entry.name.ends_with(primary_name))
         .unwrap()
         .clone();
-    let plan = saved.open(view.clone()).await.unwrap();
+    let plan = views.open_mount(view.clone()).await.unwrap();
     let ns = Arc::new(Namespace::for_mount(owner.clone(), host.management(), None));
     let mut options = config.options();
     options.derived_namespace = Some(ns.clone());
@@ -174,7 +179,7 @@ async fn selected_occurrence() {
         boundary_id: id(),
         parent: OccurrenceId::ROOT,
         name: "date-type".into(),
-        plan: saved_plan(&plan, &plan.root).unwrap(),
+        plan: mount_plan(&plan, &plan.root).unwrap(),
     };
     let root =
         generation::install_generation(&store, mount.prepare_derived(request).await.unwrap(), None)

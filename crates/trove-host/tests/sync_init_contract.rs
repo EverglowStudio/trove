@@ -11,12 +11,11 @@ use trove_core::library::{
     Library,
     catalog::{HAS_BODY_RELATION, WORK_BODY_TYPE, WORK_TYPE},
     views::{
-        CompiledQuery, DatePolicy, DateSourceReduce, DateSourceSelector, DateTimeZone,
-        DateUnitSelector, MemberOpen, Node, Operation, QueryRef, QueryRegistry, QuerySpec,
-        ResultUnit, ViewDefinition, ViewRef,
+        CREATED_VIEW, CompiledQuery, DatePolicy, DateSourceReduce, DateSourceSelector,
+        DateTimeZone, DateUnitSelector, MemberOpen, Node, Operation, QueryRef, QueryRegistry,
+        QuerySpec, ResultUnit, ViewDefinition, ViewRef, ViewSpec,
         names::{NameTemplate, NameToken},
         presets,
-        saved::CREATED_VIEW,
     },
 };
 use trove_host::{
@@ -235,7 +234,7 @@ async fn seed_source_library(host: &Arc<TroveHost>) -> (String, Vec<String>, Str
     let owner = host.files().owner();
     let library = Library::local(owner.clone(), WORKSPACE);
     library.catalog().initialize().await.unwrap();
-    library.saved_views().initialize().await.unwrap();
+    library.view_store().initialize().await.unwrap();
 
     // Create mount root directory item.
     let root_id = library
@@ -256,23 +255,33 @@ async fn seed_source_library(host: &Arc<TroveHost>) -> (String, Vec<String>, Str
         .created_items["root"]
         .clone();
 
-    // Create two saved views (date-type + rated).
+    // Create two `trove:view` items (date-type + rated).
     let date_def = presets::date_type();
     let date_matching = presets::registry()
         .unwrap()
         .compile(&date_def.query)
         .unwrap();
     let date_view_id = library
-        .saved_views()
-        .create(uuid_id(), None, date_def, date_matching, true)
+        .view_store()
+        .create(
+            uuid_id(),
+            None,
+            ViewSpec::for_mount("date-type", date_def, date_matching, Vec::new(), true),
+            true,
+        )
         .await
         .unwrap()
         .created_items[CREATED_VIEW]
         .clone();
     let (rated_def, rated_matching) = rated_view_program();
     let rated_view_id = library
-        .saved_views()
-        .create(uuid_id(), None, rated_def, rated_matching, true)
+        .view_store()
+        .create(
+            uuid_id(),
+            None,
+            ViewSpec::for_mount("rated", rated_def, rated_matching, Vec::new(), true),
+            true,
+        )
         .await
         .unwrap()
         .created_items[CREATED_VIEW]
@@ -348,7 +357,7 @@ async fn sqlite_stat1_row_count(host: &Arc<TroveHost>) -> usize {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sync_init_end_to_end_verifies_root_saved_views_work_body_analyze_and_progress_file() {
+async fn sync_init_end_to_end_verifies_root_views_work_body_analyze_and_progress_file() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let source_root = root.join("source");
@@ -358,7 +367,7 @@ async fn sync_init_end_to_end_verifies_root_saved_views_work_body_analyze_and_pr
     let source = TroveHost::initialize(host_config(&source_root))
         .await
         .unwrap();
-    let (root_id, saved_view_ids, work_body_id) = seed_source_library(&source).await;
+    let (root_id, view_ids, work_body_id) = seed_source_library(&source).await;
     let source_state = source.files().owner().item_state(space()).await.unwrap();
 
     let tls = TlsFixture::generate();
@@ -393,7 +402,7 @@ async fn sync_init_end_to_end_verifies_root_saved_views_work_body_analyze_and_pr
                 applied_version: source_state.applied_version.clone(),
             }),
             root_item_id: Some(root_id.clone()),
-            saved_view_ids: saved_view_ids.clone(),
+            view_ids: view_ids.clone(),
             work_body_ids: vec![work_body_id.clone()],
             select_all_work_bodies: false,
             timeout: Duration::from_secs(30),
@@ -417,11 +426,11 @@ async fn sync_init_end_to_end_verifies_root_saved_views_work_body_analyze_and_pr
     ));
     assert!(report.checks.root.checked && report.checks.root.ready);
     assert!(report.checks.root.alive && report.checks.root.is_directory);
-    assert!(report.checks.saved_views.ready);
-    assert_eq!(report.checks.saved_views.expected_count, 2);
-    assert_eq!(report.checks.saved_views.verified_count, 2);
-    assert_eq!(report.checks.saved_views.total_discovered, 2);
-    assert!(report.checks.saved_views.missing_ids.is_empty());
+    assert!(report.checks.views.ready);
+    assert_eq!(report.checks.views.expected_count, 2);
+    assert_eq!(report.checks.views.verified_count, 2);
+    assert_eq!(report.checks.views.total_discovered, 2);
+    assert!(report.checks.views.missing_ids.is_empty());
     assert!(report.checks.work_bodies.ready);
     assert_eq!(report.checks.work_bodies.selected_count, 1);
     assert_eq!(report.checks.work_bodies.ready_count, 1);
@@ -516,10 +525,10 @@ async fn sync_init_end_to_end_verifies_root_saved_views_work_body_analyze_and_pr
             target_file.to_str().unwrap(),
             "--root-item-id",
             &root_id,
-            "--saved-view",
-            &saved_view_ids[0],
-            "--saved-view",
-            &saved_view_ids[1],
+            "--view",
+            &view_ids[0],
+            "--view",
+            &view_ids[1],
             "--select-all-work-bodies",
             "--timeout-seconds",
             "30",
@@ -537,7 +546,7 @@ async fn sync_init_end_to_end_verifies_root_saved_views_work_body_analyze_and_pr
     let cli_report: SyncInitReport = serde_json::from_slice(&output.stdout).unwrap();
     assert!(cli_report.synced);
     assert!(cli_report.checks.root.ready);
-    assert!(cli_report.checks.saved_views.ready);
+    assert!(cli_report.checks.views.ready);
     assert!(cli_report.checks.work_bodies.ready);
     assert_eq!(cli_report.checks.work_bodies.selected_count, 1);
     assert_eq!(cli_report.checks.work_bodies.ready_count, 1);
@@ -723,7 +732,7 @@ async fn counter_example_1_real_sqlite_equal_scalar_heads_but_diverged_writer_ve
                 applied_version: source_state.applied_version.clone(),
             }),
             root_item_id: None,
-            saved_view_ids: Vec::new(),
+            view_ids: Vec::new(),
             work_body_ids: Vec::new(),
             select_all_work_bodies: false,
             timeout: Duration::from_secs(30),
@@ -755,7 +764,7 @@ async fn counter_example_1_real_sqlite_equal_scalar_heads_but_diverged_writer_ve
             workspace_id: WORKSPACE.into(),
             frozen_target: None,
             root_item_id: None,
-            saved_view_ids: Vec::new(),
+            view_ids: Vec::new(),
             work_body_ids: Vec::new(),
             select_all_work_bodies: false,
             timeout: Duration::from_secs(30),
@@ -931,7 +940,7 @@ async fn counter_example_2_real_sqlite_prefetched_pending_manifest_blocks_conver
             workspace_id: WORKSPACE.into(),
             frozen_target: None,
             root_item_id: None,
-            saved_view_ids: Vec::new(),
+            view_ids: Vec::new(),
             work_body_ids: Vec::new(),
             select_all_work_bodies: false,
             timeout: Duration::from_secs(30),
@@ -1071,7 +1080,7 @@ async fn counter_example_3_real_https_reconnect_with_changed_remote_epoch_fails(
                 workspace_id: WORKSPACE.into(),
                 frozen_target: Some(target),
                 root_item_id: None,
-                saved_view_ids: Vec::new(),
+                view_ids: Vec::new(),
                 work_body_ids: Vec::new(),
                 select_all_work_bodies: false,
                 timeout: Duration::from_secs(30),
@@ -1149,7 +1158,7 @@ async fn counter_example_3_real_https_reconnect_with_changed_remote_epoch_fails(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn sync_init_fails_verification_when_required_root_or_saved_view_is_missing() {
+async fn sync_init_fails_verification_when_required_root_or_view_is_missing() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let source_root = root.join("source");
@@ -1200,7 +1209,7 @@ async fn sync_init_fails_verification_when_required_root_or_saved_view_is_missin
             workspace_id: WORKSPACE.into(),
             frozen_target: None,
             root_item_id: Some("99999999-9999-4999-8999-999999999999".into()),
-            saved_view_ids: Vec::new(),
+            view_ids: Vec::new(),
             work_body_ids: Vec::new(),
             select_all_work_bodies: false,
             timeout: Duration::from_secs(15),
@@ -1225,7 +1234,7 @@ async fn sync_init_fails_verification_when_required_root_or_saved_view_is_missin
             workspace_id: WORKSPACE.into(),
             frozen_target: None,
             root_item_id: None,
-            saved_view_ids: vec!["88888888-8888-4888-8888-888888888888".into()],
+            view_ids: vec!["88888888-8888-4888-8888-888888888888".into()],
             work_body_ids: Vec::new(),
             select_all_work_bodies: false,
             timeout: Duration::from_secs(15),
@@ -1239,7 +1248,7 @@ async fn sync_init_fails_verification_when_required_root_or_saved_view_is_missin
     assert!(matches!(
         err,
         Error::SyncInit(ref sync)
-            if matches!(sync.as_ref(), SyncError::VerificationFailed("saved_view check failed"))
+            if matches!(sync.as_ref(), SyncError::VerificationFailed("view check failed"))
     ));
 
     let err = run_sync_init(
@@ -1250,7 +1259,7 @@ async fn sync_init_fails_verification_when_required_root_or_saved_view_is_missin
             workspace_id: WORKSPACE.into(),
             frozen_target: None,
             root_item_id: None,
-            saved_view_ids: Vec::new(),
+            view_ids: Vec::new(),
             work_body_ids: vec!["77777777-7777-4777-8777-777777777777".into()],
             select_all_work_bodies: false,
             timeout: Duration::from_secs(15),
@@ -1350,7 +1359,7 @@ async fn frozen_epoch_mismatch_rejects_on_initial_connect_before_exchanging_any_
                 applied_version: source_state.applied_version.clone(),
             }),
             root_item_id: None,
-            saved_view_ids: Vec::new(),
+            view_ids: Vec::new(),
             work_body_ids: Vec::new(),
             select_all_work_bodies: false,
             timeout: Duration::from_secs(15),
@@ -1411,7 +1420,7 @@ async fn run_sync_init_rejects_workspace_and_app_scope_mismatch_without_network_
             workspace_id: "different-workspace".into(),
             frozen_target: None,
             root_item_id: None,
-            saved_view_ids: Vec::new(),
+            view_ids: Vec::new(),
             work_body_ids: Vec::new(),
             select_all_work_bodies: false,
             timeout: Duration::from_secs(10),
@@ -1444,7 +1453,7 @@ async fn run_sync_init_rejects_workspace_and_app_scope_mismatch_without_network_
             workspace_id: WORKSPACE.into(),
             frozen_target: None,
             root_item_id: None,
-            saved_view_ids: Vec::new(),
+            view_ids: Vec::new(),
             work_body_ids: Vec::new(),
             select_all_work_bodies: false,
             timeout: Duration::from_secs(10),
@@ -1606,7 +1615,7 @@ async fn writer_id_collision_rejected_before_replication_on_real_sqlite() {
             workspace_id: WORKSPACE.into(),
             frozen_target: None,
             root_item_id: None,
-            saved_view_ids: Vec::new(),
+            view_ids: Vec::new(),
             work_body_ids: Vec::new(),
             select_all_work_bodies: false,
             timeout: Duration::from_secs(15),
@@ -1649,7 +1658,7 @@ async fn writer_id_collision_rejected_before_replication_on_real_sqlite() {
             workspace_id: WORKSPACE.into(),
             frozen_target: None,
             root_item_id: None,
-            saved_view_ids: Vec::new(),
+            view_ids: Vec::new(),
             work_body_ids: Vec::new(),
             select_all_work_bodies: false,
             timeout: Duration::from_secs(15),
@@ -1854,7 +1863,7 @@ async fn stalled_peer_respects_short_timeout_and_cancellation_with_clean_drain()
             workspace_id: WORKSPACE.into(),
             frozen_target: None,
             root_item_id: None,
-            saved_view_ids: Vec::new(),
+            view_ids: Vec::new(),
             work_body_ids: Vec::new(),
             select_all_work_bodies: false,
             timeout: Duration::from_secs(1),
@@ -1891,7 +1900,7 @@ async fn stalled_peer_respects_short_timeout_and_cancellation_with_clean_drain()
             workspace_id: WORKSPACE.into(),
             frozen_target: None,
             root_item_id: None,
-            saved_view_ids: Vec::new(),
+            view_ids: Vec::new(),
             work_body_ids: Vec::new(),
             select_all_work_bodies: false,
             timeout: Duration::from_secs(30),
@@ -1929,7 +1938,7 @@ async fn sync_init_auto_selects_all_work_bodies_reports_readiness_and_warms_full
     let source = TroveHost::initialize(host_config(&source_root))
         .await
         .unwrap();
-    let (root_id, saved_view_ids, first_body_id) = seed_source_library(&source).await;
+    let (root_id, view_ids, first_body_id) = seed_source_library(&source).await;
 
     // Add a second alive work_body with a unique token beyond the 2 KiB summary
     // prefix AND a third work_body that is deleted so readiness must report
@@ -2063,7 +2072,7 @@ async fn sync_init_auto_selects_all_work_bodies_reports_readiness_and_warms_full
             workspace_id: WORKSPACE.into(),
             frozen_target: None,
             root_item_id: Some(root_id),
-            saved_view_ids,
+            view_ids,
             work_body_ids: Vec::new(),
             select_all_work_bodies: false,
             timeout: Duration::from_secs(30),
@@ -2418,7 +2427,7 @@ async fn sync_init_resumes_cleanly_from_persisted_cursor_after_interruption_and_
                 applied_version: phase1_source.applied_version.clone(),
             }),
             root_item_id: None,
-            saved_view_ids: Vec::new(),
+            view_ids: Vec::new(),
             work_body_ids: Vec::new(),
             select_all_work_bodies: false,
             timeout: Duration::from_secs(30),
@@ -2476,7 +2485,7 @@ async fn sync_init_resumes_cleanly_from_persisted_cursor_after_interruption_and_
                 applied_version: phase2_source.applied_version.clone(),
             }),
             root_item_id: None,
-            saved_view_ids: Vec::new(),
+            view_ids: Vec::new(),
             work_body_ids: Vec::new(),
             select_all_work_bodies: false,
             timeout: Duration::from_secs(30),

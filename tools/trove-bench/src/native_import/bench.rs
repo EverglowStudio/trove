@@ -45,12 +45,12 @@ use trove_core::library::{
     },
     views::{
         DateSourceLabel, NativeViewLayout, ProviderViewSpec, ViewCompiler, ViewLookupRequest,
-        ViewPageRequest, ViewPlan, ViewTarget, presets, read::ViewReadState, saved::SavedView,
+        ViewPageRequest, ViewPlan, ViewRecord, ViewTarget, presets, read::ViewReadState,
     },
 };
 use trove_host::mount::{
     CacheLimits, WritebackLimits,
-    derived::{Namespace, saved_plan},
+    derived::{Namespace, mount_plan},
 };
 use web_time::Instant;
 use weft_core::{
@@ -959,18 +959,22 @@ impl FiveViewPlans {
 }
 
 pub(super) async fn load_all_five_views(library: &Library) -> Result<FiveViewPlans, BoxError> {
-    let saved = library.saved_views();
-    let mut by_id: BTreeMap<String, SavedView> = BTreeMap::new();
-    if let Ok(first) = saved.list(String::new(), 128).await {
+    let views = library.view_store();
+    let mut by_id: BTreeMap<String, ViewRecord> = BTreeMap::new();
+    if let Ok(first) = views.list(String::new(), 128).await {
         for v in first.entries {
-            by_id.insert(v.definition.identity.id.clone(), v);
+            if let Some(mount) = &v.spec.mount {
+                by_id.insert(mount.definition.identity.id.clone(), v);
+            }
         }
         if first.has_more {
             let mut after = first.through;
             loop {
-                let page = saved.list(after.clone(), 128).await?;
+                let page = views.list(after.clone(), 128).await?;
                 for v in page.entries {
-                    by_id.insert(v.definition.identity.id.clone(), v);
+                    if let Some(mount) = &v.spec.mount {
+                        by_id.insert(mount.definition.identity.id.clone(), v);
+                    }
                 }
                 if !page.has_more {
                     break;
@@ -983,7 +987,8 @@ pub(super) async fn load_all_five_views(library: &Library) -> Result<FiveViewPla
     let providers = by_id
         .get(presets::DATE_TYPE_VIEW)
         .or_else(|| by_id.get(presets::NATIVE_VIEW))
-        .map(|v| v.definition.providers.clone())
+        .and_then(|v| v.spec.mount.as_ref())
+        .map(|m| m.definition.providers.clone())
         .unwrap_or_default();
 
     let state = library.state().await?;
@@ -992,36 +997,71 @@ pub(super) async fn load_all_five_views(library: &Library) -> Result<FiveViewPla
         version: (&state).into(),
     };
 
-    let date_type = if let Some(view) = by_id.get(presets::DATE_TYPE_VIEW) {
-        ViewPlan::from_compiled(view.definition.clone(), view.matching.clone(), &read_state)?
+    let date_type = if let Some(mount) = by_id
+        .get(presets::DATE_TYPE_VIEW)
+        .and_then(|v| v.spec.mount.as_ref())
+    {
+        ViewPlan::from_compiled(
+            mount.definition.clone(),
+            mount.matching.clone(),
+            &read_state,
+        )?
     } else {
         let (def, matching) = date_type_program(&providers)?;
         ViewPlan::from_compiled(def, matching, &read_state)?
     };
 
-    let native = if let Some(view) = by_id.get(presets::NATIVE_VIEW) {
-        ViewPlan::from_compiled(view.definition.clone(), view.matching.clone(), &read_state)?
+    let native = if let Some(mount) = by_id
+        .get(presets::NATIVE_VIEW)
+        .and_then(|v| v.spec.mount.as_ref())
+    {
+        ViewPlan::from_compiled(
+            mount.definition.clone(),
+            mount.matching.clone(),
+            &read_state,
+        )?
     } else {
         let (def, matching) = native_program(&providers)?;
         ViewPlan::from_compiled(def, matching, &read_state)?
     };
 
-    let rated = if let Some(view) = by_id.get(RATED_VIEW_ID) {
-        ViewPlan::from_compiled(view.definition.clone(), view.matching.clone(), &read_state)?
+    let rated = if let Some(mount) = by_id
+        .get(RATED_VIEW_ID)
+        .and_then(|v| v.spec.mount.as_ref())
+    {
+        ViewPlan::from_compiled(
+            mount.definition.clone(),
+            mount.matching.clone(),
+            &read_state,
+        )?
     } else {
         let (def, matching) = rated_program()?;
         ViewPlan::from_compiled(def, matching, &read_state)?
     };
 
-    let imported_file = if let Some(view) = by_id.get(IMPORTED_FILE_VIEW_ID) {
-        ViewPlan::from_compiled(view.definition.clone(), view.matching.clone(), &read_state)?
+    let imported_file = if let Some(mount) = by_id
+        .get(IMPORTED_FILE_VIEW_ID)
+        .and_then(|v| v.spec.mount.as_ref())
+    {
+        ViewPlan::from_compiled(
+            mount.definition.clone(),
+            mount.matching.clone(),
+            &read_state,
+        )?
     } else {
         let (def, matching) = imported_file_program()?;
         ViewPlan::from_compiled(def, matching, &read_state)?
     };
 
-    let objects = if let Some(view) = by_id.get(OBJECTS_VIEW_ID) {
-        ViewPlan::from_compiled(view.definition.clone(), view.matching.clone(), &read_state)?
+    let objects = if let Some(mount) = by_id
+        .get(OBJECTS_VIEW_ID)
+        .and_then(|v| v.spec.mount.as_ref())
+    {
+        ViewPlan::from_compiled(
+            mount.definition.clone(),
+            mount.matching.clone(),
+            &read_state,
+        )?
     } else {
         let (def, matching) = objects_program()?;
         ViewPlan::from_compiled(def, matching, &read_state)?
@@ -1419,31 +1459,31 @@ async fn run_live_mutations(
         boundary_id: date_boundary.clone(),
         parent: OccurrenceId::ROOT,
         name: "date-type".into(),
-        plan: saved_plan(&date_plan, &date_plan.root)?,
+        plan: mount_plan(&date_plan, &date_plan.root)?,
     };
     let native_req = DerivedMount {
         boundary_id: native_boundary.clone(),
         parent: OccurrenceId::ROOT,
         name: "native".into(),
-        plan: saved_plan(&native_plan, &native_plan.root)?,
+        plan: mount_plan(&native_plan, &native_plan.root)?,
     };
     let rated_req = DerivedMount {
         boundary_id: rated_boundary.clone(),
         parent: OccurrenceId::ROOT,
         name: "rated".into(),
-        plan: saved_plan(&rated_plan, &rated_plan.root)?,
+        plan: mount_plan(&rated_plan, &rated_plan.root)?,
     };
     let imported_req = DerivedMount {
         boundary_id: imported_boundary.clone(),
         parent: OccurrenceId::ROOT,
         name: "imported-file".into(),
-        plan: saved_plan(&imported_plan, &imported_plan.root)?,
+        plan: mount_plan(&imported_plan, &imported_plan.root)?,
     };
     let objects_req = DerivedMount {
         boundary_id: objects_boundary.clone(),
         parent: OccurrenceId::ROOT,
         name: "_objects".into(),
-        plan: saved_plan(&objects_plan, &objects_plan.root)?,
+        plan: mount_plan(&objects_plan, &objects_plan.root)?,
     };
 
     progress.emit_transition("live_refresh", None, 0, 0, Some("preparing_5_views"));
@@ -2434,7 +2474,7 @@ pub(super) async fn run_rule_hot_switch_suite(
     }
     let (single_nv_def, single_nv_match) = native_program(&single_providers)?;
     let single_nv_plan = ViewPlan::from_compiled(single_nv_def, single_nv_match, &read_state)?;
-    let encoded_nv_v2 = saved_plan(&single_nv_plan, &single_nv_plan.root)?;
+    let encoded_nv_v2 = mount_plan(&single_nv_plan, &single_nv_plan.root)?;
     let single_plugin_digest_changed = encoded_nv_v2.digest != native_req.plan.digest;
     let single_nv_req = DerivedMount {
         boundary_id: native_boundary.to_owned(),
@@ -2540,7 +2580,7 @@ pub(super) async fn run_rule_hot_switch_suite(
         boundary_id: native_boundary.to_owned(),
         parent: OccurrenceId::ROOT,
         name: "native".into(),
-        plan: saved_plan(&fail_nv_plan, &fail_nv_plan.root)?,
+        plan: mount_plan(&fail_nv_plan, &fail_nv_plan.root)?,
     };
     let fail_snap = namespace.pin(&fail_nv_req.plan, space).await?;
 
@@ -2680,7 +2720,7 @@ pub(super) async fn run_rule_hot_switch_suite(
     }
     let (global_dt_def, global_dt_match) = date_type_program(&global_providers)?;
     let global_dt_plan = ViewPlan::from_compiled(global_dt_def, global_dt_match, &read_state)?;
-    let encoded_dt_v2 = saved_plan(&global_dt_plan, &global_dt_plan.root)?;
+    let encoded_dt_v2 = mount_plan(&global_dt_plan, &global_dt_plan.root)?;
     let digest_changed = encoded_dt_v2.digest != date_req.plan.digest;
     let global_dt_req = DerivedMount {
         boundary_id: date_boundary.to_owned(),
@@ -3168,13 +3208,13 @@ async fn run_inner(args: BenchArgs) -> Result<BenchReport, BoxError> {
         boundary_id: uuid::Uuid::now_v7().to_string(),
         parent: OccurrenceId::ROOT,
         name: "date-type".into(),
-        plan: saved_plan(&views.date_type, &views.date_type.root)?,
+        plan: mount_plan(&views.date_type, &views.date_type.root)?,
     };
     let native_req = DerivedMount {
         boundary_id: uuid::Uuid::now_v7().to_string(),
         parent: OccurrenceId::ROOT,
         name: "native".into(),
-        plan: saved_plan(&views.native, &views.native.root)?,
+        plan: mount_plan(&views.native, &views.native.root)?,
     };
 
     progress.emit_transition("materialize", Some("date-type"), 0, 0, Some("compiling"));

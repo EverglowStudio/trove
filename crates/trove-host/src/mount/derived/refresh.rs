@@ -177,7 +177,7 @@ impl Namespace {
                 .with_input_version(&target.space, &target.version)
                 .map_err(catalog_error)?;
             return Ok((
-                DerivedRefresh::Unchanged(saved_plan(&rebound, &root)?),
+                DerivedRefresh::Unchanged(mount_plan(&rebound, &root)?),
                 "unaffected",
             ));
         }

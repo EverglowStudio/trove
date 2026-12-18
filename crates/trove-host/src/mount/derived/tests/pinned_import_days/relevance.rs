@@ -66,7 +66,7 @@ impl DateFixture {
         let library = Library::local(owner.clone(), &config.workspace_id);
         let space = library.space();
         library.catalog().initialize().await.unwrap();
-        library.saved_views().initialize().await.unwrap();
+        library.view_store().initialize().await.unwrap();
         initialize_snapshot_filter(&library).await;
         let subscription = library
             .catalog()
@@ -145,7 +145,7 @@ impl DateFixture {
             boundary_id: id(),
             parent: OccurrenceId::ROOT,
             name: "date-type".into(),
-            plan: saved_plan(&plan, &plan.root).unwrap(),
+            plan: mount_plan(&plan, &plan.root).unwrap(),
         };
         let root = generation::install_generation(
             &catalog,

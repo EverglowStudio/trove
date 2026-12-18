@@ -66,7 +66,7 @@ use trove_core::library::{
 };
 use trove_host::mount::{
     CacheLimits, WritebackLimits,
-    derived::{Namespace, saved_plan},
+    derived::{Namespace, mount_plan},
 };
 use web_time::Instant;
 use weft_core::{
@@ -1722,31 +1722,31 @@ pub async fn run_fast(args: ScaleGateFastArgs) -> Result<ScaleGateFastReport, Bo
         boundary_id: date_boundary.clone(),
         parent: OccurrenceId::ROOT,
         name: "date-type".into(),
-        plan: saved_plan(&views.date_type, &views.date_type.root)?,
+        plan: mount_plan(&views.date_type, &views.date_type.root)?,
     };
     let native_req = DerivedMount {
         boundary_id: native_boundary.clone(),
         parent: OccurrenceId::ROOT,
         name: "native".into(),
-        plan: saved_plan(&views.native, &views.native.root)?,
+        plan: mount_plan(&views.native, &views.native.root)?,
     };
     let rated_req = DerivedMount {
         boundary_id: rated_boundary.clone(),
         parent: OccurrenceId::ROOT,
         name: "rated".into(),
-        plan: saved_plan(&views.rated, &views.rated.root)?,
+        plan: mount_plan(&views.rated, &views.rated.root)?,
     };
     let imported_req = DerivedMount {
         boundary_id: imported_boundary.clone(),
         parent: OccurrenceId::ROOT,
         name: "imported-file".into(),
-        plan: saved_plan(&views.imported_file, &views.imported_file.root)?,
+        plan: mount_plan(&views.imported_file, &views.imported_file.root)?,
     };
     let objects_req = DerivedMount {
         boundary_id: objects_boundary.clone(),
         parent: OccurrenceId::ROOT,
         name: "_objects".into(),
-        plan: saved_plan(&views.objects, &views.objects.root)?,
+        plan: mount_plan(&views.objects, &views.objects.root)?,
     };
 
     let (date_root, _) = Box::pin(compile_into_catalog(
@@ -2640,7 +2640,7 @@ async fn run_full_inner(args: ScaleGateFullArgs) -> Result<GateVerdictReport, Bo
             boundary_id: uuid::Uuid::now_v7().to_string(),
             parent: OccurrenceId::ROOT,
             name: view_name.into(),
-            plan: saved_plan(plan, &plan.root)?,
+            plan: mount_plan(plan, &plan.root)?,
         };
         let (root_entry, mat_ms) = Box::pin(compile_into_catalog(
             &catalog, &namespace, &mount_id, &space, &req, None,
@@ -3161,31 +3161,31 @@ async fn run_full_inner(args: ScaleGateFullArgs) -> Result<GateVerdictReport, Bo
         boundary_id: dt_boundary.clone(),
         parent: OccurrenceId::ROOT,
         name: "date-type".into(),
-        plan: saved_plan(&dt_plan, &dt_plan.root)?,
+        plan: mount_plan(&dt_plan, &dt_plan.root)?,
     };
     let nv_req = DerivedMount {
         boundary_id: nv_boundary.clone(),
         parent: OccurrenceId::ROOT,
         name: "native".into(),
-        plan: saved_plan(&nv_plan, &nv_plan.root)?,
+        plan: mount_plan(&nv_plan, &nv_plan.root)?,
     };
     let rt_req = DerivedMount {
         boundary_id: rt_boundary.clone(),
         parent: OccurrenceId::ROOT,
         name: "rated".into(),
-        plan: saved_plan(&rt_plan, &rt_plan.root)?,
+        plan: mount_plan(&rt_plan, &rt_plan.root)?,
     };
     let imp_req = DerivedMount {
         boundary_id: imp_boundary.clone(),
         parent: OccurrenceId::ROOT,
         name: "imported-file".into(),
-        plan: saved_plan(&imp_plan, &imp_plan.root)?,
+        plan: mount_plan(&imp_plan, &imp_plan.root)?,
     };
     let obj_req = DerivedMount {
         boundary_id: obj_boundary.clone(),
         parent: OccurrenceId::ROOT,
         name: "_objects".into(),
-        plan: saved_plan(&obj_plan, &obj_plan.root)?,
+        plan: mount_plan(&obj_plan, &obj_plan.root)?,
     };
 
     progress.emit_transition("live_prepare", None, 0, 0, Some("preparing_5_views"));

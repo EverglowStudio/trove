@@ -1,4 +1,4 @@
-//! Atomic rule hot-swap over `GenerationSwitch`: changing a saved view's
+//! Atomic rule hot-swap over `GenerationSwitch`: changing a `trove:view`'s
 //! `ProviderViewSpec` naming rule triggers zero media item CRDT writes, swaps
 //! filenames atomically on `lookup`/`page`, and keeps already-open old handles
 //! readable until closed.
@@ -13,8 +13,8 @@ use trove_core::library::{
         projection::{PublicationMetadata, PublishedFile},
     },
     views::{
-        DateSourceLabel, NativeViewLayout, ProviderViewSpec,
-        saved::{CREATED_VIEW, SavedView},
+        CREATED_VIEW, DateSourceLabel, MountPresetKind, NativeViewLayout, ProviderViewSpec,
+        ScopedOrder, ViewFieldDisplay, ViewLayout, ViewRecord, ViewSpec,
     },
 };
 use weft_mount_bridge::{self as wire, MountService};
@@ -124,7 +124,7 @@ async fn exercise_rule_hot_swap() {
     let owner = host.files().owner();
     let library = Library::local(owner.clone(), &config.workspace_id);
     library.catalog().initialize().await.unwrap();
-    library.saved_views().initialize().await.unwrap();
+    library.view_store().initialize().await.unwrap();
 
     // Import and project one media item under provider `alpha`.
     let input = tmp.path().join("clip.mp4");
@@ -205,17 +205,22 @@ async fn exercise_rule_hot_swap() {
     }
     assert!(media_item_ids.len() >= 4);
 
-    // Create saved view v1 using short code `a1`.
-    let saved = library.saved_views();
+    // Create `trove:view` mount v1 using short code `a1`.
+    let views = library.view_store();
     let def_v1 = presets::date_type_with_providers(&[provider_spec("a1")]);
     let matching = presets::registry().unwrap().compile(&def_v1.query).unwrap();
-    let view_id = saved
-        .create(id(), None, def_v1, matching.clone(), true)
+    let view_id = views
+        .create(
+            id(),
+            None,
+            ViewSpec::for_mount("date-type", def_v1, matching.clone(), Vec::new(), true),
+            true,
+        )
         .await
         .unwrap()
         .created_items[CREATED_VIEW]
         .clone();
-    let plan_v1 = saved.open(view_id.clone()).await.unwrap();
+    let plan_v1 = views.open_mount(view_id.clone()).await.unwrap();
 
     // Initialize mount + catalog and install generation v1 on a boundary.
     let namespace = Arc::new(Namespace::for_mount(owner.clone(), host.management(), None));
@@ -232,7 +237,7 @@ async fn exercise_rule_hot_swap() {
         boundary_id: boundary_id.clone(),
         parent: OccurrenceId::ROOT,
         name: "date-type".into(),
-        plan: saved_plan(&plan_v1, &plan_v1.root).unwrap(),
+        plan: mount_plan(&plan_v1, &plan_v1.root).unwrap(),
     };
     let root_v1 = generation::install_generation(
         &catalog,
@@ -282,17 +287,16 @@ async fn exercise_rule_hot_swap() {
     };
     reclaim_chain(&mount, &session, v1_dir_chain).await;
 
-    // Modify ONLY the saved view's ProviderViewSpec (`a1` -> `b2`).
+    // Modify ONLY the view's ProviderViewSpec (`a1` -> `b2`).
     let before_rule_edit = ItemReadVersion::from(&library.state().await.unwrap());
     let def_v2 = presets::date_type_with_providers(&[provider_spec("b2")]);
-    saved
+    views
         .replace(
             id(),
             None,
-            SavedView {
+            ViewRecord {
                 item_id: view_id.clone(),
-                definition: def_v2,
-                matching: matching.clone(),
+                spec: ViewSpec::for_mount("date-type", def_v2, matching.clone(), Vec::new(), true),
                 enabled: true,
             },
         )
@@ -326,8 +330,8 @@ async fn exercise_rule_hot_swap() {
         .unwrap();
 
     // Compile v2 plan: digest changed while root key stays identical.
-    let plan_v2 = saved.open(view_id.clone()).await.unwrap();
-    let encoded_v2 = saved_plan(&plan_v2, &plan_v2.root).unwrap();
+    let plan_v2 = views.open_mount(view_id.clone()).await.unwrap();
+    let encoded_v2 = mount_plan(&plan_v2, &plan_v2.root).unwrap();
     assert_ne!(encoded_v2.digest, req_v1.plan.digest);
     assert_eq!(encoded_v2.root, req_v1.plan.root);
 
@@ -437,14 +441,19 @@ async fn exercise_rule_hot_swap() {
 
     // Round-trip rule swap back to v1 (`a1`) succeeds cleanly with zero media writes.
     let before_revert = ItemReadVersion::from(&library.state().await.unwrap());
-    saved
+    views
         .replace(
             id(),
             None,
-            SavedView {
+            ViewRecord {
                 item_id: view_id.clone(),
-                definition: presets::date_type_with_providers(&[provider_spec("a1")]),
-                matching,
+                spec: ViewSpec::for_mount(
+                    "date-type",
+                    presets::date_type_with_providers(&[provider_spec("a1")]),
+                    matching,
+                    Vec::new(),
+                    true,
+                ),
                 enabled: true,
             },
         )
@@ -470,7 +479,7 @@ async fn exercise_rule_hot_swap() {
         })
         .await
         .unwrap();
-    let plan_v3 = saved.open(view_id).await.unwrap();
+    let plan_v3 = views.open_mount(view_id).await.unwrap();
     let applied_v2 = catalog
         .applied_lookup(mount_id, OccurrenceId::ROOT, "date-type")
         .await
@@ -483,7 +492,7 @@ async fn exercise_rule_hot_swap() {
                 boundary_id,
                 parent: OccurrenceId::ROOT,
                 name: "date-type".into(),
-                plan: saved_plan(&plan_v3, &plan_v3.root).unwrap(),
+                plan: mount_plan(&plan_v3, &plan_v3.root).unwrap(),
             })
             .await
             .unwrap(),
@@ -542,7 +551,7 @@ async fn exercise_runtime_manifest_rule_hot_switch() {
     let owner = host.files().owner();
     let library = Library::local(owner.clone(), &config.workspace_id);
     library.catalog().initialize().await.unwrap();
-    library.saved_views().initialize().await.unwrap();
+    library.view_store().initialize().await.unwrap();
 
     // Seed one media item under provider `alpha` and one under provider `beta`.
     for (prov, creator, work_key, work_title, media_key, fname, bytes) in [
@@ -639,29 +648,39 @@ async fn exercise_runtime_manifest_rule_hot_switch() {
         date_creator_split_at: None,
     };
 
-    // Saved view items in CRDT carry ZERO provider-specific rules (`providers = []`).
-    let saved = library.saved_views();
+    // `trove:view` items in CRDT carry ZERO provider-specific rules (`providers = []`).
+    let views = library.view_store();
     let date_base_def = presets::date_type();
     let native_base_def = presets::native();
     let registry = presets::registry().unwrap();
-    let date_view_id = saved
+    let date_view_id = views
         .create(
             id(),
             None,
-            date_base_def.clone(),
-            registry.compile(&date_base_def.query).unwrap(),
+            ViewSpec::for_mount(
+                "date-type",
+                date_base_def.clone(),
+                registry.compile(&date_base_def.query).unwrap(),
+                Vec::new(),
+                true,
+            ),
             true,
         )
         .await
         .unwrap()
         .created_items[CREATED_VIEW]
         .clone();
-    let native_view_id = saved
+    let native_view_id = views
         .create(
             id(),
             None,
-            native_base_def.clone(),
-            registry.compile(&native_base_def.query).unwrap(),
+            ViewSpec::for_mount(
+                "native",
+                native_base_def.clone(),
+                registry.compile(&native_base_def.query).unwrap(),
+                Vec::new(),
+                true,
+            ),
             true,
         )
         .await
@@ -679,17 +698,20 @@ async fn exercise_runtime_manifest_rule_hot_switch() {
     ];
 
     let date_plan_v1 = with_runtime_providers(
-        &saved.open(date_view_id.clone()).await.unwrap(),
+        &views.open_mount(date_view_id.clone()).await.unwrap(),
         &runtime_v1,
     )
     .unwrap();
     let date_plan_v1_reordered = with_runtime_providers(
-        &saved.open(date_view_id).await.unwrap(),
+        &views.open_mount(date_view_id).await.unwrap(),
         &runtime_v1_reordered,
     )
     .unwrap();
-    let native_plan_v1 =
-        with_runtime_providers(&saved.open(native_view_id).await.unwrap(), &runtime_v1).unwrap();
+    let native_plan_v1 = with_runtime_providers(
+        &views.open_mount(native_view_id).await.unwrap(),
+        &runtime_v1,
+    )
+    .unwrap();
 
     // Digest determinism: byte-identical between `trove-host` and `trove-core`
     // (`ViewPlan::derived_plan_digest`), peer-identical across provider ordering
@@ -741,13 +763,13 @@ async fn exercise_runtime_manifest_rule_hot_switch() {
         boundary_id: date_boundary_id.clone(),
         parent: OccurrenceId::ROOT,
         name: "date-type".into(),
-        plan: saved_plan(&date_plan_v1, &date_plan_v1.root).unwrap(),
+        plan: mount_plan(&date_plan_v1, &date_plan_v1.root).unwrap(),
     };
     let native_req_v1 = DerivedMount {
         boundary_id: native_boundary_id.clone(),
         parent: OccurrenceId::ROOT,
         name: "native".into(),
-        plan: saved_plan(&native_plan_v1, &native_plan_v1.root).unwrap(),
+        plan: mount_plan(&native_plan_v1, &native_plan_v1.root).unwrap(),
     };
     let date_root_v1 = generation::install_generation(
         &catalog,
@@ -821,7 +843,7 @@ async fn exercise_runtime_manifest_rule_hot_switch() {
         boundary_id: date_boundary_id.clone(),
         parent: OccurrenceId::ROOT,
         name: "date-type".into(),
-        plan: saved_plan(&date_plan_v2, &date_plan_v2.root).unwrap(),
+        plan: mount_plan(&date_plan_v2, &date_plan_v2.root).unwrap(),
     };
     assert!(
         catalog
@@ -866,7 +888,7 @@ async fn exercise_runtime_manifest_rule_hot_switch() {
         boundary_id: native_boundary_id.clone(),
         parent: OccurrenceId::ROOT,
         name: "native".into(),
-        plan: saved_plan(&native_plan_v2, &native_plan_v2.root).unwrap(),
+        plan: mount_plan(&native_plan_v2, &native_plan_v2.root).unwrap(),
     };
     assert!(
         catalog
@@ -955,7 +977,7 @@ async fn exercise_runtime_manifest_rule_hot_switch() {
         boundary_id: date_boundary_id.clone(),
         parent: OccurrenceId::ROOT,
         name: "date-type".into(),
-        plan: saved_plan(&date_plan_v3, &date_plan_v3.root).unwrap(),
+        plan: mount_plan(&date_plan_v3, &date_plan_v3.root).unwrap(),
     };
     let failed_res = rule_switch::prepare_rule_switch_candidate(
         &catalog,
@@ -1052,7 +1074,7 @@ async fn exercise_restart_drops_removed_runtime_provider() {
         let owner = host.files().owner();
         let library = Library::local(owner.clone(), &config.workspace_id);
         library.catalog().initialize().await.unwrap();
-        library.saved_views().initialize().await.unwrap();
+        library.view_store().initialize().await.unwrap();
 
         for (prov, creator, title, filename) in [
             ("alpha", "Creator Alpha", "Alpha Work", "alpha.mp4"),
@@ -1116,29 +1138,39 @@ async fn exercise_restart_drops_removed_runtime_provider() {
                 .unwrap();
         }
 
-        // Saved preset views carry ZERO provider rules in CRDT (`providers = []`).
-        let saved = library.saved_views();
+        // Preset `trove:view` mounts carry ZERO provider rules in CRDT (`providers = []`).
+        let views = library.view_store();
         let registry = presets::registry().unwrap();
         let date_def = presets::date_type();
         let native_def = presets::native();
-        let date_view_id = saved
+        let date_view_id = views
             .create(
                 id(),
                 None,
-                date_def.clone(),
-                registry.compile(&date_def.query).unwrap(),
+                ViewSpec::for_mount(
+                    "date-type",
+                    date_def.clone(),
+                    registry.compile(&date_def.query).unwrap(),
+                    Vec::new(),
+                    true,
+                ),
                 true,
             )
             .await
             .unwrap()
             .created_items[CREATED_VIEW]
             .clone();
-        let native_view_id = saved
+        let native_view_id = views
             .create(
                 id(),
                 None,
-                native_def.clone(),
-                registry.compile(&native_def.query).unwrap(),
+                ViewSpec::for_mount(
+                    "native",
+                    native_def.clone(),
+                    registry.compile(&native_def.query).unwrap(),
+                    Vec::new(),
+                    true,
+                ),
                 true,
             )
             .await
@@ -1146,12 +1178,12 @@ async fn exercise_restart_drops_removed_runtime_provider() {
             .created_items[CREATED_VIEW]
             .clone();
 
-        let date_plan_v1 = saved
-            .open_with_runtime_providers(date_view_id.clone(), runtime_v1)
+        let date_plan_v1 = views
+            .open_mount_with_runtime_providers(date_view_id.clone(), runtime_v1)
             .await
             .unwrap();
-        let native_plan_v1 = saved
-            .open_with_runtime_providers(native_view_id.clone(), runtime_v1)
+        let native_plan_v1 = views
+            .open_mount_with_runtime_providers(native_view_id.clone(), runtime_v1)
             .await
             .unwrap();
 
@@ -1170,13 +1202,13 @@ async fn exercise_restart_drops_removed_runtime_provider() {
             boundary_id: date_boundary_id.clone(),
             parent: OccurrenceId::ROOT,
             name: "date-type".into(),
-            plan: saved_plan(&date_plan_v1, &date_plan_v1.root).unwrap(),
+            plan: mount_plan(&date_plan_v1, &date_plan_v1.root).unwrap(),
         };
         let native_req = DerivedMount {
             boundary_id: native_boundary_id.clone(),
             parent: OccurrenceId::ROOT,
             name: "native".into(),
-            plan: saved_plan(&native_plan_v1, &native_plan_v1.root).unwrap(),
+            plan: mount_plan(&native_plan_v1, &native_plan_v1.root).unwrap(),
         };
         let _ = generation::install_generation(
             &catalog,
@@ -1419,7 +1451,7 @@ async fn exercise_preset_tree_upgrade_migration() {
     let owner = host.files().owner();
     let library = Library::local(owner.clone(), &config.workspace_id);
     library.catalog().initialize().await.unwrap();
-    library.saved_views().initialize().await.unwrap();
+    library.view_store().initialize().await.unwrap();
 
     for (provider, creator, work, filename) in [
         ("alpha", "Creator Alpha", "Alpha Video", "alpha.mp4"),
@@ -1504,23 +1536,28 @@ async fn exercise_preset_tree_upgrade_migration() {
         make_spec("gamma", "Gamma", NativeViewLayout::FlatWorks),
     ];
 
-    let saved = library.saved_views();
+    let views = library.view_store();
     let registry = presets::registry().unwrap();
     let native_def = presets::native();
-    let native_view_id = saved
+    let native_view_id = views
         .create(
             id(),
             None,
-            native_def.clone(),
-            registry.compile(&native_def.query).unwrap(),
+            ViewSpec::for_mount(
+                "native",
+                native_def.clone(),
+                registry.compile(&native_def.query).unwrap(),
+                Vec::new(),
+                true,
+            ),
             true,
         )
         .await
         .unwrap()
         .created_items[CREATED_VIEW]
         .clone();
-    let native_plan_v1 = saved
-        .open_with_runtime_providers(native_view_id.clone(), &runtime_v1)
+    let native_plan_v1 = views
+        .open_mount_with_runtime_providers(native_view_id.clone(), &runtime_v1)
         .await
         .unwrap();
 
@@ -1543,7 +1580,7 @@ async fn exercise_preset_tree_upgrade_migration() {
     }
     let legacy_def_bytes = serde_json::to_vec(&(
         "preset",
-        trove_core::library::views::saved::SavedPresetKind::Native,
+        MountPresetKind::Native,
         &legacy_plan.definition.identity,
         &legacy_plan.definition.query,
         &legacy_plan.definition.unit,
@@ -1600,7 +1637,7 @@ async fn exercise_preset_tree_upgrade_migration() {
             key: legacy_root_key.clone(),
         },
     };
-    let new_encoded_v1 = saved_plan(&native_plan_v1, &native_plan_v1.root).unwrap();
+    let new_encoded_v1 = mount_plan(&native_plan_v1, &native_plan_v1.root).unwrap();
     assert_ne!(
         legacy_encoded_plan.digest, new_encoded_v1.digest,
         "built-in preset tree upgrade must produce a distinct DerivedPlan::digest even with unchanged providers"
@@ -1614,7 +1651,7 @@ async fn exercise_preset_tree_upgrade_migration() {
     assert_eq!(migrated_root, legacy_plan.root);
     assert_eq!(
         migrated_kind,
-        trove_core::library::views::saved::SavedPresetKind::Native
+        MountPresetKind::Native
     );
 
     // Tampered digest must be rejected by migration fallback and live_directories.
@@ -1764,6 +1801,160 @@ async fn exercise_preset_tree_upgrade_migration() {
         vec!["alpha", "beta"]
     );
     let _ = runtime_v2;
+
+    mount.close().await.unwrap();
+    host.close().await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn app_level_edits_and_save_as_never_trigger_mount_rebuild_and_enforce_publish_gate() {
+    let tmp = tempfile::tempdir().unwrap();
+    let host = crate::TroveHost::initialize(mount_tests::library(&tmp.path().join("library")))
+        .await
+        .unwrap();
+    let config = mount_tests::config(&host, tmp.path().join("unused")).await;
+    let owner = host.files().owner();
+    let library = Library::local(owner.clone(), &config.workspace_id);
+    library.catalog().initialize().await.unwrap();
+    let views = library.view_store();
+    views.initialize().await.unwrap();
+
+    let def = presets::date_type();
+    let matching = presets::registry().unwrap().compile(&def.query).unwrap();
+    let mount_id_item = views
+        .create(
+            id(),
+            None,
+            ViewSpec::for_mount(
+                "Published Date Mount",
+                def.clone(),
+                matching.clone(),
+                Vec::new(),
+                true,
+            ),
+            true,
+        )
+        .await
+        .unwrap()
+        .created_items[CREATED_VIEW]
+        .clone();
+    let unpublished_id = views
+        .create(
+            id(),
+            None,
+            ViewSpec::for_mount(
+                "Unpublished Mount",
+                def.clone(),
+                matching.clone(),
+                Vec::new(),
+                false,
+            ),
+            true,
+        )
+        .await
+        .unwrap()
+        .created_items[CREATED_VIEW]
+        .clone();
+    let disabled_id = views
+        .create(
+            id(),
+            None,
+            ViewSpec::for_mount("Disabled Mount", def, matching, Vec::new(), true),
+            false,
+        )
+        .await
+        .unwrap()
+        .created_items[CREATED_VIEW]
+        .clone();
+
+    let published_rec = views.get(mount_id_item.clone()).await.unwrap();
+    let unpublished_rec = views.get(unpublished_id).await.unwrap();
+    let disabled_rec = views.get(disabled_id).await.unwrap();
+    let save_as_rec = views
+        .save_as(mount_id_item.clone(), "Display Copy".into(), None, true)
+        .await
+        .unwrap()
+        .record;
+
+    // §05 publication gate: ONLY enabled views with `mount.publish == true` are publishable.
+    assert!(is_publishable_mount(&published_rec));
+    assert!(publishable_mount(&published_rec).is_ok());
+    assert!(!is_publishable_mount(&unpublished_rec));
+    assert!(publishable_mount(&unpublished_rec).is_err());
+    assert!(!is_publishable_mount(&disabled_rec));
+    assert!(publishable_mount(&disabled_rec).is_err());
+    assert!(!is_publishable_mount(&save_as_rec));
+    assert!(publishable_mount(&save_as_rec).is_err());
+
+    let initial_digest = published_rec.mount_plan_digest().unwrap().unwrap();
+    let plan_v1 = views.open_mount(mount_id_item.clone()).await.unwrap();
+    let namespace = Arc::new(Namespace::for_mount(owner.clone(), host.management(), None));
+    let mut options = config.options();
+    options.derived_namespace = Some(namespace.clone());
+    let mount = host.files().initialize_mount(options).await.unwrap();
+    let catalog = CatalogStore::open(&host.files().platform())
+        .await
+        .unwrap()
+        .with_derived_namespace(Some(namespace.clone()));
+    let boundary_id = id();
+    let req = DerivedMount {
+        boundary_id: boundary_id.clone(),
+        parent: OccurrenceId::ROOT,
+        name: "date-type".into(),
+        plan: mount_plan(&plan_v1, &plan_v1.root).unwrap(),
+    };
+    let _ = generation::install_generation(
+        &catalog,
+        mount.prepare_derived(req).await.unwrap(),
+        None,
+    )
+    .await;
+
+    // Edit app-level `name`, `presentation` (layout/columns/inspector), `actions`, and
+    // app `query` (including a random seed) on the published `trove:view`.
+    let mut edited = published_rec.clone();
+    edited.spec.name = "Renamed App Presentation".into();
+    edited.spec.presentation.layout = ViewLayout::Gallery;
+    edited.spec.presentation.fields = vec![ViewFieldDisplay::new(
+        "dir.name",
+        trove_core::library::views::FieldFormat::Text,
+    )];
+    edited.spec.presentation.inspector = vec!["dir.path".into()];
+    edited.spec.actions.clear();
+    edited
+        .spec
+        .query
+        .orders
+        .push(ScopedOrder::random(Vec::<String>::new(), "seed-never-rebuilds-mount"));
+    views.replace(id(), None, edited.clone()).await.unwrap();
+
+    let reloaded = views.get(mount_id_item).await.unwrap();
+    assert_eq!(reloaded.mount_plan_digest().unwrap().unwrap(), initial_digest);
+
+    // Rule reconciliation must see ZERO mount change (`Ok(None)` / `0` switches).
+    let current = catalog
+        .current_derived_generation(&config.mount_id, &boundary_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        rule_switch::plan_rule_switch(&host.files(), &current, &[])
+            .await
+            .unwrap()
+            .is_none(),
+        "app-level presentation/name/query/random-seed edits must NEVER trigger a mount rebuild"
+    );
+    let switched = rule_switch::reconcile_mounted_rules_with_providers(
+        &host.files(),
+        &mount,
+        &namespace,
+        &config.mount_id,
+        &[],
+        &CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    assert_eq!(switched, 0);
 
     mount.close().await.unwrap();
     host.close().await.unwrap();

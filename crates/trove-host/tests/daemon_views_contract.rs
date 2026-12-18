@@ -25,12 +25,11 @@ use trove_core::library::{
     ItemContentKind, ItemMutation, ItemPredicate, ItemQueryScope, ItemSpaceKey, Library,
     catalog::facts::TimeField,
     views::{
-        DatePolicy, DateSourceReduce, DateSourceSelector, DateTimeZone, DateUnitSelector,
-        EntryIdentity, MemberOpen, Node, Operation, QueryRef, QueryRegistry, QuerySpec, ResultUnit,
-        ViewDefinition, ViewPageRequest, ViewRef, ViewTarget,
+        CREATED_VIEW, DatePolicy, DateSourceReduce, DateSourceSelector, DateTimeZone,
+        DateUnitSelector, EntryIdentity, MemberOpen, Node, Operation, QueryRef, QueryRegistry,
+        QuerySpec, ResultUnit, ViewDefinition, ViewPageRequest, ViewRef, ViewSpec, ViewTarget,
         names::{NameTemplate, NameToken},
         presets,
-        saved::CREATED_VIEW,
     },
 };
 use trove_host::{Config, Error, Result, TroveHost};
@@ -282,7 +281,7 @@ impl Fixture {
                         .collect::<std::io::Result<Vec<_>>>()?;
                     check(
                         names.len() == 1 && names[0] == std::ffi::OsStr::new(filename),
-                        "mounted View listing differs from SavedViews.page",
+                        "mounted View listing differs from ViewStore.page_mount",
                     )?;
                     let relative = format!("{name}/{filename}");
                     check(
@@ -339,8 +338,8 @@ async fn prepare(fixture: &Fixture, root: &str) -> Result<Prepared> {
         // Members enriches date metadata, so install the existing indexed date
         // schemas. No Work, rating, or representation graph is needed here.
         library.catalog().initialize().await?;
-        let saved = library.saved_views();
-        saved.initialize().await?;
+        let views = library.view_store();
+        views.initialize().await?;
         let mut ids = Vec::new();
         // Save the conflict candidate now too: all later daemon phases use the
         // identical metadata input, including the expected publication failure.
@@ -352,7 +351,7 @@ async fn prepare(fixture: &Fixture, root: &str) -> Result<Prepared> {
                 result_unit: ResultUnit::Artifact,
             }])?;
             let definition = ViewDefinition {
-                identity: ViewRef { id: format!("daemon-views:saved-files:{index}"), version: 1 },
+                identity: ViewRef { id: format!("daemon-views:view-files:{index}"), version: 1 },
                 query: query.clone(), unit: DateUnitSelector::Identity,
                 dates: DatePolicy {
                     fields: vec![presets::field(TimeField::Published, DateSourceSelector::Unit)],
@@ -365,21 +364,31 @@ async fn prepare(fixture: &Fixture, root: &str) -> Result<Prepared> {
                     open: MemberOpen::File,
                 }},
             };
-            let made = saved.create(uuid::Uuid::now_v7().to_string(), None, definition,
-                registry.compile(&query)?, true).await?;
-            ids.push(made.created_items.get(CREATED_VIEW).cloned().ok_or(Error::Invalid("saved View receipt missing"))?);
+            let made = views.create(
+                uuid::Uuid::now_v7().to_string(),
+                None,
+                ViewSpec::for_mount(
+                    format!("View {index}"),
+                    definition,
+                    registry.compile(&query)?,
+                    Vec::new(),
+                    true,
+                ),
+                true,
+            ).await?;
+            ids.push(made.created_items.get(CREATED_VIEW).cloned().ok_or(Error::Invalid("view receipt missing"))?);
         }
         let mut files = Vec::new();
         for id in &ids[..2] {
-            let plan = saved.open(id.clone()).await?;
-            let page = saved.page(id.clone(), ViewPageRequest {
+            let plan = views.open_mount(id.clone()).await?;
+            let page = views.page_mount(id.clone(), ViewPageRequest {
                 view: plan.definition.identity.clone(), directory: plan.root.clone(),
                 generation: Some(plan.generation.clone()), after: String::new(), limit: 128,
             }).await?;
-            check(page.read_only && !page.has_more && page.entries.len() == 1, "saved View must have one File member")?;
+            check(page.read_only && !page.has_more && page.entries.len() == 1, "view must have one File member")?;
             check(matches!(&page.entries[0].identity, EntryIdentity::Item { unit: ResultUnit::Artifact, id } if id == &sample_id)
                 && matches!(&page.entries[0].target, ViewTarget::File { item } if item.id == sample_id),
-                "saved View did not resolve the actual File identity")?;
+                "view did not resolve the actual File identity")?;
             files.push(page.entries[0].name.clone());
         }
         let version = ItemReadVersion::from(&library.state().await?);
@@ -607,7 +616,7 @@ fn collision_result(
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "central only: production signed/enabled weftfs, native mount authorization, and TROVE_DAEMON_VIEW_RUN_ROOT"]
-async fn actual_daemon_saved_views_publish_reopen_and_conflict_close() -> Result<()> {
+async fn actual_daemon_views_publish_reopen_and_conflict_close() -> Result<()> {
     let fixture = Fixture::new()?;
     let root = fixture.initialize().await?;
     let baseline = fixture.mounted(&root, "no-view", &[], &[], "-TERM").await?;

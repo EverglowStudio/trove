@@ -35,67 +35,70 @@ async fn publish(
     bytes: &[u8],
     time: i64,
 ) -> String {
-    std::fs::write(input, bytes).unwrap();
-    let manifest = owner.files().unwrap().import_file(input).await.unwrap();
-    let file = ItemFile {
-        hash: manifest.hash,
-        size: manifest.size,
-        media_type: if name.ends_with(".jpg") {
-            "image/jpeg"
-        } else {
-            "video/mp4"
-        }
-        .into(),
-    };
-    let metadata = PublicationMetadata::from_file("fixture", name, name, &file, None);
-    let file_ext_key = trove_core::library::catalog::identity::file_external_id(
-        &metadata.member_external_id("fixture").unwrap(),
-        metadata.variant_key(),
-    )
-    .unwrap()
-    .key()
-    .unwrap();
-    let mut file_properties = trove_core::library::ItemProperties::default();
-    file_properties.insert(
-        trove_core::library::catalog::EXTERNAL_ID_PROPERTY.into(),
-        file_ext_key.into(),
-    );
-    let item_id = library
-        .apply(
-            id(),
-            None,
-            vec![ItemMutation::Create {
-                temp_id: "body".into(),
-                kind: ItemContentKind::File,
-                types: vec![
-                    trove_core::library::catalog::CATALOG_TYPE.into(),
-                    trove_core::library::catalog::FILE_TYPE.into(),
-                ],
-                title: name.into(),
-                properties: file_properties,
-                file: Some(file.clone()),
-            }],
+    Box::pin(async move {
+        std::fs::write(input, bytes).unwrap();
+        let manifest = owner.files().unwrap().import_file(input).await.unwrap();
+        let file = ItemFile {
+            hash: manifest.hash,
+            size: manifest.size,
+            media_type: if name.ends_with(".jpg") {
+                "image/jpeg"
+            } else {
+                "video/mp4"
+            }
+            .into(),
+        };
+        let metadata = PublicationMetadata::from_file("fixture", name, name, &file, None);
+        let file_ext_key = trove_core::library::catalog::identity::file_external_id(
+            &metadata.member_external_id("fixture").unwrap(),
+            metadata.variant_key(),
         )
-        .await
         .unwrap()
-        .created_items
-        .remove("body")
+        .key()
         .unwrap();
-    library
-        .catalog()
-        .project_metadata(
-            "fixture",
-            PublishedFile {
-                item_id: &item_id,
-                file: Some(&file),
-                first_published_at_ms: Some(time),
-                ..Default::default()
-            },
-            &metadata,
-        )
-        .await
-        .unwrap();
-    item_id
+        let mut file_properties = trove_core::library::ItemProperties::default();
+        file_properties.insert(
+            trove_core::library::catalog::EXTERNAL_ID_PROPERTY.into(),
+            file_ext_key.into(),
+        );
+        let item_id = library
+            .apply(
+                id(),
+                None,
+                vec![ItemMutation::Create {
+                    temp_id: "body".into(),
+                    kind: ItemContentKind::File,
+                    types: vec![
+                        trove_core::library::catalog::CATALOG_TYPE.into(),
+                        trove_core::library::catalog::FILE_TYPE.into(),
+                    ],
+                    title: name.into(),
+                    properties: file_properties,
+                    file: Some(file.clone()),
+                }],
+            )
+            .await
+            .unwrap()
+            .created_items
+            .remove("body")
+            .unwrap();
+        library
+            .catalog()
+            .project_metadata(
+                "fixture",
+                PublishedFile {
+                    item_id: &item_id,
+                    file: Some(&file),
+                    first_published_at_ms: Some(time),
+                    ..Default::default()
+                },
+                &metadata,
+            )
+            .await
+            .unwrap();
+        item_id
+    })
+    .await
 }
 
 async fn initialize_snapshot_filter(library: &Library) {
@@ -303,58 +306,61 @@ async fn complete_partial(
     expected_days: &[DateGroupKey],
     append_days: bool,
 ) -> Entry {
-    let previous = current(catalog, mount_id).await;
-    let DerivedRefresh::Partial {
-        plan,
-        dirty_directories,
-        dirty_subtrees,
-        root_append,
-    } = snapshot
-        .reader
-        .plan_refresh(&previous, &snapshot.input)
-        .await
-        .unwrap()
-    else {
-        panic!("the member change should refresh {expected_days:?}, calendar merge {append_days}");
-    };
-    assert_eq!(dirty_directories.len(), 1 + expected_days.len());
-    assert!(dirty_directories.contains(&request.plan.root.key));
-    assert!(dirty_subtrees.is_empty(), "video changes must reuse other");
-    assert_eq!(
-        root_append.as_ref().map(|append| append.entries.len()),
-        append_days.then_some(expected_days.len())
-    );
-    for raw in &dirty_directories {
-        if raw == &request.plan.root.key {
-            continue;
-        }
-        let dirty_day: DirectoryKey = decode(raw, MAX_DERIVED_KEY_BYTES).unwrap();
-        assert_eq!(dirty_day.groups.len(), 1);
-        let GroupValue::Date { key } = dirty_day.groups[0].value else {
-            panic!("a date partition requires a calendar key")
+    Box::pin(async move {
+        let previous = current(catalog, mount_id).await;
+        let DerivedRefresh::Partial {
+            plan,
+            dirty_directories,
+            dirty_subtrees,
+            root_append,
+        } = snapshot
+            .reader
+            .plan_refresh(&previous, &snapshot.input)
+            .await
+            .unwrap()
+        else {
+            panic!("the member change should refresh {expected_days:?}, calendar merge {append_days}");
         };
-        assert!(expected_days.contains(&key));
-    }
-    let candidate = catalog
-        .begin_derived_using(mount_id, request, Some(snapshot))
-        .await
-        .unwrap();
-    let next = catalog
-        .complete_derived_using(
-            mount_id,
-            &candidate.binding,
-            &plan,
-            Some(DerivedReuse {
-                previous: &previous,
-                dirty_directories: &dirty_directories,
-                dirty_subtrees: &dirty_subtrees,
-                root_append: root_append.as_ref(),
-            }),
-            Some(snapshot),
-        )
-        .await
-        .unwrap();
-    generation::install_generation(catalog, next, Some(old.stamp())).await
+        assert_eq!(dirty_directories.len(), 1 + expected_days.len());
+        assert!(dirty_directories.contains(&request.plan.root.key));
+        assert!(dirty_subtrees.is_empty(), "video changes must reuse other");
+        assert_eq!(
+            root_append.as_ref().map(|append| append.entries.len()),
+            append_days.then_some(expected_days.len())
+        );
+        for raw in &dirty_directories {
+            if raw == &request.plan.root.key {
+                continue;
+            }
+            let dirty_day: DirectoryKey = decode(raw, MAX_DERIVED_KEY_BYTES).unwrap();
+            assert_eq!(dirty_day.groups.len(), 1);
+            let GroupValue::Date { key } = dirty_day.groups[0].value else {
+                panic!("a date partition requires a calendar key")
+            };
+            assert!(expected_days.contains(&key));
+        }
+        let candidate = catalog
+            .begin_derived_using(mount_id, request, Some(snapshot))
+            .await
+            .unwrap();
+        let next = catalog
+            .complete_derived_using(
+                mount_id,
+                &candidate.binding,
+                &plan,
+                Some(DerivedReuse {
+                    previous: &previous,
+                    dirty_directories: &dirty_directories,
+                    dirty_subtrees: &dirty_subtrees,
+                    root_append: root_append.as_ref(),
+                }),
+                Some(snapshot),
+            )
+            .await
+            .unwrap();
+        generation::install_generation(catalog, next, Some(old.stamp())).await
+    })
+    .await
 }
 
 async fn complete_full(
@@ -363,19 +369,22 @@ async fn complete_full(
     request: &DerivedMount,
     snapshot: &DerivedSnapshot<'_>,
 ) -> (DerivedBinding, CatalogResult<GenerationRootRef>) {
-    let candidate = catalog
-        .begin_derived_using(mount_id, request, Some(snapshot))
-        .await
-        .unwrap();
-    let plan = snapshot
-        .reader
-        .prepare(&request.plan, &snapshot.input)
-        .await
-        .unwrap();
-    let result = catalog
-        .complete_derived_using(mount_id, &candidate.binding, &plan, None, Some(snapshot))
-        .await;
-    (candidate.binding, result)
+    Box::pin(async move {
+        let candidate = catalog
+            .begin_derived_using(mount_id, request, Some(snapshot))
+            .await
+            .unwrap();
+        let plan = snapshot
+            .reader
+            .prepare(&request.plan, &snapshot.input)
+            .await
+            .unwrap();
+        let result = catalog
+            .complete_derived_using(mount_id, &candidate.binding, &plan, None, Some(snapshot))
+            .await;
+        (candidate.binding, result)
+    })
+    .await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -395,7 +404,7 @@ async fn pinned_import_days() {
     let library = Library::local(owner.clone(), &config.workspace_id);
     let space = library.space();
     library.catalog().initialize().await.unwrap();
-    library.saved_views().initialize().await.unwrap();
+    library.view_store().initialize().await.unwrap();
     initialize_snapshot_filter(&library).await;
     let input = directory.path().join("publication");
     publish(&library, &owner, &input, "old.mp4", b"old bytes", JULY_01).await;
@@ -422,7 +431,7 @@ async fn pinned_import_days() {
         boundary_id: id(),
         parent: OccurrenceId::ROOT,
         name: "date-type".into(),
-        plan: saved_plan(&plan, &plan.root).unwrap(),
+        plan: mount_plan(&plan, &plan.root).unwrap(),
     };
     let mount_id = &config.mount_id;
     let old = generation::install_generation(
@@ -618,20 +627,25 @@ async fn retained_day() {
     .await;
     set_import_time(&library, &member, JULY_02 + DAY_MS).await;
 
-    let saved = library.saved_views();
-    saved.initialize().await.unwrap();
+    let views = library.view_store();
+    views.initialize().await.unwrap();
     let definition = presets::date_type();
     let matching = presets::registry()
         .unwrap()
         .compile(&definition.query)
         .unwrap();
-    let saved_id = saved
-        .create(id(), None, definition, matching, true)
+    let view_id = views
+        .create(
+            id(),
+            None,
+            ViewSpec::for_mount("date-type", definition, matching, Vec::new(), true),
+            true,
+        )
         .await
         .unwrap()
-        .created_items[saved::CREATED_VIEW]
+        .created_items[CREATED_VIEW]
         .clone();
-    let plan = saved.open(saved_id).await.unwrap();
+    let plan = views.open_mount(view_id).await.unwrap();
     let namespace = Arc::new(Namespace::for_mount(owner.clone(), host.management(), None));
     let mut options = config.options();
     options.derived_namespace = Some(namespace.clone());
@@ -645,7 +659,7 @@ async fn retained_day() {
         boundary_id: id(),
         parent: OccurrenceId::ROOT,
         name: "date-type".into(),
-        plan: saved_plan(&plan, &plan.root).unwrap(),
+        plan: mount_plan(&plan, &plan.root).unwrap(),
     };
     let old = generation::install_generation(
         &catalog,

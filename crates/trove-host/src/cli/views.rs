@@ -1,26 +1,306 @@
-//! Saved View startup selections over the host's existing mount and Owner.
-use sha2::{Digest, Sha256};
+//! `trove:view` mount startup selections and isolated M01-M03 migration rehearsal CLI.
 use std::{
-    collections::BTreeSet,
-    future::Future,
-    time::{Duration, Instant},
+    fs,
+    io::Read,
+    path::{Component, Path, PathBuf},
+    time::Duration,
 };
 use trove_core::library::{
     Library,
-    views::{ViewLookupRequest, ViewTarget},
+    views::migration_tool::{
+        self, LegacyViewSnapshot, MigrationInventory, MigrationReceipt,
+        MigrationReconciliationReport, WorkspaceRecoveryRecord,
+    },
 };
+use trove_host::{Config, Error, Result, TroveHost};
+
+#[cfg(target_os = "macos")]
+use sha2::{Digest, Sha256};
+#[cfg(target_os = "macos")]
+use std::{collections::BTreeSet, future::Future, time::Instant};
+#[cfg(target_os = "macos")]
+use trove_core::library::views::{ViewLookupRequest, ViewTarget};
+#[cfg(target_os = "macos")]
 use trove_host::{
-    Error, Result, TroveHost,
     mount::{Mounted, derived},
     progress::{ProgressCursor, ProgressEmitter, ProgressUpdate},
 };
+#[cfg(target_os = "macos")]
 use weft_core::{ConnectError, ErrorCode};
+#[cfg(target_os = "macos")]
 use weft_mount_catalog::{
     CatalogStore, DerivedGeneration, DerivedPhase, DerivedPlan, OccurrenceId, normalize_name,
 };
 
+const MAX_SNAPSHOT_JSON_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_RECOVERY_JSON_BYTES: u64 = 1024 * 1024;
+
+#[derive(clap::Subcommand)]
+pub(super) enum ViewsCommand {
+    /// Rehearse M01-M03 conversion of an exported legacy view snapshot into an isolated empty root.
+    MigrateRehearsal(MigrateRehearsalArgs),
+}
+
+#[derive(clap::Args, Clone, Debug)]
+pub(super) struct MigrateRehearsalArgs {
+    /// Path to an exported `LegacyViewSnapshot` JSON file.
+    #[arg(long, value_name = "FILE")]
+    pub(super) snapshot: PathBuf,
+    /// Optional `WorkspaceRecoveryRecord` JSON file to verify 1:1 ID rewrites.
+    #[arg(long, value_name = "FILE")]
+    pub(super) recovery: Option<PathBuf>,
+    /// Brand-new or completely empty isolated directory for the rehearsal library.
+    #[arg(long, value_name = "DIR")]
+    pub(super) target_root: PathBuf,
+    /// Workspace ID inside the isolated rehearsal library.
+    #[arg(long, value_name = "WORKSPACE")]
+    pub(super) workspace: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct RehearsalReport {
+    pub(super) workspace: String,
+    pub(super) inventory: MigrationInventory,
+    pub(super) receipt: MigrationReceipt,
+    pub(super) idempotent_replay_verified: bool,
+    pub(super) reconciliation: MigrationReconciliationReport,
+}
+
+pub(super) async fn run_command(command: ViewsCommand) -> Result<()> {
+    match command {
+        ViewsCommand::MigrateRehearsal(args) => {
+            let report = execute_migrate_rehearsal(&args).await?;
+            let encoded = serde_json::to_string(&report)
+                .map_err(|_| Error::Invalid("failed to serialize migration rehearsal report"))?;
+            println!("{encoded}");
+            Ok(())
+        }
+    }
+}
+
+fn read_bounded_json_file<T: serde::de::DeserializeOwned>(
+    path: &Path,
+    max_bytes: u64,
+    invalid_msg: &'static str,
+) -> Result<T> {
+    let meta = fs::metadata(path)?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return Err(Error::Invalid(invalid_msg));
+    }
+    let file = fs::File::open(path)?;
+    let mut bytes = Vec::new();
+    file.take(max_bytes + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > max_bytes {
+        return Err(Error::Invalid(invalid_msg));
+    }
+    serde_json::from_slice(&bytes).map_err(|_| Error::Invalid(invalid_msg))
+}
+
+fn looks_like_live_library_dir(dir: &Path) -> bool {
+    const MARKERS: &[&str] = &[
+        "library.sqlite",
+        "library.sqlite-wal",
+        "library.sqlite-shm",
+        "platform.sock",
+        "management.sock",
+        "cas",
+    ];
+    MARKERS.iter().any(|marker| dir.join(marker).exists())
+}
+
+fn canonical_or_lexical(path: &Path) -> PathBuf {
+    if let Ok(canon) = fs::canonicalize(path) {
+        return canon;
+    }
+    let mut base = if path.is_absolute() {
+        PathBuf::new()
+    } else {
+        std::env::current_dir().unwrap_or_default()
+    };
+    for comp in path.components() {
+        match comp {
+            Component::RootDir => base.push(Component::RootDir),
+            Component::CurDir => {}
+            Component::ParentDir => {
+                base.pop();
+            }
+            Component::Normal(part) => base.push(part),
+            Component::Prefix(prefix) => base.push(prefix.as_os_str()),
+        }
+    }
+    // Canonicalize the deepest existing ancestor to defeat symlinked aliases.
+    let mut existing = base.clone();
+    let mut suffix = Vec::new();
+    while !existing.exists() {
+        let Some(name) = existing.file_name().map(std::ffi::OsStr::to_os_string) else {
+            break;
+        };
+        suffix.push(name);
+        if !existing.pop() {
+            break;
+        }
+    }
+    if let Ok(mut resolved) = fs::canonicalize(&existing) {
+        for part in suffix.into_iter().rev() {
+            resolved.push(part);
+        }
+        resolved
+    } else {
+        base
+    }
+}
+
+fn is_known_daily_data_root(candidate: &Path) -> bool {
+    let resolved = canonical_or_lexical(candidate);
+    let mut protected_roots = Vec::new();
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let home = PathBuf::from(home);
+        protected_roots.push(home.join("Library/Application Support/Trove"));
+        protected_roots.push(home.join(".local/share/trove"));
+    }
+    if let Some(xdg) = std::env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
+        protected_roots.push(PathBuf::from(xdg).join("trove"));
+    }
+    protected_roots.into_iter().any(|root| {
+        let protected = canonical_or_lexical(&root);
+        resolved == protected || resolved.starts_with(&protected)
+    })
+}
+
+fn validate_rehearsal_target_root(target_root: &Path) -> Result<PathBuf> {
+    let raw = target_root
+        .to_str()
+        .ok_or(Error::Invalid("--target-root must be valid UTF-8"))?;
+    if raw.trim().is_empty() || raw.contains('\0') {
+        return Err(Error::Invalid("--target-root must not be empty"));
+    }
+    if is_known_daily_data_root(target_root) {
+        return Err(Error::Invalid(
+            "migrate-rehearsal refuses default or live daily Trove data roots",
+        ));
+    }
+    // Refuse if target_root or any existing ancestor directory already hosts a Trove library.
+    let resolved = canonical_or_lexical(target_root);
+    for ancestor in resolved.ancestors() {
+        if ancestor.is_dir() && looks_like_live_library_dir(ancestor) {
+            return Err(Error::Invalid(
+                "migrate-rehearsal refuses existing library or live root",
+            ));
+        }
+    }
+    match fs::symlink_metadata(target_root) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(Error::Invalid(
+                    "--target-root must be an empty directory or absent path",
+                ));
+            }
+            let mut entries = fs::read_dir(target_root)?;
+            if entries.next().is_some() {
+                return Err(Error::Invalid(
+                    "migrate-rehearsal requires an empty --target-root; refusing non-empty directory",
+                ));
+            }
+            // FileHost::initialize rejects even an existing empty directory; initialize inside a
+            // dedicated child directory within the verified empty target root.
+            Ok(target_root.join("rehearsal-library"))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(target_root.to_path_buf()),
+        Err(err) => Err(err.into()),
+    }
+}
+
+pub(super) async fn execute_migrate_rehearsal(args: &MigrateRehearsalArgs) -> Result<RehearsalReport> {
+    if args.workspace.is_empty()
+        || args.workspace.len() > 128
+        || args.workspace.contains('\0')
+    {
+        return Err(Error::Invalid("--workspace must be 1..=128 non-NUL bytes"));
+    }
+    let host_root = validate_rehearsal_target_root(&args.target_root)?;
+    let snapshot: LegacyViewSnapshot = read_bounded_json_file(
+        &args.snapshot,
+        MAX_SNAPSHOT_JSON_BYTES,
+        "invalid legacy view snapshot JSON",
+    )?;
+    let recovery: Option<WorkspaceRecoveryRecord> = args
+        .recovery
+        .as_deref()
+        .map(|path| {
+            read_bounded_json_file(
+                path,
+                MAX_RECOVERY_JSON_BYTES,
+                "invalid workspace recovery JSON",
+            )
+        })
+        .transpose()?;
+
+    // Pre-flight inventory and validation BEFORE creating any database or files on disk.
+    let plan = migration_tool::plan_migration(&snapshot)?;
+    let inventory = plan.inventory;
+
+    let config = Config {
+        files: weft_file_host::Config {
+            data_root: host_root,
+            ingest: weft_ingest::Config {
+                provider_capacity: Default::default(),
+                lease_ms: 30_000,
+                call_timeout: Duration::from_secs(60),
+                max_staging_bytes: 64 * 1024 * 1024,
+            },
+            log_filter: "error".into(),
+        },
+        routes: None,
+    };
+    let host = TroveHost::initialize(config).await?;
+    let result = async {
+        let library = Library::local(host.files().owner(), &args.workspace);
+        let initial_state = library.state().await?;
+        if initial_state.head != 0 || initial_state.change_head != 0 {
+            return Err(Error::Invalid(
+                "migrate-rehearsal target workspace already contains data",
+            ));
+        }
+        let existing_views = library.view_store().list(String::new(), 1).await?;
+        if !existing_views.entries.is_empty() {
+            return Err(Error::Invalid(
+                "migrate-rehearsal target workspace already contains views",
+            ));
+        }
+        let receipt =
+            migration_tool::execute_migration(&library, &snapshot, recovery.as_ref()).await?;
+        let replay =
+            migration_tool::execute_migration(&library, &snapshot, recovery.as_ref()).await?;
+        let idempotent_replay_verified = replay.id_map == receipt.id_map
+            && (snapshot.entries.is_empty() || replay.idempotent_replay);
+        if !idempotent_replay_verified {
+            return Err(Error::Invalid(
+                "migrate-rehearsal idempotent replay check failed",
+            ));
+        }
+        let reconciliation =
+            migration_tool::reconcile_migration(&library, &snapshot, &receipt, &[]).await?;
+        if !reconciliation.is_clean() {
+            return Err(Error::Invalid(
+                "migrate-rehearsal reconciliation reported mismatches",
+            ));
+        }
+        Ok(RehearsalReport {
+            workspace: args.workspace.clone(),
+            inventory,
+            receipt,
+            idempotent_replay_verified,
+            reconciliation,
+        })
+    }
+    .await;
+    Error::combine(result, host.close().await)
+}
+
+#[cfg(target_os = "macos")]
 const STALE_VIEW_OPEN_MAX_ATTEMPTS: usize = 8;
 
+#[cfg(target_os = "macos")]
 async fn retry_stale_view<T, F, Fut>(
     max_attempts: usize,
     base_delay: Duration,
@@ -47,23 +327,31 @@ where
     }
 }
 
+#[cfg(target_os = "macos")]
 enum StaleViewError {
     Connect(ConnectError),
     Invalid(&'static str),
 }
 
+#[cfg(target_os = "macos")]
 impl From<ConnectError> for StaleViewError {
     fn from(error: ConnectError) -> Self {
         Self::Connect(error)
     }
 }
 
+#[cfg(target_os = "macos")]
 const RATED_VIEW_ID: &str = "trove:rated";
+#[cfg(target_os = "macos")]
 const DATE_TYPE_VIEW_ID: &str = "trove:date_type";
+#[cfg(target_os = "macos")]
 const NATIVE_VIEW_ID: &str = "trove:native";
+#[cfg(target_os = "macos")]
 const SIMILAR_MEDIA_VIEW_ID: &str = "trove:similar_media";
+#[cfg(target_os = "macos")]
 const OBJECTS_VIEW_ID: &str = "trove:objects";
 
+#[cfg(target_os = "macos")]
 fn is_rated_view(name: &str, view_id: Option<&str>) -> bool {
     name.eq_ignore_ascii_case("rated")
         || view_id.is_some_and(|id| {
@@ -71,6 +359,7 @@ fn is_rated_view(name: &str, view_id: Option<&str>) -> bool {
         })
 }
 
+#[cfg(target_os = "macos")]
 fn is_foreground_partitioned_view(name: &str, view_id: Option<&str>) -> bool {
     name.eq_ignore_ascii_case("date-type")
         || name.eq_ignore_ascii_case("native")
@@ -81,15 +370,17 @@ fn is_foreground_partitioned_view(name: &str, view_id: Option<&str>) -> bool {
         )
 }
 
+#[cfg(target_os = "macos")]
 fn is_objects_view(name: &str, view_id: Option<&str>) -> bool {
     name == "_objects" || view_id == Some(OBJECTS_VIEW_ID)
 }
 
-/// Rank saved views for initial publication and mount startup:
+/// Rank views for initial publication and mount startup:
 /// 0: lightweight `rated` views publish first,
 /// 1: high-frequency partitioned views (`date-type`, `native`) publish ahead of heavy views,
 /// 2: `imported-file` and custom background views,
 /// 3: heaviest `_objects` view publishes last.
+#[cfg(target_os = "macos")]
 fn publication_priority(name: &str, view_id: Option<&str>) -> u8 {
     if is_rated_view(name, view_id) {
         0
@@ -102,6 +393,7 @@ fn publication_priority(name: &str, view_id: Option<&str>) -> u8 {
     }
 }
 
+#[cfg(target_os = "macos")]
 fn order_for_publication<'a>(
     selections: &'a [Selection],
     view_ids: &[Option<String>],
@@ -123,6 +415,7 @@ fn order_for_publication<'a>(
         .collect()
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Debug, PartialEq, Eq)]
 enum BoundaryAction {
     KeepCurrent,
@@ -130,6 +423,7 @@ enum BoundaryAction {
     InitialPublish,
 }
 
+#[cfg(target_os = "macos")]
 fn classify_boundary(
     generations: &[DerivedGeneration],
     boundary_id: &str,
@@ -163,11 +457,12 @@ fn classify_boundary(
         .iter()
         .any(|generation| generation.boundary_id == boundary_id)
     {
-        return Err(Error::Invalid("saved View publication is not settled"));
+        return Err(Error::Invalid("view publication is not settled"));
     }
     Ok(BoundaryAction::InitialPublish)
 }
 
+#[cfg(target_os = "macos")]
 #[derive(Debug, PartialEq, Eq)]
 pub(super) struct Selection {
     pub(super) item_id: String,
@@ -175,6 +470,7 @@ pub(super) struct Selection {
     path: Vec<String>,
 }
 
+#[cfg(target_os = "macos")]
 pub(super) fn parse(values: &[String], manages_files: bool) -> Result<Vec<Selection>> {
     let available = weft_mount_catalog::MAX_DERIVED_BOUNDARIES - usize::from(manages_files);
     if values.len() > available {
@@ -192,7 +488,7 @@ pub(super) fn parse(values: &[String], manages_files: bool) -> Result<Vec<Select
                 .ok_or(Error::Invalid("--view requires ID=NAME"))?;
             let mut components = id.split('/');
             let item_id = uuid::Uuid::parse_str(components.next().unwrap_or_default())
-                .map_err(|_| Error::Invalid("--view requires a saved View Item UUID"))?
+                .map_err(|_| Error::Invalid("--view requires a view Item UUID"))?
                 .to_string();
             let path = components
                 .map(|component| {
@@ -234,6 +530,7 @@ pub(super) fn parse(values: &[String], manages_files: bool) -> Result<Vec<Select
         .collect()
 }
 
+#[cfg(target_os = "macos")]
 pub(super) async fn publish(
     host: &TroveHost,
     mounted: &Mounted,
@@ -260,15 +557,16 @@ pub(super) async fn publish(
         .await
         .map_err(weft_file_host::Error::from)?;
 
-    // Resolve saved view identities and boundary IDs up front so we can
+    // Resolve `trove:view` identities and enforce §05 publishability up front so we can
     // unpublish removed views (e.g. `_objects` omitted from `--view`) before
     // publishing foreground views (`rated`, `date-type`, `native`) ahead of
     // heavy views (`imported-file`).
     let mut view_ids = Vec::with_capacity(selections.len());
     let mut selected_boundaries = BTreeSet::new();
     for selection in selections {
-        let saved = library.saved_views().get(selection.item_id.clone()).await?;
-        view_ids.push(Some(saved.definition.identity.id));
+        let record = library.view_store().get(selection.item_id.clone()).await?;
+        let mount = derived::publishable_mount(&record)?;
+        view_ids.push(Some(mount.definition.identity.id.clone()));
         let boundary_id = host
             .management()
             .store
@@ -294,7 +592,7 @@ pub(super) async fn publish(
                 operation = "derived_unpublish",
                 view_key = derived::observation_key(&generation.boundary_id),
                 generation_key = derived::observation_key(&generation.binding.generation_id),
-                "unpublished unselected saved view boundary"
+                "unpublished unselected view boundary"
             );
             unpublished_any = true;
         }
@@ -325,48 +623,60 @@ pub(super) async fn publish(
                 },
             })?;
         }
-        let saved_item = library.saved_views().get(selection.item_id.clone()).await?;
-        let merged_providers = derived::overlay_runtime_providers(
-            &saved_item.definition.providers,
-            &runtime_providers,
-        );
+        let record = library.view_store().get(selection.item_id.clone()).await?;
+        let mount = derived::publishable_mount(&record)?;
+        let mount_digest = mount.mount_plan_digest()?;
+        let merged_providers =
+            derived::overlay_runtime_providers(&mount.definition.providers, &runtime_providers);
+        let mut effective_path = mount.subroot.clone();
+        if !selection.path.is_empty() && selection.path != effective_path {
+            effective_path.extend(selection.path.iter().cloned());
+        }
         let (plan, directory) = retry_stale_view(
             STALE_VIEW_OPEN_MAX_ATTEMPTS,
             Duration::from_millis(50),
-            || async {
-                let plan = library
-                    .saved_views()
-                    .open_with_runtime_providers(selection.item_id.clone(), &merged_providers)
-                    .await?;
-                let mut directory = plan.root.clone();
-                for name in &selection.path {
-                    let result = library
-                        .saved_views()
-                        .lookup_with_runtime_providers(
+            || {
+                let library = &library;
+                let effective_path = &effective_path;
+                let merged_providers = &merged_providers;
+                async move {
+                    let plan = library
+                        .view_store()
+                        .open_mount_with_runtime_providers(
                             selection.item_id.clone(),
-                            &merged_providers,
-                            ViewLookupRequest {
-                                view: plan.definition.identity.clone(),
-                                directory,
-                                generation: plan.generation.clone(),
-                                name: name.clone(),
-                            },
+                            merged_providers,
                         )
                         .await?;
-                    let Some(entry) = result.entry else {
-                        return Err(StaleViewError::Invalid("--view path does not exist"));
-                    };
-                    let ViewTarget::Directory { key } = entry.target else {
-                        return Err(StaleViewError::Invalid("--view path is not a directory"));
-                    };
-                    directory = key;
+                    let mut directory = plan.root.clone();
+                    for name in effective_path {
+                        let result = library
+                            .view_store()
+                            .lookup_mount_with_runtime_providers(
+                                selection.item_id.clone(),
+                                merged_providers,
+                                ViewLookupRequest {
+                                    view: plan.definition.identity.clone(),
+                                    directory,
+                                    generation: plan.generation.clone(),
+                                    name: name.clone(),
+                                },
+                            )
+                            .await?;
+                        let Some(entry) = result.entry else {
+                            return Err(StaleViewError::Invalid("--view path does not exist"));
+                        };
+                        let ViewTarget::Directory { key } = entry.target else {
+                            return Err(StaleViewError::Invalid("--view path is not a directory"));
+                        };
+                        directory = key;
+                    }
+                    Ok((plan, directory))
                 }
-                Ok((plan, directory))
             },
         )
         .await?;
         let encoded =
-            derived::saved_plan(&plan, &directory).map_err(weft_file_host::Error::from)?;
+            derived::mount_plan(&plan, &directory).map_err(weft_file_host::Error::from)?;
         let boundary_id = host
             .management()
             .store
@@ -416,7 +726,7 @@ pub(super) async fn publish(
                 current_generation_id,
             } => {
                 let previous =
-                    current.ok_or(Error::Invalid("saved View has no current generation"))?;
+                    current.ok_or(Error::Invalid("view has no current generation"))?;
                 match host.resume_startup_view(previous, &desired_mount).await? {
                     None => "keep_current",
                     Some(_) if can_defer => {
@@ -475,9 +785,10 @@ pub(super) async fn publish(
         tracing::info!(
             target: "trove::views",
             operation = "derived_startup",
-            view = derived::view_category(&saved_item.definition.identity.id),
+            view = derived::view_category(&mount.definition.identity.id),
             view_key, previous_generation_key = generation_key, previous_change_head = change_head,
             plan_key = derived::observation_key(&encoded.digest),
+            mount_plan_key = derived::observation_key(&mount_digest),
             queue_ms = started.duration_since(queued).as_millis(),
             action = action_label,
             elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
@@ -503,9 +814,10 @@ pub(super) async fn publish(
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
 fn identity_key(domain: &[u8], mount_id: &str, parent: OccurrenceId, item_id: &str) -> [u8; 32] {
     let mut digest = Sha256::new();
-    digest.update(b"trove-daemon:saved-view:v1\0");
+    digest.update(b"trove-daemon:view:v1\0");
     for part in [domain, mount_id.as_bytes(), item_id.as_bytes()] {
         digest.update((part.len() as u64).to_be_bytes());
         digest.update(part);
@@ -514,6 +826,7 @@ fn identity_key(domain: &[u8], mount_id: &str, parent: OccurrenceId, item_id: &s
     digest.finalize().into()
 }
 
+#[cfg(target_os = "macos")]
 fn swap_operation_key(
     mount_id: &str,
     parent: OccurrenceId,
@@ -522,7 +835,7 @@ fn swap_operation_key(
     target_digest: &str,
 ) -> [u8; 32] {
     let mut digest = Sha256::new();
-    digest.update(b"trove-daemon:saved-view:swap:v1\0");
+    digest.update(b"trove-daemon:view:swap:v1\0");
     for part in [
         mount_id.as_bytes(),
         boundary_id.as_bytes(),

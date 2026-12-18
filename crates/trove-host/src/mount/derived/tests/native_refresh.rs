@@ -413,7 +413,7 @@ async fn online_import_scope_is_independent_of_adjacent_media_analysis() {
                 .unwrap();
             DerivedBinding {
                 generation_id: id(),
-                plan: saved_plan(&bound, &bound.root).unwrap(),
+                plan: mount_plan(&bound, &bound.root).unwrap(),
                 input: input.clone(),
             }
         })
@@ -545,7 +545,7 @@ async fn online_import_scope_is_independent_of_adjacent_media_analysis() {
         let plan = ViewPlan::new(def, &registry, &state).unwrap();
         DerivedBinding {
             generation_id: id(),
-            plan: saved_plan(&plan, &plan.root).unwrap(),
+            plan: mount_plan(&plan, &plan.root).unwrap(),
             input: DerivedInputVersion {
                 space: library.space(),
                 version: (&state).into(),
@@ -769,7 +769,7 @@ impl NativeHarness {
         let library = Library::local(owner.clone(), &config.workspace_id);
         let space = library.space();
         library.catalog().initialize().await.unwrap();
-        library.saved_views().initialize().await.unwrap();
+        library.view_store().initialize().await.unwrap();
 
         let scratch = tmp.path().join("scratch.bin");
         let (alpha_work_id, _) = Box::pin(publish_work_media(
@@ -863,7 +863,7 @@ impl NativeHarness {
         assert!(plan.is_partitioned(&plan.root));
 
         let namespace = Arc::new(Namespace::for_mount(owner.clone(), host.management(), None));
-        let encoded = saved_plan(&plan, &plan.root).unwrap();
+        let encoded = mount_plan(&plan, &plan.root).unwrap();
         assert!(namespace.live_directories(&encoded));
         assert!(namespace.foreground_refresh(&encoded));
 
@@ -1709,7 +1709,7 @@ async fn exercise_native_full_fallbacks() {
     let library = Library::local(owner.clone(), &config.workspace_id);
     let space = library.space();
     library.catalog().initialize().await.unwrap();
-    library.saved_views().initialize().await.unwrap();
+    library.view_store().initialize().await.unwrap();
 
     let scratch = tmp.path().join("scratch.bin");
     let (work_a, _) = Box::pin(publish_work_media(
@@ -1770,7 +1770,7 @@ async fn exercise_native_full_fallbacks() {
         boundary_id: id(),
         parent: OccurrenceId::ROOT,
         name: "native".into(),
-        plan: saved_plan(&plan, &plan.root).unwrap(),
+        plan: mount_plan(&plan, &plan.root).unwrap(),
     };
     let mut root = Box::pin(generation::install_generation(
         &catalog,

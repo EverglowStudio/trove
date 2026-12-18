@@ -1,4 +1,4 @@
-//! Product saved-plan adapter over the mount host's version-checked live input.
+//! Product derived-mount adapter over the mount host's version-checked live input.
 //! Acquisition, retirement, native publication and refresh belong to MountHost.
 use super::trash::Authority;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
@@ -12,10 +12,9 @@ use std::{
 };
 use trove_core::library::views::{
     DEFAULT_MATERIALIZE_MEMORY_BUDGET_BYTES, DirectoryKey, EntryIdentity, MaterializeBudget,
-    MaterializedDirectory, ViewCompilationCache, ViewCompiler, ViewEntry, ViewGeneration, ViewPlan,
-    ViewReadSnapshot, ViewTarget,
+    MaterializedDirectory, MountPresetKind, ViewCompilationCache, ViewCompiler, ViewEntry,
+    ViewGeneration, ViewPlan, ViewReadSnapshot, ViewTarget,
     presets::{DATE_TYPE_VIEW, SIMILAR_MEDIA_VIEW},
-    saved::SavedPresetKind,
 };
 use weft_core::{ConnectError, ErrorCode, service::Owner};
 use weft_mount_catalog::{
@@ -41,7 +40,8 @@ pub(super) mod startup;
 mod tests;
 
 pub use rule_switch::{
-    can_defer_startup_rule_switch, overlay_runtime_providers, with_runtime_providers,
+    can_defer_startup_rule_switch, is_publishable_mount, overlay_runtime_providers,
+    publishable_mount, with_runtime_providers,
 };
 
 pub const FORMAT: u32 = 1;
@@ -631,6 +631,7 @@ pub struct Namespace {
     authority: Option<Authority>,
     pacer: Option<Arc<pacing::RefreshPacer>>,
     derived_activity: Option<Arc<crate::search_warmup::DerivedActivity>>,
+    file_http: Option<Arc<Mutex<Option<weft_core::file_http::FileHttp>>>>,
     pub(super) recent_changes: tokio::sync::Notify,
     pub(super) rule_changes: tokio::sync::Notify,
     pending_pages: Mutex<PendingPages>,
@@ -678,6 +679,7 @@ impl Namespace {
             authority,
             pacer: None,
             derived_activity: None,
+            file_http: None,
             recent_changes: tokio::sync::Notify::new(),
             rule_changes: tokio::sync::Notify::new(),
             pending_pages: Mutex::default(),
@@ -708,6 +710,14 @@ impl Namespace {
         activity: Arc<crate::search_warmup::DerivedActivity>,
     ) -> Self {
         self.derived_activity = Some(activity);
+        self
+    }
+
+    pub(super) fn with_file_http(
+        mut self,
+        file_http: Arc<Mutex<Option<weft_core::file_http::FileHttp>>>,
+    ) -> Self {
+        self.file_http = Some(file_http);
         self
     }
 
@@ -910,7 +920,7 @@ impl Namespace {
                 .validate_directory(&plan.definition.identity, &root)
                 .await
                 .map_err(catalog_error)?;
-            let prepared = saved_plan(&plan, &root)?;
+            let prepared = mount_plan(&plan, &root)?;
             if prepared.digest != encoded.digest || prepared.root != encoded.root {
                 return Err(CatalogError::Conflict);
             }
@@ -1274,7 +1284,7 @@ pub(super) fn plan_view_id(encoded: &DerivedPlan) -> Option<String> {
 
 /// Encode the exact compiled definition, including all QueryRef expansions.
 /// `root` may select an affected child group; its key stays stable across inputs.
-pub fn saved_plan(plan: &ViewPlan, root: &DirectoryKey) -> CatalogResult<DerivedPlan> {
+pub fn mount_plan(plan: &ViewPlan, root: &DirectoryKey) -> CatalogResult<DerivedPlan> {
     plan.node(root).map_err(catalog_error)?;
     let root_dir = DerivedDirectory {
         key: encode(root, MAX_DERIVED_KEY_BYTES)?,
@@ -1306,8 +1316,8 @@ impl DerivedNamespace for Namespace {
         decode_stored_plan_for_migration(encoded).is_ok_and(|(plan, root, kind)| {
             root == plan.root
                 && match kind {
-                    SavedPresetKind::Native => rule_switch::has_native_branch_layout(&plan),
-                    SavedPresetKind::DateType => true,
+                    MountPresetKind::Native => rule_switch::has_native_branch_layout(&plan),
+                    MountPresetKind::DateType => true,
                 }
         })
     }
@@ -1380,6 +1390,13 @@ impl DerivedNamespace for Namespace {
                 || key.deletion_revision != receipt.change_head
             {
                 return Err(CatalogError::Schema);
+            }
+            if let Some(file) = selection.entry.file.as_ref()
+                && let Some(slot) = &self.file_http
+                && let Ok(guard) = slot.lock()
+                && let Some(file_http) = guard.as_ref()
+            {
+                file_http.revoke_hash(&file.hash);
             }
             self.recent_changes.notify_one();
             Ok(format!("trove:trash:{}:delete", key.trash_id))
@@ -1567,7 +1584,7 @@ pub async fn publish(
             boundary_id: request.boundary_id,
             parent: request.parent,
             name: request.name,
-            plan: saved_plan(&request.plan, &request.directory)?,
+            plan: mount_plan(&request.plan, &request.directory)?,
         },
         request.expected,
     )
@@ -1615,7 +1632,7 @@ fn decode_plan(encoded: &DerivedPlan) -> CatalogResult<ViewPlan> {
 /// `"preset"` hash formula so inline views and tampered bytes are rejected.
 pub(super) fn decode_stored_plan_for_migration(
     encoded: &DerivedPlan,
-) -> CatalogResult<(ViewPlan, DirectoryKey, SavedPresetKind)> {
+) -> CatalogResult<(ViewPlan, DirectoryKey, MountPresetKind)> {
     encoded.validate()?;
     if encoded.format != FORMAT {
         return Err(CatalogError::Unsupported);

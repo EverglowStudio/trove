@@ -29,7 +29,7 @@ use trove_core::library::{
     catalog::search::SearchRequest,
     views::{
         DirectoryKey, ViewEntry, ViewLookupRequest, ViewPageRequest, ViewTarget, presets,
-        saved::SavedView,
+        ViewRecord,
     },
 };
 use weft_core::service::Owner;
@@ -330,27 +330,30 @@ impl SyntheticFixture {
     }
 }
 
-async fn saved_view_map(library: &Library) -> BTreeMap<String, SavedView> {
-    let saved = library.saved_views();
-    let page = saved.list(String::new(), 128).await.unwrap();
+async fn view_record_map(library: &Library) -> BTreeMap<String, ViewRecord> {
+    let views = library.view_store();
+    let page = views.list(String::new(), 128).await.unwrap();
     page.entries
         .into_iter()
-        .map(|v| (v.definition.identity.id.clone(), v))
+        .filter_map(|v| {
+            let id = v.spec.mount.as_ref()?.definition.identity.id.clone();
+            Some((id, v))
+        })
         .collect()
 }
 
-async fn list_saved_dir(
+async fn list_view_dir(
     library: &Library,
     view_item_id: &str,
     dir: &DirectoryKey,
 ) -> Vec<ViewEntry> {
-    let saved = library.saved_views();
-    let plan = saved.open(view_item_id.to_owned()).await.unwrap();
+    let views = library.view_store();
+    let plan = views.open_mount(view_item_id.to_owned()).await.unwrap();
     let mut out = Vec::new();
     let mut after = String::new();
     loop {
-        let page = saved
-            .page(
+        let page = views
+            .page_mount(
                 view_item_id.to_owned(),
                 ViewPageRequest {
                     view: plan.definition.identity.clone(),
@@ -371,13 +374,13 @@ async fn list_saved_dir(
     out
 }
 
-async fn descend_saved(library: &Library, view_item_id: &str, path: &[&str]) -> DirectoryKey {
-    let saved = library.saved_views();
-    let plan = saved.open(view_item_id.to_owned()).await.unwrap();
+async fn descend_view(library: &Library, view_item_id: &str, path: &[&str]) -> DirectoryKey {
+    let views = library.view_store();
+    let plan = views.open_mount(view_item_id.to_owned()).await.unwrap();
     let mut dir = plan.root.clone();
     for component in path {
-        let found = saved
-            .lookup(
+        let found = views
+            .lookup_mount(
                 view_item_id.to_owned(),
                 ViewLookupRequest {
                     view: plan.definition.identity.clone(),
@@ -462,7 +465,7 @@ async fn full_bundle_import_views_cas_ready_resume_and_search_inner() {
         replay
             .views
             .iter()
-            .filter(|v| v.kind == "saved_view")
+            .filter(|v| v.kind == "view")
             .all(|v| v.action == "unchanged")
     );
 
@@ -477,12 +480,12 @@ async fn full_bundle_import_views_cas_ready_resume_and_search_inner() {
     let sqlite_url = importer::sqlite_rwc_url(&fx.sqlite_path).unwrap();
     let owner = Owner::open_existing(&sqlite_url).await.unwrap();
     let library = Library::local(owner.clone(), "native-import-test");
-    let views = saved_view_map(&library).await;
+    let views = view_record_map(&library).await;
 
     // 1. Verify `date-type`: mtime_ns ordering, UTC+8 [yy-mm-dd HH.MM], LocalDateTime literal, 245B full-title, preferred variant.
     let dt_id = &views[presets::DATE_TYPE_VIEW].item_id;
-    let dt_plan = library.saved_views().open(dt_id.clone()).await.unwrap();
-    let dt_days = list_saved_dir(&library, dt_id, &dt_plan.root).await;
+    let dt_plan = library.view_store().open_mount(dt_id.clone()).await.unwrap();
+    let dt_days = list_view_dir(&library, dt_id, &dt_plan.root).await;
     let day_mtimes: BTreeMap<String, i64> = dt_days
         .iter()
         .map(|e| (e.name.clone(), e.mtime_ns.expect("date dir mtime_ns")))
@@ -491,8 +494,8 @@ async fn full_bundle_import_views_cas_ready_resume_and_search_inner() {
     assert!(day_mtimes.contains_key("2026-12-01"));
     assert!(day_mtimes["2026-12-03"] > day_mtimes["2026-12-01"]);
 
-    let dec03 = descend_saved(&library, dt_id, &["2026-12-03"]).await;
-    let dec03_entries = list_saved_dir(&library, dt_id, &dec03).await;
+    let dec03 = descend_view(&library, dt_id, &["2026-12-03"]).await;
+    let dec03_entries = list_view_dir(&library, dt_id, &dec03).await;
     assert_eq!(dec03_entries.len(), 2);
     assert_eq!(dec03_entries[0].name, "other");
     assert!(matches!(
@@ -524,8 +527,8 @@ async fn full_bundle_import_views_cas_ready_resume_and_search_inner() {
     );
 
     // LocalDateTime preserves literal `07.45` without +8h shift.
-    let dec01_other = descend_saved(&library, dt_id, &["2026-12-01", "other"]).await;
-    let dec01_others = list_saved_dir(&library, dt_id, &dec01_other).await;
+    let dec01_other = descend_view(&library, dt_id, &["2026-12-01", "other"]).await;
+    let dec01_others = list_view_dir(&library, dt_id, &dec01_other).await;
     assert_eq!(dec01_others.len(), 1);
     assert!(
         dec01_others[0]
@@ -536,8 +539,8 @@ async fn full_bundle_import_views_cas_ready_resume_and_search_inner() {
     );
 
     // Local SourceTree file renders `lc.archive` source label in date-type.
-    let dec01 = descend_saved(&library, dt_id, &["2026-12-01"]).await;
-    let dec01_entries = list_saved_dir(&library, dt_id, &dec01).await;
+    let dec01 = descend_view(&library, dt_id, &["2026-12-01"]).await;
+    let dec01_entries = list_view_dir(&library, dt_id, &dec01).await;
     assert_eq!(dec01_entries.len(), 2);
     assert_eq!(dec01_entries[0].name, "other");
     assert!(matches!(
@@ -553,8 +556,8 @@ async fn full_bundle_import_views_cas_ready_resume_and_search_inner() {
 
     // 2. Verify `native`: Provider A (CreatorWorks), Provider B (SourceTree), local (SourceTree).
     let nv_id = &views[presets::NATIVE_VIEW].item_id;
-    let nv_plan = library.saved_views().open(nv_id.clone()).await.unwrap();
-    let nv_roots: BTreeSet<String> = list_saved_dir(&library, nv_id, &nv_plan.root)
+    let nv_plan = library.view_store().open_mount(nv_id.clone()).await.unwrap();
+    let nv_roots: BTreeSet<String> = list_view_dir(&library, nv_id, &nv_plan.root)
         .await
         .into_iter()
         .map(|e| e.name)
@@ -569,12 +572,12 @@ async fn full_bundle_import_views_cas_ready_resume_and_search_inner() {
     );
     assert!(nv_roots.contains("local"), "native roots: {nv_roots:?}");
 
-    let pa_creator = descend_saved(&library, nv_id, &["Provider A", "creator-alpha"]).await;
-    let pa_works = list_saved_dir(&library, nv_id, &pa_creator).await;
+    let pa_creator = descend_view(&library, nv_id, &["Provider A", "creator-alpha"]).await;
+    let pa_works = list_view_dir(&library, nv_id, &pa_creator).await;
     assert_eq!(pa_works.len(), 2);
 
-    let pb_summer = descend_saved(&library, nv_id, &["Provider B", "albums", "summer"]).await;
-    let pb_files = list_saved_dir(&library, nv_id, &pb_summer).await;
+    let pb_summer = descend_view(&library, nv_id, &["Provider B", "albums", "summer"]).await;
+    let pb_files = list_view_dir(&library, nv_id, &pb_summer).await;
     assert_eq!(pb_files.len(), 1);
     assert_eq!(pb_files[0].name, "beach.jpg");
     // LocationTree must resolve strictly the preferred `original` variant, NOT `resized`.
@@ -586,27 +589,27 @@ async fn full_bundle_import_views_cas_ready_resume_and_search_inner() {
         fx.blob_hashes["w3_orig"].0
     );
 
-    let local_2026 = descend_saved(&library, nv_id, &["local", "archive", "2026"]).await;
-    let local_files = list_saved_dir(&library, nv_id, &local_2026).await;
+    let local_2026 = descend_view(&library, nv_id, &["local", "archive", "2026"]).await;
+    let local_files = list_view_dir(&library, nv_id, &local_2026).await;
     assert_eq!(local_files.len(), 1);
     assert_eq!(local_files[0].name, "local-clip.mp4");
 
     // 3. Verify `imported-file` LocationTree.
     let imp_id = &views[IMPORTED_FILE_VIEW_ID].item_id;
-    let imp_summer = descend_saved(&library, imp_id, &["albums", "summer"]).await;
-    let imp_summer_files = list_saved_dir(&library, imp_id, &imp_summer).await;
+    let imp_summer = descend_view(&library, imp_id, &["albums", "summer"]).await;
+    let imp_summer_files = list_view_dir(&library, imp_id, &imp_summer).await;
     assert_eq!(imp_summer_files.len(), 1);
     assert_eq!(imp_summer_files[0].name, "beach.jpg");
 
-    let imp_archive = descend_saved(&library, imp_id, &["archive", "2026"]).await;
-    let imp_archive_files = list_saved_dir(&library, imp_id, &imp_archive).await;
+    let imp_archive = descend_view(&library, imp_id, &["archive", "2026"]).await;
+    let imp_archive_files = list_view_dir(&library, imp_id, &imp_archive).await;
     assert_eq!(imp_archive_files.len(), 1);
     assert_eq!(imp_archive_files[0].name, "local-clip.mp4");
 
     // 4. Verify `_objects` contains ALL 6 distinct `trove:file` objects (including both variants).
     let obj_id = &views[OBJECTS_VIEW_ID].item_id;
-    let obj_plan = library.saved_views().open(obj_id.clone()).await.unwrap();
-    let obj_entries = list_saved_dir(&library, obj_id, &obj_plan.root).await;
+    let obj_plan = library.view_store().open_mount(obj_id.clone()).await.unwrap();
+    let obj_entries = list_view_dir(&library, obj_id, &obj_plan.root).await;
     assert_eq!(obj_entries.len(), 6);
     let obj_hashes: BTreeSet<String> = obj_entries.iter().map(|e| e.name.clone()).collect();
     for (hash, _) in fx.blob_hashes.values() {
@@ -615,8 +618,8 @@ async fn full_bundle_import_views_cas_ready_resume_and_search_inner() {
 
     // 5. Verify `rated` includes only rated works (Work 1 & Work 4).
     let rated_id = &views[RATED_VIEW_ID].item_id;
-    let rated_plan = library.saved_views().open(rated_id.clone()).await.unwrap();
-    let rated_entries = list_saved_dir(&library, rated_id, &rated_plan.root).await;
+    let rated_plan = library.view_store().open_mount(rated_id.clone()).await.unwrap();
+    let rated_entries = list_view_dir(&library, rated_id, &rated_plan.root).await;
     assert_eq!(rated_entries.len(), 2);
 
     // 6. Verify LocalFileStatus::Ready was recorded on the File item.
@@ -1078,7 +1081,7 @@ async fn saves_and_replaces_daily_views_with_25_providers() {
         first
             .views
             .iter()
-            .filter(|v| v.kind == "saved_view")
+            .filter(|v| v.kind == "view")
             .all(|v| v.action == "created")
     );
 
@@ -1113,7 +1116,7 @@ async fn saves_and_replaces_daily_views_with_25_providers() {
         second
             .views
             .iter()
-            .filter(|v| v.kind == "saved_view")
+            .filter(|v| v.kind == "view")
             .all(|v| v.action == "unchanged")
     );
 
@@ -1180,11 +1183,11 @@ async fn saves_and_replaces_daily_views_with_25_providers() {
         .await
         .unwrap();
     let library = Library::local(owner.clone(), "providers-25-space");
-    let saved = library.saved_views();
+    let views = library.view_store();
     for v in &third.views {
         if v.name == "date-type" || v.name == "native" {
-            let plan = saved
-                .open(v.item_id.clone().expect("saved view item_id"))
+            let plan = views
+                .open_mount(v.item_id.clone().expect("view item_id"))
                 .await
                 .unwrap();
             assert_eq!(plan.definition.providers.len(), 25);
@@ -1672,7 +1675,7 @@ async fn db_stats_reports_readonly_disk_storage_generations_and_bodies() {
             boundary_id: uuid::Uuid::now_v7().to_string(),
             parent: weft_mount_catalog::OccurrenceId::ROOT,
             name: "date-type".into(),
-            plan: trove_host::mount::derived::saved_plan(&views.date_type, &views.date_type.root)
+            plan: trove_host::mount::derived::mount_plan(&views.date_type, &views.date_type.root)
                 .unwrap(),
         };
         let _ = Box::pin(bench::compile_into_catalog(

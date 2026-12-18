@@ -1,4 +1,4 @@
-//! Daily SavedView creation and in-place replacement from bundle provider specs.
+//! Daily `trove:view` creation and in-place replacement from bundle provider specs.
 use super::bundle::BoxError;
 use serde::Serialize;
 use std::collections::BTreeMap;
@@ -7,12 +7,11 @@ use trove_core::library::{
     ItemRelationDirection, ItemSortDirection, Library,
     catalog::{ARTIFACT_FILE_RELATION, FILE_TYPE, WORK_TYPE, facts::TimeField},
     views::{
-        CompiledQuery, DatePolicy, DateSourceReduce, DateSourceSelector, DateTimeZone,
+        CREATED_VIEW, CompiledQuery, DatePolicy, DateSourceReduce, DateSourceSelector, DateTimeZone,
         DateUnitSelector, MemberOpen, Node, Operation, ProviderViewSpec, QueryRef, QueryRegistry,
-        QuerySpec, ResultUnit, ViewDefinition, ViewRef,
+        QuerySpec, ResultUnit, ViewDefinition, ViewMountSpec, ViewRecord, ViewRef, ViewSpec,
         names::{NameTemplate, NameToken},
         presets,
-        saved::{CREATED_VIEW, SavedView},
     },
 };
 
@@ -22,7 +21,7 @@ pub const RATED_VIEW_ID: &str = presets::RATED_VIEW;
 pub const RECENTLY_DELETED_VIEW_ID: &str = "trove:recently_deleted";
 
 #[derive(Clone, Debug, Serialize)]
-pub struct SavedDailyView {
+pub struct DailyViewEntry {
     pub name: String,
     pub view_id: String,
     pub kind: &'static str,
@@ -165,16 +164,18 @@ pub fn rated_program() -> Result<(ViewDefinition, CompiledQuery), BoxError> {
     Ok(presets::rated_program()?)
 }
 
-async fn list_all_saved(library: &Library) -> Result<BTreeMap<String, SavedView>, BoxError> {
-    let saved = library.saved_views();
+async fn list_all_views(library: &Library) -> Result<BTreeMap<String, ViewRecord>, BoxError> {
+    let views = library.view_store();
     let mut existing = BTreeMap::new();
     let mut after = String::new();
     loop {
-        let page = saved.list(after.clone(), 128).await?;
+        let page = views.list(after.clone(), 128).await?;
         for view in page.entries {
-            existing
-                .entry(view.definition.identity.id.clone())
-                .or_insert(view);
+            if let Some(mount) = &view.spec.mount {
+                existing
+                    .entry(mount.definition.identity.id.clone())
+                    .or_insert(view);
+            }
         }
         if !page.has_more {
             break;
@@ -187,10 +188,10 @@ async fn list_all_saved(library: &Library) -> Result<BTreeMap<String, SavedView>
 pub async fn save_daily_views(
     library: &Library,
     providers: &[ProviderViewSpec],
-) -> Result<Vec<SavedDailyView>, BoxError> {
-    let saved = library.saved_views();
-    saved.initialize().await?;
-    let existing = list_all_saved(library).await?;
+) -> Result<Vec<DailyViewEntry>, BoxError> {
+    let views = library.view_store();
+    views.initialize().await?;
+    let existing = list_all_views(library).await?;
 
     let programs = [
         ("date-type", date_type_program(providers)?),
@@ -206,49 +207,63 @@ pub async fn save_daily_views(
         let payload_hash = blake3::hash(&serde_json::to_vec(&(&definition, &matching))?)
             .to_hex()
             .to_string();
+        let mount = ViewMountSpec {
+            definition,
+            matching,
+            subroot: Vec::new(),
+            publish: true,
+        };
         if let Some(current) = existing.get(&view_id) {
-            if current.definition == definition && current.matching == matching && current.enabled {
-                out.push(SavedDailyView {
+            if current.spec.mount.as_ref() == Some(&mount) && current.enabled {
+                out.push(DailyViewEntry {
                     name: name.into(),
                     view_id,
-                    kind: "saved_view",
+                    kind: "view",
                     item_id: Some(current.item_id.clone()),
                     action: "unchanged",
                 });
                 continue;
             }
+            let mut spec = current.spec.clone();
+            spec.mount = Some(mount);
             let cmd = format!("native-import:view-replace:{view_id}:{payload_hash}");
-            saved
+            views
                 .replace(
                     cmd,
                     None,
-                    SavedView {
+                    ViewRecord {
                         item_id: current.item_id.clone(),
-                        definition,
-                        matching,
+                        spec,
                         enabled: true,
                     },
                 )
                 .await?;
-            out.push(SavedDailyView {
+            out.push(DailyViewEntry {
                 name: name.into(),
                 view_id,
-                kind: "saved_view",
+                kind: "view",
                 item_id: Some(current.item_id.clone()),
                 action: "replaced",
             });
         } else {
             let cmd = format!("native-import:view-create:{view_id}:{payload_hash}");
-            let receipt = saved.create(cmd, None, definition, matching, true).await?;
+            let spec = ViewSpec::for_mount(
+                name,
+                mount.definition,
+                mount.matching,
+                mount.subroot,
+                mount.publish,
+            );
+            let receipt = views.create(cmd, None, spec, true).await?;
             let item_id = receipt
                 .created_items
                 .get(CREATED_VIEW)
                 .cloned()
                 .ok_or_else(|| format!("missing created view item id for {view_id}"))?;
-            out.push(SavedDailyView {
+            out.push(DailyViewEntry {
                 name: name.into(),
                 view_id,
-                kind: "saved_view",
+                kind: "view",
                 item_id: Some(item_id),
                 action: "created",
             });
@@ -256,8 +271,8 @@ pub async fn save_daily_views(
     }
 
     // `recently-deleted` is managed by trove-host as a private mount boundary rather than
-    // a `trove:saved_view` item, so record it explicitly as host-managed.
-    out.push(SavedDailyView {
+    // a `trove:view` item, so record it explicitly as host-managed.
+    out.push(DailyViewEntry {
         name: "recently-deleted".into(),
         view_id: RECENTLY_DELETED_VIEW_ID.into(),
         kind: "host_managed",

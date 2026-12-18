@@ -63,6 +63,7 @@ pub struct TroveHost {
     management: Arc<Management>,
     cas_origin: execution_placement::CasOrigin,
     derived_activity: Arc<search_warmup::DerivedActivity>,
+    file_http: Arc<Mutex<Option<weft_core::file_http::FileHttp>>>,
     #[cfg(target_os = "macos")]
     startup_views: tokio::sync::watch::Sender<bool>,
     local_stop: tokio_util::sync::CancellationToken,
@@ -71,10 +72,10 @@ pub struct TroveHost {
 }
 impl TroveHost {
     pub async fn initialize(config: Config) -> Result<Arc<Self>> {
-        Self::launch(config, true, None, JobBudget::default()).await
+        Box::pin(Self::launch(config, true, None, JobBudget::default())).await
     }
     pub async fn open(config: Config) -> Result<Arc<Self>> {
-        Self::launch(config, false, None, JobBudget::default()).await
+        Box::pin(Self::launch(config, false, None, JobBudget::default())).await
     }
     /// Use the explicitly bound CAS with the same FileHost, ingest and Owner.
     pub async fn initialize_with_cas(config: Config, cas_root: PathBuf) -> Result<Arc<Self>> {
@@ -320,6 +321,7 @@ impl TroveHost {
                         management,
                         cas_origin,
                         derived_activity,
+                        file_http: Arc::new(Mutex::new(None)),
                         #[cfg(target_os = "macos")]
                         startup_views: tokio::sync::watch::channel(false).0,
                         local_stop: tokio_util::sync::CancellationToken::new(),
@@ -339,6 +341,24 @@ impl TroveHost {
     }
     pub fn management(&self) -> Arc<Management> {
         self.management.clone()
+    }
+
+    /// Immediately invalidate all issued UDS `FileHttp` read tickets for `hash`
+    /// (for example after a file is trashed, deleted, replaced, or revoked).
+    pub fn revoke_file_hash(&self, hash: &str) {
+        if let Some(file_http) = self
+            .file_http
+            .lock()
+            .expect("Trove host file_http")
+            .as_ref()
+        {
+            file_http.revoke_hash(hash);
+        }
+    }
+
+    /// Borrow the active local UDS `FileHttp` instance once `listen()` has started.
+    pub fn file_http(&self) -> Option<weft_core::file_http::FileHttp> {
+        self.file_http.lock().expect("Trove host file_http").clone()
     }
 
     /// Ensure the non-blocking background search warmup worker is running and
@@ -627,6 +647,7 @@ impl TroveHost {
         }
         let local_stop = self.local_stop.clone();
         let platform_stop = self.platform_stop.clone();
+        let file_http = self.file_http.clone();
         let transport = admission.transport.clone();
         let management = self.management.clone();
         let files = self.files.clone();
@@ -668,6 +689,9 @@ impl TroveHost {
             };
             local_stop.cancel();
             platform_stop.cancel();
+            if let Some(http) = file_http.lock().expect("Trove host file_http").as_ref() {
+                http.begin_close();
+            }
             // Management.close also closes ingest. media derivation's withdrawal, provider
             // shutdown and process reap must settle before that boundary.
             let preview = match preview {
@@ -764,6 +788,9 @@ impl Drop for TroveHost {
             }
             self.local_stop.cancel();
             self.platform_stop.cancel();
+            if let Some(http) = self.file_http.lock().expect("Trove host file_http").as_ref() {
+                http.begin_close();
+            }
             self.files.ingest().begin_close();
             #[cfg(target_os = "macos")]
             if let Some(mount) = &self.admission.lock().expect("Trove host admission").mount {

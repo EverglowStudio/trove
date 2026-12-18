@@ -72,28 +72,31 @@ impl<'a> ViewStore<'a> {
         spec: ViewSpec,
         enabled: bool,
     ) -> Result<ItemMutationResult, ConnectError> {
-        spec.validate()?;
-        self.validate_references(&spec, None).await?;
-        let encoded = codec::encode(&spec)?;
-        let properties = codec::properties(&encoded, enabled);
-        codec::check_properties_size(&properties)?;
-        self.library
-            .apply(
-                command_id,
-                expected_version,
-                vec![
-                    ItemMutation::Create {
-                        temp_id: CREATED_VIEW.into(),
-                        kind: ItemContentKind::Metadata,
-                        types: vec![VIEW_TYPE.into()],
-                        title: encoded.title,
-                        properties: [(VIEW_ENABLED_PROPERTY.into(), enabled.into())].into(),
-                        file: None,
-                    },
-                    definition_mutation(ItemRef::Temp(CREATED_VIEW.into()), encoded.value),
-                ],
-            )
-            .await
+        Box::pin(async move {
+            spec.validate()?;
+            Box::pin(self.validate_references(&spec, None)).await?;
+            let encoded = codec::encode(&spec)?;
+            let properties = codec::properties(&encoded, enabled);
+            codec::check_properties_size(&properties)?;
+            self.library
+                .apply(
+                    command_id,
+                    expected_version,
+                    vec![
+                        ItemMutation::Create {
+                            temp_id: CREATED_VIEW.into(),
+                            kind: ItemContentKind::Metadata,
+                            types: vec![VIEW_TYPE.into()],
+                            title: encoded.title,
+                            properties: [(VIEW_ENABLED_PROPERTY.into(), enabled.into())].into(),
+                            file: None,
+                        },
+                        definition_mutation(ItemRef::Temp(CREATED_VIEW.into()), encoded.value),
+                    ],
+                )
+                .await
+        })
+        .await
     }
 
     /// Replace the exact `ViewSpec` and `enabled` flag on an existing `trove:view` Item,
@@ -105,28 +108,31 @@ impl<'a> ViewStore<'a> {
         expected_version: Option<ItemVersion>,
         record: ViewRecord,
     ) -> Result<ItemMutationResult, ConnectError> {
-        let ViewRecord {
-            item_id,
-            spec,
-            enabled,
-        } = record;
-        spec.validate()?;
-        self.validate_references(&spec, Some(&item_id)).await?;
-        let encoded = codec::encode(&spec)?;
-        let mut item = self.item(item_id.clone()).await?;
-        item.properties
-            .extend(codec::properties(&encoded, enabled));
-        codec::check_properties_size(&item.properties)?;
-        self.library
-            .apply(
-                command_id,
-                expected_version,
-                vec![
-                    definition_mutation(ItemRef::Id(item_id.clone()), encoded.value),
-                    enabled_mutation(item_id, enabled),
-                ],
-            )
-            .await
+        Box::pin(async move {
+            let ViewRecord {
+                item_id,
+                spec,
+                enabled,
+            } = record;
+            spec.validate()?;
+            Box::pin(self.validate_references(&spec, Some(&item_id))).await?;
+            let encoded = codec::encode(&spec)?;
+            let mut item = self.item(item_id.clone()).await?;
+            item.properties
+                .extend(codec::properties(&encoded, enabled));
+            codec::check_properties_size(&item.properties)?;
+            self.library
+                .apply(
+                    command_id,
+                    expected_version,
+                    vec![
+                        definition_mutation(ItemRef::Id(item_id.clone()), encoded.value),
+                        enabled_mutation(item_id, enabled),
+                    ],
+                )
+                .await
+        })
+        .await
     }
 
     /// Decode one live `trove:view` record strictly without legacy fallback.
@@ -363,18 +369,22 @@ impl<'a> ViewStore<'a> {
         item_id: String,
         runtime_providers: Option<&[ProviderViewSpec]>,
     ) -> Result<ViewPlan, ConnectError> {
-        let state = self.library.state().await?;
-        let (mount, _) = self.resolve_mount_spec(item_id, runtime_providers).await?;
-        let plan = ViewPlan::from_compiled(
-            mount.definition,
-            mount.matching,
-            &ViewReadState {
-                space: state.key.clone(),
-                version: (&state).into(),
-            },
-        )?;
-        plan.check_generation(&self.library.state().await?)?;
-        Ok(plan)
+        Box::pin(async move {
+            let state = self.library.state().await?;
+            let (mount, _) =
+                Box::pin(self.resolve_mount_spec(item_id, runtime_providers)).await?;
+            let plan = ViewPlan::from_compiled(
+                mount.definition,
+                mount.matching,
+                &ViewReadState {
+                    space: state.key.clone(),
+                    version: (&state).into(),
+                },
+            )?;
+            plan.check_generation(&self.library.state().await?)?;
+            Ok(plan)
+        })
+        .await
     }
 
     /// Walk `subroot` components from `plan.root` using exact directory lookups.

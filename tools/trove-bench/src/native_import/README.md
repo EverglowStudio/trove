@@ -179,14 +179,14 @@ Rows are imported in strict clustered order to maximize shard locality and minim
 
 ## Daily Views
 
-When `--save-views` or `--views-only` is passed, `native_import` initializes `SavedViews` and creates or replaces in place:
+When `--save-views` or `--views-only` is passed, `native_import` initializes `ViewStore` and creates or replaces publishable `trove:view` items in place:
 
 - `date-type`: `presets::date_type_with_providers(&provider_specs)`
 - `native`: `presets::native_with_providers(&provider_specs)`
 - `imported-file`: `Operation::LocationTree` over `presets::location_tree_spec()`
 - `_objects`: `Operation::Members` (`NameToken::FileHash`) over `trove:file` / incoming `trove:representation`
 - `rated`: works carrying `trove:rating100 >= 0`
-- `recently-deleted`: host-managed mount directory (not a `trove:saved_view` item; reported as managed by `trove-host`).
+- `recently-deleted`: host-managed mount directory (not a `trove:view` item; reported as managed by `trove-host`).
 
 Each `date-type/YYYY-MM-DD/` directory uses the original import day. It lists
 `other/` first, even when empty, followed by videos directly in the day directory.
@@ -234,7 +234,7 @@ native_import import \
   --adopt-only \
   --json-report ./adopt-report.json
 
-# Hot-swap saved views only from updated provider_specs
+# Hot-swap publishable views only from updated provider_specs
 native_import import \
   --bundle ./normalized_bundle.sqlite3 \
   --target-sqlite ./library.sqlite \

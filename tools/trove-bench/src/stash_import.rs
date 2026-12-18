@@ -95,7 +95,7 @@ enum Command {
     #[command(about = "为已完成的视频导入补录原始树；不读取或传输文件字节")]
     SourceTree(bytes::ExistingOptions),
     #[command(about = "保存本快照有评分作品视图与挂载 root；不启动挂载")]
-    SavedView(views::Options),
+    View(views::Options),
     #[command(about = "保存真实首屏与 count 执行计划到新建私有 JSON；不运行采样")]
     Explain {
         #[arg(
@@ -137,7 +137,7 @@ impl Command {
             Self::Bytes(_) => "bytes",
             Self::GalleryBytes(_) => "gallery-bytes",
             Self::SourceTree(_) => "source-tree",
-            Self::SavedView(_) => "saved-view",
+            Self::View(_) => "view",
             Self::Explain { .. } => "explain",
             Self::Benchmark { .. } => "benchmark",
         }
@@ -281,8 +281,8 @@ async fn execute(args: &Args, resources: &mut Resources) -> Result<Value> {
             )
             .map_err(|_| Failure("encode"))?;
         }
-        Command::SavedView(options) => {
-            result["saved_view"] =
+        Command::View(options) => {
+            result["view"] =
                 serde_json::to_value(views::run(source, &host, &library, options).await?)
                     .map_err(|_| Failure("encode"))?;
         }

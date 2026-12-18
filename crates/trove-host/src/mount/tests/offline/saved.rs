@@ -10,9 +10,7 @@ use trove_core::library::{
     },
     views::{
         names::{NameTemplate, NameToken},
-        presets,
-        saved::CREATED_VIEW,
-        *,
+        presets, *,
     },
 };
 use weft_mount_catalog::{
@@ -166,8 +164,8 @@ async fn prepare(
     catalog: &CatalogStore,
 ) -> String {
     library.catalog().initialize().await.unwrap();
-    let saved = library.saved_views();
-    saved.initialize().await.unwrap();
+    let views = library.view_store();
+    views.initialize().await.unwrap();
     let receipt = library
         .apply(
             id(),
@@ -302,16 +300,21 @@ async fn prepare(
             providers: Vec::new(),
             tree,
         };
-        let stored = saved
-            .create(id(), None, definition, matching, true)
+        let stored = views
+            .create(
+                id(),
+                None,
+                ViewSpec::for_mount(name, definition, matching, Vec::new(), true),
+                true,
+            )
             .await
             .unwrap();
         let item = &stored.created_items[CREATED_VIEW];
-        let plan = saved.open(item.clone()).await.unwrap();
+        let plan = views.open_mount(item.clone()).await.unwrap();
         let mut directory = plan.root.clone();
         for &(_, component) in levels(name) {
-            let found = saved
-                .lookup(
+            let found = views
+                .lookup_mount(
                     item.clone(),
                     ViewLookupRequest {
                         view: plan.definition.identity.clone(),
@@ -333,7 +336,7 @@ async fn prepare(
             boundary_id: id(),
             parent: OccurrenceId::ROOT,
             name: name.into(),
-            plan: derived::saved_plan(&plan, &directory).unwrap(),
+            plan: derived::mount_plan(&plan, &directory).unwrap(),
         });
     }
     for selection in selections {
@@ -344,7 +347,7 @@ async fn prepare(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn six_saved_view_roots_and_selected_subdirectories_page_after_offline_reopen() {
+async fn six_view_roots_and_selected_subdirectories_page_after_offline_reopen() {
     let temp = tempfile::tempdir().unwrap();
     let data = temp.path().join("library");
     let endpoint = TcpListener::bind(("127.0.0.1", 0)).unwrap();

@@ -129,15 +129,15 @@ plain video `bytes` command; use `gallery-bytes` for original ZIPs and selected
 image representations.
 
 ```sh
-target/release/examples/stash_import saved-view --source "$SNAPSHOT" --data-root "$TARGET"
+target/release/examples/stash_import view --source "$SNAPSHOT" --data-root "$TARGET"
 ```
 
-This saves two ordinary SavedView Metadata Items and one ordinary directory
+This saves two ordinary `trove:view` Metadata Items and one ordinary directory
 root, using stable commands scoped to this snapshot and workspace. The rated view selects
 Works with the exact snapshot and a rating `>= 0`, preserving legitimate zero
 ratings while excluding absent values. Its Work directories expand actual
 `trove:has_artifact` → `trove:representation` assertions; Scene bytes and Gallery
-image pages write the required representation facts on those edges. The receipt keeps `saved_view_item_id`
+image pages write the required representation facts on those edges. The receipt keeps `view_item_id`
 and `root_item_id`, adding `source_tree_view_id`. The host can publish them under
 the same root as `评分筛选` and `原始文件树` respectively. This command does not
 start or verify a mount; missing sources have no readable file binding.

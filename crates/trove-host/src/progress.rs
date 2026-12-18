@@ -28,7 +28,7 @@ const ALLOWED_CURSOR_MARKERS: &[&str] = &[
     "draining_session",
     "sync_failed",
     "root_check_failed",
-    "saved_views_check_failed",
+    "views_check_failed",
     "work_bodies_check_failed",
     "search_check_failed",
     "post_drain_failed",
@@ -43,7 +43,7 @@ const ALLOWED_CURSOR_MARKERS: &[&str] = &[
 pub enum FailureCursor {
     SyncFailed,
     RootCheckFailed,
-    SavedViewsCheckFailed,
+    ViewsCheckFailed,
     WorkBodiesCheckFailed,
     SearchCheckFailed,
     PostDrainFailed,
@@ -54,7 +54,7 @@ impl FailureCursor {
         match self {
             Self::SyncFailed => "sync_failed",
             Self::RootCheckFailed => "root_check_failed",
-            Self::SavedViewsCheckFailed => "saved_views_check_failed",
+            Self::ViewsCheckFailed => "views_check_failed",
             Self::WorkBodiesCheckFailed => "work_bodies_check_failed",
             Self::SearchCheckFailed => "search_check_failed",
             Self::PostDrainFailed => "post_drain_failed",
@@ -87,7 +87,7 @@ pub enum ProgressCursor {
         local_head: u64,
         local_change_head: u64,
     },
-    VerifyingSavedViews {
+    VerifyingViews {
         route_generation: u64,
         expected: usize,
     },
@@ -147,7 +147,7 @@ impl ProgressCursor {
                 local_head,
                 local_change_head,
             } => format!("gen={route_generation}:head={local_head}:chg={local_change_head}"),
-            Self::VerifyingSavedViews {
+            Self::VerifyingViews {
                 route_generation,
                 expected,
             } => format!("gen={route_generation}:views_expected={expected}"),
@@ -512,7 +512,7 @@ fn sanitize_phase(raw: &str) -> String {
         "reconnecting",
         "syncing",
         "verifying_root",
-        "verifying_saved_views",
+        "verifying_views",
         "syncing_work_bodies",
         "draining",
         "analyzing",

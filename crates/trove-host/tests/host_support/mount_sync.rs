@@ -4,7 +4,7 @@ use super::{
 };
 use trove_core::library::{
     Library,
-    views::{presets, saved::CREATED_VIEW},
+    views::{CREATED_VIEW, ViewSpec, presets},
 };
 use trove_host::{TroveHost, mount};
 use weft_core::{
@@ -30,15 +30,20 @@ async fn configured_mount_syncs_a_saved_date_view_and_reads_new_files_by_version
     let workspace = space().workspace_id;
     let source = Library::local(nas.owner(), &workspace);
     source.catalog().initialize().await.unwrap();
-    source.saved_views().initialize().await.unwrap();
+    source.view_store().initialize().await.unwrap();
     let definition = presets::date_type();
     let matching = presets::registry()
         .unwrap()
         .compile(&definition.query)
         .unwrap();
     let view = source
-        .saved_views()
-        .create(id(), None, definition.clone(), matching, true)
+        .view_store()
+        .create(
+            id(),
+            None,
+            ViewSpec::for_mount("date-type", definition.clone(), matching, Vec::new(), true),
+            true,
+        )
         .await
         .unwrap()
         .created_items[CREATED_VIEW]
@@ -98,9 +103,12 @@ async fn configured_mount_syncs_a_saved_date_view_and_reads_new_files_by_version
         let local = Library::local(owner.clone(), &workspace);
         assert_eq!(
             local
-                .saved_views()
+                .view_store()
                 .get(view.clone())
                 .await
+                .unwrap()
+                .spec
+                .mount
                 .unwrap()
                 .definition,
             definition

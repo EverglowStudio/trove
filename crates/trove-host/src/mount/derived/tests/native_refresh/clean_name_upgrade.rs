@@ -6,7 +6,7 @@ use unicode_normalization::UnicodeNormalization;
 // Before the dual budget, only provider components participated in the digest.
 fn previous_plan(plan: &ViewPlan, root: &DirectoryKey) -> DerivedPlan {
     let mut plan = plan.clone();
-    let mut encoded = saved_plan(&plan, root).unwrap();
+    let mut encoded = mount_plan(&plan, root).unwrap();
     let inputs = plan.digest_inputs().unwrap();
     let mut providers = inputs.component_refs();
     providers.retain(|(id, _)| id.starts_with("provider:"));
@@ -98,8 +98,8 @@ async fn exercise_upgrade() {
     let mount_id = &config.mount_id;
     let library = Library::local(host.files().owner(), &config.workspace_id);
     library.catalog().initialize().await.unwrap();
-    let saved = library.saved_views();
-    saved.initialize().await.unwrap();
+    let views = library.view_store();
+    views.initialize().await.unwrap();
     let title = "が".repeat(44);
     let (work_id, file_id) = publish_work_media(
         &library,
@@ -136,11 +136,16 @@ async fn exercise_upgrade() {
             .unwrap()
             .compile(&definition.query)
             .unwrap();
-        let item_id = saved
-            .create(id(), None, definition, matching, true)
+        let item_id = views
+            .create(
+                id(),
+                None,
+                ViewSpec::for_mount(name, definition, matching, Vec::new(), true),
+                true,
+            )
             .await
             .unwrap()
-            .created_items[saved::CREATED_VIEW]
+            .created_items[CREATED_VIEW]
             .clone();
         selections.push((item_id, name, path));
     }
@@ -152,8 +157,8 @@ async fn exercise_upgrade() {
     };
     let mut requests = Vec::new();
     for (item_id, name, path) in selections {
-        let plan = saved.open(item_id.clone()).await.unwrap();
-        let encoded = saved_plan(&plan, &plan.root).unwrap();
+        let plan = views.open_mount(item_id.clone()).await.unwrap();
+        let encoded = mount_plan(&plan, &plan.root).unwrap();
         let old = previous_plan(&plan, &plan.root);
         previous.plans.insert(old.digest.clone(), encoded);
         requests.push((
@@ -214,7 +219,7 @@ async fn exercise_upgrade() {
         name: "_objects".into(),
         plan: previous_plan(&hash_plan, &hash_plan.root),
     };
-    let encoded = saved_plan(&hash_plan, &hash_plan.root).unwrap();
+    let encoded = mount_plan(&hash_plan, &hash_plan.root).unwrap();
     assert_eq!(hash_request.plan, encoded);
     previous.plans.insert(encoded.digest.clone(), encoded);
     let mut options = config.options();
@@ -273,15 +278,15 @@ async fn exercise_upgrade() {
             .unwrap()
             .unwrap();
         assert_eq!(current.binding.plan, desired.plan);
-        let plan = library.saved_views().open(item_id.clone()).await.unwrap();
+        let plan = library.view_store().open_mount(item_id.clone()).await.unwrap();
         assert!(!can_defer_startup_rule_switch(&current.binding.plan, &plan));
-        desired.plan = saved_plan(&plan, &plan.root).unwrap();
+        desired.plan = mount_plan(&plan, &plan.root).unwrap();
         assert_eq!(desired.plan.root, current.binding.plan.root);
         // A selection may have published only a child directory. Rechecking
         // the same program must preserve that exact key across a digest change.
         let child = library
-            .saved_views()
-            .lookup(
+            .view_store()
+            .lookup_mount(
                 item_id,
                 ViewLookupRequest {
                     view: plan.definition.identity.clone(),
@@ -303,7 +308,7 @@ async fn exercise_upgrade() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(switch.desired.plan, saved_plan(&plan, &key).unwrap());
+        assert_eq!(switch.desired.plan, mount_plan(&plan, &key).unwrap());
         assert!(
             catalog
                 .derived_rule_switch_needed(mount_id, &desired)

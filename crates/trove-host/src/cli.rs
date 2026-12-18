@@ -29,7 +29,6 @@ mod remote_read;
 #[cfg(all(target_os = "macos", test))]
 #[path = "cli/remote_read_tests.rs"]
 mod remote_read_tests;
-#[cfg(target_os = "macos")]
 #[path = "cli/views.rs"]
 mod views;
 
@@ -43,7 +42,7 @@ const MAX_TARGET_VERSION_BYTES: u64 = 1024 * 1024;
 struct Args {
     /// A new root for init, or an existing current library for other commands.
     #[arg(long)]
-    data_root: PathBuf,
+    data_root: Option<PathBuf>,
     /// Explicit external CAS binding; reuse the same directory on every open.
     #[arg(long, global = true, value_name = "DIRECTORY")]
     cas_root: Option<PathBuf>,
@@ -74,6 +73,14 @@ enum Command {
     /// Strictly reopen an existing mount domain, then mount it.
     #[cfg(target_os = "macos")]
     Mount(Box<MountArgs>),
+    /// View management utilities (isolated M01-M03 migration rehearsal).
+    Views(ViewsArgs),
+}
+
+#[derive(ClapArgs)]
+struct ViewsArgs {
+    #[command(subcommand)]
+    command: views::ViewsCommand,
 }
 
 #[derive(ClapArgs)]
@@ -117,9 +124,9 @@ struct SyncInitArgs {
     /// Optional root folder Item UUID to verify after sync convergence.
     #[arg(long)]
     root_item_id: Option<String>,
-    /// Optional saved View Item UUID(s) to verify after sync convergence.
-    #[arg(long = "saved-view", value_name = "UUID")]
-    saved_views: Vec<String>,
+    /// Optional `trove:view` Item UUID(s) to verify after sync convergence.
+    #[arg(long = "view", value_name = "UUID")]
+    views: Vec<String>,
     /// Optional work_body Item UUID(s) to select and verify ready after sync convergence.
     #[arg(long = "work-body", value_name = "UUID")]
     work_bodies: Vec<String>,
@@ -167,7 +174,7 @@ impl SyncInitArgs {
             workspace_id: self.workspace_id.clone(),
             frozen_target,
             root_item_id: self.root_item_id.clone(),
-            saved_view_ids: self.saved_views.clone(),
+            view_ids: self.views.clone(),
             work_body_ids: self.work_bodies.clone(),
             select_all_work_bodies: self.select_all_work_bodies,
             timeout: Duration::from_secs(self.timeout_seconds),
@@ -191,7 +198,7 @@ impl SyncInitArgs {
 impl Command {
     fn runtime(&self) -> Option<&RunArgs> {
         match self {
-            Self::Init | Self::SyncInit(_) => None,
+            Self::Init | Self::SyncInit(_) | Self::Views(_) => None,
             Self::Run(args) => Some(args),
             #[cfg(target_os = "macos")]
             Self::MountInit(args) | Self::Mount(args) => Some(&args.runtime),
@@ -228,7 +235,7 @@ impl Command {
             }
         }
         match self {
-            Self::Init | Self::Run(_) => {}
+            Self::Init | Self::Run(_) | Self::Views(_) => {}
             Self::SyncInit(sync) => {
                 protected.push(sync.remote_read_config.as_path());
                 if let Some(path) = sync.target_version.as_deref() {
@@ -264,7 +271,7 @@ struct MountArgs {
     /// Existing folder Item UUID, never created by this command.
     #[arg(long)]
     root_item_id: String,
-    /// Publish a saved View or its visible subdirectory as a read-only child.
+    /// Publish a `trove:view` mount or its visible subdirectory as a read-only child.
     #[arg(long = "view", value_name = "ID[/PATH]=NAME")]
     views: Vec<String>,
     /// Explicit UUID of the node-local mount domain.
@@ -388,6 +395,20 @@ fn report_file_cleanup_causes(error: &weft_file_host::Error, depth: usize) {
 }
 
 async fn execute(args: Args) -> std::result::Result<(), DaemonError> {
+    if let Command::Views(views_args) = args.command {
+        if args.data_root.is_some() || args.cas_root.is_some() || args.progress_file.is_some() {
+            return Err(DaemonError::Host(Error::Invalid(
+                "views subcommands use --target-root and do not accept --data-root, --cas-root, or --progress-file",
+            )));
+        }
+        return views::run_command(views_args.command)
+            .await
+            .map_err(DaemonError::Host);
+    }
+    let data_root = args
+        .data_root
+        .clone()
+        .ok_or(DaemonError::Host(Error::Invalid("--data-root is required")))?;
     // Install handlers before reading the peer or opening the library. A signal
     // during bounded startup stays queued for the normal close path.
     let signals = weft_host::Signals::install().map_err(Error::from)?;
@@ -398,7 +419,7 @@ async fn execute(args: Args) -> std::result::Result<(), DaemonError> {
             .map(|path| {
                 ProgressEmitter::new_validated(
                     path,
-                    &args.data_root,
+                    &data_root,
                     args.cas_root.as_deref(),
                     &protected,
                 )
@@ -420,7 +441,7 @@ async fn execute(args: Args) -> std::result::Result<(), DaemonError> {
         }
         let config = Config {
             files: weft_file_host::Config {
-                data_root: args.data_root,
+                data_root,
                 ingest: weft_ingest::Config {
                     provider_capacity: Default::default(),
                     lease_ms: 30_000,
@@ -484,6 +505,7 @@ async fn execute(args: Args) -> std::result::Result<(), DaemonError> {
     };
     let result = match extra_check {
         Ok(()) => run(
+            data_root,
             args,
             signals,
             progress,
@@ -561,6 +583,7 @@ async fn run_sync_command(
 }
 
 async fn run(
+    data_root: PathBuf,
     args: Args,
     mut signals: weft_host::Signals,
     progress: Option<ProgressEmitter>,
@@ -611,7 +634,7 @@ async fn run(
                     .map_err(trove_management::Error::from)?;
                 Some(weft_route::RouteEngineConfig {
                     artifact,
-                    directory: args.data_root.join("routes"),
+                    directory: data_root.join("routes"),
                     controller: *route_controller,
                 })
             }
@@ -619,7 +642,7 @@ async fn run(
         };
         let config = Config {
             files: weft_file_host::Config {
-                data_root: args.data_root,
+                data_root,
                 ingest: weft_ingest::Config {
                     provider_capacity: Default::default(),
                     lease_ms: 30_000,
@@ -674,7 +697,7 @@ async fn run(
         host.files().logging().install_global().map_err(|error| weft_file_host::Error::LoggingInit(Arc::new(error)))?;
         match args.command {
             Command::Init => { println!("{{\"initialized\":true}}"); Ok(()) },
-            Command::SyncInit(_) => unreachable!("sync-init is dispatched before ordinary daemon startup"),
+            Command::SyncInit(_) | Command::Views(_) => unreachable!("sync-init and views are dispatched before ordinary daemon startup"),
             command => {
                 let RunArgs { local_import, local_import_artifact, .. } = command.runtime().expect("run command");
                 if let (Some(executable), Some(artifact)) = (local_import, local_import_artifact) {
@@ -877,9 +900,9 @@ mod tests {
             "/private/target.json",
             "--root-item-id",
             "11111111-1111-4111-8111-111111111111",
-            "--saved-view",
+            "--view",
             "22222222-2222-4222-8222-222222222222",
-            "--saved-view",
+            "--view",
             "33333333-3333-4333-8333-333333333333",
             "--work-body",
             "44444444-4444-4444-8444-444444444444",
@@ -914,7 +937,7 @@ mod tests {
             sync.root_item_id.as_deref(),
             Some("11111111-1111-4111-8111-111111111111")
         );
-        assert_eq!(sync.saved_views.len(), 2);
+        assert_eq!(sync.views.len(), 2);
         assert_eq!(sync.work_bodies.len(), 1);
         assert!(sync.select_all_work_bodies);
         assert_eq!(sync.timeout_seconds, 300);
@@ -1125,7 +1148,7 @@ mod tests {
         .unwrap_err();
         assert!(matches!(
             error,
-            DaemonError::Host(Error::Invalid("--view requires a saved View Item UUID"))
+            DaemonError::Host(Error::Invalid("--view requires a view Item UUID"))
         ));
         assert!(!error.to_string().contains("private"));
     }
@@ -1414,5 +1437,29 @@ mod tests {
         assert_eq!(std::fs::read(&prefs_path).unwrap(), br#"{}"#);
         assert!(!native_dir.join("new-heartbeat.json").exists());
         assert!(!absent_library.exists());
+    }
+
+    #[test]
+    fn views_migrate_rehearsal_cli_parses_without_data_root_and_rejects_data_root_conflict() {
+        let args = Args::try_parse_from([
+            "trove-daemon",
+            "views",
+            "migrate-rehearsal",
+            "--snapshot",
+            "/tmp/legacy.json",
+            "--target-root",
+            "/tmp/rehearsal",
+            "--workspace",
+            "rehearsal-ws",
+        ])
+        .unwrap();
+        assert!(args.data_root.is_none());
+        let Command::Views(views_args) = args.command else {
+            panic!("expected views subcommand");
+        };
+        let views::ViewsCommand::MigrateRehearsal(rehearsal) = views_args.command;
+        assert_eq!(rehearsal.snapshot, PathBuf::from("/tmp/legacy.json"));
+        assert_eq!(rehearsal.target_root, PathBuf::from("/tmp/rehearsal"));
+        assert_eq!(rehearsal.workspace, "rehearsal-ws");
     }
 }

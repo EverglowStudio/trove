@@ -422,7 +422,7 @@ async fn tagged_resync_rechecks_work_eligibility() {
         .open(&definition.identity)
         .await
         .unwrap();
-        request.plan = saved_plan(&plan, &plan.root).unwrap();
+        request.plan = mount_plan(&plan, &plan.root).unwrap();
         let baseline = generation::install_generation(
             catalog,
             f.mount.prepare_derived(request.clone()).await.unwrap(),

@@ -14,7 +14,7 @@ use trove_core::library::{
     ItemContentKind, ItemMutation, ItemQuery, ItemQueryScope, Library,
     catalog::{ARTIFACT_FILE_RELATION, facts::TimeField},
     views::{
-        ViewEntry, ViewLookupRequest, ViewPageRequest, ViewTarget, presets, saved::CREATED_VIEW,
+        CREATED_VIEW, ViewEntry, ViewLookupRequest, ViewPageRequest, ViewSpec, ViewTarget, presets,
     },
 };
 use trove_host::{TroveHost, mount};
@@ -100,12 +100,12 @@ pub(super) async fn catch_up(owner: &Owner, library: &Library, target: ItemVersi
 }
 
 pub(super) async fn dated_files(library: &Library, view_id: &str, day: &str) -> Vec<ViewEntry> {
-    let saved = library.saved_views();
-    let plan = saved.open(view_id.into()).await.unwrap();
+    let views = library.view_store();
+    let plan = views.open_mount(view_id.into()).await.unwrap();
     let mut directory = plan.root;
     for name in [day, "other"] {
-        let entry = saved
-            .lookup(
+        let entry = views
+            .lookup_mount(
                 view_id.into(),
                 ViewLookupRequest {
                     view: plan.definition.identity.clone(),
@@ -123,8 +123,8 @@ pub(super) async fn dated_files(library: &Library, view_id: &str, day: &str) -> 
         };
         directory = key;
     }
-    let page = saved
-        .page(
+    let page = views
+        .page_mount(
             view_id.into(),
             ViewPageRequest {
                 view: plan.definition.identity.clone(),
@@ -138,8 +138,8 @@ pub(super) async fn dated_files(library: &Library, view_id: &str, day: &str) -> 
         .unwrap();
     assert!(!page.has_more);
     for entry in &page.entries {
-        let exact = saved
-            .lookup(
+        let exact = views
+            .lookup_mount(
                 view_id.into(),
                 ViewLookupRequest {
                     view: plan.definition.identity.clone(),
@@ -284,7 +284,7 @@ async fn round_trip(signed: bool) {
         .item_mark_local_ready(library.space(), historical_file.into())
         .await
         .unwrap();
-    library.saved_views().initialize().await.unwrap();
+    library.view_store().initialize().await.unwrap();
     let events = subscription::register(&nas, root).await;
     let definition = presets::date_type_with_providers(&nas.management().provider_views().await);
     let matching = presets::registry()
@@ -292,8 +292,13 @@ async fn round_trip(signed: bool) {
         .compile(&definition.query)
         .unwrap();
     let view = library
-        .saved_views()
-        .create(id(), None, definition, matching, true)
+        .view_store()
+        .create(
+            id(),
+            None,
+            ViewSpec::for_mount("date-type", definition, matching, Vec::new(), true),
+            true,
+        )
         .await
         .unwrap()
         .created_items[CREATED_VIEW]

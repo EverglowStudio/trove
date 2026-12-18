@@ -81,7 +81,7 @@ async fn both_mount_commands_open_the_local_library_without_contacting_the_read_
             &local,
             &["--remote-read-config", path.to_str().unwrap()],
         );
-        args.data_root = root.join("absent-library");
+        args.data_root = Some(root.join("absent-library"));
         let (options, _) = args.command.mount().unwrap();
         let peer = options.remote_read().await.unwrap().unwrap();
         assert!(peer.metadata_route().is_none());
@@ -135,7 +135,7 @@ async fn mappings_fail_before_referenced_files_network_or_library_are_opened() {
             &local,
             &["--remote-read-config", path.to_str().unwrap()],
         );
-        args.data_root = root.join("absent-library");
+        args.data_root = Some(root.join("absent-library"));
         assert!(
             matches!(execute(args).await, Err(DaemonError::RemoteRead(InputError::Invalid(reason))) if reason == error)
         );
@@ -219,7 +219,7 @@ async fn invalid_json_or_missing_credentials_fail_before_opening_the_library() {
             &local,
             &["--remote-read-config", path.to_str().unwrap()],
         );
-        args.data_root = root.join("absent-library");
+        args.data_root = Some(root.join("absent-library"));
         let Err(DaemonError::RemoteRead(error)) = execute(args).await else {
             panic!("invalid read configuration reached host startup");
         };

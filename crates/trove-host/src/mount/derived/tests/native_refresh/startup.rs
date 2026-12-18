@@ -11,7 +11,7 @@ async fn native(library: &Library, label: &str) -> DerivedPlan {
         .open(&def.identity)
         .await
         .unwrap();
-    saved_plan(&plan, &plan.root).unwrap()
+    mount_plan(&plan, &plan.root).unwrap()
 }
 
 async fn advance(library: &Library, root: &str, title: &str) {

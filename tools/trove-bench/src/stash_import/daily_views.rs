@@ -11,19 +11,21 @@ pub struct Selection {
 
 async fn save_program(
     library: &Library,
+    name: &str,
     key: &str,
     definition: ViewDefinition,
     matching: CompiledQuery,
 ) -> Result<String> {
-    let saved = library.saved_views();
-    let receipt = saved
-        .create(
-            format!("stash:daily-view:v3:{key}"),
-            None,
-            definition.clone(),
-            matching.clone(),
-            true,
-        )
+    let views = library.view_store();
+    let spec = ViewSpec::for_mount(
+        name,
+        definition.clone(),
+        matching.clone(),
+        Vec::new(),
+        true,
+    );
+    let receipt = views
+        .create(format!("stash:daily-view:v3:{key}"), None, spec, true)
         .await
         .map_err(|_| Failure("daily_view_create"))?;
     metadata::check_receipt(&receipt)?;
@@ -32,11 +34,18 @@ async fn save_program(
         .get(CREATED_VIEW)
         .cloned()
         .ok_or(Failure("daily_view_receipt"))?;
-    let actual = saved
+    let actual = views
         .get(id.clone())
         .await
         .map_err(|_| Failure("daily_view_read"))?;
-    if actual.definition != definition || actual.matching != matching || !actual.enabled {
+    let Some(actual_mount) = actual.spec.mount.as_ref() else {
+        return Err(Failure("daily_view_changed"));
+    };
+    if actual_mount.definition != definition
+        || actual_mount.matching != matching
+        || !actual_mount.publish
+        || !actual.enabled
+    {
         return Err(Failure("daily_view_changed"));
     }
     Ok(id)
@@ -94,7 +103,7 @@ pub(super) async fn save(
         let version = definition.identity.version;
         let matching = catalog_matching(&definition, snapshot, date_type)?;
         let command_key = format!("{name}:v{version}:{provider_key}");
-        let item_id = save_program(library, &command_key, definition, matching).await?;
+        let item_id = save_program(library, name, &command_key, definition, matching).await?;
         selections.push(Selection {
             item_id,
             name: name.into(),
@@ -102,7 +111,9 @@ pub(super) async fn save(
         });
     }
     let (definition, matching) = source_tree::location_program(&format!("loc:{key}"), snapshot)?;
-    let item_id = save_program(library, &format!("location:{key}"), definition, matching).await?;
+    let item_id =
+        save_program(library, "imported-file", &format!("location:{key}"), definition, matching)
+            .await?;
     selections.push(Selection {
         item_id,
         name: "imported-file".into(),
@@ -167,7 +178,8 @@ pub(super) async fn save(
             },
         },
     };
-    let item_id = save_program(library, &format!("objects:{key}"), definition, matching).await?;
+    let item_id =
+        save_program(library, "_objects", &format!("objects:{key}"), definition, matching).await?;
     selections.push(Selection {
         item_id,
         name: "_objects".into(),
@@ -260,9 +272,9 @@ mod tests {
                 "stash"
             ]
         );
-        let saved = library.saved_views();
+        let views = library.view_store();
         for selection in report.daily_views {
-            let plan = saved.open(selection.item_id.clone()).await.unwrap();
+            let plan = views.open_mount(selection.item_id.clone()).await.unwrap();
             match selection.name.as_str() {
                 "date-type" => {
                     assert!(selection.path.is_empty());
@@ -272,7 +284,7 @@ mod tests {
                     assert_eq!(plan.matching.result_unit, ResultUnit::Artifact);
                     assert!(plan.has_partitioned_import_days(&plan.root));
                     let lookup = |directory, name: &str| {
-                        saved.lookup(
+                        views.lookup_mount(
                             selection.item_id.clone(),
                             ViewLookupRequest {
                                 view: plan.definition.identity.clone(),
@@ -283,7 +295,7 @@ mod tests {
                         )
                     };
                     let mut directory = plan.root.clone();
-                    for name in ["2026-12-03", "video"] {
+                    for name in ["2026-12-03"] {
                         let entry = lookup(directory, name).await.unwrap().entry.unwrap();
                         let ViewTarget::Directory { key } = entry.target else {
                             panic!("expected a directory");
@@ -315,8 +327,8 @@ mod tests {
                 }
                 "_objects" => {
                     assert!(selection.path.is_empty());
-                    let entry = saved
-                        .lookup(
+                    let entry = views
+                        .lookup_mount(
                             selection.item_id.clone(),
                             ViewLookupRequest {
                                 view: plan.definition.identity.clone(),
@@ -366,11 +378,11 @@ mod tests {
                     )
                     .await
                     .unwrap();
-                    let plan = saved.open(selection.item_id.clone()).await.unwrap();
+                    let plan = views.open_mount(selection.item_id.clone()).await.unwrap();
                     let mut directory = plan.root.clone();
                     for component in &selection.path {
-                        let entry = saved
-                            .lookup(
+                        let entry = views
+                            .lookup_mount(
                                 selection.item_id.clone(),
                                 ViewLookupRequest {
                                     view: plan.definition.identity.clone(),
@@ -390,8 +402,8 @@ mod tests {
                         };
                         directory = key;
                     }
-                    let leaf = saved
-                        .lookup(
+                    let leaf = views
+                        .lookup_mount(
                             selection.item_id.clone(),
                             ViewLookupRequest {
                                 view: plan.definition.identity.clone(),

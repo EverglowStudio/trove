@@ -1,6 +1,6 @@
-//! Saved rated Works and original source paths sharing one ordinary mount root.
+//! Persisted rated Works and original source paths sharing one ordinary mount root.
 //! The caller owns host/source shutdown. Mounting and publication belong to the
-//! daemon: open this saved view and publish its plan/root on that same host.
+//! daemon: open this `trove:view` and publish its plan/root on that same host.
 use super::{Failure, Result, digest, metadata, source::Source, source_tree};
 use serde::Serialize;
 use std::sync::Arc;
@@ -10,7 +10,7 @@ use trove_core::library::{
         ARTIFACT_FILE_RELATION, WORK_ARTIFACT_RELATION, WORK_TYPE,
         facts::{self, Facts, MediaFacts, MediaKind, MediaRole, PresentationFacts, TimeField},
     },
-    views::{names::*, presets, saved::CREATED_VIEW, *},
+    views::{CREATED_VIEW, names::*, presets, *},
     *,
 };
 use trove_host::TroveHost;
@@ -44,10 +44,10 @@ impl Options {
 /// Only identities and bounded counts are returned, never titles or file paths.
 #[derive(Debug, Serialize)]
 pub struct Report {
-    pub saved_view_item_id: String,
+    pub view_item_id: String,
     pub source_tree_view_id: String,
     pub root_item_id: String,
-    pub saved_view_duplicate: bool,
+    pub view_duplicate: bool,
     pub source_tree_view_duplicate: bool,
     pub root_duplicate: bool,
     pub first_page_entries: usize,
@@ -72,7 +72,7 @@ pub fn binding_properties(
         || original_basename.len() > weft_core::items::MAX_ITEM_TITLE_BYTES
         || positive_ordinal.is_some_and(|ordinal| ordinal <= 0)
     {
-        return Err(Failure("saved_view_binding_facts"));
+        return Err(Failure("view_binding_facts"));
     }
     facts::fact_properties(&Facts {
         media: Some(MediaFacts {
@@ -89,7 +89,7 @@ pub fn binding_properties(
         }),
         ..Default::default()
     })
-    .map_err(|_| Failure("saved_view_binding_facts"))
+    .map_err(|_| Failure("view_binding_facts"))
 }
 
 fn program(key: &str, snapshot: &str) -> Result<(ViewDefinition, CompiledQuery)> {
@@ -118,10 +118,10 @@ fn program(key: &str, snapshot: &str) -> Result<(ViewDefinition, CompiledQuery)>
         .into(),
         result_unit: ResultUnit::Work,
     }])
-    .map_err(|_| Failure("saved_view_query"))?;
+    .map_err(|_| Failure("view_query"))?;
     let matching = registry
         .compile(&query)
-        .map_err(|_| Failure("saved_view_query"))?;
+        .map_err(|_| Failure("view_query"))?;
     let definition = ViewDefinition {
         identity: ViewRef {
             id: format!("stash:rated:{key}"),
@@ -247,13 +247,13 @@ pub async fn run(
     let supplied = library
         .state()
         .await
-        .map_err(|_| Failure("saved_view_state"))?;
+        .map_err(|_| Failure("view_state"))?;
     let owned = local
         .state()
         .await
-        .map_err(|_| Failure("saved_view_state"))?;
+        .map_err(|_| Failure("view_state"))?;
     if supplied.key != owned.key || supplied.epoch != owned.epoch {
-        return Err(Failure("saved_view_host_mismatch"));
+        return Err(Failure("view_host_mismatch"));
     }
     let key = digest(&("stash:rated:v3", &space, source.snapshot()))?;
     let (definition, matching) = program(&key, source.snapshot())?;
@@ -261,36 +261,44 @@ pub async fn run(
     local
         .query(matching.query.clone(), String::new(), 1)
         .await
-        .map_err(|_| Failure("saved_view_query"))?;
-    let saved = local.saved_views();
+        .map_err(|_| Failure("view_query"))?;
+    let views = local.view_store();
     metadata::check_receipt(
-        &saved
+        &views
             .initialize()
             .await
-            .map_err(|_| Failure("saved_view_schema"))?,
+            .map_err(|_| Failure("view_schema"))?,
     )?;
-    let created = saved
-        .create(
-            format!("stash:rated-view:v3:{key}"),
-            None,
-            definition.clone(),
-            matching.clone(),
-            true,
-        )
+    let rated_spec = ViewSpec::for_mount(
+        "rated",
+        definition.clone(),
+        matching.clone(),
+        Vec::new(),
+        true,
+    );
+    let created = views
+        .create(format!("stash:rated-view:v3:{key}"), None, rated_spec, true)
         .await
-        .map_err(|_| Failure("saved_view_create"))?;
+        .map_err(|_| Failure("view_create"))?;
     metadata::check_receipt(&created)?;
-    let saved_view_item_id = created
+    let view_item_id = created
         .created_items
         .get(CREATED_VIEW)
         .cloned()
-        .ok_or(Failure("saved_view_receipt"))?;
-    let actual = saved
-        .get(saved_view_item_id.clone())
+        .ok_or(Failure("view_receipt"))?;
+    let actual = views
+        .get(view_item_id.clone())
         .await
-        .map_err(|_| Failure("saved_view_read"))?;
-    if actual.definition != definition || actual.matching != matching || !actual.enabled {
-        return Err(Failure("saved_view_changed"));
+        .map_err(|_| Failure("view_read"))?;
+    let Some(actual_mount) = actual.spec.mount.as_ref() else {
+        return Err(Failure("view_changed"));
+    };
+    if actual_mount.definition != definition
+        || actual_mount.matching != matching
+        || !actual_mount.publish
+        || !actual.enabled
+    {
+        return Err(Failure("view_changed"));
     }
     let root = local
         .apply(
@@ -306,17 +314,17 @@ pub async fn run(
             }],
         )
         .await
-        .map_err(|_| Failure("saved_view_root_create"))?;
+        .map_err(|_| Failure("view_root_create"))?;
     metadata::check_receipt(&root)?;
     let root_item_id = root
         .created_items
         .get("root")
         .cloned()
-        .ok_or(Failure("saved_view_root_receipt"))?;
+        .ok_or(Failure("view_root_receipt"))?;
     let root_item = local
         .get(root_item_id.clone())
         .await
-        .map_err(|_| Failure("saved_view_root_read"))?;
+        .map_err(|_| Failure("view_root_read"))?;
     if !root_item.summary.alive
         || root_item.summary.kind != ItemContentKind::Metadata
         || !root_item
@@ -325,18 +333,24 @@ pub async fn run(
             .iter()
             .any(|kind| kind == DIRECTORY_TYPE)
     {
-        return Err(Failure("saved_view_root_changed"));
+        return Err(Failure("view_root_changed"));
     }
     let source_key = digest(&("stash:source-tree:v2", &space, source.snapshot()))?;
     source_tree::initialize(&local).await?;
     let (source_definition, source_matching) =
         source_tree::program(&source_key, source.snapshot())?;
-    let source_created = saved
+    let source_spec = ViewSpec::for_mount(
+        "source-tree",
+        source_definition.clone(),
+        source_matching.clone(),
+        Vec::new(),
+        true,
+    );
+    let source_created = views
         .create(
             format!("stash:source-tree-view:v2:{source_key}"),
             None,
-            source_definition.clone(),
-            source_matching.clone(),
+            source_spec,
             true,
         )
         .await
@@ -347,22 +361,26 @@ pub async fn run(
         .get(CREATED_VIEW)
         .cloned()
         .ok_or(Failure("source_tree_view_receipt"))?;
-    let actual = saved
+    let actual = views
         .get(source_tree_view_id.clone())
         .await
         .map_err(|_| Failure("source_tree_view_read"))?;
-    if actual.definition != source_definition
-        || actual.matching != source_matching
+    let Some(actual_source_mount) = actual.spec.mount.as_ref() else {
+        return Err(Failure("source_tree_view_changed"));
+    };
+    if actual_source_mount.definition != source_definition
+        || actual_source_mount.matching != source_matching
+        || !actual_source_mount.publish
         || !actual.enabled
     {
         return Err(Failure("source_tree_view_changed"));
     }
-    let source_plan = saved
-        .open(source_tree_view_id.clone())
+    let source_plan = views
+        .open_mount(source_tree_view_id.clone())
         .await
         .map_err(|_| Failure("source_tree_view_open"))?;
-    saved
-        .page(
+    views
+        .page_mount(
             source_tree_view_id.clone(),
             ViewPageRequest {
                 view: source_plan.definition.identity,
@@ -374,13 +392,13 @@ pub async fn run(
         )
         .await
         .map_err(|_| Failure("source_tree_view_page"))?;
-    let plan = saved
-        .open(saved_view_item_id.clone())
+    let plan = views
+        .open_mount(view_item_id.clone())
         .await
-        .map_err(|_| Failure("saved_view_open"))?;
-    let page = saved
-        .page(
-            saved_view_item_id.clone(),
+        .map_err(|_| Failure("view_open"))?;
+    let page = views
+        .page_mount(
+            view_item_id.clone(),
             ViewPageRequest {
                 view: plan.definition.identity,
                 directory: plan.root,
@@ -390,22 +408,22 @@ pub async fn run(
             },
         )
         .await
-        .map_err(|_| Failure("saved_view_page"))?;
+        .map_err(|_| Failure("view_page"))?;
     let daily_views = daily::save(
         &local,
         &providers,
         source.snapshot(),
         &key,
-        &saved_view_item_id,
+        &view_item_id,
         &source_tree_view_id,
     )
     .await?;
     source.check()?;
     Ok(Report {
-        saved_view_item_id,
+        view_item_id,
         source_tree_view_id,
         root_item_id,
-        saved_view_duplicate: created.receipt.duplicate,
+        view_duplicate: created.receipt.duplicate,
         source_tree_view_duplicate: source_created.receipt.duplicate,
         root_duplicate: root.receipt.duplicate,
         first_page_entries: page.entries.len(),
@@ -528,7 +546,7 @@ mod tests {
             .unwrap()
             .created_items;
         // Explicit JSON null violates the registered Integer property. Keep
-        // that rejection separate from the valid data used by the saved view.
+        // that rejection separate from the valid data used by the view.
         let invalid = library
             .apply(
                 "reject-null-rating".into(),
@@ -609,22 +627,17 @@ mod tests {
             .unwrap(),
         });
         library.apply("bindings".into(), None, edges).await.unwrap();
-        let saved = library.saved_views();
-        saved.initialize().await.unwrap();
+        let views = library.view_store();
+        views.initialize().await.unwrap();
         let key = digest(&("stash:rated:v3", library.space(), "snapshot-a")).unwrap();
         let (definition, matching) = program(&key, "snapshot-a").unwrap();
-        let first = saved
-            .create(
-                "save".into(),
-                None,
-                definition.clone(),
-                matching.clone(),
-                true,
-            )
+        let spec = ViewSpec::for_mount("rated", definition, matching, Vec::new(), true);
+        let first = views
+            .create("save".into(), None, spec.clone(), true)
             .await
             .unwrap();
-        let repeated = saved
-            .create("save".into(), None, definition, matching, true)
+        let repeated = views
+            .create("save".into(), None, spec, true)
             .await
             .unwrap();
         assert!(repeated.receipt.duplicate);
@@ -634,10 +647,15 @@ mod tests {
             library.get(id.clone()).await.unwrap().summary.kind,
             ItemContentKind::Metadata
         );
-        let plan = saved.open(id.clone()).await.unwrap();
-        let zero = { saved.page(id.clone(), request(&plan, plan.root.clone(), String::new())) }
-            .await
-            .unwrap();
+        let plan = views.open_mount(id.clone()).await.unwrap();
+        let zero = {
+            views.page_mount(
+                id.clone(),
+                request(&plan, plan.root.clone(), String::new()),
+            )
+        }
+        .await
+        .unwrap();
         assert!(zero.has_more);
         assert_eq!(zero.entries.len(), 1);
         assert!(
@@ -648,7 +666,7 @@ mod tests {
             matches!(&zero.entries[0].identity, EntryIdentity::Representation { work, artifact, .. } if work == &ids["zero"] && artifact == &ids["video-artifact"])
         );
         let gallery = {
-            saved.page(
+            views.page_mount(
                 id.clone(),
                 request(&plan, plan.root.clone(), zero.through.clone()),
             )
@@ -663,13 +681,15 @@ mod tests {
         assert!(
             matches!(&key.groups.last().unwrap().value, GroupValue::Item { id } if id == &ids["gallery"])
         );
-        let one = saved
-            .page(id.clone(), request(&plan, key.clone(), String::new()))
+        let one = views
+            .page_mount(id.clone(), request(&plan, key.clone(), String::new()))
             .await
             .unwrap();
-        let two = { saved.page(id.clone(), request(&plan, key.clone(), one.through.clone())) }
-            .await
-            .unwrap();
+        let two = {
+            views.page_mount(id.clone(), request(&plan, key.clone(), one.through.clone()))
+        }
+        .await
+        .unwrap();
         assert!(one.has_more && !two.has_more);
         assert_ne!(one.entries[0].identity, two.entries[0].identity);
         for (entry, expected_artifact) in [
@@ -681,7 +701,7 @@ mod tests {
                 if work == &ids["gallery"] && artifact == expected_artifact && file == &ids["file"])
             );
             let found = {
-                saved.lookup(
+                views.lookup_mount(
                     id.clone(),
                     ViewLookupRequest {
                         view: plan.definition.identity.clone(),
@@ -696,7 +716,7 @@ mod tests {
             assert_eq!(found.entry.as_ref(), Some(entry));
         }
         let found = {
-            saved.lookup(
+            views.lookup_mount(
                 id.clone(),
                 ViewLookupRequest {
                     view: plan.definition.identity.clone(),
@@ -714,7 +734,7 @@ mod tests {
         let owner = Owner::open(&url).await.unwrap();
         let library = Library::local(owner.clone(), "synthetic");
         assert_eq!(
-            library.saved_views().open(id).await.unwrap().matching,
+            library.view_store().open_mount(id).await.unwrap().matching,
             plan.matching
         );
         drop(library);
