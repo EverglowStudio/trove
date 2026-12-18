@@ -343,12 +343,22 @@ pub enum MediaStageIntent {
     Close,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct PendingMediaOpen {
+    media_generation: u64,
+    target: MediaOpenTarget,
+    auto_play: bool,
+}
+
 /// Asynchronous / host-directed work emitted by `MediaStageSession`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MediaStageWork {
     StopAudio {
         pane_id: PaneId,
+        /// Present for ordinary switch-time stops; `None` during close drain.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        media_generation: Option<u64>,
     },
     OpenMedia {
         pane_id: PaneId,
@@ -485,6 +495,8 @@ pub struct MediaStageSession {
     last_rendered_frame_generation: Option<u64>,
     boundary_notice: Option<BoundaryNotice>,
     open_slot: Option<TaskId>,
+    audio_stop_slot: Option<TaskId>,
+    pending_open: Option<PendingMediaOpen>,
     seek_slot: Option<TaskId>,
     close_slot: Option<TaskId>,
     close_phase: MediaStageClosePhase,
@@ -511,6 +523,8 @@ impl MediaStageSession {
             last_rendered_frame_generation: None,
             boundary_notice: None,
             open_slot: None,
+            audio_stop_slot: None,
+            pending_open: None,
             seek_slot: None,
             close_slot: None,
             close_phase: MediaStageClosePhase::Idle,
@@ -550,13 +564,6 @@ impl MediaStageSession {
             .as_ref()
             .is_some_and(|t| t.media_kind.supports_audio());
 
-        // Rapid switch or video -> image switch stops previous audio track immediately!
-        if was_audio_capable {
-            cx.run(MediaStageWork::StopAudio {
-                pane_id: self.pane_id.clone(),
-            });
-        }
-
         cx.cancel_slot(&mut self.seek_slot);
         self.media_generation = self.media_generation.saturating_add(1);
         self.boundary_notice = None;
@@ -582,15 +589,36 @@ impl MediaStageSession {
         let work_id = target.work_id.clone();
         self.current_target = Some(target.clone());
 
-        cx.run_latest(
-            &mut self.open_slot,
-            MediaStageWork::OpenMedia {
-                pane_id: self.pane_id.clone(),
+        // Track switch-time `StopAudio` with `media_generation` and serialize the replacement
+        // `OpenMedia` behind its completion so audio stops cleanly and late switch replies can
+        // never collide with close drain.
+        if was_audio_capable {
+            cx.cancel_slot(&mut self.open_slot);
+            self.pending_open = Some(PendingMediaOpen {
                 media_generation: self.media_generation,
-                target: Box::new(target),
+                target,
                 auto_play,
-            },
-        );
+            });
+            cx.run_latest(
+                &mut self.audio_stop_slot,
+                MediaStageWork::StopAudio {
+                    pane_id: self.pane_id.clone(),
+                    media_generation: Some(self.media_generation),
+                },
+            );
+        } else {
+            cx.cancel_slot(&mut self.audio_stop_slot);
+            self.pending_open = None;
+            cx.run_latest(
+                &mut self.open_slot,
+                MediaStageWork::OpenMedia {
+                    pane_id: self.pane_id.clone(),
+                    media_generation: self.media_generation,
+                    target: Box::new(target),
+                    auto_play,
+                },
+            );
+        }
         cx.fact(MediaStageFact::ItemSwitched {
             pane_id: self.pane_id.clone(),
             media_generation: self.media_generation,
@@ -790,9 +818,12 @@ impl Feature for MediaStageSession {
                     });
                 }
                 Input::Receive { id, reply } => {
-                    if self.close_slot == Some(*id) {
-                        self.close_slot = None;
+                    // Accept close-drain replies ONLY when the task ID matches the active `close_slot`.
+                    // Any stale switch-time `AudioStopped` or older task reply is strictly dropped!
+                    if self.close_slot != Some(*id) {
+                        return;
                     }
+                    self.close_slot = None;
                     match (&self.close_phase, reply) {
                         (MediaStageClosePhase::DrainingReads, MediaStageReply::ReadsDrained { error }) => {
                             if let Some(err) = error {
@@ -803,6 +834,7 @@ impl Feature for MediaStageSession {
                                 &mut self.close_slot,
                                 MediaStageWork::StopAudio {
                                     pane_id: self.pane_id.clone(),
+                                    media_generation: None,
                                 },
                             );
                         }
@@ -1018,6 +1050,8 @@ impl Feature for MediaStageSession {
                     let Some(target) = self.current_target.clone() else {
                         return;
                     };
+                    cx.cancel_slot(&mut self.audio_stop_slot);
+                    self.pending_open = None;
                     self.media_generation = self.media_generation.saturating_add(1);
                     let auto_play = self.playback_intent == PlaybackIntent::Playing
                         && target.media_kind.supports_audio();
@@ -1088,7 +1122,9 @@ impl Feature for MediaStageSession {
                 }
                 MediaStageIntent::Close => {
                     cx.cancel_slot(&mut self.open_slot);
+                    cx.cancel_slot(&mut self.audio_stop_slot);
                     cx.cancel_slot(&mut self.seek_slot);
+                    self.pending_open = None;
                     self.playback_state = PlaybackState::Paused;
                     self.close_phase = MediaStageClosePhase::DrainingReads;
                     cx.run_latest(
@@ -1171,8 +1207,26 @@ impl Feature for MediaStageSession {
                             error: error.clone(),
                         };
                     }
+                    MediaStageReply::AudioStopped { .. } => {
+                        if self.audio_stop_slot != Some(*id) {
+                            return;
+                        }
+                        self.audio_stop_slot = None;
+                        if let Some(pending) = self.pending_open.take()
+                            && pending.media_generation == self.media_generation
+                        {
+                            cx.run_latest(
+                                &mut self.open_slot,
+                                MediaStageWork::OpenMedia {
+                                    pane_id: self.pane_id.clone(),
+                                    media_generation: pending.media_generation,
+                                    target: Box::new(pending.target),
+                                    auto_play: pending.auto_play,
+                                },
+                            );
+                        }
+                    }
                     MediaStageReply::ReadsDrained { .. }
-                    | MediaStageReply::AudioStopped { .. }
                     | MediaStageReply::SurfacesReleased { .. }
                     | MediaStageReply::BackendClosed { .. }
                     | MediaStageReply::RustReaderClosed { .. } => {}
@@ -1222,6 +1276,7 @@ mod test_store_tests {
                 |st| &mut st.close_slot,
                 MediaStageWork::StopAudio {
                     pane_id: "media-ts".into(),
+                    media_generation: None,
                 },
             );
             *e.view = e.state.view();

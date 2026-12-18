@@ -20,11 +20,13 @@ pub mod view_editor;
 pub mod view_session;
 pub mod workspace;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub use action_center::JsonFileCommandStore;
 pub use action_center::{
     ActionCategory, ActionCenter, ActionCenterSnapshot, ActionFact, ActionIntent, ActionMetric,
-    ActionRecord, ActionReply, ActionWork, CommandReceipt, CommandStatus, FrozenActionTarget,
-    PersistedPendingCommand, ReconcileOutcome, UndoToken, WorkRatingInput, is_work_rated,
-    matches_min_stars,
+    ActionRecord, ActionReply, ActionWork, CommandPersistenceStore, CommandReceipt, CommandStatus,
+    FrozenActionTarget, InMemoryCommandStore, PersistedPendingCommand, ReconcileOutcome, UndoToken,
+    WorkRatingInput, is_work_rated, matches_min_stars,
 };
 pub use connection::{
     Capabilities, ConnectionFact, ConnectionIntent, ConnectionMetric, ConnectionPhase,
@@ -39,9 +41,10 @@ pub use inspector::{
 };
 pub use management_ops::{
     ActivityFact, ActivityIntent, ActivityMetric, ActivityReply, ActivitySession, ActivitySnapshot,
-    ActivityWork, BatchResultEntry, BatchResultOutcome, BatchViewStatus, EffectiveRouteDisplay,
-    EffectiveRouteSource, JobObservationKey, JobProgressView, JobRowState, JobTargetRowState,
-    OBSERVATION_STALE_AFTER_MS, ObservationWatermark, ObservedJobState, PaidSyncApplyReceiptState,
+    ActivityWork, BatchResultEntry, BatchResultOutcome, BatchResultsSummary, BatchViewStatus,
+    EffectiveRouteDisplay, EffectiveRouteSource, JobObservationKey, JobProgressView, JobRowState,
+    JobTargetRowState, MAX_WATCH_RECONNECT_ATTEMPTS, OBSERVATION_STALE_AFTER_MS,
+    ObservationLifecycleStatus, ObservationWatermark, ObservedJobState, PaidSyncApplyReceiptState,
     PaidSyncItemStatus, PaidSyncPreviewItemState, PaidSyncPreviewState,
     PaidSyncReconcileItemState, PaidSyncReconcileOutcome, ProviderAccountOption,
     ProviderGroupState, ResultsCoverage, RouteCatalogSnapshot, RouteChoiceValue, RouteNodeDisplay,
@@ -61,10 +64,10 @@ pub use media_stage::{
 pub use thumbnails::{
     CacheEntry, DEFAULT_CACHE_LOW_WATERMARK_BYTES, DEFAULT_MAX_ACTIVE_PLAYERS,
     DEFAULT_MAX_CACHE_BYTES, DEFAULT_MAX_CONCURRENT_DECODES, DEFAULT_MAX_DECODED_PIXEL_BYTES,
-    DEFAULT_VISIBLE_OUTPUT_LEASES, OutputLease, ResourceBudget, ThumbnailDerivationKind,
-    ThumbnailFact, ThumbnailIntent, ThumbnailKey, ThumbnailMetric, ThumbnailPixelTier,
-    ThumbnailPriority, ThumbnailReply, ThumbnailRequest, ThumbnailWindowSession,
-    ThumbnailWindowSnapshot, ThumbnailWork,
+    DEFAULT_VISIBLE_OUTPUT_LEASES, MAX_RETRYABLE_DECODE_ATTEMPTS, OutputLease, ResourceBudget,
+    ThumbnailDerivationKind, ThumbnailFact, ThumbnailIntent, ThumbnailKey, ThumbnailMetric,
+    ThumbnailPixelTier, ThumbnailPriority, ThumbnailReply, ThumbnailRequest,
+    ThumbnailWindowSession, ThumbnailWindowSnapshot, ThumbnailWork,
 };
 pub use view_editor::{
     ConflictResolution, EditorPermissions, OrderTargetDescription, SourceChangeImpact,
@@ -74,12 +77,12 @@ pub use view_editor::{
 };
 pub use view_session::{
     AvailableAction, Badge, BadgeTone, ColumnNavigator, ColumnNavigatorSnapshot,
-    ColumnSelectOutcome, ColumnState, FieldDisplayValue, ListColumnPreferences, ListColumnSpec,
-    ListColumnsLayoutSnapshot, MAX_RESIDENT_PAGES, MediaRef, OpenedColumnRequest,
-    PageRequestDirection, RefreshNotice, ResidentPage, RowBinding, RowFieldValue,
-    SearchReadinessPhase, SearchRestoreContext, SearchUiState, SectionSnapshot, VIEW_PAGE_SIZE,
-    ViewCapabilities, ViewFact, ViewIntent, ViewMetric, ViewPhase, ViewReply, ViewRow,
-    ViewSession, ViewSnapshot, ViewWork,
+    ColumnSelectOutcome, ColumnState, DirectoryMountContext, FieldDisplayValue,
+    ListColumnPreferences, ListColumnSpec, ListColumnsLayoutSnapshot, MAX_RESIDENT_PAGES,
+    MAX_SEARCH_CHECKPOINTS, MediaRef, OpenedColumnRequest, PageRequestDirection, RefreshNotice,
+    ResidentPage, RowBinding, RowFieldValue, SearchReadinessPhase, SearchRestoreContext,
+    SearchUiState, SectionSnapshot, VIEW_PAGE_SIZE, ViewCapabilities, ViewFact, ViewIntent,
+    ViewMetric, ViewPhase, ViewReply, ViewRow, ViewSession, ViewSnapshot, ViewWork,
 };
 pub use workspace::{
     ComputedDivider, ComputedLayout, ComputedPaneLayout, DEFAULT_EQUAL_RATIO,

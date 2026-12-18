@@ -375,9 +375,24 @@ pub enum ViewEditorMetric {
     Cancelled,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct InFlightPreview {
+    task_id: TaskId,
+    proposed_mount_digest: Option<String>,
+    base_version: Option<ItemVersion>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct MountPreviewProof {
+    proposed_digest: Option<String>,
+    base_version: Option<ItemVersion>,
+    requires_confirmation: bool,
+}
+
 /// Portable `rust-state` feature owning isolated view draft editing and save lifecycle.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ViewEditorSession {
+    is_new: bool,
     original_item_id: Option<String>,
     original_spec: ViewSpec,
     original_enabled: bool,
@@ -389,8 +404,10 @@ pub struct ViewEditorSession {
     source_change_impact: SourceChangeImpact,
     invalidated_order_indices: Vec<usize>,
     mount_plan_changed: bool,
-    mount_changes_confirmed: bool,
     preview: Option<ViewPreviewResult>,
+    in_flight_preview: Option<InFlightPreview>,
+    last_successful_preview: Option<MountPreviewProof>,
+    confirmed_mount: Option<(Option<String>, Option<ItemVersion>)>,
     last_rerandomized_scope: Option<Vec<String>>,
     preview_slot: Option<TaskId>,
     save_slot: Option<TaskId>,
@@ -404,6 +421,7 @@ impl ViewEditorSession {
         permissions: EditorPermissions,
     ) -> Self {
         let mut session = Self {
+            is_new: false,
             original_item_id: Some(record.item_id.clone()),
             original_spec: record.spec.clone(),
             original_enabled: record.enabled,
@@ -415,8 +433,10 @@ impl ViewEditorSession {
             source_change_impact: SourceChangeImpact::default(),
             invalidated_order_indices: Vec::new(),
             mount_plan_changed: false,
-            mount_changes_confirmed: false,
             preview: None,
+            in_flight_preview: None,
+            last_successful_preview: None,
+            confirmed_mount: None,
             last_rerandomized_scope: None,
             preview_slot: None,
             save_slot: None,
@@ -426,8 +446,13 @@ impl ViewEditorSession {
     }
 
     /// Open an isolated editor draft for a brand-new `ViewSpec`.
+    ///
+    /// Brand-new definitions have NO persisted baseline mount so any draft declaring
+    /// a mount (and especially `mount.publish = true`) always triggers mount-change
+    /// detection, preview confirmation, and `can_publish_mounts` enforcement.
     pub fn for_new_spec(spec: ViewSpec, permissions: EditorPermissions) -> Self {
         let mut session = Self {
+            is_new: true,
             original_item_id: None,
             original_spec: spec.clone(),
             original_enabled: true,
@@ -439,8 +464,10 @@ impl ViewEditorSession {
             source_change_impact: SourceChangeImpact::default(),
             invalidated_order_indices: Vec::new(),
             mount_plan_changed: false,
-            mount_changes_confirmed: false,
             preview: None,
+            in_flight_preview: None,
+            last_successful_preview: None,
+            confirmed_mount: None,
             last_rerandomized_scope: None,
             preview_slot: None,
             save_slot: None,
@@ -581,30 +608,144 @@ impl ViewEditorSession {
             }
         }
 
-        let orig_digest = self.original_spec.mount_plan_digest().ok().flatten();
-        let draft_digest = self.draft.mount_plan_digest().ok().flatten();
-        let mount_changed = orig_digest != draft_digest;
-        if mount_changed != self.mount_plan_changed {
-            self.mount_changes_confirmed = false;
-        }
-        self.mount_plan_changed = mount_changed;
+        let orig_digest = self.baseline_mount_digest();
+        let draft_digest = self.draft.mount_plan_digest();
+        self.mount_plan_changed = match (orig_digest, draft_digest) {
+            (Ok(a), Ok(b)) => a != b,
+            _ => true,
+        };
 
-        if self.mount_plan_changed
-            && self.draft.mount.as_ref().is_some_and(|m| m.publish)
-            && !self.permissions.can_publish_mounts
-        {
+        if !self.has_valid_mount_confirmation() {
+            self.confirmed_mount = None;
+        }
+
+        // Enforce `can_publish_mounts` whenever publishing or modifying a published mount,
+        // independently of digest equality (covers brand-new published specs, unpublishing,
+        // and conflict-rebase retries).
+        let orig_published = self.baseline_mount().is_some_and(|m| m.publish);
+        let draft_published = self.draft.mount.as_ref().is_some_and(|m| m.publish);
+        if (draft_published || orig_published) && !self.permissions.can_publish_mounts {
             self.validation_errors
-                .push("permission denied: cannot publish directory mount changes".into());
+                .push("permission denied: cannot publish or modify published directory mounts".into());
         }
     }
 
+    fn baseline_mount(&self) -> Option<&ViewMountSpec> {
+        if self.is_new {
+            None
+        } else {
+            self.original_spec.mount.as_ref()
+        }
+    }
+
+    fn baseline_mount_digest(&self) -> Result<Option<String>, weft_core::ConnectError> {
+        if self.is_new {
+            Ok(None)
+        } else {
+            self.original_spec.mount_plan_digest()
+        }
+    }
+
+    fn has_matching_successful_preview(&self) -> bool {
+        let Ok(draft_digest) = self.draft.mount_plan_digest() else {
+            return false;
+        };
+        self.preview.as_ref().is_some_and(|p| p.mount_diff.is_some())
+            && self.last_successful_preview.as_ref().is_some_and(|proof| {
+                proof.proposed_digest == draft_digest && proof.base_version == self.expected_version
+            })
+    }
+
+    fn has_valid_mount_confirmation(&self) -> bool {
+        let Ok(draft_digest) = self.draft.mount_plan_digest() else {
+            return false;
+        };
+        self.has_matching_successful_preview()
+            && self
+                .confirmed_mount
+                .as_ref()
+                .is_some_and(|(confirmed_digest, confirmed_base)| {
+                    *confirmed_digest == draft_digest && *confirmed_base == self.expected_version
+                })
+    }
+
     fn mount_confirmation_required(&self) -> bool {
-        let preview_requires = self
-            .preview
-            .as_ref()
-            .and_then(|p| p.mount_diff.as_ref())
-            .is_some_and(|d| d.requires_confirmation);
-        (self.mount_plan_changed || preview_requires) && !self.mount_changes_confirmed
+        let preview_requires = self.last_successful_preview.as_ref().is_some_and(|proof| {
+            proof.requires_confirmation
+                && proof.base_version == self.expected_version
+                && self.draft.mount_plan_digest().ok() == Some(proof.proposed_digest.clone())
+        });
+        let orig_published = self.baseline_mount().is_some_and(|m| m.publish);
+        let draft_published = self.draft.mount.as_ref().is_some_and(|m| m.publish);
+        let needs_confirmation =
+            self.mount_plan_changed || preview_requires || (orig_published != draft_published);
+        needs_confirmation && !self.has_valid_mount_confirmation()
+    }
+
+    fn dispatch_isolated_preview(&mut self, cx: &mut Context<ViewEditorWork, ViewEditorFact>) {
+        let proposed_mount_digest = self.draft.mount_plan_digest().ok().flatten();
+        let base_version = self.expected_version.clone();
+        self.phase = ViewEditorPhase::Previewing;
+        let task_id = cx.run_latest(
+            &mut self.preview_slot,
+            ViewEditorWork::RunIsolatedPreview {
+                original_item_id: self.original_item_id.clone(),
+                draft: Box::new(self.draft.clone()),
+            },
+        );
+        self.in_flight_preview = Some(InFlightPreview {
+            task_id,
+            proposed_mount_digest,
+            base_version,
+        });
+    }
+
+    fn validate_and_dispatch_save(
+        &mut self,
+        command_id: String,
+        cx: &mut Context<ViewEditorWork, ViewEditorFact>,
+    ) -> bool {
+        self.recompute_validation();
+        if !self.permissions.can_write_views {
+            cx.fact(ViewEditorFact::ValidationBlocked {
+                errors: vec!["permission denied: read-only user must use SaveAs".into()],
+            });
+            return false;
+        }
+        if self.original_item_id.is_some() && self.expected_version.is_none() {
+            cx.fact(ViewEditorFact::ValidationBlocked {
+                errors: vec![
+                    "existing view save requires expected_version for optimistic concurrency"
+                        .into(),
+                ],
+            });
+            return false;
+        }
+        if !self.validation_errors.is_empty() {
+            cx.fact(ViewEditorFact::ValidationBlocked {
+                errors: self.validation_errors.clone(),
+            });
+            return false;
+        }
+        if self.mount_confirmation_required() {
+            cx.fact(ViewEditorFact::MountConfirmationRequired {
+                current_digest: self.baseline_mount_digest().ok().flatten(),
+                proposed_digest: self.draft.mount_plan_digest().ok().flatten(),
+            });
+            return false;
+        }
+        self.phase = ViewEditorPhase::Saving;
+        cx.run_latest(
+            &mut self.save_slot,
+            ViewEditorWork::SaveView {
+                command_id,
+                item_id: self.original_item_id.clone(),
+                expected_version: self.expected_version.clone(),
+                spec: Box::new(self.draft.clone()),
+                enabled: self.original_enabled,
+            },
+        );
+        true
     }
 
     fn build_save_as_spec(&self, new_name: String) -> ViewSpec {
@@ -734,7 +875,7 @@ impl Feature for ViewEditorSession {
             original_item_id: self.original_item_id.clone(),
             phase: self.phase.clone(),
             draft: self.draft.clone(),
-            dirty: self.draft != self.original_spec,
+            dirty: self.is_new || self.draft != self.original_spec,
             permissions: self.permissions.clone(),
             validation_errors: self.validation_errors.clone(),
             source_change_impact: self.source_change_impact.clone(),
@@ -742,7 +883,7 @@ impl Feature for ViewEditorSession {
             order_targets: describe_order_targets(&self.draft.query.groups, &self.draft.query.orders),
             mount_plan_changed: self.mount_plan_changed,
             mount_confirmation_required: self.mount_confirmation_required(),
-            mount_changes_confirmed: self.mount_changes_confirmed,
+            mount_changes_confirmed: self.has_valid_mount_confirmation(),
             preview: self.preview.clone(),
             last_rerandomized_scope: self.last_rerandomized_scope.clone(),
         }
@@ -934,14 +1075,7 @@ impl Feature for ViewEditorSession {
                         self.last_rerandomized_scope = Some(scope);
                         self.recompute_validation();
                         if self.validation_errors.is_empty() {
-                            self.phase = ViewEditorPhase::Previewing;
-                            cx.run_latest(
-                                &mut self.preview_slot,
-                                ViewEditorWork::RunIsolatedPreview {
-                                    original_item_id: self.original_item_id.clone(),
-                                    draft: Box::new(self.draft.clone()),
-                                },
-                            );
+                            self.dispatch_isolated_preview(cx);
                         }
                     }
                 }
@@ -975,7 +1109,8 @@ impl Feature for ViewEditorSession {
                 }
                 ViewEditorIntent::SetMount { mount } => {
                     self.draft.mount = mount.as_deref().cloned();
-                    self.mount_changes_confirmed = false;
+                    self.confirmed_mount = None;
+                    self.last_successful_preview = None;
                     self.recompute_validation();
                 }
                 ViewEditorIntent::RequestPreview => {
@@ -986,50 +1121,28 @@ impl Feature for ViewEditorSession {
                         });
                         return;
                     }
-                    self.phase = ViewEditorPhase::Previewing;
-                    cx.run_latest(
-                        &mut self.preview_slot,
-                        ViewEditorWork::RunIsolatedPreview {
-                            original_item_id: self.original_item_id.clone(),
-                            draft: Box::new(self.draft.clone()),
-                        },
-                    );
+                    self.dispatch_isolated_preview(cx);
                 }
                 ViewEditorIntent::ConfirmMountChanges => {
-                    self.mount_changes_confirmed = true;
+                    self.recompute_validation();
+                    if !self.has_matching_successful_preview() {
+                        self.confirmed_mount = None;
+                        cx.fact(ViewEditorFact::ValidationBlocked {
+                            errors: vec![
+                                "mount confirmation requires a matching successful preview for the current draft and base version"
+                                    .into(),
+                            ],
+                        });
+                        return;
+                    }
+                    if let Ok(draft_digest) = self.draft.mount_plan_digest() {
+                        self.confirmed_mount = Some((draft_digest, self.expected_version.clone()));
+                    } else {
+                        self.confirmed_mount = None;
+                    }
                 }
                 ViewEditorIntent::Save { command_id } => {
-                    self.recompute_validation();
-                    if !self.permissions.can_write_views {
-                        cx.fact(ViewEditorFact::ValidationBlocked {
-                            errors: vec!["permission denied: read-only user must use SaveAs".into()],
-                        });
-                        return;
-                    }
-                    if !self.validation_errors.is_empty() {
-                        cx.fact(ViewEditorFact::ValidationBlocked {
-                            errors: self.validation_errors.clone(),
-                        });
-                        return;
-                    }
-                    if self.mount_confirmation_required() {
-                        cx.fact(ViewEditorFact::MountConfirmationRequired {
-                            current_digest: self.original_spec.mount_plan_digest().ok().flatten(),
-                            proposed_digest: self.draft.mount_plan_digest().ok().flatten(),
-                        });
-                        return;
-                    }
-                    self.phase = ViewEditorPhase::Saving;
-                    cx.run_latest(
-                        &mut self.save_slot,
-                        ViewEditorWork::SaveView {
-                            command_id: command_id.clone(),
-                            item_id: self.original_item_id.clone(),
-                            expected_version: self.expected_version.clone(),
-                            spec: Box::new(self.draft.clone()),
-                            enabled: self.original_enabled,
-                        },
-                    );
+                    let _ = self.validate_and_dispatch_save(command_id.clone(), cx);
                 }
                 ViewEditorIntent::ResolveConflictRebaseRetry {
                     command_id,
@@ -1038,27 +1151,20 @@ impl Feature for ViewEditorSession {
                     let ViewEditorPhase::Conflict { resolution } = &self.phase else {
                         return;
                     };
+                    let remote_record = (*resolution.current_remote).clone();
                     let next_expected = resolution.remote_version.clone();
+                    self.is_new = false;
+                    self.original_spec = remote_record.spec;
+                    self.original_enabled = remote_record.enabled;
                     self.draft = (**resolved_spec).clone();
-                    self.expected_version = Some(next_expected.clone());
-                    self.recompute_validation();
-                    if !self.validation_errors.is_empty() {
-                        cx.fact(ViewEditorFact::ValidationBlocked {
-                            errors: self.validation_errors.clone(),
-                        });
-                        return;
-                    }
-                    self.phase = ViewEditorPhase::Saving;
-                    cx.run_latest(
-                        &mut self.save_slot,
-                        ViewEditorWork::SaveView {
-                            command_id: command_id.clone(),
-                            item_id: self.original_item_id.clone(),
-                            expected_version: Some(next_expected),
-                            spec: Box::new(self.draft.clone()),
-                            enabled: self.original_enabled,
-                        },
-                    );
+                    self.expected_version = Some(next_expected);
+                    cx.cancel_slot(&mut self.preview_slot);
+                    self.in_flight_preview = None;
+                    self.preview = None;
+                    self.last_successful_preview = None;
+                    self.confirmed_mount = None;
+                    self.phase = ViewEditorPhase::Editing;
+                    let _ = self.validate_and_dispatch_save(command_id.clone(), cx);
                 }
                 ViewEditorIntent::SaveAs { new_name } => {
                     let copy_spec = self.build_save_as_spec(new_name.clone());
@@ -1083,32 +1189,62 @@ impl Feature for ViewEditorSession {
                     cx.cancel_slot(&mut self.save_slot);
                     self.draft = self.original_spec.clone();
                     self.preview = None;
+                    self.in_flight_preview = None;
+                    self.last_successful_preview = None;
+                    self.confirmed_mount = None;
                     self.phase = ViewEditorPhase::Cancelled;
                     cx.fact(ViewEditorFact::Cancelled);
                 }
             },
             Input::Receive { id, reply } => match reply {
                 ViewEditorReply::PreviewReady { preview } => {
-                    if self.preview_slot == Some(*id) {
-                        self.preview_slot = None;
+                    if self.preview_slot != Some(*id) {
+                        return;
                     }
+                    self.preview_slot = None;
+                    let in_flight = self
+                        .in_flight_preview
+                        .take()
+                        .filter(|p| p.task_id == *id);
+                    let (fallback_digest, base_version) = match in_flight {
+                        Some(p) => (p.proposed_mount_digest, p.base_version),
+                        None => (
+                            self.draft.mount_plan_digest().ok().flatten(),
+                            self.expected_version.clone(),
+                        ),
+                    };
+                    let proposed_digest = preview
+                        .mount_diff
+                        .as_ref()
+                        .map(|d| d.proposed_digest.clone())
+                        .unwrap_or(fallback_digest);
                     let requires_confirm = preview
                         .mount_diff
                         .as_ref()
                         .is_some_and(|d| d.requires_confirmation);
                     if requires_confirm {
-                        self.mount_plan_changed = true;
-                        self.mount_changes_confirmed = false;
+                        self.confirmed_mount = None;
                     }
+                    self.last_successful_preview = Some(MountPreviewProof {
+                        proposed_digest,
+                        base_version,
+                        requires_confirmation: requires_confirm,
+                    });
                     self.preview = Some((**preview).clone());
+                    self.recompute_validation();
                     if matches!(self.phase, ViewEditorPhase::Previewing) {
                         self.phase = ViewEditorPhase::Editing;
                     }
                 }
                 ViewEditorReply::PreviewFailed { error } => {
-                    if self.preview_slot == Some(*id) {
-                        self.preview_slot = None;
+                    if self.preview_slot != Some(*id) {
+                        return;
                     }
+                    self.preview_slot = None;
+                    self.in_flight_preview = None;
+                    self.preview = None;
+                    self.last_successful_preview = None;
+                    self.confirmed_mount = None;
                     self.phase = ViewEditorPhase::Error {
                         error: error.clone(),
                     };
@@ -1117,15 +1253,18 @@ impl Feature for ViewEditorSession {
                     record,
                     new_version,
                 } => {
-                    if self.save_slot == Some(*id) {
-                        self.save_slot = None;
+                    if self.save_slot != Some(*id) {
+                        return;
                     }
+                    self.save_slot = None;
+                    self.is_new = false;
                     self.original_item_id = Some(record.item_id.clone());
                     self.original_spec = record.spec.clone();
                     self.draft = record.spec.clone();
                     self.expected_version = Some(new_version.clone());
                     self.mount_plan_changed = false;
-                    self.mount_changes_confirmed = false;
+                    self.confirmed_mount = None;
+                    self.last_successful_preview = None;
                     self.phase = ViewEditorPhase::Saved;
                     cx.fact(ViewEditorFact::SavedInPlace {
                         item_id: record.item_id.clone(),
@@ -1137,9 +1276,12 @@ impl Feature for ViewEditorSession {
                     current_remote,
                     remote_version,
                 } => {
-                    if self.save_slot == Some(*id) {
-                        self.save_slot = None;
+                    if self.save_slot != Some(*id) {
+                        return;
                     }
+                    self.save_slot = None;
+                    self.confirmed_mount = None;
+                    self.last_successful_preview = None;
                     self.phase = ViewEditorPhase::Conflict {
                         resolution: Box::new(ConflictResolution {
                             current_remote: current_remote.clone(),
@@ -1149,9 +1291,10 @@ impl Feature for ViewEditorSession {
                     };
                 }
                 ViewEditorReply::SaveFailed { error } => {
-                    if self.save_slot == Some(*id) {
-                        self.save_slot = None;
+                    if self.save_slot != Some(*id) {
+                        return;
                     }
+                    self.save_slot = None;
                     self.phase = ViewEditorPhase::Error {
                         error: error.clone(),
                     };
@@ -1160,9 +1303,10 @@ impl Feature for ViewEditorSession {
                     record,
                     new_version: _,
                 } => {
-                    if self.save_slot == Some(*id) {
-                        self.save_slot = None;
+                    if self.save_slot != Some(*id) {
+                        return;
                     }
+                    self.save_slot = None;
                     self.phase = ViewEditorPhase::Saved;
                     cx.fact(ViewEditorFact::SavedAsNewView {
                         item_id: record.item_id.clone(),

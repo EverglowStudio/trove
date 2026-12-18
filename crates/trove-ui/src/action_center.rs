@@ -5,8 +5,136 @@
 use crate::error::{UiError, UiErrorCode};
 use rust_state::{Context, Feature, Input, TaskId};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, VecDeque};
+use std::{
+    collections::{BTreeMap, VecDeque},
+    sync::Mutex,
+};
 use trove_core::library::{ItemVersion, catalog::projection::RatingPatch};
+
+/// Injectable persistence backend for unresolved UI commands surviving restart (P1-14).
+///
+/// Portable across native and `wasm32-unknown-unknown` targets.
+pub trait CommandPersistenceStore: Send + Sync + 'static {
+    /// Load all unresolved commands saved before a prior exit or crash.
+    fn load_unresolved(&self) -> Result<Vec<PersistedPendingCommand>, UiError>;
+
+    /// Atomically replace the persisted set of unresolved commands.
+    fn save_unresolved(&self, commands: &[PersistedPendingCommand]) -> Result<(), UiError>;
+}
+
+/// Portable in-memory `CommandPersistenceStore` used as default and in tests / `wasm32`.
+#[derive(Debug, Default)]
+pub struct InMemoryCommandStore {
+    commands: Mutex<Vec<PersistedPendingCommand>>,
+}
+
+impl InMemoryCommandStore {
+    pub fn new(initial: Vec<PersistedPendingCommand>) -> Self {
+        Self {
+            commands: Mutex::new(initial),
+        }
+    }
+
+    pub fn snapshot(&self) -> Vec<PersistedPendingCommand> {
+        self.commands
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+}
+
+impl CommandPersistenceStore for InMemoryCommandStore {
+    fn load_unresolved(&self) -> Result<Vec<PersistedPendingCommand>, UiError> {
+        Ok(self.snapshot())
+    }
+
+    fn save_unresolved(&self, commands: &[PersistedPendingCommand]) -> Result<(), UiError> {
+        let mut guard = self.commands.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = commands.to_vec();
+        Ok(())
+    }
+}
+
+/// Native file-backed JSON `CommandPersistenceStore` using atomic temp-file replacement.
+#[cfg(not(target_arch = "wasm32"))]
+#[derive(Clone, Debug)]
+pub struct JsonFileCommandStore {
+    path: std::path::PathBuf,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl JsonFileCommandStore {
+    pub fn new(path: impl Into<std::path::PathBuf>) -> Self {
+        Self { path: path.into() }
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl CommandPersistenceStore for JsonFileCommandStore {
+    fn load_unresolved(&self) -> Result<Vec<PersistedPendingCommand>, UiError> {
+        if !self.path.exists() {
+            return Ok(Vec::new());
+        }
+        let bytes = std::fs::read(&self.path).map_err(|err| {
+            UiError::new(
+                UiErrorCode::Internal,
+                format!("failed to read persisted commands: {err}"),
+            )
+        })?;
+        if bytes.is_empty() {
+            return Ok(Vec::new());
+        }
+        serde_json::from_slice(&bytes).map_err(|err| {
+            UiError::invalid_argument(format!("invalid persisted commands JSON: {err}"))
+        })
+    }
+
+    fn save_unresolved(&self, commands: &[PersistedPendingCommand]) -> Result<(), UiError> {
+        if let Some(parent) = self.path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).map_err(|err| {
+                UiError::new(
+                    UiErrorCode::Internal,
+                    format!("failed to create command store directory: {err}"),
+                )
+            })?;
+        }
+        let payload = serde_json::to_vec_pretty(commands).map_err(|err| {
+            UiError::new(
+                UiErrorCode::Internal,
+                format!("failed to serialize unresolved commands: {err}"),
+            )
+        })?;
+        let file_name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("unresolved_commands.json");
+        let tmp_path = self.path.with_file_name(format!(
+            ".{file_name}.{}.tmp",
+            uuid::Uuid::now_v7()
+        ));
+        std::fs::write(&tmp_path, payload).map_err(|err| {
+            UiError::new(
+                UiErrorCode::Internal,
+                format!("failed to write temporary command store file: {err}"),
+            )
+        })?;
+        std::fs::rename(&tmp_path, &self.path).map_err(|err| {
+            let _ = std::fs::remove_file(&tmp_path);
+            UiError::new(
+                UiErrorCode::Internal,
+                format!("failed to atomically replace persisted commands file: {err}"),
+            )
+        })?;
+        Ok(())
+    }
+}
 
 /// Execution category matching §03 & §06.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -241,6 +369,7 @@ pub enum ActionWork {
         category: ActionCategory,
         action_key: String,
         target_entity_id: String,
+        frozen: FrozenActionTarget,
     },
     PersistUnresolved {
         commands: Vec<PersistedPendingCommand>,
@@ -269,6 +398,9 @@ pub enum ActionReply {
         outcome: ReconcileOutcome,
     },
     UnresolvedPersisted,
+    PersistFailed {
+        error: UiError,
+    },
 }
 
 /// Result of reconciling an uncertain command by its original `command_id`.
@@ -276,7 +408,9 @@ pub enum ActionReply {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ReconcileOutcome {
     ConfirmedSucceeded { receipt: Box<CommandReceipt> },
+    ConfirmedNotApplied,
     ConfirmedFailed { error: UiError },
+    Conflict { error: UiError },
     NotFoundOnServer,
     StillPending,
 }
@@ -335,7 +469,10 @@ pub struct ActionCenter {
     entity_queues: BTreeMap<String, VecDeque<String>>,
     active_tasks: BTreeMap<String, TaskId>,
     reconcile_tasks: BTreeMap<String, TaskId>,
+    persist_slot: Option<TaskId>,
+    pending_close_unresolved: Option<Vec<PersistedPendingCommand>>,
     latest_undo: Option<UndoToken>,
+    closing: bool,
     closed: bool,
 }
 
@@ -345,14 +482,19 @@ impl ActionCenter {
     }
 
     /// Restore unresolved commands persisted before a previous exit or crash.
+    ///
+    /// Restored commands hold their per-entity serialization slot until reconciled so
+    /// subsequent clicks on the same entity cannot race ahead of an uncertain mutation.
     pub fn from_persisted(unresolved: Vec<PersistedPendingCommand>) -> Self {
         let mut center = Self::new();
         for item in unresolved {
+            let cmd_id = item.command_id.clone();
+            let entity_id = item.target_entity_id.clone();
             let record = ActionRecord {
-                command_id: item.command_id.clone(),
+                command_id: cmd_id.clone(),
                 category: item.category,
                 action_key: item.action_key,
-                target_entity_id: item.target_entity_id,
+                target_entity_id: entity_id.clone(),
                 frozen: item.frozen,
                 idempotent_reconcilable: item.idempotent_reconcilable,
                 status: CommandStatus::UnknownAwaitingReconcile {
@@ -361,22 +503,35 @@ impl ActionCenter {
                 created_at_ms: item.created_at_ms,
                 updated_at_ms: item.created_at_ms,
             };
-            center.commands.insert(item.command_id, record);
+            center.commands.insert(cmd_id.clone(), record);
+            match center.active_by_entity.entry(entity_id) {
+                std::collections::btree_map::Entry::Vacant(vacant) => {
+                    vacant.insert(cmd_id);
+                }
+                std::collections::btree_map::Entry::Occupied(occupied) => {
+                    center
+                        .entity_queues
+                        .entry(occupied.key().clone())
+                        .or_default()
+                        .push_back(cmd_id);
+                }
+            }
         }
         center
     }
 
-    /// Export unresolved (`Pending`, `Queued`, or `UnknownAwaitingReconcile`) commands
-    /// for durable restart recovery (§06).
+    /// Export unresolved (`Pending` or `UnknownAwaitingReconcile`) commands that may have been
+    /// transmitted to the server for durable restart recovery (§06).
+    ///
+    /// Locally `Queued` commands have never been transmitted and are excluded so restart
+    /// reconciliation never treats an unsent click as an uncertain server mutation.
     pub fn unresolved_commands(&self) -> Vec<PersistedPendingCommand> {
         self.commands
             .values()
             .filter(|rec| {
                 matches!(
                     rec.status,
-                    CommandStatus::Pending
-                        | CommandStatus::Queued
-                        | CommandStatus::UnknownAwaitingReconcile { .. }
+                    CommandStatus::Pending | CommandStatus::UnknownAwaitingReconcile { .. }
                 )
             })
             .map(|rec| PersistedPendingCommand {
@@ -501,12 +656,17 @@ impl ActionCenter {
         if self.active_by_entity.get(entity_id).map(String::as_str) == Some(settled_command_id) {
             self.active_by_entity.remove(entity_id);
         }
-        if !self.active_by_entity.contains_key(entity_id)
-            && let Some(next_id) = self
+        if let Some(queue) = self.entity_queues.get_mut(entity_id) {
+            queue.retain(|id| id != settled_command_id);
+        }
+        while !self.active_by_entity.contains_key(entity_id) {
+            let Some(next_id) = self
                 .entity_queues
                 .get_mut(entity_id)
                 .and_then(VecDeque::pop_front)
-        {
+            else {
+                break;
+            };
             if self
                 .entity_queues
                 .get(entity_id)
@@ -514,7 +674,22 @@ impl ActionCenter {
             {
                 self.entity_queues.remove(entity_id);
             }
-            self.start_command(&next_id, cx);
+            let is_queued = self
+                .commands
+                .get(&next_id)
+                .is_some_and(|rec| matches!(rec.status, CommandStatus::Queued));
+            if is_queued {
+                self.start_command(&next_id, cx);
+                break;
+            }
+            // If a restored command was waiting behind another restored command on the same entity,
+            // promote it to hold the entity slot without re-dispatching an uncertain write.
+            if self.commands.get(&next_id).is_some_and(|rec| {
+                matches!(rec.status, CommandStatus::UnknownAwaitingReconcile { .. })
+            }) {
+                self.active_by_entity.insert(entity_id.to_owned(), next_id);
+                break;
+            }
         }
     }
 
@@ -684,6 +859,23 @@ impl Feature for ActionCenter {
         if self.closed {
             return;
         }
+        if self.closing {
+            if let Input::Receive {
+                id,
+                reply: ActionReply::UnresolvedPersisted | ActionReply::PersistFailed { .. },
+            } = input
+                && self.persist_slot == Some(*id)
+            {
+                self.persist_slot = None;
+                self.closing = false;
+                self.closed = true;
+                let unresolved_commands = self.pending_close_unresolved.take().unwrap_or_default();
+                cx.fact(ActionFact::Closed {
+                    unresolved_commands,
+                });
+            }
+            return;
+        }
         match input {
             Input::Send(intent) => match intent {
                 ActionIntent::Dispatch {
@@ -813,27 +1005,28 @@ impl Feature for ActionCenter {
                     }
                 }
                 ActionIntent::ReconcilePending => {
-                    let to_reconcile: Vec<(String, ActionCategory, String, String)> = self
-                        .commands
-                        .values()
-                        .filter(|rec| {
-                            rec.idempotent_reconcilable
-                                && matches!(
-                                    rec.status,
-                                    CommandStatus::UnknownAwaitingReconcile { .. }
+                    let to_reconcile: Vec<(String, ActionCategory, String, String, FrozenActionTarget)> =
+                        self.commands
+                            .values()
+                            .filter(|rec| {
+                                rec.idempotent_reconcilable
+                                    && matches!(
+                                        rec.status,
+                                        CommandStatus::UnknownAwaitingReconcile { .. }
+                                    )
+                            })
+                            .map(|rec| {
+                                (
+                                    rec.command_id.clone(),
+                                    rec.category,
+                                    rec.action_key.clone(),
+                                    rec.target_entity_id.clone(),
+                                    rec.frozen.clone(),
                                 )
-                        })
-                        .map(|rec| {
-                            (
-                                rec.command_id.clone(),
-                                rec.category,
-                                rec.action_key.clone(),
-                                rec.target_entity_id.clone(),
-                            )
-                        })
-                        .collect();
+                            })
+                            .collect();
                     // Never fabricate a retry for non-reconcilable commands!
-                    for (command_id, category, action_key, target_entity_id) in to_reconcile {
+                    for (command_id, category, action_key, target_entity_id, frozen) in to_reconcile {
                         if self.reconcile_tasks.contains_key(&command_id) {
                             continue;
                         }
@@ -842,6 +1035,7 @@ impl Feature for ActionCenter {
                             category,
                             action_key,
                             target_entity_id,
+                            frozen,
                         });
                         self.reconcile_tasks.insert(command_id, task);
                     }
@@ -865,15 +1059,16 @@ impl Feature for ActionCenter {
                     for task_id in std::mem::take(&mut self.reconcile_tasks).into_values() {
                         cx.cancel(task_id);
                     }
-                    if !unresolved.is_empty() {
-                        cx.run(ActionWork::PersistUnresolved {
-                            commands: unresolved.clone(),
-                        });
-                    }
-                    self.closed = true;
-                    cx.fact(ActionFact::Closed {
-                        unresolved_commands: unresolved,
-                    });
+                    // Await durable persistence of the unresolved command set (including empty
+                    // sets to clear stale persisted entries) before marking closed.
+                    self.closing = true;
+                    self.pending_close_unresolved = Some(unresolved.clone());
+                    cx.run_latest(
+                        &mut self.persist_slot,
+                        ActionWork::PersistUnresolved {
+                            commands: unresolved,
+                        },
+                    );
                 }
             },
             Input::Receive { id, reply } => match reply {
@@ -913,18 +1108,27 @@ impl Feature for ActionCenter {
                         ReconcileOutcome::ConfirmedSucceeded { receipt } => {
                             self.finalize_succeeded(command_id, (**receipt).clone(), cx);
                         }
-                        ReconcileOutcome::ConfirmedFailed { error } => {
-                            self.finalize_failed(command_id, error.clone(), cx);
-                        }
-                        ReconcileOutcome::NotFoundOnServer => {
+                        ReconcileOutcome::ConfirmedNotApplied
+                        | ReconcileOutcome::NotFoundOnServer => {
                             self.finalize_failed(
                                 command_id,
                                 UiError::new(
                                     UiErrorCode::NotFound,
-                                    "command was not recorded by server; no automatic resend performed",
+                                    "command was not applied on server; no automatic resend performed",
                                 ),
                                 cx,
                             );
+                        }
+                        ReconcileOutcome::Conflict { error } => {
+                            let conflict_err = if error.code == UiErrorCode::Conflict {
+                                error.clone()
+                            } else {
+                                UiError::conflict(error.message.clone())
+                            };
+                            self.finalize_failed(command_id, conflict_err, cx);
+                        }
+                        ReconcileOutcome::ConfirmedFailed { error } => {
+                            self.finalize_failed(command_id, error.clone(), cx);
                         }
                         ReconcileOutcome::StillPending => {
                             self.mark_unknown(
@@ -935,7 +1139,11 @@ impl Feature for ActionCenter {
                         }
                     }
                 }
-                ActionReply::UnresolvedPersisted => {}
+                ActionReply::UnresolvedPersisted | ActionReply::PersistFailed { .. } => {
+                    if self.persist_slot == Some(*id) {
+                        self.persist_slot = None;
+                    }
+                }
             },
         }
     }

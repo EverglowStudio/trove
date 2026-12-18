@@ -10,10 +10,25 @@ use crate::error::UiError;
 use crate::workspace::JobsBadge;
 use rust_state::{Context, Feature, Input, TaskId};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 /// Maximum delay (ms) after stream disconnect before marking an observation stale and stopping ETA (E07).
 pub const OBSERVATION_STALE_AFTER_MS: u64 = 1_000;
+
+/// Maximum bounded reconnect attempts after a genuine transport disconnect on a `Live` watch stream (P1-13).
+pub const MAX_WATCH_RECONNECT_ATTEMPTS: u32 = 5;
+
+const MAX_RETIRED_OBSERVATION_IDS: usize = 64;
+
+/// Observation stream lifecycle status projected from `JobProgress.observation_status` (P1-13).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ObservationLifecycleStatus {
+    #[default]
+    Live,
+    Completed,
+    InactiveUnobserved,
+}
 
 /// Shared observation key deduplicating `WatchJobProgress` across Subscription rows and Jobs view (§09).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -110,21 +125,149 @@ pub struct ObservationWatermark {
 
 impl ObservationWatermark {
     /// True if `incoming` is strictly older than `self` and MUST be discarded.
+    ///
+    /// Matches `trove-management`'s `ProgressMeter` ordering: monotonic `generation` is primary,
+    /// followed by `attempt` within a generation, then `observation_id` and `sequence`.
     pub fn is_stale_incoming(&self, incoming: &Self) -> bool {
-        if incoming.attempt < self.attempt {
+        if incoming.generation < self.generation {
             return true;
         }
-        if incoming.attempt == self.attempt && incoming.generation < self.generation {
+        if incoming.generation > self.generation {
+            return false;
+        }
+        if incoming.attempt != 0 && incoming.attempt < self.attempt {
             return true;
         }
-        if incoming.attempt == self.attempt
-            && incoming.generation == self.generation
-            && incoming.observation_id == self.observation_id
-            && incoming.sequence < self.sequence
-        {
+        if incoming.attempt > self.attempt {
+            return false;
+        }
+        if incoming.observation_id == self.observation_id && incoming.sequence < self.sequence {
+            return true;
+        }
+        if incoming.observation_id.is_empty() && !self.observation_id.is_empty() {
             return true;
         }
         false
+    }
+}
+
+/// Per-job / per-target observation guard binding observation identities strictly to
+/// monotonic execution generations `(generation, attempt)` and retiring superseded
+/// observation IDs (P1-11).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ObservationGuard {
+    active: Option<ObservationWatermark>,
+    retired_ids: BTreeSet<String>,
+    retired_order: VecDeque<String>,
+    /// Binds each seen non-empty `observation_id` to its exact `(generation, attempt)`.
+    id_bindings: BTreeMap<String, (u64, u32)>,
+}
+
+impl ObservationGuard {
+    fn retire_id(&mut self, obs_id: &str) {
+        if obs_id.is_empty() || !self.retired_ids.insert(obs_id.to_owned()) {
+            return;
+        }
+        self.retired_order.push_back(obs_id.to_owned());
+        while self.retired_order.len() > MAX_RETIRED_OBSERVATION_IDS {
+            if let Some(evicted) = self.retired_order.pop_front() {
+                self.retired_ids.remove(&evicted);
+                self.id_bindings.remove(&evicted);
+            }
+        }
+    }
+
+    fn bind_id(&mut self, obs_id: &str, generation: u64, attempt: u32) {
+        if obs_id.is_empty() {
+            return;
+        }
+        self.id_bindings
+            .entry(obs_id.to_owned())
+            .or_insert((generation, attempt));
+    }
+
+    fn accept(&mut self, incoming: &ObservationWatermark) -> bool {
+        // 1. Strictly reject any frame from a retired observation identity!
+        if !incoming.observation_id.is_empty() && self.retired_ids.contains(&incoming.observation_id)
+        {
+            return false;
+        }
+        // 2. Every observation identity is bound to a single `(generation, attempt)` and can never migrate!
+        if !incoming.observation_id.is_empty()
+            && let Some(&(bound_gen, bound_attempt)) = self.id_bindings.get(&incoming.observation_id)
+            && (bound_gen != incoming.generation || bound_attempt != incoming.attempt)
+        {
+            return false;
+        }
+
+        if let Some(current) = self.active.clone() {
+            if incoming.generation < current.generation {
+                return false;
+            }
+            if incoming.generation > current.generation {
+                if !current.observation_id.is_empty()
+                    && current.observation_id != incoming.observation_id
+                {
+                    self.retire_id(&current.observation_id);
+                }
+                self.bind_id(&incoming.observation_id, incoming.generation, incoming.attempt);
+                self.active = Some(incoming.clone());
+                return true;
+            }
+            if incoming.attempt != 0 && incoming.attempt < current.attempt {
+                return false;
+            }
+            if incoming.attempt > current.attempt {
+                if !current.observation_id.is_empty()
+                    && current.observation_id != incoming.observation_id
+                {
+                    self.retire_id(&current.observation_id);
+                }
+                self.bind_id(&incoming.observation_id, incoming.generation, incoming.attempt);
+                self.active = Some(incoming.clone());
+                return true;
+            }
+            if incoming.observation_id == current.observation_id {
+                if incoming.sequence < current.sequence {
+                    return false;
+                }
+                self.active = Some(incoming.clone());
+                return true;
+            }
+            if incoming.observation_id.is_empty() && !current.observation_id.is_empty() {
+                return false;
+            }
+            // Brand-new non-empty observation identity within the same `(generation, attempt)`:
+            // permanently retire the superseded identity so delayed frames from it are rejected!
+            if !current.observation_id.is_empty() {
+                self.retire_id(&current.observation_id);
+            }
+            self.bind_id(&incoming.observation_id, incoming.generation, incoming.attempt);
+            self.active = Some(incoming.clone());
+            return true;
+        }
+
+        self.bind_id(&incoming.observation_id, incoming.generation, incoming.attempt);
+        self.active = Some(incoming.clone());
+        true
+    }
+
+    fn retire_for_newer_attempt(&mut self, new_attempt: u32) {
+        if let Some(current) = &self.active
+            && new_attempt > current.attempt
+        {
+            let old_id = current.observation_id.clone();
+            self.retire_id(&old_id);
+            self.active = None;
+        }
+    }
+
+    fn current_sequence(&self) -> u64 {
+        self.active.as_ref().map_or(0, |w| w.sequence)
+    }
+
+    fn has_live_observation(&self) -> bool {
+        self.active.is_some()
     }
 }
 
@@ -166,6 +309,8 @@ pub struct JobTargetRowState {
 #[serde(deny_unknown_fields)]
 pub struct JobProgressView {
     pub watermark: ObservationWatermark,
+    #[serde(default)]
+    pub observation_status: ObservationLifecycleStatus,
     pub state: ObservedJobState,
     pub phase: String,
     pub completed: u64,
@@ -231,6 +376,9 @@ pub struct JobRowState {
     pub node_id: String,
     pub name: String,
     pub provider_id: String,
+    /// Durable store revision tracked strictly SEPARATELY from live observation generation (P1-12).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub durable_revision: Option<u64>,
     pub progress: JobProgressView,
     pub expanded: bool,
     pub targets: BTreeMap<String, JobTargetRowState>,
@@ -271,6 +419,33 @@ pub struct BatchResultEntry {
     pub file_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub work_id: Option<String>,
+    /// All authorized visible Work IDs associated with this File in deterministic order (P1-23).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub work_ids: Vec<String>,
+}
+
+/// Authoritative whole-command batch summary projected from `JobResultsSummary` (P1-23).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchResultsSummary {
+    pub processed_count: u64,
+    pub added_projected_files: u64,
+    pub updated_projected_files: u64,
+    pub imported_file_count: u64,
+    pub imported_work_count: u64,
+    pub unchanged_count: u64,
+    pub confirmed_skip_count: u64,
+    pub skipped_count: u64,
+    pub failed_count: u64,
+    pub quarantined_count: u64,
+    pub directory_count: u64,
+    pub missing_mapping_count: u64,
+    pub total_targets: u64,
+    pub results_expired: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imported_file_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub imported_work_ids: Vec<String>,
 }
 
 /// Coverage string from `JobResults.coverage`.
@@ -310,10 +485,18 @@ pub struct ViewThisBatchState {
     pub added_projected_files: u64,
     pub updated_projected_files: u64,
     pub unchanged_count: u64,
+    pub confirmed_skip_count: u64,
     pub skipped_count: u64,
     pub failed_count: u64,
     pub quarantined_count: u64,
     pub directory_count: u64,
+    pub total_targets: u64,
+    /// Authoritative whole-command distinct imported File count (from `JobResultsSummary` when present).
+    pub imported_file_total: u64,
+    /// Authoritative whole-command distinct imported Work count (from `JobResultsSummary` when present).
+    pub imported_work_total: u64,
+    /// True once whole-command authoritative counts from `JobResultsSummary` have been applied.
+    pub has_authoritative_summary: bool,
     /// Exact deduplicated file IDs imported by this batch.
     pub imported_file_ids: Vec<String>,
     /// Exact deduplicated Work IDs owning those imported files.
@@ -339,10 +522,15 @@ impl ViewThisBatchState {
             added_projected_files: 0,
             updated_projected_files: 0,
             unchanged_count: 0,
+            confirmed_skip_count: 0,
             skipped_count: 0,
             failed_count: 0,
             quarantined_count: 0,
             directory_count: 0,
+            total_targets: 0,
+            imported_file_total: 0,
+            imported_work_total: 0,
+            has_authoritative_summary: false,
             imported_file_ids: Vec::new(),
             imported_work_ids: Vec::new(),
             missing_mapping_targets: Vec::new(),
@@ -354,18 +542,43 @@ impl ViewThisBatchState {
     }
 
     pub fn imported_file_count(&self) -> usize {
-        self.imported_file_ids.len()
+        if self.has_authoritative_summary {
+            usize::try_from(self.imported_file_total.max(self.imported_file_ids.len() as u64))
+                .unwrap_or(usize::MAX)
+        } else {
+            self.imported_file_ids.len()
+        }
     }
 
     pub fn imported_work_count(&self) -> usize {
-        self.imported_work_ids.len()
+        if self.has_authoritative_summary {
+            usize::try_from(self.imported_work_total.max(self.imported_work_ids.len() as u64))
+                .unwrap_or(usize::MAX)
+        } else {
+            self.imported_work_ids.len()
+        }
     }
 
-    /// Fold one `ListJobResults` page into exact deduplicated batch counts and IDs (D06).
+    /// Fold one `ListJobResults` page into exact deduplicated batch counts and IDs (D06, P1-23).
+    ///
+    /// When `summary` (`JobResultsSummary`) is present, whole-command authoritative counts are
+    /// applied ONCE/idempotently rather than reconstructed by summing pages, while every page's
+    /// entries contribute all authorized `work_ids` and local visibility diagnostics.
     pub fn apply_page(
         &mut self,
         coverage: ResultsCoverage,
         entries: &[BatchResultEntry],
+        next_cursor: Option<String>,
+        local_visible_files: Option<&BTreeSet<String>>,
+    ) {
+        self.apply_page_with_summary(coverage, entries, None, next_cursor, local_visible_files);
+    }
+
+    pub fn apply_page_with_summary(
+        &mut self,
+        coverage: ResultsCoverage,
+        entries: &[BatchResultEntry],
+        summary: Option<&BatchResultsSummary>,
         next_cursor: Option<String>,
         local_visible_files: Option<&BTreeSet<String>>,
     ) {
@@ -380,14 +593,55 @@ impl ViewThisBatchState {
         let mut unowned_set: BTreeSet<String> = self.unowned_file_ids.iter().cloned().collect();
         let mut lag_set: BTreeSet<String> = self.sync_lag_file_ids.iter().cloned().collect();
 
+        if let Some(sum) = summary {
+            // Apply authoritative whole-command counts idempotently (NEVER sum across pages!).
+            self.processed_count = sum.processed_count;
+            self.added_projected_files = sum.added_projected_files;
+            self.updated_projected_files = sum.updated_projected_files;
+            self.unchanged_count = sum.unchanged_count;
+            self.confirmed_skip_count = sum.confirmed_skip_count;
+            self.skipped_count = sum.skipped_count;
+            self.failed_count = sum.failed_count;
+            self.quarantined_count = sum.quarantined_count;
+            self.directory_count = sum.directory_count;
+            self.total_targets = sum.total_targets;
+            self.imported_file_total = sum.imported_file_count;
+            self.imported_work_total = sum.imported_work_count;
+            self.has_authoritative_summary = true;
+
+            if sum.results_expired {
+                self.coverage = ResultsCoverage::Expired;
+            }
+            for fid in &sum.imported_file_ids {
+                file_set.insert(fid.clone());
+                let locally_visible = local_visible_files.is_none_or(|vis| vis.contains(fid));
+                if !locally_visible {
+                    lag_set.insert(fid.clone());
+                } else {
+                    lag_set.remove(fid);
+                }
+            }
+            for wid in &sum.imported_work_ids {
+                work_set.insert(wid.clone());
+            }
+        }
+
+        let accumulate_counts = summary.is_none() && !self.has_authoritative_summary;
+
         for entry in entries {
-            self.processed_count = self.processed_count.saturating_add(1);
+            if accumulate_counts {
+                self.processed_count = self.processed_count.saturating_add(1);
+            }
             if entry.quarantined || entry.outcome == BatchResultOutcome::Quarantined {
-                self.quarantined_count = self.quarantined_count.saturating_add(1);
+                if accumulate_counts {
+                    self.quarantined_count = self.quarantined_count.saturating_add(1);
+                }
                 continue;
             }
             if entry.directory || entry.outcome == BatchResultOutcome::Directory {
-                self.directory_count = self.directory_count.saturating_add(1);
+                if accumulate_counts {
+                    self.directory_count = self.directory_count.saturating_add(1);
+                }
                 continue;
             }
             match entry.outcome {
@@ -396,21 +650,31 @@ impl ViewThisBatchState {
                         missing_set.insert(entry.target_key.clone());
                         continue;
                     }
-                    if entry.outcome == BatchResultOutcome::Added {
-                        self.added_projected_files = self.added_projected_files.saturating_add(1);
-                    } else {
-                        self.updated_projected_files =
-                            self.updated_projected_files.saturating_add(1);
+                    if accumulate_counts {
+                        if entry.outcome == BatchResultOutcome::Added {
+                            self.added_projected_files =
+                                self.added_projected_files.saturating_add(1);
+                        } else {
+                            self.updated_projected_files =
+                                self.updated_projected_files.saturating_add(1);
+                        }
                     }
                     match &entry.file_id {
                         Some(fid) => {
                             file_set.insert(fid.clone());
                             let locally_visible =
                                 local_visible_files.is_none_or(|vis| vis.contains(fid));
+                            let entry_works: Vec<&String> = if !entry.work_ids.is_empty() {
+                                entry.work_ids.iter().collect()
+                            } else {
+                                entry.work_id.iter().collect()
+                            };
                             if !locally_visible {
                                 lag_set.insert(fid.clone());
-                            } else if let Some(wid) = &entry.work_id {
-                                work_set.insert(wid.clone());
+                            } else if !entry_works.is_empty() {
+                                for wid in entry_works {
+                                    work_set.insert(wid.clone());
+                                }
                                 lag_set.remove(fid);
                                 unowned_set.remove(fid);
                             } else {
@@ -423,13 +687,19 @@ impl ViewThisBatchState {
                     }
                 }
                 BatchResultOutcome::Unchanged => {
-                    self.unchanged_count = self.unchanged_count.saturating_add(1);
+                    if accumulate_counts {
+                        self.unchanged_count = self.unchanged_count.saturating_add(1);
+                    }
                 }
                 BatchResultOutcome::Skipped => {
-                    self.skipped_count = self.skipped_count.saturating_add(1);
+                    if accumulate_counts {
+                        self.skipped_count = self.skipped_count.saturating_add(1);
+                    }
                 }
                 BatchResultOutcome::Failed => {
-                    self.failed_count = self.failed_count.saturating_add(1);
+                    if accumulate_counts {
+                        self.failed_count = self.failed_count.saturating_add(1);
+                    }
                 }
                 BatchResultOutcome::Directory | BatchResultOutcome::Quarantined => {}
             }
@@ -437,6 +707,11 @@ impl ViewThisBatchState {
 
         self.imported_file_ids = file_set.into_iter().collect();
         self.imported_work_ids = work_set.into_iter().collect();
+        if !self.has_authoritative_summary {
+            self.imported_file_total = self.imported_file_ids.len() as u64;
+            self.imported_work_total = self.imported_work_ids.len() as u64;
+            self.total_targets = self.processed_count;
+        }
         self.missing_mapping_targets = missing_set.into_iter().collect();
         self.unowned_file_ids = unowned_set.into_iter().collect();
         self.sync_lag_file_ids = lag_set.into_iter().collect();
@@ -478,9 +753,9 @@ impl ViewThisBatchState {
             BatchViewStatus::SyncLag
         } else if !self.missing_mapping_targets.is_empty() && self.imported_file_ids.is_empty() {
             BatchViewStatus::MissingMapping
-        } else if !self.unowned_file_ids.is_empty() && self.imported_work_ids.is_empty() {
+        } else if !self.unowned_file_ids.is_empty() && self.imported_work_count() == 0 {
             BatchViewStatus::Unowned
-        } else if self.imported_file_ids.is_empty() {
+        } else if self.imported_file_count() == 0 {
             BatchViewStatus::Empty
         } else {
             BatchViewStatus::Ready
@@ -493,6 +768,8 @@ struct SharedObservationEntry {
     observers: BTreeSet<String>,
     watch_task: Option<TaskId>,
     disconnected_at_ms: Option<u64>,
+    reconnect_attempts: u32,
+    last_completed_status: Option<ObservationLifecycleStatus>,
 }
 
 /// Snapshot emitted by `ActivitySession`.
@@ -544,6 +821,12 @@ pub enum ActivityIntent {
     /// Mark a watch stream disconnected; starts disconnect staleness check (`<= 1000ms`) and durable recovery.
     StreamDisconnected {
         key: JobObservationKey,
+    },
+    /// Normal stream EOF after `Completed` or `InactiveUnobserved` observation status (P1-13).
+    /// NEVER treated as a transport disconnect and NEVER triggers a `Watch -> GetJob -> Watch` loop.
+    StreamCompleted {
+        key: JobObservationKey,
+        status: ObservationLifecycleStatus,
     },
     /// Periodic logical-clock check enforcing `OBSERVATION_STALE_AFTER_MS = 1000` staleness & stopping ETA!
     TickStaleness,
@@ -654,6 +937,8 @@ pub enum ActivityReply {
         run_command_id: String,
         coverage: ResultsCoverage,
         entries: Vec<BatchResultEntry>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        summary: Option<BatchResultsSummary>,
         next_cursor: Option<String>,
         local_visible_files: Option<BTreeSet<String>>,
     },
@@ -716,6 +1001,8 @@ pub struct ActivitySession {
     status_filter: Option<String>,
     provider_filter: Option<String>,
     observations: BTreeMap<JobObservationKey, SharedObservationEntry>,
+    job_observation_guards: BTreeMap<String, ObservationGuard>,
+    target_observation_guards: BTreeMap<(String, String), ObservationGuard>,
     view_this_batch: Option<ViewThisBatchState>,
     jobs_slot: Option<TaskId>,
     loading: bool,
@@ -735,6 +1022,8 @@ impl ActivitySession {
             status_filter: None,
             provider_filter: None,
             observations: BTreeMap::new(),
+            job_observation_guards: BTreeMap::new(),
+            target_observation_guards: BTreeMap::new(),
             view_this_batch: None,
             jobs_slot: None,
             loading: false,
@@ -770,22 +1059,58 @@ impl ActivitySession {
         }
     }
 
+    /// Merge a durable job snapshot (`ListJobs` / `GetJob` / `JobControlApplied`) without
+    /// clobbering active live observation metering or contaminating live observation watermarks
+    /// with durable `job.revision` (P1-12).
     fn merge_job(&mut self, incoming: JobRowState) {
         let id = incoming.run_command_id.clone();
         if !self.ordered_job_ids.contains(&id) {
             self.ordered_job_ids.push(id.clone());
         }
+        let has_live_obs = self
+            .job_observation_guards
+            .get(&id)
+            .is_some_and(ObservationGuard::has_live_observation);
         if let Some(existing) = self.jobs.get_mut(&id) {
             let expanded = existing.expanded;
             let targets = existing.targets.clone();
             let next_target_cursor = existing.next_target_cursor.clone();
             let has_more_targets = existing.has_more_targets;
+            let prev_progress = existing.progress.clone();
+            let prev_durable_rev = existing.durable_revision;
+
+            let incoming_attempt = incoming.progress.watermark.attempt;
+            let prev_attempt = prev_progress.watermark.attempt;
+            let newer_attempt = incoming_attempt > prev_attempt && incoming_attempt > 0;
+            let incoming_terminal = incoming.progress.state.is_terminal();
+            let durable_supersedes_progress = !has_live_obs
+                || incoming_terminal
+                || newer_attempt
+                || (incoming.progress.state == ObservedJobState::Paused
+                    && (prev_progress.observation_stale
+                        || prev_progress.state == ObservedJobState::Paused));
+
+            if newer_attempt
+                && let Some(guard) = self.job_observation_guards.get_mut(&id)
+            {
+                guard.retire_for_newer_attempt(incoming_attempt);
+            }
+
             *existing = incoming;
             existing.expanded = expanded;
             if existing.targets.is_empty() {
                 existing.targets = targets;
                 existing.next_target_cursor = next_target_cursor;
                 existing.has_more_targets = has_more_targets;
+            }
+            if existing.durable_revision.is_none() {
+                existing.durable_revision = prev_durable_rev;
+            }
+            if !durable_supersedes_progress {
+                existing.progress = prev_progress;
+            } else if !newer_attempt && !incoming_terminal && has_live_obs {
+                // Keep live watermark metadata even when updating paused state from durable store.
+                existing.progress.watermark = prev_progress.watermark;
             }
             existing.progress.clamp_display_percent();
         } else {
@@ -795,13 +1120,17 @@ impl ActivitySession {
         }
     }
 
-    fn merge_target(job: &mut JobRowState, target: JobTargetRowState) {
-        if let Some(existing) = job.targets.get(&target.target_key)
-            && existing.watermark.is_stale_incoming(&target.watermark)
-        {
+    fn merge_target(&mut self, run_command_id: &str, target: JobTargetRowState) {
+        let guard = self
+            .target_observation_guards
+            .entry((run_command_id.to_owned(), target.target_key.clone()))
+            .or_default();
+        if !guard.accept(&target.watermark) {
             return;
         }
-        job.targets.insert(target.target_key.clone(), target);
+        if let Some(job) = self.jobs.get_mut(run_command_id) {
+            job.targets.insert(target.target_key.clone(), target);
+        }
     }
 
     fn mark_job_stale(&mut self, key: &JobObservationKey, cx: &mut Context<ActivityWork, ActivityFact>) {
@@ -942,6 +1271,9 @@ impl Feature for ActivitySession {
                     entry.observers.insert(observer_id.clone());
                     // Start ONE shared `WatchJobProgress` stream only when ref-count transitions 0 -> 1!
                     if was_empty && entry.watch_task.is_none() {
+                        entry.disconnected_at_ms = None;
+                        entry.reconnect_attempts = 0;
+                        entry.last_completed_status = None;
                         let task = cx.run(ActivityWork::StartWatchJobProgress { key: key.clone() });
                         entry.watch_task = Some(task);
                     }
@@ -976,14 +1308,21 @@ impl Feature for ActivitySession {
                     }
                     if let Some(obs) = self.observations.get_mut(key) {
                         obs.disconnected_at_ms = None;
+                        if progress.observation_status == ObservationLifecycleStatus::Live {
+                            obs.reconnect_attempts = 0;
+                            obs.last_completed_status = None;
+                        }
                     }
-                    if let Some(existing) = self.jobs.get(&key.run_command_id)
-                        && existing.progress.watermark.is_stale_incoming(&progress.watermark)
-                    {
+                    let guard = self
+                        .job_observation_guards
+                        .entry(key.run_command_id.clone())
+                        .or_default();
+                    let current_seq = guard.current_sequence();
+                    if !guard.accept(&progress.watermark) {
                         cx.fact(ActivityFact::StaleFrameRejected {
                             run_command_id: key.run_command_id.clone(),
                             observed_sequence: progress.watermark.sequence,
-                            current_sequence: existing.progress.watermark.sequence,
+                            current_sequence: current_seq,
                         });
                         return;
                     }
@@ -993,45 +1332,90 @@ impl Feature for ActivitySession {
                     next_progress.clamp_display_percent();
 
                     if !self.jobs.contains_key(&key.run_command_id) {
-                        self.merge_job(JobRowState {
-                            run_command_id: key.run_command_id.clone(),
-                            namespace: key.namespace.clone(),
-                            workspace_id: key.workspace_id.clone(),
-                            node_id: key.node_id.clone(),
-                            name: key.run_command_id.clone(),
-                            provider_id: String::new(),
-                            progress: next_progress,
-                            expanded: false,
-                            targets: BTreeMap::new(),
-                            next_target_cursor: None,
-                            has_more_targets: false,
-                            supports_pause: false,
-                            supports_resume: false,
-                            supports_cancel: false,
-                            supports_retry: false,
-                            error_id: None,
-                        });
+                        self.ordered_job_ids.push(key.run_command_id.clone());
+                        self.jobs.insert(
+                            key.run_command_id.clone(),
+                            JobRowState {
+                                run_command_id: key.run_command_id.clone(),
+                                namespace: key.namespace.clone(),
+                                workspace_id: key.workspace_id.clone(),
+                                node_id: key.node_id.clone(),
+                                name: key.run_command_id.clone(),
+                                provider_id: String::new(),
+                                durable_revision: None,
+                                progress: next_progress,
+                                expanded: false,
+                                targets: BTreeMap::new(),
+                                next_target_cursor: None,
+                                has_more_targets: false,
+                                supports_pause: false,
+                                supports_resume: false,
+                                supports_cancel: false,
+                                supports_retry: false,
+                                error_id: None,
+                            },
+                        );
                     } else if let Some(job) = self.jobs.get_mut(&key.run_command_id) {
                         job.progress = next_progress;
                     }
 
+                    for target in active_targets {
+                        self.merge_target(&key.run_command_id, target.clone());
+                    }
+                }
+                ActivityIntent::StreamCompleted { key, status } => {
+                    if let Some(obs) = self.observations.get_mut(key) {
+                        obs.watch_task = None;
+                        obs.disconnected_at_ms = None;
+                        obs.reconnect_attempts = 0;
+                        obs.last_completed_status = Some(*status);
+                    }
                     if let Some(job) = self.jobs.get_mut(&key.run_command_id) {
-                        for target in active_targets {
-                            Self::merge_target(job, target.clone());
-                        }
+                        job.progress.observation_status = *status;
                     }
                 }
                 ActivityIntent::StreamDisconnected { key } => {
+                    let already_finished = self.observations.get(key).is_some_and(|obs| {
+                        matches!(
+                            obs.last_completed_status,
+                            Some(
+                                ObservationLifecycleStatus::Completed
+                                    | ObservationLifecycleStatus::InactiveUnobserved
+                            )
+                        )
+                    }) || self.jobs.get(&key.run_command_id).is_some_and(|j| {
+                        j.progress.state.is_terminal()
+                            || matches!(
+                                j.progress.observation_status,
+                                ObservationLifecycleStatus::Completed
+                                    | ObservationLifecycleStatus::InactiveUnobserved
+                            )
+                    });
+                    if already_finished {
+                        if let Some(obs) = self.observations.get_mut(key) {
+                            obs.watch_task = None;
+                            obs.disconnected_at_ms = None;
+                        }
+                        return;
+                    }
+                    let mut should_reconcile = true;
                     if let Some(obs) = self.observations.get_mut(key) {
                         obs.disconnected_at_ms = Some(cx.now_ms());
                         if let Some(tid) = obs.watch_task.take() {
                             cx.cancel(tid);
                         }
+                        if obs.reconnect_attempts >= MAX_WATCH_RECONNECT_ATTEMPTS {
+                            should_reconcile = false;
+                        } else {
+                            obs.reconnect_attempts = obs.reconnect_attempts.saturating_add(1);
+                        }
                     }
                     // Immediately mark stale & stop ETA countdown (`<= 1000ms` budget guaranteed)
-                    // and read durable state before re-establishing the stream!
+                    // and read durable state before deciding whether to re-establish a live stream.
                     self.mark_job_stale(key, cx);
-                    cx.run(ActivityWork::ReadDurableJobState { key: key.clone() });
+                    if should_reconcile {
+                        cx.run(ActivityWork::ReadDurableJobState { key: key.clone() });
+                    }
                 }
                 ActivityIntent::TickStaleness => {
                     let now = cx.now_ms();
@@ -1039,11 +1423,16 @@ impl Feature for ActivitySession {
                         .observations
                         .iter()
                         .filter_map(|(key, entry)| {
+                            if entry.last_completed_status.is_some() {
+                                return None;
+                            }
                             let by_disconnect = entry
                                 .disconnected_at_ms
                                 .is_some_and(|t| now.saturating_sub(t) >= OBSERVATION_STALE_AFTER_MS);
                             let by_silence = self.jobs.get(&key.run_command_id).is_some_and(|j| {
                                 j.progress.state.is_active()
+                                    && j.progress.observation_status
+                                        == ObservationLifecycleStatus::Live
                                     && j.progress.last_sample_at_ms > 0
                                     && now.saturating_sub(j.progress.last_sample_at_ms)
                                         >= OBSERVATION_STALE_AFTER_MS
@@ -1201,12 +1590,18 @@ impl Feature for ActivitySession {
                 }
                 ActivityReply::DurableJobLoaded { key, job } => {
                     self.merge_job((**job).clone());
-                    let is_terminal = job.progress.state.is_terminal();
-                    // Re-establish watch stream if observers are still attached and job is non-terminal!
-                    if !is_terminal
+                    // ONLY re-establish watch when the durable job is actively Running/Draining
+                    // (NEVER auto-rewatch Pending, Paused, Unobserved, or terminal jobs — P1-13)!
+                    let actively_executing = matches!(
+                        job.progress.state,
+                        ObservedJobState::Running | ObservedJobState::Draining
+                    );
+                    if actively_executing
                         && let Some(obs) = self.observations.get_mut(key)
                         && !obs.observers.is_empty()
                         && obs.watch_task.is_none()
+                        && obs.last_completed_status.is_none()
+                        && obs.reconnect_attempts <= MAX_WATCH_RECONNECT_ATTEMPTS
                     {
                         obs.disconnected_at_ms = None;
                         let task = cx.run(ActivityWork::StartWatchJobProgress { key: key.clone() });
@@ -1219,13 +1614,15 @@ impl Feature for ActivitySession {
                     next_target_key,
                     append,
                 } => {
+                    if let Some(job) = self.jobs.get_mut(run_command_id)
+                        && !*append
+                    {
+                        job.targets.clear();
+                    }
+                    for target in targets {
+                        self.merge_target(run_command_id, target.clone());
+                    }
                     if let Some(job) = self.jobs.get_mut(run_command_id) {
-                        if !*append {
-                            job.targets.clear();
-                        }
-                        for target in targets {
-                            Self::merge_target(job, target.clone());
-                        }
                         job.next_target_cursor = next_target_key.clone();
                         job.has_more_targets =
                             next_target_key.as_ref().is_some_and(|c| !c.is_empty());
@@ -1238,15 +1635,17 @@ impl Feature for ActivitySession {
                     run_command_id,
                     coverage,
                     entries,
+                    summary,
                     next_cursor,
                     local_visible_files,
                 } => {
                     if let Some(batch) = &mut self.view_this_batch
                         && batch.run_command_id == *run_command_id
                     {
-                        batch.apply_page(
+                        batch.apply_page_with_summary(
                             *coverage,
                             entries,
+                            summary.as_ref(),
                             next_cursor.clone(),
                             local_visible_files.as_ref(),
                         );

@@ -111,12 +111,16 @@ pub struct CacheEntry {
     pub cache_bytes: u64,
 }
 
+/// Maximum automatic retry attempts per generation for transient retryable decode failures.
+pub const MAX_RETRYABLE_DECODE_ATTEMPTS: u8 = 2;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct InFlightDecode {
     task_id: TaskId,
     request: ThumbnailRequest,
     priority: ThumbnailPriority,
     generation: u64,
+    reserved_bytes: u64,
 }
 
 /// Snapshot emitted by `ThumbnailWindowSession`.
@@ -170,6 +174,8 @@ pub enum ThumbnailIntent {
     TrackCacheEntry {
         entry: CacheEntry,
     },
+    /// Explicitly retry previously failed thumbnail decodes in the current generation.
+    RetryFailed,
     Close,
 }
 
@@ -262,6 +268,10 @@ pub struct ThumbnailWindowSession {
     cache_lru: VecDeque<ThumbnailKey>,
     decoded_pixel_bytes: u64,
     cache_bytes: u64,
+    failed_keys: BTreeSet<ThumbnailKey>,
+    retry_counts: BTreeMap<ThumbnailKey, u8>,
+    evicted_prefetch_keys: BTreeSet<ThumbnailKey>,
+    prefetch_suspended: bool,
     cancelled_obsolete_count: u64,
     late_discarded_count: u64,
     closed: bool,
@@ -291,6 +301,10 @@ impl ThumbnailWindowSession {
             cache_lru: VecDeque::new(),
             decoded_pixel_bytes: 0,
             cache_bytes: 0,
+            failed_keys: BTreeSet::new(),
+            retry_counts: BTreeMap::new(),
+            evicted_prefetch_keys: BTreeSet::new(),
+            prefetch_suspended: false,
             cancelled_obsolete_count: 0,
             late_discarded_count: 0,
             closed: false,
@@ -356,9 +370,33 @@ impl ThumbnailWindowSession {
         count
     }
 
+    fn reserved_decoded_bytes(&self) -> u64 {
+        let in_flight_bytes: u64 = self
+            .in_flight
+            .values()
+            .fold(0u64, |acc, dec| acc.saturating_add(dec.reserved_bytes));
+        self.decoded_pixel_bytes.saturating_add(in_flight_bytes)
+    }
+
+    fn reserved_lease_count(&self) -> usize {
+        self.ready_leases
+            .len()
+            .saturating_add(self.in_flight.len())
+    }
+
     fn evict_offscreen_leases(
         &mut self,
         force_all_offscreen: bool,
+        cx: &mut Context<ThumbnailWork, ThumbnailFact>,
+    ) -> usize {
+        self.evict_offscreen_leases_for_budget(force_all_offscreen, 0, 0, cx)
+    }
+
+    fn evict_offscreen_leases_for_budget(
+        &mut self,
+        force_all_offscreen: bool,
+        extra_leases_needed: usize,
+        extra_bytes_needed: u64,
         cx: &mut Context<ThumbnailWork, ThumbnailFact>,
     ) -> usize {
         let mut evicted = 0;
@@ -370,16 +408,35 @@ impl ThumbnailWindowSession {
             .collect();
 
         for key in candidates {
-            let over_budget = self.ready_leases.len() > self.budget.max_visible_output_leases
-                || self.decoded_pixel_bytes > self.budget.max_decoded_pixel_bytes;
+            let projected_leases = self
+                .reserved_lease_count()
+                .saturating_add(extra_leases_needed);
+            let projected_bytes = self
+                .reserved_decoded_bytes()
+                .saturating_add(extra_bytes_needed);
+            let over_budget = projected_leases > self.budget.max_visible_output_leases
+                || projected_bytes > self.budget.max_decoded_pixel_bytes;
             if !force_all_offscreen && !over_budget {
                 break;
             }
             if self.release_lease_by_key(&key, cx) {
+                if self.prefetch_set.contains(&key) {
+                    self.evicted_prefetch_keys.insert(key);
+                }
                 evicted += 1;
             }
         }
         evicted
+    }
+
+    fn can_fit_decode_budget(&self, expected_bytes: u64) -> bool {
+        if self.budget.max_visible_output_leases == 0 || self.budget.max_decoded_pixel_bytes == 0 {
+            return false;
+        }
+        let next_leases = self.reserved_lease_count().saturating_add(1);
+        let next_bytes = self.reserved_decoded_bytes().saturating_add(expected_bytes);
+        next_leases <= self.budget.max_visible_output_leases
+            && next_bytes <= self.budget.max_decoded_pixel_bytes
     }
 
     fn reclaim_cache_to_watermark(
@@ -409,18 +466,29 @@ impl ThumbnailWindowSession {
     }
 
     fn schedule_pending(&mut self, cx: &mut Context<ThumbnailWork, ThumbnailFact>) {
-        // Strict visible-first scheduling up to `max_concurrent_decodes`.
+        // Enforce concurrency, retained output lease count, and decoded pixel byte budgets
+        // BEFORE scheduling new decodes.
         let mut capacity = self
             .budget
             .max_concurrent_decodes
             .saturating_sub(self.in_flight.len());
 
-        // 1. Visible requests first!
-        for req in &self.visible_order {
+        // 1. Visible requests first (may reclaim off-screen leases to fit visible items).
+        let visible_candidates: Vec<ThumbnailRequest> = self.visible_order.clone();
+        for req in visible_candidates {
             if capacity == 0 {
                 break;
             }
-            if self.ready_leases.contains_key(&req.key) || self.in_flight.contains_key(&req.key) {
+            if self.ready_leases.contains_key(&req.key)
+                || self.in_flight.contains_key(&req.key)
+                || self.failed_keys.contains(&req.key)
+            {
+                continue;
+            }
+            if !self.can_fit_decode_budget(req.expected_size) {
+                let _ = self.evict_offscreen_leases_for_budget(false, 1, req.expected_size, cx);
+            }
+            if !self.can_fit_decode_budget(req.expected_size) {
                 continue;
             }
             let task_id = cx.run(ThumbnailWork::DecodeThumbnail {
@@ -433,7 +501,8 @@ impl ThumbnailWindowSession {
                 req.key.clone(),
                 InFlightDecode {
                     task_id,
-                    request: req.clone(),
+                    reserved_bytes: req.expected_size,
+                    request: req,
                     priority: ThumbnailPriority::Visible,
                     generation: self.generation,
                 },
@@ -441,21 +510,37 @@ impl ThumbnailWindowSession {
             capacity -= 1;
         }
 
-        // 2. Only schedule prefetch when there are NO unscheduled visible items AND visible set is non-empty!
-        let unscheduled_visible = self
-            .visible_order
-            .iter()
-            .any(|r| !self.ready_leases.contains_key(&r.key) && !self.in_flight.contains_key(&r.key));
-        if self.visible_order.is_empty() || unscheduled_visible || capacity == 0 {
+        // 2. Only schedule prefetch when there are NO unscheduled visible items, visible set
+        //    is non-empty, budget pressure hasn't suspended prefetch, and output budgets have slack.
+        let unscheduled_visible = self.visible_order.iter().any(|r| {
+            !self.ready_leases.contains_key(&r.key)
+                && !self.in_flight.contains_key(&r.key)
+                && !self.failed_keys.contains(&r.key)
+        });
+        if self.visible_order.is_empty()
+            || unscheduled_visible
+            || capacity == 0
+            || self.prefetch_suspended
+        {
             return;
         }
 
-        for req in &self.prefetch_order {
+        let prefetch_candidates: Vec<ThumbnailRequest> = self.prefetch_order.clone();
+        for req in prefetch_candidates {
             if capacity == 0 {
                 break;
             }
-            if self.ready_leases.contains_key(&req.key) || self.in_flight.contains_key(&req.key) {
+            if self.ready_leases.contains_key(&req.key)
+                || self.in_flight.contains_key(&req.key)
+                || self.failed_keys.contains(&req.key)
+                || self.evicted_prefetch_keys.contains(&req.key)
+            {
                 continue;
+            }
+            // Stop scheduling prefetch as soon as retained output lease count or decoded
+            // pixel byte budget is saturated — NEVER evict a prefetch lease just to re-decode!
+            if !self.can_fit_decode_budget(req.expected_size) {
+                break;
             }
             let task_id = cx.run(ThumbnailWork::DecodeThumbnail {
                 viewport_id: self.viewport_id.clone(),
@@ -467,7 +552,8 @@ impl ThumbnailWindowSession {
                 req.key.clone(),
                 InFlightDecode {
                     task_id,
-                    request: req.clone(),
+                    reserved_bytes: req.expected_size,
+                    request: req,
                     priority: ThumbnailPriority::Prefetch,
                     generation: self.generation,
                 },
@@ -551,8 +637,16 @@ impl Feature for ThumbnailWindowSession {
                     if *generation < self.generation && *viewport_id == self.viewport_id {
                         return;
                     }
+                    let generation_changed =
+                        *generation > self.generation || *viewport_id != self.viewport_id;
                     self.viewport_id = viewport_id.clone();
                     self.generation = *generation;
+                    if generation_changed {
+                        self.failed_keys.clear();
+                        self.retry_counts.clear();
+                        self.evicted_prefetch_keys.clear();
+                        self.prefetch_suspended = false;
+                    }
 
                     // Deduplicate by `(file_hash, derivation_kind, pixel_tier)`:
                     // Visible ALWAYS takes precedence over Prefetch!
@@ -619,6 +713,7 @@ impl Feature for ThumbnailWindowSession {
                 ThumbnailIntent::ApplyBudgetPressure => {
                     // Strict reclamation priority protecting foreground active players:
                     // 1) cancel in-flight prefetch -> 2) evict off-screen leases -> 3) reclaim rebuildable cache.
+                    self.prefetch_suspended = true;
                     let cancelled_prefetch = self.cancel_in_flight_prefetch(cx);
                     let evicted_offscreen_leases = self.evict_offscreen_leases(true, cx);
                     let evicted_cache_entries = self.reclaim_cache_to_watermark(
@@ -635,6 +730,12 @@ impl Feature for ThumbnailWindowSession {
                 ThumbnailIntent::InvalidateHashes { file_hashes } => {
                     let invalidated: BTreeSet<&str> =
                         file_hashes.iter().map(String::as_str).collect();
+                    self.failed_keys
+                        .retain(|k| !invalidated.contains(k.file_hash.as_str()));
+                    self.retry_counts
+                        .retain(|k, _| !invalidated.contains(k.file_hash.as_str()));
+                    self.evicted_prefetch_keys
+                        .retain(|k| !invalidated.contains(k.file_hash.as_str()));
                     let in_flight_drop: Vec<ThumbnailKey> = self
                         .in_flight
                         .keys()
@@ -672,8 +773,15 @@ impl Feature for ThumbnailWindowSession {
                     }
                 }
                 ThumbnailIntent::UpdateBudget { budget } => {
+                    let expanded = budget.max_visible_output_leases
+                        > self.budget.max_visible_output_leases
+                        || budget.max_decoded_pixel_bytes > self.budget.max_decoded_pixel_bytes;
                     self.budget = budget.clone();
                     self.active_players = self.active_players.min(self.budget.max_active_players);
+                    if expanded {
+                        self.evicted_prefetch_keys.clear();
+                        self.prefetch_suspended = false;
+                    }
                     let _ = self.evict_offscreen_leases(false, cx);
                     if self.cache_bytes > self.budget.max_cache_bytes {
                         let _ = self.reclaim_cache_to_watermark(
@@ -681,6 +789,11 @@ impl Feature for ThumbnailWindowSession {
                             cx,
                         );
                     }
+                    self.schedule_pending(cx);
+                }
+                ThumbnailIntent::RetryFailed => {
+                    self.failed_keys.clear();
+                    self.retry_counts.clear();
                     self.schedule_pending(cx);
                 }
                 ThumbnailIntent::TrackCacheEntry { entry } => {
@@ -768,6 +881,13 @@ impl Feature for ThumbnailWindowSession {
 
                     // Enforce output lease and pixel/cache watermarks without harming active players.
                     let _ = self.evict_offscreen_leases(false, cx);
+                    if !self.visible_set.contains(key)
+                        && (self.ready_leases.len() > self.budget.max_visible_output_leases
+                            || self.decoded_pixel_bytes > self.budget.max_decoded_pixel_bytes)
+                        && self.release_lease_by_key(key, cx)
+                    {
+                        self.evicted_prefetch_keys.insert(key.clone());
+                    }
                     if self.cache_bytes > self.budget.max_cache_bytes {
                         let _ = self.reclaim_cache_to_watermark(
                             self.budget.cache_low_watermark_bytes,
@@ -777,9 +897,24 @@ impl Feature for ThumbnailWindowSession {
 
                     self.schedule_pending(cx);
                 }
-                ThumbnailReply::DecodeFailed { key, .. } => {
+                ThumbnailReply::DecodeFailed {
+                    key,
+                    generation,
+                    error,
+                } => {
                     if self.in_flight.get(key).is_some_and(|d| d.task_id == *id) {
                         self.in_flight.remove(key);
+                    }
+                    if *generation >= self.generation {
+                        if !error.retryable {
+                            self.failed_keys.insert(key.clone());
+                        } else {
+                            let attempts = self.retry_counts.entry(key.clone()).or_insert(0);
+                            *attempts = attempts.saturating_add(1);
+                            if *attempts >= MAX_RETRYABLE_DECODE_ATTEMPTS {
+                                self.failed_keys.insert(key.clone());
+                            }
+                        }
                     }
                     self.schedule_pending(cx);
                 }

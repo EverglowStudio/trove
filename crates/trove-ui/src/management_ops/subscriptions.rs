@@ -360,6 +360,12 @@ pub struct SubscriptionOpsSnapshot {
     pub groups: Vec<ProviderGroupState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paid_sync_preview: Option<PaidSyncPreviewState>,
+    /// Most recent paid-sync apply receipt, retained even if the preview dialog was dismissed (P1-21).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_paid_sync_receipt: Option<PaidSyncApplyReceiptState>,
+    /// Active non-replaceable `ApplyPaidSync` command IDs currently in flight (P1-21).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub in_flight_paid_sync_applies: Vec<String>,
     pub loading_groups: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<UiError>,
@@ -423,9 +429,12 @@ pub enum SubscriptionOpsIntent {
         account_id: String,
         route: RouteChoiceValue,
     },
-    /// Confirm applying the active `PaidSyncPreviewState` (rejects expired or incomplete+pause_missing!).
+    /// Confirm applying the active `PaidSyncPreviewState` bound explicitly to
+    /// `preview_id` and `account_id` (rejects mismatch, expired, or incomplete+pause_missing, P1-21).
     ConfirmApplyPaidSync {
         command_id: String,
+        preview_id: String,
+        account_id: String,
         pause_missing: bool,
     },
     CancelPaidSyncPreview,
@@ -526,11 +535,21 @@ pub enum SubscriptionOpsReply {
         subscription_id: String,
         request_id: String,
     },
+    RunNowFailed {
+        subscription_id: String,
+        request_id: String,
+        error: UiError,
+    },
     PaidSyncPreviewLoaded {
         preview: Box<PaidSyncPreviewState>,
     },
     PaidSyncApplied {
         receipt: Box<PaidSyncApplyReceiptState>,
+    },
+    PaidSyncApplyFailed {
+        command_id: String,
+        provider_id: String,
+        error: UiError,
     },
     SubscriptionRunsLoaded {
         subscription_id: String,
@@ -577,6 +596,30 @@ pub enum SubscriptionOpsMetric {
     PaidSyncApplied,
 }
 
+/// Dedicated RunNow tracking entry stored independently of paginated subscription rows (P1-20).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct TrackedRunNow {
+    request_id: String,
+    expected_revision: u64,
+    state: RunNowState,
+    active_task: Option<TaskId>,
+    withdraw_task: Option<TaskId>,
+}
+
+impl TrackedRunNow {
+    fn matches_reply(&self, task_id: TaskId, reply_request_id: &str) -> bool {
+        self.request_id == reply_request_id
+            && (self.active_task == Some(task_id) || self.withdraw_task == Some(task_id))
+    }
+
+    fn is_unresolved(&self) -> bool {
+        matches!(
+            self.state,
+            RunNowState::Pending { .. } | RunNowState::UnknownAwaitingReconcile { .. }
+        )
+    }
+}
+
 /// Portable `rust-state` feature owning provider-grouped subscription management & paid-sync state.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SubscriptionOps {
@@ -584,10 +627,15 @@ pub struct SubscriptionOps {
     workspace_id: String,
     groups: BTreeMap<String, ProviderGroupState>,
     paid_sync_preview: Option<PaidSyncPreviewState>,
+    last_paid_sync_receipt: Option<PaidSyncApplyReceiptState>,
     groups_slot: Option<TaskId>,
     group_page_slots: BTreeMap<String, TaskId>,
-    paid_sync_slot: Option<TaskId>,
-    run_now_tasks: BTreeMap<String, (String, u64, TaskId)>,
+    /// Replaceable read-only slot for `PreviewPaidSync` ONLY (NEVER shared with `ApplyPaidSync`, P1-21).
+    paid_sync_preview_slot: Option<TaskId>,
+    /// Separate non-replaceable in-flight command map for submitted `ApplyPaidSync` writes (P1-21).
+    paid_sync_apply_tasks: BTreeMap<String, (String, TaskId)>,
+    /// Dedicated per-subscription RunNow tracking independent of paginated rows (P1-20).
+    run_now_tracker: BTreeMap<String, TrackedRunNow>,
     loading_groups: bool,
     last_error: Option<UiError>,
     closed: bool,
@@ -600,10 +648,12 @@ impl SubscriptionOps {
             workspace_id: workspace_id.into(),
             groups: BTreeMap::new(),
             paid_sync_preview: None,
+            last_paid_sync_receipt: None,
             groups_slot: None,
             group_page_slots: BTreeMap::new(),
-            paid_sync_slot: None,
-            run_now_tasks: BTreeMap::new(),
+            paid_sync_preview_slot: None,
+            paid_sync_apply_tasks: BTreeMap::new(),
+            run_now_tracker: BTreeMap::new(),
             loading_groups: false,
             last_error: None,
             closed: false,
@@ -614,17 +664,20 @@ impl SubscriptionOps {
         self.groups.get(provider_id)
     }
 
-    fn find_row(&self, subscription_id: &str) -> Option<&SubscriptionRowState> {
-        for group in self.groups.values() {
-            if let Some(row) = group
-                .entries
-                .iter()
-                .find(|r| r.subscription_id == subscription_id)
+    /// Inspect tracked RunNow state for a subscription even when its row is not currently paged in.
+    pub fn tracked_run_now(&self, subscription_id: &str) -> Option<&RunNowState> {
+        self.run_now_tracker.get(subscription_id).map(|t| &t.state)
+    }
+
+    fn apply_tracked_run_now_to_row(&self, row: &mut SubscriptionRowState) {
+        if let Some(tracked) = self.run_now_tracker.get(&row.subscription_id) {
+            row.run_now = Some(tracked.state.clone());
+            if let Some(run_cmd) = tracked.state.run_command_id()
+                && row.active_run_command_id.is_none()
             {
-                return Some(row);
+                row.active_run_command_id = Some(run_cmd.to_owned());
             }
         }
-        None
     }
 
     fn find_row_mut(&mut self, subscription_id: &str) -> Option<&mut SubscriptionRowState> {
@@ -652,11 +705,24 @@ impl Feature for SubscriptionOps {
     type Metric = SubscriptionOpsMetric;
 
     fn view(&self) -> Self::View {
+        let groups = self
+            .groups
+            .values()
+            .cloned()
+            .map(|mut g| {
+                for row in &mut g.entries {
+                    self.apply_tracked_run_now_to_row(row);
+                }
+                g
+            })
+            .collect();
         SubscriptionOpsSnapshot {
             node_id: self.node_id.clone(),
             workspace_id: self.workspace_id.clone(),
-            groups: self.groups.values().cloned().collect(),
+            groups,
             paid_sync_preview: self.paid_sync_preview.clone(),
+            last_paid_sync_receipt: self.last_paid_sync_receipt.clone(),
+            in_flight_paid_sync_applies: self.paid_sync_apply_tasks.keys().cloned().collect(),
             loading_groups: self.loading_groups,
             last_error: self.last_error.clone(),
             closed: self.closed,
@@ -826,22 +892,21 @@ impl Feature for SubscriptionOps {
                     expected_revision,
                     defer,
                 } => {
-                    // Deduplicate rapid double-clicks while a RunNow request is still Pending (C02)!
-                    if let Some(row) = self.find_row(subscription_id)
-                        && let Some(RunNowState::Pending {
-                            request_id: existing,
-                        }) = &row.run_now
+                    // Deduplicate rapid double-clicks while a RunNow request is unresolved (C02, P1-20)!
+                    if let Some(tracked) = self.run_now_tracker.get(subscription_id)
+                        && tracked.is_unresolved()
                     {
                         cx.fact(SubscriptionOpsFact::RunNowPendingDeduplicated {
                             subscription_id: subscription_id.clone(),
-                            existing_request_id: existing.clone(),
+                            existing_request_id: tracked.request_id.clone(),
                         });
                         return;
                     }
+                    let pending_state = RunNowState::Pending {
+                        request_id: request_id.clone(),
+                    };
                     if let Some(row) = self.find_row_mut(subscription_id) {
-                        row.run_now = Some(RunNowState::Pending {
-                            request_id: request_id.clone(),
-                        });
+                        row.run_now = Some(pending_state.clone());
                     }
                     let task = cx.run(SubscriptionOpsWork::RunSubscriptionNow {
                         request_id: request_id.clone(),
@@ -852,9 +917,15 @@ impl Feature for SubscriptionOps {
                         query: false,
                         cancel: false,
                     });
-                    self.run_now_tasks.insert(
+                    self.run_now_tracker.insert(
                         subscription_id.clone(),
-                        (request_id.clone(), *expected_revision, task),
+                        TrackedRunNow {
+                            request_id: request_id.clone(),
+                            expected_revision: *expected_revision,
+                            state: pending_state,
+                            active_task: Some(task),
+                            withdraw_task: None,
+                        },
                     );
                 }
                 SubscriptionOpsIntent::WithdrawPendingRunNow {
@@ -862,12 +933,9 @@ impl Feature for SubscriptionOps {
                     request_id,
                     expected_revision,
                 } => {
-                    let allowed = self
-                        .find_row(subscription_id)
-                        .and_then(|r| r.run_now.as_ref())
-                        .is_some_and(|st| {
-                            st.can_withdraw_pending() && st.request_id() == request_id
-                        });
+                    let allowed = self.run_now_tracker.get(subscription_id).is_some_and(|t| {
+                        t.state.can_withdraw_pending() && t.request_id == *request_id
+                    });
                     if !allowed {
                         let reason =
                             "only pending RunNow wakeup requests may be withdrawn; running jobs must be cancelled explicitly"
@@ -876,54 +944,82 @@ impl Feature for SubscriptionOps {
                         cx.fact(SubscriptionOpsFact::ValidationRejected { reason });
                         return;
                     }
-                    cx.run(SubscriptionOpsWork::RunSubscriptionNow {
+                    let frozen_revision = self
+                        .run_now_tracker
+                        .get(subscription_id)
+                        .map_or(*expected_revision, |t| t.expected_revision);
+                    let task = cx.run(SubscriptionOpsWork::RunSubscriptionNow {
                         request_id: request_id.clone(),
                         workspace_id: self.workspace_id.clone(),
                         subscription_id: subscription_id.clone(),
-                        expected_revision: *expected_revision,
+                        expected_revision: frozen_revision,
                         defer: false,
                         query: false,
                         cancel: true,
                     });
+                    if let Some(tracked) = self.run_now_tracker.get_mut(subscription_id) {
+                        tracked.withdraw_task = Some(task);
+                    }
                 }
                 SubscriptionOpsIntent::ConnectionInterrupted { .. } => {
-                    let interrupted: Vec<(String, String, u64, TaskId)> =
-                        std::mem::take(&mut self.run_now_tasks)
-                            .into_iter()
-                            .map(|(sub_id, (req_id, rev, tid))| (sub_id, req_id, rev, tid))
-                            .collect();
-                    for (sub_id, req_id, _rev, tid) in interrupted {
-                        cx.cancel(tid);
+                    let mut interrupted_updates = Vec::new();
+                    for (sub_id, tracked) in &mut self.run_now_tracker {
+                        let had_in_flight =
+                            tracked.active_task.is_some() || tracked.withdraw_task.is_some();
+                        if let Some(tid) = tracked.active_task.take() {
+                            cx.cancel(tid);
+                        }
+                        if let Some(wtid) = tracked.withdraw_task.take() {
+                            cx.cancel(wtid);
+                        }
+                        if had_in_flight || matches!(tracked.state, RunNowState::Pending { .. }) {
+                            tracked.state = RunNowState::UnknownAwaitingReconcile {
+                                request_id: tracked.request_id.clone(),
+                            };
+                            interrupted_updates.push((sub_id.clone(), tracked.state.clone()));
+                        }
+                    }
+                    for (sub_id, state) in interrupted_updates {
                         if let Some(row) = self.find_row_mut(&sub_id) {
-                            row.run_now = Some(RunNowState::UnknownAwaitingReconcile {
-                                request_id: req_id,
-                            });
+                            row.run_now = Some(state);
                         }
                     }
                 }
                 SubscriptionOpsIntent::ReconcileRunNow => {
+                    // Reconcile from dedicated tracker map using FROZEN `expected_revision` (P1-20)!
                     let to_query: Vec<(String, String, u64)> = self
-                        .groups
-                        .values()
-                        .flat_map(|g| g.entries.iter())
-                        .filter_map(|row| match &row.run_now {
-                            Some(RunNowState::UnknownAwaitingReconcile { request_id }) => {
-                                Some((row.subscription_id.clone(), request_id.clone(), row.revision))
+                        .run_now_tracker
+                        .iter()
+                        .filter_map(|(sub_id, tracked)| {
+                            if tracked.active_task.is_none()
+                                && matches!(
+                                    tracked.state,
+                                    RunNowState::UnknownAwaitingReconcile { .. }
+                                )
+                            {
+                                Some((
+                                    sub_id.clone(),
+                                    tracked.request_id.clone(),
+                                    tracked.expected_revision,
+                                ))
+                            } else {
+                                None
                             }
-                            _ => None,
                         })
                         .collect();
-                    for (sub_id, req_id, rev) in to_query {
+                    for (sub_id, req_id, frozen_rev) in to_query {
                         let task = cx.run(SubscriptionOpsWork::RunSubscriptionNow {
-                            request_id: req_id.clone(),
+                            request_id: req_id,
                             workspace_id: self.workspace_id.clone(),
                             subscription_id: sub_id.clone(),
-                            expected_revision: rev,
+                            expected_revision: frozen_rev,
                             defer: false,
                             query: true,
                             cancel: false,
                         });
-                        self.run_now_tasks.insert(sub_id, (req_id, rev, task));
+                        if let Some(tracked) = self.run_now_tracker.get_mut(&sub_id) {
+                            tracked.active_task = Some(task);
+                        }
                     }
                 }
                 SubscriptionOpsIntent::SyncLiveProgress {
@@ -960,8 +1056,11 @@ impl Feature for SubscriptionOps {
                         return;
                     }
                     self.last_error = None;
+                    // Immediately invalidate the previous preview when starting a new preview (P1-21)
+                    // WITHOUT cancelling any already-submitted `ApplyPaidSync` command!
+                    self.paid_sync_preview = None;
                     cx.run_latest(
-                        &mut self.paid_sync_slot,
+                        &mut self.paid_sync_preview_slot,
                         SubscriptionOpsWork::PreviewPaidSync {
                             workspace_id: self.workspace_id.clone(),
                             provider_id: provider_id.clone(),
@@ -972,6 +1071,8 @@ impl Feature for SubscriptionOps {
                 }
                 SubscriptionOpsIntent::ConfirmApplyPaidSync {
                     command_id,
+                    preview_id,
+                    account_id,
                     pause_missing,
                 } => {
                     let Some(preview) = &self.paid_sync_preview else {
@@ -980,6 +1081,13 @@ impl Feature for SubscriptionOps {
                         cx.fact(SubscriptionOpsFact::PaidSyncRejected { reason });
                         return;
                     };
+                    if preview.preview_id != *preview_id || preview.account_id != *account_id {
+                        let reason = "paid-sync confirmation does not match displayed preview_id or account_id"
+                            .to_owned();
+                        self.last_error = Some(UiError::failed_precondition(reason.clone()));
+                        cx.fact(SubscriptionOpsFact::PaidSyncRejected { reason });
+                        return;
+                    }
                     if preview.node_id != self.node_id || preview.workspace_id != self.workspace_id {
                         let reason = "paid-sync preview node or workspace mismatch".to_owned();
                         self.last_error = Some(UiError::failed_precondition(reason.clone()));
@@ -993,25 +1101,30 @@ impl Feature for SubscriptionOps {
                         });
                         return;
                     }
+                    if self.paid_sync_apply_tasks.contains_key(command_id) {
+                        return;
+                    }
                     self.last_error = None;
-                    cx.run_latest(
-                        &mut self.paid_sync_slot,
-                        SubscriptionOpsWork::ApplyPaidSync {
-                            command_id: command_id.clone(),
-                            preview_id: preview.preview_id.clone(),
-                            node_id: preview.node_id.clone(),
-                            workspace_id: preview.workspace_id.clone(),
-                            provider: preview.provider.clone(),
-                            account_id: preview.account_id.clone(),
-                            batch_id: preview.batch_id.clone(),
-                            rule_version: preview.rule_version,
-                            pause_missing: *pause_missing,
-                            expect_complete: preview.complete,
-                        },
-                    );
+                    // Run submitted `ApplyPaidSync` in its own non-replaceable command map so
+                    // dismissing or replacing the preview NEVER cancels an in-flight write (P1-21)!
+                    let task = cx.run(SubscriptionOpsWork::ApplyPaidSync {
+                        command_id: command_id.clone(),
+                        preview_id: preview.preview_id.clone(),
+                        node_id: preview.node_id.clone(),
+                        workspace_id: preview.workspace_id.clone(),
+                        provider: preview.provider.clone(),
+                        account_id: preview.account_id.clone(),
+                        batch_id: preview.batch_id.clone(),
+                        rule_version: preview.rule_version,
+                        pause_missing: *pause_missing,
+                        expect_complete: preview.complete,
+                    });
+                    self.paid_sync_apply_tasks
+                        .insert(command_id.clone(), (preview.preview_id.clone(), task));
                 }
                 SubscriptionOpsIntent::CancelPaidSyncPreview => {
-                    cx.cancel_slot(&mut self.paid_sync_slot);
+                    // Cancels ONLY the read-only preview slot; NEVER cancels in-flight ApplyPaidSync (P1-21)!
+                    cx.cancel_slot(&mut self.paid_sync_preview_slot);
                     self.paid_sync_preview = None;
                 }
                 SubscriptionOpsIntent::LoadSubscriptionRuns { subscription_id } => {
@@ -1023,12 +1136,20 @@ impl Feature for SubscriptionOps {
                 SubscriptionOpsIntent::Close => {
                     self.closed = true;
                     cx.cancel_slot(&mut self.groups_slot);
-                    cx.cancel_slot(&mut self.paid_sync_slot);
+                    cx.cancel_slot(&mut self.paid_sync_preview_slot);
                     for task in std::mem::take(&mut self.group_page_slots).into_values() {
                         cx.cancel(task);
                     }
-                    for (_, _, task) in std::mem::take(&mut self.run_now_tasks).into_values() {
+                    for (_, task) in std::mem::take(&mut self.paid_sync_apply_tasks).into_values() {
                         cx.cancel(task);
+                    }
+                    for tracked in std::mem::take(&mut self.run_now_tracker).into_values() {
+                        if let Some(tid) = tracked.active_task {
+                            cx.cancel(tid);
+                        }
+                        if let Some(wtid) = tracked.withdraw_task {
+                            cx.cancel(wtid);
+                        }
                     }
                     cx.fact(SubscriptionOpsFact::Closed);
                 }
@@ -1073,13 +1194,43 @@ impl Feature for SubscriptionOps {
                                     .iter_mut()
                                     .find(|e| e.subscription_id == entry.subscription_id)
                                 {
+                                    let prev_live = slot.live_progress.clone();
                                     *slot = entry.clone();
+                                    if slot.live_progress.is_none() {
+                                        slot.live_progress = prev_live;
+                                    }
                                 } else {
                                     group.entries.push(entry.clone());
                                 }
                             }
                         } else {
-                            group.entries = entries.clone();
+                            let prev_live_map: BTreeMap<String, SubscriptionLiveProgress> = group
+                                .entries
+                                .iter()
+                                .filter_map(|e| {
+                                    e.live_progress
+                                        .clone()
+                                        .map(|p| (e.subscription_id.clone(), p))
+                                })
+                                .collect();
+                            group.entries = entries
+                                .iter()
+                                .cloned()
+                                .map(|mut row| {
+                                    if row.live_progress.is_none()
+                                        && let Some(prev_live) =
+                                            prev_live_map.get(&row.subscription_id)
+                                    {
+                                        row.live_progress = Some(prev_live.clone());
+                                    }
+                                    row
+                                })
+                                .collect();
+                        }
+                        for row in &mut group.entries {
+                            if let Some(tracked) = self.run_now_tracker.get(&row.subscription_id) {
+                                row.run_now = Some(tracked.state.clone());
+                            }
                         }
                         group.next_cursor = next_cursor.clone();
                         group.has_more = next_cursor.as_ref().is_some_and(|c| !c.is_empty());
@@ -1087,13 +1238,17 @@ impl Feature for SubscriptionOps {
                 }
                 SubscriptionOpsReply::SubscriptionUpserted { entry } => {
                     let provider_id = entry.draft.source_provider.clone();
+                    let tracked_state = self
+                        .run_now_tracker
+                        .get(&entry.subscription_id)
+                        .map(|t| t.state.clone());
                     if let Some(group) = self.groups.get_mut(&provider_id) {
                         if let Some(slot) = group
                             .entries
                             .iter_mut()
                             .find(|e| e.subscription_id == entry.subscription_id)
                         {
-                            // Preserve transient live_progress and prior settled summary if absent on upsert!
+                            // Preserve transient live_progress, tracked RunNow, and prior settled summary!
                             let prev_live = slot.live_progress.clone();
                             let prev_settled = slot.last_settled_run.clone();
                             *slot = (**entry).clone();
@@ -1103,8 +1258,15 @@ impl Feature for SubscriptionOps {
                             if slot.last_settled_run.is_none() {
                                 slot.last_settled_run = prev_settled;
                             }
+                            if let Some(rn) = tracked_state {
+                                slot.run_now = Some(rn);
+                            }
                         } else {
-                            group.entries.push((**entry).clone());
+                            let mut next_entry = (**entry).clone();
+                            if let Some(rn) = tracked_state {
+                                next_entry.run_now = Some(rn);
+                            }
+                            group.entries.push(next_entry);
                             group.total_subscription_count =
                                 group.total_subscription_count.saturating_add(1);
                         }
@@ -1114,12 +1276,37 @@ impl Feature for SubscriptionOps {
                     subscription_id,
                     state,
                 } => {
-                    if self
-                        .run_now_tasks
-                        .get(subscription_id)
-                        .is_some_and(|(_, _, tid)| tid == id)
+                    // Settle/update ONLY when task ID and request_id match the active tracked request (P1-20)!
+                    let matched = if let Some(tracked) = self.run_now_tracker.get_mut(subscription_id)
+                        && tracked.matches_reply(*id, state.request_id())
                     {
-                        self.run_now_tasks.remove(subscription_id);
+                        if tracked.active_task == Some(*id) {
+                            tracked.active_task = None;
+                        }
+                        if tracked.withdraw_task == Some(*id) {
+                            tracked.withdraw_task = None;
+                        }
+                        if matches!(
+                            state,
+                            RunNowState::Accepted { .. }
+                                | RunNowState::Reused { .. }
+                                | RunNowState::Rejected { .. }
+                                | RunNowState::Cancelled { .. }
+                        ) {
+                            if let Some(tid) = tracked.active_task.take() {
+                                cx.cancel(tid);
+                            }
+                            if let Some(wtid) = tracked.withdraw_task.take() {
+                                cx.cancel(wtid);
+                            }
+                        }
+                        tracked.state = state.clone();
+                        true
+                    } else {
+                        false
+                    };
+                    if !matched {
+                        return;
                     }
                     if let Some(row) = self.find_row_mut(subscription_id) {
                         if let Some(run_cmd) = state.run_command_id() {
@@ -1153,12 +1340,24 @@ impl Feature for SubscriptionOps {
                     subscription_id,
                     request_id,
                 } => {
-                    if self
-                        .run_now_tasks
-                        .get(subscription_id)
-                        .is_some_and(|(_, _, tid)| tid == id)
+                    let matched = if let Some(tracked) = self.run_now_tracker.get_mut(subscription_id)
+                        && tracked.matches_reply(*id, request_id)
                     {
-                        self.run_now_tasks.remove(subscription_id);
+                        if tracked.active_task == Some(*id) {
+                            tracked.active_task = None;
+                        }
+                        if tracked.withdraw_task == Some(*id) {
+                            tracked.withdraw_task = None;
+                        }
+                        tracked.state = RunNowState::UnknownAwaitingReconcile {
+                            request_id: request_id.clone(),
+                        };
+                        true
+                    } else {
+                        false
+                    };
+                    if !matched {
+                        return;
                     }
                     if let Some(row) = self.find_row_mut(subscription_id) {
                         row.run_now = Some(RunNowState::UnknownAwaitingReconcile {
@@ -1166,19 +1365,60 @@ impl Feature for SubscriptionOps {
                         });
                     }
                 }
-                SubscriptionOpsReply::PaidSyncPreviewLoaded { preview } => {
-                    if self.paid_sync_slot == Some(*id) {
-                        self.paid_sync_slot = None;
+                SubscriptionOpsReply::RunNowFailed {
+                    subscription_id,
+                    request_id,
+                    error,
+                } => {
+                    let Some(tracked) = self.run_now_tracker.get_mut(subscription_id) else {
+                        return;
+                    };
+                    if !tracked.matches_reply(*id, request_id) {
+                        return;
                     }
+                    let clear_pending = tracked.active_task == Some(*id)
+                        || (tracked.withdraw_task == Some(*id) && tracked.active_task.is_none());
+                    if tracked.withdraw_task == Some(*id) {
+                        tracked.withdraw_task = None;
+                    }
+                    if clear_pending {
+                        self.run_now_tracker.remove(subscription_id);
+                        if let Some(row) = self.find_row_mut(subscription_id)
+                            && row
+                                .run_now
+                                .as_ref()
+                                .is_some_and(|st| st.request_id() == request_id)
+                        {
+                            row.run_now = None;
+                        }
+                    }
+                    self.last_error = Some(error.clone());
+                }
+                SubscriptionOpsReply::PaidSyncPreviewLoaded { preview } => {
+                    if self.paid_sync_preview_slot != Some(*id) {
+                        return;
+                    }
+                    self.paid_sync_preview_slot = None;
                     self.paid_sync_preview = Some((**preview).clone());
                 }
                 SubscriptionOpsReply::PaidSyncApplied { receipt } => {
-                    if self.paid_sync_slot == Some(*id) {
-                        self.paid_sync_slot = None;
-                    }
-                    if let Some(preview) = &mut self.paid_sync_preview {
+                    self.paid_sync_apply_tasks
+                        .retain(|cmd_id, (_, tid)| cmd_id != &receipt.command_id && tid != id);
+                    self.last_paid_sync_receipt = Some((**receipt).clone());
+                    if let Some(preview) = &mut self.paid_sync_preview
+                        && preview.preview_id == receipt.preview_id
+                    {
                         preview.last_receipt = Some((**receipt).clone());
                     }
+                }
+                SubscriptionOpsReply::PaidSyncApplyFailed {
+                    command_id,
+                    provider_id: _,
+                    error,
+                } => {
+                    self.paid_sync_apply_tasks
+                        .retain(|cmd_id, (_, tid)| cmd_id != command_id && tid != id);
+                    self.last_error = Some(error.clone());
                 }
                 SubscriptionOpsReply::SubscriptionRunsLoaded {
                     subscription_id,
@@ -1193,8 +1433,8 @@ impl Feature for SubscriptionOps {
                         self.groups_slot = None;
                         self.loading_groups = false;
                     }
-                    if self.paid_sync_slot == Some(*id) {
-                        self.paid_sync_slot = None;
+                    if self.paid_sync_preview_slot == Some(*id) {
+                        self.paid_sync_preview_slot = None;
                     }
                     if let Some(pid) = provider_id {
                         if self.group_page_slots.get(pid) == Some(id) {
