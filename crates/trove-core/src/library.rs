@@ -11,19 +11,20 @@ use weft_core::{
     client::Client,
     items::{
         ApplyItemIntent, ApplyItems, ChildrenWindow, GetItem, ListItems, PageItemSchemaIssues,
-        QueryItemIntent, QueryItemPage, QueryItems,
+        PageItems, QueryItemIntent, QueryItemPage, QueryItems,
     },
 };
 
 pub use weft_core::items::{
-    Item, ItemBatchReceipt, ItemChildrenAnchor, ItemCommandIntent, ItemContentKind, ItemEdge,
-    ItemEdgePredicate, ItemEntry, ItemFile, ItemFilter, ItemIntentResult, ItemList, ItemMutation,
-    ItemMutationResult, ItemOrderTarget, ItemPredicate, ItemProperties, ItemPropertyEntry,
-    ItemPropertyFilter, ItemPropertyOperator, ItemPropertyOwner, ItemPropertyReadValue,
-    ItemPropertyState, ItemQuery, ItemQueryDepth, ItemQueryOrder, ItemQueryPage,
-    ItemQueryPageRequest, ItemQueryScope, ItemReadVersion, ItemRef, ItemRelationDirection,
-    ItemRelationFilter, ItemRelationMatch, ItemScalar, ItemSchemaIssueList, ItemSortDirection,
-    ItemSpaceKey, ItemSpaceState, ItemSummary, ItemVersion, MAX_ITEM_QUERY_PAGE_BYTES,
+    Item, ItemAppliedChange, ItemBatchReceipt, ItemChangePage, ItemChangeSummary,
+    ItemChildrenAnchor, ItemCommandIntent, ItemContentKind, ItemEdge, ItemEdgePredicate,
+    ItemEntry, ItemFile, ItemFilter, ItemIntentResult, ItemList, ItemMutation, ItemMutationResult,
+    ItemOrderTarget, ItemPredicate, ItemProperties, ItemPropertyEntry, ItemPropertyFilter,
+    ItemPropertyOperator, ItemPropertyOwner, ItemPropertyReadValue, ItemPropertyState, ItemQuery,
+    ItemQueryDepth, ItemQueryOrder, ItemQueryPage, ItemQueryPageRequest, ItemQueryScope,
+    ItemReadVersion, ItemRef, ItemRelationDirection, ItemRelationFilter, ItemRelationMatch,
+    ItemScalar, ItemSchemaIssueList, ItemSortDirection, ItemSpaceKey, ItemSpaceState, ItemSummary,
+    ItemVersion, MAX_ITEM_QUERY_PAGE_BYTES,
 };
 
 /// Borrows a Client's lifetime. Metadata works through direct calls, IPC and Connect.
@@ -51,9 +52,26 @@ impl Library {
         owner: std::sync::Arc<weft_core::service::Owner>,
         workspace_id: impl Into<String>,
     ) -> Self {
-        let mut library = Self::new(Client::direct(owner.clone()), workspace_id);
+        Self::local_with_client(Client::direct(owner.clone()), owner, workspace_id)
+    }
+
+    pub(crate) fn local_with_client(
+        client: Client,
+        owner: std::sync::Arc<weft_core::service::Owner>,
+        workspace_id: impl Into<String>,
+    ) -> Self {
+        let mut library = Self::new(client, workspace_id);
         library.search_owner = Some(owner);
         library
+    }
+
+    pub(crate) fn local_owner(&self) -> Option<&std::sync::Arc<weft_core::service::Owner>> {
+        self.search_owner.as_ref()
+    }
+
+    /// Store-side view query client sharing this library's connection and workspace.
+    pub fn view_query_client(&self) -> views::ViewQueryClient {
+        views::ViewQueryClient::from_library(self)
     }
 
     pub fn space(&self) -> ItemSpaceKey {
@@ -244,6 +262,114 @@ impl Library {
 
     pub async fn state(&self) -> Result<ItemSpaceState, ConnectError> {
         self.client.item_state(self.space()).await
+    }
+
+    /// Read committed change-log entries after `after` (bound to `epoch` when nonzero).
+    pub async fn changes(
+        &self,
+        epoch: Option<String>,
+        after: u64,
+        limit: u32,
+    ) -> Result<ItemChangePage, ConnectError> {
+        self.client
+            .item_changes(PageItems {
+                space: self.space(),
+                epoch,
+                after,
+                limit,
+            })
+            .await
+    }
+
+    /// Read a merged, checked `ItemChangeSummary` covering `(from, expected]` on the
+    /// store-holding `Owner`. Returns `Ok(None)` when no local `Owner` is attached, the
+    /// epoch changed, history was compacted, or the change window exceeds `max_touched_ids`.
+    pub(crate) async fn change_summary_since(
+        &self,
+        from: &ItemReadVersion,
+        expected: &ItemReadVersion,
+        max_pages: usize,
+        max_touched_ids: usize,
+    ) -> Result<Option<ItemChangeSummary>, ConnectError> {
+        let Some(owner) = self.search_owner.as_ref() else {
+            return Ok(None);
+        };
+        if from == expected {
+            return Ok(Some(ItemChangeSummary::default()));
+        }
+        if from.epoch != expected.epoch || from.change_head > expected.change_head {
+            return Ok(None);
+        }
+        let space = self.space();
+        let from_ver = from.clone();
+        let expected_ver = expected.clone();
+        owner
+            .storage(move |store| {
+                Box::pin(async move {
+                    let mut cursor = from_ver;
+                    let mut merged = ItemChangeSummary::default();
+                    let mut pages = 0usize;
+                    while cursor != expected_ver {
+                        if pages >= max_pages {
+                            return Ok(None);
+                        }
+                        pages += 1;
+                        let page = store
+                            .item_change_summary_window_through_filtered(
+                                &space,
+                                &cursor,
+                                &expected_ver,
+                                expected_ver.change_head,
+                                |_| true,
+                            )
+                            .await
+                            .map_err(|err| match err {
+                                weft_core::items::ItemError::StaleVersion => {
+                                    ConnectError::aborted("library version changed while reading change summary")
+                                }
+                                _ => ConnectError::internal("failed to read item change summary"),
+                            })?;
+                        let Some(page) = page else {
+                            return Ok(None);
+                        };
+                        if page.through.change_head <= cursor.change_head {
+                            return Ok(None);
+                        }
+                        let s = *page.summary;
+                        if s.definitions_changed
+                            || s.items_overflow
+                            || s.edges_overflow
+                            || s.sets_overflow
+                        {
+                            return Ok(None);
+                        }
+                        merged.touched_types.extend(s.touched_types);
+                        merged.membership_types.extend(s.membership_types);
+                        merged.title_types.extend(s.title_types);
+                        merged.properties.extend(s.properties);
+                        merged.relations.extend(s.relations);
+                        merged.files_changed |= s.files_changed;
+                        merged.touched_item_ids.extend(s.touched_item_ids);
+                        merged.created_item_ids.extend(s.created_item_ids);
+                        merged.membership_item_ids.extend(s.membership_item_ids);
+                        merged.title_item_ids.extend(s.title_item_ids);
+                        merged.untyped_item_ids.extend(s.untyped_item_ids);
+                        merged.file_item_ids.extend(s.file_item_ids);
+                        merged.edge_endpoint_ids.extend(s.edge_endpoint_ids);
+                        merged.existing_edges_changed |= s.existing_edges_changed;
+                        merged.edge_reparented |= s.edge_reparented;
+                        merged.added_edges.extend(s.added_edges);
+                        if merged.touched_item_ids.len() + merged.edge_endpoint_ids.len()
+                            > max_touched_ids
+                        {
+                            return Ok(None);
+                        }
+                        cursor = page.through;
+                    }
+                    Ok(Some(merged))
+                })
+            })
+            .await
     }
 
     /// Typed, owned space snapshots; consumers query affected pages instead of expanding all paths.

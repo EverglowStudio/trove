@@ -28,9 +28,10 @@ use trove_core::library::{
         engine::{ViewQueryRequest, ViewRowPayload},
         migration_tool::{
             LegacyProgramKind, LegacyViewEntry, LegacyViewSnapshot, MigrationFaultInjection,
-            WorkspaceRecoveryRecord, execute_migration, execute_migration_with_fault,
-            inventory_legacy_snapshot, plan_migration, reconcile_migration,
-            verify_mount_equivalence, verify_mount_equivalence_with_limit,
+            WorkspaceRecoveryRecord, dry_run_migration, execute_migration,
+            execute_migration_with_fault, inventory_legacy_snapshot, plan_migration,
+            reconcile_migration, validate_migration_subroots, verify_mount_equivalence,
+            verify_mount_equivalence_with_limit,
         },
         presets::{self, AppBuiltinMountRefs},
         read::ViewReadState,
@@ -257,6 +258,24 @@ async fn m01_inventory_conversion_id_map_and_reconciliation() {
     let (_owner, target) = open_library(&dir, "m01").await;
 
     let providers_25 = sample_providers(25);
+    let mut subroot_providers = providers_25[..2].to_vec();
+    subroot_providers.push(provider_spec(
+        "stash",
+        "Stash %2F",
+        NativeViewLayout::SourceTree,
+    ));
+    let _ = seed_work_with_file(
+        &target,
+        "M01 Stash Archive",
+        "stash",
+        1_741_564_800_000,
+        None,
+        "archive.jpg",
+        b"m01-stash",
+        2_048,
+        Some(("data", "data/archive.jpg")),
+    )
+    .await;
     let (rated_def, rated_match) = presets::rated_program().unwrap();
     let legacy_native_id = "11111111-1111-7111-8111-111111111111".to_owned();
     let legacy_date_id = "22222222-2222-7222-8222-222222222222".to_owned();
@@ -301,7 +320,7 @@ async fn m01_inventory_conversion_id_map_and_reconciliation() {
             LegacyViewEntry {
                 item_id: legacy_subroot_ref_id.clone(),
                 title: "Stash Subroot".into(),
-                program: legacy_preset_program(MountPresetKind::Native, &providers_25[..2]),
+                program: legacy_preset_program(MountPresetKind::Native, &subroot_providers),
                 enabled: true,
                 extra_properties: Default::default(),
                 subroot: vec!["Stash %2F".into(), "data".into()],
@@ -341,6 +360,22 @@ async fn m01_inventory_conversion_id_map_and_reconciliation() {
         active_view_id: Some(legacy_rated_id.clone()),
         tab_view_ids: vec![legacy_date_id.clone()],
     };
+
+    let dry_run = dry_run_migration(&target, &snapshot, Some(&recovery))
+        .await
+        .unwrap();
+    assert_eq!(dry_run.checked_mounts.len(), 4);
+    assert!(dry_run.checked_mounts.iter().all(|c| c.resolved));
+    assert!(
+        target
+            .view_store()
+            .list(String::new(), 64)
+            .await
+            .unwrap()
+            .entries
+            .is_empty(),
+        "dry-run must perform zero writes"
+    );
 
     let receipt = execute_migration(&target, &snapshot, Some(&recovery))
         .await
@@ -1719,4 +1754,209 @@ async fn p1_08_interrupted_migration_replay_after_rollback_recreates_live_items(
     let solo_id = &single_ok.id_map["solo-mount"];
     assert!(single_target.get(solo_id.clone()).await.unwrap().summary.alive);
     assert!(single_target.view_store().get(solo_id.clone()).await.is_ok());
+}
+
+// ============================================================================
+// M02: Migration dry-run & reconciliation reject syntactically valid nonexistent
+//      or file-targeted subroots before any write or publish
+// ============================================================================
+
+#[tokio::test]
+async fn m02_dry_run_and_reconcile_reject_nonexistent_and_file_subroots() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_owner, target) = open_library(&dir, "m02-subroot-dry-run").await;
+
+    let providers = vec![provider_spec(
+        "stash",
+        "Stash %2F",
+        NativeViewLayout::SourceTree,
+    )];
+
+    let ts = 1_741_564_800_000i64;
+    let (_w_stash, _a_stash, f_stash) = seed_work_with_file(
+        &target,
+        "Stash Archive",
+        "stash",
+        ts,
+        None,
+        "archive.jpg",
+        b"m02-dry-run-stash",
+        4_096,
+        Some(("data", "data/archive.jpg")),
+    )
+    .await;
+    let _ = seed_work_with_file(
+        &target,
+        "Local Imported",
+        "local",
+        ts + 1_000,
+        None,
+        "clip.jpg",
+        b"m02-dry-run-local",
+        2_048,
+        Some(("imported-files/2025", "imported-files/2025/clip.jpg")),
+    )
+    .await;
+
+    let make_snapshot = |subroot: Vec<String>| LegacyViewSnapshot {
+        entries: vec![LegacyViewEntry {
+            item_id: "subroot-view".into(),
+            title: "Subroot View".into(),
+            program: legacy_preset_program(MountPresetKind::Native, &providers),
+            enabled: true,
+            extra_properties: Default::default(),
+            subroot,
+            publish: true,
+            references_view_id: None,
+            read_only_scope: false,
+        }],
+    };
+
+    // 1. Syntactically valid but nonexistent nested subroot -> dry-run AND execute reject with
+    //    NotFound before any write or publish!
+    let missing_nested = make_snapshot(vec!["Stash %2F".into(), "does-not-exist".into()]);
+    let plan = plan_migration(&missing_nested).unwrap();
+    let err = dry_run_migration(&target, &missing_nested, None)
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, ErrorCode::NotFound);
+    let msg = err.message.as_deref().unwrap_or("");
+    assert!(
+        msg.contains("dry-run") && msg.contains("does-not-exist"),
+        "expected descriptive subroot error, got: {msg}"
+    );
+    assert_eq!(
+        validate_migration_subroots(&target, &plan)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::NotFound
+    );
+    assert_eq!(
+        execute_migration(&target, &missing_nested, None)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::NotFound
+    );
+    assert!(
+        target
+            .view_store()
+            .list(String::new(), 64)
+            .await
+            .unwrap()
+            .entries
+            .is_empty(),
+        "rejected dry-run / execute must leave zero view items written"
+    );
+
+    // 2. Syntactically valid nonexistent top-level subroot -> NotFound, zero writes.
+    let missing_top = make_snapshot(vec!["local".into(), "no-such-folder".into()]);
+    assert_eq!(
+        dry_run_migration(&target, &missing_top, None)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::NotFound
+    );
+
+    // 3. Subroot pointing to a file instead of a directory -> FailedPrecondition, zero writes.
+    let file_subroot = make_snapshot(vec!["Stash %2F".into(), "data".into(), "archive.jpg".into()]);
+    let file_err = dry_run_migration(&target, &file_subroot, None)
+        .await
+        .unwrap_err();
+    assert_eq!(file_err.code, ErrorCode::FailedPrecondition);
+    assert!(
+        target
+            .view_store()
+            .list(String::new(), 64)
+            .await
+            .unwrap()
+            .entries
+            .is_empty(),
+        "file-targeted subroot rejection must leave zero view items written"
+    );
+
+    // 4. Valid existing subroots succeed in dry-run (with zero writes), execute, and reconcile.
+    let valid_snapshot = LegacyViewSnapshot {
+        entries: vec![
+            LegacyViewEntry {
+                item_id: "stash-data".into(),
+                title: "Stash Data".into(),
+                program: legacy_preset_program(MountPresetKind::Native, &providers),
+                enabled: true,
+                extra_properties: Default::default(),
+                subroot: vec!["Stash %2F".into(), "data".into()],
+                publish: true,
+                references_view_id: None,
+                read_only_scope: false,
+            },
+            LegacyViewEntry {
+                item_id: "local-imported".into(),
+                title: "Local Imported".into(),
+                program: legacy_preset_program(MountPresetKind::Native, &providers),
+                enabled: true,
+                extra_properties: Default::default(),
+                subroot: vec!["local".into(), "imported-files".into()],
+                publish: true,
+                references_view_id: None,
+                read_only_scope: false,
+            },
+        ],
+    };
+
+    let dry_report = dry_run_migration(&target, &valid_snapshot, None)
+        .await
+        .unwrap();
+    assert_eq!(dry_report.checked_mounts.len(), 2);
+    assert!(
+        dry_report
+            .checked_mounts
+            .iter()
+            .all(|e| e.resolved && e.subroot_depth == 2)
+    );
+    assert!(
+        target
+            .view_store()
+            .list(String::new(), 64)
+            .await
+            .unwrap()
+            .entries
+            .is_empty(),
+        "successful dry-run must still perform zero writes"
+    );
+
+    let receipt = execute_migration(&target, &valid_snapshot, None)
+        .await
+        .unwrap();
+    let clean = reconcile_migration(&target, &valid_snapshot, &receipt, &[])
+        .await
+        .unwrap();
+    assert!(clean.is_clean(), "mismatches: {:?}", clean.mismatches);
+
+    // 5. Deleting the only file under `Stash %2F/data` invalidates that subroot ->
+    //    `reconcile_migration` MUST surface the failure instead of only opening root!
+    target
+        .apply(
+            new_id(),
+            None,
+            vec![ItemMutation::Delete {
+                item: ItemRef::Id(f_stash),
+            }],
+        )
+        .await
+        .unwrap();
+    let broken = reconcile_migration(&target, &valid_snapshot, &receipt, &[])
+        .await
+        .unwrap();
+    assert!(!broken.is_clean());
+    assert!(
+        broken.entries.iter().any(|e| !e.mount_open_ok),
+        "expected broken subroot entry to report mount_open_ok == false"
+    );
+    assert!(
+        broken.mismatches.iter().any(|m| m.contains("subroot")),
+        "expected reconciliation mismatch to cite subroot failure, got: {:?}",
+        broken.mismatches
+    );
 }

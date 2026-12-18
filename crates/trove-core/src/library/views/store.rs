@@ -379,6 +379,32 @@ impl<'a> ViewStore<'a> {
         self.open_mount_inner(item_id, runtime_providers).await
     }
 
+    /// Compile an unpersisted `ViewMountSpec` against the current library read state and
+    /// verify that `subroot` resolves to an existing directory (failing closed with
+    /// `NotFound` or `FailedPrecondition` when missing or pointing to a file).
+    /// Performs zero writes; shared by migration dry-run validation before any publish.
+    pub async fn validate_mount_subroot(
+        &self,
+        mount: &ViewMountSpec,
+        subroot: &[String],
+    ) -> Result<(ViewPlan, DirectoryKey), ConnectError> {
+        Box::pin(async move {
+            let state = self.library.state().await?;
+            let plan = ViewPlan::from_compiled(
+                mount.definition.clone(),
+                mount.matching.clone(),
+                &ViewReadState {
+                    space: state.key.clone(),
+                    version: (&state).into(),
+                },
+            )?;
+            let effective_root = Box::pin(self.resolve_subroot(&plan, subroot)).await?;
+            plan.check_generation(&self.library.state().await?)?;
+            Ok((plan, effective_root))
+        })
+        .await
+    }
+
     async fn open_mount_plan(
         &self,
         item_id: String,

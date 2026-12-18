@@ -1,34 +1,43 @@
-//! Bounded batch read helpers respecting Weft's 128-owner and 32-path limits.
+//! Bounded batch read helpers respecting Weft's 128-owner and 32-path limits,
+//! using bounded concurrency and avoiding per-page `COUNT(*)` scans.
 
 use crate::library::{
-    ItemEdgePredicate, ItemFilter, ItemPredicate, ItemProperties, ItemQuery, ItemQueryPageRequest,
-    ItemQueryScope, ItemReadVersion, ItemRelationDirection, ItemSummary, Library,
+    ItemEdgePredicate, ItemFilter, ItemPredicate, ItemProperties, ItemQuery, ItemQueryScope,
+    ItemReadVersion, ItemRelationDirection, ItemSummary, Library,
 };
+use futures::{StreamExt, TryStreamExt, stream};
 use std::collections::{BTreeMap, BTreeSet};
 use weft_core::{
-    ConnectError,
+    ConnectError, ErrorCode,
     items::{
-        DateRelationStep, ItemAssertion, ItemAssertionOrder, ItemAssertionRequest,
-        ItemAssertionSelection, ItemPropertyOwner, ItemPropertyReadRequest, ItemSelection,
-        ItemSelectionScope, ReadItemProperties, SelectionAssertions,
+        DateRelationStep, FirstRelated, ItemAssertion, ItemAssertionOrder, ItemAssertionRequest,
+        ItemAssertionSelection, ItemFirstRelatedRequest, ItemPropertyOwner,
+        ItemPropertyReadRequest, ItemSelection, ItemSelectionScope, ReadItemProperties,
+        SelectionAssertions,
     },
 };
 
-/// Maximum owners per `item_properties` batch (Weft storage hard limit).
+/// Maximum owners per `item_properties` / `item_first_related` batch (Weft storage hard limit).
 pub const MAX_PROPERTY_BATCH_OWNERS: usize = 128;
 /// Maximum property paths per `item_properties` batch (Weft storage hard limit).
 pub const MAX_PROPERTY_BATCH_PATHS: usize = 32;
 /// Maximum unit IDs per `item_selection_assertions` batch.
 pub const MAX_ASSERTION_BATCH_UNITS: usize = 64;
-/// Maximum rows fetched per `item_query_page` step.
+/// Maximum rows fetched per `item_query` step.
 pub const MAX_QUERY_PAGE_LIMIT: u32 = 128;
+/// Maximum concurrent in-flight batched read RPCs / storage tasks.
+pub const BATCH_READ_CONCURRENCY: usize = 8;
 
-fn scope_supports_query_page(scope: &ItemQueryScope) -> bool {
-    matches!(scope, ItemQueryScope::All | ItemQueryScope::Reachable { .. })
+fn is_property_not_indexed_error(err: &ConnectError) -> bool {
+    err.code == ErrorCode::FailedPrecondition
+        && err
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("no enabled value index"))
 }
 
 /// Fetch all live visible Items matching `type_id` within `scope` at one pinned
-/// `read_version`, hydrating up to 32 properties per batch.
+/// `read_version`, hydrating up to 32 properties per batch without per-page `COUNT(*)`.
 pub async fn fetch_items_of_type(
     library: &Library,
     scope: &ItemQueryScope,
@@ -47,57 +56,53 @@ pub async fn fetch_items_of_type(
         properties: Vec::new(),
     }
     .into();
-    let predicate = match extra_predicate {
+    let predicate = match &extra_predicate {
         Some(extra) => ItemPredicate::And {
-            predicates: vec![type_predicate, extra],
+            predicates: vec![type_predicate.clone(), extra.clone()],
         },
-        None => type_predicate,
+        None => type_predicate.clone(),
     };
 
-    if scope_supports_query_page(scope) {
-        let path_vecs: Vec<Vec<String>> = paths.iter().map(|p| vec![(*p).into()]).collect();
-        let mut out = Vec::new();
-        let mut after = String::new();
-        loop {
-            let page = library
-                .query_page(ItemQueryPageRequest {
-                    query: ItemQuery {
-                        scope: scope.clone(),
-                        predicate: predicate.clone(),
-                        order: Vec::new(),
-                    },
-                    paths: path_vecs.clone(),
-                    after: after.clone(),
-                    limit: MAX_QUERY_PAGE_LIMIT,
-                })
-                .await?;
-            if page.version != *read_version {
-                return Err(ConnectError::aborted(
-                    "library version changed during view query",
-                ));
-            }
-            for (entry, prop_entry) in page.page.entries.into_iter().zip(page.properties) {
-                if !entry.item.alive {
-                    continue;
-                }
-                let mut props = ItemProperties::new();
-                for val in prop_entry.values {
-                    if let (Some(key), Some(v)) = (val.path.first(), val.value) {
-                        props.insert(key.clone(), v);
-                    }
-                }
-                out.push((entry.item, props));
-            }
-            if !page.page.has_more || page.page.through.is_empty() {
-                break;
-            }
-            after = page.page.through;
+    let summaries = match scan_item_summaries(library, scope, &predicate).await {
+        Ok(rows) => rows,
+        Err(err) if extra_predicate.is_some() && is_property_not_indexed_error(&err) => {
+            scan_item_summaries(library, scope, &type_predicate).await?
         }
-        return Ok(out);
+        Err(err) => return Err(err),
+    };
+
+    let state_ver = ItemReadVersion::from(&library.state().await?);
+    if state_ver != *read_version {
+        return Err(ConnectError::aborted(
+            "library version changed during view query",
+        ));
+    }
+    if summaries.is_empty() {
+        return Ok(Vec::new());
+    }
+    if paths.is_empty() {
+        return Ok(summaries
+            .into_iter()
+            .map(|s| (s, ItemProperties::new()))
+            .collect());
     }
 
-    // Edge-traversal scopes (`Children` / `Parents`) are served by `library.query(...)`,
-    // followed by bounded batch property hydration checked against `read_version`.
+    let ids: Vec<String> = summaries.iter().map(|s| s.id.clone()).collect();
+    let mut props_map = fetch_item_properties_batched(library, &ids, paths, read_version).await?;
+    Ok(summaries
+        .into_iter()
+        .map(|s| {
+            let props = props_map.remove(&s.id).unwrap_or_default();
+            (s, props)
+        })
+        .collect())
+}
+
+async fn scan_item_summaries(
+    library: &Library,
+    scope: &ItemQueryScope,
+    predicate: &ItemPredicate,
+) -> Result<Vec<ItemSummary>, ConnectError> {
     let mut seen = BTreeSet::new();
     let mut summaries = Vec::new();
     let mut after = String::new();
@@ -123,25 +128,11 @@ pub async fn fetch_items_of_type(
         }
         after = page.through;
     }
-    let state_ver = ItemReadVersion::from(&library.state().await?);
-    if state_ver != *read_version {
-        return Err(ConnectError::aborted(
-            "library version changed during view query",
-        ));
-    }
-    let ids: Vec<String> = summaries.iter().map(|s| s.id.clone()).collect();
-    let mut props_map = fetch_item_properties_batched(library, &ids, paths, read_version).await?;
-    Ok(summaries
-        .into_iter()
-        .map(|s| {
-            let props = props_map.remove(&s.id).unwrap_or_default();
-            (s, props)
-        })
-        .collect())
+    Ok(summaries)
 }
 
 /// Fetch specific live visible Items by ID within `scope` at one pinned `read_version`,
-/// hydrating up to 32 properties per batch.
+/// hydrating up to 32 properties per batch with bounded concurrency.
 pub async fn fetch_items_by_ids(
     library: &Library,
     scope: &ItemQueryScope,
@@ -164,86 +155,64 @@ pub async fn fetch_items_by_ids(
         return Ok(BTreeMap::new());
     }
 
-    if scope_supports_query_page(scope) {
-        let path_vecs: Vec<Vec<String>> = paths.iter().map(|p| vec![(*p).into()]).collect();
-        let mut out = BTreeMap::new();
-        for chunk in unique_ids.chunks(MAX_PROPERTY_BATCH_OWNERS) {
+    let chunks: Vec<Vec<String>> = unique_ids
+        .chunks(MAX_PROPERTY_BATCH_OWNERS)
+        .map(|c| c.to_vec())
+        .collect();
+
+    let chunk_maps: Vec<BTreeMap<String, ItemSummary>> = stream::iter(chunks)
+        .map(|chunk| async move {
+            let mut local = BTreeMap::new();
             let mut after = String::new();
             loop {
                 let page = library
-                    .query_page(ItemQueryPageRequest {
-                        query: ItemQuery {
+                    .query(
+                        ItemQuery {
                             scope: scope.clone(),
-                            predicate: ItemPredicate::Ids {
-                                ids: chunk.to_vec(),
-                            },
+                            predicate: ItemPredicate::Ids { ids: chunk.clone() },
                             order: Vec::new(),
                         },
-                        paths: path_vecs.clone(),
-                        after: after.clone(),
-                        limit: MAX_QUERY_PAGE_LIMIT,
-                    })
+                        after.clone(),
+                        MAX_QUERY_PAGE_LIMIT,
+                    )
                     .await?;
-                if page.version != *read_version {
-                    return Err(ConnectError::aborted(
-                        "library version changed during page hydration",
-                    ));
-                }
-                for (entry, prop_entry) in page.page.entries.into_iter().zip(page.properties) {
-                    if !entry.item.alive {
-                        continue;
+                for entry in page.entries {
+                    if entry.item.alive {
+                        local.entry(entry.item.id.clone()).or_insert(entry.item);
                     }
-                    let mut props = ItemProperties::new();
-                    for val in prop_entry.values {
-                        if let (Some(key), Some(v)) = (val.path.first(), val.value) {
-                            props.insert(key.clone(), v);
-                        }
-                    }
-                    out.insert(entry.item.id.clone(), (entry.item, props));
                 }
-                if !page.page.has_more || page.page.through.is_empty() {
+                if !page.has_more || page.through.is_empty() {
                     break;
                 }
-                after = page.page.through;
+                after = page.through;
             }
-        }
-        return Ok(out);
-    }
+            Ok::<_, ConnectError>(local)
+        })
+        .buffer_unordered(BATCH_READ_CONCURRENCY)
+        .try_collect()
+        .await?;
 
     let mut summaries = BTreeMap::new();
-    for chunk in unique_ids.chunks(MAX_PROPERTY_BATCH_OWNERS) {
-        let mut after = String::new();
-        loop {
-            let page = library
-                .query(
-                    ItemQuery {
-                        scope: scope.clone(),
-                        predicate: ItemPredicate::Ids {
-                            ids: chunk.to_vec(),
-                        },
-                        order: Vec::new(),
-                    },
-                    after.clone(),
-                    MAX_QUERY_PAGE_LIMIT,
-                )
-                .await?;
-            for entry in page.entries {
-                if entry.item.alive {
-                    summaries.entry(entry.item.id.clone()).or_insert(entry.item);
-                }
-            }
-            if !page.has_more || page.through.is_empty() {
-                break;
-            }
-            after = page.through;
-        }
+    for map in chunk_maps {
+        summaries.extend(map);
     }
+
     let state_ver = ItemReadVersion::from(&library.state().await?);
     if state_ver != *read_version {
         return Err(ConnectError::aborted(
             "library version changed during page hydration",
         ));
     }
+    if summaries.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    if paths.is_empty() {
+        return Ok(summaries
+            .into_iter()
+            .map(|(id, summary)| (id, (summary, ItemProperties::new())))
+            .collect());
+    }
+
     let found_ids: Vec<String> = summaries.keys().cloned().collect();
     let mut props_map =
         fetch_item_properties_batched(library, &found_ids, paths, read_version).await?;
@@ -273,71 +242,48 @@ pub async fn filter_ids_in_scope(
     if unique_ids.is_empty() {
         return Ok(BTreeSet::new());
     }
-    let mut allowed = BTreeSet::new();
-    if scope_supports_query_page(scope) {
-        for chunk in unique_ids.chunks(MAX_PROPERTY_BATCH_OWNERS) {
+    let chunks: Vec<Vec<String>> = unique_ids
+        .chunks(MAX_PROPERTY_BATCH_OWNERS)
+        .map(|c| c.to_vec())
+        .collect();
+
+    let chunk_sets: Vec<BTreeSet<String>> = stream::iter(chunks)
+        .map(|chunk| async move {
+            let mut local = BTreeSet::new();
             let mut after = String::new();
             loop {
                 let page = library
-                    .query_page(ItemQueryPageRequest {
-                        query: ItemQuery {
+                    .query(
+                        ItemQuery {
                             scope: scope.clone(),
-                            predicate: ItemPredicate::Ids {
-                                ids: chunk.to_vec(),
-                            },
+                            predicate: ItemPredicate::Ids { ids: chunk.clone() },
                             order: Vec::new(),
                         },
-                        paths: Vec::new(),
-                        after: after.clone(),
-                        limit: MAX_QUERY_PAGE_LIMIT,
-                    })
+                        after.clone(),
+                        MAX_QUERY_PAGE_LIMIT,
+                    )
                     .await?;
-                if page.version != *read_version {
-                    return Err(ConnectError::aborted(
-                        "library version changed during scope admission check",
-                    ));
-                }
-                for entry in page.page.entries {
+                for entry in page.entries {
                     if entry.item.alive {
-                        allowed.insert(entry.item.id);
+                        local.insert(entry.item.id);
                     }
                 }
-                if !page.page.has_more || page.page.through.is_empty() {
+                if !page.has_more || page.through.is_empty() {
                     break;
                 }
-                after = page.page.through;
+                after = page.through;
             }
-        }
-        return Ok(allowed);
+            Ok::<_, ConnectError>(local)
+        })
+        .buffer_unordered(BATCH_READ_CONCURRENCY)
+        .try_collect()
+        .await?;
+
+    let mut allowed = BTreeSet::new();
+    for set in chunk_sets {
+        allowed.extend(set);
     }
 
-    for chunk in unique_ids.chunks(MAX_PROPERTY_BATCH_OWNERS) {
-        let mut after = String::new();
-        loop {
-            let page = library
-                .query(
-                    ItemQuery {
-                        scope: scope.clone(),
-                        predicate: ItemPredicate::Ids {
-                            ids: chunk.to_vec(),
-                        },
-                        order: Vec::new(),
-                    },
-                    after.clone(),
-                    MAX_QUERY_PAGE_LIMIT,
-                )
-                .await?;
-            for entry in page.entries {
-                if entry.item.alive {
-                    allowed.insert(entry.item.id);
-                }
-            }
-            if !page.has_more || page.through.is_empty() {
-                break;
-            }
-            after = page.through;
-        }
-    }
     let state_ver = ItemReadVersion::from(&library.state().await?);
     if state_ver != *read_version {
         return Err(ConnectError::aborted(
@@ -362,6 +308,85 @@ pub async fn filter_live_ids_in_scope(
         return Ok(ids.iter().cloned().collect());
     }
     filter_ids_in_scope(library, scope, ids, read_version).await
+}
+
+/// Batch-fetch the first live visible related Item per unit along `(relation, direction)`
+/// in chunks of `<= 128` units using bounded concurrency (`item_first_related`), avoiding
+/// full assertion payload enumeration when only existence or a witness target is needed.
+pub async fn fetch_first_related_batched(
+    library: &Library,
+    unit_ids: &[String],
+    relation: &str,
+    direction: ItemRelationDirection,
+    target_type: Option<&str>,
+    read_version: &ItemReadVersion,
+) -> Result<BTreeMap<String, Option<ItemSummary>>, ConnectError> {
+    if unit_ids.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let target_predicate = match target_type {
+        Some(ty) => ItemFilter {
+            types: vec![ty.into()],
+            properties: Vec::new(),
+        }
+        .into(),
+        None => ItemPredicate::default(),
+    };
+    let step = DateRelationStep {
+        relation: relation.into(),
+        direction,
+        edge_predicate: ItemEdgePredicate::default(),
+        target_predicate,
+    };
+
+    let chunks: Vec<Vec<String>> = unit_ids
+        .chunks(MAX_PROPERTY_BATCH_OWNERS)
+        .map(|c| c.to_vec())
+        .collect();
+
+    let results: Vec<Vec<(String, Option<ItemSummary>)>> = stream::iter(chunks)
+        .map(|chunk| {
+            let step = step.clone();
+            let expected = read_version.clone();
+            async move {
+                let page = library
+                    .client
+                    .item_first_related(FirstRelated {
+                        space: library.space(),
+                        request: ItemFirstRelatedRequest {
+                            unit_ids: chunk,
+                            steps: vec![step],
+                            expected: expected.clone(),
+                        },
+                    })
+                    .await?;
+                if page.version != expected {
+                    return Err(ConnectError::aborted(
+                        "library version changed during first_related lookup",
+                    ));
+                }
+                Ok::<_, ConnectError>(
+                    page.entries
+                        .into_iter()
+                        .map(|e| {
+                            let target = e.target.filter(|t| t.alive);
+                            (e.unit_id, target)
+                        })
+                        .collect(),
+                )
+            }
+        })
+        .buffer_unordered(BATCH_READ_CONCURRENCY)
+        .try_collect()
+        .await?;
+
+    let mut out = BTreeMap::new();
+    for batch in results {
+        for (unit_id, target) in batch {
+            out.insert(unit_id, target);
+        }
+    }
+    Ok(out)
 }
 
 /// Batch-fetch live visible assertions along `(relation, direction)` from `unit_ids`
@@ -408,8 +433,8 @@ pub async fn fetch_scoped_assertions_batched(
     Ok(rows_by_unit)
 }
 
-/// Batch-hydrate Item properties in bounded chunks of `<= 128` owners and `<= 32` paths,
-/// strictly checked against `read_version`.
+/// Batch-hydrate Item properties in bounded chunks of `<= 128` owners and `<= 32` paths
+/// with bounded concurrency, strictly checked against `read_version`.
 pub async fn fetch_item_properties_batched(
     library: &Library,
     item_ids: &[String],
@@ -420,6 +445,8 @@ pub async fn fetch_item_properties_batched(
     if item_ids.is_empty() || paths.is_empty() {
         return Ok(out);
     }
+
+    let mut tasks: Vec<(Vec<Vec<String>>, Vec<ItemPropertyOwner>)> = Vec::new();
     for path_chunk in paths.chunks(MAX_PROPERTY_BATCH_PATHS) {
         let path_vecs: Vec<Vec<String>> = path_chunk.iter().map(|p| vec![(*p).into()]).collect();
         for id_chunk in item_ids.chunks(MAX_PROPERTY_BATCH_OWNERS) {
@@ -427,29 +454,44 @@ pub async fn fetch_item_properties_batched(
                 .iter()
                 .map(|id| ItemPropertyOwner::Item { id: id.clone() })
                 .collect();
-            let page = library
-                .client
-                .item_properties(ReadItemProperties {
-                    space: library.space(),
-                    request: ItemPropertyReadRequest {
-                        owners,
-                        paths: path_vecs.clone(),
-                        expected: read_version.clone(),
-                    },
-                })
-                .await?;
-            if page.version != *read_version {
-                return Err(ConnectError::aborted(
-                    "library version changed during batched property hydration",
-                ));
+            tasks.push((path_vecs.clone(), owners));
+        }
+    }
+
+    let pages = stream::iter(tasks)
+        .map(|(path_vecs, owners)| {
+            let expected = read_version.clone();
+            async move {
+                let page = library
+                    .client
+                    .item_properties(ReadItemProperties {
+                        space: library.space(),
+                        request: ItemPropertyReadRequest {
+                            owners,
+                            paths: path_vecs,
+                            expected: expected.clone(),
+                        },
+                    })
+                    .await?;
+                if page.version != expected {
+                    return Err(ConnectError::aborted(
+                        "library version changed during batched property hydration",
+                    ));
+                }
+                Ok::<_, ConnectError>(page.entries)
             }
-            for entry in page.entries {
-                if let ItemPropertyOwner::Item { id } = entry.owner {
-                    let map = out.entry(id).or_default();
-                    for val in entry.values {
-                        if let (Some(key), Some(v)) = (val.path.first(), val.value) {
-                            map.insert(key.clone(), v);
-                        }
+        })
+        .buffer_unordered(BATCH_READ_CONCURRENCY)
+        .try_collect::<Vec<_>>()
+        .await?;
+
+    for entries in pages {
+        for entry in entries {
+            if let ItemPropertyOwner::Item { id } = entry.owner {
+                let map = out.entry(id).or_default();
+                for val in entry.values {
+                    if let (Some(key), Some(v)) = (val.path.first(), val.value) {
+                        map.insert(key.clone(), v);
                     }
                 }
             }
@@ -459,7 +501,7 @@ pub async fn fetch_item_properties_batched(
 }
 
 /// Batch-fetch live visible assertions along `(relation, direction)` from `unit_ids`
-/// in chunks of `<= 64` anchors, checked against `read_version`.
+/// in chunks of `<= 64` anchors with bounded concurrency, checked against `read_version`.
 pub async fn fetch_assertions_batched(
     library: &Library,
     unit_ids: &[String],
@@ -490,67 +532,88 @@ pub async fn fetch_assertions_batched(
     let generation = serde_json::to_string(read_version)
         .map_err(|_| ConnectError::internal("read version encoding failed"))?;
 
-    for chunk in unit_ids.chunks(MAX_ASSERTION_BATCH_UNITS) {
-        let mut after = String::new();
-        loop {
-            let page = library
-                .client
-                .item_selection_assertions(SelectionAssertions {
-                    space: library.space(),
-                    request: ItemAssertionRequest {
-                        selection: ItemAssertionSelection {
-                            scope: ItemSelectionScope {
-                                selection: ItemSelection::Query {
-                                    query: ItemQuery {
-                                        scope: ItemQueryScope::All,
-                                        predicate: ItemPredicate::Ids {
-                                            ids: chunk.to_vec(),
+    let chunks: Vec<Vec<String>> = unit_ids
+        .chunks(MAX_ASSERTION_BATCH_UNITS)
+        .map(|c| c.to_vec())
+        .collect();
+
+    let chunk_results: Vec<BTreeMap<String, Vec<ItemAssertion>>> = stream::iter(chunks)
+        .map(|chunk| {
+            let step = step.clone();
+            let generation = generation.clone();
+            let order = order.clone();
+            let expected = read_version.clone();
+            async move {
+                let mut local: BTreeMap<String, Vec<ItemAssertion>> = BTreeMap::new();
+                let mut after = String::new();
+                loop {
+                    let page = library
+                        .client
+                        .item_selection_assertions(SelectionAssertions {
+                            space: library.space(),
+                            request: ItemAssertionRequest {
+                                selection: ItemAssertionSelection {
+                                    scope: ItemSelectionScope {
+                                        selection: ItemSelection::Query {
+                                            query: ItemQuery {
+                                                scope: ItemQueryScope::All,
+                                                predicate: ItemPredicate::Ids { ids: chunk.clone() },
+                                                order: Vec::new(),
+                                            },
                                         },
-                                        order: Vec::new(),
+                                        groups: Vec::new(),
+                                        unit_predicate: ItemPredicate::default(),
+                                        generation: generation.clone(),
                                     },
+                                    steps: vec![step.clone()],
+                                    groups: Vec::new(),
+                                    dates: None,
+                                    expected: expected.clone(),
                                 },
-                                groups: Vec::new(),
-                                unit_predicate: ItemPredicate::default(),
-                                generation: generation.clone(),
+                                order: order.clone(),
+                                identity: None,
+                                after: after.clone(),
+                                limit: MAX_QUERY_PAGE_LIMIT,
                             },
-                            steps: vec![step.clone()],
-                            groups: Vec::new(),
-                            dates: None,
-                            expected: read_version.clone(),
-                        },
-                        order: order.clone(),
-                        identity: None,
-                        after: after.clone(),
-                        limit: MAX_QUERY_PAGE_LIMIT,
-                    },
-                })
-                .await?;
-            if page.version != *read_version {
-                return Err(ConnectError::aborted(
-                    "library version changed during assertion hydration",
-                ));
-            }
-            for row in page.entries {
-                if !row.edge.alive || !row.edge.visible || !row.item.alive {
-                    continue;
-                }
-                let expected_endpoints = match direction {
-                    ItemRelationDirection::Outgoing => {
-                        row.edge.parent == row.unit_id && row.edge.child == row.item.id
+                        })
+                        .await?;
+                    if page.version != expected {
+                        return Err(ConnectError::aborted(
+                            "library version changed during assertion hydration",
+                        ));
                     }
-                    ItemRelationDirection::Incoming => {
-                        row.edge.child == row.unit_id && row.edge.parent == row.item.id
+                    for row in page.entries {
+                        if !row.edge.alive || !row.edge.visible || !row.item.alive {
+                            continue;
+                        }
+                        let expected_endpoints = match direction {
+                            ItemRelationDirection::Outgoing => {
+                                row.edge.parent == row.unit_id && row.edge.child == row.item.id
+                            }
+                            ItemRelationDirection::Incoming => {
+                                row.edge.child == row.unit_id && row.edge.parent == row.item.id
+                            }
+                        };
+                        if !expected_endpoints {
+                            continue;
+                        }
+                        local.entry(row.unit_id.clone()).or_default().push(row);
                     }
-                };
-                if !expected_endpoints {
-                    continue;
+                    if !page.has_more || page.through.is_empty() {
+                        break;
+                    }
+                    after = page.through;
                 }
-                out.entry(row.unit_id.clone()).or_default().push(row);
+                Ok::<_, ConnectError>(local)
             }
-            if !page.has_more || page.through.is_empty() {
-                break;
-            }
-            after = page.through;
+        })
+        .buffer_unordered(BATCH_READ_CONCURRENCY)
+        .try_collect()
+        .await?;
+
+    for map in chunk_results {
+        for (unit_id, rows) in map {
+            out.entry(unit_id).or_default().extend(rows);
         }
     }
     Ok(out)

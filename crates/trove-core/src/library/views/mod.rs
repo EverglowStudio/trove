@@ -33,6 +33,7 @@ pub mod read;
 mod readable_names;
 pub mod registry;
 pub mod schema;
+pub mod service;
 pub mod store;
 mod types;
 
@@ -40,12 +41,16 @@ mod types;
 pub use compiler::{ViewCompilationCache, ViewCompiler, ViewReadSnapshot};
 
 pub use engine::{
-    AggregatedWork, AggregatedWorkMember, AppViewEngine, CursorSortKey, PageDirection,
-    SimilarClusterInfo, SimilarMemberRow, SimilarWorkBinding, SortAtom, VIEW_CURSOR_VERSION,
-    ViewAnchor, ViewCursor, ViewIndexCacheStats, ViewQueryPage, ViewQueryRequest, ViewResultRow,
-    ViewRowPayload, ViewSectionHeader, WorkRepresentation, canonical_random_key,
-    canonical_random_key_hex, canonicalize_scope, compare_random_siblings, cursor_binding_digest,
-    generate_random_seed, scope_binding_digest,
+    AggregatedWork, AggregatedWorkMember, AppViewEngine, CursorSortKey,
+    DEFAULT_VIEW_INDEX_CACHE_MAX_TOTAL_ROWS, PageDirection, ResolvedSimilarClusterMembers,
+    ResolvedWorkMembers, SimilarClusterInfo, SimilarMemberRow, SimilarWorkBinding, SortAtom,
+    VIEW_CURSOR_VERSION, ViewAnchor, ViewCursor, ViewIndexCacheStats, ViewProjectionStats,
+    ViewQueryPage, ViewQueryRequest, ViewResultRow, ViewRowPayload, ViewSectionHeader,
+    WorkRepresentation, canonical_random_key, canonical_random_key_hex, canonicalize_scope,
+    compare_random_siblings, cursor_binding_digest, generate_random_seed, is_work_auxiliary_role,
+    is_work_non_content_role, order_work_artifacts, resolve_similar_cluster_members_at_version,
+    resolve_work_members_at_version, scope_binding_digest, select_primary_work_member,
+    work_member_sort_key, work_representation_rank,
 };
 pub use executor::{
     DEFAULT_MATERIALIZE_MAX_ENTRIES, DEFAULT_MATERIALIZE_MEMORY_BUDGET_BYTES, ImportDayPartitions,
@@ -78,6 +83,11 @@ pub use registry::{
     FieldOrigin, FieldRegistry, FieldValueType, validate_view_spec,
 };
 pub use schema::view_schema;
+pub use service::{
+    LOCATE_VIEW_ANCHOR_PATH, LocateViewAnchorPayload, QUERY_VIEW_PAGE_PATH, QueryViewPagePayload,
+    RESOLVE_WORK_MEMBERS_PATH, ResolveMembersTarget, ResolveWorkMembersPayload,
+    ResolvedMediaSequence, VIEW_QUERY_PATHS, ViewQueryClient, ViewQueryService, ViewQueryTarget,
+};
 pub use store::{MountDiffPreview, SaveAsResult, ViewStore};
 pub use types::*;
 

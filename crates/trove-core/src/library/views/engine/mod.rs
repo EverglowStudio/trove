@@ -1,5 +1,6 @@
 //! App-level scoped query, Work aggregation, Similar 4-level hierarchy, persistent
-//! random ordering, bounded version-bound index caching, and keyset pagination engine.
+//! random ordering, incremental change-log projections, bounded version-bound compact
+//! index caching (>200k scale), and keyset pagination engine.
 
 pub mod batch;
 pub mod cursor;
@@ -14,29 +15,67 @@ pub use cursor::{
 pub use random::{
     canonical_random_key, canonical_random_key_hex, compare_random_siblings, generate_random_seed,
 };
-pub use similar::{SimilarClusterInfo, SimilarMemberRow, SimilarWorkBinding};
-pub use works::{AggregatedWork, AggregatedWorkMember, WorkRepresentation};
+pub use similar::{
+    ResolvedSimilarClusterMembers, SimilarClusterInfo, SimilarMemberRow, SimilarWorkBinding,
+    resolve_similar_cluster_members_at_version,
+};
+pub use works::{
+    AggregatedWork, AggregatedWorkMember, ResolvedWorkMembers, WorkRepresentation,
+    is_work_auxiliary_role, is_work_non_content_role, order_work_artifacts,
+    resolve_work_members_at_version, select_primary_work_member, work_member_sort_key,
+    work_representation_rank,
+};
 
 use super::{DEFAULT_PAGE_SIZE, FieldRegistry, ViewSource, ViewSpec};
-use crate::library::{ItemQueryScope, ItemReadVersion, ItemSpaceKey, ItemVersion, Library};
+use crate::library::{
+    ItemChangeSummary, ItemQueryScope, ItemReadVersion, ItemSpaceKey, ItemVersion, Library,
+};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet, HashMap},
     sync::{Arc, Mutex},
 };
 use weft_core::ConnectError;
 
 const MAX_APP_PAGE_LIMIT: u32 = 128;
 const MAX_VIEW_INDEX_CACHE_ENTRIES: usize = 32;
-const MAX_VIEW_INDEX_CACHE_TOTAL_ROWS: usize = 200_000;
+/// Default total-row budget across all resident compact sorted view indices.
+/// Sized >= 2,000,000 rows so large views (>200k rows) stay indexed without per-page rescans.
+pub const DEFAULT_VIEW_INDEX_CACHE_MAX_TOTAL_ROWS: usize = 2_000_000;
+
+const MAX_WORK_PROJECTIONS: usize = 8;
+const MAX_SIMILAR_PROJECTIONS: usize = 4;
+const MAX_INCREMENTAL_SUMMARY_PAGES: usize = 16;
+const MAX_INCREMENTAL_TOUCHED_ITEMS: usize = 4_096;
 
 /// Read-only diagnostics for `AppViewEngine`'s bounded version-bound index cache.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ViewIndexCacheStats {
     pub hits: u64,
     pub misses: u64,
     pub entries: usize,
     pub evictions: u64,
+    pub total_rows: usize,
+    pub max_total_rows: usize,
+}
+
+/// Read-only diagnostics for `AppViewEngine`'s incremental change-log fact projections.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ViewProjectionStats {
+    /// Total full cold projection builds (cold start, epoch change, overflow, or scope boundary change).
+    pub full_builds: u64,
+    /// Total incremental delta updates applied via the change log without a full rescan.
+    pub incremental_updates: u64,
+    /// Total projection reuses at the exact same `(epoch, change_head, applied_version)` (e.g. re-seed or sibling view).
+    pub projection_reuses: u64,
+    /// Cumulative number of Works or Similar clusters recomputed across all incremental updates.
+    pub incremental_entities_updated: u64,
+    /// Number of Works or Similar clusters recomputed in the most recent incremental update.
+    pub last_incremental_entities_updated: u64,
+    /// Number of resident Work projections.
+    pub work_projections: usize,
+    /// Number of resident Similar projections.
+    pub similar_projections: usize,
 }
 
 /// Request parameters for executing one page of a `trove:view` app query.
@@ -137,7 +176,7 @@ pub struct ViewQueryPage {
     pub anchor_exact: Option<bool>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct GroupSegment {
     pub group_field: String,
     pub group_key: String,
@@ -146,9 +185,7 @@ pub(crate) struct GroupSegment {
 
 #[derive(Clone, Debug)]
 pub(crate) enum IndexedRowTarget {
-    Work {
-        work_id: String,
-    },
+    Work,
     SimilarMember {
         cluster_id: String,
         file_id: String,
@@ -167,31 +204,132 @@ pub(crate) struct IndexedRow {
 }
 
 #[derive(Clone, Debug)]
+enum CompactRowTarget {
+    Work,
+    SimilarMember {
+        cluster_id: Box<str>,
+        file_id: Box<str>,
+        edge_id: Box<str>,
+        clarity_rank: i64,
+        valid_member_count: u64,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct CompactIndexedRow {
+    row_id: Box<str>,
+    target: CompactRowTarget,
+    group_path_idx: u32,
+    sort_keys: Box<[CursorSortKey]>,
+}
+
+impl CompactIndexedRow {
+    fn to_indexed_row(&self, group_paths: &[Vec<GroupSegment>]) -> IndexedRow {
+        let target = match &self.target {
+            CompactRowTarget::Work => IndexedRowTarget::Work,
+            CompactRowTarget::SimilarMember {
+                cluster_id,
+                file_id,
+                edge_id,
+                clarity_rank,
+                valid_member_count,
+            } => IndexedRowTarget::SimilarMember {
+                cluster_id: cluster_id.to_string(),
+                file_id: file_id.to_string(),
+                edge_id: edge_id.to_string(),
+                clarity_rank: *clarity_rank,
+                valid_member_count: *valid_member_count,
+            },
+        };
+        IndexedRow {
+            row_id: self.row_id.to_string(),
+            target,
+            group_segments: group_paths
+                .get(self.group_path_idx as usize)
+                .cloned()
+                .unwrap_or_default(),
+            sort_keys: self.sort_keys.to_vec(),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
 struct CachedViewIndex {
-    rows: Vec<IndexedRow>,
+    rows: Vec<CompactIndexedRow>,
+    /// Deduplicated table of distinct group-segment paths referenced by `group_path_idx`.
+    group_paths: Vec<Vec<GroupSegment>>,
     section_counts: BTreeMap<Vec<String>, u64>,
 }
 
 impl CachedViewIndex {
-    fn from_rows(mut rows: Vec<IndexedRow>) -> Self {
-        rows.sort_by(|a, b| {
+    fn from_rows(rows: Vec<IndexedRow>) -> Self {
+        let mut group_paths: Vec<Vec<GroupSegment>> = Vec::new();
+        let mut group_intern: HashMap<Vec<GroupSegment>, u32> = HashMap::new();
+        let mut compact: Vec<CompactIndexedRow> = Vec::with_capacity(rows.len());
+
+        for row in rows {
+            let group_path_idx = if let Some(&idx) = group_intern.get(&row.group_segments) {
+                idx
+            } else {
+                let idx = group_paths.len() as u32;
+                group_intern.insert(row.group_segments.clone(), idx);
+                group_paths.push(row.group_segments);
+                idx
+            };
+            let target = match row.target {
+                IndexedRowTarget::Work => CompactRowTarget::Work,
+                IndexedRowTarget::SimilarMember {
+                    cluster_id,
+                    file_id,
+                    edge_id,
+                    clarity_rank,
+                    valid_member_count,
+                } => CompactRowTarget::SimilarMember {
+                    cluster_id: cluster_id.into_boxed_str(),
+                    file_id: file_id.into_boxed_str(),
+                    edge_id: edge_id.into_boxed_str(),
+                    clarity_rank,
+                    valid_member_count,
+                },
+            };
+            compact.push(CompactIndexedRow {
+                row_id: row.row_id.into_boxed_str(),
+                target,
+                group_path_idx,
+                sort_keys: row.sort_keys.into_boxed_slice(),
+            });
+        }
+
+        compact.sort_by(|a, b| {
             a.sort_keys
                 .cmp(&b.sort_keys)
                 .then_with(|| a.row_id.cmp(&b.row_id))
         });
 
         let mut section_counts: BTreeMap<Vec<String>, u64> = BTreeMap::new();
-        for row in &rows {
-            let mut prefix = Vec::with_capacity(row.group_segments.len());
-            for seg in &row.group_segments {
+        for row in &compact {
+            let segs = &group_paths[row.group_path_idx as usize];
+            if segs.is_empty() {
+                continue;
+            }
+            let mut prefix = Vec::with_capacity(segs.len());
+            for seg in segs {
                 prefix.push(seg.group_key.clone());
                 *section_counts.entry(prefix.clone()).or_insert(0) += 1;
             }
         }
         Self {
-            rows,
+            rows: compact,
+            group_paths,
             section_counts,
         }
+    }
+
+    fn group_segments(&self, row: &CompactIndexedRow) -> &[GroupSegment] {
+        self.group_paths
+            .get(row.group_path_idx as usize)
+            .map(Vec::as_slice)
+            .unwrap_or(&[])
     }
 }
 
@@ -328,18 +466,142 @@ impl SharedViewIndexCache {
             misses: inner.misses,
             entries: inner.entries.len(),
             evictions: inner.evictions,
+            total_rows: inner.total_rows,
+            max_total_rows: inner.max_total_rows,
+        }
+    }
+}
+
+// ============================================================================
+// Incremental Projection Cache (shared per Client/Owner session)
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct WorkProjectionKey {
+    space: ItemSpaceKey,
+    scope_digest: String,
+    sql_filter_digest: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct SimilarProjectionKey {
+    space: ItemSpaceKey,
+    scope_digest: String,
+}
+
+struct ProjectionCacheInner {
+    work_projections: BTreeMap<WorkProjectionKey, works::WorkProjectionState>,
+    similar_projections: BTreeMap<SimilarProjectionKey, similar::SimilarProjectionState>,
+    clock: u64,
+    stats: ViewProjectionStats,
+}
+
+#[derive(Clone)]
+struct SharedViewProjectionCache(Arc<Mutex<ProjectionCacheInner>>);
+
+impl SharedViewProjectionCache {
+    fn new() -> Self {
+        Self(Arc::new(Mutex::new(ProjectionCacheInner {
+            work_projections: BTreeMap::new(),
+            similar_projections: BTreeMap::new(),
+            clock: 0,
+            stats: ViewProjectionStats::default(),
+        })))
+    }
+
+    fn stats(&self) -> ViewProjectionStats {
+        let inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        ViewProjectionStats {
+            work_projections: inner.work_projections.len(),
+            similar_projections: inner.similar_projections.len(),
+            ..inner.stats
+        }
+    }
+
+    fn record_full_build(&self) {
+        let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        inner.stats.full_builds += 1;
+    }
+
+    fn record_reuse(&self) {
+        let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        inner.stats.projection_reuses += 1;
+    }
+
+    fn insert_work_projection(
+        &self,
+        key: WorkProjectionKey,
+        mut state: works::WorkProjectionState,
+    ) {
+        let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        inner.clock = inner.clock.wrapping_add(1);
+        state.last_used = inner.clock;
+        inner.work_projections.insert(key, state);
+        while inner.work_projections.len() > MAX_WORK_PROJECTIONS {
+            let Some(lru) = inner
+                .work_projections
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            inner.work_projections.remove(&lru);
+        }
+    }
+
+    fn insert_similar_projection(
+        &self,
+        key: SimilarProjectionKey,
+        mut state: similar::SimilarProjectionState,
+    ) {
+        let mut inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        inner.clock = inner.clock.wrapping_add(1);
+        state.last_used = inner.clock;
+        inner.similar_projections.insert(key, state);
+        while inner.similar_projections.len() > MAX_SIMILAR_PROJECTIONS {
+            let Some(lru) = inner
+                .similar_projections
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            inner.similar_projections.remove(&lru);
+        }
+    }
+}
+
+fn scope_touched_by_change(scope: &ItemQueryScope, summary: &ItemChangeSummary) -> bool {
+    match scope {
+        ItemQueryScope::All => false,
+        ItemQueryScope::Roots { relation } => summary.relations.contains(relation),
+        ItemQueryScope::Children { parent, relation }
+        | ItemQueryScope::Parents {
+            child: parent,
+            relation,
+        }
+        | ItemQueryScope::Reachable {
+            root: parent,
+            relation,
+            ..
+        } => {
+            summary.relations.contains(relation)
+                || summary.touched_item_ids.contains(parent)
+                || summary.edge_endpoint_ids.contains(parent)
         }
     }
 }
 
 /// Short-lived execution handle borrowing a `Library`.
-/// Shares a bounded, version-bound LRU index cache through the underlying `Client`
-/// so repeated `library.view_engine().query_spec(...)` pagination continuations at the
-/// same library version reuse the sorted index without re-enumerating or re-sorting the
-/// entire library.
+/// Shares both a bounded, version-bound compact LRU index cache (>200k scale) and an
+/// incremental change-log fact projection cache through the underlying `Client` so
+/// repeated pagination, re-seeding, and post-write refreshes avoid full library rescans.
 pub struct AppViewEngine<'a> {
     library: &'a Library,
     cache: SharedViewIndexCache,
+    projections: SharedViewProjectionCache,
 }
 
 impl<'a> AppViewEngine<'a> {
@@ -347,15 +609,27 @@ impl<'a> AppViewEngine<'a> {
         let cache = library.client.session_state(|| {
             SharedViewIndexCache::new(
                 MAX_VIEW_INDEX_CACHE_ENTRIES,
-                MAX_VIEW_INDEX_CACHE_TOTAL_ROWS,
+                DEFAULT_VIEW_INDEX_CACHE_MAX_TOTAL_ROWS,
             )
         });
-        Self { library, cache }
+        let projections = library
+            .client
+            .session_state(SharedViewProjectionCache::new);
+        Self {
+            library,
+            cache,
+            projections,
+        }
     }
 
-    /// Read-only diagnostics for the bounded version-bound index cache.
+    /// Read-only diagnostics for the bounded version-bound compact index cache.
     pub fn cache_stats(&self) -> ViewIndexCacheStats {
         self.cache.stats()
+    }
+
+    /// Read-only diagnostics for incremental change-log fact projection maintenance.
+    pub fn projection_stats(&self) -> ViewProjectionStats {
+        self.projections.stats()
     }
 
     /// Execute one bounded page for an in-memory validated `ViewSpec`.
@@ -415,6 +689,7 @@ impl<'a> AppViewEngine<'a> {
         let query_digest =
             cursor::cursor_binding_digest(&structural_query_digest, &scope_digest);
         let seed_digest = spec.query.seed_digest()?;
+        let applied_key = canonical_applied_version_key(&state.applied_version);
 
         let decoded_cursor = match &request.cursor {
             Some(token) => {
@@ -431,30 +706,39 @@ impl<'a> AppViewEngine<'a> {
         };
 
         let cache_key = ViewIndexCacheKey {
-            space,
+            space: space.clone(),
             epoch: read_version.epoch.clone(),
             change_head: read_version.change_head,
-            applied_version: canonical_applied_version_key(&state.applied_version),
+            applied_version: applied_key.clone(),
             query_digest: query_digest.clone(),
             seed_digest: seed_digest.clone(),
         };
 
-        // Phase 1: Retrieve cached version-bound sorted index, or build it using ONLY
-        // predicate/group/order fields before full page hydration.
+        // Phase 1: Retrieve cached version-bound sorted index, or build/incrementally refresh it
+        // from our versioned fact projection before full page hydration.
         let index = if let Some(cached) = self.cache.get(&cache_key) {
             cached
         } else {
             let indexed_rows = match &spec.source {
                 ViewSource::Works => {
-                    works::index_works(self.library, &spec.query, &canonical_scope, &read_version)
-                        .await?
+                    self.index_works_incremental(
+                        &spec.query,
+                        &space,
+                        &canonical_scope,
+                        &scope_digest,
+                        &read_version,
+                        &applied_key,
+                    )
+                    .await?
                 }
                 ViewSource::Similar => {
-                    similar::index_similar(
-                        self.library,
+                    self.index_similar_incremental(
                         &spec.query,
+                        &space,
                         &canonical_scope,
+                        &scope_digest,
                         &read_version,
+                        &applied_key,
                     )
                     .await?
                 }
@@ -490,7 +774,10 @@ impl<'a> AppViewEngine<'a> {
             request.anchor.as_ref(),
             request.limit as usize,
         )?;
-        let slice = &index.rows[window.start..window.end];
+        let selected_rows: Vec<IndexedRow> = index.rows[window.start..window.end]
+            .iter()
+            .map(|r| r.to_indexed_row(&index.group_paths))
+            .collect();
 
         // Phase 2: Hydrate ONLY the selected `<= limit` page rows!
         let hydrated_rows = match &spec.source {
@@ -501,7 +788,7 @@ impl<'a> AppViewEngine<'a> {
                     &spec.presentation,
                     extra_display_fields,
                     &canonical_scope,
-                    slice,
+                    &selected_rows,
                     &read_version,
                 )
                 .await?
@@ -511,7 +798,7 @@ impl<'a> AppViewEngine<'a> {
                     self.library,
                     &spec.query,
                     &canonical_scope,
-                    slice,
+                    &selected_rows,
                     &read_version,
                 )
                 .await?
@@ -568,7 +855,20 @@ impl<'a> AppViewEngine<'a> {
         anchor: ViewAnchor,
         limit: u32,
     ) -> Result<ViewQueryPage, ConnectError> {
-        self.query_spec(
+        self.locate_anchor_with_display_fields(spec, scope, anchor, limit, &[])
+            .await
+    }
+
+    /// Relocate a viewport around `anchor` with optional extra display fields.
+    pub async fn locate_anchor_with_display_fields(
+        &self,
+        spec: &ViewSpec,
+        scope: ItemQueryScope,
+        anchor: ViewAnchor,
+        limit: u32,
+        extra_display_fields: &[String],
+    ) -> Result<ViewQueryPage, ConnectError> {
+        self.query_spec_with_display_fields(
             spec,
             ViewQueryRequest {
                 scope,
@@ -577,8 +877,626 @@ impl<'a> AppViewEngine<'a> {
                 expected_read_version: None,
                 limit,
             },
+            extra_display_fields,
         )
         .await
+    }
+
+    /// Resolve the complete ordered visible media member sequence for one Work within `scope`,
+    /// using the unified canonical member ordering and representation selection contract.
+    pub async fn resolve_work_members(
+        &self,
+        work_id: &str,
+        scope: &ItemQueryScope,
+        expected_read_version: Option<&ItemReadVersion>,
+        group_tz: Option<&str>,
+    ) -> Result<ResolvedWorkMembers, ConnectError> {
+        let canonical_scope = cursor::canonicalize_scope(scope)?;
+        let before = self.library.state().await?;
+        let read_version = ItemReadVersion::from(&before);
+        if let Some(expected) = expected_read_version
+            && *expected != read_version
+        {
+            return Err(ConnectError::aborted(
+                "library version changed before resolving work members",
+            ));
+        }
+        let resolved = works::resolve_work_members_at_version(
+            self.library,
+            work_id,
+            &canonical_scope,
+            group_tz,
+            &read_version,
+        )
+        .await?;
+        let after = self.library.state().await?;
+        if ItemReadVersion::from(&after) != read_version
+            || after.applied_version != before.applied_version
+        {
+            return Err(ConnectError::aborted(
+                "library version changed while resolving work members",
+            ));
+        }
+        Ok(resolved)
+    }
+
+    /// Resolve the complete ordered visible member sequence for one Similar cluster within `scope`.
+    pub async fn resolve_similar_cluster_members(
+        &self,
+        cluster_id: &str,
+        scope: &ItemQueryScope,
+        expected_read_version: Option<&ItemReadVersion>,
+        group_tz: Option<&str>,
+    ) -> Result<ResolvedSimilarClusterMembers, ConnectError> {
+        let canonical_scope = cursor::canonicalize_scope(scope)?;
+        let before = self.library.state().await?;
+        let read_version = ItemReadVersion::from(&before);
+        if let Some(expected) = expected_read_version
+            && *expected != read_version
+        {
+            return Err(ConnectError::aborted(
+                "library version changed before resolving similar cluster members",
+            ));
+        }
+        let resolved = similar::resolve_similar_cluster_members_at_version(
+            self.library,
+            cluster_id,
+            &canonical_scope,
+            group_tz,
+            &read_version,
+        )
+        .await?;
+        let after = self.library.state().await?;
+        if ItemReadVersion::from(&after) != read_version
+            || after.applied_version != before.applied_version
+        {
+            return Err(ConnectError::aborted(
+                "library version changed while resolving similar cluster members",
+            ));
+        }
+        Ok(resolved)
+    }
+
+    // ------------------------------------------------------------------------
+    // Incremental Work & Similar projection coordination
+    // ------------------------------------------------------------------------
+
+    async fn index_works_incremental(
+        &self,
+        query: &super::AppViewQuery,
+        space: &ItemSpaceKey,
+        scope: &ItemQueryScope,
+        scope_digest: &str,
+        read_version: &ItemReadVersion,
+        applied_key: &[(u64, u32)],
+    ) -> Result<Vec<IndexedRow>, ConnectError> {
+        if self.library.local_owner().is_none() {
+            self.projections.record_full_build();
+            return works::index_works_direct(self.library, query, scope, read_version).await;
+        }
+
+        let sql_filter = query
+            .predicate
+            .as_ref()
+            .and_then(works::PushedWorkPredicate::from_app_predicate);
+        let sql_filter_digest = sql_filter.as_ref().map(works::PushedWorkPredicate::digest);
+        let needed_layers = works::WorkProjectionLayers::from_query(query);
+
+        let full_key = WorkProjectionKey {
+            space: space.clone(),
+            scope_digest: scope_digest.to_owned(),
+            sql_filter_digest: None,
+        };
+        let filtered_key = sql_filter_digest.as_ref().map(|d| WorkProjectionKey {
+            space: space.clone(),
+            scope_digest: scope_digest.to_owned(),
+            sql_filter_digest: Some(d.clone()),
+        });
+
+        // Pick best matching resident projection (prefer complete space projection over filtered).
+        enum WorkProbe {
+            ExactMatch {
+                key: WorkProjectionKey,
+                missing_layers: works::WorkProjectionLayers,
+                work_ids_for_backfill: Vec<String>,
+                facts: Vec<Arc<works::ProjectedWorkFact>>,
+            },
+            NeedsDelta {
+                key: WorkProjectionKey,
+                base_version: ItemReadVersion,
+                layers: works::WorkProjectionLayers,
+                sql_filter: Option<works::PushedWorkPredicate>,
+            },
+            ColdBuild,
+        }
+
+        let probe = {
+            let mut inner = self
+                .projections
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            inner.clock = inner.clock.wrapping_add(1);
+            let tick = inner.clock;
+
+            let chosen_key = if inner.work_projections.get(&full_key).is_some_and(|p| {
+                p.read_version.epoch == read_version.epoch
+                    && p.read_version.change_head <= read_version.change_head
+            }) {
+                Some(full_key.clone())
+            } else if let Some(ref fkey) = filtered_key
+                && inner.work_projections.get(fkey).is_some_and(|p| {
+                    p.read_version.epoch == read_version.epoch
+                        && p.read_version.change_head <= read_version.change_head
+                })
+            {
+                Some(fkey.clone())
+            } else {
+                None
+            };
+
+            if let Some(key) = chosen_key {
+                let proj = inner.work_projections.get_mut(&key).expect("checked key");
+                proj.last_used = tick;
+                if proj.read_version == *read_version
+                    && proj.applied_version.as_slice() == applied_key
+                {
+                    let missing = proj.layers.missing_for(needed_layers);
+                    if missing.any() {
+                        WorkProbe::ExactMatch {
+                            key,
+                            missing_layers: missing,
+                            work_ids_for_backfill: proj.works.keys().cloned().collect(),
+                            facts: Vec::new(),
+                        }
+                    } else {
+                        WorkProbe::ExactMatch {
+                            key,
+                            missing_layers: missing,
+                            work_ids_for_backfill: Vec::new(),
+                            facts: proj.snapshot_facts(),
+                        }
+                    }
+                } else if proj.read_version.change_head < read_version.change_head {
+                    WorkProbe::NeedsDelta {
+                        key,
+                        base_version: proj.read_version.clone(),
+                        layers: proj.layers,
+                        sql_filter: proj.sql_filter.clone(),
+                    }
+                } else {
+                    WorkProbe::ColdBuild
+                }
+            } else {
+                WorkProbe::ColdBuild
+            }
+        };
+
+        match probe {
+            WorkProbe::ExactMatch {
+                key,
+                missing_layers,
+                work_ids_for_backfill,
+                facts,
+            } => {
+                if !missing_layers.any() {
+                    self.projections.record_reuse();
+                    return works::index_works_from_facts(&facts, query);
+                }
+                let backfill = works::fetch_work_layers_for_ids(
+                    self.library,
+                    &work_ids_for_backfill,
+                    scope,
+                    missing_layers,
+                    read_version,
+                )
+                .await?;
+                let snapped = self.apply_work_layer_backfill(&key, read_version, applied_key, backfill);
+                if let Some(facts) = snapped {
+                    self.projections.record_reuse();
+                    return works::index_works_from_facts(&facts, query);
+                }
+            }
+            WorkProbe::NeedsDelta {
+                key,
+                base_version,
+                layers,
+                sql_filter: proj_sql_filter,
+            } => {
+                if let Some(summary) = self
+                    .library
+                    .change_summary_since(
+                        &base_version,
+                        read_version,
+                        MAX_INCREMENTAL_SUMMARY_PAGES,
+                        MAX_INCREMENTAL_TOUCHED_ITEMS,
+                    )
+                    .await?
+                    && !scope_touched_by_change(scope, &summary)
+                {
+                    let mut all_changed: BTreeSet<String> = summary.touched_item_ids.clone();
+                    all_changed.extend(summary.edge_endpoint_ids.iter().cloned());
+
+                    // Look up reverse maps and existing facts ONLY for affected Work IDs under brief lock.
+                    let lookup = {
+                        let inner = self
+                            .projections
+                            .0
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        inner.work_projections.get(&key).and_then(|proj| {
+                            if proj.read_version != base_version {
+                                return None;
+                            }
+                            let (affected, member_dirty) =
+                                proj.lookup_affected_works_from_reverse_maps(&all_changed);
+                            let mut existing_facts = BTreeMap::new();
+                            for wid in &affected {
+                                if let Some(f) = proj.works.get(wid) {
+                                    existing_facts.insert(wid.clone(), Arc::clone(f));
+                                }
+                            }
+                            Some((affected, member_dirty, existing_facts))
+                        })
+                    };
+
+                    if let Some((affected, member_dirty, existing_facts)) = lookup {
+                        let delta = works::compute_work_projection_delta(
+                            self.library,
+                            scope,
+                            &summary,
+                            proj_sql_filter.as_ref(),
+                            layers,
+                            affected,
+                            member_dirty,
+                            existing_facts,
+                            read_version,
+                            applied_key.to_vec(),
+                        )
+                        .await?;
+
+                        // Verify library snapshot did not move before committing delta into projection.
+                        let check_state = self.library.state().await?;
+                        if ItemReadVersion::from(&check_state) != *read_version
+                            || canonical_applied_version_key(&check_state.applied_version)
+                                != applied_key
+                        {
+                            return Err(ConnectError::aborted(
+                                "library version changed during incremental view refresh",
+                            ));
+                        }
+
+                        // Apply delta in place under brief lock.
+                        enum PostDelta {
+                            Ready(Vec<Arc<works::ProjectedWorkFact>>),
+                            NeedLayers(works::WorkProjectionLayers, Vec<String>),
+                            Fallthrough,
+                        }
+                        let post = {
+                            let mut inner = self
+                                .projections
+                                .0
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            let mut result = PostDelta::Fallthrough;
+                            if let Some(proj) = inner.work_projections.get_mut(&key) {
+                                if proj.read_version == base_version {
+                                    for wid in &delta.removals {
+                                        proj.remove_work(wid);
+                                    }
+                                    for fact in delta.upserts {
+                                        proj.insert_work(fact);
+                                    }
+                                    proj.read_version = delta.read_version;
+                                    proj.applied_version = delta.applied_version;
+                                    let missing = proj.layers.missing_for(needed_layers);
+                                    result = if missing.any() {
+                                        PostDelta::NeedLayers(
+                                            missing,
+                                            proj.works.keys().cloned().collect(),
+                                        )
+                                    } else {
+                                        PostDelta::Ready(proj.snapshot_facts())
+                                    };
+                                    inner.stats.incremental_updates += 1;
+                                    inner.stats.incremental_entities_updated +=
+                                        delta.entities_touched;
+                                    inner.stats.last_incremental_entities_updated =
+                                        delta.entities_touched;
+                                } else if proj.read_version == *read_version
+                                    && proj.applied_version.as_slice() == applied_key
+                                {
+                                    let missing = proj.layers.missing_for(needed_layers);
+                                    result = if missing.any() {
+                                        PostDelta::NeedLayers(
+                                            missing,
+                                            proj.works.keys().cloned().collect(),
+                                        )
+                                    } else {
+                                        PostDelta::Ready(proj.snapshot_facts())
+                                    };
+                                }
+                            }
+                            result
+                        };
+
+                        match post {
+                            PostDelta::Ready(facts) => {
+                                return works::index_works_from_facts(&facts, query);
+                            }
+                            PostDelta::NeedLayers(missing, work_ids) => {
+                                let backfill = works::fetch_work_layers_for_ids(
+                                    self.library,
+                                    &work_ids,
+                                    scope,
+                                    missing,
+                                    read_version,
+                                )
+                                .await?;
+                                if let Some(facts) = self.apply_work_layer_backfill(
+                                    &key,
+                                    read_version,
+                                    applied_key,
+                                    backfill,
+                                ) {
+                                    return works::index_works_from_facts(&facts, query);
+                                }
+                            }
+                            PostDelta::Fallthrough => {}
+                        }
+                    }
+                }
+            }
+            WorkProbe::ColdBuild => {}
+        }
+
+        // Cold build (cold start, epoch change, compacted gap, overflow, or scope boundary change).
+        let state = works::build_work_projection_cold(
+            self.library,
+            scope,
+            sql_filter,
+            needed_layers,
+            read_version,
+            applied_key.to_vec(),
+        )
+        .await?;
+
+        let check_state = self.library.state().await?;
+        if ItemReadVersion::from(&check_state) != *read_version
+            || canonical_applied_version_key(&check_state.applied_version) != applied_key
+        {
+            return Err(ConnectError::aborted(
+                "library version changed during view projection build",
+            ));
+        }
+
+        let facts = state.snapshot_facts();
+        let insert_key = filtered_key.unwrap_or(full_key);
+        self.projections.insert_work_projection(insert_key, state);
+        self.projections.record_full_build();
+        works::index_works_from_facts(&facts, query)
+    }
+
+    fn apply_work_layer_backfill(
+        &self,
+        key: &WorkProjectionKey,
+        read_version: &ItemReadVersion,
+        applied_key: &[(u64, u32)],
+        mut backfill: works::WorkLayerBackfill,
+    ) -> Option<Vec<Arc<works::ProjectedWorkFact>>> {
+        let mut inner = self
+            .projections
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let proj = inner.work_projections.get_mut(key)?;
+        if proj.read_version != *read_version || proj.applied_version.as_slice() != applied_key {
+            return None;
+        }
+        let work_ids: Vec<String> = proj.works.keys().cloned().collect();
+        for wid in work_ids {
+            let Some(existing) = proj.works.get(&wid) else {
+                continue;
+            };
+            let mut updated = (**existing).clone();
+            if backfill.added_layers.members
+                && let Some(m) = backfill.members.remove(&wid)
+            {
+                updated.member_summary = m;
+            }
+            if backfill.added_layers.authors
+                && let Some((titles, ids)) = backfill.authors.remove(&wid)
+            {
+                updated.authors = titles;
+                updated.author_ids = ids;
+            }
+            if backfill.added_layers.tags
+                && let Some((titles, ids)) = backfill.tags.remove(&wid)
+            {
+                updated.tags = titles;
+                updated.tag_ids = ids;
+            }
+            if backfill.added_layers.collection
+                && let Some((col, ids)) = backfill.collections.remove(&wid)
+            {
+                updated.collection = col;
+                updated.collection_ids = ids;
+            }
+            proj.insert_work(updated);
+        }
+        proj.layers = proj.layers.union(backfill.added_layers);
+        Some(proj.snapshot_facts())
+    }
+
+    async fn index_similar_incremental(
+        &self,
+        query: &super::AppViewQuery,
+        space: &ItemSpaceKey,
+        scope: &ItemQueryScope,
+        scope_digest: &str,
+        read_version: &ItemReadVersion,
+        applied_key: &[(u64, u32)],
+    ) -> Result<Vec<IndexedRow>, ConnectError> {
+        if self.library.local_owner().is_none() {
+            self.projections.record_full_build();
+            return similar::index_similar_direct(self.library, query, scope, read_version).await;
+        }
+
+        let key = SimilarProjectionKey {
+            space: space.clone(),
+            scope_digest: scope_digest.to_owned(),
+        };
+
+        enum SimilarProbe {
+            ExactMatch(Vec<Arc<similar::ProjectedSimilarCluster>>),
+            NeedsDelta(ItemReadVersion),
+            ColdBuild,
+        }
+
+        let probe = {
+            let mut inner = self
+                .projections
+                .0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            inner.clock = inner.clock.wrapping_add(1);
+            let tick = inner.clock;
+            if let Some(proj) = inner.similar_projections.get_mut(&key) {
+                proj.last_used = tick;
+                if proj.read_version == *read_version
+                    && proj.applied_version.as_slice() == applied_key
+                {
+                    SimilarProbe::ExactMatch(proj.snapshot_clusters())
+                } else if proj.read_version.epoch == read_version.epoch
+                    && proj.read_version.change_head < read_version.change_head
+                {
+                    SimilarProbe::NeedsDelta(proj.read_version.clone())
+                } else {
+                    SimilarProbe::ColdBuild
+                }
+            } else {
+                SimilarProbe::ColdBuild
+            }
+        };
+
+        match probe {
+            SimilarProbe::ExactMatch(clusters) => {
+                self.projections.record_reuse();
+                return similar::index_similar_from_clusters(&clusters, query);
+            }
+            SimilarProbe::NeedsDelta(base_version) => {
+                if let Some(summary) = self
+                    .library
+                    .change_summary_since(
+                        &base_version,
+                        read_version,
+                        MAX_INCREMENTAL_SUMMARY_PAGES,
+                        MAX_INCREMENTAL_TOUCHED_ITEMS,
+                    )
+                    .await?
+                    && !scope_touched_by_change(scope, &summary)
+                {
+                    let mut all_changed: BTreeSet<String> = summary.touched_item_ids.clone();
+                    all_changed.extend(summary.edge_endpoint_ids.iter().cloned());
+
+                    let affected_from_maps = {
+                        let inner = self
+                            .projections
+                            .0
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        inner.similar_projections.get(&key).and_then(|proj| {
+                            if proj.read_version != base_version {
+                                return None;
+                            }
+                            Some(proj.lookup_affected_clusters_from_reverse_maps(&all_changed))
+                        })
+                    };
+
+                    if let Some(affected) = affected_from_maps {
+                        let delta = similar::compute_similar_projection_delta(
+                            self.library,
+                            scope,
+                            &summary,
+                            affected,
+                            read_version,
+                            applied_key.to_vec(),
+                        )
+                        .await?;
+
+                        let check_state = self.library.state().await?;
+                        if ItemReadVersion::from(&check_state) != *read_version
+                            || canonical_applied_version_key(&check_state.applied_version)
+                                != applied_key
+                        {
+                            return Err(ConnectError::aborted(
+                                "library version changed during incremental similar refresh",
+                            ));
+                        }
+
+                        let maybe_clusters = {
+                            let mut inner = self
+                                .projections
+                                .0
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner());
+                            let mut out = None;
+                            if let Some(proj) = inner.similar_projections.get_mut(&key) {
+                                if proj.read_version == base_version {
+                                    for cid in &delta.removals {
+                                        proj.remove_cluster(cid);
+                                    }
+                                    for cluster in delta.upserts {
+                                        proj.insert_cluster(cluster);
+                                    }
+                                    proj.read_version = delta.read_version;
+                                    proj.applied_version = delta.applied_version;
+                                    out = Some(proj.snapshot_clusters());
+                                    inner.stats.incremental_updates += 1;
+                                    inner.stats.incremental_entities_updated +=
+                                        delta.entities_touched;
+                                    inner.stats.last_incremental_entities_updated =
+                                        delta.entities_touched;
+                                } else if proj.read_version == *read_version
+                                    && proj.applied_version.as_slice() == applied_key
+                                {
+                                    out = Some(proj.snapshot_clusters());
+                                }
+                            }
+                            out
+                        };
+
+                        if let Some(clusters) = maybe_clusters {
+                            return similar::index_similar_from_clusters(&clusters, query);
+                        }
+                    }
+                }
+            }
+            SimilarProbe::ColdBuild => {}
+        }
+
+        // Cold build fallback.
+        let state = similar::build_similar_projection_cold(
+            self.library,
+            scope,
+            read_version,
+            applied_key.to_vec(),
+        )
+        .await?;
+
+        let check_state = self.library.state().await?;
+        if ItemReadVersion::from(&check_state) != *read_version
+            || canonical_applied_version_key(&check_state.applied_version) != applied_key
+        {
+            return Err(ConnectError::aborted(
+                "library version changed during similar projection build",
+            ));
+        }
+
+        let clusters = state.snapshot_clusters();
+        self.projections.insert_similar_projection(key, state);
+        self.projections.record_full_build();
+        similar::index_similar_from_clusters(&clusters, query)
     }
 }
 
@@ -610,14 +1528,16 @@ fn select_page_window(
         match cur.direction {
             PageDirection::Forward => {
                 let start = rows.partition_point(|row| {
-                    (&row.sort_keys, &row.row_id) <= (&cur.last_level_keys, &cur.anchor_id)
+                    (row.sort_keys.as_ref(), row.row_id.as_ref())
+                        <= (cur.last_level_keys.as_slice(), cur.anchor_id.as_str())
                 });
                 let end = (start + limit).min(rows.len());
                 (start, end, None, None)
             }
             PageDirection::Backward => {
                 let end = rows.partition_point(|row| {
-                    (&row.sort_keys, &row.row_id) < (&cur.last_level_keys, &cur.anchor_id)
+                    (row.sort_keys.as_ref(), row.row_id.as_ref())
+                        < (cur.last_level_keys.as_slice(), cur.anchor_id.as_str())
                 });
                 let start = end.saturating_sub(limit);
                 (start, end, None, None)
@@ -626,13 +1546,16 @@ fn select_page_window(
     } else if let Some(anc) = anchor {
         if rows.is_empty() {
             (0, 0, None, Some(false))
-        } else if let Some(pos) = rows.iter().position(|row| row.row_id == anc.row_id) {
+        } else if let Some(pos) = rows
+            .iter()
+            .position(|row| row.row_id.as_ref() == anc.row_id.as_str())
+        {
             let start = (pos / limit) * limit;
             let end = (start + limit).min(rows.len());
             (start, end, Some(pos - start), Some(true))
         } else {
             let pos = if let Some(last_keys) = &anc.last_known_keys {
-                let idx = rows.partition_point(|row| &row.sort_keys < last_keys);
+                let idx = rows.partition_point(|row| row.sort_keys.as_ref() < last_keys.as_slice());
                 idx.min(rows.len() - 1)
             } else {
                 0
@@ -647,8 +1570,8 @@ fn select_page_window(
 
     let prev_row_path: Option<Vec<String>> = if start > 0 {
         Some(
-            rows[start - 1]
-                .group_segments
+            index
+                .group_segments(&rows[start - 1])
                 .iter()
                 .map(|s| s.group_key.clone())
                 .collect(),
@@ -662,10 +1585,11 @@ fn select_page_window(
     let mut active_path: Vec<String> = Vec::new();
 
     for (row_idx, row) in slice.iter().enumerate() {
-        for (lvl, seg) in row.group_segments.iter().enumerate() {
+        let segs = index.group_segments(row);
+        for (lvl, seg) in segs.iter().enumerate() {
             let matches_active = active_path.len() > lvl && active_path[lvl] == seg.group_key;
             if !matches_active {
-                let prefix: Vec<String> = row.group_segments[..=lvl]
+                let prefix: Vec<String> = segs[..=lvl]
                     .iter()
                     .map(|s| s.group_key.clone())
                     .collect();
@@ -700,15 +1624,15 @@ fn select_page_window(
                 query_digest: query_digest.to_owned(),
                 scope_digest: scope_digest.to_owned(),
                 read_version: read_version.clone(),
-                group_path: last
-                    .group_segments
+                group_path: index
+                    .group_segments(last)
                     .iter()
                     .map(|s| s.group_key.clone())
                     .collect(),
-                last_level_keys: last.sort_keys.clone(),
+                last_level_keys: last.sort_keys.to_vec(),
                 direction: PageDirection::Forward,
                 seed_digest: seed_digest.to_owned(),
-                anchor_id: last.row_id.clone(),
+                anchor_id: last.row_id.to_string(),
             }
             .encode()?,
         )
@@ -724,15 +1648,15 @@ fn select_page_window(
                 query_digest: query_digest.to_owned(),
                 scope_digest: scope_digest.to_owned(),
                 read_version: read_version.clone(),
-                group_path: first
-                    .group_segments
+                group_path: index
+                    .group_segments(first)
                     .iter()
                     .map(|s| s.group_key.clone())
                     .collect(),
-                last_level_keys: first.sort_keys.clone(),
+                last_level_keys: first.sort_keys.to_vec(),
                 direction: PageDirection::Backward,
                 seed_digest: seed_digest.to_owned(),
-                anchor_id: first.row_id.clone(),
+                anchor_id: first.row_id.to_string(),
             }
             .encode()?,
         )
@@ -751,4 +1675,128 @@ fn select_page_window(
         anchor_index,
         anchor_exact,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::library::views::OrderDirection;
+
+    #[test]
+    fn compact_index_cache_retains_over_200k_rows_and_paginates_without_rescan() {
+        const ROW_COUNT: usize = 250_000;
+        let cache = SharedViewIndexCache::new(
+            MAX_VIEW_INDEX_CACHE_ENTRIES,
+            DEFAULT_VIEW_INDEX_CACHE_MAX_TOTAL_ROWS,
+        );
+        assert!(cache.stats().max_total_rows >= 2_000_000);
+
+        let rows: Vec<IndexedRow> = (0..ROW_COUNT)
+            .map(|i| {
+                let day = format!("2025-{:02}-{:02}", (i % 12) + 1, (i % 28) + 1);
+                let row_id = format!("work-{i:06}");
+                IndexedRow {
+                    row_id: row_id.clone(),
+                    target: IndexedRowTarget::Work,
+                    group_segments: vec![GroupSegment {
+                        group_field: "work.importDay".into(),
+                        group_key: day.clone(),
+                        label: day.clone(),
+                    }],
+                    sort_keys: vec![
+                        CursorSortKey::text(OrderDirection::Desc, Some(day)),
+                        CursorSortKey::desc_int(Some(i as i64)),
+                        CursorSortKey::text(OrderDirection::Asc, Some(row_id)),
+                    ],
+                }
+            })
+            .collect();
+
+        let index = Arc::new(CachedViewIndex::from_rows(rows));
+        // Group paths are interned across all 250,000 rows (<= 12*28 = 336 unique paths, not 250,000!).
+        assert!(index.group_paths.len() <= 336);
+        assert_eq!(index.rows.len(), ROW_COUNT);
+
+        let key = ViewIndexCacheKey {
+            space: ItemSpaceKey {
+                app_id: "trove".into(),
+                workspace_id: "scale-250k".into(),
+            },
+            epoch: "epoch-1".into(),
+            change_head: 1,
+            applied_version: vec![(1, 1)],
+            query_digest: "qd-250k".into(),
+            seed_digest: "sd-none".into(),
+        };
+
+        assert!(cache.get(&key).is_none());
+        cache.insert(key.clone(), Arc::clone(&index));
+
+        let stats_after_insert = cache.stats();
+        assert_eq!(stats_after_insert.entries, 1);
+        assert_eq!(stats_after_insert.total_rows, ROW_COUNT);
+        assert_eq!(stats_after_insert.misses, 1);
+
+        // Repeated lookups MUST hit the cache with zero misses and paginate accurately!
+        let rv = ItemReadVersion {
+            epoch: "epoch-1".into(),
+            change_head: 1,
+        };
+        let mut cursor_token: Option<String> = None;
+        let mut seen = BTreeSet::new();
+        for page_idx in 0..20usize {
+            let hit = cache
+                .get(&key)
+                .expect("250k-row index must remain cached without dropping");
+            let parsed_cur = cursor_token
+                .as_deref()
+                .map(|t| ViewCursor::decode(t).unwrap());
+            let win = select_page_window(
+                &hit,
+                &rv,
+                "qd-250k",
+                "scope-1",
+                "sd-none",
+                parsed_cur.as_ref(),
+                None,
+                64,
+            )
+            .unwrap();
+            assert_eq!(win.end - win.start, 64);
+            assert!(win.has_more);
+            assert_eq!(win.has_previous, page_idx > 0);
+            for r in &hit.rows[win.start..win.end] {
+                assert!(seen.insert(r.row_id.to_string()));
+            }
+            cursor_token = win.next_cursor;
+        }
+        assert_eq!(seen.len(), 20 * 64);
+
+        // Deep anchor lookup at row 240,000 stays O(N) scan in memory & hits cache cleanly.
+        let hit = cache.get(&key).unwrap();
+        let deep_target = hit.rows[240_000].row_id.to_string();
+        let deep_win = select_page_window(
+            &hit,
+            &rv,
+            "qd-250k",
+            "scope-1",
+            "sd-none",
+            None,
+            Some(&ViewAnchor {
+                row_id: deep_target.clone(),
+                last_known_keys: None,
+            }),
+            64,
+        )
+        .unwrap();
+        assert_eq!(deep_win.anchor_exact, Some(true));
+        let anchor_row = &hit.rows[deep_win.start + deep_win.anchor_index.unwrap()];
+        assert_eq!(anchor_row.row_id.as_ref(), deep_target.as_str());
+
+        let final_stats = cache.stats();
+        assert_eq!(final_stats.misses, 1);
+        assert_eq!(final_stats.hits, 21);
+        assert_eq!(final_stats.entries, 1);
+        assert_eq!(final_stats.total_rows, ROW_COUNT);
+    }
 }

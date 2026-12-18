@@ -7,11 +7,8 @@ pub(crate) mod rpc;
 mod text;
 
 use super::{
-    ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, Catalog, FILE_TYPE, WORK_ARTIFACT_RELATION, WORK_TYPE,
-    facts::{
-        IS_PREFERRED, MEDIA_KIND, MEDIA_ROLE, PAGE_ORDINAL, PRESENTATION_FACTS, PresentationFacts,
-        RATING100, VARIANT_KEY,
-    },
+    ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, Catalog, WORK_ARTIFACT_RELATION, WORK_TYPE,
+    facts::{MEDIA_ROLE, RATING100},
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
@@ -637,164 +634,34 @@ impl Catalog<'_> {
         scope: &ItemQueryScope,
         read_version: &ItemReadVersion,
     ) -> Result<Vec<WorkMediaMember>, ConnectError> {
-        use crate::library::views::engine::batch;
-
-        let art_map = batch::fetch_assertions_batched(
+        let resolved = crate::library::views::engine::works::resolve_work_members_at_version(
             self.library,
-            &[work_id.to_owned()],
-            WORK_ARTIFACT_RELATION,
-            ItemRelationDirection::Outgoing,
-            Some(ARTIFACT_TYPE),
-            Vec::new(),
+            work_id,
+            scope,
+            None,
             read_version,
         )
         .await?;
-        let Some(art_rows) = art_map.get(work_id) else {
-            return Ok(Vec::new());
-        };
-        let mut artifact_ids = Vec::new();
-        let mut artifact_titles = BTreeMap::new();
-        for row in art_rows {
-            if self
-                .id_visible_in_scope(&row.item.id, scope, read_version)
-                .await?
-            {
-                artifact_ids.push(row.item.id.clone());
-                artifact_titles.insert(row.item.id.clone(), row.item.title.clone());
-            }
-        }
-        artifact_ids.sort();
-        artifact_ids.dedup();
-        if artifact_ids.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        let art_props = batch::fetch_item_properties_batched(
-            self.library,
-            &artifact_ids,
-            &[MEDIA_KIND, MEDIA_ROLE, PAGE_ORDINAL, PRESENTATION_FACTS],
-            read_version,
-        )
-        .await?;
-        let rep_map = batch::fetch_assertions_batched(
-            self.library,
-            &artifact_ids,
-            ARTIFACT_FILE_RELATION,
-            ItemRelationDirection::Outgoing,
-            Some(FILE_TYPE),
-            Vec::new(),
-            read_version,
-        )
-        .await?;
-
-        let mut members = Vec::new();
-        for art_id in artifact_ids {
-            let Some(file_rows) = rep_map.get(&art_id) else {
-                continue;
-            };
-            let a_props = art_props.get(&art_id);
-            let mut candidates: Vec<(u8, u8, String, WorkMediaMember)> = Vec::new();
-            for row in file_rows {
-                if row.item.kind != ItemContentKind::File {
-                    continue;
+        Ok(resolved
+            .members
+            .into_iter()
+            .map(|member| {
+                let rep = member.primary_representation;
+                WorkMediaMember {
+                    artifact_id: member.artifact_id,
+                    artifact_title: member.artifact_title,
+                    binding_id: rep.binding_id,
+                    file_id: rep.file_id,
+                    file: rep.file,
+                    media_kind: member.media_kind,
+                    media_role: member.media_role,
+                    page_ordinal: member.page_ordinal,
+                    original_name: rep.original_name,
+                    is_preferred: rep.is_preferred,
+                    variant_key: rep.variant_key,
                 }
-                let Some(item_file) = row.item.file.clone() else {
-                    continue;
-                };
-                if !self
-                    .id_visible_in_scope(&row.item.id, scope, read_version)
-                    .await?
-                {
-                    continue;
-                }
-                let is_preferred = row
-                    .edge
-                    .properties
-                    .get(IS_PREFERRED)
-                    .and_then(Value::as_bool);
-                let variant_key = row
-                    .edge
-                    .properties
-                    .get(VARIANT_KEY)
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                let media_role = row
-                    .edge
-                    .properties
-                    .get(MEDIA_ROLE)
-                    .and_then(Value::as_str)
-                    .or_else(|| a_props.and_then(|p| p.get(MEDIA_ROLE)).and_then(Value::as_str))
-                    .map(str::to_owned);
-                let media_kind = a_props
-                    .and_then(|p| p.get(MEDIA_KIND))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
-                let page_ordinal = a_props
-                    .and_then(|p| p.get(PAGE_ORDINAL))
-                    .and_then(Value::as_i64);
-                let original_name = row
-                    .edge
-                    .properties
-                    .get(PRESENTATION_FACTS)
-                    .or_else(|| a_props.and_then(|p| p.get(PRESENTATION_FACTS)))
-                    .and_then(|v| serde_json::from_value::<PresentationFacts>(v.clone()).ok())
-                    .and_then(|p| p.original_name);
-
-                let pref_rank = match is_preferred {
-                    Some(true) => 0,
-                    None => 1,
-                    Some(false) => 2,
-                };
-                let role_rank = match media_role.as_deref() {
-                    Some("primary" | "attachment" | "ugoira") | None => 0,
-                    Some("cover") => 1,
-                    _ => 2,
-                };
-                candidates.push((
-                    pref_rank,
-                    role_rank,
-                    row.edge.id.clone(),
-                    WorkMediaMember {
-                        artifact_id: art_id.clone(),
-                        artifact_title: artifact_titles.get(&art_id).cloned().unwrap_or_default(),
-                        binding_id: row.edge.id.clone(),
-                        file_id: row.item.id.clone(),
-                        file: item_file,
-                        media_kind,
-                        media_role,
-                        page_ordinal,
-                        original_name,
-                        is_preferred,
-                        variant_key,
-                    },
-                ));
-            }
-            if let Some((_, _, _, best)) = candidates
-                .into_iter()
-                .min_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)))
-            {
-                members.push(best);
-            }
-        }
-        members.sort_by(|a, b| {
-            let role_group = |role: Option<&str>| match role {
-                Some("cover") => 1u8,
-                _ => 0u8,
-            };
-            (
-                role_group(a.media_role.as_deref()),
-                a.page_ordinal.is_none(),
-                a.page_ordinal.unwrap_or(i64::MAX),
-                a.artifact_id.as_str(),
-            )
-                .cmp(&(
-                    role_group(b.media_role.as_deref()),
-                    b.page_ordinal.is_none(),
-                    b.page_ordinal.unwrap_or(i64::MAX),
-                    b.artifact_id.as_str(),
-                ))
-        });
-        Ok(members)
+            })
+            .collect())
     }
 
     async fn resolve_file_work_bindings(

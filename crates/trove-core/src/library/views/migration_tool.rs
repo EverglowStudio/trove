@@ -177,6 +177,23 @@ pub struct MigrationPlan {
     pub entries: Vec<PlannedMigrationEntry>,
 }
 
+/// One validated subroot check recorded during migration dry-run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubrootDryRunEntry {
+    pub redacted_id: String,
+    pub subroot_depth: usize,
+    pub publish: bool,
+    pub resolved: bool,
+}
+
+/// Complete read-only dry-run report proving plan validity, recovery reference integrity,
+/// and live subroot existence against the target library before any write or publish.
+#[derive(Clone, Debug, PartialEq)]
+pub struct MigrationDryRunReport {
+    pub plan: MigrationPlan,
+    pub checked_mounts: Vec<SubrootDryRunEntry>,
+}
+
 /// Deterministic fault injection hooks for verifying M03 rollback and zero partial publication.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum MigrationFaultInjection {
@@ -461,6 +478,84 @@ pub fn plan_migration(snapshot: &LegacyViewSnapshot) -> Result<MigrationPlan, Co
     })
 }
 
+fn validate_recovery_references(
+    plan: &MigrationPlan,
+    recovery: Option<&WorkspaceRecoveryRecord>,
+) -> Result<(), ConnectError> {
+    if let Some(rec) = recovery {
+        let known: BTreeSet<&str> = plan.entries.iter().map(|e| e.legacy_id.as_str()).collect();
+        for id in rec
+            .pinned_view_ids
+            .iter()
+            .chain(rec.tab_view_ids.iter())
+            .chain(rec.active_view_id.iter())
+        {
+            if !known.contains(id.as_str()) {
+                return Err(ConnectError::invalid_argument(format!(
+                    "migration blocked: workspace recovery references unknown legacy view {}",
+                    redact_id(id)
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Verify that every planned mount entry's configured `subroot` actually resolves to an
+/// existing directory in `target` using the same `ViewStore::resolve_subroot` contract
+/// enforced at publish/mount open time. Performs zero writes.
+pub async fn validate_migration_subroots(
+    target: &Library,
+    plan: &MigrationPlan,
+) -> Result<Vec<SubrootDryRunEntry>, ConnectError> {
+    let store = target.view_store();
+    let mut checked = Vec::with_capacity(plan.entries.len());
+    for entry in &plan.entries {
+        let Some(mount) = &entry.spec.mount else {
+            continue;
+        };
+        store
+            .validate_mount_subroot(mount, &mount.subroot)
+            .await
+            .map_err(|err| {
+                let detail = err
+                    .message
+                    .unwrap_or_else(|| "subroot resolution failed".into());
+                ConnectError::new(
+                    err.code,
+                    format!(
+                        "migration dry-run blocked: view {} subroot {:?} failed resolution: {detail}",
+                        entry.redacted_id, mount.subroot
+                    ),
+                )
+            })?;
+        checked.push(SubrootDryRunEntry {
+            redacted_id: entry.redacted_id.clone(),
+            subroot_depth: mount.subroot.len(),
+            publish: mount.publish,
+            resolved: true,
+        });
+    }
+    Ok(checked)
+}
+
+/// Step 2b (Dry-Run): Validate the full migration plan, workspace recovery references,
+/// and live target subroot resolution against `target` with ZERO writes or publication.
+/// Syntactically valid but nonexistent subroots are rejected cleanly before any publish.
+pub async fn dry_run_migration(
+    target: &Library,
+    snapshot: &LegacyViewSnapshot,
+    recovery: Option<&WorkspaceRecoveryRecord>,
+) -> Result<MigrationDryRunReport, ConnectError> {
+    let plan = plan_migration(snapshot)?;
+    validate_recovery_references(&plan, recovery)?;
+    let checked_mounts = validate_migration_subroots(target, &plan).await?;
+    Ok(MigrationDryRunReport {
+        plan,
+        checked_mounts,
+    })
+}
+
 /// Step 3: Execute the migration idempotently against an isolated target `Library`.
 pub async fn execute_migration(
     target: &Library,
@@ -479,23 +574,9 @@ pub async fn execute_migration_with_fault(
 ) -> Result<MigrationReceipt, ConnectError> {
     let plan = plan_migration(snapshot)?;
 
-    // Validate workspace recovery references against snapshot BEFORE writing anything.
-    if let Some(rec) = recovery {
-        let known: BTreeSet<&str> = plan.entries.iter().map(|e| e.legacy_id.as_str()).collect();
-        for id in rec
-            .pinned_view_ids
-            .iter()
-            .chain(rec.tab_view_ids.iter())
-            .chain(rec.active_view_id.iter())
-        {
-            if !known.contains(id.as_str()) {
-                return Err(ConnectError::invalid_argument(format!(
-                    "migration blocked: workspace recovery references unknown legacy view {}",
-                    redact_id(id)
-                )));
-            }
-        }
-    }
+    // Validate workspace recovery references and live target subroots BEFORE writing anything.
+    validate_recovery_references(&plan, recovery)?;
+    validate_migration_subroots(target, &plan).await?;
 
     if fault == MigrationFaultInjection::AbortBeforeCommit {
         return Err(ConnectError::unavailable(
@@ -800,13 +881,23 @@ pub async fn reconcile_migration(
                 ));
             }
         }
-        let mount_open_ok = store.open_mount(target_id.clone()).await.is_ok();
-        if !mount_open_ok {
-            mismatches.push(format!(
-                "failed to open mount for {}",
-                planned.redacted_id
-            ));
-        }
+        let mount_open_ok = match store
+            .open_mount_effective_root(target_id.clone(), None)
+            .await
+        {
+            Ok(_) => true,
+            Err(err) => {
+                let detail = err
+                    .message
+                    .as_deref()
+                    .unwrap_or("mount or subroot resolution failed");
+                mismatches.push(format!(
+                    "failed to open mount/subroot for {} ({:?}): {detail}",
+                    planned.redacted_id, err.code
+                ));
+                false
+            }
+        };
         let (publish, subroot_depth) = decoded
             .spec
             .mount

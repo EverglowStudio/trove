@@ -742,6 +742,14 @@ fn validate_order_scope_compatibility(
                 )));
             }
         }
+        (ViewSourceKind::Similar, Some(child_group)) => {
+            if field != child_group {
+                return Err(ConnectError::invalid_argument(format!(
+                    "query.orders[{idx}]: scope {:?} orders `{child_group}` groups; cannot sort groups by member field `{field}`",
+                    order.scope
+                )));
+            }
+        }
         (ViewSourceKind::Works, Some(child_group)) => {
             if field != child_group
                 && !(child_group == "work.importDay" && field == "work.latestImport")

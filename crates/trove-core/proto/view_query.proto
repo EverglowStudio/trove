@@ -1,0 +1,41 @@
+syntax = "proto3";
+package trove.library.views.v1;
+
+message QueryViewPageRequest {
+  string workspace_id = 1;
+  // Serialized `QueryViewPagePayload` (target spec or view_id, scoped ViewQueryRequest, extra display fields).
+  bytes request_json = 2;
+}
+
+message QueryViewPageResponse {
+  // Serialized `ViewQueryPage` containing only the bounded page window (`<= 128` rows).
+  bytes page_json = 1;
+}
+
+message LocateViewAnchorRequest {
+  string workspace_id = 1;
+  // Serialized `LocateViewAnchorPayload`.
+  bytes request_json = 2;
+}
+
+message LocateViewAnchorResponse {
+  // Serialized `ViewQueryPage` relocated around the requested anchor.
+  bytes page_json = 1;
+}
+
+message ResolveWorkMembersRequest {
+  string workspace_id = 1;
+  // Serialized `ResolveWorkMembersPayload` (Work or Similar cluster target, scope, optional read version).
+  bytes request_json = 2;
+}
+
+message ResolveWorkMembersResponse {
+  // Serialized `ResolvedMediaSequence` (complete ordered member sequence for the Work or Similar cluster).
+  bytes response_json = 1;
+}
+
+service ViewQuery {
+  rpc QueryViewPage(QueryViewPageRequest) returns (QueryViewPageResponse);
+  rpc LocateViewAnchor(LocateViewAnchorRequest) returns (LocateViewAnchorResponse);
+  rpc ResolveWorkMembers(ResolveWorkMembersRequest) returns (ResolveWorkMembersResponse);
+}

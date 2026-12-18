@@ -20,4 +20,11 @@ fn main() {
         .include_file("_remote_remux.rs")
         .compile()
         .expect("generate Trove remote remux protocol");
+    connectrpc_build::Config::new()
+        .files(&["proto/view_query.proto"])
+        .includes(&["proto"])
+        .generate_json(true)
+        .include_file("_view_query.rs")
+        .compile()
+        .expect("generate Trove view query protocol");
 }

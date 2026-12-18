@@ -23,14 +23,18 @@ use trove_core::library::{
             SOURCE_PROVIDER, TimeField, VARIANT_KEY,
         },
         projection::{RatingPatch, WorkMetadataPatch},
+        search::{ResolvedSearchHit, SearchField, SearchHit, SearchKind, SearchMatch},
     },
     views::{
-        ActionScope, AppPredicate, AppViewQuery, CREATED_VIEW, DEFAULT_PAGE_SIZE, FieldFormat,
-        FieldOp, FieldPredicate, OrderDirection, OrderKind, ScopedOrder, VIEW_SPEC_VERSION,
-        ViewActionSpec, ViewFieldDisplay, ViewLayout, ViewPresentation, ViewSource, ViewSpec,
+        ActionScope, AppPredicate, AppViewQuery, CREATED_VIEW, DEFAULT_PAGE_SIZE,
+        DEFAULT_VIEW_INDEX_CACHE_MAX_TOTAL_ROWS, FieldFormat, FieldOp, FieldPredicate,
+        OrderDirection, OrderKind, ScopedOrder, VIEW_QUERY_PATHS, VIEW_SPEC_VERSION,
+        ViewActionSpec, ViewFieldDisplay, ViewLayout, ViewPresentation, ViewQueryClient,
+        ViewQueryService, ViewSource, ViewSpec,
         engine::{
             AggregatedWork, SimilarMemberRow, ViewAnchor, ViewCursor, ViewQueryRequest,
-            ViewRowPayload, canonical_random_key_hex, cursor_binding_digest, scope_binding_digest,
+            ViewRowPayload, canonical_random_key_hex, cursor_binding_digest, order_work_artifacts,
+            scope_binding_digest, select_primary_work_member,
         },
         presets,
     },
@@ -38,7 +42,8 @@ use trove_core::library::{
 use weft_core::{
     ErrorCode,
     client::Client,
-    items::{DIRECTORY_RELATION, DIRECTORY_TYPE, ItemQueryScope},
+    items::{DIRECTORY_RELATION, DIRECTORY_TYPE, ItemQueryScope, ItemReadVersion},
+    port::Endpoint,
     service::Owner,
 };
 
@@ -3547,5 +3552,1985 @@ async fn p1_14_work_rating_command_id_durability_idempotency_and_receipt_check()
     assert_eq!(reopened_locked.result.skipped_locked_fields, vec!["rating100"]);
 
     drop(library);
+    owner.close().await.unwrap();
+}
+
+// ============================================================================
+// G03: Similar work.title / work.rating100 grouping, scope isolation, non-leaf
+//      order validation, cross-layer sort reordering, and invalid-scope rejection
+// ============================================================================
+
+#[tokio::test]
+async fn g03_similar_work_title_and_rating_grouping_scope_and_cross_layer_reordering() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", dir.path().join("g03-similar-work-groups.db").display());
+    let owner = Owner::open(&url).await.unwrap();
+    let space = "g03-sim-work";
+    let library = Library::local(owner.clone(), space);
+    library.catalog().initialize().await.unwrap();
+    library.view_store().initialize().await.unwrap();
+
+    let t1 = ts_shanghai("2025-05-01T10:00:00+08:00");
+    let t2 = ts_shanghai("2025-05-02T10:00:00+08:00");
+    let t3 = ts_shanghai("2025-05-03T10:00:00+08:00");
+    let t4 = ts_shanghai("2025-05-04T10:00:00+08:00");
+    let t5 = ts_shanghai("2025-05-05T10:00:00+08:00");
+
+    let f_alpha = seed_sim_file(
+        &library,
+        "Alpha",
+        100 * MIB,
+        90,
+        "A",
+        2160,
+        8_000_000,
+        Some(t1),
+        Some(100),
+    )
+    .await;
+    let f_zero = seed_sim_file(
+        &library,
+        "Zero",
+        100 * MIB,
+        90,
+        "A",
+        2160,
+        12_000_000,
+        Some(t5),
+        Some(0),
+    )
+    .await;
+    let f_beta = seed_sim_file(
+        &library,
+        "Beta",
+        100 * MIB,
+        85,
+        "B",
+        1080,
+        6_000_000,
+        Some(t3),
+        Some(60),
+    )
+    .await;
+    let f_unrated = seed_sim_file(
+        &library,
+        "Unrated",
+        100 * MIB,
+        75,
+        "B",
+        1080,
+        4_000_000,
+        Some(t2),
+        None,
+    )
+    .await;
+    let f_scoped_secret = seed_sim_file(
+        &library,
+        "SecretOutOfScope",
+        100 * MIB,
+        80,
+        "A",
+        1440,
+        5_000_000,
+        Some(t4),
+        Some(100),
+    )
+    .await;
+    let f_scoped_secret_2 = seed_sim_file(
+        &library,
+        "SecretOutOfScope2",
+        100 * MIB,
+        70,
+        "B",
+        1080,
+        3_500_000,
+        Some(t4 + 1_000),
+        Some(80),
+    )
+    .await;
+
+    let c1 = seed_cluster(
+        &library,
+        "G00001",
+        1,
+        SIM_TIER_EXACT,
+        3 * GIB,
+        vec![
+            ClusterMemberSeed {
+                file_id: f_alpha.file_id.clone(),
+                rank: 1,
+                ordinal: 1,
+                clarity_score: 90,
+                clarity_grade: "A",
+                eff_res: 2160,
+            },
+            ClusterMemberSeed {
+                file_id: f_zero.file_id.clone(),
+                rank: 2,
+                ordinal: 2,
+                clarity_score: 90,
+                clarity_grade: "A",
+                eff_res: 2160,
+            },
+        ],
+    )
+    .await;
+    let c2 = seed_cluster(
+        &library,
+        "G00002",
+        2,
+        SIM_TIER_HIGH_SIMILAR,
+        3 * GIB,
+        vec![
+            ClusterMemberSeed {
+                file_id: f_beta.file_id.clone(),
+                rank: 1,
+                ordinal: 1,
+                clarity_score: 85,
+                clarity_grade: "B",
+                eff_res: 1080,
+            },
+            ClusterMemberSeed {
+                file_id: f_unrated.file_id.clone(),
+                rank: 2,
+                ordinal: 2,
+                clarity_score: 75,
+                clarity_grade: "B",
+                eff_res: 1080,
+            },
+        ],
+    )
+    .await;
+    let c3 = seed_cluster(
+        &library,
+        "G00003",
+        3,
+        SIM_TIER_EDIT_MATCH,
+        600 * MIB,
+        vec![
+            ClusterMemberSeed {
+                file_id: f_scoped_secret.file_id.clone(),
+                rank: 1,
+                ordinal: 1,
+                clarity_score: 80,
+                clarity_grade: "A",
+                eff_res: 1440,
+            },
+            ClusterMemberSeed {
+                file_id: f_scoped_secret_2.file_id.clone(),
+                rank: 2,
+                ordinal: 2,
+                clarity_score: 70,
+                clarity_grade: "B",
+                eff_res: 1080,
+            },
+        ],
+    )
+    .await;
+
+    // 1. Group Similar by `work.title` ASC -> real Work titles (NOT "unknown"!) sorted alphabetically.
+    let by_title_spec = ViewSpec {
+        version: VIEW_SPEC_VERSION,
+        name: "Similar By Work Title".into(),
+        source: ViewSource::Similar,
+        query: AppViewQuery {
+            predicate: None,
+            groups: vec!["work.title".into()],
+            orders: vec![
+                ScopedOrder::field(
+                    std::iter::empty::<&str>(),
+                    "work.title",
+                    OrderDirection::Asc,
+                ),
+                ScopedOrder::field(["work.title"], "clarityScore", OrderDirection::Desc),
+            ],
+            group_tz: None,
+        },
+        presentation: ViewPresentation {
+            layout: ViewLayout::List,
+            fields: vec![ViewFieldDisplay::new("work.title", FieldFormat::Text)],
+            inspector: Vec::new(),
+        },
+        actions: Vec::new(),
+        mount: None,
+    };
+    let by_title_page = library
+        .view_engine()
+        .query_spec(&by_title_spec, ViewQueryRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(by_title_page.rows.len(), 6);
+    let title_groups: Vec<String> = by_title_page
+        .rows
+        .iter()
+        .map(|r| r.group_path[0].clone())
+        .collect();
+    assert_eq!(
+        title_groups,
+        vec![
+            "Work Alpha",
+            "Work Beta",
+            "Work SecretOutOfScope",
+            "Work SecretOutOfScope2",
+            "Work Unrated",
+            "Work Zero",
+        ],
+        "Similar grouping by work.title must resolve real scoped Work titles"
+    );
+
+    // 2. Group Similar by `work.rating100` DESC AND ASC:
+    //    rated 100 -> 60 -> 0 -> unrated (`unknown`) ALWAYS last!
+    for dir in [OrderDirection::Desc, OrderDirection::Asc] {
+        let by_rating_spec = ViewSpec {
+            version: VIEW_SPEC_VERSION,
+            name: "Similar By Work Rating".into(),
+            source: ViewSource::Similar,
+            query: AppViewQuery {
+                predicate: None,
+                groups: vec!["work.rating100".into()],
+                orders: vec![
+                    ScopedOrder::field(std::iter::empty::<&str>(), "work.rating100", dir),
+                    ScopedOrder::field(["work.rating100"], "file.title", OrderDirection::Asc),
+                ],
+                group_tz: None,
+            },
+            presentation: ViewPresentation {
+                layout: ViewLayout::List,
+                fields: vec![ViewFieldDisplay::new("work.rating100", FieldFormat::Rating)],
+                inspector: Vec::new(),
+            },
+            actions: Vec::new(),
+            mount: None,
+        };
+        let page = library
+            .view_engine()
+            .query_spec(&by_rating_spec, ViewQueryRequest::default())
+            .await
+            .unwrap();
+        let rating_keys: Vec<String> = page
+            .rows
+            .iter()
+            .map(|r| r.group_path[0].clone())
+            .collect();
+        if dir == OrderDirection::Desc {
+            assert_eq!(rating_keys, vec!["100", "100", "080", "060", "000", "unrated"]);
+        } else {
+            assert_eq!(rating_keys, vec!["000", "060", "080", "100", "100", "unrated"]);
+        }
+    }
+
+    // 3. Scope isolation:
+    //    a) Directory containing cluster `c3` and its two files WITHOUT any visible Work ->
+    //       excluded completely (zero out-of-scope Work title/rating leakage).
+    //    b) Adding an in-scope secondary Work ("Visible Scoped Work", rating 40) linked to those
+    //       same two files while keeping their original Works ("Work SecretOutOfScope", rating 100)
+    //       OUTSIDE scope -> groups strictly by "Visible Scoped Work" / "040", never leaking the
+    //       out-of-scope Works!
+    let scope_res = library
+        .apply(
+            new_id(),
+            None,
+            vec![
+                ItemMutation::Create {
+                    temp_id: "d".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![DIRECTORY_TYPE.into()],
+                    title: "Restricted Scope".into(),
+                    properties: Default::default(),
+                    file: None,
+                },
+                ItemMutation::Link {
+                    temp_id: "lc".into(),
+                    parent: ItemRef::Temp("d".into()),
+                    child: ItemRef::Id(c3.clone()),
+                    relation: DIRECTORY_RELATION.into(),
+                    types: Vec::new(),
+                    name: "c3".into(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "lf".into(),
+                    parent: ItemRef::Temp("d".into()),
+                    child: ItemRef::Id(f_scoped_secret.file_id.clone()),
+                    relation: DIRECTORY_RELATION.into(),
+                    types: Vec::new(),
+                    name: "f".into(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "lf2".into(),
+                    parent: ItemRef::Temp("d".into()),
+                    child: ItemRef::Id(f_scoped_secret_2.file_id.clone()),
+                    relation: DIRECTORY_RELATION.into(),
+                    types: Vec::new(),
+                    name: "f2".into(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let scope_dir_id = scope_res.created_items["d"].clone();
+    let restricted_scope = ItemQueryScope::Children {
+        parent: scope_dir_id.clone(),
+        relation: DIRECTORY_RELATION.into(),
+    };
+    let scoped_empty_page = library
+        .view_engine()
+        .query_spec(
+            &by_title_spec,
+            ViewQueryRequest {
+                scope: restricted_scope.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert!(
+        scoped_empty_page.rows.is_empty(),
+        "files with no in-scope Work binding must not appear or leak out-of-scope Work title"
+    );
+
+    // Now attach an authorized in-scope Work ("Visible Scoped Work", rating 40) to the two files
+    // inside `scope_dir_id`, leaving the original secret Works out of scope.
+    let vis_attach = library
+        .apply(
+            new_id(),
+            None,
+            vec![
+                ItemMutation::Create {
+                    temp_id: "w_vis".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![catalog::CATALOG_TYPE.into(), WORK_TYPE.into()],
+                    title: "Visible Scoped Work".into(),
+                    properties: [(RATING100.into(), 40.into())].into(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "a_vis1".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![catalog::CATALOG_TYPE.into(), ARTIFACT_TYPE.into()],
+                    title: "Vis Art 1".into(),
+                    properties: [
+                        (MEDIA_KIND.into(), "video".into()),
+                        (MEDIA_MIME.into(), "video/mp4".into()),
+                        (MEDIA_ROLE.into(), "primary".into()),
+                    ]
+                    .into(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "a_vis2".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![catalog::CATALOG_TYPE.into(), ARTIFACT_TYPE.into()],
+                    title: "Vis Art 2".into(),
+                    properties: [
+                        (MEDIA_KIND.into(), "video".into()),
+                        (MEDIA_MIME.into(), "video/mp4".into()),
+                        (MEDIA_ROLE.into(), "primary".into()),
+                    ]
+                    .into(),
+                    file: None,
+                },
+                ItemMutation::Link {
+                    temp_id: "wa_v1".into(),
+                    parent: ItemRef::Temp("w_vis".into()),
+                    child: ItemRef::Temp("a_vis1".into()),
+                    relation: WORK_ARTIFACT_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: [(CONFIRMED_PROPERTY.into(), true.into())].into(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "wa_v2".into(),
+                    parent: ItemRef::Temp("w_vis".into()),
+                    child: ItemRef::Temp("a_vis2".into()),
+                    relation: WORK_ARTIFACT_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: [(CONFIRMED_PROPERTY.into(), true.into())].into(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "af_v1".into(),
+                    parent: ItemRef::Temp("a_vis1".into()),
+                    child: ItemRef::Id(f_scoped_secret.file_id.clone()),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: [
+                        (CONFIRMED_PROPERTY.into(), true.into()),
+                        (MEDIA_ROLE.into(), "primary".into()),
+                    ]
+                    .into(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "af_v2".into(),
+                    parent: ItemRef::Temp("a_vis2".into()),
+                    child: ItemRef::Id(f_scoped_secret_2.file_id.clone()),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: [
+                        (CONFIRMED_PROPERTY.into(), true.into()),
+                        (MEDIA_ROLE.into(), "primary".into()),
+                    ]
+                    .into(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "d_wv".into(),
+                    parent: ItemRef::Id(scope_dir_id.clone()),
+                    child: ItemRef::Temp("w_vis".into()),
+                    relation: DIRECTORY_RELATION.into(),
+                    types: Vec::new(),
+                    name: "w_vis".into(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "d_av1".into(),
+                    parent: ItemRef::Id(scope_dir_id.clone()),
+                    child: ItemRef::Temp("a_vis1".into()),
+                    relation: DIRECTORY_RELATION.into(),
+                    types: Vec::new(),
+                    name: "a_vis1".into(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "d_av2".into(),
+                    parent: ItemRef::Id(scope_dir_id),
+                    child: ItemRef::Temp("a_vis2".into()),
+                    relation: DIRECTORY_RELATION.into(),
+                    types: Vec::new(),
+                    name: "a_vis2".into(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let vis_work_id = vis_attach.created_items["w_vis"].clone();
+
+    let scoped_title_page = library
+        .view_engine()
+        .query_spec(
+            &by_title_spec,
+            ViewQueryRequest {
+                scope: restricted_scope.clone(),
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(scoped_title_page.rows.len(), 2);
+    assert!(
+        scoped_title_page
+            .rows
+            .iter()
+            .all(|r| r.group_path == vec!["Visible Scoped Work"])
+    );
+    assert!(scoped_title_page.rows.iter().all(|r| {
+        let bindings = &unwrap_similar(&r.payload).work_bindings;
+        bindings.len() == 1 && bindings[0].work_id == vis_work_id
+    }));
+
+    let scoped_rating_spec = ViewSpec {
+        version: VIEW_SPEC_VERSION,
+        name: "Scoped Similar Rating".into(),
+        source: ViewSource::Similar,
+        query: AppViewQuery {
+            predicate: None,
+            groups: vec!["work.rating100".into()],
+            orders: vec![
+                ScopedOrder::field(
+                    std::iter::empty::<&str>(),
+                    "work.rating100",
+                    OrderDirection::Desc,
+                ),
+                ScopedOrder::field(["work.rating100"], "file.title", OrderDirection::Asc),
+            ],
+            group_tz: None,
+        },
+        presentation: ViewPresentation {
+            layout: ViewLayout::List,
+            fields: vec![ViewFieldDisplay::new("work.rating100", FieldFormat::Rating)],
+            inspector: Vec::new(),
+        },
+        actions: Vec::new(),
+        mount: None,
+    };
+    let scoped_rating_page = library
+        .view_engine()
+        .query_spec(
+            &scoped_rating_spec,
+            ViewQueryRequest {
+                scope: restricted_scope,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(scoped_rating_page.rows.len(), 2);
+    assert!(
+        scoped_rating_page
+            .rows
+            .iter()
+            .all(|r| r.group_path == vec!["040"])
+    );
+
+    // 4. Registry rejects sorting a non-leaf Similar group (`work.rating100` / `work.title`)
+    //    by an arbitrary leaf field like `bitrateBps`!
+    let mut bad_group_sort = by_title_spec.clone();
+    bad_group_sort.query.orders = vec![ScopedOrder::field(
+        std::iter::empty::<&str>(),
+        "bitrateBps",
+        OrderDirection::Desc,
+    )];
+    let bad_err = library
+        .view_engine()
+        .query_spec(&bad_group_sort, ViewQueryRequest::default())
+        .await
+        .unwrap_err();
+    assert_eq!(bad_err.code, ErrorCode::InvalidArgument);
+    assert!(
+        bad_err
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains("query.orders[0]"),
+        "expected query.orders[0] explanation, got: {:?}",
+        bad_err.message
+    );
+
+    // 5. Cross-layer sort reordering:
+    //    Keep band + cluster random order stable while changing leaf member sort to `file.latestImport DESC`,
+    //    AND move random cleanly to `["similarity"]` band level!
+    let seed = "cross-layer-seed-01";
+    let base_grouped = ViewSpec {
+        version: VIEW_SPEC_VERSION,
+        name: "Cross Layer".into(),
+        source: ViewSource::Similar,
+        query: AppViewQuery {
+            predicate: None,
+            groups: vec![
+                "savingsBand".into(),
+                "similarity".into(),
+                "cluster".into(),
+            ],
+            orders: vec![
+                ScopedOrder::field(
+                    std::iter::empty::<&str>(),
+                    "savingsBand",
+                    OrderDirection::Desc,
+                ),
+                ScopedOrder::random(["savingsBand"], seed),
+                ScopedOrder::random(["savingsBand", "similarity"], seed),
+                ScopedOrder::field(
+                    ["savingsBand", "similarity", "cluster"],
+                    "clarityScore",
+                    OrderDirection::Desc,
+                ),
+                ScopedOrder::field(
+                    ["savingsBand", "similarity", "cluster"],
+                    "bitrateBps",
+                    OrderDirection::Asc,
+                ),
+            ],
+            group_tz: None,
+        },
+        presentation: ViewPresentation {
+            layout: ViewLayout::List,
+            fields: vec![ViewFieldDisplay::new("clarityScore", FieldFormat::Number)],
+            inspector: Vec::new(),
+        },
+        actions: Vec::new(),
+        mount: None,
+    };
+    let page_base = library
+        .view_engine()
+        .query_spec(&base_grouped, ViewQueryRequest::default())
+        .await
+        .unwrap();
+    let outer_clusters_base: Vec<String> = page_base
+        .rows
+        .iter()
+        .map(|r| r.group_path.join("/"))
+        .collect();
+    // Inside cluster `c1`, both Alpha & Zero have clarityScore=90; secondary bitrateBps ASC puts Alpha (8M) before Zero (12M).
+    let c1_members_base: Vec<String> = page_base
+        .rows
+        .iter()
+        .filter(|r| unwrap_similar(&r.payload).cluster.cluster_id == c1)
+        .map(|r| unwrap_similar(&r.payload).file_id.clone())
+        .collect();
+    assert_eq!(
+        c1_members_base,
+        vec![f_alpha.file_id.clone(), f_zero.file_id.clone()]
+    );
+
+    // Change ONLY leaf member order to `file.latestImport DESC`:
+    // outer band + cluster random order MUST remain identical, while c1 flips to Zero (t5) before Alpha (t1)!
+    let mut time_leaf = base_grouped.clone();
+    time_leaf.query.orders = vec![
+        ScopedOrder::field(
+            std::iter::empty::<&str>(),
+            "savingsBand",
+            OrderDirection::Desc,
+        ),
+        ScopedOrder::random(["savingsBand"], seed),
+        ScopedOrder::random(["savingsBand", "similarity"], seed),
+        ScopedOrder::field(
+            ["savingsBand", "similarity", "cluster"],
+            "file.latestImport",
+            OrderDirection::Desc,
+        ),
+    ];
+    let page_time = library
+        .view_engine()
+        .query_spec(&time_leaf, ViewQueryRequest::default())
+        .await
+        .unwrap();
+    let outer_clusters_time: Vec<String> = page_time
+        .rows
+        .iter()
+        .map(|r| r.group_path.join("/"))
+        .collect();
+    assert_eq!(
+        outer_clusters_base, outer_clusters_time,
+        "changing leaf member sort must keep outer band & cluster random order strictly stable"
+    );
+    let c1_members_time: Vec<String> = page_time
+        .rows
+        .iter()
+        .filter(|r| unwrap_similar(&r.payload).cluster.cluster_id == c1)
+        .map(|r| unwrap_similar(&r.payload).file_id.clone())
+        .collect();
+    assert_eq!(
+        c1_members_time,
+        vec![f_zero.file_id.clone(), f_alpha.file_id.clone()]
+    );
+
+    // Move random to `["similarity"]` (with `groups: ["similarity", "cluster"]`) -> valid and deterministic!
+    let moved_random = ViewSpec {
+        version: VIEW_SPEC_VERSION,
+        name: "Moved Random Band".into(),
+        source: ViewSource::Similar,
+        query: AppViewQuery {
+            predicate: None,
+            groups: vec!["similarity".into(), "cluster".into()],
+            orders: vec![
+                ScopedOrder::field(
+                    std::iter::empty::<&str>(),
+                    "similarity",
+                    OrderDirection::Asc,
+                ),
+                ScopedOrder::random(["similarity"], seed),
+                ScopedOrder::field(
+                    ["similarity", "cluster"],
+                    "file.latestImport",
+                    OrderDirection::Desc,
+                ),
+            ],
+            group_tz: None,
+        },
+        presentation: base_grouped.presentation.clone(),
+        actions: Vec::new(),
+        mount: None,
+    };
+    let moved_p1 = library
+        .view_engine()
+        .query_spec(&moved_random, ViewQueryRequest::default())
+        .await
+        .unwrap();
+    let moved_p2 = library
+        .view_engine()
+        .query_spec(&moved_random, ViewQueryRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(moved_p1.rows.len(), 6);
+    assert_eq!(moved_p1.rows, moved_p2.rows);
+
+    // 6. Invalid-scope rejection when `query.groups` chain changes without updating `query.orders`:
+    let mut stale_scope_spec = base_grouped.clone();
+    stale_scope_spec.query.groups = vec!["savingsBand".into(), "cluster".into()];
+    // Order still references `["savingsBand", "similarity"]` which is no longer a prefix of `groups`!
+    let scope_err = library
+        .view_store()
+        .create(new_id(), None, stale_scope_spec, true)
+        .await
+        .unwrap_err();
+    assert_eq!(scope_err.code, ErrorCode::InvalidArgument);
+    assert!(
+        scope_err
+            .message
+            .as_deref()
+            .unwrap_or("")
+            .contains(".scope"),
+        "expected invalid scope error citing query.orders[i].scope, got: {:?}",
+        scope_err.message
+    );
+
+    // 7. Multi-key priority reorder persisted via ViewStore and reloaded after reopening SQLite!
+    let saved_id = library
+        .view_store()
+        .create(new_id(), None, base_grouped.clone(), true)
+        .await
+        .unwrap()
+        .created_items[CREATED_VIEW]
+        .clone();
+    let mut reordered_priority = base_grouped.clone();
+    reordered_priority.query.orders = vec![
+        ScopedOrder::field(
+            std::iter::empty::<&str>(),
+            "savingsBand",
+            OrderDirection::Desc,
+        ),
+        ScopedOrder::random(["savingsBand"], seed),
+        ScopedOrder::random(["savingsBand", "similarity"], seed),
+        ScopedOrder::field(
+            ["savingsBand", "similarity", "cluster"],
+            "bitrateBps",
+            OrderDirection::Desc,
+        ),
+        ScopedOrder::field(
+            ["savingsBand", "similarity", "cluster"],
+            "clarityScore",
+            OrderDirection::Desc,
+        ),
+    ];
+    library
+        .view_store()
+        .replace(
+            new_id(),
+            None,
+            trove_core::library::views::ViewRecord {
+                item_id: saved_id.clone(),
+                spec: reordered_priority,
+                enabled: true,
+            },
+        )
+        .await
+        .unwrap();
+
+    drop(library);
+    owner.close().await.unwrap();
+
+    let reopened_owner = Owner::open(&url).await.unwrap();
+    let reopened_lib = Library::local(reopened_owner.clone(), space);
+    let reloaded = reopened_lib
+        .view_store()
+        .get(saved_id.clone())
+        .await
+        .unwrap();
+    assert_eq!(
+        reloaded.spec.query.orders[3].kind,
+        OrderKind::Field {
+            field: "bitrateBps".into(),
+            direction: OrderDirection::Desc,
+        }
+    );
+    assert_eq!(
+        reloaded.spec.query.orders[4].kind,
+        OrderKind::Field {
+            field: "clarityScore".into(),
+            direction: OrderDirection::Desc,
+        }
+    );
+    let reloaded_page = reopened_lib
+        .view_engine()
+        .query_view(saved_id, ViewQueryRequest::default())
+        .await
+        .unwrap();
+    let c1_after_reorder: Vec<String> = reloaded_page
+        .rows
+        .iter()
+        .filter(|r| unwrap_similar(&r.payload).cluster.cluster_id == c1)
+        .map(|r| unwrap_similar(&r.payload).file_id.clone())
+        .collect();
+    // bitrateBps DESC now puts Zero (12M) BEFORE Alpha (8M)!
+    assert_eq!(
+        c1_after_reorder,
+        vec![f_zero.file_id, f_alpha.file_id]
+    );
+    let _ = c2;
+    drop(reopened_lib);
+    reopened_owner.close().await.unwrap();
+}
+
+// ============================================================================
+// Unified Work First-Member Selection (works.rs == catalog/search.rs == RPC)
+// ============================================================================
+
+#[tokio::test]
+async fn work_first_member_selection_unified_across_view_engine_search_and_rpc() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", dir.path().join("unified-first-member.db").display());
+    let owner = Owner::open(&url).await.unwrap();
+    let space = "unified-first-member";
+    let library = Library::local(owner.clone(), space);
+    library.catalog().initialize().await.unwrap();
+    library.view_store().initialize().await.unwrap();
+
+    // First create Work + two UNPAGED image artifacts so we can inspect their actual UUID order,
+    // then assign import timestamps in the EXACT OPPOSITE order of their Artifact UUIDs!
+    let seeded = library
+        .apply(
+            new_id(),
+            None,
+            vec![
+                ItemMutation::Create {
+                    temp_id: "w".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![catalog::CATALOG_TYPE.into(), WORK_TYPE.into()],
+                    title: "Opposite Order Unpaged Gallery".into(),
+                    properties: [(SOURCE_PROVIDER.into(), "fixture".into())].into(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "a1".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![catalog::CATALOG_TYPE.into(), ARTIFACT_TYPE.into()],
+                    title: "Image Alpha".into(),
+                    properties: [
+                        (MEDIA_KIND.into(), "image".into()),
+                        (MEDIA_MIME.into(), "image/jpeg".into()),
+                        (MEDIA_ROLE.into(), "primary".into()),
+                    ]
+                    .into(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "a2".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![catalog::CATALOG_TYPE.into(), ARTIFACT_TYPE.into()],
+                    title: "Image Beta".into(),
+                    properties: [
+                        (MEDIA_KIND.into(), "image".into()),
+                        (MEDIA_MIME.into(), "image/jpeg".into()),
+                        (MEDIA_ROLE.into(), "primary".into()),
+                    ]
+                    .into(),
+                    file: None,
+                },
+                // Cover and thumbnail with EVEN EARLIER timestamps must stay excluded from playable members!
+                ItemMutation::Create {
+                    temp_id: "a_cover".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![catalog::CATALOG_TYPE.into(), ARTIFACT_TYPE.into()],
+                    title: "Cover Art".into(),
+                    properties: [
+                        (MEDIA_KIND.into(), "image".into()),
+                        (MEDIA_MIME.into(), "image/jpeg".into()),
+                        (MEDIA_ROLE.into(), "cover".into()),
+                        (
+                            TimeField::LatestImport.property().into(),
+                            1_600_000_000_000i64.into(),
+                        ),
+                    ]
+                    .into(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "a_thumb".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![catalog::CATALOG_TYPE.into(), ARTIFACT_TYPE.into()],
+                    title: "Thumb Aux".into(),
+                    properties: [
+                        (MEDIA_KIND.into(), "image".into()),
+                        (MEDIA_MIME.into(), "image/jpeg".into()),
+                        (MEDIA_ROLE.into(), "thumbnail".into()),
+                        (
+                            TimeField::LatestImport.property().into(),
+                            1_500_000_000_000i64.into(),
+                        ),
+                    ]
+                    .into(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "f_cover".into(),
+                    kind: ItemContentKind::File,
+                    types: vec![FILE_TYPE.into()],
+                    title: "cover.jpg".into(),
+                    properties: Default::default(),
+                    file: Some(ItemFile {
+                        hash: blake3::hash(b"cover-img").to_hex().to_string(),
+                        size: 512,
+                        media_type: "image/jpeg".into(),
+                    }),
+                },
+                ItemMutation::Create {
+                    temp_id: "f_thumb".into(),
+                    kind: ItemContentKind::File,
+                    types: vec![FILE_TYPE.into()],
+                    title: "thumb.jpg".into(),
+                    properties: Default::default(),
+                    file: Some(ItemFile {
+                        hash: blake3::hash(b"thumb-img").to_hex().to_string(),
+                        size: 256,
+                        media_type: "image/jpeg".into(),
+                    }),
+                },
+                ItemMutation::Link {
+                    temp_id: "wa1".into(),
+                    parent: ItemRef::Temp("w".into()),
+                    child: ItemRef::Temp("a1".into()),
+                    relation: WORK_ARTIFACT_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: [(CONFIRMED_PROPERTY.into(), true.into())].into(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "wa2".into(),
+                    parent: ItemRef::Temp("w".into()),
+                    child: ItemRef::Temp("a2".into()),
+                    relation: WORK_ARTIFACT_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: [(CONFIRMED_PROPERTY.into(), true.into())].into(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "wa_cov".into(),
+                    parent: ItemRef::Temp("w".into()),
+                    child: ItemRef::Temp("a_cover".into()),
+                    relation: WORK_ARTIFACT_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: [(CONFIRMED_PROPERTY.into(), true.into())].into(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "wa_th".into(),
+                    parent: ItemRef::Temp("w".into()),
+                    child: ItemRef::Temp("a_thumb".into()),
+                    relation: WORK_ARTIFACT_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: [(CONFIRMED_PROPERTY.into(), true.into())].into(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "af_cov".into(),
+                    parent: ItemRef::Temp("a_cover".into()),
+                    child: ItemRef::Temp("f_cover".into()),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: [
+                        (CONFIRMED_PROPERTY.into(), true.into()),
+                        (MEDIA_ROLE.into(), "cover".into()),
+                        (IS_PREFERRED.into(), true.into()),
+                    ]
+                    .into(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "af_th".into(),
+                    parent: ItemRef::Temp("a_thumb".into()),
+                    child: ItemRef::Temp("f_thumb".into()),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: [
+                        (CONFIRMED_PROPERTY.into(), true.into()),
+                        (MEDIA_ROLE.into(), "thumbnail".into()),
+                        (IS_PREFERRED.into(), true.into()),
+                    ]
+                    .into(),
+                    order: ItemOrderTarget::End,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+    let work_id = seeded.created_items["w"].clone();
+    let mut two = [
+        seeded.created_items["a1"].clone(),
+        seeded.created_items["a2"].clone(),
+    ];
+    two.sort();
+    let [art_lo, art_hi] = two;
+    assert!(art_lo < art_hi);
+
+    // Assign EARLIER LatestImport to `art_hi` (larger UUID) and LATER LatestImport to `art_lo` (smaller UUID)!
+    // Also attach a non-preferred preview representation BEFORE a preferred original representation on `art_hi`
+    // to verify identical representation ranking across works.rs and catalog/search.rs!
+    let ts_early = 1_700_000_000_000i64;
+    let ts_late = 1_700_000_500_000i64;
+    let attach = library
+        .apply(
+            new_id(),
+            None,
+            vec![
+                ItemMutation::EditProperties {
+                    item: ItemRef::Id(art_hi.clone()),
+                    mutations: vec![weft_core::items::ItemPropertyMutation::MapSet {
+                        path: Vec::new(),
+                        key: TimeField::LatestImport.property().into(),
+                        value: weft_core::items::ItemPropertyValue::Atomic(ts_early.into()),
+                    }],
+                },
+                ItemMutation::EditProperties {
+                    item: ItemRef::Id(art_lo.clone()),
+                    mutations: vec![weft_core::items::ItemPropertyMutation::MapSet {
+                        path: Vec::new(),
+                        key: TimeField::LatestImport.property().into(),
+                        value: weft_core::items::ItemPropertyValue::Atomic(ts_late.into()),
+                    }],
+                },
+                ItemMutation::Create {
+                    temp_id: "f_hi_preview".into(),
+                    kind: ItemContentKind::File,
+                    types: vec![FILE_TYPE.into()],
+                    title: "hi_preview.jpg".into(),
+                    properties: Default::default(),
+                    file: Some(ItemFile {
+                        hash: blake3::hash(b"hi-preview").to_hex().to_string(),
+                        size: 1_000,
+                        media_type: "image/jpeg".into(),
+                    }),
+                },
+                ItemMutation::Create {
+                    temp_id: "f_hi_orig".into(),
+                    kind: ItemContentKind::File,
+                    types: vec![FILE_TYPE.into()],
+                    title: "hi_orig.jpg".into(),
+                    properties: Default::default(),
+                    file: Some(ItemFile {
+                        hash: blake3::hash(b"hi-orig").to_hex().to_string(),
+                        size: 9_000,
+                        media_type: "image/jpeg".into(),
+                    }),
+                },
+                ItemMutation::Create {
+                    temp_id: "f_lo_orig".into(),
+                    kind: ItemContentKind::File,
+                    types: vec![FILE_TYPE.into()],
+                    title: "lo_orig.jpg".into(),
+                    properties: Default::default(),
+                    file: Some(ItemFile {
+                        hash: blake3::hash(b"lo-orig").to_hex().to_string(),
+                        size: 7_000,
+                        media_type: "image/jpeg".into(),
+                    }),
+                },
+                ItemMutation::Link {
+                    temp_id: "af_hi_prev".into(),
+                    parent: ItemRef::Id(art_hi.clone()),
+                    child: ItemRef::Temp("f_hi_preview".into()),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: [
+                        (CONFIRMED_PROPERTY.into(), true.into()),
+                        (MEDIA_ROLE.into(), "primary".into()),
+                        (VARIANT_KEY.into(), "preview".into()),
+                        (IS_PREFERRED.into(), false.into()),
+                    ]
+                    .into(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "af_hi_orig".into(),
+                    parent: ItemRef::Id(art_hi.clone()),
+                    child: ItemRef::Temp("f_hi_orig".into()),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: [
+                        (CONFIRMED_PROPERTY.into(), true.into()),
+                        (MEDIA_ROLE.into(), "primary".into()),
+                        (VARIANT_KEY.into(), "original".into()),
+                        (IS_PREFERRED.into(), true.into()),
+                    ]
+                    .into(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "af_lo_orig".into(),
+                    parent: ItemRef::Id(art_lo.clone()),
+                    child: ItemRef::Temp("f_lo_orig".into()),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: [
+                        (CONFIRMED_PROPERTY.into(), true.into()),
+                        (MEDIA_ROLE.into(), "primary".into()),
+                        (VARIANT_KEY.into(), "original".into()),
+                        (IS_PREFERRED.into(), true.into()),
+                    ]
+                    .into(),
+                    order: ItemOrderTarget::End,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+    let f_hi_orig = attach.created_items["f_hi_orig"].clone();
+    let f_lo_orig = attach.created_items["f_lo_orig"].clone();
+    let pinned_ver = ItemReadVersion::from(&library.state().await.unwrap());
+
+    // 1. Direct helper `order_work_artifacts` orders `art_hi` (earlier import) BEFORE `art_lo`!
+    let mut raw_pairs = vec![(None, Some(ts_late), art_lo.clone()), (None, Some(ts_early), art_hi.clone())];
+    order_work_artifacts(&mut raw_pairs, |(p, t, id)| (*p, *t, id.as_str()));
+    assert_eq!(raw_pairs[0].2, art_hi);
+    assert_eq!(raw_pairs[1].2, art_lo);
+
+    // 2. `works.rs` via `AppViewEngine::query_spec`
+    let recent_spec = presets::app_builtin_views()
+        .into_iter()
+        .find(|v| v.id == "recent_imports")
+        .unwrap()
+        .spec;
+    let view_page = library
+        .view_engine()
+        .query_spec(&recent_spec, ViewQueryRequest::default())
+        .await
+        .unwrap();
+    assert_eq!(view_page.rows.len(), 1);
+    let view_work = unwrap_work(&view_page.rows[0].payload);
+    assert_eq!(view_work.members.len(), 2);
+    assert_eq!(view_work.members[0].artifact_id, art_hi);
+    assert_eq!(view_work.members[0].primary_representation.file_id, f_hi_orig);
+    assert_eq!(view_work.members[1].artifact_id, art_lo);
+    assert_eq!(view_work.members[1].primary_representation.file_id, f_lo_orig);
+    assert!(view_work.cover.is_some());
+
+    // `select_primary_work_member` agrees even if given reversed input slice!
+    let mut reversed_members = view_work.members.clone();
+    reversed_members.reverse();
+    let primary_from_helper = select_primary_work_member(&reversed_members).unwrap();
+    assert_eq!(primary_from_helper.artifact_id, art_hi);
+    assert_eq!(primary_from_helper.primary_representation.file_id, f_hi_orig);
+
+    // 3. `catalog/search.rs` via `Catalog::resolve_search_hit`
+    let search_hit = SearchHit {
+        item_id: work_id.clone(),
+        kind: SearchKind::Work,
+        title: "Opposite Order Unpaged Gallery".into(),
+        field: SearchField::Title,
+        matched_as: SearchMatch::Exact,
+        snippet: String::new(),
+    };
+    let resolved_search = library
+        .catalog()
+        .resolve_search_hit(&search_hit, Some(&pinned_ver))
+        .await
+        .unwrap();
+    let ResolvedSearchHit::Work {
+        members: search_members,
+        ..
+    } = resolved_search
+    else {
+        panic!("expected ResolvedSearchHit::Work");
+    };
+    assert_eq!(search_members.len(), 2);
+    assert_eq!(
+        (
+            &search_members[0].artifact_id,
+            &search_members[0].file_id,
+            &search_members[0].binding_id,
+            &search_members[0].file.hash,
+            search_members[0].file.size,
+        ),
+        (
+            &view_work.members[0].artifact_id,
+            &view_work.members[0].primary_representation.file_id,
+            &view_work.members[0].primary_representation.binding_id,
+            &view_work.members[0].primary_representation.file.hash,
+            view_work.members[0].primary_representation.file.size,
+        ),
+        "works.rs and catalog/search.rs MUST select the EXACT same first member and file binding"
+    );
+    assert_eq!(search_members[1].artifact_id, art_lo);
+    assert_eq!(search_members[1].file_id, f_lo_orig);
+
+    // 4. `AppViewEngine::resolve_work_members` and `ViewQueryClient::resolve_work_members` match identically!
+    let resolved_direct = library
+        .view_engine()
+        .resolve_work_members(&work_id, &ItemQueryScope::All, Some(&pinned_ver), None)
+        .await
+        .unwrap();
+    assert_eq!(resolved_direct.members, view_work.members);
+    let resolved_client = library
+        .view_query_client()
+        .resolve_work_members(work_id.clone(), ItemQueryScope::All, Some(pinned_ver), None)
+        .await
+        .unwrap();
+    assert_eq!(resolved_client.members, view_work.members);
+
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+// ============================================================================
+// Incremental Change-Log Projection Parity (Works + SQL Pushdown + Similar)
+// ============================================================================
+
+async fn collect_all_pages(
+    library: &Library,
+    spec: &ViewSpec,
+    scope: &ItemQueryScope,
+    limit: u32,
+) -> Vec<trove_core::library::views::engine::ViewResultRow> {
+    let mut rows = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = library
+            .view_engine()
+            .query_spec(
+                spec,
+                ViewQueryRequest {
+                    scope: scope.clone(),
+                    cursor,
+                    limit,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        rows.extend(page.rows);
+        if !page.has_more {
+            break;
+        }
+        cursor = page.next_cursor;
+    }
+    rows
+}
+
+#[tokio::test]
+async fn incremental_projection_matches_cold_build_for_works_pushdown_and_similar() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", dir.path().join("incremental-proj.db").display());
+    let owner = Owner::open(&url).await.unwrap();
+    let space = "incremental-space";
+    let library = Library::local(owner.clone(), space);
+    library.catalog().initialize().await.unwrap();
+    library.view_store().initialize().await.unwrap();
+
+    let d1 = ts_shanghai("2025-06-01T10:00:00+08:00");
+    let d2 = ts_shanghai("2025-06-02T10:00:00+08:00");
+    let d3 = ts_shanghai("2025-06-03T10:00:00+08:00");
+    let d4 = ts_shanghai("2025-06-04T10:00:00+08:00");
+
+    let (w1, _, _) = seed_work_with_artifacts(
+        &library,
+        "Work One",
+        Some(100),
+        vec![SeededArtifactSpec {
+            title: "w1-img",
+            media_kind: "image",
+            media_mime: "image/jpeg",
+            page_ordinal: 1,
+            latest_import_ms: Some(d1),
+            first_import_ms: Some(d1),
+            representations: vec![("w1.jpg", "original", true, 1_000)],
+        }],
+    )
+    .await;
+    let (w2, _, _) = seed_work_with_artifacts(
+        &library,
+        "Work Two",
+        None,
+        vec![SeededArtifactSpec {
+            title: "w2-img",
+            media_kind: "image",
+            media_mime: "image/jpeg",
+            page_ordinal: 1,
+            latest_import_ms: Some(d2),
+            first_import_ms: Some(d2),
+            representations: vec![("w2.jpg", "original", true, 2_000)],
+        }],
+    )
+    .await;
+    let (_w3, _, _) = seed_work_with_artifacts(
+        &library,
+        "Work Three",
+        Some(60),
+        vec![SeededArtifactSpec {
+            title: "w3-img",
+            media_kind: "image",
+            media_mime: "image/jpeg",
+            page_ordinal: 1,
+            latest_import_ms: Some(d3),
+            first_import_ms: Some(d3),
+            representations: vec![("w3.jpg", "original", true, 3_000)],
+        }],
+    )
+    .await;
+
+    let recent_spec = presets::app_builtin_views()
+        .into_iter()
+        .find(|v| v.id == "recent_imports")
+        .unwrap()
+        .spec;
+    let rated_spec = presets::app_builtin_views()
+        .into_iter()
+        .find(|v| v.id == "rated")
+        .unwrap()
+        .spec;
+
+    let assert_matches_cold = |spec: &ViewSpec| {
+        let owner = owner.clone();
+        let spec = spec.clone();
+        let lib = &library;
+        async move {
+            let inc_rows = collect_all_pages(lib, &spec, &ItemQueryScope::All, 2).await;
+            // Fresh Library::local with a fresh Client has an empty projection cache -> pure cold build!
+            let cold_lib = Library::local(owner, space);
+            let cold_rows = collect_all_pages(&cold_lib, &spec, &ItemQueryScope::All, 2).await;
+            assert_eq!(
+                inc_rows, cold_rows,
+                "incremental projection output MUST match fresh cold build 100%"
+            );
+            inc_rows
+        }
+    };
+
+    // 1. Cold build on `recent_imports`
+    let r0 = assert_matches_cold(&recent_spec).await;
+    assert_eq!(r0.len(), 3);
+    let s0 = library.view_engine().projection_stats();
+    assert_eq!(s0.full_builds, 1);
+    assert_eq!(s0.incremental_updates, 0);
+
+    // 2. Sibling query on the exact same version (different sort) reuses the warm Work projection!
+    let mut alt_sort_spec = recent_spec.clone();
+    alt_sort_spec.query.orders = vec![
+        ScopedOrder::field(
+            std::iter::empty::<&str>(),
+            "work.importDay",
+            OrderDirection::Asc,
+        ),
+        ScopedOrder::field(["work.importDay"], "work.title", OrderDirection::Asc),
+    ];
+    let _ = collect_all_pages(&library, &alt_sort_spec, &ItemQueryScope::All, 2).await;
+    let s1 = library.view_engine().projection_stats();
+    assert_eq!(s1.full_builds, 1);
+    assert!(s1.projection_reuses >= 1);
+
+    // 3. Rate 1 Work -> incremental delta updates ONLY that 1 Work (no full rebuild!)
+    library
+        .catalog()
+        .patch_work_metadata(&w2, &WorkMetadataPatch::for_stars(4).unwrap(), None, None)
+        .await
+        .unwrap();
+    let r_after_rate = assert_matches_cold(&recent_spec).await;
+    assert_eq!(r_after_rate.len(), 3);
+    let s2 = library.view_engine().projection_stats();
+    assert_eq!(s2.full_builds, 1, "rating 1 Work must NOT trigger full rebuild");
+    assert_eq!(s2.incremental_updates, 1);
+    assert_eq!(s2.last_incremental_entities_updated, 1);
+
+    // 4. Import 1 new Work + Artifact + File -> incremental delta updates ONLY that 1 new Work!
+    let (_w4, _, _) = seed_work_with_artifacts(
+        &library,
+        "Work Four New",
+        None,
+        vec![SeededArtifactSpec {
+            title: "w4-img",
+            media_kind: "image",
+            media_mime: "image/jpeg",
+            page_ordinal: 1,
+            latest_import_ms: Some(d4),
+            first_import_ms: Some(d4),
+            representations: vec![("w4.jpg", "original", true, 4_000)],
+        }],
+    )
+    .await;
+    let r_after_import = assert_matches_cold(&recent_spec).await;
+    assert_eq!(r_after_import.len(), 4);
+    let s3 = library.view_engine().projection_stats();
+    assert_eq!(s3.full_builds, 1);
+    assert_eq!(s3.incremental_updates, 2);
+    assert_eq!(s3.last_incremental_entities_updated, 1);
+
+    // 5. Attach a newer video Artifact on day 4 to `w1` (cross-day merge) -> incremental update touches ONLY `w1`!
+    let extra_art = library
+        .apply(
+            new_id(),
+            None,
+            vec![
+                ItemMutation::Create {
+                    temp_id: "a_new".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![catalog::CATALOG_TYPE.into(), ARTIFACT_TYPE.into()],
+                    title: "w1-vid".into(),
+                    properties: [
+                        (MEDIA_KIND.into(), "video".into()),
+                        (MEDIA_MIME.into(), "video/mp4".into()),
+                        (MEDIA_ROLE.into(), "primary".into()),
+                        (TimeField::LatestImport.property().into(), d4.into()),
+                    ]
+                    .into(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "f_new".into(),
+                    kind: ItemContentKind::File,
+                    types: vec![FILE_TYPE.into()],
+                    title: "w1.mp4".into(),
+                    properties: Default::default(),
+                    file: Some(ItemFile {
+                        hash: blake3::hash(b"w1-extra-vid").to_hex().to_string(),
+                        size: 9_999,
+                        media_type: "video/mp4".into(),
+                    }),
+                },
+                ItemMutation::Link {
+                    temp_id: "wa".into(),
+                    parent: ItemRef::Id(w1.clone()),
+                    child: ItemRef::Temp("a_new".into()),
+                    relation: WORK_ARTIFACT_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: [(CONFIRMED_PROPERTY.into(), true.into())].into(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "af".into(),
+                    parent: ItemRef::Temp("a_new".into()),
+                    child: ItemRef::Temp("f_new".into()),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: [
+                        (CONFIRMED_PROPERTY.into(), true.into()),
+                        (MEDIA_ROLE.into(), "primary".into()),
+                        (IS_PREFERRED.into(), true.into()),
+                    ]
+                    .into(),
+                    order: ItemOrderTarget::End,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let new_art_id = extra_art.created_items["a_new"].clone();
+    let r_after_cross_day = assert_matches_cold(&recent_spec).await;
+    assert_eq!(r_after_cross_day.len(), 4);
+    let s4 = library.view_engine().projection_stats();
+    assert_eq!(s4.full_builds, 1);
+    assert_eq!(s4.incremental_updates, 3);
+    assert_eq!(s4.last_incremental_entities_updated, 1);
+
+    // Delete that newer Artifact -> day reverts incrementally and matches cold build 100%!
+    library
+        .apply(
+            new_id(),
+            None,
+            vec![ItemMutation::Delete {
+                item: ItemRef::Id(new_art_id),
+            }],
+        )
+        .await
+        .unwrap();
+    let _ = assert_matches_cold(&recent_spec).await;
+    let s5 = library.view_engine().projection_stats();
+    assert_eq!(s5.full_builds, 1);
+    assert_eq!(s5.incremental_updates, 4);
+    assert_eq!(s5.last_incremental_entities_updated, 1);
+
+    // 6. SQL pushdown predicate (`rated` = `work.rating100 Present`):
+    //    a) On `library` (which already holds a warm unfiltered projection), `rated` reuses it
+    //       in-memory without a redundant full SQL scan!
+    //    b) On a dedicated `rated_lib` with no unfiltered projection yet, `rated` runs a SQL-pushed
+    //       cold build and maintains it incrementally as ratings are cleared & re-added!
+    let r_rated_reuse = assert_matches_cold(&rated_spec).await;
+    assert_eq!(r_rated_reuse.len(), 3);
+    let s_reuse = library.view_engine().projection_stats();
+    assert_eq!(
+        s_reuse.full_builds, 1,
+        "warm unfiltered projection must satisfy filtered view without a second full build"
+    );
+
+    let rated_lib = Library::local(owner.clone(), space);
+    let r_rated_0 = collect_all_pages(&rated_lib, &rated_spec, &ItemQueryScope::All, 2).await;
+    assert_eq!(r_rated_0, r_rated_reuse);
+    let sr0 = rated_lib.view_engine().projection_stats();
+    assert_eq!(sr0.full_builds, 1);
+    assert_eq!(sr0.incremental_updates, 0);
+
+    library
+        .catalog()
+        .patch_work_metadata(
+            &w2,
+            &WorkMetadataPatch::for_rating(RatingPatch::Clear),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let r_rated_1 = collect_all_pages(&rated_lib, &rated_spec, &ItemQueryScope::All, 2).await;
+    assert_eq!(r_rated_1.len(), 2);
+    assert_eq!(r_rated_1, assert_matches_cold(&rated_spec).await);
+    let sr1 = rated_lib.view_engine().projection_stats();
+    assert_eq!(sr1.full_builds, 1);
+    assert_eq!(sr1.incremental_updates, 1);
+    assert_eq!(sr1.last_incremental_entities_updated, 1);
+
+    library
+        .catalog()
+        .patch_work_metadata(&w2, &WorkMetadataPatch::for_stars(5).unwrap(), None, None)
+        .await
+        .unwrap();
+    let r_rated_2 = collect_all_pages(&rated_lib, &rated_spec, &ItemQueryScope::All, 2).await;
+    assert_eq!(r_rated_2.len(), 3);
+    assert_eq!(r_rated_2, assert_matches_cold(&rated_spec).await);
+    let sr2 = rated_lib.view_engine().projection_stats();
+    assert_eq!(sr2.full_builds, 1);
+    assert_eq!(sr2.incremental_updates, 2);
+    assert_eq!(sr2.last_incremental_entities_updated, 1);
+    drop(rated_lib);
+
+    // 7. Similar incremental projection:
+    let sf1 = seed_sim_file(&library, "SimA", 50 * MIB, 95, "A", 2160, 9_000_000, Some(d1), Some(80)).await;
+    let sf2 = seed_sim_file(&library, "SimB", 50 * MIB, 80, "B", 1080, 5_000_000, Some(d2), Some(40)).await;
+    let _c1 = seed_cluster(
+        &library,
+        "G00001",
+        1,
+        SIM_TIER_EXACT,
+        2 * GIB,
+        vec![
+            ClusterMemberSeed {
+                file_id: sf1.file_id.clone(),
+                rank: 1,
+                ordinal: 1,
+                clarity_score: 95,
+                clarity_grade: "A",
+                eff_res: 2160,
+            },
+            ClusterMemberSeed {
+                file_id: sf2.file_id.clone(),
+                rank: 2,
+                ordinal: 2,
+                clarity_score: 80,
+                clarity_grade: "B",
+                eff_res: 1080,
+            },
+        ],
+    )
+    .await;
+
+    let sim_by_rating = ViewSpec {
+        version: VIEW_SPEC_VERSION,
+        name: "Similar Incremental".into(),
+        source: ViewSource::Similar,
+        query: AppViewQuery {
+            predicate: None,
+            groups: vec!["work.rating100".into()],
+            orders: vec![
+                ScopedOrder::field(
+                    std::iter::empty::<&str>(),
+                    "work.rating100",
+                    OrderDirection::Desc,
+                ),
+                ScopedOrder::field(["work.rating100"], "clarityScore", OrderDirection::Desc),
+            ],
+            group_tz: None,
+        },
+        presentation: ViewPresentation {
+            layout: ViewLayout::List,
+            fields: vec![ViewFieldDisplay::new("work.rating100", FieldFormat::Rating)],
+            inspector: Vec::new(),
+        },
+        actions: Vec::new(),
+        mount: None,
+    };
+    let sim0 = assert_matches_cold(&sim_by_rating).await;
+    assert_eq!(sim0.len(), 2);
+    let ss0 = library.view_engine().projection_stats();
+    assert_eq!(ss0.full_builds, 2);
+
+    // Unrelated Work import -> Similar incremental update updates 0 clusters!
+    let _ = seed_work_with_artifacts(&library, "Unrelated Work", None, vec![]).await;
+    let _ = assert_matches_cold(&sim_by_rating).await;
+    let ss1 = library.view_engine().projection_stats();
+    assert_eq!(ss1.full_builds, 2);
+    assert_eq!(ss1.incremental_updates, ss0.incremental_updates + 1);
+    assert_eq!(ss1.last_incremental_entities_updated, 0);
+
+    // Rating sf2's Work -> updates ONLY that 1 cluster and flips rating group order cleanly!
+    library
+        .catalog()
+        .patch_work_metadata(
+            &sf2.work_id,
+            &WorkMetadataPatch::for_stars(5).unwrap(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let sim2 = assert_matches_cold(&sim_by_rating).await;
+    assert_eq!(unwrap_similar(&sim2[0].payload).file_id, sf2.file_id);
+    let ss2 = library.view_engine().projection_stats();
+    assert_eq!(ss2.full_builds, 2);
+    assert_eq!(ss2.incremental_updates, ss1.incremental_updates + 1);
+    assert_eq!(ss2.last_incremental_entities_updated, 1);
+
+    drop(library);
+    owner.close().await.unwrap();
+}
+
+// ============================================================================
+// >200k Scale Cache Budget + Store-Side ViewQueryService Connect RPC Contract
+// ============================================================================
+
+struct ConnectedViewNode {
+    caller: Arc<Endpoint>,
+    server: Arc<Endpoint>,
+    client: Client,
+    service: Arc<ViewQueryService>,
+    pumps: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl ConnectedViewNode {
+    fn connect(owner: Arc<Owner>, authorized_space: &str) -> Self {
+        let handler = weft_core::rpc::Handler::Owner {
+            owner: owner.clone(),
+            allow_proxy: false,
+        };
+        let service = Arc::new(ViewQueryService::for_workspace(
+            owner,
+            authorized_space.to_owned(),
+        ));
+        let router = service
+            .clone()
+            .register_shared(weft_core::rpc::router(handler));
+
+        let (caller, mut requests) =
+            Endpoint::with_service(None, 1402, &VIEW_QUERY_PATHS).unwrap();
+        let (server, mut responses) = Endpoint::with_service(
+            Some(weft_core::rpc::configured_service(router)),
+            1402,
+            &VIEW_QUERY_PATHS,
+        )
+        .unwrap();
+        let server_weak = Arc::downgrade(&server);
+        let caller_weak = Arc::downgrade(&caller);
+        let pumps = vec![
+            tokio::spawn(async move {
+                while let Some(bytes) = requests.recv().await {
+                    let Some(server) = server_weak.upgrade() else {
+                        break;
+                    };
+                    server.receive(bytes).unwrap();
+                }
+            }),
+            tokio::spawn(async move {
+                while let Some(bytes) = responses.recv().await {
+                    let Some(caller) = caller_weak.upgrade() else {
+                        break;
+                    };
+                    caller.receive(bytes).unwrap();
+                }
+            }),
+        ];
+        let client = Client::port(caller.clone());
+        Self {
+            caller,
+            server,
+            client,
+            service,
+            pumps,
+        }
+    }
+
+    async fn close(self) {
+        assert!(self.client.close().await);
+        assert!(self.caller.close().await);
+        drop(self.caller);
+        drop(self.server);
+        drop(self.client);
+        drop(self.service);
+        for pump in self.pumps {
+            pump.await.unwrap();
+        }
+    }
+}
+
+#[tokio::test]
+async fn index_cache_budget_exceeds_200k_rows_and_view_query_service_rpc_contract() {
+    const {
+        assert!(
+            DEFAULT_VIEW_INDEX_CACHE_MAX_TOTAL_ROWS >= 2_000_000,
+            "index cache row budget must exceed 200k scale (>= 2,000,000)"
+        );
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", dir.path().join("view-query-rpc.db").display());
+    let owner = Owner::open(&url).await.unwrap();
+    let space = "view-rpc-space";
+    let local_lib = Library::local(owner.clone(), space);
+    local_lib.catalog().initialize().await.unwrap();
+    local_lib.view_store().initialize().await.unwrap();
+
+    assert!(
+        local_lib.view_engine().cache_stats().max_total_rows >= 2_000_000,
+        "live AppViewEngine cache must expose raised >= 2,000,000 row budget"
+    );
+
+    let base_ts = ts_shanghai("2025-07-01T08:00:00+08:00");
+    let mut work_ids = Vec::new();
+    for i in 0..7i64 {
+        let (wid, _, _) = seed_work_with_artifacts(
+            &local_lib,
+            &format!("RPC Work {i:02}"),
+            if i % 2 == 0 { Some(80) } else { None },
+            vec![
+                SeededArtifactSpec {
+                    title: "page-1",
+                    media_kind: "image",
+                    media_mime: "image/jpeg",
+                    page_ordinal: 1,
+                    latest_import_ms: Some(base_ts + i * 3_600_000),
+                    first_import_ms: Some(base_ts + i * 3_600_000),
+                    representations: vec![("p1.jpg", "original", true, 1_500)],
+                },
+                SeededArtifactSpec {
+                    title: "page-2",
+                    media_kind: "image",
+                    media_mime: "image/jpeg",
+                    page_ordinal: 2,
+                    latest_import_ms: Some(base_ts + i * 3_600_000 + 10_000),
+                    first_import_ms: Some(base_ts + i * 3_600_000 + 10_000),
+                    representations: vec![("p2.jpg", "original", true, 2_500)],
+                },
+            ],
+        )
+        .await;
+        work_ids.push(wid);
+    }
+
+    let sf1 = seed_sim_file(&local_lib, "RpcSim1", 40 * MIB, 92, "A", 2160, 8_000_000, Some(base_ts), Some(100)).await;
+    let sf2 = seed_sim_file(&local_lib, "RpcSim2", 40 * MIB, 78, "B", 1080, 4_000_000, Some(base_ts + 1_000), Some(60)).await;
+    let cluster_id = seed_cluster(
+        &local_lib,
+        "G00001",
+        1,
+        SIM_TIER_EXACT,
+        GIB,
+        vec![
+            ClusterMemberSeed {
+                file_id: sf1.file_id.clone(),
+                rank: 1,
+                ordinal: 1,
+                clarity_score: 92,
+                clarity_grade: "A",
+                eff_res: 2160,
+            },
+            ClusterMemberSeed {
+                file_id: sf2.file_id.clone(),
+                rank: 2,
+                ordinal: 2,
+                clarity_score: 78,
+                clarity_grade: "B",
+                eff_res: 1080,
+            },
+        ],
+    )
+    .await;
+
+    let recent_spec = presets::app_builtin_views()
+        .into_iter()
+        .find(|v| v.id == "recent_imports")
+        .unwrap()
+        .spec;
+    let saved_view_id = local_lib
+        .view_store()
+        .create(new_id(), None, recent_spec.clone(), true)
+        .await
+        .unwrap()
+        .created_items[CREATED_VIEW]
+        .clone();
+
+    let node = ConnectedViewNode::connect(owner.clone(), space);
+    let rpc_client = ViewQueryClient::new(node.client.clone(), space);
+
+    // 1. Forward + backward keyset paging over Connect RPC hits the store-side compact index cache!
+    let p1 = rpc_client
+        .query_view_page(
+            &recent_spec,
+            ViewQueryRequest {
+                limit: 3,
+                ..Default::default()
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(p1.rows.len(), 3);
+    assert!(p1.has_more);
+    assert_eq!(node.service.cache_stats().misses, 1);
+    assert_eq!(node.service.projection_stats().full_builds, 1);
+
+    let p2 = rpc_client
+        .query_view_page(
+            &recent_spec,
+            ViewQueryRequest {
+                cursor: p1.next_cursor.clone(),
+                limit: 3,
+                ..Default::default()
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(p2.rows.len(), 3);
+    assert!(p2.has_more);
+    assert!(
+        node.service.cache_stats().hits >= 1,
+        "page 2 over RPC must hit store-side cached index without rescanning"
+    );
+
+    let p1_back = rpc_client
+        .query_view_page(
+            &recent_spec,
+            ViewQueryRequest {
+                cursor: p2.prev_cursor.clone(),
+                limit: 3,
+                ..Default::default()
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(p1_back.rows, p1.rows);
+
+    // 2. SavedView query & anchor relocation over Connect RPC match local execution 100%!
+    let saved_p1 = rpc_client
+        .query_saved_view_page(
+            saved_view_id.clone(),
+            ViewQueryRequest {
+                limit: 3,
+                ..Default::default()
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(saved_p1.rows, p1.rows);
+
+    let target_anchor = ViewAnchor {
+        row_id: p2.rows[1].row_id.clone(),
+        last_known_keys: Some(p2.rows[1].sort_keys.clone()),
+    };
+    let located = rpc_client
+        .locate_saved_view_anchor(
+            saved_view_id.clone(),
+            ItemQueryScope::All,
+            target_anchor.clone(),
+            3,
+            &[],
+        )
+        .await
+        .unwrap();
+    assert!(
+        located.rows.iter().any(|r| r.row_id == target_anchor.row_id),
+        "locate_saved_view_anchor must return the page containing the target anchor"
+    );
+
+    // 3. Mutate 1 Work on the store -> next RPC call updates incrementally on the store side!
+    local_lib
+        .catalog()
+        .patch_work_metadata(
+            &work_ids[1],
+            &WorkMetadataPatch::for_stars(5).unwrap(),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let p1_after_write = rpc_client
+        .query_view_page(
+            &recent_spec,
+            ViewQueryRequest {
+                limit: 3,
+                ..Default::default()
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+    assert_eq!(p1_after_write.rows.len(), 3);
+    let srv_proj = node.service.projection_stats();
+    assert_eq!(srv_proj.full_builds, 1);
+    assert_eq!(srv_proj.incremental_updates, 1);
+    assert_eq!(srv_proj.last_incremental_entities_updated, 1);
+
+    // 4. `resolve_work_members` and `resolve_similar_cluster_members` over Connect RPC!
+    let resolved_work = rpc_client
+        .resolve_work_members(work_ids[0].clone(), ItemQueryScope::All, None, None)
+        .await
+        .unwrap();
+    assert_eq!(resolved_work.work_id, work_ids[0]);
+    assert_eq!(resolved_work.members.len(), 2);
+    assert_eq!(resolved_work.members[0].page_ordinal, Some(1));
+    assert_eq!(resolved_work.members[1].page_ordinal, Some(2));
+
+    let resolved_cluster = rpc_client
+        .resolve_similar_cluster_members(cluster_id.clone(), ItemQueryScope::All, None, None)
+        .await
+        .unwrap();
+    assert_eq!(resolved_cluster.cluster.cluster_id, cluster_id);
+    assert_eq!(resolved_cluster.members.len(), 2);
+    assert_eq!(resolved_cluster.members[0].file_id, sf1.file_id);
+    assert_eq!(resolved_cluster.members[1].file_id, sf2.file_id);
+
+    // 5. Cross-workspace isolation -> PermissionDenied on ALL three RPC endpoints!
+    let wrong_ws_client = ViewQueryClient::new(node.client.clone(), "unauthorized-workspace");
+    assert_eq!(
+        wrong_ws_client
+            .query_view_page(&recent_spec, ViewQueryRequest::default(), &[])
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        wrong_ws_client
+            .locate_view_anchor(&recent_spec, ItemQueryScope::All, target_anchor, 3, &[])
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        wrong_ws_client
+            .resolve_work_members(work_ids[0].clone(), ItemQueryScope::All, None, None)
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
+
+    // 6. Proxy-routed requests (`x-weft-remote`) -> PermissionDenied!
+    let proxied = node.client.via_remote("http://127.0.0.1:9999").unwrap();
+    let proxied_client = ViewQueryClient::new(proxied, space);
+    assert_eq!(
+        proxied_client
+            .query_view_page(&recent_spec, ViewQueryRequest::default(), &[])
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
+
+    node.close().await;
+    drop(local_lib);
     owner.close().await.unwrap();
 }
