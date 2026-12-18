@@ -11,7 +11,7 @@ use crate::api::{
     TaskUnit,
 };
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -25,6 +25,8 @@ pub const SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 pub const SLIDING_WINDOW: Duration = Duration::from_secs(5);
 /// Minimum number of valid samples required before emitting a rate/ETA.
 pub const MIN_SAMPLES_FOR_RATE: usize = 2;
+/// Maximum number of retired observation identities retained for stale-frame rejection.
+const MAX_RETIRED_OBSERVATION_IDS: usize = 256;
 
 /// Injectable monotonic clock for deterministic testing and production `Instant` timing.
 pub trait MonotonicClock: Send + Sync {
@@ -56,6 +58,47 @@ impl MonotonicClock for SystemMonotonicClock {
     fn now(&self) -> Duration {
         Instant::now().saturating_duration_since(self.origin)
     }
+}
+
+/// Production monotonic clock backed by `tokio::time::Instant`.
+///
+/// Uses the OS monotonic clock in production and advances deterministically under
+/// `tokio::time::pause()` in tests without real `sleep` races.
+#[derive(Debug)]
+pub struct TokioMonotonicClock {
+    origin: tokio::time::Instant,
+}
+
+impl TokioMonotonicClock {
+    pub fn new() -> Self {
+        Self {
+            origin: tokio::time::Instant::now(),
+        }
+    }
+}
+
+impl Default for TokioMonotonicClock {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MonotonicClock for TokioMonotonicClock {
+    fn now(&self) -> Duration {
+        tokio::time::Instant::now().saturating_duration_since(self.origin)
+    }
+}
+
+/// Authoritative whole-job totals from durable ingest state covering queued, active,
+/// and terminal targets (including queued targets not yet present in `active_targets`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DurableJobTotals {
+    pub bytes_done_total: u64,
+    pub bytes_total: Option<u64>,
+    pub total_kind: TaskTotalKind,
+    pub targets_known: u64,
+    pub targets_done: u64,
+    pub targets_final: bool,
 }
 
 /// Deterministic monotonic clock for unit and integration tests.
@@ -697,7 +740,11 @@ impl TargetState {
 
     fn reset_windows(&mut self, now: Duration) {
         for stage in self.stages.values_mut() {
-            stage.window.reset_baseline(now, stage.high_water);
+            if stage.waiting == ProgressWaitingReason::Queued {
+                stage.window.samples.clear();
+            } else if stage.initialized {
+                stage.window.reset_baseline(now, stage.high_water);
+            }
         }
     }
 
@@ -783,6 +830,7 @@ struct JobStageAccumulator {
     pre_target_total: Option<u64>,
     pre_target_total_kind: TaskTotalKind,
     pre_target_initialized: bool,
+    has_active_sample: bool,
 }
 
 impl JobStageAccumulator {
@@ -801,6 +849,7 @@ impl JobStageAccumulator {
             pre_target_total: None,
             pre_target_total_kind: TaskTotalKind::Unknown,
             pre_target_initialized: false,
+            has_active_sample: false,
         }
     }
 
@@ -810,7 +859,12 @@ impl JobStageAccumulator {
         if stage_instance > 0 {
             self.stage_instance = stage_instance;
         }
-        self.window.record(now, self.cumulative_transferred);
+        if !self.has_active_sample {
+            self.has_active_sample = true;
+            self.window.reset_baseline(now, self.cumulative_transferred);
+        } else {
+            self.window.record(now, self.cumulative_transferred);
+        }
     }
 
     fn reset_baseline(&mut self, now: Duration) {
@@ -827,9 +881,14 @@ pub struct ProgressMeter {
     observation_id: String,
     last_sequence: u64,
     generation: u64,
+    retired_observation_ids: BTreeSet<String>,
+    retired_observation_order: VecDeque<String>,
+    observation_generations: BTreeMap<String, u64>,
     state: TaskState,
     phase: TaskPhase,
     targets_final: bool,
+    durable_totals: Option<DurableJobTotals>,
+    last_active_targets: BTreeSet<String>,
     paused: bool,
     backoff: bool,
     disconnected: bool,
@@ -849,9 +908,14 @@ impl ProgressMeter {
             observation_id: String::new(),
             last_sequence: 0,
             generation: 1,
+            retired_observation_ids: BTreeSet::new(),
+            retired_observation_order: VecDeque::new(),
+            observation_generations: BTreeMap::new(),
             state: TaskState::Running,
             phase: TaskPhase::Queued,
             targets_final: true,
+            durable_totals: None,
+            last_active_targets: BTreeSet::new(),
             paused: false,
             backoff: false,
             disconnected: false,
@@ -866,12 +930,58 @@ impl ProgressMeter {
         Self::new(Arc::new(SystemMonotonicClock::new()), execution_path)
     }
 
+    pub fn tokio(execution_path: ExecutionPath) -> Self {
+        Self::new(Arc::new(TokioMonotonicClock::new()), execution_path)
+    }
+
     pub fn execution_path(&self) -> ExecutionPath {
         self.execution_path
     }
 
     pub fn set_targets_final(&mut self, final_: bool) {
         self.targets_final = final_;
+    }
+
+    /// Synchronize authoritative whole-job durable totals (covering queued, active, and
+    /// terminal targets) so whole-job denominator, percent, and ETA include queued targets.
+    pub fn sync_durable_totals(&mut self, totals: DurableJobTotals) {
+        if self.terminal.is_some() {
+            return;
+        }
+        self.targets_final = totals.targets_final;
+        self.durable_totals = Some(totals);
+    }
+
+    /// Return whether an observation identity has been retired and will be rejected.
+    pub fn is_observation_retired(&self, observation_id: &str) -> bool {
+        self.retired_observation_ids.contains(observation_id)
+    }
+
+    /// Return the monotonic execution generation bound to an observation identity, if known.
+    pub fn observation_generation(&self, observation_id: &str) -> Option<u64> {
+        self.observation_generations.get(observation_id).copied()
+    }
+
+    fn retire_observation_id(&mut self, id: &str) {
+        if id.is_empty() || !self.retired_observation_ids.insert(id.to_owned()) {
+            return;
+        }
+        self.retired_observation_order.push_back(id.to_owned());
+        while self.retired_observation_order.len() > MAX_RETIRED_OBSERVATION_IDS {
+            if let Some(evicted) = self.retired_observation_order.pop_front() {
+                self.retired_observation_ids.remove(&evicted);
+                self.observation_generations.remove(&evicted);
+            }
+        }
+    }
+
+    fn bind_observation_id(&mut self, id: &str, generation: u64) {
+        if id.is_empty() {
+            return;
+        }
+        self.observation_generations
+            .entry(id.to_owned())
+            .or_insert(generation);
     }
 
     pub fn set_job_phase(&mut self, phase: TaskPhase) {
@@ -905,11 +1015,23 @@ impl ProgressMeter {
             MetaAcceptance::Accept => false,
             MetaAcceptance::ResetBaseline => true,
         };
-        if reset_baseline {
-            self.reset_all_windows(now);
-        }
 
+        let mut active_in_frame = BTreeSet::new();
         for obs in observations {
+            let eff_gen = if obs.meta.generation != 0 {
+                obs.meta.generation
+            } else {
+                self.generation
+            };
+            if !obs.meta.observation_id.is_empty()
+                && (self.retired_observation_ids.contains(&obs.meta.observation_id)
+                    || self
+                        .observation_generations
+                        .get(&obs.meta.observation_id)
+                        .is_some_and(|&bound| bound != eff_gen))
+            {
+                continue;
+            }
             if obs.waiting != ProgressWaitingReason::Disconnected {
                 self.disconnected = false;
             }
@@ -935,11 +1057,7 @@ impl ProgressMeter {
                 } else {
                     self.last_sequence
                 },
-                generation: if obs.meta.generation != 0 {
-                    obs.meta.generation
-                } else {
-                    self.generation
-                },
+                generation: eff_gen,
             };
 
             let key = StageKey::new(obs.phase, obs.unit);
@@ -986,6 +1104,12 @@ impl ProgressMeter {
             {
                 target.completed_terminal = true;
             }
+            if obs.waiting != ProgressWaitingReason::Queued
+                && obs.stage_state == TaskStageState::Running
+                && !target.completed_terminal
+            {
+                active_in_frame.insert(obs.target_key.clone());
+            }
 
             // Accumulate into job-level stage meter only when this is an active stage update.
             let job_stage = self
@@ -1001,6 +1125,10 @@ impl ProgressMeter {
             if obs.waiting != ProgressWaitingReason::Queued {
                 self.phase = obs.phase;
             }
+        }
+        self.last_active_targets = active_in_frame;
+        if reset_baseline {
+            self.reset_all_windows(now);
         }
         true
     }
@@ -1026,9 +1154,6 @@ impl ProgressMeter {
             MetaAcceptance::Accept => false,
             MetaAcceptance::ResetBaseline => true,
         };
-        if reset_baseline {
-            self.reset_all_windows(now);
-        }
         self.disconnected = false;
         self.phase = phase;
 
@@ -1046,20 +1171,30 @@ impl ProgressMeter {
             acc.pre_target_last_observed = completed;
             acc.pre_target_initialized = true;
             acc.reset_baseline(now);
+            if reset_baseline {
+                self.reset_all_windows(now);
+            }
             return true;
         }
 
         if !acc.pre_target_initialized {
             acc.pre_target_initialized = true;
+            acc.has_active_sample = true;
             acc.pre_target_high_water = completed;
             acc.pre_target_last_observed = completed;
             acc.reset_baseline(now);
+            if reset_baseline {
+                self.reset_all_windows(now);
+            }
             return true;
         }
 
         if completed < acc.pre_target_last_observed {
             acc.pre_target_last_observed = completed;
             acc.reset_baseline(now);
+            if reset_baseline {
+                self.reset_all_windows(now);
+            }
             return true;
         }
 
@@ -1069,6 +1204,9 @@ impl ProgressMeter {
         acc.pre_target_high_water = acc.pre_target_high_water.max(completed);
         acc.pre_target_last_observed = completed;
         acc.record_delta(now, fresh, retried, meta.stage_instance);
+        if reset_baseline {
+            self.reset_all_windows(now);
+        }
         true
     }
 
@@ -1079,21 +1217,33 @@ impl ProgressMeter {
             return;
         }
         let now = self.clock.now();
+        let mut active_stage_keys = BTreeSet::new();
         for target in self.targets.values_mut() {
             if target.completed_terminal {
                 continue;
             }
-            for stage in target.stages.values_mut() {
+            for (&stage_key, stage) in &mut target.stages {
                 if stage.stage_state == TaskStageState::Running
-                    && stage.waiting == ProgressWaitingReason::None
+                    && matches!(
+                        stage.waiting,
+                        ProgressWaitingReason::None
+                            | ProgressWaitingReason::Estimating
+                            | ProgressWaitingReason::Stalled
+                    )
                     && !stage.window.samples.is_empty()
                 {
                     stage.window.record(now, stage.high_water);
+                    active_stage_keys.insert(stage_key);
                 }
             }
         }
-        for acc in self.job_stages.values_mut() {
-            acc.window.record(now, acc.cumulative_transferred);
+        let no_targets = self.targets.is_empty();
+        for (&stage_key, acc) in &mut self.job_stages {
+            if active_stage_keys.contains(&stage_key)
+                || (no_targets && acc.pre_target_initialized && acc.has_active_sample)
+            {
+                acc.window.record(now, acc.cumulative_transferred);
+            }
         }
     }
 
@@ -1137,6 +1287,8 @@ impl ProgressMeter {
         if let Some(next_gen) = new_generation
             && next_gen > self.generation
         {
+            let old_obs = std::mem::take(&mut self.observation_id);
+            self.retire_observation_id(&old_obs);
             self.generation = next_gen;
             self.last_sequence = 0;
         }
@@ -1169,14 +1321,22 @@ impl ProgressMeter {
         self.reset_all_windows(now);
     }
 
-    /// Advance generation (e.g., requeue before claim or process restart) and reset sampling baselines.
+    /// Advance generation (e.g., requeue before claim or process restart), retire the
+    /// previous observation identity, bind the new identity to the new generation, and
+    /// reset sampling baselines.
     pub fn bump_generation(&mut self, observation_id: impl Into<String>) {
         if self.terminal.is_some() {
             return;
         }
+        let next_obs = observation_id.into();
+        let old_obs = std::mem::take(&mut self.observation_id);
+        self.retire_observation_id(&old_obs);
         self.generation = self.generation.saturating_add(1);
         self.last_sequence = 0;
-        self.observation_id = observation_id.into();
+        if !next_obs.is_empty() && !self.retired_observation_ids.contains(&next_obs) {
+            self.bind_observation_id(&next_obs, self.generation);
+            self.observation_id = next_obs;
+        }
         self.paused = false;
         self.backoff = false;
         self.disconnected = false;
@@ -1237,14 +1397,31 @@ impl ProgressMeter {
     }
 
     fn accept_meta(&mut self, meta: &ObservationMeta) -> MetaAcceptance {
+        // Strictly reject delayed observations from any retired observation identity.
+        if !meta.observation_id.is_empty()
+            && self.retired_observation_ids.contains(&meta.observation_id)
+        {
+            return MetaAcceptance::Reject;
+        }
         let incoming_gen = meta.generation;
         if incoming_gen < self.generation {
             return MetaAcceptance::Reject;
         }
+        // Every observation identity is strictly bound to one monotonic execution generation
+        // and can never migrate across generations.
+        if !meta.observation_id.is_empty()
+            && let Some(&bound_gen) = self.observation_generations.get(&meta.observation_id)
+            && bound_gen != incoming_gen
+        {
+            return MetaAcceptance::Reject;
+        }
         if incoming_gen > self.generation {
+            let old_obs = std::mem::take(&mut self.observation_id);
+            self.retire_observation_id(&old_obs);
             self.generation = incoming_gen;
             self.attempt = meta.attempt.max(1);
             self.observation_id.clone_from(&meta.observation_id);
+            self.bind_observation_id(&meta.observation_id, incoming_gen);
             self.last_sequence = meta.sequence;
             self.stage_instance = meta.stage_instance;
             return MetaAcceptance::ResetBaseline;
@@ -1253,8 +1430,18 @@ impl ProgressMeter {
             return MetaAcceptance::Reject;
         }
         if meta.attempt > self.attempt {
+            if !self.observation_id.is_empty()
+                && !meta.observation_id.is_empty()
+                && meta.observation_id != self.observation_id
+            {
+                let old_obs = std::mem::take(&mut self.observation_id);
+                self.retire_observation_id(&old_obs);
+            }
             self.attempt = meta.attempt;
-            self.observation_id.clone_from(&meta.observation_id);
+            if !meta.observation_id.is_empty() {
+                self.observation_id.clone_from(&meta.observation_id);
+                self.bind_observation_id(&meta.observation_id, self.generation);
+            }
             self.last_sequence = meta.sequence;
             self.stage_instance = meta.stage_instance;
             return MetaAcceptance::ResetBaseline;
@@ -1263,25 +1450,37 @@ impl ProgressMeter {
             && !self.observation_id.is_empty()
             && meta.observation_id != self.observation_id
         {
-            // New observation session (e.g., sequence reset / process restart).
+            // New observation session within this generation: retire the old identity
+            // so delayed frames from it are rejected, and reset sampling baselines.
+            let old_obs = std::mem::take(&mut self.observation_id);
+            self.retire_observation_id(&old_obs);
             self.observation_id.clone_from(&meta.observation_id);
+            self.bind_observation_id(&meta.observation_id, self.generation);
             self.last_sequence = meta.sequence;
             self.stage_instance = meta.stage_instance;
             return MetaAcceptance::ResetBaseline;
         }
         if self.observation_id.is_empty() && !meta.observation_id.is_empty() {
             self.observation_id.clone_from(&meta.observation_id);
+            self.bind_observation_id(&meta.observation_id, self.generation);
         }
         if meta.sequence != 0 && meta.sequence <= self.last_sequence {
             return MetaAcceptance::Reject;
         }
+        let sequence_gap = meta.sequence != 0
+            && self.last_sequence != 0
+            && meta.sequence > self.last_sequence.saturating_add(1);
         if meta.sequence != 0 {
             self.last_sequence = meta.sequence;
         }
         if meta.stage_instance != 0 {
             self.stage_instance = meta.stage_instance;
         }
-        MetaAcceptance::Accept
+        if sequence_gap {
+            MetaAcceptance::ResetBaseline
+        } else {
+            MetaAcceptance::Accept
+        }
     }
 
     fn reset_all_windows(&mut self, now: Duration) {
@@ -1333,6 +1532,28 @@ impl ProgressMeter {
                     p.rate_per_sec,
                     p.waiting_reason,
                 )
+            } else if let Some(dt) = self
+                .durable_totals
+                .filter(|dt| dt.targets_known > 0 || dt.bytes_total.is_some())
+            {
+                let pct = stage_percent(
+                    dt.bytes_done_total,
+                    dt.bytes_total,
+                    dt.total_kind,
+                    TaskStageState::Running,
+                );
+                (
+                    dt.bytes_done_total,
+                    dt.bytes_total,
+                    dt.total_kind,
+                    pct,
+                    None,
+                    halted.unwrap_or(if self.phase == TaskPhase::Queued {
+                        ProgressWaitingReason::Queued
+                    } else {
+                        ProgressWaitingReason::None
+                    }),
+                )
             } else {
                 (
                     0,
@@ -1375,12 +1596,14 @@ impl ProgressMeter {
             }
         }
 
-        let targets_known = self.targets.len() as u64;
-        let targets_done = self
+        let targets_known = (self.targets.len() as u64)
+            .max(self.durable_totals.map_or(0, |dt| dt.targets_known));
+        let targets_done = (self
             .targets
             .values()
             .filter(|t| t.completed_terminal)
-            .count() as u64;
+            .count() as u64)
+            .max(self.durable_totals.map_or(0, |dt| dt.targets_done));
 
         JobMeterSnapshot {
             execution_path: self.execution_path,
@@ -1457,7 +1680,7 @@ impl ProgressMeter {
             }
         }
 
-        let (completed, total, total_kind) = if target_count > 0 {
+        let (mut completed, mut total, mut total_kind) = if target_count > 0 {
             if any_unknown {
                 (completed_sum, None, TaskTotalKind::Unknown)
             } else {
@@ -1475,6 +1698,81 @@ impl ProgressMeter {
             };
             (acc.pre_target_high_water, acc.pre_target_total, kind)
         };
+
+        // Incorporate durable whole-job totals (queued + active + terminal targets) for
+        // whole-job byte transfer stages so queued targets are never omitted from
+        // denominator, percent, or ETA calculations.
+        let is_byte_transfer_stage = acc.unit == TaskUnit::Bytes
+            && matches!(acc.phase, TaskPhase::SourceDownload | TaskPhase::Transfer);
+        if is_byte_transfer_stage
+            && let Some(dt) = self
+                .durable_totals
+                .filter(|dt| dt.targets_known > 0 || dt.bytes_total.is_some())
+        {
+            let has_unobserved_targets = dt.targets_known > target_count as u64;
+            let has_unfinished_durable = dt.targets_known > dt.targets_done || !dt.targets_final;
+            if has_unfinished_durable {
+                all_finished = false;
+            }
+            if has_unobserved_targets {
+                all_reused = false;
+            }
+
+            let durable_completed = if acc.phase == TaskPhase::SourceDownload {
+                let transfer_key = StageKey::new(TaskPhase::Transfer, TaskUnit::Bytes);
+                let active_dl_ahead: u64 = self
+                    .targets
+                    .values()
+                    .filter(|t| {
+                        !t.completed_terminal && self.last_active_targets.contains(&t.target_key)
+                    })
+                    .map(|t| {
+                        let dl_hw = t.stages.get(&stage_key).map_or(0, |s| s.high_water);
+                        let transfer_hw = t.stages.get(&transfer_key).map_or(0, |s| s.high_water);
+                        dl_hw.saturating_sub(transfer_hw)
+                    })
+                    .sum();
+                dt.bytes_done_total.saturating_add(active_dl_ahead)
+            } else {
+                dt.bytes_done_total
+            };
+            completed = completed.max(durable_completed);
+
+            if any_unknown {
+                total = None;
+                total_kind = TaskTotalKind::Unknown;
+            } else if has_unobserved_targets {
+                match (dt.bytes_total, dt.total_kind) {
+                    (Some(durable_total), TaskTotalKind::Exact | TaskTotalKind::Estimated) => {
+                        total = Some(durable_total.max(total_sum).max(completed));
+                        total_kind = if dt.total_kind == TaskTotalKind::Exact
+                            && dt.targets_final
+                            && !any_estimated
+                        {
+                            TaskTotalKind::Exact
+                        } else {
+                            TaskTotalKind::Estimated
+                        };
+                    }
+                    _ => {
+                        total = None;
+                        total_kind = TaskTotalKind::Unknown;
+                    }
+                }
+            } else if let Some(durable_total) = dt.bytes_total
+                && matches!(dt.total_kind, TaskTotalKind::Exact | TaskTotalKind::Estimated)
+            {
+                total = Some(durable_total.max(total_sum).max(completed));
+                total_kind = if dt.total_kind == TaskTotalKind::Exact
+                    && dt.targets_final
+                    && !any_estimated
+                {
+                    TaskTotalKind::Exact
+                } else {
+                    TaskTotalKind::Estimated
+                };
+            }
+        }
 
         let retried = retried_sum.max(acc.cumulative_retried);
         let pct = if target_count > 0 && all_reused {

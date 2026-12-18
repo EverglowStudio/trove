@@ -1,8 +1,8 @@
 //! Latest-value projection attached to the original Management execution.
 use super::*;
 use crate::progress_meter::{
-    ExecutionPath, JobMeterSnapshot, ObservationMeta, ProgressMeter, StageSnapshot,
-    TargetMeterSnapshot, TargetObservation,
+    DurableJobTotals, ExecutionPath, JobMeterSnapshot, ObservationMeta, ProgressMeter,
+    StageSnapshot, TargetMeterSnapshot, TargetObservation,
 };
 use buffa::Enumeration;
 use std::time::Instant;
@@ -17,6 +17,7 @@ struct Projection {
     focused_since: Instant,
     stages: super::operations::StageLog,
     meter: ProgressMeter,
+    last_meter_snapshot: Option<JobMeterSnapshot>,
 }
 
 fn percent(completed: u64, total: Option<u64>) -> Option<f64> {
@@ -108,12 +109,13 @@ impl Projection {
             if value.provider.finished
                 || value.provider.availability == ProviderObservationState::Unavailable
             {
-                return value;
+                None
+            } else {
+                value
+                    .stage
+                    .as_option_mut()
+                    .and_then(|s| s.source(now.saturating_duration_since(self.focused_since)))
             }
-            value
-                .stage
-                .as_option_mut()
-                .and_then(|s| s.source(now.saturating_duration_since(self.focused_since)))
         } else {
             let since_update = now.saturating_duration_since(self.observed_at);
             SourceDownloadProgress::aggregate(value.active_targets.iter_mut().filter_map(|slot| {
@@ -128,7 +130,12 @@ impl Projection {
                 Some(source)
             }))
         };
-        value.source_download = source.into();
+        if !(value.active_targets.is_empty()
+            && (value.provider.finished
+                || value.provider.availability == ProviderObservationState::Unavailable))
+        {
+            value.source_download = source.into();
+        }
         let meter_snap = self.meter.snapshot();
         apply_meter_to_progress(&mut value, &meter_snap);
         value
@@ -154,6 +161,7 @@ fn task_stage_state_from_proto(raw: i32) -> TaskStageState {
 fn apply_meter_to_progress(value: &mut JobProgress, snap: &JobMeterSnapshot) {
     value.generation = snap.generation;
     value.stage_instance = snap.stage_instance;
+    value.bytes_retried = value.bytes_retried.max(snap.bytes_retried);
     value.rate_per_sec = snap.rate_per_sec;
     value.eta_seconds = snap.eta_seconds;
     value.eta_basis.clone_from(&snap.eta_basis);
@@ -165,6 +173,24 @@ fn apply_meter_to_progress(value: &mut JobProgress, snap: &JobMeterSnapshot) {
         if let Some(target) = snap.targets.get(&active.target_key) {
             apply_target_meter_to_active(active, target);
         }
+    }
+}
+
+fn durable_totals_from_snapshot(input: &ProgressSnapshot) -> DurableJobTotals {
+    let total_kind = match input.total_kind {
+        weft_ingest::ProgressTotalKind::Unknown | weft_ingest::ProgressTotalKind::Unspecified => {
+            TaskTotalKind::Unknown
+        }
+        weft_ingest::ProgressTotalKind::Estimated => TaskTotalKind::Estimated,
+        weft_ingest::ProgressTotalKind::Exact => TaskTotalKind::Exact,
+    };
+    DurableJobTotals {
+        bytes_done_total: input.bytes_done_total,
+        bytes_total: input.bytes_total,
+        total_kind,
+        targets_known: input.targets_known,
+        targets_done: input.targets_done,
+        targets_final: input.targets_final,
     }
 }
 
@@ -277,6 +303,12 @@ impl ProgressState {
             );
             transfer_fields(&mut projection.value, &restored);
             projection.ingest_sequence = Some(restored.sequence);
+            projection
+                .meter
+                .sync_durable_totals(durable_totals_from_snapshot(&restored));
+            let meter_snap = projection.meter.snapshot();
+            apply_meter_to_progress(&mut projection.value, &meter_snap);
+            projection.last_meter_snapshot = Some(meter_snap);
         });
     }
 
@@ -293,6 +325,7 @@ impl ProgressState {
                     p12_state: IngestState::Unobserved.into(),
                     generation: 1,
                     waiting_reason: ProgressWaitingReason::Queued.into(),
+                    observation_status: ProgressObservationStatus::Live.into(),
                     ..Default::default()
                 },
                 ingest_sequence: None,
@@ -301,7 +334,8 @@ impl ProgressState {
                 focused_since: Instant::now(),
 
                 stages: Default::default(),
-                meter: ProgressMeter::system(ExecutionPath::LocalImport),
+                meter: ProgressMeter::tokio(ExecutionPath::LocalImport),
+                last_meter_snapshot: None,
             })
             .0,
         )
@@ -327,11 +361,31 @@ impl ProgressState {
             projection
                 .meter
                 .bump_generation(projection.stages.observation_id.to_string());
+            projection.last_meter_snapshot = None;
             projection.value.state = TaskState::Running.into();
             projection.value.p12_state = IngestState::Unobserved.into();
+            projection.value.observation_status = ProgressObservationStatus::Live.into();
             projection.value.stage = Default::default();
             projection.value.active_targets.clear();
             projection.value.sequence += 1;
+        });
+    }
+
+    pub(super) fn sample_tick(&self) {
+        self.0.send_if_modified(|projection| {
+            if projection.value.state != TaskState::Running {
+                return false;
+            }
+            projection.meter.sample_tick();
+            let after = projection.meter.snapshot();
+            if projection.last_meter_snapshot.as_ref() == Some(&after) {
+                return false;
+            }
+            projection.value.sequence += 1;
+            projection.value.sampled_at_ms = Some(scheduler::now_ms());
+            apply_meter_to_progress(&mut projection.value, &after);
+            projection.last_meter_snapshot = Some(after);
+            true
         });
     }
 
@@ -440,6 +494,7 @@ impl ProgressState {
             );
             let meter_snap = projection.meter.snapshot();
             apply_meter_to_progress(current, &meter_snap);
+            projection.last_meter_snapshot = Some(meter_snap);
             true
         });
     }
@@ -448,12 +503,23 @@ impl ProgressState {
     /// original wait/cancel/join future keeps its ownership and deadline.
     pub(super) async fn observe<T>(
         &self,
-        mut stream: weft_ingest::ProgressStream,
+        stream: weft_ingest::ProgressStream,
         work: impl Future<Output = T>,
     ) -> T {
+        self.observe_source(stream, work).await
+    }
+
+    async fn observe_source<S, T>(&self, mut stream: S, work: impl Future<Output = T>) -> T
+    where
+        S: ProgressSource,
+    {
         self.ingest(stream.latest());
         tokio::pin!(work);
         let mut open = true;
+        let mut sampler = tokio::time::interval(crate::progress_meter::SAMPLE_INTERVAL);
+        sampler.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        // Consume the immediate t=0 tick so periodic sampling runs at 1 Hz intervals.
+        sampler.tick().await;
         loop {
             tokio::select! { biased;
                 result = &mut work => {
@@ -461,12 +527,30 @@ impl ProgressState {
                     self.draining();
                     return result;
                 }
-                update = stream.message(), if open => match update {
+                update = stream.next_message(), if open => match update {
                     Some(update) => self.ingest(update),
                     None => open = false,
                 },
+                _ = sampler.tick() => {
+                    self.sample_tick();
+                }
             }
         }
+    }
+}
+
+trait ProgressSource {
+    fn latest(&self) -> ProgressSnapshot;
+    fn next_message(&mut self) -> impl Future<Output = Option<ProgressSnapshot>> + Send;
+}
+
+impl ProgressSource for weft_ingest::ProgressStream {
+    fn latest(&self) -> ProgressSnapshot {
+        weft_ingest::ProgressStream::latest(self)
+    }
+
+    fn next_message(&mut self) -> impl Future<Output = Option<ProgressSnapshot>> + Send {
+        self.message()
     }
 }
 
@@ -488,6 +572,21 @@ impl JobProgressStream {
     fn with_completion(&self, mut value: JobProgress) -> JobProgress {
         if let Some(result) = self.done.as_ref().and_then(Owned::completed) {
             completion(&mut value, result);
+            value.observation_status = ProgressObservationStatus::Completed.into();
+            value.observation_stale = false;
+        } else {
+            value.observation_status = match value.state.as_known() {
+                Some(TaskState::Running | TaskState::Draining) => ProgressObservationStatus::Live,
+                Some(TaskState::Unobserved) => ProgressObservationStatus::InactiveUnobserved,
+                Some(
+                    TaskState::Succeeded
+                    | TaskState::Cancelled
+                    | TaskState::Paused
+                    | TaskState::Failed,
+                ) => ProgressObservationStatus::Completed,
+                _ => ProgressObservationStatus::InactiveUnobserved,
+            }
+            .into();
         }
         value.phase = match (
             value.state.as_known(),
@@ -531,6 +630,24 @@ impl JobProgressStream {
                 ProgressWaitingReason::None
             }
             .into();
+            if value.state == TaskState::Unobserved {
+                value.observation_stale = false;
+            }
+        } else if value.state == TaskState::Unobserved {
+            value.exact_percent = value.exact_percent.map(|p| p.min(99.0));
+            value.eta_seconds = None;
+            value.rate_per_sec = None;
+            if value.durable_state == Some(DurableJobState::Running.into()) {
+                // Durably Running with no active local execution (e.g. after daemon restart
+                // or running on another node): surface stale/disconnected status without
+                // claiming live attachment.
+                value.waiting_reason = ProgressWaitingReason::Disconnected.into();
+                value.observation_stale = true;
+            } else {
+                // Normal pending/unstarted inactive job: not a transport disconnect.
+                value.waiting_reason = ProgressWaitingReason::Queued.into();
+                value.observation_stale = false;
+            }
         } else {
             value.exact_percent = value.exact_percent.map(|p| p.min(99.0));
         }
@@ -638,9 +755,11 @@ impl Management {
         if let Some(execution) = execution {
             return Ok(execution.progress());
         }
-        state
-            .0
-            .send_modify(|projection| projection.value.state = TaskState::Unobserved.into());
+        state.0.send_modify(|projection| {
+            projection.value.state = TaskState::Unobserved.into();
+            projection.value.observation_status =
+                ProgressObservationStatus::InactiveUnobserved.into();
+        });
         Ok(JobProgressStream {
             latest: state.0.subscribe(),
             done: None,
@@ -651,7 +770,7 @@ impl Management {
 }
 
 fn feed_meter(meter: &mut ProgressMeter, input: &ProgressSnapshot, observation_id: &str) {
-    meter.set_targets_final(input.targets_final);
+    meter.sync_durable_totals(durable_totals_from_snapshot(input));
     let generation = meter.snapshot().generation;
     let attempt = u32::try_from(input.attempt.unwrap_or(1)).unwrap_or(u32::MAX);
     let focused_stage_instance = input.stage.as_ref().map_or(0, |s| s.stage_instance);

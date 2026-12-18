@@ -88,6 +88,11 @@ pub struct ManagementStore {
     pub(crate) plugin_defaults: std::sync::Arc<tokio::sync::RwLock<Option<ExecutionDefaults>>>,
     active_holds: provider_calls::ActiveHolds,
     pub(crate) subscription_gate: std::sync::Arc<tokio::sync::Mutex<()>>,
+    pub(crate) paid_sync_commands: std::sync::Arc<
+        std::sync::Mutex<
+            std::collections::BTreeMap<String, std::sync::Weak<tokio::sync::Mutex<()>>>,
+        >,
+    >,
     pub(crate) schedule_changed: std::sync::Arc<tokio::sync::Notify>,
     pub(crate) paid_inventory: std::sync::Arc<crate::account_inventory::PaidInventory>,
     pub(crate) inventory_wake: std::sync::Arc<tokio::sync::Notify>,
@@ -113,6 +118,25 @@ impl ManagementStore {
 
     pub(crate) fn clock(&self) -> std::sync::Arc<dyn Fn() -> i64 + Send + Sync> {
         self.clock.clone()
+    }
+
+    /// Return a per-`command_id` async mutex so concurrent in-process replays of
+    /// the same paid-sync command serialize cleanly without cross-command contention.
+    pub(crate) fn paid_sync_command_lock(
+        &self,
+        command_id: &str,
+    ) -> std::sync::Arc<tokio::sync::Mutex<()>> {
+        let mut map = self
+            .paid_sync_commands
+            .lock()
+            .expect("paid sync command locks");
+        map.retain(|_, weak| weak.strong_count() > 0);
+        if let Some(existing) = map.get(command_id).and_then(std::sync::Weak::upgrade) {
+            return existing;
+        }
+        let lock = std::sync::Arc::new(tokio::sync::Mutex::new(()));
+        map.insert(command_id.to_owned(), std::sync::Arc::downgrade(&lock));
+        lock
     }
 
     #[doc(hidden)]
@@ -192,6 +216,7 @@ impl ManagementStore {
             plugin_defaults: Default::default(),
             active_holds: Default::default(),
             subscription_gate: Default::default(),
+            paid_sync_commands: Default::default(),
             operations: None,
             schedule_changed: Default::default(),
             paid_inventory: Default::default(),
@@ -249,6 +274,7 @@ impl ManagementStore {
             plugin_defaults: Default::default(),
             active_holds: Default::default(),
             subscription_gate: Default::default(),
+            paid_sync_commands: Default::default(),
             operations: None,
             schedule_changed: Default::default(),
             paid_inventory: Default::default(),
@@ -344,9 +370,21 @@ impl ManagementStore {
     }
     /// Replaying a command returns its original receipt, even after later edits.
     pub async fn mutate(&self, command: Mutation) -> Result<Receipt> {
+        self.mutate_in_workspace(command, None).await
+    }
+
+    /// Replaying a command returns its original receipt, even after later edits.
+    /// When `bound_workspace` is `Some`, rejects global/unscopable record kinds,
+    /// cross-workspace targets, and mutations against stored records owned by
+    /// another workspace or global scope.
+    pub async fn mutate_in_workspace(
+        &self,
+        command: Mutation,
+        bound_workspace: Option<&str>,
+    ) -> Result<Receipt> {
         let tx = self.begin().await?;
         let result = self
-            .mutate_in(&tx, command, ScopeInitialization::Original)
+            .mutate_in_scoped(&tx, command, ScopeInitialization::Original, bound_workspace)
             .await;
         let receipt = finish(tx, result).await?;
         if !receipt.duplicate {
@@ -368,8 +406,19 @@ impl ManagementStore {
     async fn mutate_in(
         &self,
         tx: &DatabaseTransaction,
+        command: Mutation,
+        initialization: ScopeInitialization,
+    ) -> Result<Receipt> {
+        self.mutate_in_scoped(tx, command, initialization, None)
+            .await
+    }
+
+    async fn mutate_in_scoped(
+        &self,
+        tx: &DatabaseTransaction,
         mut command: Mutation,
         initialization: ScopeInitialization,
+        bound_workspace: Option<&str>,
     ) -> Result<Receipt> {
         uuid(&command.command_id)?;
         if command.expected_revision >= i64::MAX as u64 {
@@ -382,6 +431,19 @@ impl ManagementStore {
             .ok_or(Error::Invalid("record required"))?;
         value.revision = 0;
         let identity = validate::record(&mut value)?;
+        if let Some(bound) = bound_workspace {
+            if bound.is_empty() {
+                return Err(permission_denied("workspace scope required"));
+            }
+            if !is_workspace_scoped_kind(identity.kind) {
+                return Err(permission_denied(
+                    "global record kind cannot be mutated on a workspace-scoped router",
+                ));
+            }
+            if identity.workspace != bound {
+                return Err(permission_denied("workspace scope mismatch"));
+            }
+        }
         command.record = Some(value.clone()).into();
         let bytes = encode(&command)?;
         let digest = blake3::hash(&bytes).to_hex().to_string();
@@ -395,12 +457,27 @@ impl ManagementStore {
         .await?
         {
             let mut result: Receipt = decode(&old.result)?;
+            if let Some(bound) = bound_workspace
+                && result.record.as_option().and_then(record_workspace) != Some(bound)
+            {
+                return Err(permission_denied("workspace scope mismatch"));
+            }
             result.duplicate = true;
             return Ok(result);
         }
         let old = rows::Entity::find_by_id(identity.id.clone())
             .one(tx)
             .await?;
+        if let Some(bound) = bound_workspace
+            && let Some(old) = &old
+            && (!is_workspace_scoped_kind(&old.kind) || old.workspace != bound)
+        {
+            return Err(if command.expected_revision > 0 {
+                Error::NotFound
+            } else {
+                permission_denied("record belongs to another workspace")
+            });
+        }
         if old.as_ref().map_or(0, |r| r.revision as u64) != command.expected_revision {
             return Err(Error::Conflict);
         }
@@ -488,12 +565,61 @@ impl ManagementStore {
         Ok(result)
     }
     pub async fn get(&self, key: Key) -> Result<Record> {
+        self.get_in_workspace(key, None).await
+    }
+
+    pub async fn get_in_workspace(
+        &self,
+        key: Key,
+        bound_workspace: Option<&str>,
+    ) -> Result<Record> {
         validate::kind(&key.kind)?;
         uuid(&key.id)?;
-        read(&self.connection, &key.kind, &key.id).await
+        if let Some(bound) = bound_workspace {
+            if bound.is_empty() {
+                return Err(permission_denied("workspace scope required"));
+            }
+            if !is_workspace_scoped_kind(&key.kind) {
+                return Err(permission_denied(
+                    "global record kind is not accessible on a workspace-scoped router",
+                ));
+            }
+        }
+        let record = read(&self.connection, &key.kind, &key.id).await?;
+        if let Some(bound) = bound_workspace
+            && record_workspace(&record) != Some(bound)
+        {
+            return Err(Error::NotFound);
+        }
+        Ok(record)
     }
+
     pub async fn lookup_remote(&self, key: RemoteKey) -> Result<Record> {
+        self.lookup_remote_in_workspace(key, None).await
+    }
+
+    pub async fn lookup_remote_in_workspace(
+        &self,
+        key: RemoteKey,
+        bound_workspace: Option<&str>,
+    ) -> Result<Record> {
         validate::kind(&key.kind)?;
+        if let Some(bound) = bound_workspace {
+            if bound.is_empty() {
+                return Err(permission_denied("workspace scope required"));
+            }
+            if !is_workspace_scoped_kind(&key.kind) {
+                return Err(permission_denied(
+                    "global record kind is not accessible on a workspace-scoped router",
+                ));
+            }
+            if key.workspace_id.is_empty() {
+                return Err(Error::Invalid("workspace_id required"));
+            }
+            if key.workspace_id != bound {
+                return Err(permission_denied("workspace scope mismatch"));
+            }
+        }
         if key.kind == "subscription-provider-route" && key.remote_id != key.provider {
             return Err(Error::Invalid(
                 "subscription route lookup requires the provider identity",
@@ -507,7 +633,7 @@ impl ManagementStore {
         if key.kind != "account" {
             text(&key.workspace_id, 256)?;
         }
-        read_remote(
+        let record = read_remote(
             &self.connection,
             &key.kind,
             &key.workspace_id,
@@ -515,13 +641,46 @@ impl ManagementStore {
             &key.remote_id,
         )
         .await?
-        .ok_or(Error::NotFound)
+        .ok_or(Error::NotFound)?;
+        if let Some(bound) = bound_workspace
+            && record_workspace(&record) != Some(bound)
+        {
+            return Err(Error::NotFound);
+        }
+        Ok(record)
     }
+
     /// Live UUID keysets. Reuse the original filters for every continuation.
     pub async fn list(&self, page: Page) -> Result<Records> {
+        self.list_in_workspace(page, None).await
+    }
+
+    /// Live UUID keysets scoped to `bound_workspace` when present.
+    /// Rejects empty or mismatching workspace filters and global/unscopable record kinds.
+    pub async fn list_in_workspace(
+        &self,
+        page: Page,
+        bound_workspace: Option<&str>,
+    ) -> Result<Records> {
         validate::known_fields(&page)?;
         validate::kind(&page.kind)?;
         validate::page(&page.after, page.limit)?;
+        if let Some(bound) = bound_workspace {
+            if bound.is_empty() {
+                return Err(permission_denied("workspace scope required"));
+            }
+            if !is_workspace_scoped_kind(&page.kind) {
+                return Err(permission_denied(
+                    "global record kind is not accessible on a workspace-scoped router",
+                ));
+            }
+            if page.workspace_id.is_empty() {
+                return Err(Error::Invalid("workspace_id required"));
+            }
+            if page.workspace_id != bound {
+                return Err(permission_denied("workspace scope mismatch"));
+            }
+        }
         for value in [&page.workspace_id, &page.provider] {
             if !value.is_empty() {
                 text(value, 256)?;
@@ -546,40 +705,124 @@ impl ManagementStore {
         } else {
             String::new()
         };
+        let records = rows
+            .into_iter()
+            .map(from_row)
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(bound) = bound_workspace
+            && records
+                .iter()
+                .any(|record| record_workspace(record) != Some(bound))
+        {
+            return Err(Error::Schema);
+        }
         Ok(Records {
-            records: rows.into_iter().map(from_row).collect::<Result<_>>()?,
+            records,
             next,
             ..Default::default()
         })
     }
+
     /// Business commands only; replay through `mutate`, advancing the consumer
     /// cursor only after its receipt. Concurrent revision conflicts stay visible.
     pub async fn changes(&self, page: ChangesRequest) -> Result<Changes> {
+        self.changes_in_workspace(page, None).await
+    }
+
+    /// Workspace-scoped change stream; when `bound_workspace` is `Some`, strictly
+    /// emits only mutations owned by that workspace and never advances `next` over
+    /// unseen foreign sequences.
+    pub async fn changes_in_workspace(
+        &self,
+        page: ChangesRequest,
+        bound_workspace: Option<&str>,
+    ) -> Result<Changes> {
         validate::page("", page.limit)?;
         let after = i64::try_from(page.after).map_err(|_| Error::Invalid("change cursor"))?;
-        let rows = receipt::Entity::find()
-            .filter(receipt::Column::Sequence.gt(after))
-            .order_by_asc(receipt::Column::Sequence)
-            .limit(u64::from(page.limit))
-            .all(&self.connection)
-            .await?;
-        let next = rows.last().map_or(page.after, |r| r.sequence as u64);
-        let changes = rows
-            .into_iter()
-            .map(|row| {
-                Ok(Change {
-                    sequence: row.sequence as u64,
-                    mutation: Some(decode::<Mutation>(&row.mutation)?).into(),
-                    ..Default::default()
+        let Some(bound) = bound_workspace else {
+            let rows = receipt::Entity::find()
+                .filter(receipt::Column::Sequence.gt(after))
+                .order_by_asc(receipt::Column::Sequence)
+                .limit(u64::from(page.limit))
+                .all(&self.connection)
+                .await?;
+            let next = rows.last().map_or(page.after, |r| r.sequence as u64);
+            let changes = rows
+                .into_iter()
+                .map(|row| {
+                    Ok(Change {
+                        sequence: row.sequence as u64,
+                        mutation: Some(decode::<Mutation>(&row.mutation)?).into(),
+                        ..Default::default()
+                    })
                 })
-            })
-            .collect::<Result<_>>()?;
+                .collect::<Result<_>>()?;
+            return Ok(Changes {
+                changes,
+                next,
+                ..Default::default()
+            });
+        };
+        if bound.is_empty() {
+            return Err(permission_denied("workspace scope required"));
+        }
+        let target_limit = page.limit as usize;
+        let mut cursor = after;
+        let mut changes = Vec::with_capacity(target_limit);
+        loop {
+            let batch = receipt::Entity::find()
+                .filter(receipt::Column::Sequence.gt(cursor))
+                .order_by_asc(receipt::Column::Sequence)
+                .limit(u64::from(MAX_PAGE))
+                .all(&self.connection)
+                .await?;
+            if batch.is_empty() {
+                break;
+            }
+            let full_batch = batch.len() == MAX_PAGE as usize;
+            for row in batch {
+                cursor = row.sequence;
+                let mutation: Mutation = decode(&row.mutation)?;
+                if mutation.record.as_option().and_then(record_workspace) == Some(bound) {
+                    changes.push(Change {
+                        sequence: row.sequence as u64,
+                        mutation: Some(mutation).into(),
+                        ..Default::default()
+                    });
+                    if changes.len() >= target_limit {
+                        break;
+                    }
+                }
+            }
+            if changes.len() >= target_limit || !full_batch {
+                break;
+            }
+        }
+        let next = changes.last().map_or(page.after, |c| c.sequence);
         Ok(Changes {
             changes,
             next,
             ..Default::default()
         })
     }
+}
+
+fn is_workspace_scoped_kind(kind: &str) -> bool {
+    matches!(kind, "source" | "subscription-provider-route")
+}
+
+fn record_workspace(record: &Record) -> Option<&str> {
+    match record.value.as_ref()? {
+        record::Value::Account(_) => None,
+        record::Value::Source(v) => Some(v.workspace_id.as_str()),
+        record::Value::SubscriptionProviderRoute(v) => Some(v.workspace_id.as_str()),
+    }
+}
+
+fn permission_denied(message: &'static str) -> Error {
+    Error::Catalog(std::sync::Arc::new(
+        weft_core::ConnectError::permission_denied(message),
+    ))
 }
 pub(crate) async fn read(db: &impl ConnectionTrait, kind: &str, id: &str) -> Result<Record> {
     let row = rows::Entity::find_by_id(id.to_owned())

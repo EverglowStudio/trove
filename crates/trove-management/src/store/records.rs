@@ -37,6 +37,7 @@ pub const KIND_WORK_PROMOTION_PLAN: &str = "work-promotion-plan";
 pub(crate) const KIND_SUBSCRIPTION_ENABLED_CMD: &str = "subscription-enabled-cmd";
 pub(crate) const KIND_PAID_SYNC_PREVIEW: &str = "paid-sync-preview";
 pub(crate) const KIND_PAID_SYNC_RECEIPT: &str = "paid-sync-receipt";
+pub(crate) const KIND_PAID_SYNC_MANAGED: &str = "paid-sync-managed";
 
 const MAX_EXT_RECORD_BYTES: usize = 64 * 1024;
 const EXT_VERSION: u32 = 1;
@@ -1032,6 +1033,7 @@ pub(crate) fn is_internal_kind(kind: &str) -> bool {
             | KIND_SUBSCRIPTION_ENABLED_CMD
             | KIND_PAID_SYNC_PREVIEW
             | KIND_PAID_SYNC_RECEIPT
+            | KIND_PAID_SYNC_MANAGED
     )
 }
 
@@ -2582,9 +2584,27 @@ pub(super) async fn validate_offline_row(
         KIND_PAID_SYNC_RECEIPT => {
             let receipt: PersistedPaidSyncReceipt = decode_ext(&row.payload)?;
             receipt.validate()?;
-            if receipt.receipt.workspace_id != row.workspace
-                || receipt.receipt.provider != row.provider
+            if !row.workspace.is_empty()
+                || !row.provider.is_empty()
                 || receipt.command_id != row.remote_key
+            {
+                return Err(Error::Schema);
+            }
+            Ok(())
+        }
+        KIND_PAID_SYNC_MANAGED => {
+            let managed: PersistedPaidSyncManaged = decode_ext(&row.payload)?;
+            managed.validate()?;
+            let expected_remote = paid_sync_managed_remote_key(
+                &managed.account_id,
+                &managed.collection,
+                &managed.identity_namespace,
+                managed.subscription_kind,
+                &managed.target_key,
+            );
+            if managed.workspace_id != row.workspace
+                || managed.provider != row.provider
+                || expected_remote != row.remote_key
             {
                 return Err(Error::Schema);
             }
@@ -2659,13 +2679,75 @@ impl PersistedPaidSyncPreview {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct PersistedPaidSyncManaged {
+    pub version: u32,
+    pub workspace_id: String,
+    pub provider: String,
+    pub account_id: String,
+    pub collection: String,
+    pub identity_namespace: String,
+    pub subscription_kind: trove_core::library::catalog::SubscriptionKind,
+    pub target_key: String,
+    pub subscription_id: String,
+}
+
+impl PersistedPaidSyncManaged {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if self.version != EXT_VERSION {
+            return Err(Error::Schema);
+        }
+        text(&self.workspace_id, 256)?;
+        text(&self.provider, 128)?;
+        uuid(&self.account_id)?;
+        text(&self.collection, 64)?;
+        text(&self.identity_namespace, 1024)?;
+        text(&self.target_key, 2048)?;
+        uuid(&self.subscription_id)?;
+        Ok(())
+    }
+}
+
+pub(crate) fn paid_sync_managed_remote_key(
+    account_id: &str,
+    collection: &str,
+    identity_namespace: &str,
+    subscription_kind: trove_core::library::catalog::SubscriptionKind,
+    target_key: &str,
+) -> String {
+    let encoded = serde_json::to_vec(&(
+        "paid-sync-managed.v1",
+        account_id,
+        collection,
+        identity_namespace,
+        subscription_kind,
+        target_key,
+    ))
+    .expect("paid sync managed remote key");
+    blake3::hash(&encoded).to_hex().to_string()
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum PaidSyncCommandState {
+    Reserved,
+    Finalized,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PersistedPaidSyncReceipt {
     pub version: u32,
     pub command_id: String,
     pub request_digest: String,
-    pub receipt: ApplyPaidSubscriptionSyncReceipt,
+    pub workspace_id: String,
+    pub provider: String,
+    pub state: PaidSyncCommandState,
+    #[serde(default)]
+    pub completed_items: Vec<PaidSyncReconcileItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt: Option<ApplyPaidSubscriptionSyncReceipt>,
 }
 
 impl PersistedPaidSyncReceipt {
@@ -2675,14 +2757,150 @@ impl PersistedPaidSyncReceipt {
         }
         uuid(&self.command_id)?;
         text(&self.request_digest, 128)?;
-        if self.receipt.command_id != self.command_id {
-            return Err(Error::Schema);
+        text(&self.workspace_id, 256)?;
+        text(&self.provider, 128)?;
+        match self.state {
+            PaidSyncCommandState::Reserved => {
+                if self.receipt.is_some() {
+                    return Err(Error::Schema);
+                }
+            }
+            PaidSyncCommandState::Finalized => {
+                let Some(receipt) = &self.receipt else {
+                    return Err(Error::Schema);
+                };
+                if receipt.command_id != self.command_id
+                    || receipt.workspace_id != self.workspace_id
+                    || receipt.provider != self.provider
+                {
+                    return Err(Error::Schema);
+                }
+            }
         }
         Ok(())
     }
 }
 
+#[derive(Debug)]
+pub(crate) enum PaidSyncReserveOutcome {
+    ReservedNew,
+    Resumed(Vec<PaidSyncReconcileItem>),
+    Finalized(Box<ApplyPaidSubscriptionSyncReceipt>),
+}
+
 impl ManagementStore {
+    pub(crate) async fn read_subscription_enabled_command(
+        &self,
+        command_id: &str,
+    ) -> Result<Option<SubscriptionEnabledCommandReceipt>> {
+        uuid(command_id)?;
+        read_subscription_enabled_cmd_in(&self.connection, command_id).await
+    }
+
+    pub(crate) async fn save_paid_sync_managed(
+        &self,
+        managed: &PersistedPaidSyncManaged,
+    ) -> Result<()> {
+        managed.validate()?;
+        let remote_key = paid_sync_managed_remote_key(
+            &managed.account_id,
+            &managed.collection,
+            &managed.identity_namespace,
+            managed.subscription_kind,
+            &managed.target_key,
+        );
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            upsert_ext_in(
+                &tx,
+                KIND_PAID_SYNC_MANAGED,
+                &managed.workspace_id,
+                &managed.provider,
+                &remote_key,
+                managed,
+            )
+            .await
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    pub(crate) async fn list_paid_sync_managed(
+        &self,
+        workspace_id: &str,
+        provider: &str,
+        account_id: &str,
+        collection: &str,
+        identity_namespace: &str,
+        subscription_kind: trove_core::library::catalog::SubscriptionKind,
+    ) -> Result<Vec<PersistedPaidSyncManaged>> {
+        text(workspace_id, 256)?;
+        text(provider, 128)?;
+        uuid(account_id)?;
+        text(collection, 64)?;
+        text(identity_namespace, 1024)?;
+        let rows = rows::Entity::find()
+            .filter(rows::Column::Kind.eq(KIND_PAID_SYNC_MANAGED))
+            .filter(rows::Column::Workspace.eq(workspace_id))
+            .filter(rows::Column::Provider.eq(provider))
+            .order_by_asc(rows::Column::Id)
+            .all(&self.connection)
+            .await?;
+        let mut out = Vec::new();
+        for row in rows {
+            let entry: PersistedPaidSyncManaged = decode_ext(&row.payload)?;
+            entry.validate()?;
+            if entry.account_id == account_id
+                && entry.collection == collection
+                && entry.identity_namespace == identity_namespace
+                && entry.subscription_kind == subscription_kind
+            {
+                out.push(entry);
+            }
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn is_paid_sync_managed(
+        &self,
+        workspace_id: &str,
+        provider: &str,
+        account_id: &str,
+        collection: &str,
+        identity_namespace: &str,
+        subscription_kind: trove_core::library::catalog::SubscriptionKind,
+        target_key: &str,
+        subscription_id: &str,
+    ) -> Result<bool> {
+        let remote_key = paid_sync_managed_remote_key(
+            account_id,
+            collection,
+            identity_namespace,
+            subscription_kind,
+            target_key,
+        );
+        let entry: Option<PersistedPaidSyncManaged> = read_ext_in(
+            &self.connection,
+            KIND_PAID_SYNC_MANAGED,
+            workspace_id,
+            provider,
+            &remote_key,
+        )
+        .await?;
+        if let Some(entry) = entry {
+            entry.validate()?;
+            return Ok(entry.subscription_id == subscription_id
+                && entry.account_id == account_id
+                && entry.collection == collection
+                && entry.identity_namespace == identity_namespace
+                && entry.subscription_kind == subscription_kind
+                && entry.target_key == target_key);
+        }
+        Ok(false)
+    }
+
     pub(crate) async fn save_paid_sync_preview(
         &self,
         preview: &PersistedPaidSyncPreview,
@@ -2739,39 +2957,166 @@ impl ManagementStore {
         Ok(Some(preview))
     }
 
-    pub(crate) async fn save_paid_sync_receipt(
+    /// Atomically reserve `(command_id, request_digest)` under the management write lock
+    /// BEFORE any side effects execute. Conflicting digests are rejected with `Error::Conflict`;
+    /// already-finalized commands return their immutable receipt; already-reserved commands
+    /// return persisted reconciliation progress for idempotent resume.
+    pub(crate) async fn reserve_paid_sync_command(
         &self,
-        receipt: &PersistedPaidSyncReceipt,
-    ) -> Result<()> {
-        use sea_orm::sea_query::OnConflict;
-        receipt.validate()?;
-        let payload = encode_ext(receipt)?;
-        let id = row_id(
-            KIND_PAID_SYNC_RECEIPT,
-            &receipt.receipt.workspace_id,
-            &receipt.receipt.provider,
-            &receipt.command_id,
-        );
+        command_id: &str,
+        request_digest: &str,
+        workspace_id: &str,
+        provider: &str,
+    ) -> Result<PaidSyncReserveOutcome> {
+        uuid(command_id)?;
+        text(request_digest, 128)?;
+        text(workspace_id, 256)?;
+        text(provider, 128)?;
+        let id = row_id(KIND_PAID_SYNC_RECEIPT, "", "", command_id);
         let tx = self.begin().await?;
         let result = async {
             Self::lock(&tx).await?;
+            if let Some(existing_row) = rows::Entity::find_by_id(&id).one(&tx).await? {
+                let existing: PersistedPaidSyncReceipt = decode_ext(&existing_row.payload)?;
+                existing.validate()?;
+                if existing.request_digest != request_digest {
+                    return Err(Error::Conflict);
+                }
+                return match existing.state {
+                    PaidSyncCommandState::Finalized => Ok(PaidSyncReserveOutcome::Finalized(
+                        Box::new(existing.receipt.ok_or(Error::Schema)?),
+                    )),
+                    PaidSyncCommandState::Reserved => {
+                        Ok(PaidSyncReserveOutcome::Resumed(existing.completed_items))
+                    }
+                };
+            }
+            let reserved = PersistedPaidSyncReceipt {
+                version: EXT_VERSION,
+                command_id: command_id.to_owned(),
+                request_digest: request_digest.to_owned(),
+                workspace_id: workspace_id.to_owned(),
+                provider: provider.to_owned(),
+                state: PaidSyncCommandState::Reserved,
+                completed_items: Vec::new(),
+                receipt: None,
+            };
+            reserved.validate()?;
             rows::Entity::insert(rows::ActiveModel {
                 id: Set(id),
                 kind: Set(KIND_PAID_SYNC_RECEIPT.into()),
-                workspace: Set(receipt.receipt.workspace_id.clone()),
-                provider: Set(receipt.receipt.provider.clone()),
-                remote_key: Set(receipt.command_id.clone()),
+                workspace: Set(String::new()),
+                provider: Set(String::new()),
+                remote_key: Set(command_id.to_owned()),
                 revision: Set(1),
-                payload: Set(payload),
+                payload: Set(encode_ext(&reserved)?),
             })
-            .on_conflict(
-                OnConflict::column(rows::Column::Id)
-                    .update_column(rows::Column::Payload)
-                    .to_owned(),
-            )
             .exec_without_returning(&tx)
             .await?;
+            Ok(PaidSyncReserveOutcome::ReservedNew)
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    /// Persist incremental per-item reconciliation progress for an active `Reserved` command.
+    /// Rejects conflicting digests or attempts to mutate an already `Finalized` receipt.
+    pub(crate) async fn update_paid_sync_progress(
+        &self,
+        command_id: &str,
+        request_digest: &str,
+        completed_items: &[PaidSyncReconcileItem],
+    ) -> Result<()> {
+        uuid(command_id)?;
+        text(request_digest, 128)?;
+        let id = row_id(KIND_PAID_SYNC_RECEIPT, "", "", command_id);
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            let existing_row = rows::Entity::find_by_id(&id)
+                .one(&tx)
+                .await?
+                .ok_or(Error::NotFound)?;
+            let mut existing: PersistedPaidSyncReceipt = decode_ext(&existing_row.payload)?;
+            existing.validate()?;
+            if existing.request_digest != request_digest
+                || existing.state == PaidSyncCommandState::Finalized
+            {
+                return Err(Error::Conflict);
+            }
+            if completed_items.len() <= existing.completed_items.len() {
+                return Ok(());
+            }
+            existing.completed_items = completed_items.to_vec();
+            existing.validate()?;
+            let next_revision = existing_row
+                .revision
+                .checked_add(1)
+                .ok_or(Error::Capacity)?;
+            rows::Entity::update(rows::ActiveModel {
+                id: Set(id),
+                kind: Set(KIND_PAID_SYNC_RECEIPT.into()),
+                workspace: Set(String::new()),
+                provider: Set(String::new()),
+                remote_key: Set(command_id.to_owned()),
+                revision: Set(next_revision),
+                payload: Set(encode_ext(&existing)?),
+            })
+            .exec(&tx)
+            .await?;
             Ok(())
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    /// Atomically transition a `Reserved` command into an immutable `Finalized` receipt.
+    /// If already finalized with the same digest, returns `(existing_receipt, true)` without
+    /// modifying the stored row. Conflicting digests are rejected with `Error::Conflict`.
+    pub(crate) async fn finalize_paid_sync_receipt(
+        &self,
+        command_id: &str,
+        request_digest: &str,
+        receipt: &ApplyPaidSubscriptionSyncReceipt,
+    ) -> Result<(ApplyPaidSubscriptionSyncReceipt, bool)> {
+        uuid(command_id)?;
+        text(request_digest, 128)?;
+        let id = row_id(KIND_PAID_SYNC_RECEIPT, "", "", command_id);
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            let existing_row = rows::Entity::find_by_id(&id)
+                .one(&tx)
+                .await?
+                .ok_or(Error::NotFound)?;
+            let mut existing: PersistedPaidSyncReceipt = decode_ext(&existing_row.payload)?;
+            existing.validate()?;
+            if existing.request_digest != request_digest {
+                return Err(Error::Conflict);
+            }
+            if existing.state == PaidSyncCommandState::Finalized {
+                return Ok((existing.receipt.ok_or(Error::Schema)?, true));
+            }
+            existing.state = PaidSyncCommandState::Finalized;
+            existing.completed_items = receipt.items.clone();
+            existing.receipt = Some(receipt.clone());
+            existing.validate()?;
+            let next_revision = existing_row
+                .revision
+                .checked_add(1)
+                .ok_or(Error::Capacity)?;
+            rows::Entity::update(rows::ActiveModel {
+                id: Set(id),
+                kind: Set(KIND_PAID_SYNC_RECEIPT.into()),
+                workspace: Set(String::new()),
+                provider: Set(String::new()),
+                remote_key: Set(command_id.to_owned()),
+                revision: Set(next_revision),
+                payload: Set(encode_ext(&existing)?),
+            })
+            .exec(&tx)
+            .await?;
+            Ok((receipt.clone(), false))
         }
         .await;
         finish(tx, result).await
@@ -2782,16 +3127,6 @@ impl ManagementStore {
         command_id: &str,
     ) -> Result<Option<PersistedPaidSyncReceipt>> {
         uuid(command_id)?;
-        let Some(row) = rows::Entity::find()
-            .filter(rows::Column::Kind.eq(KIND_PAID_SYNC_RECEIPT))
-            .filter(rows::Column::RemoteKey.eq(command_id))
-            .one(&self.connection)
-            .await?
-        else {
-            return Ok(None);
-        };
-        let receipt: PersistedPaidSyncReceipt = decode_ext(&row.payload)?;
-        receipt.validate()?;
-        Ok(Some(receipt))
+        read_ext_in(&self.connection, KIND_PAID_SYNC_RECEIPT, "", "", command_id).await
     }
 }

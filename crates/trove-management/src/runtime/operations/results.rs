@@ -128,8 +128,9 @@ pub fn classify_result_outcome(result: &JobResult) -> JobResultOutcome {
 /// Compute whole-command batch coverage and mapping summary across all job results.
 ///
 /// Only non-quarantined, projected file targets with `Added` or `Updated` outcomes
-/// count toward `imported_file_count`. Distinct visible Work IDs are counted separately
-/// in `imported_work_count`, and missing bindings or unprojected files increment
+/// and a durable File ID count toward distinct `imported_file_count` (never raw target
+/// count). Distinct authorized visible Work IDs are counted separately in
+/// `imported_work_count`, and missing bindings or unprojected files increment
 /// `missing_mapping_count`.
 pub fn summarize_job_results(
     all_results: &[JobResult],
@@ -137,26 +138,50 @@ pub fn summarize_job_results(
     coverage: &str,
     work_ids_by_file: &BTreeMap<String, Vec<String>>,
 ) -> JobResultsSummary {
+    summarize_job_results_with_total(
+        all_results,
+        confirmed_skips,
+        all_results.len() as u64,
+        coverage,
+        work_ids_by_file,
+    )
+}
+
+/// Compute whole-command batch coverage and mapping summary across all job results
+/// with an authoritative whole-command materialized target count (`materialized_total`).
+pub fn summarize_job_results_with_total(
+    all_results: &[JobResult],
+    confirmed_skips: u64,
+    materialized_total: u64,
+    coverage: &str,
+    work_ids_by_file: &BTreeMap<String, Vec<String>>,
+) -> JobResultsSummary {
     const MAX_SUMMARY_IDS: usize = 512;
+    let total_targets = materialized_total
+        .max(all_results.len() as u64)
+        .saturating_add(confirmed_skips);
     let results_expired = matches!(coverage, "expired" | "evicted" | "unavailable");
     if results_expired {
         return JobResultsSummary {
             processed_count: confirmed_skips,
             skipped_count: confirmed_skips,
+            confirmed_skip_count: confirmed_skips,
+            total_targets,
             results_expired: true,
             ..Default::default()
         };
     }
 
     let mut processed_count = confirmed_skips;
-    let mut added_projected_files = 0u64;
-    let mut updated_projected_files = 0u64;
+    let mut added_file_ids = BTreeSet::new();
+    let mut updated_file_ids = BTreeSet::new();
     let mut unchanged_count = 0u64;
     let mut skipped_count = confirmed_skips;
     let mut failed_count = 0u64;
     let mut quarantined_count = 0u64;
     let mut directory_count = 0u64;
     let mut missing_mapping_count = 0u64;
+    let mut unmapped_file_ids = BTreeSet::new();
     let mut imported_file_ids = BTreeSet::new();
     let mut imported_work_ids = BTreeSet::new();
 
@@ -189,18 +214,20 @@ pub fn summarize_job_results(
                     missing_mapping_count += 1;
                     continue;
                 }
-                if outcome == JobResultOutcome::Added {
-                    added_projected_files += 1;
-                } else {
-                    updated_projected_files += 1;
-                }
                 let file_id = result
                     .file_id
                     .as_deref()
                     .or(result.item_id.as_deref());
                 match file_id {
                     Some(fid) => {
-                        imported_file_ids.insert(fid.to_owned());
+                        let fid_owned = fid.to_owned();
+                        imported_file_ids.insert(fid_owned.clone());
+                        if outcome == JobResultOutcome::Added {
+                            updated_file_ids.remove(&fid_owned);
+                            added_file_ids.insert(fid_owned.clone());
+                        } else if !added_file_ids.contains(&fid_owned) {
+                            updated_file_ids.insert(fid_owned.clone());
+                        }
                         match work_ids_by_file.get(fid) {
                             Some(works) if !works.is_empty() => {
                                 for work_id in works {
@@ -208,7 +235,9 @@ pub fn summarize_job_results(
                                 }
                             }
                             _ => {
-                                missing_mapping_count += 1;
+                                if unmapped_file_ids.insert(fid_owned) {
+                                    missing_mapping_count += 1;
+                                }
                             }
                         }
                     }
@@ -226,7 +255,9 @@ pub fn summarize_job_results(
         }
     }
 
-    let imported_file_count = added_projected_files.saturating_add(updated_projected_files);
+    let added_projected_files = added_file_ids.len() as u64;
+    let updated_projected_files = updated_file_ids.len() as u64;
+    let imported_file_count = imported_file_ids.len() as u64;
     let imported_work_count = imported_work_ids.len() as u64;
     JobResultsSummary {
         processed_count,
@@ -243,6 +274,8 @@ pub fn summarize_job_results(
         results_expired: false,
         imported_work_ids: imported_work_ids.into_iter().take(MAX_SUMMARY_IDS).collect(),
         imported_file_ids: imported_file_ids.into_iter().take(MAX_SUMMARY_IDS).collect(),
+        confirmed_skip_count: confirmed_skips,
+        total_targets,
         ..Default::default()
     }
 }
@@ -303,10 +336,17 @@ fn validate_result(value: &JobResult) -> Result<()> {
                 | "sealed"
                 | "unresolved"
         )
-        || [&value.item_id, &value.entry_id, &value.parent_item_id]
-            .into_iter()
-            .flatten()
-            .any(|id| store::uuid(id).is_err())
+        || [
+            &value.item_id,
+            &value.entry_id,
+            &value.parent_item_id,
+            &value.file_id,
+            &value.work_id,
+        ]
+        .into_iter()
+        .flatten()
+        .chain(value.work_ids.iter())
+        .any(|id| store::uuid(id).is_err())
     {
         return Err(Error::Schema);
     }
@@ -690,7 +730,12 @@ impl ManagementStore {
         let catalog = library.catalog();
         for file_id in file_ids {
             if let Ok(works) = catalog.works_for_file(&file_id).await {
-                let ids: Vec<String> = works.into_iter().map(|work| work.summary.id).collect();
+                let ids: Vec<String> = works
+                    .into_iter()
+                    .map(|work| work.summary.id)
+                    .collect::<BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
                 if !ids.is_empty() {
                     mapping.insert(file_id, ids);
                 }
@@ -720,18 +765,24 @@ impl ManagementStore {
                 if result.file_id.is_none() {
                     result.file_id.clone_from(&result.item_id);
                 }
-                if let Some(fid) = result.file_id.as_deref()
+                if !result.quarantined
+                    && let Some(fid) = result.file_id.as_deref()
                     && let Some(works) = work_ids_by_file.get(fid)
                 {
                     result.work_id = works.first().cloned();
+                    result.work_ids = works.clone();
+                } else {
+                    result.work_id = None;
+                    result.work_ids.clear();
                 }
             }
         }
 
         let summary_source = all_results.as_deref().unwrap_or(&page.results);
-        let summary = summarize_job_results(
+        let summary = summarize_job_results_with_total(
             summary_source,
             page.confirmed_skips,
+            page.total,
             &page.coverage,
             &work_ids_by_file,
         );

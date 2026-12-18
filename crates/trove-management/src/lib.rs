@@ -75,7 +75,9 @@ pub use recently_deleted::{
     WorkPromotionOutcome, WorkPromotionRequest,
 };
 #[cfg(unix)]
-pub use runtime::operations::results::{classify_result_outcome, summarize_job_results};
+pub use runtime::operations::results::{
+    classify_result_outcome, summarize_job_results, summarize_job_results_with_total,
+};
 #[cfg(unix)]
 pub use runtime::scheduler::publications::{
     LOCAL_OBSERVATION_SCHEMA_VERSION, LocalObservation, LocalPublicMetadataInput,

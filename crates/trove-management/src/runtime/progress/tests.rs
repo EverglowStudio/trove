@@ -313,3 +313,263 @@ fn resolve_before_a_slot_uses_its_own_elapsed_time_and_clears_on_requeue() {
     state.requeue_before_claim();
     assert!(state.consumer().latest().source_download.is_unset());
 }
+
+struct WatchProgressSource(watch::Receiver<ProgressSnapshot>);
+
+impl ProgressSource for WatchProgressSource {
+    fn latest(&self) -> ProgressSnapshot {
+        self.0.borrow().clone()
+    }
+
+    async fn next_message(&mut self) -> Option<ProgressSnapshot> {
+        self.0.changed().await.ok()?;
+        Some(self.0.borrow_and_update().clone())
+    }
+}
+
+/// P1-10 live driver test:
+/// - Known queued targets from durable ingest state appear in whole-job totals, exact_percent, and ETA.
+/// - Periodic 1 Hz sampling inside `ProgressState::observe_source` publishes decaying rates and
+///   transitions a silent running job to 0 throughput / `Stalled` independently of provider callbacks.
+#[tokio::test(start_paused = true)]
+async fn periodic_sampling_publishes_stalled_snapshot_and_seeds_queued_totals() {
+    const MIB: u64 = 1024 * 1024;
+    let job = weft_ingest::JobKey {
+        namespace: "trove".into(),
+        command_id: uuid::Uuid::now_v7().to_string(),
+    };
+    let make_snapshot = |sequence: u64, completed_mib: u64| {
+        let mut snap = ProgressSnapshot::unobserved(job.clone(), "node".into());
+        snap.attempt = Some(1);
+        snap.sequence = sequence;
+        snap.durable_state = Some(JobState::Running);
+        snap.outcome = ProgressOutcome::Running;
+        snap.target_key = Some("file-1".into());
+        // 4 known targets of 100 MiB each = 400 MiB total (1 active + 3 queued!).
+        snap.targets_known = 4;
+        snap.targets_done = 0;
+        snap.targets_final = true;
+        snap.bytes_done_total = completed_mib * MIB;
+        snap.bytes_total = Some(400 * MIB);
+        snap.total_kind = ProgressTotalKind::Exact;
+        snap.percent = Some(((completed_mib * 100) / 400) as u8);
+        snap.active_targets = vec![weft_ingest::ActiveTargetProgress {
+            target_key: "file-1".into(),
+            phase: ProgressPhase::Transfer,
+            stage_state: ProgressStageState::Running,
+            unit: ProgressUnit::Bytes,
+            total_kind: ProgressTotalKind::Exact,
+            completed: completed_mib * MIB,
+            total: Some(100 * MIB),
+            received_bytes: completed_mib * MIB,
+            received_total: Some(100 * MIB),
+            duration_ms: sequence * 1000,
+        }];
+        snap
+    };
+
+    let (tx, rx) = watch::channel(make_snapshot(1, 10));
+    let progress = ProgressState::new(&job, "node");
+    let mut consumer = progress.consumer();
+    let (finish_work, work_done) = tokio::sync::oneshot::channel::<()>();
+
+    let observer_progress = progress.clone();
+    let driver = tokio::spawn(async move {
+        observer_progress
+            .observe_source(WatchProgressSource(rx), async move {
+                let _ = work_done.await;
+            })
+            .await
+    });
+    tokio::task::yield_now().await;
+
+    // Initial live frame carries whole-job denominator = 400 MiB (1 active + 3 queued).
+    let mut first = consumer.message().await.unwrap();
+    while first.bytes_done_total < 10 * MIB {
+        first = consumer.message().await.unwrap();
+    }
+    assert_eq!(first.observation_status, ProgressObservationStatus::Live);
+    assert_eq!(first.targets_known, 4);
+    assert_eq!(first.bytes_total, Some(400 * MIB));
+    assert_eq!(first.waiting_reason, ProgressWaitingReason::Estimating);
+
+    // t = 1s: advance file-1 by +10 MiB (10 -> 20 MiB) => 10 MiB/s across 400 MiB whole job:
+    // exact_percent = 20 / 400 = 5.0%, ETA = (400 - 20) / 10 = 38s (NOT (100 - 20) / 10 = 8s!).
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tx.send(make_snapshot(2, 20)).unwrap();
+    tokio::task::yield_now().await;
+
+    let mut active_snap = consumer.message().await.unwrap();
+    while active_snap.bytes_done_total < 20 * MIB || active_snap.rate_per_sec.is_none() {
+        active_snap = consumer.message().await.unwrap();
+    }
+    assert_eq!(active_snap.observation_status, ProgressObservationStatus::Live);
+    assert_eq!(active_snap.bytes_total, Some(400 * MIB));
+    let exact_pct = active_snap.exact_percent.expect("exact_percent");
+    assert!(
+        (exact_pct - 5.0).abs() <= 1e-6,
+        "expected 5.0% across 400 MiB (queued+active), got {exact_pct}"
+    );
+    let rate = active_snap.rate_per_sec.expect("rate_per_sec");
+    assert!(
+        (rate - 10.0 * MIB as f64).abs() <= 1e-3,
+        "expected 10 MiB/s, got {rate}"
+    );
+    assert_eq!(
+        active_snap.eta_seconds,
+        Some(38),
+        "whole-job ETA must include queued targets ((400-20)/10 = 38s)"
+    );
+
+    // Now send ZERO further provider/ingest updates and advance virtual time 1s at a time.
+    // The live progress driver's periodic 1 Hz sampler MUST emit updated snapshots transitioning
+    // the silent running job to rate = 0.0, eta = None, waiting_reason = Stalled!
+    let mut stalled_snap = None;
+    for _ in 0..7 {
+        tokio::time::advance(Duration::from_secs(1)).await;
+        tokio::task::yield_now().await;
+        let snap = consumer.latest();
+        if snap.waiting_reason == ProgressWaitingReason::Stalled {
+            stalled_snap = Some(snap);
+            break;
+        }
+    }
+    let stalled = stalled_snap.expect("periodic 1 Hz sampling must transition silent job to Stalled");
+    assert_eq!(stalled.observation_status, ProgressObservationStatus::Live);
+    assert_eq!(stalled.waiting_reason, ProgressWaitingReason::Stalled);
+    assert_eq!(stalled.rate_per_sec, Some(0.0));
+    assert_eq!(stalled.eta_seconds, None);
+    // Verify watch subscriber was actively notified (not just lazy snapshot evaluation).
+    let notified = consumer.message().await.unwrap();
+    assert_eq!(notified.waiting_reason, ProgressWaitingReason::Stalled);
+    assert_eq!(notified.rate_per_sec, Some(0.0));
+    assert_eq!(notified.eta_seconds, None);
+
+    let _ = finish_work.send(());
+    driver.await.unwrap();
+}
+
+/// P1-13:
+/// `JobProgress.observation_status` unambiguously distinguishes:
+/// - `Live` (attached to active execution)
+/// - `Completed` (owned terminal completion with result before clean EOF)
+/// - `InactiveUnobserved` (no active execution: pending/paused/completed/cancelled/failed
+///   with `observation_stale = false`, or orphaned durable Running with `observation_stale = true`)
+/// so UI clients never mistake normal inactive completion for transport failure.
+#[tokio::test]
+async fn observation_status_distinguishes_live_completed_and_inactive_unobserved_states() {
+    let base = input(1, 1, "a");
+
+    // 1) Active live execution -> `Live`, then owned completion -> `Completed` + clean EOF.
+    let progress = ProgressState::new(&base.job, "node");
+    let (finish, done) = Owned::channel(weft_core::CancellationToken::new(), completion_lost);
+    let execution = Execution {
+        recovered_placement: None,
+        done,
+        cancel: CancellationToken::new(),
+        pause: CancellationToken::new(),
+        progress: progress.clone(),
+    };
+    let mut live_stream = execution.progress();
+    let live_frame = live_stream.message().await.unwrap();
+    assert_eq!(live_frame.state, TaskState::Running);
+    assert_eq!(
+        live_frame.observation_status,
+        ProgressObservationStatus::Live
+    );
+
+    finish.finish(Ok(Job {
+        state: "completed".into(),
+        ..Default::default()
+    }));
+    let completed_frame = live_stream.message().await.unwrap();
+    assert_eq!(completed_frame.state, TaskState::Succeeded);
+    assert_eq!(
+        completed_frame.observation_status,
+        ProgressObservationStatus::Completed
+    );
+    assert!(!completed_frame.observation_stale);
+    assert!(live_stream.message().await.is_none());
+
+    // 2) Inactive unobserved streams (no active Execution on this node).
+    let cases = [
+        (
+            None,
+            TaskPhase::Queued,
+            ProgressWaitingReason::Queued,
+            false,
+        ),
+        (
+            Some(DurableJobState::Pending),
+            TaskPhase::Queued,
+            ProgressWaitingReason::Queued,
+            false,
+        ),
+        (
+            Some(DurableJobState::Paused),
+            TaskPhase::Paused,
+            ProgressWaitingReason::Paused,
+            false,
+        ),
+        (
+            Some(DurableJobState::Completed),
+            TaskPhase::Done,
+            ProgressWaitingReason::None,
+            false,
+        ),
+        (
+            Some(DurableJobState::Cancelled),
+            TaskPhase::Cancelled,
+            ProgressWaitingReason::None,
+            false,
+        ),
+        (
+            Some(DurableJobState::Failed),
+            TaskPhase::Failed,
+            ProgressWaitingReason::None,
+            false,
+        ),
+        (
+            Some(DurableJobState::Running),
+            TaskPhase::Queued,
+            ProgressWaitingReason::Disconnected,
+            true,
+        ),
+    ];
+
+    for (durable_state, expected_phase, expected_waiting, expected_stale) in cases {
+        let inactive = ProgressState::new(&base.job, "node");
+        inactive.0.send_modify(|projection| {
+            projection.value.state = TaskState::Unobserved.into();
+            projection.value.durable_state = durable_state.map(Into::into);
+            projection.value.observation_status =
+                ProgressObservationStatus::InactiveUnobserved.into();
+        });
+        let mut stream = inactive.consumer();
+        let snap = stream.message().await.unwrap();
+        assert_eq!(snap.state, TaskState::Unobserved);
+        assert_eq!(
+            snap.observation_status,
+            ProgressObservationStatus::InactiveUnobserved,
+            "durable_state={durable_state:?}"
+        );
+        assert_eq!(snap.phase, expected_phase, "durable_state={durable_state:?}");
+        assert_eq!(
+            snap.waiting_reason, expected_waiting,
+            "durable_state={durable_state:?}"
+        );
+        assert_eq!(
+            snap.observation_stale, expected_stale,
+            "durable_state={durable_state:?}"
+        );
+        assert_eq!(snap.rate_per_sec, None);
+        if expected_phase == TaskPhase::Done {
+            assert_eq!(snap.percent, Some(100));
+            assert_eq!(snap.eta_seconds, Some(0));
+        } else {
+            assert_eq!(snap.eta_seconds, None);
+        }
+        // Single snapshot followed immediately by clean stream EOF.
+        assert!(stream.message().await.is_none());
+    }
+}

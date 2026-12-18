@@ -848,6 +848,17 @@ message SourceDownloadProgress {
   // Sum of per-slot stage means, independent of the current display target.
   optional double bytes_per_second = 6;
 }
+enum ProgressObservationStatus {
+  PROGRESS_OBSERVATION_STATUS_UNSPECIFIED = 0;
+  // Attached to an active live execution; additional frames will follow until completion.
+  PROGRESS_OBSERVATION_STATUS_LIVE = 1;
+  // Normal terminal observation of this execution's owned completion (`result` populated).
+  PROGRESS_OBSERVATION_STATUS_COMPLETED = 2;
+  // Normal inactive snapshot: no active execution exists on this node (e.g. pending,
+  // paused, completed, cancelled, or failed durably). Stream EOF is expected and MUST
+  // NOT be treated as a transport disconnect or trigger a Watch -> GetJob -> Watch loop.
+  PROGRESS_OBSERVATION_STATUS_INACTIVE_UNOBSERVED = 3;
+}
 message JobProgress {
   string namespace = 1;
   string command_id = 2;
@@ -888,6 +899,9 @@ message JobProgress {
   bool observation_stale = 39;
   repeated StageMetering stage_meters = 40;
   optional double exact_percent = 41;
+  // Explicit observation lifecycle status distinguishing live streams, normal owned
+  // completion, and normal inactive/unobserved snapshots from transport disconnects.
+  ProgressObservationStatus observation_status = 42;
   // Set only from this stream's original owned completion. Absent while running
   // or Unobserved; a terminal failure always carries the original error_id.
   oneof result {
@@ -969,6 +983,9 @@ message JobResult {
   optional string work_id = 17;
   bool quarantined = 18;
   JobResultOutcome outcome_kind = 19;
+  // All authorized visible Work IDs associated with this File in deterministic order.
+  // `work_id` carries the first entry when non-empty.
+  repeated string work_ids = 20;
 }
 message JobResultsSummary {
   uint64 processed_count = 1;
@@ -985,6 +1002,10 @@ message JobResultsSummary {
   bool results_expired = 12;
   repeated string imported_work_ids = 13;
   repeated string imported_file_ids = 14;
+  // Authoritative whole-command confirmed discovery skip count (included in skipped_count).
+  uint64 confirmed_skip_count = 15;
+  // Authoritative whole-command total target count (materialized targets + confirmed_skips).
+  uint64 total_targets = 16;
 }
 message JobResults {
   repeated JobResult results = 1;

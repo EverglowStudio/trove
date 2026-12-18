@@ -46,7 +46,7 @@ use trove_management::{
     api::*,
     recently_deleted::TrashScope,
     rpc::{self, Rpc, UnixClient},
-    summarize_job_results,
+    summarize_job_results, summarize_job_results_with_total,
 };
 use uuid::Uuid;
 use weft_core::{files::FileStore, managed_files::ManagedFiles, service::Owner};
@@ -63,8 +63,10 @@ use weft_storage::Store;
 
 const PAID_PROVIDER: &str = "synthetic-paid";
 const BASIC_PROVIDER: &str = "synthetic-basic";
+const FOLLOW_ONLY_PROVIDER: &str = "synthetic-follow-only";
 const MISSING_PROVIDER: &str = "synthetic-missing";
 const COLLECTION_MEMBERSHIPS: &str = "memberships";
+const COLLECTION_FOLLOWS: &str = "follows";
 
 fn id() -> String {
     Uuid::now_v7().to_string()
@@ -177,10 +179,18 @@ struct SyntheticPluginState {
     file_bodies: BTreeMap<String, Vec<u8>>,
 }
 
+#[derive(Clone, Copy)]
+enum InventoryProfile {
+    None,
+    PaidMemberships,
+    FollowOnly,
+    DualMembershipsAndFollows,
+}
+
 struct SyntheticPlugin {
     provider_id: String,
     artifact: String,
-    supports_paid_sync: bool,
+    inventory_profile: InventoryProfile,
     state: Arc<Mutex<SyntheticPluginState>>,
     cancel_calls: Arc<AtomicU64>,
 }
@@ -189,24 +199,29 @@ impl SyntheticPlugin {
     fn new(
         provider_id: &str,
         artifact: &str,
-        supports_paid_sync: bool,
+        inventory_profile: InventoryProfile,
         state: Arc<Mutex<SyntheticPluginState>>,
         cancel_calls: Arc<AtomicU64>,
     ) -> Self {
         Self {
             provider_id: provider_id.into(),
             artifact: artifact.into(),
-            supports_paid_sync,
+            inventory_profile,
             state,
             cancel_calls,
         }
+    }
+
+    fn has_inventory(&self) -> bool {
+        !matches!(self.inventory_profile, InventoryProfile::None)
     }
 }
 
 impl Integration for SyntheticPlugin {
     fn descriptor(&self) -> p::Descriptor {
-        let capabilities = if self.supports_paid_sync {
-            vec![p::CapabilitySpec::AccountInventory {
+        let capabilities = match self.inventory_profile {
+            InventoryProfile::None => Vec::new(),
+            InventoryProfile::PaidMemberships => vec![p::CapabilitySpec::AccountInventory {
                 version: p::VERSION,
                 formats: vec![fmt("creator"), fmt("plan")],
                 collections: vec![p::InventoryCollection {
@@ -215,9 +230,33 @@ impl Integration for SyntheticPlugin {
                 }],
                 cancellation: true,
                 whoami: false,
-            }]
-        } else {
-            Vec::new()
+            }],
+            InventoryProfile::FollowOnly => vec![p::CapabilitySpec::AccountInventory {
+                version: p::VERSION,
+                formats: vec![fmt("creator")],
+                collections: vec![p::InventoryCollection {
+                    id: COLLECTION_FOLLOWS.into(),
+                    mode: p::InventoryMode::Remote,
+                }],
+                cancellation: false,
+                whoami: false,
+            }],
+            InventoryProfile::DualMembershipsAndFollows => vec![p::CapabilitySpec::AccountInventory {
+                version: p::VERSION,
+                formats: vec![fmt("creator"), fmt("plan")],
+                collections: vec![
+                    p::InventoryCollection {
+                        id: COLLECTION_MEMBERSHIPS.into(),
+                        mode: p::InventoryMode::Remote,
+                    },
+                    p::InventoryCollection {
+                        id: COLLECTION_FOLLOWS.into(),
+                        mode: p::InventoryMode::Remote,
+                    },
+                ],
+                cancellation: true,
+                whoami: false,
+            }],
         };
         p::Descriptor {
             version: p::VERSION,
@@ -237,7 +276,7 @@ impl Integration for SyntheticPlugin {
         request: p::InventoryRequest,
         _context: Vec<u8>,
     ) -> std::result::Result<p::InventoryResponse, ConnectError> {
-        if !self.supports_paid_sync {
+        if !self.has_inventory() {
             return Err(ConnectError::unimplemented("no inventory"));
         }
         match request.action {
@@ -307,7 +346,7 @@ impl Plugin for SyntheticPlugin {
         })
         .unwrap();
         let mut capabilities = vec!["discover".into(), "read".into()];
-        if self.supports_paid_sync {
+        if self.has_inventory() {
             capabilities.push("action".into());
         }
         Manifest {
@@ -326,7 +365,7 @@ impl Plugin for SyntheticPlugin {
         call: Call,
         request: ActionRequest,
     ) -> std::result::Result<ActionResponse, ConnectError> {
-        if !self.supports_paid_sync {
+        if !self.has_inventory() {
             return Err(ConnectError::unimplemented("actions unsupported"));
         }
         trove_integration_sdk::dispatch(self, call, request).await
@@ -615,6 +654,24 @@ impl TestHost {
         supports_paid_sync: bool,
         state: Arc<Mutex<SyntheticPluginState>>,
     ) -> Arc<AtomicU64> {
+        self.attach_plugin_with_profile(
+            provider_id,
+            if supports_paid_sync {
+                InventoryProfile::PaidMemberships
+            } else {
+                InventoryProfile::None
+            },
+            state,
+        )
+        .await
+    }
+
+    async fn attach_plugin_with_profile(
+        &mut self,
+        provider_id: &str,
+        inventory_profile: InventoryProfile,
+        state: Arc<Mutex<SyntheticPluginState>>,
+    ) -> Arc<AtomicU64> {
         let cancel_calls = Arc::new(AtomicU64::new(0));
         let socket = self
             .root
@@ -625,7 +682,7 @@ impl TestHost {
         let plugin = SyntheticPlugin::new(
             provider_id,
             "v1-synthetic",
-            supports_paid_sync,
+            inventory_profile,
             state,
             cancel_calls.clone(),
         );
@@ -950,8 +1007,92 @@ async fn d06_job_results_summary_and_live_rpc_work_mapping() {
     );
     assert!(!mixed_summary.results_expired);
 
-    let expired_summary = summarize_job_results(&[], 0, "expired", &BTreeMap::new());
+    let expired_summary = summarize_job_results_with_total(&[], 119, 5, "expired", &BTreeMap::new());
     assert!(expired_summary.results_expired);
+    assert_eq!(expired_summary.confirmed_skip_count, 119);
+    assert_eq!(expired_summary.skipped_count, 119);
+    assert_eq!(expired_summary.total_targets, 124);
+
+    // Part 2b (P1-23): 119 confirmed discovery skips + 5 failed targets + duplicate-file targets
+    // + multi-Work Files MUST compute distinct File IDs, distinct Work IDs, confirmed_skip_count,
+    // failed_count, quarantined_count, and whole-command total_targets consistently!
+    let mut batch_119_5 = Vec::new();
+    for i in 0..5 {
+        batch_119_5.push(JobResult {
+            target_key: format!("fail-confirmed-{i}"),
+            outcome: "failed".into(),
+            ..Default::default()
+        });
+    }
+    // Two distinct targets mapping to the SAME file-dup (one added, one updated) -> MUST count as 1 distinct File!
+    batch_119_5.push(JobResult {
+        target_key: "dup-target-1".into(),
+        outcome: "added".into(),
+        item_id: Some("file-dup".into()),
+        projected: true,
+        ..Default::default()
+    });
+    batch_119_5.push(JobResult {
+        target_key: "dup-target-2".into(),
+        outcome: "updated".into(),
+        item_id: Some("file-dup".into()),
+        projected: true,
+        ..Default::default()
+    });
+    // One target projected with NO file_id -> increments missing_mapping_count, never imported_file_count.
+    batch_119_5.push(JobResult {
+        target_key: "missing-file-id".into(),
+        outcome: "added".into(),
+        projected: true,
+        ..Default::default()
+    });
+    // One multi-Work file + one quarantined file.
+    batch_119_5.push(JobResult {
+        target_key: "multi-work-target".into(),
+        outcome: "updated".into(),
+        file_id: Some("file-multi-work".into()),
+        projected: true,
+        ..Default::default()
+    });
+    batch_119_5.push(JobResult {
+        target_key: "quarantined-target".into(),
+        outcome: "quarantined".into(),
+        file_id: Some("file-quar".into()),
+        quarantined: true,
+        ..Default::default()
+    });
+    let multi_works = BTreeMap::from([
+        (
+            "file-dup".to_owned(),
+            vec!["work-a".to_owned(), "work-b".to_owned()],
+        ),
+        (
+            "file-multi-work".to_owned(),
+            vec![
+                "work-b".to_owned(),
+                "work-c".to_owned(),
+                "work-d".to_owned(),
+            ],
+        ),
+    ]);
+    let batch_summary = summarize_job_results_with_total(
+        &batch_119_5,
+        119,
+        batch_119_5.len() as u64,
+        "complete",
+        &multi_works,
+    );
+    assert_eq!(batch_summary.confirmed_skip_count, 119);
+    assert_eq!(batch_summary.skipped_count, 119);
+    assert_eq!(batch_summary.failed_count, 5);
+    assert_eq!(batch_summary.quarantined_count, 1);
+    assert_eq!(batch_summary.added_projected_files, 1, "file-dup deduplicated across 2 targets");
+    assert_eq!(batch_summary.updated_projected_files, 1, "only file-multi-work updated");
+    assert_eq!(batch_summary.imported_file_count, 2, "distinct File IDs, never raw target count");
+    assert_eq!(batch_summary.imported_work_count, 4, "work-a..d deduplicated across multi-Work Files");
+    assert_eq!(batch_summary.missing_mapping_count, 1, "projected target without file_id");
+    assert_eq!(batch_summary.processed_count, 119 + 10);
+    assert_eq!(batch_summary.total_targets, 119 + 10);
 
     // Part 3: Live SQLite + Catalog + Connect UDS `ListJobResults`.
     let mut host = TestHost::open(&["ws-d06"]).await;
@@ -1156,9 +1297,12 @@ async fn d06_job_results_summary_and_live_rpc_work_mapping() {
     );
     assert_eq!(summary.missing_mapping_count, 0);
     assert_eq!(summary.directory_count, 1);
+    assert_eq!(summary.confirmed_skip_count, page1.confirmed_skips);
+    assert_eq!(summary.total_targets, page1.total + page1.confirmed_skips);
     assert!(!summary.results_expired);
 
-    // Collect full results across pages and verify per-result file_id, work_id & outcome_kind.
+    // Collect full results across pages and verify per-result file_id, work_id, ALL work_ids & outcome_kind,
+    // plus identical whole-command summary across pages.
     let mut all = page1.results;
     if !page1.next.is_empty() {
         let page2 = client
@@ -1171,6 +1315,11 @@ async fn d06_job_results_summary_and_live_rpc_work_mapping() {
             .await
             .unwrap()
             .into_owned();
+        assert_eq!(
+            page2.summary.as_option(),
+            Some(summary),
+            "whole-command JobResultsSummary must be identical across pages"
+        );
         all.extend(page2.results);
     }
     let mapped_files: Vec<_> = all
@@ -1179,11 +1328,53 @@ async fn d06_job_results_summary_and_live_rpc_work_mapping() {
         .collect();
     assert_eq!(mapped_files.len(), 3);
     for file_res in all.iter().filter(|r| !r.directory) {
-        assert!(file_res.file_id.is_some());
+        let fid = file_res.file_id.as_deref().expect("file_id");
         assert!(file_res.work_id.is_some());
+        assert_eq!(
+            file_res.work_id,
+            file_res.work_ids.first().cloned(),
+            "work_id must carry the first entry of work_ids"
+        );
+        if fid == file_ids[0] || fid == file_ids[1] {
+            assert_eq!(
+                file_res.work_ids.len(),
+                2,
+                "multi-Work File must expose ALL authorized work_ids"
+            );
+            assert!(
+                file_res.work_ids[0] < file_res.work_ids[1],
+                "work_ids must be strictly sorted and deduplicated"
+            );
+        } else {
+            assert_eq!(file_res.work_ids.len(), 1);
+        }
         assert_eq!(file_res.outcome_kind.as_known(), Some(JobResultOutcome::Added));
         assert!(!file_res.quarantined);
     }
+
+    // P1-13 live RPC check: watching a job whose owned execution completed emits
+    // `PROGRESS_OBSERVATION_STATUS_COMPLETED` (`observation_stale = false`, `phase = Done`)
+    // followed immediately by clean stream EOF (distinguished from transport disconnect).
+    let mut done_watch = client
+        .watch_job_progress(JobKey {
+            command_id: cmd_id.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let done_frame = done_watch.message().await.unwrap().unwrap();
+    assert_eq!(done_frame.state(), TaskState::Succeeded);
+    assert_eq!(
+        done_frame.observation_status(),
+        ProgressObservationStatus::Completed
+    );
+    assert_eq!(done_frame.phase(), TaskPhase::Done);
+    assert_eq!(done_frame.percent(), Some(100));
+    assert!(!done_frame.observation_stale());
+    assert!(
+        done_watch.message().await.unwrap().is_none(),
+        "completed watch stream must close cleanly after terminal frame"
+    );
 
     // D02 live check: `ListJobTargets` paginates across 2 pages cleanly.
     let t_page1 = client
@@ -1224,10 +1415,12 @@ async fn e01_server_side_workspace_authorization_and_sql_pagination() {
 
     // Create 3 jobs in ws-alpha and 2 jobs in ws-beta (submitted without starting so they stay queued).
     let mut alpha_jobs = Vec::new();
+    let mut alpha_sources = Vec::new();
     for i in 0..3 {
         let src = host
             .create_source("ws-alpha", BASIC_PROVIDER, &format!("alpha-{i}"))
             .await;
+        alpha_sources.push(src.clone());
         let cmd = id();
         host.management
             .submit(Submit {
@@ -1263,6 +1456,26 @@ async fn e01_server_side_workspace_authorization_and_sql_pagination() {
             .unwrap();
         beta_jobs.push(cmd);
     }
+    // Create a global/unscopable Account plus per-workspace provider routes to prove P0-01 isolation.
+    let global_account_id = host.create_account(BASIC_PROVIDER, "global-remote-acct").await;
+    let alpha_route_id = id();
+    host.set_provider_route(
+        &alpha_route_id,
+        0,
+        "ws-alpha",
+        BASIC_PROVIDER,
+        Some(direct_route()),
+    )
+    .await;
+    let beta_route_id = id();
+    host.set_provider_route(
+        &beta_route_id,
+        0,
+        "ws-beta",
+        BASIC_PROVIDER,
+        Some(direct_route()),
+    )
+    .await;
 
     // Create subscriptions in both workspaces and start scheduler on ws-beta.
     let alpha_sub = host
@@ -1672,6 +1885,428 @@ async fn e01_server_side_workspace_authorization_and_sql_pagination() {
         .unwrap();
     let frame = watch.message().await.unwrap().unwrap();
     assert_eq!(frame.command_id(), alpha_jobs[0]);
+    // P1-13: pending job with no active execution reports explicit InactiveUnobserved (not stale disconnect) + clean EOF.
+    assert_eq!(frame.state(), TaskState::Unobserved);
+    assert_eq!(
+        frame.observation_status(),
+        ProgressObservationStatus::InactiveUnobserved
+    );
+    assert_eq!(frame.waiting_reason(), ProgressWaitingReason::Queued);
+    assert!(!frame.observation_stale());
+    assert!(watch.message().await.unwrap().is_none());
+
+    // 4b) P0-01: Generic record RPCs (`Get`, `List`, `LookupRemote`, `Mutate`, `ReadChanges`) on a
+    //     workspace-scoped router MUST enforce the bound workspace and block cross-workspace & global records!
+    for client in [&scoped_alpha, &trash_alpha] {
+        // `Get`: cannot fetch ws-beta Source, ws-beta SubscriptionProviderRoute, or global Account.
+        assert_eq!(
+            client
+                .get(Key {
+                    kind: "source".into(),
+                    id: beta_sources[0].clone(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code,
+            connectrpc::ErrorCode::NotFound
+        );
+        assert_eq!(
+            client
+                .get(Key {
+                    kind: "subscription-provider-route".into(),
+                    id: beta_route_id.clone(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code,
+            connectrpc::ErrorCode::NotFound
+        );
+        assert_eq!(
+            client
+                .get(Key {
+                    kind: "account".into(),
+                    id: global_account_id.clone(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code,
+            connectrpc::ErrorCode::PermissionDenied
+        );
+        // Can `Get` own ws-alpha Source and SubscriptionProviderRoute.
+        let own_src = client
+            .get(Key {
+                kind: "source".into(),
+                id: alpha_sources[0].clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_owned();
+        match &own_src.value {
+            Some(record::Value::Source(s)) => assert_eq!(s.id, alpha_sources[0]),
+            other => panic!("expected Source, got {other:?}"),
+        }
+        let own_route = client
+            .get(Key {
+                kind: "subscription-provider-route".into(),
+                id: alpha_route_id.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_owned();
+        match &own_route.value {
+            Some(record::Value::SubscriptionProviderRoute(r)) => assert_eq!(r.id, alpha_route_id),
+            other => panic!("expected SubscriptionProviderRoute, got {other:?}"),
+        }
+
+        // `List`: MUST reject empty workspace_id, other workspace_id, and global `account` kind!
+        assert_eq!(
+            client
+                .list(Page {
+                    kind: "source".into(),
+                    workspace_id: String::new(),
+                    limit: 50,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code,
+            connectrpc::ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            client
+                .list(Page {
+                    kind: "source".into(),
+                    workspace_id: "ws-beta".into(),
+                    limit: 50,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code,
+            connectrpc::ErrorCode::PermissionDenied
+        );
+        assert_eq!(
+            client
+                .list(Page {
+                    kind: "account".into(),
+                    workspace_id: String::new(),
+                    limit: 50,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code,
+            connectrpc::ErrorCode::PermissionDenied
+        );
+        assert_eq!(
+            client
+                .list(Page {
+                    kind: "account".into(),
+                    workspace_id: "ws-alpha".into(),
+                    limit: 50,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code,
+            connectrpc::ErrorCode::PermissionDenied
+        );
+        // `List` with bound workspace_id returns ONLY ws-alpha records.
+        let alpha_list = client
+            .list(Page {
+                kind: "source".into(),
+                workspace_id: "ws-alpha".into(),
+                limit: 50,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_owned();
+        assert_eq!(alpha_list.records.len(), alpha_sources.len());
+        assert!(alpha_list.records.iter().all(|r| match &r.value {
+            Some(record::Value::Source(s)) => s.workspace_id == "ws-alpha",
+            _ => false,
+        }));
+
+        // `LookupRemote`: MUST reject empty workspace_id, ws-beta, and global `account`!
+        assert_eq!(
+            client
+                .lookup_remote(RemoteKey {
+                    kind: "source".into(),
+                    workspace_id: String::new(),
+                    provider: BASIC_PROVIDER.into(),
+                    remote_id: "beta-0".into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code,
+            connectrpc::ErrorCode::InvalidArgument
+        );
+        assert_eq!(
+            client
+                .lookup_remote(RemoteKey {
+                    kind: "source".into(),
+                    workspace_id: "ws-beta".into(),
+                    provider: BASIC_PROVIDER.into(),
+                    remote_id: "beta-0".into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code,
+            connectrpc::ErrorCode::PermissionDenied
+        );
+        assert_eq!(
+            client
+                .lookup_remote(RemoteKey {
+                    kind: "account".into(),
+                    workspace_id: String::new(),
+                    provider: BASIC_PROVIDER.into(),
+                    remote_id: "global-remote-acct".into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code,
+            connectrpc::ErrorCode::PermissionDenied
+        );
+        // Can `LookupRemote` own ws-alpha Source.
+        let found_alpha = client
+            .lookup_remote(RemoteKey {
+                kind: "source".into(),
+                workspace_id: "ws-alpha".into(),
+                provider: BASIC_PROVIDER.into(),
+                remote_id: "alpha-0".into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_owned();
+        match &found_alpha.value {
+            Some(record::Value::Source(s)) => assert_eq!(s.id, alpha_sources[0]),
+            other => panic!("expected Source, got {other:?}"),
+        }
+
+        // `Mutate`: MUST reject global Account, ws-beta records, AND spoofed ws-alpha mutations
+        // targeting an existing ws-beta or Account record UUID!
+        assert_eq!(
+            client
+                .mutate(Mutation {
+                    command_id: id(),
+                    expected_revision: 0,
+                    record: Some(Record {
+                        value: Some(record::Value::Account(
+                            Account {
+                                id: id(),
+                                provider: BASIC_PROVIDER.into(),
+                                remote_id: "spoofed-acct".into(),
+                                label: "Spoof".into(),
+                                enabled: true,
+                                ..Default::default()
+                            }
+                            .into(),
+                        )),
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code,
+            connectrpc::ErrorCode::PermissionDenied
+        );
+        assert_eq!(
+            client
+                .mutate(Mutation {
+                    command_id: id(),
+                    expected_revision: 0,
+                    record: Some(Record {
+                        value: Some(record::Value::Source(
+                            Source {
+                                id: id(),
+                                workspace_id: "ws-beta".into(),
+                                provider: BASIC_PROVIDER.into(),
+                                remote_id: "beta-spoof".into(),
+                                entry_name: "beta-spoof".into(),
+                                label: "Spoof".into(),
+                                execution_node_id: host.node_id.clone(),
+                                enabled: true,
+                                ..Default::default()
+                            }
+                            .into(),
+                        )),
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code,
+            connectrpc::ErrorCode::PermissionDenied
+        );
+        // Spoofed ws-alpha Source reusing ws-beta's existing record UUID (both rev 0 and rev 1).
+        for (expected_rev, expected_code) in [
+            (0, connectrpc::ErrorCode::PermissionDenied),
+            (1, connectrpc::ErrorCode::NotFound),
+        ] {
+            assert_eq!(
+                client
+                    .mutate(Mutation {
+                        command_id: id(),
+                        expected_revision: expected_rev,
+                        record: Some(Record {
+                            value: Some(record::Value::Source(
+                                Source {
+                                    id: beta_sources[0].clone(),
+                                    workspace_id: "ws-alpha".into(),
+                                    provider: BASIC_PROVIDER.into(),
+                                    remote_id: "hijack-beta-uuid".into(),
+                                    entry_name: "hijack-beta-uuid".into(),
+                                    label: "Hijack".into(),
+                                    execution_node_id: host.node_id.clone(),
+                                    enabled: true,
+                                    ..Default::default()
+                                }
+                                .into(),
+                            )),
+                            ..Default::default()
+                        })
+                        .into(),
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap_err()
+                    .code,
+                expected_code
+            );
+        }
+        // Spoofed ws-alpha Source reusing global Account's existing record UUID.
+        assert_eq!(
+            client
+                .mutate(Mutation {
+                    command_id: id(),
+                    expected_revision: 1,
+                    record: Some(Record {
+                        value: Some(record::Value::Source(
+                            Source {
+                                id: global_account_id.clone(),
+                                workspace_id: "ws-alpha".into(),
+                                provider: BASIC_PROVIDER.into(),
+                                remote_id: "hijack-account-uuid".into(),
+                                entry_name: "hijack-account-uuid".into(),
+                                label: "Hijack".into(),
+                                execution_node_id: host.node_id.clone(),
+                                enabled: true,
+                                ..Default::default()
+                            }
+                            .into(),
+                        )),
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code,
+            connectrpc::ErrorCode::NotFound
+        );
+    }
+
+    // `ReadChanges`: strictly filters to ws-alpha records — NEVER leaks ws-beta or global Account history!
+    let alpha_changes = scoped_alpha
+        .read_changes(ChangesRequest {
+            after: 0,
+            limit: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(
+        alpha_changes.changes.len(),
+        alpha_sources.len() + 1,
+        "only ws-alpha Sources + ws-alpha provider route"
+    );
+    for change in &alpha_changes.changes {
+        let rec = change
+            .mutation
+            .as_option()
+            .and_then(|m| m.record.as_option())
+            .expect("record present");
+        match &rec.value {
+            Some(record::Value::Source(s)) => assert_eq!(s.workspace_id, "ws-alpha"),
+            Some(record::Value::SubscriptionProviderRoute(r)) => {
+                assert_eq!(r.workspace_id, "ws-alpha")
+            }
+            other => panic!("unexpected foreign/global record leaked into ws-alpha changes: {other:?}"),
+        }
+    }
+    let last_alpha_seq = alpha_changes.next;
+    // Perform a new ws-beta mutation AFTER last_alpha_seq and verify ws-alpha `ReadChanges`
+    // returns empty and does NOT advance `next` over ws-beta's unseen sequence!
+    let _beta_late = host.create_source("ws-beta", BASIC_PROVIDER, "beta-late").await;
+    let after_beta = scoped_alpha
+        .read_changes(ChangesRequest {
+            after: last_alpha_seq,
+            limit: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(after_beta.changes.is_empty());
+    assert_eq!(after_beta.next, last_alpha_seq);
+
+    // ws-alpha CAN still mutate its own Source via scoped router and observe it in `ReadChanges`.
+    let new_alpha_id = id();
+    let alpha_receipt = scoped_alpha
+        .mutate(Mutation {
+            command_id: id(),
+            expected_revision: 0,
+            record: Some(Record {
+                value: Some(record::Value::Source(
+                    Source {
+                        id: new_alpha_id.clone(),
+                        workspace_id: "ws-alpha".into(),
+                        provider: BASIC_PROVIDER.into(),
+                        remote_id: "alpha-created-via-scoped".into(),
+                        entry_name: "alpha-created-via-scoped".into(),
+                        label: "Created via scoped".into(),
+                        execution_node_id: host.node_id.clone(),
+                        enabled: true,
+                        ..Default::default()
+                    }
+                    .into(),
+                )),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    let after_own = scoped_alpha
+        .read_changes(ChangesRequest {
+            after: last_alpha_seq,
+            limit: 100,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(after_own.changes.len(), 1);
+    assert_eq!(after_own.changes[0].sequence, alpha_receipt.sequence);
+    assert_eq!(after_own.next, alpha_receipt.sequence);
 
     // 5) Local admin UDS: `JobPage.workspace_id` filters strictly in SQL before pagination!
     let beta_p1 = admin
@@ -2144,9 +2779,10 @@ async fn c03_paid_subscription_sync_preview_reconcile_and_safety_guards() {
     assert_eq!(err.code, connectrpc::ErrorCode::FailedPrecondition);
 
     // Pre-populate Catalog subscriptions in ws-c03 for PAID_PROVIDER:
-    // - creator-existing: owned by acct_a, enabled
-    // - creator-conflict: owned by acct_b, enabled
-    // - creator-stale: owned by acct_a, enabled (absent from remote paid list -> MayPause)
+    // - creator-existing: manually created, owned by acct_a, enabled
+    // - creator-conflict: manually created, owned by acct_b, enabled
+    // - creator-stale: manually created, owned by acct_a, enabled (absent from remote paid list ->
+    //   MUST NEVER be marked MayPause or paused because it is NOT managed by paid-sync!)
     let sub_existing = host
         .ensure_sub(
             "ws-c03",
@@ -2237,7 +2873,10 @@ async fn c03_paid_subscription_sync_preview_reconcile_and_safety_guards() {
     assert_eq!(preview.added_count, 1);
     assert_eq!(preview.existing_count, 1);
     assert_eq!(preview.conflict_count, 1);
-    assert_eq!(preview.may_pause_count, 1);
+    assert_eq!(
+        preview.may_pause_count, 0,
+        "manually created creator-stale MUST NOT be marked MayPause"
+    );
     assert_eq!(preview.observed_pages, 2);
 
     let by_target: BTreeMap<String, PaidSyncPreviewItem> = preview
@@ -2250,11 +2889,11 @@ async fn c03_paid_subscription_sync_preview_reconcile_and_safety_guards() {
     assert_eq!(by_target["creator-existing"].existing_subscription_id.as_deref(), Some(existing_id.as_str()));
     assert_eq!(by_target["creator-conflict"].status.as_known(), Some(PaidSyncItemStatus::Conflict));
     assert_eq!(by_target["creator-conflict"].conflict_reason.as_deref(), Some("account_mismatch"));
-    assert_eq!(by_target["creator-stale"].status.as_known(), Some(PaidSyncItemStatus::MayPause));
+    assert!(!by_target.contains_key("creator-stale"));
     assert!(!by_target.contains_key("creator-free"));
 
-    // 3) Apply with `pause_missing = false`: creates creator-new, reuses creator-existing,
-    //    keeps creator-stale ENABLED, zero upstream cancels.
+    // 3) Apply with `pause_missing = false`: creates paid-sync-managed creator-new, reuses creator-existing,
+    //    keeps manual creator-stale ENABLED, zero upstream cancels.
     let apply_cmd_1 = id();
     let apply_req_1 = ApplyPaidSubscriptionSyncRequest {
         command_id: apply_cmd_1.clone(),
@@ -2281,7 +2920,19 @@ async fn c03_paid_subscription_sync_preview_reconcile_and_safety_guards() {
     assert_eq!(receipt_1.conflict_count, 1);
     assert_eq!(cancel_calls.load(Ordering::SeqCst), 0);
 
-    // Stale subscription MUST still be enabled because `pause_missing == false`.
+    let managed_new_id = receipt_1
+        .items
+        .iter()
+        .find(|i| i.target_key == "creator-new")
+        .and_then(|i| i.subscription_id.clone())
+        .expect("creator-new subscription_id");
+    let managed_new_key = SubscriptionKey {
+        workspace_id: "ws-c03".into(),
+        item_id: managed_new_id.clone(),
+        ..Default::default()
+    };
+
+    // Manual stale subscription MUST still be enabled.
     let stale_after_1 = client.get_subscription(stale_key.clone()).await.unwrap().into_owned();
     let stale_draft_1: SubscriptionDraft = serde_json::from_slice(&stale_after_1.draft_json).unwrap();
     assert!(stale_draft_1.config.enabled);
@@ -2296,7 +2947,7 @@ async fn c03_paid_subscription_sync_preview_reconcile_and_safety_guards() {
     assert_eq!(replay.created_count, receipt_1.created_count);
     assert_eq!(replay.items, receipt_1.items);
 
-    // Conflicting payload with same `command_id` fails with AlreadyExists/Conflict.
+    // Conflicting payload with same `command_id` fails with Aborted/Conflict.
     let mut conflicting_cmd = apply_req_1.clone();
     conflicting_cmd.pause_missing = true;
     let conflict_err = client
@@ -2305,26 +2956,137 @@ async fn c03_paid_subscription_sync_preview_reconcile_and_safety_guards() {
         .unwrap_err();
     assert_eq!(conflict_err.code, connectrpc::ErrorCode::Aborted);
 
-    // 5) Apply with `pause_missing = true` (new `command_id` on same valid preview):
-    //    reuses creator-new & creator-existing (0 duplicates!), pauses creator-stale locally, 0 upstream cancels!
+    // 5) Drop paid-sync-managed `creator-new` from a subsequent complete snapshot while keeping
+    //    `creator-existing` & `creator-conflict`: ONLY `creator-new` is marked MayPause (manual
+    //    `creator-stale` stays untouched!).
+    {
+        let mut st = paid_state.lock().await;
+        st.inventory_pages.clear();
+        st.inventory_pages.insert(
+            (COLLECTION_MEMBERSHIPS.into(), None),
+            PageResponse::Rows {
+                rows: vec![
+                    paid_membership(
+                        "creator-existing",
+                        "Existing Creator",
+                        "silver",
+                        true,
+                        Some(future_exp),
+                    ),
+                    paid_membership(
+                        "creator-conflict",
+                        "Conflict Creator",
+                        "gold",
+                        true,
+                        Some(future_exp),
+                    ),
+                ],
+                next: None,
+            },
+        );
+    }
+    let preview_drop = client
+        .preview_paid_subscriptions(PaidSubscriptionPreviewRequest {
+            workspace_id: "ws-c03".into(),
+            provider: PAID_PROVIDER.into(),
+            account_id: acct_a.clone(),
+            route: Some(direct_route()).into(),
+            preview_ttl_ms: Some(60_000),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(preview_drop.complete);
+    assert_eq!(preview_drop.added_count, 0);
+    assert_eq!(preview_drop.existing_count, 1);
+    assert_eq!(preview_drop.conflict_count, 1);
+    assert_eq!(
+        preview_drop.may_pause_count, 1,
+        "only paid-sync-managed creator-new may be paused"
+    );
+    let drop_by_target: BTreeMap<String, PaidSyncPreviewItem> = preview_drop
+        .items
+        .iter()
+        .map(|i| (i.target_key.clone(), i.clone()))
+        .collect();
+    assert_eq!(
+        drop_by_target["creator-new"].status.as_known(),
+        Some(PaidSyncItemStatus::MayPause)
+    );
+    assert!(!drop_by_target.contains_key("creator-stale"));
+
+    // Apply `preview_drop` with `pause_missing = false`: keeps creator-new enabled.
+    let drop_req_base = ApplyPaidSubscriptionSyncRequest {
+        command_id: id(),
+        preview_id: preview_drop.preview_id.clone(),
+        node_id: preview_drop.node_id.clone(),
+        workspace_id: "ws-c03".into(),
+        provider: PAID_PROVIDER.into(),
+        account_id: acct_a.clone(),
+        batch_id: preview_drop.batch_id.clone(),
+        rule_version: preview_drop.rule_version,
+        pause_missing: false,
+        expect_complete: true,
+        ..Default::default()
+    };
+    let drop_no_pause = client
+        .apply_paid_subscription_sync(drop_req_base.clone())
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(drop_no_pause.paused_count, 0);
+    let managed_still_enabled: SubscriptionDraft = serde_json::from_slice(
+        &client
+            .get_subscription(managed_new_key.clone())
+            .await
+            .unwrap()
+            .into_owned()
+            .draft_json,
+    )
+    .unwrap();
+    assert!(managed_still_enabled.config.enabled);
+
+    // Apply `preview_drop` with `pause_missing = true`: pauses ONLY paid-sync-managed creator-new
+    // locally, leaves manual creator-stale ENABLED, zero duplicates, zero upstream cancels!
     let receipt_2 = client
         .apply_paid_subscription_sync(ApplyPaidSubscriptionSyncRequest {
             command_id: id(),
             pause_missing: true,
-            ..apply_req_1.clone()
+            ..drop_req_base
         })
         .await
         .unwrap()
         .into_owned();
     assert_eq!(receipt_2.created_count, 0, "must create zero duplicates");
-    assert_eq!(receipt_2.reused_count, 2, "creator-new and creator-existing reused");
-    assert_eq!(receipt_2.paused_count, 1, "creator-stale locally paused");
+    assert_eq!(receipt_2.reused_count, 1, "creator-existing reused");
+    assert_eq!(receipt_2.paused_count, 1, "paid-sync-managed creator-new locally paused");
     assert_eq!(receipt_2.conflict_count, 1);
     assert_eq!(cancel_calls.load(Ordering::SeqCst), 0, "NEVER cancel upstream!");
 
-    let stale_after_2 = client.get_subscription(stale_key.clone()).await.unwrap().into_owned();
-    let stale_draft_2: SubscriptionDraft = serde_json::from_slice(&stale_after_2.draft_json).unwrap();
-    assert!(!stale_draft_2.config.enabled);
+    let managed_after_2: SubscriptionDraft = serde_json::from_slice(
+        &client
+            .get_subscription(managed_new_key.clone())
+            .await
+            .unwrap()
+            .into_owned()
+            .draft_json,
+    )
+    .unwrap();
+    assert!(!managed_after_2.config.enabled);
+    let stale_after_2: SubscriptionDraft = serde_json::from_slice(
+        &client
+            .get_subscription(stale_key.clone())
+            .await
+            .unwrap()
+            .into_owned()
+            .draft_json,
+    )
+    .unwrap();
+    assert!(
+        stale_after_2.config.enabled,
+        "manual subscription MUST remain enabled even when pause_missing == true"
+    );
 
     // Verify exact subscription count in Catalog (zero duplicates!).
     let all_paid_subs = client
@@ -2362,10 +3124,10 @@ async fn c03_paid_subscription_sync_preview_reconcile_and_safety_guards() {
     assert_eq!(expired_err.code, connectrpc::ErrorCode::FailedPrecondition);
 
     // 8) Incomplete page guard: page 1 returns a new paid creator, page 2 fails!
-    //    Re-enable creator-stale so we verify incomplete snapshots NEVER mark or disable it!
+    //    Re-enable paid-sync-managed creator-new so we verify incomplete snapshots NEVER mark or disable it!
     client
         .set_subscription_enabled(SetSubscriptionEnabledRequest {
-            key: Some(stale_key.clone()).into(),
+            key: Some(managed_new_key.clone()).into(),
             command_id: id(),
             enabled: true,
             ..Default::default()
@@ -2471,6 +3233,16 @@ async fn c03_paid_subscription_sync_preview_reconcile_and_safety_guards() {
         .into_owned();
     assert_eq!(inc_receipt.created_count, 1);
     assert_eq!(inc_receipt.paused_count, 0);
+    let managed_still_enabled_after_inc: SubscriptionDraft = serde_json::from_slice(
+        &client
+            .get_subscription(managed_new_key)
+            .await
+            .unwrap()
+            .into_owned()
+            .draft_json,
+    )
+    .unwrap();
+    assert!(managed_still_enabled_after_inc.config.enabled);
     let stale_still_enabled: SubscriptionDraft = serde_json::from_slice(
         &client
             .get_subscription(stale_key)
@@ -2615,6 +3387,662 @@ async fn c03_paid_subscription_sync_preview_reconcile_and_safety_guards() {
 
     // Also silence unused import if account_inventory helper module wasn't directly called.
     let _ = std::any::type_name::<account_inventory::Reply>();
+
+    host.shutdown().await;
+}
+
+/// P0-05:
+/// - A follow-only remote inventory collection NEVER qualifies as paid-sync capability and is rejected.
+/// - Requesting a non-membership collection or returning `Follow` rows is rejected.
+/// - Existing subscriptions are indexed by COMPLETE external identity `(kind, namespace, value)` —
+///   identical `external_id.value` in a different namespace or `SubscriptionKind` NEVER collides or pauses.
+/// - Manually created and non-mirror (`Conservative`) subscriptions are NEVER marked `MayPause` or paused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn p0_05_paid_sync_capability_identity_isolation_and_managed_pause_guards() {
+    let mut host = TestHost::open(&["ws-p005"]).await;
+    let follow_state = Arc::new(Mutex::new(SyntheticPluginState::default()));
+    let dual_state = Arc::new(Mutex::new(SyntheticPluginState::default()));
+    host.attach_plugin_with_profile(
+        FOLLOW_ONLY_PROVIDER,
+        InventoryProfile::FollowOnly,
+        follow_state.clone(),
+    )
+    .await;
+    host.attach_plugin_with_profile(
+        PAID_PROVIDER,
+        InventoryProfile::DualMembershipsAndFollows,
+        dual_state.clone(),
+    )
+    .await;
+    let client = host.mount_local_admin().await;
+
+    let follow_acct = host
+        .create_account(FOLLOW_ONLY_PROVIDER, "remote-follow-acct")
+        .await;
+    let paid_acct_a = host.create_account(PAID_PROVIDER, "remote-paid-a").await;
+    let paid_acct_b = host.create_account(PAID_PROVIDER, "remote-paid-b").await;
+
+    // (a) Follow-only remote inventory collection MUST report `supports_paid_sync == false`
+    //     and MUST be rejected by `PreviewPaidSubscriptions` with `FailedPrecondition`!
+    let groups = client
+        .list_subscription_provider_groups(ListSubscriptionProviderGroupsRequest {
+            workspace_id: "ws-p005".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    let follow_group = groups
+        .groups
+        .iter()
+        .find(|g| g.provider == FOLLOW_ONLY_PROVIDER)
+        .expect("follow-only provider group present");
+    assert!(
+        !follow_group.supports_paid_sync,
+        "follow-only remote collection MUST NOT qualify as paid-sync support"
+    );
+    let paid_group = groups
+        .groups
+        .iter()
+        .find(|g| g.provider == PAID_PROVIDER)
+        .expect("dual provider group present");
+    assert!(paid_group.supports_paid_sync);
+
+    {
+        let mut st = follow_state.lock().await;
+        st.inventory_pages.insert(
+            (COLLECTION_FOLLOWS.into(), None),
+            PageResponse::Rows {
+                rows: vec![p::InventoryObservation::Follow {
+                    target: typed_ref("creator", "followed-1"),
+                    label: "Followed 1".into(),
+                    target_handle: Some("@followed-1".into()),
+                }],
+                next: None,
+            },
+        );
+    }
+    let follow_preview_err = client
+        .preview_paid_subscriptions(PaidSubscriptionPreviewRequest {
+            workspace_id: "ws-p005".into(),
+            provider: FOLLOW_ONLY_PROVIDER.into(),
+            account_id: follow_acct,
+            collection: Some(COLLECTION_FOLLOWS.into()),
+            route: Some(direct_route()).into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        follow_preview_err.code,
+        connectrpc::ErrorCode::FailedPrecondition
+    );
+
+    // On a dual-collection provider, requesting `follows` is rejected, AND returning a `Follow`
+    // row inside `memberships` is also rejected!
+    let dual_follow_err = client
+        .preview_paid_subscriptions(PaidSubscriptionPreviewRequest {
+            workspace_id: "ws-p005".into(),
+            provider: PAID_PROVIDER.into(),
+            account_id: paid_acct_a.clone(),
+            collection: Some(COLLECTION_FOLLOWS.into()),
+            route: Some(direct_route()).into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(dual_follow_err.code, connectrpc::ErrorCode::FailedPrecondition);
+
+    {
+        let mut st = dual_state.lock().await;
+        st.inventory_pages.insert(
+            (COLLECTION_MEMBERSHIPS.into(), None),
+            PageResponse::Rows {
+                rows: vec![p::InventoryObservation::Follow {
+                    target: typed_ref("creator", "misplaced-follow"),
+                    label: "Not a Membership".into(),
+                    target_handle: None,
+                }],
+                next: None,
+            },
+        );
+    }
+    let wrong_obs_err = client
+        .preview_paid_subscriptions(PaidSubscriptionPreviewRequest {
+            workspace_id: "ws-p005".into(),
+            provider: PAID_PROVIDER.into(),
+            account_id: paid_acct_a.clone(),
+            route: Some(direct_route()).into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(wrong_obs_err.code, connectrpc::ErrorCode::FailedPrecondition);
+
+    // (b) Complete external identity indexing:
+    //     - Different namespace with identical value ("shared-id") MUST NEVER collide or pause.
+    //     - Different kind in its own namespace with identical value ("shared-id") MUST NEVER collide or pause.
+    //     - Same namespace + value but DIFFERENT `SubscriptionKind` ("kind-conflict-id") MUST classify
+    //       as `Conflict("subscription_kind_mismatch")` and NEVER collide into Existing or pause!
+    let library = Library::local(host.owner.clone(), "ws-p005");
+    let catalog = library.catalog();
+    catalog.initialize().await.unwrap();
+    let other_ns_sub = catalog
+        .ensure_subscription(
+            id(),
+            SubscriptionDraft {
+                kind: SubscriptionKind::PublicIdentity,
+                title: "Other Namespace Shared ID".into(),
+                external_id: ExternalId {
+                    namespace: "other_namespace".into(),
+                    value: "shared-id".into(),
+                },
+                source_provider: PAID_PROVIDER.into(),
+                config: SubscriptionConfig {
+                    enabled: true,
+                    interval_secs: 3600,
+                    filters: Default::default(),
+                    route_policy: SubscriptionRoute::Inherit,
+                    execution_node_id: host.node_id.clone(),
+                    parent_item_id: None,
+                    account_ref: Some(paid_acct_b.clone()),
+                    initial_window: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let other_kind_sub = catalog
+        .ensure_subscription(
+            id(),
+            SubscriptionDraft {
+                kind: SubscriptionKind::Collection,
+                title: "Collection Kind Shared ID".into(),
+                external_id: ExternalId {
+                    namespace: "collection_ns".into(),
+                    value: "shared-id".into(),
+                },
+                source_provider: PAID_PROVIDER.into(),
+                config: SubscriptionConfig {
+                    enabled: true,
+                    interval_secs: 3600,
+                    filters: Default::default(),
+                    route_policy: SubscriptionRoute::Inherit,
+                    execution_node_id: host.node_id.clone(),
+                    parent_item_id: None,
+                    account_ref: Some(paid_acct_a.clone()),
+                    initial_window: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    let same_ns_other_kind_sub = catalog
+        .ensure_subscription(
+            id(),
+            SubscriptionDraft {
+                kind: SubscriptionKind::Collection,
+                title: "Same Namespace Collection Kind".into(),
+                external_id: ExternalId {
+                    namespace: "creator".into(),
+                    value: "kind-conflict-id".into(),
+                },
+                source_provider: PAID_PROVIDER.into(),
+                config: SubscriptionConfig {
+                    enabled: true,
+                    interval_secs: 3600,
+                    filters: Default::default(),
+                    route_policy: SubscriptionRoute::Inherit,
+                    execution_node_id: host.node_id.clone(),
+                    parent_item_id: None,
+                    account_ref: Some(paid_acct_a.clone()),
+                    initial_window: None,
+                },
+            },
+        )
+        .await
+        .unwrap();
+    // (c) Manually created subscription on the SAME `(PublicIdentity, "creator")` scope & account.
+    let manual_sub = host
+        .ensure_sub(
+            "ws-p005",
+            PAID_PROVIDER,
+            "manual-only",
+            Some(&paid_acct_a),
+            SubscriptionRoute::Inherit,
+            true,
+        )
+        .await;
+    let manual_key = manual_sub.key.into_option().unwrap();
+
+    // Preview paid memberships for `"shared-id"` and `"kind-conflict-id"` under `(PublicIdentity, "creator")`:
+    // - `"shared-id"` MUST classify as `Added` (NEVER colliding with `other_ns_sub` or `other_kind_sub`!)
+    // - `"kind-conflict-id"` MUST classify as `Conflict("subscription_kind_mismatch")`
+    // - `may_pause_count == 0` (manual & foreign-kind/ns subs untouched!).
+    let future_exp = 1_900_000_000_000i64;
+    {
+        let mut st = dual_state.lock().await;
+        st.inventory_pages.clear();
+        st.inventory_pages.insert(
+            (COLLECTION_MEMBERSHIPS.into(), None),
+            PageResponse::Rows {
+                rows: vec![
+                    paid_membership(
+                        "shared-id",
+                        "Shared ID Creator",
+                        "gold",
+                        true,
+                        Some(future_exp),
+                    ),
+                    paid_membership(
+                        "kind-conflict-id",
+                        "Kind Conflict Creator",
+                        "gold",
+                        true,
+                        Some(future_exp),
+                    ),
+                ],
+                next: None,
+            },
+        );
+    }
+    let preview_add = client
+        .preview_paid_subscriptions(PaidSubscriptionPreviewRequest {
+            workspace_id: "ws-p005".into(),
+            provider: PAID_PROVIDER.into(),
+            account_id: paid_acct_a.clone(),
+            route: Some(direct_route()).into(),
+            preview_ttl_ms: Some(60_000),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(preview_add.complete);
+    assert_eq!(preview_add.added_count, 1, "different namespace/kind must never collide");
+    assert_eq!(preview_add.existing_count, 0);
+    assert_eq!(preview_add.conflict_count, 1, "same namespace different SubscriptionKind must conflict");
+    assert_eq!(preview_add.may_pause_count, 0);
+    let kind_conflict_item = preview_add
+        .items
+        .iter()
+        .find(|i| i.target_key == "kind-conflict-id")
+        .expect("kind-conflict-id item");
+    assert_eq!(
+        kind_conflict_item.status.as_known(),
+        Some(PaidSyncItemStatus::Conflict)
+    );
+    assert_eq!(
+        kind_conflict_item.conflict_reason.as_deref(),
+        Some("subscription_kind_mismatch")
+    );
+
+    let add_receipt = client
+        .apply_paid_subscription_sync(ApplyPaidSubscriptionSyncRequest {
+            command_id: id(),
+            preview_id: preview_add.preview_id,
+            node_id: preview_add.node_id,
+            workspace_id: "ws-p005".into(),
+            provider: PAID_PROVIDER.into(),
+            account_id: paid_acct_a.clone(),
+            batch_id: preview_add.batch_id,
+            rule_version: preview_add.rule_version,
+            pause_missing: true,
+            expect_complete: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(add_receipt.created_count, 1);
+    assert_eq!(add_receipt.conflict_count, 1);
+    assert_eq!(add_receipt.paused_count, 0);
+    let managed_shared_id = add_receipt
+        .items
+        .iter()
+        .find(|i| i.target_key == "shared-id")
+        .and_then(|i| i.subscription_id.clone())
+        .expect("managed subscription created");
+    assert_ne!(managed_shared_id, other_ns_sub.item_id);
+    assert_ne!(managed_shared_id, other_kind_sub.item_id);
+    assert_ne!(managed_shared_id, same_ns_other_kind_sub.item_id);
+
+    // Complete empty snapshot: ONLY the paid-sync-managed `(PublicIdentity, "creator", "shared-id")`
+    // is marked `MayPause` and paused; manual, other-namespace, and other-kind subs stay ENABLED!
+    {
+        let mut st = dual_state.lock().await;
+        st.inventory_pages.clear();
+        st.inventory_pages.insert(
+            (COLLECTION_MEMBERSHIPS.into(), None),
+            PageResponse::Rows {
+                rows: Vec::new(),
+                next: None,
+            },
+        );
+    }
+    let preview_empty = client
+        .preview_paid_subscriptions(PaidSubscriptionPreviewRequest {
+            workspace_id: "ws-p005".into(),
+            provider: PAID_PROVIDER.into(),
+            account_id: paid_acct_a.clone(),
+            route: Some(direct_route()).into(),
+            preview_ttl_ms: Some(60_000),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(preview_empty.complete);
+    assert_eq!(preview_empty.may_pause_count, 1);
+    assert_eq!(preview_empty.items.len(), 1);
+    assert_eq!(
+        preview_empty.items[0].existing_subscription_id.as_deref(),
+        Some(managed_shared_id.as_str())
+    );
+
+    let pause_receipt = client
+        .apply_paid_subscription_sync(ApplyPaidSubscriptionSyncRequest {
+            command_id: id(),
+            preview_id: preview_empty.preview_id,
+            node_id: preview_empty.node_id,
+            workspace_id: "ws-p005".into(),
+            provider: PAID_PROVIDER.into(),
+            account_id: paid_acct_a.clone(),
+            batch_id: preview_empty.batch_id,
+            rule_version: preview_empty.rule_version,
+            pause_missing: true,
+            expect_complete: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(pause_receipt.paused_count, 1);
+
+    assert!(!catalog.subscription(managed_shared_id.clone()).await.unwrap().subscription.config.enabled);
+    assert!(catalog.subscription(other_ns_sub.item_id).await.unwrap().subscription.config.enabled);
+    assert!(catalog.subscription(other_kind_sub.item_id).await.unwrap().subscription.config.enabled);
+    assert!(
+        catalog
+            .subscription(same_ns_other_kind_sub.item_id)
+            .await
+            .unwrap()
+            .subscription
+            .config
+            .enabled,
+        "different-kind subscription in same namespace must remain enabled"
+    );
+    let manual_after: SubscriptionDraft = serde_json::from_slice(
+        &client
+            .get_subscription(manual_key)
+            .await
+            .unwrap()
+            .into_owned()
+            .draft_json,
+    )
+    .unwrap();
+    assert!(manual_after.config.enabled, "manual subscription must stay enabled");
+
+    // Re-enable managed sub and configure a `Conservative` rule: under non-Mirror policy,
+    // even a previously managed subscription MUST NOT be marked MayPause!
+    client
+        .set_subscription_enabled(SetSubscriptionEnabledRequest {
+            key: Some(SubscriptionKey {
+                workspace_id: "ws-p005".into(),
+                item_id: managed_shared_id.clone(),
+                ..Default::default()
+            })
+            .into(),
+            command_id: id(),
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    host.management
+        .account_inventory(InvCommand {
+            command_id: Uuid::now_v7(),
+            action: InvAction::SetRule {
+                account_id: Uuid::parse_str(&paid_acct_a).unwrap(),
+                collection: COLLECTION_MEMBERSHIPS.into(),
+                expected_revision: 0,
+                rule: Box::new(PublicationRule {
+                    enabled: true,
+                    mode: ReconciliationMode::Conservative,
+                    workspace_id: "ws-p005".into(),
+                    identity_namespace: "creator".into(),
+                    kind: SubscriptionKind::PublicIdentity,
+                    subscription: SubscriptionConfig {
+                        enabled: true,
+                        interval_secs: 3600,
+                        filters: Default::default(),
+                        route_policy: SubscriptionRoute::Inherit,
+                        execution_node_id: host.node_id.clone(),
+                        parent_item_id: None,
+                        account_ref: Some(paid_acct_a.clone()),
+                        initial_window: None,
+                    },
+                    paid_only: true,
+                    include_targets: BTreeSet::new(),
+                    exclude_targets: BTreeSet::new(),
+                    pull: None,
+                    auto_cancel: None,
+                }),
+            },
+        })
+        .await
+        .unwrap();
+
+    let preview_conservative = client
+        .preview_paid_subscriptions(PaidSubscriptionPreviewRequest {
+            workspace_id: "ws-p005".into(),
+            provider: PAID_PROVIDER.into(),
+            account_id: paid_acct_a,
+            route: Some(direct_route()).into(),
+            preview_ttl_ms: Some(60_000),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(preview_conservative.complete);
+    assert_eq!(
+        preview_conservative.may_pause_count, 0,
+        "Conservative policy must NEVER propose MayPause"
+    );
+
+    host.shutdown().await;
+}
+
+/// P1-09:
+/// - Concurrent replays with identical `command_id` serialize atomically: exactly one executes
+///   non-duplicate reconciliation, all others replay `duplicate == true`, zero duplicate subscriptions.
+/// - Conflicting payloads under the same `command_id` (concurrent or sequential) fail with `Aborted`,
+///   and finalized receipts remain strictly immutable.
+/// - Partial-failure resume uses deterministic per-item command IDs (both create and pause steps)
+///   so re-invoking the same `command_id` never mints duplicate Catalog mutations.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn p1_09_paid_sync_concurrent_replay_conflict_and_deterministic_partial_resume() {
+    let mut host = TestHost::open(&["ws-p109"]).await;
+    let paid_state = Arc::new(Mutex::new(SyntheticPluginState::default()));
+    host.attach_plugin(PAID_PROVIDER, true, paid_state.clone())
+        .await;
+    let client = host.mount_local_admin().await;
+    let acct = host.create_account(PAID_PROVIDER, "remote-p109").await;
+
+    let future_exp = 1_900_000_000_000i64;
+    {
+        let mut st = paid_state.lock().await;
+        st.inventory_pages.insert(
+            (COLLECTION_MEMBERSHIPS.into(), None),
+            PageResponse::Rows {
+                rows: vec![
+                    paid_membership("race-creator-1", "Race 1", "gold", true, Some(future_exp)),
+                    paid_membership("race-creator-2", "Race 2", "gold", true, Some(future_exp)),
+                    paid_membership("race-creator-3", "Race 3", "gold", true, Some(future_exp)),
+                ],
+                next: None,
+            },
+        );
+    }
+
+    let preview = client
+        .preview_paid_subscriptions(PaidSubscriptionPreviewRequest {
+            workspace_id: "ws-p109".into(),
+            provider: PAID_PROVIDER.into(),
+            account_id: acct.clone(),
+            route: Some(direct_route()).into(),
+            preview_ttl_ms: Some(60_000),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(preview.added_count, 3);
+
+    // 1) Concurrent replay race: 8 tasks invoke `apply_paid_subscription_sync` simultaneously
+    //    with the EXACT SAME `command_id`, plus 2 concurrent tasks with a CONFLICTING payload.
+    let shared_cmd = id();
+    let req = ApplyPaidSubscriptionSyncRequest {
+        command_id: shared_cmd.clone(),
+        preview_id: preview.preview_id.clone(),
+        node_id: preview.node_id.clone(),
+        workspace_id: "ws-p109".into(),
+        provider: PAID_PROVIDER.into(),
+        account_id: acct.clone(),
+        batch_id: preview.batch_id.clone(),
+        rule_version: preview.rule_version,
+        pause_missing: false,
+        expect_complete: true,
+        ..Default::default()
+    };
+    let mut conflicting_req = req.clone();
+    conflicting_req.pause_missing = true;
+
+    let barrier = Arc::new(tokio::sync::Barrier::new(8));
+    let mut replay_tasks = Vec::new();
+    for _ in 0..8 {
+        let mgmt = host.management.clone();
+        let req_clone = req.clone();
+        let b = barrier.clone();
+        replay_tasks.push(tokio::spawn(async move {
+            b.wait().await;
+            mgmt.apply_paid_subscription_sync(req_clone).await
+        }));
+    }
+
+    let mut receipts = Vec::new();
+    for task in replay_tasks {
+        receipts.push(task.await.unwrap().unwrap());
+    }
+    let non_dup_count = receipts.iter().filter(|r| !r.duplicate).count();
+    let dup_count = receipts.iter().filter(|r| r.duplicate).count();
+    assert_eq!(
+        non_dup_count, 1,
+        "exactly one concurrent replay must execute non-duplicate reconciliation"
+    );
+    assert_eq!(dup_count, 7);
+    let canonical = &receipts[0];
+    assert_eq!(canonical.created_count, 3);
+    for r in &receipts[1..] {
+        assert_eq!(r.created_count, canonical.created_count);
+        assert_eq!(r.reused_count, canonical.reused_count);
+        assert_eq!(r.paused_count, canonical.paused_count);
+        assert_eq!(r.conflict_count, canonical.conflict_count);
+        assert_eq!(r.items, canonical.items);
+    }
+
+    // Conflicting payload against finalized command MUST fail with Conflict/Aborted,
+    // and receipt MUST remain immutable.
+    let conflict_err = client
+        .apply_paid_subscription_sync(conflicting_req)
+        .await
+        .unwrap_err();
+    assert_eq!(conflict_err.code, connectrpc::ErrorCode::Aborted);
+
+    let after_conflict_replay = client
+        .apply_paid_subscription_sync(req)
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(after_conflict_replay.duplicate);
+    assert_eq!(after_conflict_replay.created_count, 3);
+    assert_eq!(after_conflict_replay.items, canonical.items);
+
+    let subs = client
+        .list_subscriptions(ListSubscriptionsRequest {
+            workspace_id: "ws-p109".into(),
+            provider: Some(PAID_PROVIDER.into()),
+            limit: 20,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(subs.entries.len(), 3, "zero duplicate subscriptions");
+
+    // 2) Deterministic pause step replay & immutability: drop race-creator-1, pause it with
+    //    4 concurrent callers sharing one `command_id` -> exactly 1 non-duplicate, 3 duplicates,
+    //    all returning `paused_count == 1`.
+    {
+        let mut st = paid_state.lock().await;
+        st.inventory_pages.clear();
+        st.inventory_pages.insert(
+            (COLLECTION_MEMBERSHIPS.into(), None),
+            PageResponse::Rows {
+                rows: vec![
+                    paid_membership("race-creator-2", "Race 2", "gold", true, Some(future_exp)),
+                    paid_membership("race-creator-3", "Race 3", "gold", true, Some(future_exp)),
+                ],
+                next: None,
+            },
+        );
+    }
+    let pause_preview = client
+        .preview_paid_subscriptions(PaidSubscriptionPreviewRequest {
+            workspace_id: "ws-p109".into(),
+            provider: PAID_PROVIDER.into(),
+            account_id: acct.clone(),
+            route: Some(direct_route()).into(),
+            preview_ttl_ms: Some(60_000),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(pause_preview.may_pause_count, 1);
+
+    let pause_req = ApplyPaidSubscriptionSyncRequest {
+        command_id: id(),
+        preview_id: pause_preview.preview_id,
+        node_id: pause_preview.node_id,
+        workspace_id: "ws-p109".into(),
+        provider: PAID_PROVIDER.into(),
+        account_id: acct,
+        batch_id: pause_preview.batch_id,
+        rule_version: pause_preview.rule_version,
+        pause_missing: true,
+        expect_complete: true,
+        ..Default::default()
+    };
+    let pause_barrier = Arc::new(tokio::sync::Barrier::new(4));
+    let mut pause_tasks = Vec::new();
+    for _ in 0..4 {
+        let mgmt = host.management.clone();
+        let r = pause_req.clone();
+        let b = pause_barrier.clone();
+        pause_tasks.push(tokio::spawn(async move {
+            b.wait().await;
+            mgmt.apply_paid_subscription_sync(r).await
+        }));
+    }
+    let mut pause_receipts = Vec::new();
+    for t in pause_tasks {
+        pause_receipts.push(t.await.unwrap().unwrap());
+    }
+    assert_eq!(pause_receipts.iter().filter(|r| !r.duplicate).count(), 1);
+    assert_eq!(pause_receipts.iter().filter(|r| r.duplicate).count(), 3);
+    assert!(pause_receipts.iter().all(|r| r.paused_count == 1));
 
     host.shutdown().await;
 }

@@ -231,15 +231,7 @@ async fn probe_plugin_paid_sync(handle: PluginHandle) -> bool {
     else {
         return false;
     };
-    matches!(
-        client
-            .descriptor()
-            .capability(trove_integration_protocol::Capability::AccountInventory),
-        Ok(trove_integration_protocol::CapabilitySpec::AccountInventory { collections, .. })
-            if collections
-                .iter()
-                .any(|c| c.mode == trove_integration_protocol::InventoryMode::Remote)
-    )
+    super::paid_sync::supports_paid_membership_inventory(client.descriptor())
 }
 
 impl Management {

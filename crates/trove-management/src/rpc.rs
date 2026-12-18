@@ -97,10 +97,15 @@ impl Rpc {
 
     fn require_workspace(&self, workspace: &str) -> std::result::Result<(), ConnectError> {
         if let Some(bound) = self.bound_workspace() {
+            if bound.is_empty() {
+                return Err(ConnectError::permission_denied(
+                    "workspace scope required",
+                ));
+            }
             if workspace.is_empty() {
                 return Err(ConnectError::invalid_argument("workspace_id required"));
             }
-            if bound.is_empty() || workspace != bound {
+            if workspace != bound {
                 return Err(ConnectError::permission_denied(
                     "workspace scope mismatch",
                 ));
@@ -841,30 +846,91 @@ impl ManagementService for Rpc {
         ExternalReceipt,
         |r: ExternalPublish| r.try_into()
     );
-    unary!(
-        lookup_remote,
-        RemoteKey,
-        Record,
-        |m: Arc<Management>, r| async move { m.store.lookup_remote(r).await }
-    );
-    unary!(
-        mutate,
-        Mutation,
-        Receipt,
-        |m: Arc<Management>, r| async move { m.store.mutate(r).await }
-    );
-    unary!(get, Key, Record, |m: Arc<Management>, r| async move {
-        m.store.get(r).await
-    });
-    unary!(list, Page, Records, |m: Arc<Management>, r| async move {
-        m.store.list(r).await
-    });
-    unary!(
-        read_changes,
-        ChangesRequest,
-        Changes,
-        |m: Arc<Management>, r| async move { m.store.changes(r).await }
-    );
+    async fn lookup_remote<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, RemoteKey>,
+    ) -> ServiceResult<impl Encodable<Record> + Send + use<'a>> {
+        (self.authorize)(&context)?;
+        let request = request.to_owned_message();
+        let bound = self.bound_workspace().map(str::to_owned);
+        let management = self.management.clone();
+        self.finish("lookup_remote", async move {
+            management
+                .store
+                .lookup_remote_in_workspace(request, bound.as_deref())
+                .await
+        })
+        .await
+    }
+    async fn mutate<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, Mutation>,
+    ) -> ServiceResult<impl Encodable<Receipt> + Send + use<'a>> {
+        (self.authorize)(&context)?;
+        let request = request.to_owned_message();
+        let bound = self.bound_workspace().map(str::to_owned);
+        let management = self.management.clone();
+        self.finish("mutate", async move {
+            management
+                .store
+                .mutate_in_workspace(request, bound.as_deref())
+                .await
+        })
+        .await
+    }
+    async fn get<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, Key>,
+    ) -> ServiceResult<impl Encodable<Record> + Send + use<'a>> {
+        (self.authorize)(&context)?;
+        let request = request.to_owned_message();
+        let bound = self.bound_workspace().map(str::to_owned);
+        let management = self.management.clone();
+        self.finish("get", async move {
+            management
+                .store
+                .get_in_workspace(request, bound.as_deref())
+                .await
+        })
+        .await
+    }
+    async fn list<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, Page>,
+    ) -> ServiceResult<impl Encodable<Records> + Send + use<'a>> {
+        (self.authorize)(&context)?;
+        let request = request.to_owned_message();
+        let bound = self.bound_workspace().map(str::to_owned);
+        let management = self.management.clone();
+        self.finish("list", async move {
+            management
+                .store
+                .list_in_workspace(request, bound.as_deref())
+                .await
+        })
+        .await
+    }
+    async fn read_changes<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, ChangesRequest>,
+    ) -> ServiceResult<impl Encodable<Changes> + Send + use<'a>> {
+        (self.authorize)(&context)?;
+        let request = request.to_owned_message();
+        let bound = self.bound_workspace().map(str::to_owned);
+        let management = self.management.clone();
+        self.finish("read_changes", async move {
+            management
+                .store
+                .changes_in_workspace(request, bound.as_deref())
+                .await
+        })
+        .await
+    }
     unary!(
         put_credential,
         CredentialWrite,
@@ -1163,12 +1229,20 @@ impl ManagementService for Rpc {
         self.finish("list_mappings", self.management.mappings(request))
             .await
     }
-    unary!(
-        resolve_local_source,
-        ResolveLocal,
-        Receipt,
-        |m: Arc<Management>, r| async move { m.resolve_local_source(r).await }
-    );
+    async fn resolve_local_source<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, ResolveLocal>,
+    ) -> ServiceResult<impl Encodable<Receipt> + Send + use<'a>> {
+        (self.authorize)(&context)?;
+        let request = request.to_owned_message();
+        self.require_workspace(&request.workspace_id)?;
+        self.finish(
+            "resolve_local_source",
+            self.management.resolve_local_source(request),
+        )
+        .await
+    }
     unary!(
         register_plugin,
         PluginRegistration,

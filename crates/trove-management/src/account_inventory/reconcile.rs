@@ -302,17 +302,6 @@ impl ManagementStore {
         super::publication::read_rule(&self.connection, account_id, collection).await
     }
 
-    pub(crate) async fn read_inventory_rule_revision(
-        &self,
-        account_id: Uuid,
-        collection: &str,
-    ) -> Result<u64> {
-        Ok(self
-            .read_inventory_rule_opt(account_id, collection)
-            .await?
-            .map_or(0, |rule| rule.revision))
-    }
-
     pub(crate) async fn inventory_batch(&self, id: Uuid) -> Result<BatchReceipt> {
         self.inventory_batch_binding(id, None)
             .await?

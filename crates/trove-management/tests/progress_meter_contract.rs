@@ -6,7 +6,8 @@ use std::sync::Arc;
 use trove_management::{
     api::{ProgressWaitingReason, TaskPhase, TaskStageState, TaskState, TaskTotalKind, TaskUnit},
     progress_meter::{
-        ExecutionPath, ObservationMeta, ProgressMeter, TargetObservation, TestMonotonicClock,
+        DurableJobTotals, ExecutionPath, ObservationMeta, ProgressMeter, TargetObservation,
+        TestMonotonicClock,
     },
 };
 
@@ -833,4 +834,360 @@ fn d05_high_water_retry_accounting_monotonic_rejection_and_restart_convergence()
 
     meter.mark_terminal(TaskState::Succeeded);
     assert_eq!(meter.snapshot().percent, Some(100));
+}
+
+/// P1-10:
+/// Durable whole-job totals (covering queued + active + terminal targets) seed into
+/// `ProgressMeter` so whole-job denominator, percent, and ETA never ignore queued targets
+/// and never double-count concurrent download + writer bytes.
+#[test]
+fn p1_10_durable_queued_totals_appear_in_whole_job_totals_percent_and_eta() {
+    let clock = Arc::new(TestMonotonicClock::new());
+    let mut meter = ProgressMeter::new(clock.clone(), ExecutionPath::NasDownload);
+
+    // 4 known targets of 100 MiB each = 400 MiB total:
+    // - 1 target already terminal (100 MiB in bytes_done_total)
+    // - 1 target about to become active
+    // - 2 targets still queued (not present in active_targets)
+    meter.sync_durable_totals(DurableJobTotals {
+        bytes_done_total: 100 * MIB,
+        bytes_total: Some(400 * MIB),
+        total_kind: TaskTotalKind::Exact,
+        targets_known: 4,
+        targets_done: 1,
+        targets_final: true,
+    });
+
+    // Before any active target slot starts, whole-job snapshot already reflects durable queued totals.
+    let pre_active = meter.snapshot();
+    assert_eq!(pre_active.targets_known, 4);
+    assert_eq!(pre_active.targets_done, 1);
+    assert_eq!(pre_active.completed, 100 * MIB);
+    assert_eq!(pre_active.total, Some(400 * MIB));
+    assert_eq!(pre_active.total_kind, TaskTotalKind::Exact);
+    assert_approx(pre_active.exact_percent, 25.0, 1e-6, "pre-active exact_percent");
+    assert_eq!(pre_active.waiting_reason, ProgressWaitingReason::Queued);
+
+    // t = 0s: Only the 1 active slot (`target-active`) is present in active_targets.
+    // SourceDownload starts at 20/100 MiB, writer Transfer starts at 10/100 MiB
+    // (so durable bytes_done_total = 100 terminal + 10 writer = 110 MiB).
+    meter.sync_durable_totals(DurableJobTotals {
+        bytes_done_total: 110 * MIB,
+        bytes_total: Some(400 * MIB),
+        total_kind: TaskTotalKind::Exact,
+        targets_known: 4,
+        targets_done: 1,
+        targets_final: true,
+    });
+    assert!(meter.observe_frame(
+        meta(1),
+        vec![
+            TargetObservation::running(
+                "target-active",
+                TaskPhase::SourceDownload,
+                TaskUnit::Bytes,
+                20 * MIB,
+                Some(100 * MIB),
+                TaskTotalKind::Exact,
+                meta(1),
+            ),
+            TargetObservation::running(
+                "target-active",
+                TaskPhase::Transfer,
+                TaskUnit::Bytes,
+                10 * MIB,
+                Some(100 * MIB),
+                TaskTotalKind::Exact,
+                meta(1),
+            ),
+        ],
+    ));
+
+    // t = 1s..=5s: target-active downloads at +4 MiB/s (20 -> 40 MiB) and writes at +4 MiB/s (10 -> 30 MiB).
+    for sec in 1..=5u64 {
+        clock.advance_secs(1);
+        let seq = sec + 1;
+        meter.sync_durable_totals(DurableJobTotals {
+            bytes_done_total: (110 + 4 * sec) * MIB,
+            bytes_total: Some(400 * MIB),
+            total_kind: TaskTotalKind::Exact,
+            targets_known: 4,
+            targets_done: 1,
+            targets_final: true,
+        });
+        assert!(meter.observe_frame(
+            meta(seq),
+            vec![
+                TargetObservation::running(
+                    "target-active",
+                    TaskPhase::SourceDownload,
+                    TaskUnit::Bytes,
+                    (20 + 4 * sec) * MIB,
+                    Some(100 * MIB),
+                    TaskTotalKind::Exact,
+                    meta(seq),
+                ),
+                TargetObservation::running(
+                    "target-active",
+                    TaskPhase::Transfer,
+                    TaskUnit::Bytes,
+                    (10 + 4 * sec) * MIB,
+                    Some(100 * MIB),
+                    TaskTotalKind::Exact,
+                    meta(seq),
+                ),
+            ],
+        ));
+    }
+
+    let snap = meter.snapshot();
+    // Whole-job SourceDownload: 100 (terminal) + 40 (active) = 140 / 400 MiB (35%), rate 4 MiB/s, ETA (400-140)/4 = 65s.
+    // Whole-job Transfer:       100 (terminal) + 30 (active) = 130 / 400 MiB (32.5%), rate 4 MiB/s, ETA (400-130)/4 = 68s (ceil(270/4) = 68s).
+    let dl = snap
+        .stage_meters
+        .iter()
+        .find(|s| s.phase == TaskPhase::SourceDownload && s.unit == TaskUnit::Bytes)
+        .expect("download stage");
+    let wr = snap
+        .stage_meters
+        .iter()
+        .find(|s| s.phase == TaskPhase::Transfer && s.unit == TaskUnit::Bytes)
+        .expect("transfer stage");
+    assert_eq!(dl.completed, 140 * MIB, "no double-counting terminal + active download");
+    assert_eq!(dl.total, Some(400 * MIB), "queued targets included in download denominator");
+    assert_eq!(dl.total_kind, TaskTotalKind::Exact);
+    assert_approx(dl.percent, 35.0, 1e-6, "whole-job download percent");
+    assert_approx(dl.rate_per_sec, 4.0 * MIB as f64, 1e-3, "download rate");
+    assert_eq!(dl.eta_seconds, Some(65), "whole-job ETA includes queued targets (not 15s)");
+
+    assert_eq!(wr.completed, 130 * MIB);
+    assert_eq!(wr.total, Some(400 * MIB), "queued targets included in transfer denominator");
+    assert_eq!(wr.eta_seconds, Some(68));
+
+    // Critical-path job ETA accounts for queued targets across both parallel stages.
+    assert_eq!(snap.total, Some(400 * MIB));
+    assert_eq!(snap.eta_seconds, Some(68));
+    assert_eq!(snap.targets_known, 4);
+    assert_eq!(snap.targets_done, 1);
+
+    // Even if the currently observed active target finishes, whole-job ETA MUST NOT drop to 0
+    // while 2 queued targets remain unfinished (`targets_done = 2 < targets_known = 4`).
+    clock.advance_secs(1);
+    meter.sync_durable_totals(DurableJobTotals {
+        bytes_done_total: 200 * MIB,
+        bytes_total: Some(400 * MIB),
+        total_kind: TaskTotalKind::Exact,
+        targets_known: 4,
+        targets_done: 2,
+        targets_final: true,
+    });
+    assert!(meter.observe_frame(
+        meta(7),
+        vec![TargetObservation {
+            target_key: "target-active".into(),
+            phase: TaskPhase::SourceDownload,
+            unit: TaskUnit::Bytes,
+            stage_state: TaskStageState::Finished,
+            completed: 100 * MIB,
+            total: Some(100 * MIB),
+            total_kind: TaskTotalKind::Exact,
+            meta: meta(7),
+            waiting: ProgressWaitingReason::None,
+        }],
+    ));
+    let after_one_done = meter.snapshot();
+    assert_ne!(
+        after_one_done.eta_seconds,
+        Some(0),
+        "must not report ETA=0 while queued targets remain"
+    );
+    assert_eq!(after_one_done.total, Some(400 * MIB));
+    assert_eq!(after_one_done.completed, 200 * MIB);
+}
+
+/// P1-11:
+/// - Observation identities are strictly bound to one monotonic execution generation.
+/// - Retired observation identities are tracked and delayed frames from them are rejected.
+/// - Sequence discontinuities (gaps) preserve high-water progress while cleanly resetting
+///   sampling baselines (no bogus rate spike).
+#[test]
+fn p1_11_retired_observation_ids_generation_binding_and_sequence_gap_baseline_reset() {
+    let clock = Arc::new(TestMonotonicClock::new());
+    let mut meter = ProgressMeter::new(clock.clone(), ExecutionPath::NasDownload);
+    meter.set_targets_final(true);
+
+    let obs_meta = |generation: u64, attempt: u32, obs_id: &str, sequence: u64| ObservationMeta {
+        attempt,
+        stage_instance: 1,
+        observation_id: obs_id.into(),
+        sequence,
+        generation,
+    };
+
+    // Establish gen=1 with obs-a at 10 MiB/s (0 -> 20 MiB over 2s).
+    for step in 0..=2u64 {
+        if step > 0 {
+            clock.advance_secs(1);
+        }
+        assert!(meter.observe_target(TargetObservation::running(
+            "file-1",
+            TaskPhase::SourceDownload,
+            TaskUnit::Bytes,
+            step * 10 * MIB,
+            Some(200 * MIB),
+            TaskTotalKind::Exact,
+            obs_meta(1, 1, "obs-a", step + 1),
+        )));
+    }
+    assert_eq!(meter.observation_generation("obs-a"), Some(1));
+    assert!(!meter.is_observation_retired("obs-a"));
+    assert_approx(meter.snapshot().rate_per_sec, 10.0 * MIB as f64, 1e-3, "obs-a rate");
+
+    // New observation session `obs-b` in gen=1 retires `obs-a` and resets baseline cleanly.
+    clock.advance_secs(1);
+    assert!(meter.observe_target(TargetObservation::running(
+        "file-1",
+        TaskPhase::SourceDownload,
+        TaskUnit::Bytes,
+        20 * MIB,
+        Some(200 * MIB),
+        TaskTotalKind::Exact,
+        obs_meta(1, 1, "obs-b", 1),
+    )));
+    assert!(meter.is_observation_retired("obs-a"));
+    assert_eq!(meter.observation_generation("obs-b"), Some(1));
+    assert_eq!(meter.snapshot().waiting_reason, ProgressWaitingReason::Estimating);
+
+    // Delayed observation from retired `obs-a` MUST be rejected even with higher sequence or generation!
+    assert!(!meter.observe_target(TargetObservation::running(
+        "file-1",
+        TaskPhase::SourceDownload,
+        TaskUnit::Bytes,
+        150 * MIB,
+        Some(200 * MIB),
+        TaskTotalKind::Exact,
+        obs_meta(1, 1, "obs-a", 99),
+    )));
+    assert!(!meter.observe_target(TargetObservation::running(
+        "file-1",
+        TaskPhase::SourceDownload,
+        TaskUnit::Bytes,
+        150 * MIB,
+        Some(200 * MIB),
+        TaskTotalKind::Exact,
+        obs_meta(2, 1, "obs-a", 1),
+    )));
+    assert_eq!(meter.snapshot().completed, 20 * MIB);
+    assert_eq!(meter.snapshot().generation, 1);
+
+    // Active `obs-b` is bound to gen=1 and CANNOT migrate to gen=2.
+    assert!(!meter.observe_target(TargetObservation::running(
+        "file-1",
+        TaskPhase::SourceDownload,
+        TaskUnit::Bytes,
+        50 * MIB,
+        Some(200 * MIB),
+        TaskTotalKind::Exact,
+        obs_meta(2, 1, "obs-b", 2),
+    )));
+    assert_eq!(meter.snapshot().generation, 1);
+    assert_eq!(meter.snapshot().completed, 20 * MIB);
+
+    // Contiguous frame on `obs-b` (seq=2, +10 MiB in 1s) yields clean 10 MiB/s.
+    clock.advance_secs(1);
+    assert!(meter.observe_target(TargetObservation::running(
+        "file-1",
+        TaskPhase::SourceDownload,
+        TaskUnit::Bytes,
+        30 * MIB,
+        Some(200 * MIB),
+        TaskTotalKind::Exact,
+        obs_meta(1, 1, "obs-b", 2),
+    )));
+    assert_approx(meter.snapshot().rate_per_sec, 10.0 * MIB as f64, 1e-3, "obs-b pre-gap rate");
+
+    // Sequence gap on `obs-b`: seq jumps 2 -> 6 (missed 3, 4, 5) with a +50 MiB jump in 1s!
+    // Progress high-water advances to 80 MiB, while rate baseline resets cleanly to Estimating
+    // (NEVER reporting a bogus 50 MiB/s spike).
+    clock.advance_secs(1);
+    assert!(meter.observe_target(TargetObservation::running(
+        "file-1",
+        TaskPhase::SourceDownload,
+        TaskUnit::Bytes,
+        80 * MIB,
+        Some(200 * MIB),
+        TaskTotalKind::Exact,
+        obs_meta(1, 1, "obs-b", 6),
+    )));
+    let gap_snap = meter.snapshot();
+    assert_eq!(gap_snap.completed, 80 * MIB, "progress preserved across sequence gap");
+    assert_eq!(gap_snap.sequence, 6);
+    assert_eq!(
+        gap_snap.waiting_reason,
+        ProgressWaitingReason::Estimating,
+        "sequence gap must reset rate baseline to Estimating"
+    );
+    assert_eq!(gap_snap.rate_per_sec, None);
+    assert_eq!(gap_snap.eta_seconds, None);
+    assert_eq!(
+        gap_snap.targets["file-1"].waiting_reason,
+        ProgressWaitingReason::Estimating
+    );
+    assert_eq!(gap_snap.targets["file-1"].rate_per_sec, None);
+
+    // Next contiguous frame (seq=7, +5 MiB in 1s) produces exact 5.0 MiB/s and ETA = (200-85)/5 = 23s.
+    clock.advance_secs(1);
+    assert!(meter.observe_target(TargetObservation::running(
+        "file-1",
+        TaskPhase::SourceDownload,
+        TaskUnit::Bytes,
+        85 * MIB,
+        Some(200 * MIB),
+        TaskTotalKind::Exact,
+        obs_meta(1, 1, "obs-b", 7),
+    )));
+    let post_gap = meter.snapshot();
+    assert_approx(post_gap.rate_per_sec, 5.0 * MIB as f64, 1e-3, "post-gap rate");
+    assert_eq!(post_gap.eta_seconds, Some(23));
+    assert_eq!(post_gap.waiting_reason, ProgressWaitingReason::None);
+
+    // `mark_resumed(Some(2))` retires `obs-b` and rejects any delayed `obs-b` frames.
+    meter.mark_resumed(Some(2));
+    assert!(meter.is_observation_retired("obs-b"));
+    assert!(!meter.observe_target(TargetObservation::running(
+        "file-1",
+        TaskPhase::SourceDownload,
+        TaskUnit::Bytes,
+        190 * MIB,
+        Some(200 * MIB),
+        TaskTotalKind::Exact,
+        obs_meta(2, 1, "obs-b", 1),
+    )));
+
+    // Fresh `obs-c` binds cleanly to gen=2; `bump_generation("obs-d")` retires `obs-c` and binds `obs-d` to gen=3.
+    clock.advance_secs(1);
+    assert!(meter.observe_target(TargetObservation::running(
+        "file-1",
+        TaskPhase::SourceDownload,
+        TaskUnit::Bytes,
+        90 * MIB,
+        Some(200 * MIB),
+        TaskTotalKind::Exact,
+        obs_meta(2, 1, "obs-c", 1),
+    )));
+    assert_eq!(meter.observation_generation("obs-c"), Some(2));
+
+    meter.bump_generation("obs-d");
+    assert!(meter.is_observation_retired("obs-c"));
+    assert_eq!(meter.observation_generation("obs-d"), Some(3));
+    assert!(!meter.observe_target(TargetObservation::running(
+        "file-1",
+        TaskPhase::SourceDownload,
+        TaskUnit::Bytes,
+        195 * MIB,
+        Some(200 * MIB),
+        TaskTotalKind::Exact,
+        obs_meta(3, 1, "obs-c", 2),
+    )));
+    assert_eq!(meter.snapshot().completed, 90 * MIB);
 }
