@@ -10,7 +10,7 @@ import Darwin
 @main
 @MainActor
 final class TroveAppDelegate: UIResponder, UIApplicationDelegate {
-    private var isQuitting = false
+    private var quitTask: Task<UiCloseReport, Never>?
 
     func application(
         _ application: UIApplication,
@@ -56,39 +56,45 @@ final class TroveAppDelegate: UIResponder, UIApplicationDelegate {
     }
     #endif
 
-    /// Cooperative shutdown drain across all connected scenes.
+    /// Cooperative shutdown drain across all connected scenes (3A-P0-6).
+    /// Concurrent/repeated callers join the exact same real drain task.
     /// When `exitOnSuccess` is true (Catalyst `⌘Q`), exits ONLY if every scene drains cleanly;
     /// otherwise cancels exit and surfaces an explicit error alert.
     func performCooperativeQuit(exitOnSuccess: Bool) async -> UiCloseReport {
-        guard !isQuitting else {
-            return UiCloseReport(clean: false, errors: ["Quit already in progress"])
+        if let existing = quitTask {
+            return await existing.value
         }
-        isQuitting = true
-        defer { isQuitting = false }
-
-        var allErrors: [String] = []
-        let delegates = UIApplication.shared.connectedScenes.compactMap { $0.delegate as? TroveSceneDelegate }
-        for sceneDelegate in delegates {
-            let report = await sceneDelegate.cooperativeCloseAll()
-            if !report.clean {
-                allErrors.append(contentsOf: report.errors)
+        let task = Task<UiCloseReport, Never> { @MainActor in
+            var allErrors: [String] = []
+            let delegates = UIApplication.shared.connectedScenes.compactMap { $0.delegate as? TroveSceneDelegate }
+            for sceneDelegate in delegates {
+                let report = await sceneDelegate.cooperativeCloseAll()
+                if !report.clean {
+                    allErrors.append(contentsOf: report.errors)
+                }
             }
-        }
 
-        let combined = UiCloseReport(clean: allErrors.isEmpty, errors: allErrors)
-        if combined.clean {
-            #if targetEnvironment(macCatalyst)
-            if exitOnSuccess {
-                Darwin.exit(EXIT_SUCCESS)
+            let combined = UiCloseReport(clean: allErrors.isEmpty, errors: allErrors)
+            if combined.clean {
+                #if targetEnvironment(macCatalyst)
+                if exitOnSuccess {
+                    Darwin.exit(EXIT_SUCCESS)
+                }
+                #endif
+            } else {
+                let summary = combined.errors.joined(separator: "\n")
+                delegates.first?.presentErrorAlert(
+                    title: "Unable to Quit Cleanly",
+                    message: "Trove cancelled quit because cleanup reported errors:\n\(summary)"
+                )
             }
-            #endif
-        } else {
-            let summary = combined.errors.joined(separator: "\n")
-            delegates.first?.presentErrorAlert(
-                title: "Unable to Quit Cleanly",
-                message: "Trove cancelled quit because cleanup reported errors:\n\(summary)"
-            )
+            return combined
         }
-        return combined
+        quitTask = task
+        let report = await task.value
+        if !report.clean {
+            quitTask = nil
+        }
+        return report
     }
 }

@@ -13,6 +13,7 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
 
     private var backgroundTaskId: UIBackgroundTaskIdentifier = .invalid
     private var launchTask: Task<Void, Never>?
+    private var closeAllTask: Task<UiCloseReport, Never>?
 
     func scene(
         _ scene: UIScene,
@@ -108,38 +109,44 @@ final class TroveSceneDelegate: UIResponder, UIWindowSceneDelegate {
     }
 
     func sceneDidDisconnect(_ scene: UIScene) {
-        launchTask?.cancel()
-        launchTask = nil
-        let host = hostController
-        hostController = nil
+        // 3A-P0-6: Join the exact same cooperative shutdown task on scene disconnect AND Catalyst ⌘Q Quit!
         Task { @MainActor in
-            _ = await host?.closeAll()
+            _ = await self.cooperativeCloseAll()
         }
     }
 
-    /// Cooperative shutdown drain invoked by Catalyst `⌘Q` Quit Trove.
+    /// Cooperative shutdown drain invoked by Catalyst `⌘Q` Quit Trove or scene disconnect (3A-P0-6).
+    /// Retains ONE shared task so concurrent/repeated calls join the real drain and receive the real `UiCloseReport`.
     func cooperativeCloseAll() async -> UiCloseReport {
-        launchTask?.cancel()
-        launchTask = nil
+        if let existing = closeAllTask {
+            return await existing.value
+        }
+        let task = Task<UiCloseReport, Never> { @MainActor in
+            self.launchTask?.cancel()
+            self.launchTask = nil
 
-        var errors: [String] = []
-        if let host = hostController {
-            let report = await host.closeAll()
-            if !report.clean {
-                errors.append(contentsOf: report.errors)
+            var errors: [String] = []
+            if let host = self.hostController {
+                let report = await host.closeAll()
+                if !report.clean {
+                    errors.append(contentsOf: report.errors)
+                }
             }
+            if let standalone = self.standaloneMediaModel {
+                let standaloneErrors = await standalone.shutdownForQuit()
+                errors.append(contentsOf: standaloneErrors)
+            }
+            if errors.isEmpty {
+                self.hostController = nil
+            }
+            return UiCloseReport(clean: errors.isEmpty, errors: errors)
         }
-        if let standalone = standaloneMediaModel {
-            standalone.setActive(false)
-            let deadline = ContinuousClock.now + .seconds(5)
-            while (standalone.transitioning || standalone.isOpen) && ContinuousClock.now < deadline {
-                try? await Task.sleep(for: .milliseconds(20))
-            }
-            if let hostErr = standalone.hostError {
-                errors.append(hostErr)
-            }
+        closeAllTask = task
+        let report = await task.value
+        if !report.clean {
+            closeAllTask = nil
         }
-        return UiCloseReport(clean: errors.isEmpty, errors: errors)
+        return report
     }
 
     func presentErrorAlert(title: String, message: String) {

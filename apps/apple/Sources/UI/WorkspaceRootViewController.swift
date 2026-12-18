@@ -168,15 +168,18 @@ final class WorkspaceRootViewController: UIViewController {
                 canPublishMounts: canPublishMounts
             )
             let editor = ViewEditorViewController(host: host, driver: driver)
-            editor.onDismissed = { [weak self] in
-                if self?.activeViewEditorController === editor {
-                    self?.activeViewEditorController = nil
+            // 3B-P1-19: Capture editor weakly to eliminate retain cycles & wire swipe-down dismissal delegate.
+            editor.onDismissed = { [weak self, weak editor] in
+                guard let self else { return }
+                if editor == nil || self.activeViewEditorController === editor {
+                    self.activeViewEditorController = nil
                 }
             }
             activeViewEditorController = editor
             let nav = UINavigationController(rootViewController: editor)
             nav.modalPresentationStyle = .pageSheet
             nav.preferredContentSize = CGSize(width: 980, height: 720)
+            nav.presentationController?.delegate = editor
             if presentedViewController == nil && view.window != nil {
                 present(nav, animated: true)
             }
@@ -190,15 +193,26 @@ final class WorkspaceRootViewController: UIViewController {
     private func openImportedWorksBatch(workIds: [String], runCommandId: String) {
         lastOpenedBatchWorkIds = workIds
         guard !workIds.isEmpty else { return }
-        let tabId = "tab-batch-\(runCommandId)-\(UUID().uuidString.prefix(6))"
-        Task { @MainActor in
-            _ = await host.dispatchWorkspace(.addViewTab(
+        let trimmedRun = runCommandId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedRun.isEmpty else { return }
+        // 3B-P1-18: Register authorized work_ids and open a real Rust-backed Works batch ViewSession via `openBatchView`.
+        host.registerPendingBatchWorkIds(runCommandId: trimmedRun, workIds: workIds)
+        let tabId = "tab-batch-\(trimmedRun)-\(UUIDv7.generate().prefix(8))"
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            let wsSnap = await self.host.dispatchWorkspace(.addViewTab(
                 tabId: tabId,
-                viewId: "batch:\(runCommandId)",
-                title: "Batch \(runCommandId.prefix(8)) (\(workIds.count) works)",
+                viewId: "batch:\(trimmedRun)",
+                title: "Batch \(trimmedRun.prefix(8)) (\(workIds.count) works)",
                 layout: .list,
                 select: true
             ))
+            let sessionId = wsSnap?.tabs[tabId]?.root.collectPanes().first?.viewState?.sessionId ?? "vs-batch-\(trimmedRun)"
+            _ = try? await self.host.openBatchViewSession(
+                sessionId: sessionId,
+                runCommandId: trimmedRun,
+                workIds: workIds
+            )
         }
     }
 
@@ -288,15 +302,41 @@ final class WorkspaceRootViewController: UIViewController {
         paneTreeController.recomputeAndApplyLayout()
     }
 
+    private func resolvedSourceKind(forTab tab: WorkspaceTab) -> ViewSourceKind? {
+        let viewId: String
+        switch tab.kind {
+        case let .independent(vid):
+            viewId = vid
+        case .split:
+            return nil
+        }
+        if let persisted = host.viewsCatalog.persisted.first(where: { $0.itemId == viewId }) {
+            return persisted.spec.source.kind
+        }
+        if let builtin = host.viewsCatalog.builtin.first(where: { $0.id == viewId }) {
+            return builtin.spec.source.kind
+        }
+        if let sessionId = tab.root.collectPanes().first?.viewState?.sessionId,
+           let snap = host.viewSnapshot(for: sessionId)
+        {
+            return snap.sourceKind
+        }
+        if viewId == "subscriptions" { return .subscriptions }
+        if viewId == "jobs" { return .jobs }
+        return nil
+    }
+
     private func applyWorkspaceSnapshot(_ snapshot: WorkspaceSnapshot) {
         currentWorkspace = snapshot
         if let fixed = snapshot.activeFixedEntry {
             let section: ManagementSection = (fixed == .routes) ? .routes : .jobs
             showManagementSection(section)
-        } else if case let .independent(viewId) = snapshot.activeTab?.kind,
-                  viewId == "subscriptions"
+        } else if let activeTab = snapshot.activeTab,
+                  let sourceKind = resolvedSourceKind(forTab: activeTab),
+                  sourceKind == .subscriptions || sourceKind == .jobs
         {
-            showManagementSection(.subscriptions)
+            // 3B-P1-12: Route saved/builtin Subscriptions & Jobs views by resolved `ViewSpec.source`, never hardcoded tab IDs!
+            showManagementSection(sourceKind == .subscriptions ? .subscriptions : .jobs)
         } else {
             managementOverlayContainer.isHidden = true
             clearManagementViewController()
@@ -353,6 +393,14 @@ final class WorkspaceRootViewController: UIViewController {
         } ?? false
     }
 
+    /// Returns true when the active text input has an active IME composition (`markedTextRange != nil`) (3A-P1-11).
+    func hasActiveMarkedText() -> Bool {
+        guard let textInput = Self.findFirstResponder(in: view.window ?? view) as? UITextInput else {
+            return false
+        }
+        return textInput.markedTextRange != nil
+    }
+
     private static func findFirstResponder(in root: UIView) -> UIResponder? {
         if root.isFirstResponder { return root }
         for subview in root.subviews {
@@ -363,11 +411,16 @@ final class WorkspaceRootViewController: UIViewController {
         return nil
     }
 
-    // MARK: - Key Command Handlers (All Guard Bare Keys Against Active Text Input)
+    // MARK: - Key Command Handlers (Strict Focused-Pane Routing & Text-Input Suppression)
 
     @objc func handleKeyUp() {
         guard !isTextInputFirstResponder() else { return }
         executedKeyActions.append("up")
+        // 3A-P1-12: When a View pane has focus, Up moves list/gallery selection — NEVER hijacking activeAudioPaneId!
+        if let viewPane = focusedViewPane() {
+            viewPane.selectPreviousRow()
+            return
+        }
         if let media = focusedMediaStage() {
             media.performNavigatePrevWork()
         }
@@ -376,6 +429,10 @@ final class WorkspaceRootViewController: UIViewController {
     @objc func handleKeyDown() {
         guard !isTextInputFirstResponder() else { return }
         executedKeyActions.append("down")
+        if let viewPane = focusedViewPane() {
+            viewPane.selectNextRow()
+            return
+        }
         if let media = focusedMediaStage() {
             media.performNavigateNextWork()
         }
@@ -384,18 +441,22 @@ final class WorkspaceRootViewController: UIViewController {
     @objc func handleKeyLeft() {
         guard !isTextInputFirstResponder() else { return }
         executedKeyActions.append("left")
+        if let viewPane = focusedViewPane() {
+            viewPane.handleNavigateLeftKey()
+            return
+        }
         if let media = focusedMediaStage() {
             media.performNavigatePrevItem()
-        } else if let viewPane = focusedViewPane(), viewPane.currentSnapshot?.layout == .column {
-            Task { @MainActor in
-                _ = await host.dispatchView(sessionId: viewPane.sessionId, .columnBack)
-            }
         }
     }
 
     @objc func handleKeyRight() {
         guard !isTextInputFirstResponder() else { return }
         executedKeyActions.append("right")
+        if let viewPane = focusedViewPane() {
+            viewPane.handleNavigateRightKey()
+            return
+        }
         if let media = focusedMediaStage() {
             media.performNavigateNextItem()
         }
@@ -404,6 +465,10 @@ final class WorkspaceRootViewController: UIViewController {
     @objc func handleKeySpace() {
         guard !isTextInputFirstResponder() else { return }
         executedKeyActions.append("space")
+        if let viewPane = focusedViewPane() {
+            viewPane.openOrPreviewSelectedRow()
+            return
+        }
         if let media = focusedMediaStage() {
             media.performTogglePlayPause()
         }
@@ -423,20 +488,12 @@ final class WorkspaceRootViewController: UIViewController {
             _ = viewPane.inspectorController.dispatchRating(stars: stars)
             return
         }
-        // If a media pane is focused, find a companion view pane inspector or dispatch directly for its workId.
-        if let media = focusedMediaStage(), let workId = media.currentSnapshot?.currentTarget?.workId {
-            let input: WorkRatingInput = (stars == 0) ? .clear : .stars(stars)
-            let intent = ActionIntent.rateWork(
-                commandId: "cmd-key-rate-\(UUID().uuidString)",
-                workId: workId,
-                bindingId: media.currentSnapshot?.currentTarget?.bindingId,
-                expectedVersion: nil,
-                previousRating100: nil,
-                input: input,
-                activeFilterMayExclude: false
-            )
+        // 3A-P0-7 & 3A-P1-9: Player-focused `1`-`5`/`0` keys MUST go through Rust `InspectorIntent.prepareWriteAction`
+        // carrying exact OCC `expected_version` and `previous_rating100` (disabling submission until available)!
+        if let media = focusedMediaStage() {
+            let targetStars: UInt8? = (stars == 0) ? nil : stars
             Task { @MainActor in
-                _ = await host.dispatchAction(intent)
+                await host.requestInspectorRating(paneId: media.paneId, stars: targetStars)
             }
         }
     }
@@ -449,6 +506,9 @@ final class WorkspaceRootViewController: UIViewController {
     }
 
     @objc func handleKeyEscape() {
+        // 3A-P1-11: Defer Escape while IME marked composition text is active!
+        guard !hasActiveMarkedText() else { return }
+        guard activeViewEditorController == nil else { return }
         executedKeyActions.append("escape")
         if let viewPane = focusedViewPane() ?? firstActiveViewPane(),
            let snap = viewPane.currentSnapshot,

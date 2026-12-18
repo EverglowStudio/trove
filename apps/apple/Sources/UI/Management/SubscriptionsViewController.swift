@@ -13,8 +13,6 @@ final class SubscriptionsViewController: UIViewController {
     }
 
     let host: UiHostController
-    /// Injectable wall-clock ms provider for deterministic Paid Sync preview expiry checks in tests.
-    var nowMsProvider: () -> UInt64 = { UInt64(Date().timeIntervalSince1970 * 1000) }
     /// Callback when the user clicks "View Job" on a running subscription.
     var onJumpToJob: ((String) -> Void)?
 
@@ -24,8 +22,10 @@ final class SubscriptionsViewController: UIViewController {
     private(set) var presentedPaidSyncModal: PaidSyncModalViewController?
 
     private var managementToken: UUID?
+    private var managementClearedToken: UUID?
     private let observerId = "apple-subs-\(UUID().uuidString.prefix(8))"
     private var acquiredObservationKeys: Set<JobObservationKey> = []
+    private var autoLoadedGroupIds: Set<String> = []
     private var isObservingVisible = false
     private var didInitialLoad = false
 
@@ -58,8 +58,10 @@ final class SubscriptionsViewController: UIViewController {
     deinit {
         let host = self.host
         let token = managementToken
+        let clearedToken = managementClearedToken
         Task { @MainActor in
             if let token { host.removeManagementObserver(token) }
+            if let clearedToken { host.removeManagementClearedObserver(clearedToken) }
         }
     }
 
@@ -75,11 +77,15 @@ final class SubscriptionsViewController: UIViewController {
         managementToken = host.observeManagement { [weak self] mgmt in
             self?.applyManagementSnapshot(mgmt)
         }
+        managementClearedToken = host.observeManagementCleared { [weak self] in
+            self?.handleManagementCleared()
+        }
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
         isObservingVisible = true
+        _ = try? host.ensureManagementSession()
         if !didInitialLoad, host.managementDriver != nil {
             didInitialLoad = true
             Task { @MainActor in
@@ -136,12 +142,39 @@ final class SubscriptionsViewController: UIViewController {
         let modal = PaidSyncModalViewController(
             host: host,
             group: group,
-            routes: currentRoutesSnapshot,
-            nowMsProvider: nowMsProvider
+            routes: currentRoutesSnapshot
         )
         presentedPaidSyncModal = modal
         presentSheetIfAttached(modal)
         return modal
+    }
+
+    /// Immediately clears all cached subscription & modal state on auth revocation or session replacement (3B-P0-4).
+    private func handleManagementCleared() {
+        currentSnapshot = nil
+        currentRoutesSnapshot = nil
+        groupsById.removeAll()
+        rowsByKey.removeAll()
+        autoLoadedGroupIds.removeAll()
+        acquiredObservationKeys.removeAll()
+        didInitialLoad = false
+        errorBannerView.isHidden = true
+        receiptBannerView.isHidden = true
+        if let editor = presentedEditorSheet {
+            if editor.presentingViewController != nil || editor.navigationController?.presentingViewController != nil {
+                editor.dismiss(animated: false)
+            }
+            presentedEditorSheet = nil
+        }
+        if let paid = presentedPaidSyncModal {
+            if paid.presentingViewController != nil || paid.navigationController?.presentingViewController != nil {
+                paid.dismiss(animated: false)
+            }
+            presentedPaidSyncModal = nil
+        }
+        if isViewLoaded {
+            applyCollectionSnapshot([])
+        }
     }
 
     func releaseAllObservations() {
@@ -189,6 +222,29 @@ final class SubscriptionsViewController: UIViewController {
 
         applyCollectionSnapshot(subs.groups)
         syncActiveObservations()
+
+        // 3B-P1-8: Automatically load initial group pages for non-empty provider groups whose rows aren't fetched yet.
+        if !subs.closed {
+            var groupsToLoad: [String] = []
+            for group in subs.groups {
+                if group.totalSubscriptionCount > 0,
+                   group.entries.isEmpty,
+                   !group.loadingPage,
+                   !autoLoadedGroupIds.contains(group.providerId)
+                {
+                    autoLoadedGroupIds.insert(group.providerId)
+                    groupsToLoad.append(group.providerId)
+                }
+            }
+            if !groupsToLoad.isEmpty {
+                let host = self.host
+                Task { @MainActor in
+                    for providerId in groupsToLoad {
+                        _ = await host.dispatchSubscription(.loadGroupPage(providerId: providerId, reset: true))
+                    }
+                }
+            }
+        }
     }
 
     private func applyCollectionSnapshot(_ groups: [ProviderGroupState]) {
@@ -215,15 +271,11 @@ final class SubscriptionsViewController: UIViewController {
     private func syncActiveObservations() {
         guard isObservingVisible, let subs = currentSnapshot else { return }
         var desiredKeys = Set<JobObservationKey>()
+        // 3B-P0-5 & 3B-P1-14: Read authoritative Rust `row.observationKey` (canonical `"trove"` namespace!).
         for group in subs.groups {
             for row in group.entries {
-                if let runId = row.activeRunCommandId ?? row.runNow?.runCommandId {
-                    desiredKeys.insert(JobObservationKey(
-                        nodeId: subs.nodeId,
-                        workspaceId: subs.workspaceId,
-                        namespace: "default",
-                        runCommandId: runId
-                    ))
+                if let key = row.observationKey {
+                    desiredKeys.insert(key)
                 }
             }
         }
@@ -355,9 +407,10 @@ final class SubscriptionsViewController: UIViewController {
             cell.configure(
                 row: row,
                 onToggleEnabled: { [weak self] enabled in
+                    let commandId = UUIDv7.generate()
                     Task { @MainActor in
                         _ = await self?.host.dispatchSubscription(.toggleEnabled(
-                            commandId: "cmd-toggle-\(subId)-\(UUID().uuidString.prefix(6))",
+                            commandId: commandId,
                             subscriptionId: subId,
                             enabled: enabled,
                             clearCredentialPause: false
@@ -368,9 +421,10 @@ final class SubscriptionsViewController: UIViewController {
                     _ = self?.openEditSubscriptionSheet(for: providerId, subscriptionId: subId)
                 },
                 onRunNow: { [weak self] in
+                    let requestId = UUIDv7.generate()
                     Task { @MainActor in
                         _ = await self?.host.dispatchSubscription(.runNow(
-                            requestId: "req-runnow-\(subId)-\(UUID().uuidString.prefix(8))",
+                            requestId: requestId,
                             subscriptionId: subId,
                             expectedRevision: row.revision,
                             deferExecution: false
@@ -488,8 +542,16 @@ final class SubscriptionsViewController: UIViewController {
     }
 
     @objc private func handleRefresh() {
+        autoLoadedGroupIds.removeAll()
+        _ = try? host.ensureManagementSession()
+        let groupsToReload = groupsById.values
+            .filter { $0.totalSubscriptionCount > 0 || !$0.entries.isEmpty }
+            .map(\.providerId)
         Task { @MainActor in
             _ = await host.dispatchSubscription(.loadProviderGroups)
+            for providerId in groupsToReload {
+                _ = await host.dispatchSubscription(.loadGroupPage(providerId: providerId, reset: true))
+            }
         }
     }
 
@@ -776,19 +838,19 @@ final class SubscriptionRowCell: UICollectionViewCell {
         if let rn = row.runNow {
             runNowStatusLabel.isHidden = false
             runNowStatusLabel.text = "Run Now: \(rn.displayLabel)"
-            pendingRequestId = rn.canWithdrawPending ? rn.requestId : nil
         } else {
             runNowStatusLabel.isHidden = true
-            pendingRequestId = nil
         }
 
-        let resolvedRunId = row.activeRunCommandId ?? row.runNow?.runCommandId
+        // 3B-P0-5 & 3B-P1-14: Strictly read authoritative Rust eligibility flags & observation key!
+        pendingRequestId = row.canWithdrawPending ? row.runNow?.requestId : nil
+        let resolvedRunId = row.observationKey?.runCommandId ?? row.activeRunCommandId ?? row.runNow?.runCommandId
         activeRunId = resolvedRunId
 
-        // Strict separation (C02): Withdraw Pending ONLY while pending/deferred-wakeup; View/Cancel ONLY for active run!
-        withdrawPendingButton.isHidden = (pendingRequestId == nil)
+        withdrawPendingButton.isHidden = !(row.canWithdrawPending && pendingRequestId != nil)
         viewJobButton.isHidden = (resolvedRunId == nil)
-        cancelRunningJobButton.isHidden = (resolvedRunId == nil)
+        cancelRunningJobButton.isHidden = !(row.canCancelActiveJob && resolvedRunId != nil)
+        cancelRunningJobButton.isEnabled = row.canCancelActiveJob && resolvedRunId != nil
 
         // Plane 4: Settled Historical Run Summary (never fabricated from first active run!)
         if let settled = row.lastSettledRun {
@@ -882,6 +944,11 @@ private final class SubscriptionActionCell: UICollectionViewCell {
 
 @MainActor
 final class SubscriptionEditorSheetViewController: UIViewController {
+    private enum PendingSubmission {
+        case create(providerId: String, externalId: ExternalId, existingIds: Set<String>)
+        case update(providerId: String, subscriptionId: String, expectedRevision: UInt64)
+    }
+
     let host: UiHostController
     let group: ProviderGroupState
     let existingRow: SubscriptionRowState?
@@ -889,8 +956,19 @@ final class SubscriptionEditorSheetViewController: UIViewController {
 
     /// Accounts exposed to the user — strictly scoped to `group.providerId` (zero cross-provider leakage!).
     let availableAccounts: [ProviderAccountOption]
-    let availableInitialWindows: [SubscriptionInitialWindowKind]
-    let availableVideoQualities: [SubscriptionVideoQuality]
+    private(set) var availableInitialWindows: [SubscriptionInitialWindowKind]
+    private(set) var availableVideoQualities: [SubscriptionVideoQuality]
+    private(set) var currentRouteChoices: [(label: String, route: SubscriptionRoute)] = []
+    private(set) var isAwaitingSettlement = false
+
+    private var didEditRoutePolicy = false
+    private var didEditInitialWindow = false
+    private var didEditSinceDate = false
+    private var didEditVideoQuality = false
+    private let originalSinceValue: String?
+    private var pendingSubmission: PendingSubmission?
+    private var managementToken: UUID?
+    private var managementClearedToken: UUID?
 
     let titleField = UITextField()
     let kindSegmentedControl = UISegmentedControl(items: ["Creator / Identity", "Collection"])
@@ -899,8 +977,12 @@ final class SubscriptionEditorSheetViewController: UIViewController {
     let intervalField = UITextField()
     let enabledSwitch = UISwitch()
     let accountSegmentedControl = UISegmentedControl()
-    let routeSegmentedControl = UISegmentedControl(items: ["Inherit", "Direct", "Local"])
+    let routeSegmentedControl = UISegmentedControl()
+    let initialWindowLabel = UILabel()
     let initialWindowControl = UISegmentedControl()
+    let sinceDateContainer = UIStackView()
+    let sinceDatePicker = UIDatePicker()
+    let videoQualityLabel = UILabel()
     let videoQualityControl = UISegmentedControl()
     let validationErrorLabel = UILabel()
     let submitButton = UIButton(type: .system)
@@ -917,6 +999,12 @@ final class SubscriptionEditorSheetViewController: UIViewController {
         self.routes = routes
         self.availableAccounts = group.scopedAccounts
 
+        if case let .since(raw)? = existingRow?.draft.config.initialWindow {
+            self.originalSinceValue = raw
+        } else {
+            self.originalSinceValue = nil
+        }
+
         let initialKind = existingRow?.draft.kind ?? .publicIdentity
         let initialTarget = existingRow?.draft.externalId.value ?? ""
         let targetCaps = group.manifestMetadata?.subscriptions?.forTarget(kind: initialKind, target: initialTarget)
@@ -926,11 +1014,21 @@ final class SubscriptionEditorSheetViewController: UIViewController {
         super.init(nibName: nil, bundle: nil)
         title = existingRow == nil ? "Add \(group.label) Subscription" : "Edit Subscription"
         modalPresentationStyle = .formSheet
-        preferredContentSize = CGSize(width: 520, height: 560)
+        preferredContentSize = CGSize(width: 520, height: 600)
     }
 
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    deinit {
+        let host = self.host
+        let token = managementToken
+        let clearedToken = managementClearedToken
+        Task { @MainActor in
+            if let token { host.removeManagementObserver(token) }
+            if let clearedToken { host.removeManagementClearedObserver(clearedToken) }
+        }
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -963,10 +1061,13 @@ final class SubscriptionEditorSheetViewController: UIViewController {
         titleField.borderStyle = .roundedRect
         titleField.placeholder = "Subscription Title"
         titleField.text = existingRow?.draft.title
+        // 3B-P1-9: Title update is not supported by UpdateSubscription; disable in edit mode.
+        titleField.isEnabled = (existingRow == nil)
         titleField.accessibilityIdentifier = "trove.subscriptions.form.title"
 
         kindSegmentedControl.selectedSegmentIndex = existingRow?.draft.kind == .collection ? 1 : 0
         kindSegmentedControl.isEnabled = (existingRow == nil)
+        kindSegmentedControl.addTarget(self, action: #selector(handleTargetInputsChanged), for: .valueChanged)
 
         namespaceField.borderStyle = .roundedRect
         namespaceField.placeholder = "Target Namespace (e.g. \(group.providerId))"
@@ -978,6 +1079,7 @@ final class SubscriptionEditorSheetViewController: UIViewController {
         targetField.text = existingRow?.draft.externalId.value
         targetField.isEnabled = (existingRow == nil)
         targetField.accessibilityIdentifier = "trove.subscriptions.form.target"
+        targetField.addTarget(self, action: #selector(handleTargetInputsChanged), for: .editingChanged)
 
         intervalField.borderStyle = .roundedRect
         intervalField.placeholder = "Interval Seconds (e.g. 3600)"
@@ -1005,19 +1107,47 @@ final class SubscriptionEditorSheetViewController: UIViewController {
         }
         accountSegmentedControl.accessibilityIdentifier = "trove.subscriptions.form.account"
 
-        // Route choices (Inherit, Direct, Local + available catalog nodes & pools)
+        // Route choices (Inherit, Direct + enabled nodes/pools, preserving any existing route policy!)
+        currentRouteChoices = buildRouteChoices()
         routeSegmentedControl.removeAllSegments()
-        let routeChoices = buildRouteChoices()
-        for (idx, item) in routeChoices.enumerated() {
+        for (idx, item) in currentRouteChoices.enumerated() {
             routeSegmentedControl.insertSegment(withTitle: item.label, at: idx, animated: false)
         }
         if let existingPolicy = existingRow?.draft.config.routePolicy,
-           let idx = routeChoices.firstIndex(where: { $0.route == existingPolicy })
+           let idx = currentRouteChoices.firstIndex(where: { $0.route == existingPolicy })
         {
             routeSegmentedControl.selectedSegmentIndex = idx
         } else {
             routeSegmentedControl.selectedSegmentIndex = 0
         }
+        routeSegmentedControl.addTarget(self, action: #selector(handleRouteChanged), for: .valueChanged)
+
+        initialWindowLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        initialWindowLabel.textColor = .secondaryLabel
+        initialWindowLabel.text = "Initial Window (Provider Capability)"
+        initialWindowControl.accessibilityIdentifier = "trove.subscriptions.form.initial-window"
+        initialWindowControl.addTarget(self, action: #selector(handleInitialWindowChanged), for: .valueChanged)
+
+        sinceDatePicker.datePickerMode = .dateAndTime
+        sinceDatePicker.preferredDatePickerStyle = .compact
+        sinceDatePicker.accessibilityIdentifier = "trove.subscriptions.form.since-date"
+        if let rawSince = originalSinceValue, let parsed = Self.parseISO8601(rawSince) {
+            sinceDatePicker.date = parsed
+        }
+        sinceDatePicker.addTarget(self, action: #selector(handleSinceDateChanged), for: .valueChanged)
+
+        sinceDateContainer.axis = .horizontal
+        sinceDateContainer.spacing = 8
+        sinceDateContainer.alignment = .center
+        sinceDateContainer.addArrangedSubview(makeFieldLabel("Since Timestamp"))
+        sinceDateContainer.addArrangedSubview(sinceDatePicker)
+        sinceDateContainer.isHidden = true
+
+        videoQualityLabel.font = .systemFont(ofSize: 12, weight: .semibold)
+        videoQualityLabel.textColor = .secondaryLabel
+        videoQualityLabel.text = "Video Quality (Provider Capability)"
+        videoQualityControl.accessibilityIdentifier = "trove.subscriptions.form.video-quality"
+        videoQualityControl.addTarget(self, action: #selector(handleVideoQualityChanged), for: .valueChanged)
 
         validationErrorLabel.font = .systemFont(ofSize: 12, weight: .medium)
         validationErrorLabel.textColor = .systemRed
@@ -1045,38 +1175,109 @@ final class SubscriptionEditorSheetViewController: UIViewController {
         stack.addArrangedSubview(makeFieldLabel("Schedule Interval (Seconds)"))
         stack.addArrangedSubview(intervalField)
         stack.addArrangedSubview(enabledRow)
+        stack.addArrangedSubview(initialWindowLabel)
+        stack.addArrangedSubview(initialWindowControl)
+        stack.addArrangedSubview(sinceDateContainer)
+        stack.addArrangedSubview(videoQualityLabel)
+        stack.addArrangedSubview(videoQualityControl)
+        stack.addArrangedSubview(validationErrorLabel)
+        stack.addArrangedSubview(submitButton)
 
-        // Capability-driven initial window selector
-        if !availableInitialWindows.isEmpty {
-            initialWindowControl.removeAllSegments()
+        applyCapabilityControls(preserveExisting: existingRow != nil)
+
+        managementToken = host.observeManagement { [weak self] mgmt in
+            self?.evaluatePendingSubmission(mgmt)
+        }
+        managementClearedToken = host.observeManagementCleared { [weak self] in
+            guard let self else { return }
+            self.pendingSubmission = nil
+            self.isAwaitingSettlement = false
+            self.submitButton.isEnabled = true
+            if self.presentingViewController != nil || self.navigationController?.presentingViewController != nil {
+                self.dismiss(animated: false)
+            }
+        }
+    }
+
+    /// Re-evaluates target-specific capabilities in Create mode when Kind or Target changes (3B-P1-9).
+    func refreshTargetCapabilities() {
+        guard existingRow == nil else { return }
+        let kind: SubscriptionKind = kindSegmentedControl.selectedSegmentIndex == 1 ? .collection : .publicIdentity
+        let target = (targetField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let targetCaps = group.manifestMetadata?.subscriptions?.forTarget(kind: kind, target: target)
+        let newWindows = targetCaps?.initialWindows ?? []
+        let newQualities = targetCaps?.videoQualities ?? []
+        let previousWindow = availableInitialWindows.indices.contains(initialWindowControl.selectedSegmentIndex)
+            ? availableInitialWindows[initialWindowControl.selectedSegmentIndex]
+            : nil
+        let previousQuality = availableVideoQualities.indices.contains(videoQualityControl.selectedSegmentIndex)
+            ? availableVideoQualities[videoQualityControl.selectedSegmentIndex]
+            : nil
+
+        availableInitialWindows = newWindows
+        availableVideoQualities = newQualities
+        applyCapabilityControls(
+            preserveExisting: false,
+            preferredWindow: previousWindow ?? targetCaps?.defaultInitialWindow,
+            preferredQuality: previousQuality
+        )
+    }
+
+    private func applyCapabilityControls(
+        preserveExisting: Bool,
+        preferredWindow: SubscriptionInitialWindowKind? = nil,
+        preferredQuality: SubscriptionVideoQuality? = nil
+    ) {
+        // Initial window control
+        initialWindowControl.removeAllSegments()
+        if availableInitialWindows.isEmpty {
+            initialWindowLabel.isHidden = true
+            initialWindowControl.isHidden = true
+            sinceDateContainer.isHidden = true
+        } else {
+            initialWindowLabel.isHidden = false
+            initialWindowControl.isHidden = false
             for (idx, w) in availableInitialWindows.enumerated() {
                 initialWindowControl.insertSegment(withTitle: w.displayLabel, at: idx, animated: false)
             }
-            initialWindowControl.selectedSegmentIndex = 0
-            initialWindowControl.accessibilityIdentifier = "trove.subscriptions.form.initial-window"
-            stack.addArrangedSubview(makeFieldLabel("Initial Window (Provider Capability)"))
-            stack.addArrangedSubview(initialWindowControl)
+            let targetKind = preserveExisting ? existingRow?.draft.config.initialWindow?.kind : preferredWindow
+            if let targetKind, let idx = availableInitialWindows.firstIndex(of: targetKind) {
+                initialWindowControl.selectedSegmentIndex = idx
+            } else {
+                initialWindowControl.selectedSegmentIndex = 0
+            }
+            updateSincePickerVisibility()
         }
 
-        // Capability-driven video quality selector
-        if !availableVideoQualities.isEmpty {
-            videoQualityControl.removeAllSegments()
+        // Video quality control
+        videoQualityControl.removeAllSegments()
+        if availableVideoQualities.isEmpty {
+            videoQualityLabel.isHidden = true
+            videoQualityControl.isHidden = true
+        } else {
+            videoQualityLabel.isHidden = false
+            videoQualityControl.isHidden = false
             for (idx, q) in availableVideoQualities.enumerated() {
                 videoQualityControl.insertSegment(withTitle: q.rawValue.capitalized, at: idx, animated: false)
             }
-            videoQualityControl.selectedSegmentIndex = 0
-            videoQualityControl.accessibilityIdentifier = "trove.subscriptions.form.video-quality"
-            stack.addArrangedSubview(makeFieldLabel("Video Quality (Provider Capability)"))
-            stack.addArrangedSubview(videoQualityControl)
+            let targetQuality = preserveExisting ? existingRow?.draft.config.filters.videoQuality : preferredQuality
+            if let targetQuality, let idx = availableVideoQualities.firstIndex(of: targetQuality) {
+                videoQualityControl.selectedSegmentIndex = idx
+            } else {
+                videoQualityControl.selectedSegmentIndex = 0
+            }
         }
+    }
 
-        stack.addArrangedSubview(validationErrorLabel)
-        stack.addArrangedSubview(submitButton)
+    private func updateSincePickerVisibility() {
+        let selectedIsSince = availableInitialWindows.indices.contains(initialWindowControl.selectedSegmentIndex)
+            && availableInitialWindows[initialWindowControl.selectedSegmentIndex] == .since
+        sinceDateContainer.isHidden = !selectedIsSince
     }
 
     func submitForm() async {
-        let title = (titleField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        let interval = UInt32(intervalField.text ?? "") ?? 3600
+        let title = existingRow?.draft.title ?? (titleField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        let interval = UInt32(intervalField.text ?? "") ?? (existingRow?.draft.config.intervalSecs ?? 3600)
         let selectedAccountId: String?
         if accountSegmentedControl.selectedSegmentIndex > 0,
            availableAccounts.indices.contains(accountSegmentedControl.selectedSegmentIndex - 1)
@@ -1086,29 +1287,47 @@ final class SubscriptionEditorSheetViewController: UIViewController {
             selectedAccountId = nil
         }
 
-        let routeChoices = buildRouteChoices()
-        let chosenRoute = routeChoices.indices.contains(routeSegmentedControl.selectedSegmentIndex)
-            ? routeChoices[routeSegmentedControl.selectedSegmentIndex].route
-            : .inherit
+        // 3B-P1-9: Preserve untouched routePolicy, initialWindow, `.since(ts)`, and videoQuality in Update mode!
+        let chosenRoute: SubscriptionRoute
+        if let existing = existingRow, !didEditRoutePolicy {
+            chosenRoute = existing.draft.config.routePolicy
+        } else if currentRouteChoices.indices.contains(routeSegmentedControl.selectedSegmentIndex) {
+            chosenRoute = currentRouteChoices[routeSegmentedControl.selectedSegmentIndex].route
+        } else {
+            chosenRoute = existingRow?.draft.config.routePolicy ?? .inherit
+        }
 
         let chosenWindow: SubscriptionInitialWindow?
-        if !availableInitialWindows.isEmpty,
-           availableInitialWindows.indices.contains(initialWindowControl.selectedSegmentIndex)
+        if let existing = existingRow, !didEditInitialWindow && !didEditSinceDate {
+            chosenWindow = existing.draft.config.initialWindow
+        } else if !availableInitialWindows.isEmpty,
+                  availableInitialWindows.indices.contains(initialWindowControl.selectedSegmentIndex)
         {
             switch availableInitialWindows[initialWindowControl.selectedSegmentIndex] {
-            case .currentMonth: chosenWindow = .currentMonth
-            case .currentYear: chosenWindow = .currentYear
-            case .all: chosenWindow = .all
-            case .headOnly: chosenWindow = .headOnly
-            case .since: chosenWindow = .currentMonth
+            case .currentMonth:
+                chosenWindow = .currentMonth
+            case .currentYear:
+                chosenWindow = .currentYear
+            case .all:
+                chosenWindow = .all
+            case .headOnly:
+                chosenWindow = .headOnly
+            case .since:
+                if !didEditSinceDate, let raw = originalSinceValue {
+                    chosenWindow = .since(raw)
+                } else {
+                    chosenWindow = .since(Self.formatISO8601(sinceDatePicker.date))
+                }
             }
         } else {
             chosenWindow = existingRow?.draft.config.initialWindow
         }
 
         let chosenQuality: SubscriptionVideoQuality?
-        if !availableVideoQualities.isEmpty,
-           availableVideoQualities.indices.contains(videoQualityControl.selectedSegmentIndex)
+        if let existing = existingRow, !didEditVideoQuality {
+            chosenQuality = existing.draft.config.filters.videoQuality
+        } else if !availableVideoQualities.isEmpty,
+                  availableVideoQualities.indices.contains(videoQualityControl.selectedSegmentIndex)
         {
             chosenQuality = availableVideoQualities[videoQualityControl.selectedSegmentIndex]
         } else {
@@ -1130,21 +1349,37 @@ final class SubscriptionEditorSheetViewController: UIViewController {
             videoQuality: chosenQuality
         )
 
+        // 3B-P1-7: Authoritative executor node_id resolved by Rust (`ManagementSnapshot.nodeId`), never Apple hostname!
+        let executionNodeId = existingRow?.draft.config.executionNodeId
+            ?? host.managementSnapshot?.nodeId
+            ?? routes?.nodeId
+            ?? "local"
+
         let config = SubscriptionConfig(
             enabled: enabledSwitch.isOn,
             intervalSecs: interval,
             filters: filters,
             routePolicy: chosenRoute,
-            executionNodeId: existingRow?.draft.config.executionNodeId ?? (routes?.nodeId ?? "local"),
+            executionNodeId: executionNodeId,
             parentItemId: existingRow?.draft.config.parentItemId,
             accountRef: selectedAccountId,
             initialWindow: chosenWindow
         )
 
+        validationErrorLabel.isHidden = true
+        submitButton.isEnabled = false
+        isAwaitingSettlement = true
+
+        let commandId = UUIDv7.generate()
         let updated: ManagementSnapshot?
         if let existing = existingRow {
+            pendingSubmission = .update(
+                providerId: group.providerId,
+                subscriptionId: existing.subscriptionId,
+                expectedRevision: existing.revision
+            )
             updated = await host.dispatchSubscription(.updateSubscription(
-                commandId: "cmd-upd-sub-\(UUID().uuidString.prefix(8))",
+                commandId: commandId,
                 providerId: group.providerId,
                 subscriptionId: existing.subscriptionId,
                 expectedRevision: existing.revision,
@@ -1152,37 +1387,92 @@ final class SubscriptionEditorSheetViewController: UIViewController {
             ))
         } else {
             let kind: SubscriptionKind = kindSegmentedControl.selectedSegmentIndex == 1 ? .collection : .publicIdentity
+            let externalId = ExternalId(
+                namespace: (namespaceField.text ?? group.providerId).trimmingCharacters(in: .whitespacesAndNewlines),
+                value: (targetField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            )
+            let existingIds = Set(
+                (host.managementSnapshot?.subscriptions.groups
+                    .first(where: { $0.providerId == group.providerId })?.entries ?? group.entries)
+                    .map(\.subscriptionId)
+            )
+            pendingSubmission = .create(
+                providerId: group.providerId,
+                externalId: externalId,
+                existingIds: existingIds
+            )
             let draft = SubscriptionDraft(
                 kind: kind,
                 title: title,
-                externalId: ExternalId(
-                    namespace: (namespaceField.text ?? group.providerId).trimmingCharacters(in: .whitespacesAndNewlines),
-                    value: (targetField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-                ),
+                externalId: externalId,
                 sourceProvider: group.providerId,
                 config: config
             )
             updated = await host.dispatchSubscription(.createSubscription(
-                commandId: "cmd-add-sub-\(UUID().uuidString.prefix(8))",
+                commandId: commandId,
                 providerId: group.providerId,
                 draft: draft
             ))
         }
 
-        if let err = updated?.subscriptions.lastError {
+        if let updated {
+            evaluatePendingSubmission(updated)
+        } else {
+            pendingSubmission = nil
+            isAwaitingSettlement = false
+            submitButton.isEnabled = true
+            validationErrorLabel.isHidden = false
+            validationErrorLabel.text = "Management session unavailable."
+        }
+    }
+
+    /// 3B-P1-9: Dismisses the form ONLY once the write settles cleanly; keeps form open with visible error on failure!
+    private func evaluatePendingSubmission(_ mgmt: ManagementSnapshot) {
+        guard let pending = pendingSubmission else { return }
+        if let err = mgmt.subscriptions.lastError {
+            pendingSubmission = nil
+            isAwaitingSettlement = false
+            submitButton.isEnabled = true
             validationErrorLabel.isHidden = false
             validationErrorLabel.text = "[\(err.code.rawValue)] \(err.message)"
-        } else if presentingViewController != nil || navigationController?.presentingViewController != nil {
-            dismiss(animated: true)
+            return
+        }
+
+        let settled: Bool
+        switch pending {
+        case let .update(providerId, subscriptionId, expectedRevision):
+            let groupEntries = mgmt.subscriptions.groups
+                .first(where: { $0.providerId == providerId })?.entries ?? []
+            if let row = groupEntries.first(where: { $0.subscriptionId == subscriptionId }) {
+                settled = row.revision > expectedRevision
+            } else {
+                settled = false
+            }
+        case let .create(providerId, externalId, existingIds):
+            let groupEntries = mgmt.subscriptions.groups
+                .first(where: { $0.providerId == providerId })?.entries ?? []
+            settled = groupEntries.contains { row in
+                !existingIds.contains(row.subscriptionId) || row.draft.externalId == externalId
+            }
+        }
+
+        if settled {
+            pendingSubmission = nil
+            isAwaitingSettlement = false
+            submitButton.isEnabled = true
+            if presentingViewController != nil || navigationController?.presentingViewController != nil {
+                dismiss(animated: true)
+            }
         }
     }
 
     private func buildRouteChoices() -> [(label: String, route: SubscriptionRoute)] {
         var choices: [(String, SubscriptionRoute)] = [
             ("Inherit", .inherit),
-            ("Direct", .direct),
-            ("Local", .local),
         ]
+        if routes?.catalog.directEnabled ?? true {
+            choices.append(("Direct", .direct))
+        }
         if let catalog = routes?.catalog {
             for node in catalog.nodes where node.enabled {
                 choices.append(("Node: \(node.name)", .node(node.id)))
@@ -1190,6 +1480,12 @@ final class SubscriptionEditorSheetViewController: UIViewController {
             for pool in catalog.pools {
                 choices.append(("Pool: \(pool.id)", .pool(pool.id)))
             }
+        }
+        // Preserve any already-saved route policy (e.g., disabled node, `.direct`, or `.local`) so editing never clobbers it!
+        if let existingPolicy = existingRow?.draft.config.routePolicy,
+           !choices.contains(where: { $0.1 == existingPolicy })
+        {
+            choices.append((existingPolicy.asRouteChoiceValue.displayLabel, existingPolicy))
         }
         return choices
     }
@@ -1202,11 +1498,52 @@ final class SubscriptionEditorSheetViewController: UIViewController {
         return label
     }
 
+    private static func formatISO8601(_ date: Date) -> String {
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        return formatter.string(from: date)
+    }
+
+    private static func parseISO8601(_ raw: String) -> Date? {
+        let full = ISO8601DateFormatter()
+        full.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        if let d = full.date(from: raw) { return d }
+        let basic = ISO8601DateFormatter()
+        basic.formatOptions = [.withInternetDateTime]
+        if let d = basic.date(from: raw) { return d }
+        let dayOnly = ISO8601DateFormatter()
+        dayOnly.formatOptions = [.withFullDate]
+        return dayOnly.date(from: raw)
+    }
+
+    @objc private func handleTargetInputsChanged() {
+        refreshTargetCapabilities()
+    }
+
+    @objc private func handleRouteChanged() {
+        didEditRoutePolicy = true
+    }
+
+    @objc private func handleInitialWindowChanged() {
+        didEditInitialWindow = true
+        updateSincePickerVisibility()
+    }
+
+    @objc private func handleSinceDateChanged() {
+        didEditSinceDate = true
+    }
+
+    @objc private func handleVideoQualityChanged() {
+        didEditVideoQuality = true
+    }
+
     @objc private func handleSubmit() {
         Task { @MainActor in await submitForm() }
     }
 
     @objc private func handleCancel() {
+        pendingSubmission = nil
+        isAwaitingSettlement = false
         dismiss(animated: true)
     }
 }
@@ -1218,10 +1555,11 @@ final class PaidSyncModalViewController: UIViewController {
     let host: UiHostController
     let group: ProviderGroupState
     let routes: RouteOpsSnapshot?
-    let nowMsProvider: () -> UInt64
 
     let availableAccounts: [ProviderAccountOption]
     private var managementToken: UUID?
+    private var managementClearedToken: UUID?
+    private var pendingCancelPreviewTask: Task<Void, Never>?
     private(set) var currentPreview: PaidSyncPreviewState?
     private(set) var currentReceipt: PaidSyncApplyReceiptState?
 
@@ -1238,16 +1576,19 @@ final class PaidSyncModalViewController: UIViewController {
     let receiptBoxView = UIView()
     let receiptLabel = UILabel()
 
+    var selectedAccountId: String? {
+        guard availableAccounts.indices.contains(accountControl.selectedSegmentIndex) else { return nil }
+        return availableAccounts[accountControl.selectedSegmentIndex].accountId
+    }
+
     init(
         host: UiHostController,
         group: ProviderGroupState,
-        routes: RouteOpsSnapshot?,
-        nowMsProvider: @escaping () -> UInt64 = { UInt64(Date().timeIntervalSince1970 * 1000) }
+        routes: RouteOpsSnapshot?
     ) {
         self.host = host
         self.group = group
         self.routes = routes
-        self.nowMsProvider = nowMsProvider
         self.availableAccounts = group.scopedAccounts
         super.init(nibName: nil, bundle: nil)
         title = "Sync Paid Subscriptions — \(group.label)"
@@ -1261,8 +1602,10 @@ final class PaidSyncModalViewController: UIViewController {
     deinit {
         let host = self.host
         let token = managementToken
+        let clearedToken = managementClearedToken
         Task { @MainActor in
             if let token { host.removeManagementObserver(token) }
+            if let clearedToken { host.removeManagementClearedObserver(clearedToken) }
         }
     }
 
@@ -1278,65 +1621,119 @@ final class PaidSyncModalViewController: UIViewController {
         managementToken = host.observeManagement { [weak self] mgmt in
             self?.applyManagementSnapshot(mgmt)
         }
+        managementClearedToken = host.observeManagementCleared { [weak self] in
+            self?.handleManagementCleared()
+        }
+    }
+
+    /// Switches selected account and IMMEDIATELY invalidates any preview/receipt from the previous account (3B-P0-1).
+    func selectAccount(at index: Int) {
+        guard availableAccounts.indices.contains(index) else { return }
+        accountControl.selectedSegmentIndex = index
+        handleAccountChanged()
     }
 
     func requestPreview() async {
-        guard availableAccounts.indices.contains(accountControl.selectedSegmentIndex) else { return }
-        let account = availableAccounts[accountControl.selectedSegmentIndex]
-        let route = group.providerRouteOverride ?? .direct
+        // Cancel any queued account-switch cancel task so it cannot race and wipe the new preview!
+        pendingCancelPreviewTask?.cancel()
+        pendingCancelPreviewTask = nil
+        guard let accountId = selectedAccountId else { return }
+        // 3B-P0-2: Never silently default to `.direct` — pass explicit provider override or `.inherit`!
+        let route = group.providerRouteOverride ?? .inherit
         _ = await host.dispatchSubscription(.requestPaidSyncPreview(
             providerId: group.providerId,
-            accountId: account.accountId,
+            accountId: accountId,
             route: route
         ))
     }
 
     func confirmApply() async {
-        guard let preview = currentPreview else { return }
-        let nowMs = nowMsProvider()
-        guard !preview.isExpired(nowMs: nowMs) else { return }
-        let allowPauseMissing = preview.complete && pauseMissingSwitch.isOn
+        // 3B-P0-1 & 3B-P0-5: Bind apply strictly to selectedAccountId + authoritative Rust `isExpired` & `canApplyPauseMissing`!
+        guard let preview = currentPreview,
+              let accountId = selectedAccountId,
+              preview.provider == group.providerId,
+              preview.accountId == accountId,
+              !preview.isExpired
+        else { return }
+        let allowPauseMissing = preview.canApplyPauseMissing && pauseMissingSwitch.isOn
         _ = await host.dispatchSubscription(.confirmApplyPaidSync(
-            commandId: "cmd-paid-sync-\(UUID().uuidString.prefix(8))",
+            commandId: UUIDv7.generate(),
             previewId: preview.previewId,
-            accountId: preview.accountId,
+            accountId: accountId,
             pauseMissing: allowPauseMissing
         ))
     }
 
-    func refreshExpiryState() {
-        if let mgmt = host.managementSnapshot {
-            applyManagementSnapshot(mgmt)
+    private func invalidateDisplayedPreview(message: String) {
+        currentPreview = nil
+        currentReceipt = nil
+        itemsStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        warningBannerView.isHidden = true
+        summaryCountsLabel.text = message
+        expiryCountdownLabel.text = ""
+        pauseMissingSwitch.isOn = false
+        pauseMissingSwitch.isEnabled = false
+        pauseMissingReasonLabel.text = ""
+        confirmApplyButton.isEnabled = false
+        renderReceipt()
+    }
+
+    private func handleManagementCleared() {
+        invalidateDisplayedPreview(message: "Management session disconnected.")
+        if presentingViewController != nil || navigationController?.presentingViewController != nil {
+            dismiss(animated: false)
         }
     }
 
     private func applyManagementSnapshot(_ mgmt: ManagementSnapshot) {
-        let preview = mgmt.subscriptions.paidSyncPreview.flatMap { $0.provider == group.providerId ? $0 : nil }
-        currentPreview = preview
-        currentReceipt = preview?.lastReceipt ?? mgmt.subscriptions.lastPaidSyncReceipt
+        let selectedAcct = selectedAccountId
+        let previousPreviewId = currentPreview?.previewId
+
+        // 3B-P0-1: Match preview strictly by `(nodeId, workspaceId, provider, selectedAccountId)`!
+        let matchedPreview: PaidSyncPreviewState? = mgmt.subscriptions.paidSyncPreview.flatMap { preview in
+            guard preview.nodeId == mgmt.subscriptions.nodeId,
+                  preview.workspaceId == mgmt.subscriptions.workspaceId,
+                  preview.provider == group.providerId,
+                  let selectedAcct,
+                  preview.accountId == selectedAcct
+            else {
+                return nil
+            }
+            return preview
+        }
+
+        if previousPreviewId != matchedPreview?.previewId {
+            pauseMissingSwitch.isOn = false
+        }
+
+        currentPreview = matchedPreview
+        if let matchedPreview {
+            if let last = matchedPreview.lastReceipt, last.previewId == matchedPreview.previewId {
+                currentReceipt = last
+            } else if let top = mgmt.subscriptions.lastPaidSyncReceipt, top.previewId == matchedPreview.previewId {
+                currentReceipt = top
+            } else {
+                currentReceipt = nil
+            }
+        } else {
+            currentReceipt = nil
+        }
 
         itemsStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
 
-        guard let preview else {
-            warningBannerView.isHidden = true
-            summaryCountsLabel.text = "Select an authorized account and fetch a read-only preview."
-            expiryCountdownLabel.text = ""
-            pauseMissingSwitch.isOn = false
-            pauseMissingSwitch.isEnabled = false
-            pauseMissingReasonLabel.text = ""
-            confirmApplyButton.isEnabled = false
-            renderReceipt()
+        guard let preview = matchedPreview else {
+            invalidateDisplayedPreview(message: "Select an authorized account and fetch a read-only preview.")
             return
         }
 
-        let nowMs = nowMsProvider()
-        let expired = preview.isExpired(nowMs: nowMs)
-        let remainingSec = expired ? 0 : (preview.expiresAtMs - nowMs) / 1000
+        // 3B-P0-5: Read authoritative Rust `preview.isExpired` and `preview.canApplyPauseMissing` directly!
+        let expired = preview.isExpired
+        let canPauseMissing = preview.canApplyPauseMissing
 
         summaryCountsLabel.text = "Preview \(preview.previewId) (batch \(preview.batchId), v\(preview.ruleVersion)): Added \(preview.addedCount) · Existing \(preview.existingCount) · Conflict \(preview.conflictCount) · May Pause \(preview.mayPauseCount)"
         expiryCountdownLabel.text = expired
             ? "Expired — fetch a fresh preview before applying."
-            : "Expires in \(remainingSec)s (account: \(preview.accountId))"
+            : "Valid until \(preview.expiresAtMs)ms (account: \(preview.accountId))"
         expiryCountdownLabel.textColor = expired ? .systemRed : .secondaryLabel
 
         var warnings: [String] = []
@@ -1350,10 +1747,8 @@ final class PaidSyncModalViewController: UIViewController {
         warningBannerView.isHidden = warnings.isEmpty
         warningBannerLabel.text = warnings.joined(separator: "\n")
 
-        // Strict C03 safety guards:
-        // 1. When `complete == false`, NEVER allow `pause_missing`!
-        // 2. When expired, disable BOTH `pause_missing` and `Confirm Apply`!
-        if !preview.complete || expired {
+        // Strict C03 safety guards driven directly by Rust's `canApplyPauseMissing` & `isExpired`:
+        if !canPauseMissing {
             pauseMissingSwitch.isOn = false
             pauseMissingSwitch.isEnabled = false
             pauseMissingReasonLabel.text = !preview.complete
@@ -1421,6 +1816,7 @@ final class PaidSyncModalViewController: UIViewController {
             accountControl.selectedSegmentIndex = 0
         }
         accountControl.accessibilityIdentifier = "trove.paid-sync.account"
+        accountControl.addTarget(self, action: #selector(handleAccountChanged), for: .valueChanged)
 
         var fetchCfg = UIButton.Configuration.tinted()
         fetchCfg.title = "Fetch Read-Only Preview"
@@ -1503,6 +1899,15 @@ final class PaidSyncModalViewController: UIViewController {
         stack.addArrangedSubview(receiptBoxView)
     }
 
+    @objc private func handleAccountChanged() {
+        pendingCancelPreviewTask?.cancel()
+        invalidateDisplayedPreview(message: "Account changed — fetch a fresh read-only preview before applying.")
+        pendingCancelPreviewTask = Task { @MainActor [weak self] in
+            guard let self, !Task.isCancelled else { return }
+            _ = await self.host.dispatchSubscription(.cancelPaidSyncPreview)
+        }
+    }
+
     @objc private func handleFetchPreview() {
         Task { @MainActor in await requestPreview() }
     }
@@ -1512,6 +1917,8 @@ final class PaidSyncModalViewController: UIViewController {
     }
 
     @objc private func handleClose() {
+        pendingCancelPreviewTask?.cancel()
+        pendingCancelPreviewTask = nil
         Task { @MainActor in
             _ = await host.dispatchSubscription(.cancelPaidSyncPreview)
             if presentingViewController != nil || navigationController?.presentingViewController != nil {

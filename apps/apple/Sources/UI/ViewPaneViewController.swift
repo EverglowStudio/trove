@@ -11,10 +11,14 @@ final class ViewPaneViewController: UIViewController {
     static let searchDebounceNanoseconds: UInt64 = 250_000_000
 
     let host: UiHostController
-    let tabId: String
+    /// Mutable owning tab ID updated across cross-tab reparenting (3A-P1-7).
+    var tabId: String
     let paneId: String
     let sessionId: String
     let viewId: String
+    let initialContext: ViewPaneContext?
+
+    private var resolvedTabId: String { host.currentTabId(forPaneId: paneId) ?? tabId }
 
     private(set) var currentSnapshot: ViewSnapshot?
     private(set) var currentConnection: ConnectionSnapshot?
@@ -34,11 +38,17 @@ final class ViewPaneViewController: UIViewController {
 
     private var viewToken: UUID?
     private var connectionToken: UUID?
+    private var thumbnailImageToken: UUID?
     private var sessionOpenTask: Task<Void, Never>?
     private var lastReportedWidth: Double = 0
     private var searchDebounceTask: Task<Void, Never>?
     private var isInspectorManuallyHidden = false
     private var lastSubmittedSearchFromSnapshot: String = ""
+    private var lastNextPageRequestKey: String?
+    private var lastPrevPageRequestKey: String?
+    private var lastRestoredAnchorKey: String?
+    private var wasSearchActive = false
+    private var lastSyncedWorkspaceContext: ViewPaneContext?
 
     // Top 36pt single-row toolbar
     private let toolbarView = UIView()
@@ -46,6 +56,7 @@ final class ViewPaneViewController: UIViewController {
     private let layoutSegmented = UISegmentedControl(items: ["List", "Gallery", "Column"])
     private let layoutCompactButton = UIButton(type: .system)
     private let searchToggleButton = UIButton(type: .system)
+    private let searchActivePillButton = UIButton(type: .system)
     private let searchField = UITextField()
     private let searchExitButton = UIButton(type: .system)
     private let rerandomizeButton = UIButton(type: .system)
@@ -93,13 +104,15 @@ final class ViewPaneViewController: UIViewController {
         tabId: String,
         paneId: String,
         sessionId: String,
-        viewId: String
+        viewId: String,
+        initialContext: ViewPaneContext? = nil
     ) {
         self.host = host
         self.tabId = tabId
         self.paneId = paneId
         self.sessionId = sessionId
         self.viewId = viewId
+        self.initialContext = initialContext
         self.inspectorController = InspectorViewController(host: host, paneId: paneId)
         super.init(nibName: nil, bundle: nil)
     }
@@ -113,11 +126,15 @@ final class ViewPaneViewController: UIViewController {
         searchDebounceTask?.cancel()
         let host = self.host
         let sessionId = self.sessionId
+        let paneId = self.paneId
         let vTok = viewToken
         let cTok = connectionToken
+        let tTok = thumbnailImageToken
         Task { @MainActor in
             if let vTok { host.removeViewObserver(sessionId: sessionId, token: vTok) }
             if let cTok { host.removeConnectionObserver(cTok) }
+            if let tTok { host.removeThumbnailImageObserver(tTok) }
+            await host.clearGalleryThumbnailViewport(paneId: paneId)
         }
     }
 
@@ -140,10 +157,46 @@ final class ViewPaneViewController: UIViewController {
         connectionToken = host.observeConnection { [weak self] conn in
             self?.applyConnectionSnapshot(conn)
         }
+        thumbnailImageToken = host.observeThumbnailImage { [weak self] key, image in
+            self?.applyDecodedThumbnail(key: key, image: image)
+        }
+
+        // 3A-P1-8 & 3A-P1-13: Restore initial context + persisted device list column preferences,
+        // and replay measured viewport width right after async ViewSession acquisition!
+        let openContextJson: String?
+        if let ctx = initialContext {
+            let payload = ViewOpenContextPayload(
+                layout: ctx.layout,
+                columnPath: ctx.columnPath,
+                queryOverrideJson: ctx.queryOverrideJson,
+                selection: ctx.selection,
+                anchor: ctx.anchor,
+                listColumnPrefs: host.loadListColumnPreferences(forViewId: viewId)
+            )
+            openContextJson = try? UiJson.encode(payload)
+        } else if let savedPrefs = host.loadListColumnPreferences(forViewId: viewId) {
+            let payload = ViewOpenContextPayload(listColumnPrefs: savedPrefs)
+            openContextJson = try? UiJson.encode(payload)
+        } else {
+            openContextJson = nil
+        }
 
         sessionOpenTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            _ = try? await self.host.ensureViewSession(sessionId: self.sessionId, viewId: self.viewId)
+            _ = try? await self.host.ensureViewSession(
+                sessionId: self.sessionId,
+                viewId: self.viewId,
+                contextJson: openContextJson
+            )
+            // 3A-P1-13: Replay measured content width immediately after ViewSession opens.
+            let measuredWidth = Double(self.contentArea.bounds.width)
+            if measuredWidth > 20 {
+                self.lastReportedWidth = measuredWidth
+                _ = await self.host.dispatchView(
+                    sessionId: self.sessionId,
+                    .setAvailableWidth(width: measuredWidth)
+                )
+            }
         }
     }
 
@@ -162,10 +215,7 @@ final class ViewPaneViewController: UIViewController {
         let contentWidth = Double(contentArea.bounds.width)
         if contentWidth > 20, abs(contentWidth - lastReportedWidth) > 2.0 {
             lastReportedWidth = contentWidth
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                _ = await self.host.dispatchView(sessionId: self.sessionId, .setAvailableWidth(width: contentWidth))
-            }
+            dispatchViewIntent(.setAvailableWidth(width: contentWidth))
         }
 
         if currentSnapshot?.layout == .gallery {
@@ -176,6 +226,79 @@ final class ViewPaneViewController: UIViewController {
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
         withdrawThumbnailViewport()
+    }
+
+    // MARK: - List/Gallery/Column Keyboard Navigation (3A-P1-12)
+
+    func selectPreviousRow() {
+        guard let rows = currentSnapshot?.rows, !rows.isEmpty else { return }
+        if let sel = currentSnapshot?.selection,
+           let idx = rows.firstIndex(where: { $0.rowId == sel })
+        {
+            let prev = max(0, idx - 1)
+            selectRowAndScrollVisible(rows[prev], at: prev)
+        } else {
+            selectRowAndScrollVisible(rows[0], at: 0)
+        }
+    }
+
+    func selectNextRow() {
+        guard let rows = currentSnapshot?.rows, !rows.isEmpty else { return }
+        if let sel = currentSnapshot?.selection,
+           let idx = rows.firstIndex(where: { $0.rowId == sel })
+        {
+            let next = min(rows.count - 1, idx + 1)
+            selectRowAndScrollVisible(rows[next], at: next)
+        } else {
+            selectRowAndScrollVisible(rows[0], at: 0)
+        }
+    }
+
+    func handleNavigateLeftKey() {
+        guard let snap = currentSnapshot else { return }
+        switch snap.layout {
+        case .column:
+            dispatchViewIntent(.columnBack)
+        case .gallery, .list:
+            selectPreviousRow()
+        }
+    }
+
+    func handleNavigateRightKey() {
+        guard let snap = currentSnapshot else { return }
+        switch snap.layout {
+        case .column:
+            if let nav = snap.columnNavigator,
+               let activeCol = nav.columns.last,
+               let selId = activeCol.selection
+            {
+                dispatchViewIntent(.columnSelectEntry(columnIndex: activeCol.columnIndex, rowId: selId))
+            }
+        case .gallery, .list:
+            selectNextRow()
+        }
+    }
+
+    func openOrPreviewSelectedRow() {
+        guard let snap = currentSnapshot else { return }
+        let targetRow: ViewRow?
+        if let sel = snap.selection {
+            targetRow = snap.rows.first(where: { $0.rowId == sel })
+        } else {
+            targetRow = snap.rows.first
+        }
+        guard let row = targetRow else { return }
+        dispatchViewIntent(.openMedia(rowId: row.rowId, memberIndex: nil))
+    }
+
+    private func selectRowAndScrollVisible(_ row: ViewRow, at index: Int) {
+        selectRowForInspector(row)
+        let indexPath = IndexPath(item: index, section: 0)
+        if currentSnapshot?.layout == .list, index < listCollectionView.numberOfItems(inSection: 0) {
+            listCollectionView.scrollToItem(at: indexPath, at: .centeredVertically, animated: false)
+        } else if currentSnapshot?.layout == .gallery, index < galleryCollectionView.numberOfItems(inSection: 0) {
+            galleryCollectionView.scrollToItem(at: indexPath, at: .centeredVertically, animated: false)
+        }
     }
 
     // MARK: - Degradation & External Focus Hooks
@@ -303,6 +426,13 @@ final class ViewPaneViewController: UIViewController {
         searchToggleButton.accessibilityLabel = "Search"
         searchToggleButton.addTarget(self, action: #selector(handleSearchToggleTapped), for: .touchUpInside)
 
+        searchActivePillButton.titleLabel?.font = .systemFont(ofSize: 11, weight: .medium)
+        searchActivePillButton.layer.cornerRadius = 10
+        searchActivePillButton.backgroundColor = UIColor.tintColor.withAlphaComponent(0.14)
+        searchActivePillButton.isHidden = true
+        searchActivePillButton.accessibilityIdentifier = "trove.view.search-active-pill"
+        searchActivePillButton.addTarget(self, action: #selector(handleSearchToggleTapped), for: .touchUpInside)
+
         searchField.placeholder = "Search…"
         searchField.borderStyle = .roundedRect
         searchField.font = .systemFont(ofSize: 12)
@@ -365,6 +495,7 @@ final class ViewPaneViewController: UIViewController {
             layoutCompactButton,
             spacer,
             searchToggleButton,
+            searchActivePillButton,
             searchField,
             searchExitButton,
             rerandomizeButton,
@@ -429,21 +560,38 @@ final class ViewPaneViewController: UIViewController {
         }
         inspectorController.onOpenMember = { [weak self] member in
             guard let self else { return }
+            let inspSnap = self.inspectorController.currentSnapshot
+            // 3A-P1-10: Honor Rust multi-work disambiguation & orphan preview-only semantics!
+            if case let .ambiguousMultiWork(_, _, chosenWorkId, _, _) = inspSnap.detail?.disambiguation,
+               chosenWorkId == nil
+            {
+                return
+            }
+            let isOrphan: Bool
+            if case .orphanFile = inspSnap.detail?.disambiguation {
+                isOrphan = true
+            } else {
+                isOrphan = false
+            }
+            let resolvedWorkId: String? = isOrphan ? nil : inspSnap.resolvedWorkId
+            let resolvedArtifactId: String? = isOrphan ? nil : (inspSnap.resolvedArtifactId ?? member.artifactId)
+            let resolvedBindingId: String? = isOrphan ? nil : (inspSnap.resolvedBindingId ?? member.bindingId)
             let binding = MediaPaneBinding(
                 title: member.title,
                 rowId: member.fileId,
-                workId: self.inspectorController.resolvedWorkIdForWrite,
-                artifactId: member.artifactId,
-                bindingId: member.bindingId,
+                workId: resolvedWorkId,
+                artifactId: resolvedArtifactId,
+                bindingId: resolvedBindingId,
                 fileId: member.fileId,
                 expectedHash: member.expectedHash,
                 expectedSize: member.expectedSize,
                 aliasOccurrence: nil,
                 mediaKind: member.mediaKind
             )
+            let currentTab = self.resolvedTabId
             Task { @MainActor in
                 _ = await self.host.dispatchWorkspace(.doubleClickMedia(
-                    tabId: self.tabId,
+                    tabId: currentTab,
                     paneId: self.paneId,
                     media: binding
                 ))
@@ -478,34 +626,38 @@ final class ViewPaneViewController: UIViewController {
             guard let self else { return }
             self.headerSortTriggerCount += 1
             self.lastSortedFieldKey = fieldKey
-            Task { @MainActor in
-                _ = await self.host.dispatchView(
-                    sessionId: self.sessionId,
-                    .runAction(
-                        actionKey: "sort_column",
-                        rowId: nil,
-                        commandId: "cmd-sort-\(UUID().uuidString)",
-                        payload: .object(["field_key": .string(fieldKey)])
-                    )
-                )
-            }
+            // 3A-P1-14: Dispatch typed Rust `ViewIntent.sortByField` so FieldRegistry validates and requeries!
+            self.dispatchViewIntent(.sortByField(fieldKey: fieldKey, direction: nil))
         }
         stickyHeaderView.onResizeColumn = { [weak self] fieldKey, newWidth in
             guard let self else { return }
             Task { @MainActor in
-                _ = await self.host.dispatchView(
+                await self.sessionOpenTask?.value
+                if let updated = await self.host.dispatchView(
                     sessionId: self.sessionId,
                     .resizeListColumn(fieldKey: fieldKey, width: newWidth)
-                )
+                ) {
+                    // 3A-P1-13: Persist updated column preferences for restart recovery.
+                    self.host.saveListColumnPreferences(
+                        ListColumnPreferences(columns: updated.listColumns.visibleColumns),
+                        forViewId: self.viewId
+                    )
+                }
             }
         }
         stickyHeaderView.onReorderColumn = { [weak self] fromIdx, toIdx in
             guard let self else { return }
             Task { @MainActor in
-                _ = await self.host.dispatchView(
+                await self.sessionOpenTask?.value
+                if let updated = await self.host.dispatchView(
                     sessionId: self.sessionId,
                     .reorderListColumn(fromIndex: fromIdx, toIndex: toIdx)
-                )
+                ) {
+                    self.host.saveListColumnPreferences(
+                        ListColumnPreferences(columns: updated.listColumns.visibleColumns),
+                        forViewId: self.viewId
+                    )
+                }
             }
         }
         listContainer.addSubview(stickyHeaderView)
@@ -735,15 +887,31 @@ final class ViewPaneViewController: UIViewController {
         rerandomizeButton.isHidden = !snapshot.capabilities.canRerandomize
         editViewButton.isHidden = currentDegradation.collapsedSearchAndSecondaryTools || !snapshot.capabilities.canEditView
 
-        // Inline search state sync without clobbering active IME composition.
-        if snapshot.search.inputExpanded || snapshot.search.isActive {
+        let previousSearchActive = wasSearchActive
+        wasSearchActive = snapshot.search.isActive
+
+        // 3A-P1-11: Drive search field expansion strictly from `snapshot.search.inputExpanded`
+        // so blur collapses the text field WITHOUT clearing or hiding active query state!
+        if snapshot.search.inputExpanded {
             expandSearchField(becomeFirstResponder: false)
             if searchField.markedTextRange == nil && snapshot.search.queryText != lastSubmittedSearchFromSnapshot {
                 searchField.text = snapshot.search.queryText
                 lastSubmittedSearchFromSnapshot = snapshot.search.queryText
             }
+        } else if snapshot.search.isActive {
+            collapseSearchField(clearText: false)
+            searchToggleButton.isHidden = true
+            searchActivePillButton.isHidden = false
+            searchExitButton.isHidden = false
+            let q = snapshot.search.queryText.isEmpty ? "Search" : snapshot.search.queryText
+            searchActivePillButton.setTitle("  \(q)  ", for: .normal)
+            if searchField.markedTextRange == nil && snapshot.search.queryText != lastSubmittedSearchFromSnapshot {
+                searchField.text = snapshot.search.queryText
+                lastSubmittedSearchFromSnapshot = snapshot.search.queryText
+            }
         } else {
-            collapseSearchField()
+            collapseSearchField(clearText: true)
+            searchActivePillButton.isHidden = true
             lastSubmittedSearchFromSnapshot = ""
         }
 
@@ -775,7 +943,15 @@ final class ViewPaneViewController: UIViewController {
             let showHeader = !snapshot.listColumns.isCompact && snapshot.listColumns.showStickyHeader
             stickyHeaderView.isHidden = !showHeader
             stickyHeaderHeightConstraint.constant = showHeader ? Self.stickyHeaderHeight : 0
-            stickyHeaderView.configure(columns: snapshot.listColumns.visibleColumns)
+            let fittedAvailableWidth = contentArea.bounds.width > 1
+                ? Double(contentArea.bounds.width)
+                : snapshot.listColumns.availableWidth
+            stickyHeaderView.configure(
+                columns: snapshot.listColumns.visibleColumns,
+                availableWidth: fittedAvailableWidth,
+                activeSortField: snapshot.activeSortField,
+                activeSortDirection: snapshot.activeSortDirection
+            )
             listCollectionView.reloadData()
 
         case .gallery:
@@ -784,6 +960,52 @@ final class ViewPaneViewController: UIViewController {
 
         case .column:
             renderColumns(snapshot.columnNavigator)
+        }
+
+        // 3A-P1-11: Restore visual scroll anchor after exiting search or relocating a page.
+        if let anchorRowId = snapshot.anchor?.rowId,
+           !snapshot.rows.isEmpty,
+           let idx = snapshot.rows.firstIndex(where: { $0.rowId == anchorRowId })
+        {
+            let anchorKey = "\(snapshot.generation)-\(anchorRowId)"
+            let exitedSearch = previousSearchActive && !snapshot.search.isActive
+            if exitedSearch || lastRestoredAnchorKey != anchorKey {
+                lastRestoredAnchorKey = anchorKey
+                let indexPath = IndexPath(item: idx, section: 0)
+                if snapshot.layout == .list, idx < listCollectionView.numberOfItems(inSection: 0) {
+                    listCollectionView.layoutIfNeeded()
+                    listCollectionView.scrollToItem(at: indexPath, at: .top, animated: false)
+                } else if snapshot.layout == .gallery, idx < galleryCollectionView.numberOfItems(inSection: 0) {
+                    galleryCollectionView.layoutIfNeeded()
+                    galleryCollectionView.scrollToItem(at: indexPath, at: .top, animated: false)
+                }
+            }
+        }
+
+        // 3A-P1-8: Sync context changes back to Workspace so split clones & restart preserve full context.
+        syncContextToWorkspaceIfChanged(snapshot)
+    }
+
+    private func syncContextToWorkspaceIfChanged(_ snapshot: ViewSnapshot) {
+        let context = ViewPaneContext(
+            viewId: snapshot.viewId,
+            layout: snapshot.layout,
+            queryOverrideJson: nil,
+            columnPath: snapshot.path,
+            selection: snapshot.selection,
+            anchor: snapshot.anchor,
+            searchQuery: snapshot.search.isActive ? snapshot.search.queryText : nil
+        )
+        guard context != lastSyncedWorkspaceContext else { return }
+        lastSyncedWorkspaceContext = context
+        let currentTab = resolvedTabId
+        Task { @MainActor [weak self] in
+            guard let self, !self.host.isClosed, !self.host.isAuthorizationRevoked else { return }
+            _ = await self.host.dispatchWorkspace(.updateViewContext(
+                tabId: currentTab,
+                paneId: self.paneId,
+                context: context
+            ))
         }
     }
 
@@ -961,31 +1183,32 @@ final class ViewPaneViewController: UIViewController {
         }
 
         thumbnailViewportGeneration += 1
-        let gen = thumbnailViewportGeneration
-        let viewportId = "gallery-\(paneId)"
+        let paneId = self.paneId
         Task { @MainActor [weak self] in
             guard let self else { return }
-            _ = await self.host.dispatchThumbnails(.setViewport(
-                viewportId: viewportId,
-                generation: gen,
+            await self.host.updateGalleryThumbnailViewport(
+                paneId: paneId,
                 visible: visibleRequests,
                 prefetch: prefetchRequests
-            ))
+            )
         }
     }
 
     private func withdrawThumbnailViewport() {
         thumbnailViewportGeneration += 1
-        let gen = thumbnailViewportGeneration
-        let viewportId = "gallery-\(paneId)"
+        let paneId = self.paneId
         Task { @MainActor [weak self] in
             guard let self else { return }
-            _ = await self.host.dispatchThumbnails(.setViewport(
-                viewportId: viewportId,
-                generation: gen,
-                visible: [],
-                prefetch: []
-            ))
+            await self.host.clearGalleryThumbnailViewport(paneId: paneId)
+        }
+    }
+
+    private func applyDecodedThumbnail(key: ThumbnailKey, image: UIImage?) {
+        guard currentSnapshot?.layout == .gallery else { return }
+        for cell in galleryCollectionView.visibleCells {
+            if let tile = cell as? GalleryTileCell, tile.currentThumbnailKey == key {
+                tile.applyThumbnailImage(image)
+            }
         }
     }
 
@@ -1027,15 +1250,17 @@ final class ViewPaneViewController: UIViewController {
             expectedHash: row.binding?.expectedHash ?? row.mediaRef?.expectedHash,
             expectedSize: row.binding?.expectedSize ?? row.mediaRef?.expectedSize
         )
+        let currentTab = resolvedTabId
         Task { @MainActor in
             _ = await host.dispatchView(sessionId: sessionId, .select(rowId: row.rowId))
-            _ = await host.dispatchWorkspace(.singleClickRow(tabId: tabId, paneId: paneId, selection: selection))
+            _ = await host.dispatchWorkspace(.singleClickRow(tabId: currentTab, paneId: paneId, selection: selection))
             _ = await host.dispatchInspector(paneId: paneId, .select(target: target))
         }
     }
 
     private func expandSearchField(becomeFirstResponder: Bool) {
         searchToggleButton.isHidden = true
+        searchActivePillButton.isHidden = true
         searchField.isHidden = false
         searchExitButton.isHidden = false
         if becomeFirstResponder {
@@ -1043,14 +1268,16 @@ final class ViewPaneViewController: UIViewController {
         }
     }
 
-    private func collapseSearchField() {
+    private func collapseSearchField(clearText: Bool = true) {
         searchField.isHidden = true
         searchExitButton.isHidden = true
         searchToggleButton.isHidden = false
         if searchField.isFirstResponder {
             searchField.resignFirstResponder()
         }
-        searchField.text = ""
+        if clearText {
+            searchField.text = ""
+        }
     }
 
     private func switchLayout(_ layout: ViewLayout) {
@@ -1089,7 +1316,7 @@ final class ViewPaneViewController: UIViewController {
                 .runAction(
                     actionKey: "rerandomize",
                     rowId: nil,
-                    commandId: "cmd-rerandomize-\(UUID().uuidString)",
+                    commandId: UUIDv7.generate(),
                     payload: .null
                 )
             )
@@ -1176,12 +1403,8 @@ extension ViewPaneViewController: UITextFieldDelegate {
     }
 
     func textFieldDidEndEditing(_ textField: UITextField) {
-        let text = (textField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-        if text.isEmpty {
-            Task { @MainActor in
-                _ = await host.dispatchView(sessionId: sessionId, .collapseSearchInput)
-            }
-        }
+        // 3A-P1-11: Blur ALWAYS collapses the search input WITHOUT clearing active query text!
+        dispatchViewIntent(.collapseSearchInput)
     }
 }
 
@@ -1204,9 +1427,13 @@ extension ViewPaneViewController: UICollectionViewDataSource, UICollectionViewDe
                 withReuseIdentifier: CompactListRowCell.reuseId,
                 for: indexPath
             ) as! CompactListRowCell
+            let fittedAvailableWidth = contentArea.bounds.width > 1
+                ? Double(contentArea.bounds.width)
+                : snapshot.listColumns.availableWidth
             cell.configure(
                 row: row,
                 columnsLayout: snapshot.listColumns,
+                availableWidth: fittedAvailableWidth,
                 selected: isSelected
             )
             return cell
@@ -1215,7 +1442,9 @@ extension ViewPaneViewController: UICollectionViewDataSource, UICollectionViewDe
                 withReuseIdentifier: GalleryTileCell.reuseId,
                 for: indexPath
             ) as! GalleryTileCell
-            cell.configure(row: row, selected: isSelected)
+            let thumbKey = Self.thumbnailRequest(for: row, tileWidth: galleryTileWidth)?.key
+            let decoded = thumbKey.flatMap { host.decodedThumbnail(for: $0) }
+            cell.configure(row: row, selected: isSelected, thumbnailKey: thumbKey, thumbnailImage: decoded)
             return cell
         }
     }
@@ -1243,6 +1472,7 @@ extension ViewPaneViewController: UICollectionViewDataSource, UICollectionViewDe
         guard let snapshot = currentSnapshot else { return }
         if scrollView === galleryCollectionView && snapshot.layout == .gallery {
             syncGalleryThumbnailViewport()
+            triggerDirectionalPaginationIfNeeded(for: galleryCollectionView, snapshot: snapshot)
         }
         if scrollView === listCollectionView && snapshot.layout == .list {
             let visible = listCollectionView.indexPathsForVisibleItems.sorted()
@@ -1250,14 +1480,68 @@ extension ViewPaneViewController: UICollectionViewDataSource, UICollectionViewDe
                 snapshot.rows.indices.contains(idx.item) ? snapshot.rows[idx.item].rowId : nil
             }
             if let first = ids.first {
-                Task { @MainActor in
-                    _ = await host.dispatchView(
-                        sessionId: sessionId,
-                        .setVisible(firstVisibleRowId: first, visibleRowIds: ids)
-                    )
-                }
+                dispatchViewIntent(.setVisible(firstVisibleRowId: first, visibleRowIds: ids))
             }
+            triggerDirectionalPaginationIfNeeded(for: listCollectionView, snapshot: snapshot)
         }
+    }
+
+    /// 3A-P1-1: Trigger directional next/previous page fetches when scrolling near boundaries.
+    private func triggerDirectionalPaginationIfNeeded(
+        for collectionView: UICollectionView,
+        snapshot: ViewSnapshot
+    ) {
+        guard snapshot.phase != .loading, !snapshot.rows.isEmpty else { return }
+        let pageKey = "\(snapshot.generation)-\(snapshot.rows.count)"
+        let visibleItems = collectionView.indexPathsForVisibleItems.map(\.item)
+        let maxVisible = visibleItems.max() ?? 0
+        let minVisible = visibleItems.min() ?? 0
+        let nearBottom = (collectionView.contentSize.height > 0 &&
+            collectionView.contentOffset.y + collectionView.bounds.height >= collectionView.contentSize.height - 160)
+            || maxVisible >= max(0, snapshot.rows.count - 3)
+        let nearTop = collectionView.contentOffset.y <= 80 || minVisible <= 2
+
+        if snapshot.hasNext && nearBottom && lastNextPageRequestKey != pageKey {
+            lastNextPageRequestKey = pageKey
+            dispatchViewIntent(.requestPage(direction: .next))
+        } else if snapshot.hasPrevious && nearTop && lastPrevPageRequestKey != pageKey {
+            lastPrevPageRequestKey = pageKey
+            dispatchViewIntent(.requestPage(direction: .prev))
+        }
+    }
+}
+
+// MARK: - Fitted Column Width Calculation (3A-P1-13: Fits 494pt..640pt Without Horizontal Overflow)
+
+enum ListColumnWidthFitter {
+    static func fittedWidths(for columns: [ListColumnSpec], availableWidth: Double) -> [Double] {
+        guard !columns.isEmpty else { return [] }
+        let preferred = columns.map { max($0.minWidth, $0.width) }
+        guard availableWidth > 1 else { return preferred }
+        let totalPreferred = preferred.reduce(0, +)
+        guard totalPreferred > availableWidth else { return preferred }
+        let totalMin = columns.map(\.minWidth).reduce(0, +)
+        if availableWidth <= totalMin {
+            return columns.map(\.minWidth)
+        }
+        let excessAvailable = availableWidth - totalMin
+        let totalShrinkable = max(1e-6, totalPreferred - totalMin)
+        return zip(columns, preferred).map { col, pref in
+            let share = (pref - col.minWidth) / totalShrinkable
+            return col.minWidth + excessAvailable * share
+        }
+    }
+
+    static func isTitleFieldKey(_ key: String) -> Bool {
+        key == "work.title" || key == "file.title" || key == "dir.name"
+            || key == "item.title" || key == "search.title" || key == "title"
+    }
+
+    static func ratingValue(in row: ViewRow) -> RowFieldValue? {
+        row.fieldValue(for: "work.rating100")
+            ?? row.fieldValue(for: "dir.rating100")
+            ?? row.fieldValue(for: "search.rating100")
+            ?? row.fieldValue(for: "rating")
     }
 }
 
@@ -1270,6 +1554,9 @@ final class StickyListHeaderView: UIView, UIGestureRecognizerDelegate {
     var onReorderColumn: ((Int, Int) -> Void)?
 
     private(set) var columns: [ListColumnSpec] = []
+    private(set) var renderedColumnWidths: [Double] = []
+    private(set) var activeSortField: String?
+    private(set) var activeSortDirection: OrderDirection?
     private var columnViews: [HeaderColumnView] = []
     private var isDraggingAnyHeader = false
 
@@ -1307,13 +1594,29 @@ final class StickyListHeaderView: UIView, UIGestureRecognizerDelegate {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    func configure(columns: [ListColumnSpec]) {
+    func configure(
+        columns: [ListColumnSpec],
+        availableWidth: Double = 0,
+        activeSortField: String? = nil,
+        activeSortDirection: OrderDirection? = nil
+    ) {
         self.columns = columns
+        self.activeSortField = activeSortField
+        self.activeSortDirection = activeSortDirection
+        let widths = ListColumnWidthFitter.fittedWidths(for: columns, availableWidth: availableWidth)
+        self.renderedColumnWidths = widths
+
         stackView.arrangedSubviews.forEach { $0.removeFromSuperview() }
         columnViews.removeAll()
 
         for (index, col) in columns.enumerated() {
-            let item = HeaderColumnView(index: index, spec: col)
+            let sortDir: OrderDirection? = (activeSortField == col.fieldKey) ? activeSortDirection : nil
+            let item = HeaderColumnView(
+                index: index,
+                spec: col,
+                fittedWidth: widths[index],
+                sortDirection: sortDir
+            )
             item.onTapSort = { [weak self] fieldKey in
                 guard let self, !self.isDraggingAnyHeader else { return }
                 self.onSortColumn?(fieldKey)
@@ -1378,16 +1681,22 @@ final class StickyListHeaderView: UIView, UIGestureRecognizerDelegate {
         private var suppressNextTap = false
         private var initialWidth: Double = 0
 
-        init(index: Int, spec: ListColumnSpec) {
+        init(index: Int, spec: ListColumnSpec, fittedWidth: Double, sortDirection: OrderDirection?) {
             self.index = index
             self.spec = spec
             super.init(frame: .zero)
             translatesAutoresizingMaskIntoConstraints = false
             accessibilityIdentifier = "trove.view.list.header.\(spec.fieldKey)"
 
-            titleLabel.text = spec.label
+            if let sortDirection {
+                let arrow = sortDirection == .asc ? " ↑" : " ↓"
+                titleLabel.text = spec.label + arrow
+                titleLabel.textColor = .label
+            } else {
+                titleLabel.text = spec.label
+                titleLabel.textColor = .secondaryLabel
+            }
             titleLabel.font = .systemFont(ofSize: 11, weight: .semibold)
-            titleLabel.textColor = .secondaryLabel
             titleLabel.lineBreakMode = .byTruncatingTail
             titleLabel.translatesAutoresizingMaskIntoConstraints = false
             addSubview(titleLabel)
@@ -1398,7 +1707,7 @@ final class StickyListHeaderView: UIView, UIGestureRecognizerDelegate {
             addSubview(resizeHandle)
 
             NSLayoutConstraint.activate([
-                widthAnchor.constraint(equalToConstant: CGFloat(max(spec.minWidth, spec.width))),
+                widthAnchor.constraint(equalToConstant: CGFloat(fittedWidth)),
                 titleLabel.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 8),
                 titleLabel.trailingAnchor.constraint(equalTo: resizeHandle.leadingAnchor, constant: -4),
                 titleLabel.centerYAnchor.constraint(equalTo: centerYAnchor),
@@ -1504,13 +1813,18 @@ private final class CompactListRowCell: UICollectionViewCell {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    func configure(row: ViewRow, columnsLayout: ListColumnsLayoutSnapshot, selected: Bool) {
+    func configure(
+        row: ViewRow,
+        columnsLayout: ListColumnsLayoutSnapshot,
+        availableWidth: Double,
+        selected: Bool
+    ) {
         contentView.backgroundColor = selected ? UIColor.tintColor.withAlphaComponent(0.14) : .clear
         stackView.arrangedSubviews.forEach { $0.removeFromSuperview() }
         accessibilityIdentifier = "trove.view.list.row.\(row.rowId)"
 
         if columnsLayout.isCompact || columnsLayout.visibleColumns.isEmpty {
-            // Narrow single-row compact auto-collapse: title + concise metadata summary.
+            // Narrow single-row compact auto-collapse: title + concise metadata summary using canonical field keys (3A-P1-13).
             let title = UILabel()
             title.text = row.title
             title.font = .systemFont(ofSize: 13, weight: .medium)
@@ -1519,7 +1833,7 @@ private final class CompactListRowCell: UICollectionViewCell {
             title.translatesAutoresizingMaskIntoConstraints = false
 
             let summary = UILabel()
-            let ratingText = row.fieldValue(for: "rating")?.value.formattedShort
+            let ratingText = ListColumnWidthFitter.ratingValue(in: row)?.value.formattedShort
             let parts = [row.subtitle, ratingText].compactMap { $0 }.filter { !$0.isEmpty && $0 != "—" }
             summary.text = parts.joined(separator: " • ")
             summary.font = .systemFont(ofSize: 11)
@@ -1537,33 +1851,40 @@ private final class CompactListRowCell: UICollectionViewCell {
             return
         }
 
-        // Wide mode: align each cell strictly with the sticky column widths.
-        for col in columnsLayout.visibleColumns {
+        // Wide mode: align each cell strictly with fitted sticky column widths (3A-P1-13).
+        let widths = ListColumnWidthFitter.fittedWidths(
+            for: columnsLayout.visibleColumns,
+            availableWidth: availableWidth
+        )
+        for (col, colWidth) in zip(columnsLayout.visibleColumns, widths) {
+            let isTitle = ListColumnWidthFitter.isTitleFieldKey(col.fieldKey)
             let label = UILabel()
-            label.font = (col.fieldKey == "title") ? .systemFont(ofSize: 13, weight: .medium) : .systemFont(ofSize: 12)
-            label.textColor = (col.fieldKey == "title") ? .label : .secondaryLabel
+            label.font = isTitle ? .systemFont(ofSize: 13, weight: .medium) : .systemFont(ofSize: 12)
+            label.textColor = isTitle ? .label : .secondaryLabel
             label.lineBreakMode = .byTruncatingTail
-            if col.fieldKey == "title" {
+            if isTitle {
                 label.text = "  " + row.title
             } else if let fv = row.fieldValue(for: col.fieldKey) {
                 label.text = "  " + fv.value.formattedShort
             } else {
                 label.text = "  —"
             }
-            label.widthAnchor.constraint(equalToConstant: CGFloat(max(col.minWidth, col.width))).isActive = true
+            label.widthAnchor.constraint(equalToConstant: CGFloat(colWidth)).isActive = true
             stackView.addArrangedSubview(label)
         }
     }
 }
 
-// MARK: - Gallery Cover Tile Cell (Fixed Placeholder Geometry)
+// MARK: - Gallery Cover Tile Cell (Fixed Placeholder Geometry + Real Decoded Thumbnail Surface 3A-P1-15)
 
-private final class GalleryTileCell: UICollectionViewCell {
+final class GalleryTileCell: UICollectionViewCell {
     static let reuseId = "GalleryTileCell"
 
     private let placeholderView = UIView()
+    let thumbnailImageView = UIImageView()
     private let badgeLabel = UILabel()
     private let titleLabel = UILabel()
+    private(set) var currentThumbnailKey: ThumbnailKey?
 
     override init(frame: CGRect) {
         super.init(frame: frame)
@@ -1572,8 +1893,15 @@ private final class GalleryTileCell: UICollectionViewCell {
         contentView.backgroundColor = .secondarySystemBackground
 
         placeholderView.backgroundColor = .tertiarySystemFill
+        placeholderView.clipsToBounds = true
         placeholderView.translatesAutoresizingMaskIntoConstraints = false
         contentView.addSubview(placeholderView)
+
+        thumbnailImageView.contentMode = .scaleAspectFill
+        thumbnailImageView.clipsToBounds = true
+        thumbnailImageView.translatesAutoresizingMaskIntoConstraints = false
+        thumbnailImageView.accessibilityIdentifier = "trove.view.gallery.tile.image"
+        placeholderView.addSubview(thumbnailImageView)
 
         badgeLabel.font = .systemFont(ofSize: 10, weight: .semibold)
         badgeLabel.textColor = .secondaryLabel
@@ -1592,6 +1920,11 @@ private final class GalleryTileCell: UICollectionViewCell {
             placeholderView.trailingAnchor.constraint(equalTo: contentView.trailingAnchor),
             placeholderView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor, constant: -32),
 
+            thumbnailImageView.topAnchor.constraint(equalTo: placeholderView.topAnchor),
+            thumbnailImageView.leadingAnchor.constraint(equalTo: placeholderView.leadingAnchor),
+            thumbnailImageView.trailingAnchor.constraint(equalTo: placeholderView.trailingAnchor),
+            thumbnailImageView.bottomAnchor.constraint(equalTo: placeholderView.bottomAnchor),
+
             badgeLabel.centerXAnchor.constraint(equalTo: placeholderView.centerXAnchor),
             badgeLabel.centerYAnchor.constraint(equalTo: placeholderView.centerYAnchor),
 
@@ -1604,12 +1937,31 @@ private final class GalleryTileCell: UICollectionViewCell {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-    func configure(row: ViewRow, selected: Bool) {
+    override func prepareForReuse() {
+        super.prepareForReuse()
+        currentThumbnailKey = nil
+        thumbnailImageView.image = nil
+        badgeLabel.isHidden = false
+    }
+
+    func configure(
+        row: ViewRow,
+        selected: Bool,
+        thumbnailKey: ThumbnailKey? = nil,
+        thumbnailImage: UIImage? = nil
+    ) {
+        currentThumbnailKey = thumbnailKey
         titleLabel.text = row.title
         badgeLabel.text = row.mediaRef?.mediaKind.rawValue.uppercased() ?? "ITEM"
+        applyThumbnailImage(thumbnailImage)
         contentView.layer.borderWidth = selected ? 2 : 0
         contentView.layer.borderColor = selected ? UIColor.tintColor.cgColor : nil
         accessibilityIdentifier = "trove.view.gallery.tile.\(row.rowId)"
+    }
+
+    func applyThumbnailImage(_ image: UIImage?) {
+        thumbnailImageView.image = image
+        badgeLabel.isHidden = (image != nil)
     }
 }
 

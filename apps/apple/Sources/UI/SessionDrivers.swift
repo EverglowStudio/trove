@@ -94,6 +94,8 @@ protocol UiAppDriver: AnyObject, Sendable {
     func openConnectionDriver() throws -> any UiConnectionDriver
     func openThumbnailsDriver() throws -> any UiThumbnailsDriver
     func openViewDriver(sessionId: String, viewId: String, specJson: String?) async throws -> any UiViewDriver
+    func openViewWithContextDriver(sessionId: String, viewId: String, specJson: String?, contextJson: String?) async throws -> any UiViewDriver
+    func openBatchViewDriver(sessionId: String, runCommandId: String, workIds: [String]) async throws -> any UiViewDriver
     func openInspectorDriver() throws -> any UiInspectorDriver
     func openMediaStageDriver(paneId: String) throws -> any UiMediaStageDriver
     func openViewEditorDriver(existingViewId: String?, canPublishMounts: Bool) async throws -> any UiViewEditorDriver
@@ -105,6 +107,49 @@ protocol UiAppDriver: AnyObject, Sendable {
 }
 
 extension UiAppDriver {
+    func openViewWithContextDriver(
+        sessionId: String,
+        viewId: String,
+        specJson: String?,
+        contextJson: String?
+    ) async throws -> any UiViewDriver {
+        let driver = try await openViewDriver(sessionId: sessionId, viewId: viewId, specJson: specJson)
+        if let contextJson, !contextJson.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let ctx = try? UiJson.decode(ViewOpenContextPayload.self, from: contextJson)
+        {
+            let layout = ctx.layout ?? .list
+            let queryOverride: AppViewQuery?
+            if let direct = ctx.queryOverride {
+                queryOverride = direct
+            } else if let qJson = ctx.queryOverrideJson, !qJson.isEmpty {
+                queryOverride = try? UiJson.decode(AppViewQuery.self, from: qJson)
+            } else {
+                queryOverride = nil
+            }
+            let intent = ViewIntent.restoreContext(
+                layout: layout,
+                path: ctx.path ?? ctx.columnPath ?? [],
+                queryOverride: queryOverride,
+                selection: ctx.selection,
+                anchor: ctx.anchorRowId,
+                listColumnPrefs: ctx.listColumnPrefs
+            )
+            if let encoded = try? UiJson.encode(intent) {
+                _ = try? await driver.dispatchJson(intentJson: encoded)
+            }
+        }
+        return driver
+    }
+
+    func openBatchViewDriver(
+        sessionId: String,
+        runCommandId: String,
+        workIds: [String]
+    ) async throws -> any UiViewDriver {
+        let viewId = "batch:\(runCommandId.trimmingCharacters(in: .whitespacesAndNewlines))"
+        return try await openViewDriver(sessionId: sessionId, viewId: viewId, specJson: nil)
+    }
+
     func openViewEditorDriver(existingViewId: String?, canPublishMounts: Bool) async throws -> any UiViewEditorDriver {
         throw UiHostError.viewEditorUnavailable
     }
@@ -149,6 +194,32 @@ extension TroveUiApp: UiAppDriver {
 
     func openViewDriver(sessionId: String, viewId: String, specJson: String?) async throws -> any UiViewDriver {
         try await openView(sessionId: sessionId, viewId: viewId, specJson: specJson)
+    }
+
+    func openViewWithContextDriver(
+        sessionId: String,
+        viewId: String,
+        specJson: String?,
+        contextJson: String?
+    ) async throws -> any UiViewDriver {
+        try await openViewWithContext(
+            sessionId: sessionId,
+            viewId: viewId,
+            specJson: specJson,
+            contextJson: contextJson
+        )
+    }
+
+    func openBatchViewDriver(
+        sessionId: String,
+        runCommandId: String,
+        workIds: [String]
+    ) async throws -> any UiViewDriver {
+        try await openBatchView(
+            sessionId: sessionId,
+            runCommandId: runCommandId,
+            workIds: workIds
+        )
     }
 
     func openInspectorDriver() throws -> any UiInspectorDriver {

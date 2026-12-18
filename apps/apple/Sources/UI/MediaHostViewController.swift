@@ -21,14 +21,24 @@ final class MediaHostViewController: UIViewController, UIDocumentPickerDelegate 
     private let readReceiptLabel = UILabel()
     private let errorLabel = UILabel()
 
-    // Action buttons preserving all accessibility identifiers
+    // Action buttons preserving all accessibility identifiers + reachable library/preview/remux controls (3A-P1-18)
     private let chooseButton = UIButton(type: .system)
+    private let openLibraryButton = UIButton(type: .system)
+    private let closeLibraryButton = UIButton(type: .system)
     private let openButton = UIButton(type: .system)
     private let closeButton = UIButton(type: .system)
     private let playAsVideoButton = UIButton(type: .system)
     private let readButton = UIButton(type: .system)
     private let cancelButton = UIButton(type: .system)
     private let releaseButton = UIButton(type: .system)
+    private let previewButton = UIButton(type: .system)
+    private let originalButton = UIButton(type: .system)
+    private let remuxPanel = UIStackView()
+    private let remuxHeaderLabel = UILabel()
+    private let remuxStreamsStack = UIStackView()
+    private let submitRemuxButton = UIButton(type: .system)
+    private let remuxOriginalButton = UIButton(type: .system)
+    private var pickingLibraryFolder = false
 
     // Embedded pure UIKit sub-surfaces
     private let videoControlsView: VideoControlsView
@@ -98,28 +108,50 @@ final class MediaHostViewController: UIViewController, UIDocumentPickerDelegate 
         errorLabel.accessibilityIdentifier = "trove.error"
 
         configureButton(chooseButton, title: "Choose File", id: "trove.choose", action: #selector(handleChoose))
+        configureButton(openLibraryButton, title: "Open Library", id: "trove.open-library", action: #selector(handleOpenLibrary))
+        configureButton(closeLibraryButton, title: "Close Library", id: "trove.close-library", action: #selector(handleCloseLibrary))
         configureButton(openButton, title: "Open", id: "trove.open", action: #selector(handleOpen))
         configureButton(closeButton, title: "Close", id: "trove.close", action: #selector(handleClose))
         configureButton(playAsVideoButton, title: "Play as Video", id: "trove.play-as-video", action: #selector(handlePlayAsVideo))
         configureButton(readButton, title: "Read", id: "trove.read", action: #selector(handleRead))
         configureButton(cancelButton, title: "Cancel", id: "trove.cancel", action: #selector(handleCancel))
         configureButton(releaseButton, title: "Release", id: "trove.release", action: #selector(handleRelease))
+        configureButton(previewButton, title: "Preview Image", id: "trove.library-preview", action: #selector(handleLibraryPreview))
+        configureButton(originalButton, title: "Original", id: "trove.library-original", action: #selector(handleLibraryOriginal))
+        configureButton(submitRemuxButton, title: "Create Remux MP4", id: "trove.remux-submit", action: #selector(handleSubmitRemux))
+        configureButton(remuxOriginalButton, title: "Open Original", id: "trove.remux-original", action: #selector(handleRemuxOriginal))
 
-        let row1 = UIStackView(arrangedSubviews: [chooseButton, openButton, closeButton, playAsVideoButton])
+        let row1 = UIStackView(arrangedSubviews: [chooseButton, openLibraryButton, closeLibraryButton, openButton, closeButton, playAsVideoButton])
         row1.axis = .horizontal
         row1.spacing = 6
         row1.distribution = .fillProportionally
 
-        let row2 = UIStackView(arrangedSubviews: [readButton, cancelButton, releaseButton])
+        let row2 = UIStackView(arrangedSubviews: [readButton, cancelButton, releaseButton, previewButton, originalButton])
         row2.axis = .horizontal
         row2.spacing = 6
         row2.distribution = .fillProportionally
+
+        remuxPanel.axis = .vertical
+        remuxPanel.spacing = 6
+        remuxPanel.isHidden = true
+        remuxPanel.accessibilityIdentifier = "trove.remux-panel"
+        remuxHeaderLabel.font = .systemFont(ofSize: 13, weight: .semibold)
+        remuxHeaderLabel.text = "Select Streams for MP4 Remux"
+        remuxStreamsStack.axis = .vertical
+        remuxStreamsStack.spacing = 4
+        let remuxActions = UIStackView(arrangedSubviews: [submitRemuxButton, remuxOriginalButton])
+        remuxActions.axis = .horizontal
+        remuxActions.spacing = 8
+        remuxPanel.addArrangedSubview(remuxHeaderLabel)
+        remuxPanel.addArrangedSubview(remuxStreamsStack)
+        remuxPanel.addArrangedSubview(remuxActions)
 
         for sub in [
             sourceNameLabel,
             lifecycleLabel,
             row1,
             row2,
+            remuxPanel,
             readReceiptLabel,
             errorLabel,
             selectedFilesView,
@@ -180,6 +212,9 @@ final class MediaHostViewController: UIViewController, UIDocumentPickerDelegate 
         }
 
         chooseButton.isEnabled = !model.transitioning && !model.quitting
+        openLibraryButton.isEnabled = !model.transitioning && !model.quitting
+        closeLibraryButton.isHidden = (model.library == nil)
+        closeLibraryButton.isEnabled = (model.library != nil && !model.quitting)
         openButton.isEnabled = model.canOpen
         closeButton.isEnabled = model.canCloseMedia
         playAsVideoButton.isHidden = !model.canPlayAsVideo
@@ -187,6 +222,42 @@ final class MediaHostViewController: UIViewController, UIDocumentPickerDelegate 
         readButton.isEnabled = model.canRead
         cancelButton.isEnabled = model.reading
         releaseButton.isEnabled = model.hasBytes
+        previewButton.isHidden = !model.canRequestLibraryPreview
+        previewButton.isEnabled = model.canRequestLibraryPreview
+        originalButton.isHidden = !model.canOpenLibraryOriginal && !model.isLibraryRemux
+        originalButton.isEnabled = model.canOpenLibraryOriginal || model.canOpenRemuxOriginal
+
+        // Sync Remux stream selection controls (3A-P1-18).
+        let showRemux = !model.remuxStreams.isEmpty
+        remuxPanel.isHidden = !showRemux
+        if showRemux {
+            remuxStreamsStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+            let selectedSet = Set(model.remuxSelection)
+            let selectableSet = Set(model.remuxDraft?.selectable ?? [])
+            for stream in model.remuxStreams {
+                let row = UIStackView()
+                row.axis = .horizontal
+                row.spacing = 8
+                row.alignment = .center
+                let toggle = UISwitch()
+                toggle.isOn = selectedSet.contains(stream.index)
+                toggle.isEnabled = selectableSet.contains(stream.index) && !model.transitioning
+                toggle.accessibilityIdentifier = "trove.remux-stream.\(stream.index)"
+                let streamIdx = stream.index
+                toggle.addAction(UIAction { [weak self] action in
+                    guard let sw = action.sender as? UISwitch else { return }
+                    self?.model.selectRemuxStream(streamIdx, selected: sw.isOn)
+                }, for: .valueChanged)
+                let lbl = UILabel()
+                lbl.font = .systemFont(ofSize: 12)
+                lbl.text = "#\(stream.index) \(stream.kind) (\(stream.codec))"
+                row.addArrangedSubview(toggle)
+                row.addArrangedSubview(lbl)
+                remuxStreamsStack.addArrangedSubview(row)
+            }
+            submitRemuxButton.isEnabled = model.canSubmitLibraryRemux
+            remuxOriginalButton.isEnabled = model.canOpenRemuxOriginal
+        }
 
         selectedFilesView.isHidden = model.selections.isEmpty
         videoControlsView.isHidden = (model.video == nil)
@@ -301,20 +372,47 @@ final class MediaHostViewController: UIViewController, UIDocumentPickerDelegate 
     // MARK: - Actions
 
     @objc private func handleChoose() {
+        pickingLibraryFolder = false
         let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.item], asCopy: false)
         picker.allowsMultipleSelection = true
         picker.delegate = self
         present(picker, animated: true)
     }
 
+    @objc private func handleOpenLibrary() {
+        pickingLibraryFolder = true
+        let picker = UIDocumentPickerViewController(forOpeningContentTypes: [.folder], asCopy: false)
+        picker.allowsMultipleSelection = false
+        picker.delegate = self
+        present(picker, animated: true)
+    }
+
+    @objc private func handleCloseLibrary() { model.closeLibrary() }
     @objc private func handleOpen() { model.setOpen(true) }
     @objc private func handleClose() { model.setOpen(false) }
     @objc private func handlePlayAsVideo() { model.playAsVideo() }
     @objc private func handleRead() { model.read() }
     @objc private func handleCancel() { model.cancelRead() }
     @objc private func handleRelease() { model.releaseBytes() }
+    @objc private func handleLibraryPreview() { model.requestLibraryPreview() }
+    @objc private func handleLibraryOriginal() {
+        if model.canOpenLibraryOriginal {
+            model.openLibraryOriginal()
+        } else if model.canOpenRemuxOriginal {
+            model.openRemuxOriginal()
+        }
+    }
+    @objc private func handleSubmitRemux() { model.submitLibraryRemux() }
+    @objc private func handleRemuxOriginal() { model.openRemuxOriginal() }
 
     func documentPicker(_ controller: UIDocumentPickerViewController, didPickDocumentsAt urls: [URL]) {
+        if pickingLibraryFolder {
+            pickingLibraryFolder = false
+            if let root = urls.first {
+                model.openLibrary(LibraryConfiguration(root: root, workspaceID: "default", location: .local))
+            }
+            return
+        }
         model.select(.success(urls))
     }
 }

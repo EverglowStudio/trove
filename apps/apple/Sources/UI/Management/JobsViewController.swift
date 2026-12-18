@@ -26,10 +26,12 @@ final class JobsViewController: UIViewController {
 
     let observerId = "apple-jobs-\(UUID().uuidString.prefix(8))"
     private var managementToken: UUID?
+    private var managementClearedToken: UUID?
     private var connectionToken: UUID?
     private var isObservingVisible = false
     private var didInitialLoad = false
     private var selectedStatusFilter: String?
+    private(set) var pendingFocusRunCommandId: String?
 
     private let headerBar = UIView()
     private let titleLabel = UILabel()
@@ -54,9 +56,11 @@ final class JobsViewController: UIViewController {
     deinit {
         let host = self.host
         let mToken = managementToken
+        let clearedToken = managementClearedToken
         let cToken = connectionToken
         Task { @MainActor in
             if let mToken { host.removeManagementObserver(mToken) }
+            if let clearedToken { host.removeManagementClearedObserver(clearedToken) }
             if let cToken { host.removeConnectionObserver(cToken) }
         }
     }
@@ -73,6 +77,9 @@ final class JobsViewController: UIViewController {
         managementToken = host.observeManagement { [weak self] mgmt in
             self?.applyActivitySnapshot(mgmt.activity)
         }
+        managementClearedToken = host.observeManagementCleared { [weak self] in
+            self?.handleManagementCleared()
+        }
         connectionToken = host.observeConnection { [weak self] conn in
             self?.currentConnection = conn
             self?.collectionView.reloadData()
@@ -81,6 +88,8 @@ final class JobsViewController: UIViewController {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        // 3B-P1-8: Bootstrap management session before loading jobs.
+        _ = try? host.ensureManagementSession()
         beginObservation()
         if !didInitialLoad, host.managementDriver != nil {
             didInitialLoad = true
@@ -142,11 +151,34 @@ final class JobsViewController: UIViewController {
         return batchVC
     }
 
+    /// Jumps to a job (even if off-page!), loading it via Rust `FocusOrLoadJob`, expanding it, and scrolling once loaded (3B-P1-15).
     func focusJob(runCommandId: String) {
-        if let job = jobsById[runCommandId], !job.expanded {
-            Task { @MainActor in
-                _ = await host.dispatchActivity(.setJobExpanded(runCommandId: runCommandId, expanded: true))
+        pendingFocusRunCommandId = runCommandId
+        _ = try? host.ensureManagementSession()
+        Task { @MainActor in
+            _ = await host.dispatchActivity(.focusOrLoadJob(runCommandId: runCommandId))
+        }
+    }
+
+    /// Immediately clears all cached activity & batch state on auth revocation or session replacement (3B-P0-4).
+    private func handleManagementCleared() {
+        currentSnapshot = nil
+        jobsById.removeAll()
+        acquiredObservationKeys.removeAll()
+        pendingFocusRunCommandId = nil
+        didInitialLoad = false
+        errorBannerView.isHidden = true
+        if let batchVC = presentedBatchController {
+            if batchVC.presentingViewController != nil || batchVC.navigationController?.presentingViewController != nil {
+                batchVC.dismiss(animated: false)
             }
+            presentedBatchController = nil
+        }
+        if isViewLoaded {
+            var emptySnap = NSDiffableDataSourceSnapshot<Int, Item>()
+            emptySnap.appendSections([0])
+            emptySnap.appendItems([.emptyState], toSection: 0)
+            dataSource.apply(emptySnap, animatingDifferences: false)
         }
     }
 
@@ -165,6 +197,19 @@ final class JobsViewController: UIViewController {
 
         rebuildCollectionSnapshot(activity)
         syncActiveObservations()
+
+        // 3B-P1-15: Retain pending focus until the off-page job arrives, then scroll to it cleanly.
+        if let targetFocus = pendingFocusRunCommandId ?? activity.focusedRunCommandId,
+           jobsById[targetFocus] != nil,
+           let indexPath = dataSource.indexPath(for: .job(runCommandId: targetFocus))
+        {
+            if pendingFocusRunCommandId == targetFocus {
+                pendingFocusRunCommandId = nil
+            }
+            if isViewLoaded, collectionView.window != nil {
+                collectionView.scrollToItem(at: indexPath, at: .centeredVertically, animated: true)
+            }
+        }
     }
 
     private func rebuildCollectionSnapshot(_ activity: ActivitySnapshot) {
@@ -192,6 +237,8 @@ final class JobsViewController: UIViewController {
             }
         }
         snap.appendItems(items, toSection: 0)
+        // 3B-P1-17: Reconfigure all visible items so Rust's periodic `observation_stale` ticks immediately suppress ETA!
+        snap.reconfigureItems(items)
         dataSource.apply(snap, animatingDifferences: false)
         collectionView.reloadData()
     }
@@ -411,7 +458,8 @@ final class JobsViewController: UIViewController {
     }
 
     @objc private func handleFilterChanged() {
-        let filters: [String?] = [nil, "running", "paused", "failed", "succeeded"]
+        // 3B-P1-16: Map Succeeded chip to `"completed"` matching `trove-management` status wire contract!
+        let filters: [String?] = [nil, "running", "paused", "failed", "completed"]
         let idx = statusFilterControl.selectedSegmentIndex
         selectedStatusFilter = filters.indices.contains(idx) ? filters[idx] : nil
         Task { @MainActor in
@@ -420,6 +468,7 @@ final class JobsViewController: UIViewController {
     }
 
     @objc private func handleRefresh() {
+        _ = try? host.ensureManagementSession()
         Task { @MainActor in
             _ = await host.dispatchActivity(.loadJobs(statusFilter: selectedStatusFilter, providerFilter: nil, reset: true))
         }

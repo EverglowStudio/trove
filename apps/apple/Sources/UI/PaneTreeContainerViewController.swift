@@ -33,7 +33,8 @@ final class PaneTreeContainerViewController: UIViewController {
     /// Stable registry keyed strictly by `pane_id` across splits, moves, merges, and tab switches.
     private(set) var paneControllers: [String: UIViewController] = [:]
     private var paneWrappers: [String: PaneWrapperView] = [:]
-    private var dividerViews: [SplitDividerHandleView] = []
+    /// Retained split divider handles keyed by `split_id` so dragging never destroys the active handle (3A-P1-17).
+    private var dividerViews: [String: SplitDividerHandleView] = [:]
 
     private let stackedBar = UIView()
     private let stackedControl = UISegmentedControl()
@@ -184,6 +185,10 @@ final class PaneTreeContainerViewController: UIViewController {
         let removedIds = Set(paneControllers.keys).subtracting(alivePanes.keys)
         for paneId in removedIds {
             if let vc = paneControllers.removeValue(forKey: paneId) {
+                // 3A-P0-2: Strongly retain retiring MediaStageViewController BEFORE removing its view from hierarchy!
+                if let mediaVC = vc as? MediaStageViewController {
+                    host.retainMediaParticipantForRetirement(paneId: paneId, participant: mediaVC)
+                }
                 vc.willMove(toParent: nil)
                 vc.view.removeFromSuperview()
                 vc.removeFromParent()
@@ -196,7 +201,13 @@ final class PaneTreeContainerViewController: UIViewController {
         // 3. Ensure every alive pane has a stable UIViewController & wrapper without ever replacing existing ones!
         for (paneId, entry) in alivePanes {
             if let existingWrapper = paneWrappers[paneId] {
+                // 3A-P1-7: Update owning tabId across cross-tab reparenting on BOTH wrapper and child controller!
                 existingWrapper.tabId = entry.tabId
+                if let mediaVC = paneControllers[paneId] as? MediaStageViewController {
+                    mediaVC.tabId = entry.tabId
+                } else if let viewVC = paneControllers[paneId] as? ViewPaneViewController {
+                    viewVC.tabId = entry.tabId
+                }
                 continue
             }
 
@@ -208,7 +219,8 @@ final class PaneTreeContainerViewController: UIViewController {
                     tabId: entry.tabId,
                     paneId: paneId,
                     sessionId: viewState.sessionId,
-                    viewId: viewState.context.viewId
+                    viewId: viewState.context.viewId,
+                    initialContext: viewState.context
                 )
             case .media:
                 controller = MediaStageViewController(
@@ -293,6 +305,48 @@ final class PaneTreeContainerViewController: UIViewController {
         rebuildDividers(layout.dividers, tabId: activeTab.tabId)
     }
 
+    /// Computes the union bounds of a split node's visible children for accurate nested divider dragging (3A-P1-17).
+    func splitBounds(for splitId: String, in node: PaneNode, layout: ComputedLayout) -> CGRect? {
+        switch node {
+        case .leaf:
+            return nil
+        case let .split(id, _, _, first, second):
+            if id == splitId {
+                let paneIds = first.collectPanes().map(\.paneId) + second.collectPanes().map(\.paneId)
+                var unionRect: CGRect?
+                for pid in paneIds {
+                    guard let paneLayout = layout.panes[pid], !paneLayout.degradation.stackedHidden else { continue }
+                    let r = paneLayout.frame.cgRect
+                    unionRect = unionRect.map { $0.union(r) } ?? r
+                }
+                return unionRect
+            }
+            return splitBounds(for: splitId, in: first, layout: layout)
+                ?? splitBounds(for: splitId, in: second, layout: layout)
+        }
+    }
+
+    /// Computes normalized drag ratio strictly within the owning split's subtree bounds (3A-P1-17).
+    func computeNestedSplitRatio(splitId: String, axis: SplitAxis, locationInCanvas: CGPoint) -> Double? {
+        guard let activeTab = currentWorkspace?.activeTab,
+              let layout = lastComputedLayout,
+              let bounds = splitBounds(for: splitId, in: activeTab.root, layout: layout)
+        else {
+            return nil
+        }
+        let raw: Double
+        if axis == .horizontal {
+            raw = Double((locationInCanvas.x - bounds.minX) / max(1, bounds.width))
+        } else {
+            raw = Double((locationInCanvas.y - bounds.minY) / max(1, bounds.height))
+        }
+        return max(0.1, min(0.9, raw))
+    }
+
+    func dividerHandleView(for splitId: String) -> UIView? {
+        dividerViews[splitId]
+    }
+
     private func updateStackedBar(layout: ComputedLayout, activeTab: WorkspaceTab) {
         guard let firstStacked = layout.degradation.stackedSubtrees.first, firstStacked.paneIds.count > 1 else {
             activeStackedSubtree = nil
@@ -324,13 +378,13 @@ final class PaneTreeContainerViewController: UIViewController {
     }
 
     private func rebuildDividers(_ dividers: [ComputedDivider], tabId: String) {
-        dividerViews.forEach { $0.removeFromSuperview() }
-        dividerViews.removeAll()
+        // 3A-P1-17: Retain live SplitDividerHandleViews by splitId across layout passes so an active drag gesture is never killed!
+        let aliveSplitIds = Set(dividers.map(\.splitId))
+        for obsoleteId in Set(dividerViews.keys).subtracting(aliveSplitIds) {
+            dividerViews.removeValue(forKey: obsoleteId)?.removeFromSuperview()
+        }
 
-        let canvasSize = canvasView.bounds.size
         for div in dividers {
-            let handle = SplitDividerHandleView(divider: div)
-            // Keep visual thickness crisp while offering a generous 8pt hit target for drag resizing.
             let visualRect = div.frame.cgRect
             let hitRect: CGRect
             if div.axis == .horizontal {
@@ -348,27 +402,41 @@ final class PaneTreeContainerViewController: UIViewController {
                     height: max(8, visualRect.height)
                 )
             }
+
+            let handle: SplitDividerHandleView
+            if let existing = dividerViews[div.splitId] {
+                existing.update(divider: div, tabId: tabId)
+                handle = existing
+            } else {
+                let created = SplitDividerHandleView(divider: div, tabId: tabId)
+                canvasView.addSubview(created)
+                dividerViews[div.splitId] = created
+                handle = created
+            }
+
             handle.frame = hitRect
-            handle.onRatioChanged = { [weak self] splitId, axis, locationInCanvas, commit in
+            canvasView.bringSubviewToFront(handle)
+            handle.onRatioChanged = { [weak self] splitId, activeTabId, axis, locationInCanvas, commit in
                 guard let self else { return }
-                let raw: Double
-                if axis == .horizontal {
-                    raw = Double(locationInCanvas.x / max(1, canvasSize.width))
+                let clamped: Double
+                if let nested = self.computeNestedSplitRatio(splitId: splitId, axis: axis, locationInCanvas: locationInCanvas) {
+                    clamped = nested
                 } else {
-                    raw = Double(locationInCanvas.y / max(1, canvasSize.height))
+                    let canvasSize = self.canvasView.bounds.size
+                    let raw = (axis == .horizontal)
+                        ? Double(locationInCanvas.x / max(1, canvasSize.width))
+                        : Double(locationInCanvas.y / max(1, canvasSize.height))
+                    clamped = max(0.1, min(0.9, raw))
                 }
-                let clamped = max(0.1, min(0.9, raw))
                 Task { @MainActor in
                     _ = await self.host.dispatchWorkspace(.resizeSplit(
-                        tabId: tabId,
+                        tabId: activeTabId,
                         splitId: splitId,
                         ratio: clamped,
                         commit: commit
                     ))
                 }
             }
-            canvasView.addSubview(handle)
-            dividerViews.append(handle)
         }
     }
 
@@ -508,13 +576,16 @@ private final class PaneWrapperView: UIView, UIDragInteractionDelegate, UIDropIn
 
 @MainActor
 private final class SplitDividerHandleView: UIView {
-    let divider: ComputedDivider
-    var onRatioChanged: ((String, SplitAxis, CGPoint, Bool) -> Void)?
+    private(set) var divider: ComputedDivider
+    private(set) var tabId: String
+    var onRatioChanged: ((String, String, SplitAxis, CGPoint, Bool) -> Void)?
 
     private let line = UIView()
+    private var lineConstraints: [NSLayoutConstraint] = []
 
-    init(divider: ComputedDivider) {
+    init(divider: ComputedDivider, tabId: String) {
         self.divider = divider
+        self.tabId = tabId
         super.init(frame: .zero)
         backgroundColor = .clear
         accessibilityIdentifier = "trove.split-divider.\(divider.splitId)"
@@ -522,22 +593,7 @@ private final class SplitDividerHandleView: UIView {
         line.backgroundColor = .separator
         line.translatesAutoresizingMaskIntoConstraints = false
         addSubview(line)
-
-        if divider.axis == .horizontal {
-            NSLayoutConstraint.activate([
-                line.centerXAnchor.constraint(equalTo: centerXAnchor),
-                line.topAnchor.constraint(equalTo: topAnchor),
-                line.bottomAnchor.constraint(equalTo: bottomAnchor),
-                line.widthAnchor.constraint(equalToConstant: 1),
-            ])
-        } else {
-            NSLayoutConstraint.activate([
-                line.centerYAnchor.constraint(equalTo: centerYAnchor),
-                line.leadingAnchor.constraint(equalTo: leadingAnchor),
-                line.trailingAnchor.constraint(equalTo: trailingAnchor),
-                line.heightAnchor.constraint(equalToConstant: 1),
-            ])
-        }
+        installLineConstraints(for: divider.axis)
 
         let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
         addGestureRecognizer(pan)
@@ -546,14 +602,43 @@ private final class SplitDividerHandleView: UIView {
     @available(*, unavailable)
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
+    func update(divider: ComputedDivider, tabId: String) {
+        let axisChanged = self.divider.axis != divider.axis
+        self.divider = divider
+        self.tabId = tabId
+        if axisChanged {
+            installLineConstraints(for: divider.axis)
+        }
+    }
+
+    private func installLineConstraints(for axis: SplitAxis) {
+        NSLayoutConstraint.deactivate(lineConstraints)
+        if axis == .horizontal {
+            lineConstraints = [
+                line.centerXAnchor.constraint(equalTo: centerXAnchor),
+                line.topAnchor.constraint(equalTo: topAnchor),
+                line.bottomAnchor.constraint(equalTo: bottomAnchor),
+                line.widthAnchor.constraint(equalToConstant: 1),
+            ]
+        } else {
+            lineConstraints = [
+                line.centerYAnchor.constraint(equalTo: centerYAnchor),
+                line.leadingAnchor.constraint(equalTo: leadingAnchor),
+                line.trailingAnchor.constraint(equalTo: trailingAnchor),
+                line.heightAnchor.constraint(equalToConstant: 1),
+            ]
+        }
+        NSLayoutConstraint.activate(lineConstraints)
+    }
+
     @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
         guard let container = superview else { return }
         let location = gesture.location(in: container)
         switch gesture.state {
         case .changed:
-            onRatioChanged?(divider.splitId, divider.axis, location, false)
+            onRatioChanged?(divider.splitId, tabId, divider.axis, location, false)
         case .ended:
-            onRatioChanged?(divider.splitId, divider.axis, location, true)
+            onRatioChanged?(divider.splitId, tabId, divider.axis, location, true)
         default:
             break
         }

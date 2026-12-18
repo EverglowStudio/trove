@@ -17,3 +17,10 @@ func makeUUIDv7() -> UUID {
     }
     return UUID(uuid: value)
 }
+
+enum UUIDv7 {
+    /// Returns a canonical 36-character lowercase non-nil RFC 9562 UUIDv7 string.
+    static func generate() -> String {
+        makeUUIDv7().uuidString.lowercased()
+    }
+}

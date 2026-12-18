@@ -14,6 +14,7 @@ final class BatchResultsViewController: UIViewController {
 
     private(set) var currentBatch: ViewThisBatchState?
     private var managementToken: UUID?
+    private var managementClearedToken: UUID?
 
     private let scrollView = UIScrollView()
     private let contentStack = UIStackView()
@@ -53,8 +54,10 @@ final class BatchResultsViewController: UIViewController {
     deinit {
         let host = self.host
         let token = managementToken
+        let clearedToken = managementClearedToken
         Task { @MainActor in
             if let token { host.removeManagementObserver(token) }
+            if let clearedToken { host.removeManagementClearedObserver(clearedToken) }
         }
     }
 
@@ -75,6 +78,12 @@ final class BatchResultsViewController: UIViewController {
         managementToken = host.observeManagement { [weak self] mgmt in
             self?.applyBatch(mgmt.activity.viewThisBatch)
         }
+        managementClearedToken = host.observeManagementCleared { [weak self] in
+            self?.applyBatch(nil)
+            if self?.presentingViewController != nil || self?.navigationController?.presentingViewController != nil {
+                self?.dismiss(animated: false)
+            }
+        }
     }
 
     // MARK: - Public Testable Triggers
@@ -87,11 +96,15 @@ final class BatchResultsViewController: UIViewController {
         _ = await host.dispatchActivity(.loadNextBatchResultsPage)
     }
 
+    /// Unified eligibility predicate shared by BOTH `openImportedWorksButton.isEnabled` and `triggerOpenImportedWorks()` (3B-P1-18).
+    func canOpenImportedWorks(for batch: ViewThisBatchState? = nil) -> Bool {
+        let target = batch ?? currentBatch
+        guard let target else { return false }
+        return target.status == .ready && target.distinctWorkCount > 0 && !target.importedWorkIds.isEmpty
+    }
+
     func triggerOpenImportedWorks() {
-        guard let batch = currentBatch,
-              batch.status == .ready,
-              !batch.importedWorkIds.isEmpty
-        else { return }
+        guard let batch = currentBatch, canOpenImportedWorks(for: batch) else { return }
         let workIds = batch.importedWorkIds
         let runId = batch.runCommandId
         onOpenImportedWorks?(workIds, runId)
@@ -129,54 +142,50 @@ final class BatchResultsViewController: UIViewController {
         Confirmed skips: \(batch.confirmedSkipCount) · Skipped: \(batch.skippedCount) · Failed: \(batch.failedCount) · Quarantined: \(batch.quarantinedCount) · Directories: \(batch.directoryCount)
         """
 
-        // Status banner & action gating
+        // Status banner & action gating (3B-P0-5 & 3B-P1-18: identical eligibility predicate for button state and activation!)
+        let openEligible = canOpenImportedWorks(for: batch)
+        openImportedWorksButton.isEnabled = openEligible
+
         statusBannerView.isHidden = false
         switch batch.status {
         case .loading:
             applyBanner(color: .systemBlue, text: "Loading batch results…")
-            openImportedWorksButton.isEnabled = false
             recheckVisibilityButton.isHidden = true
         case .ready:
             applyBanner(
                 color: .systemGreen,
                 text: "Ready: \(batch.distinctFileCount) imported file(s) across \(batch.distinctWorkCount) distinct work(s)."
             )
-            openImportedWorksButton.isEnabled = !batch.importedWorkIds.isEmpty
             recheckVisibilityButton.isHidden = true
         case .empty:
             applyBanner(
                 color: .secondaryLabel,
                 text: "No projected files were imported in this batch (processed \(batch.processedCount), confirmed skips \(batch.confirmedSkipCount), failed \(batch.failedCount))."
             )
-            openImportedWorksButton.isEnabled = false
             recheckVisibilityButton.isHidden = true
         case .syncLag:
             applyBanner(
                 color: .systemOrange,
                 text: "Sync lag: \(batch.syncLagFileIds.count) imported file(s) have not yet synced to this local library replica. Click Recheck Visibility after sync catches up."
             )
-            openImportedWorksButton.isEnabled = !batch.importedWorkIds.isEmpty
             recheckVisibilityButton.isHidden = false
         case .resultsExpired:
             applyBanner(
                 color: .systemRed,
                 text: "Batch results expired (\(batch.coverage.rawValue)). Exact batch membership is unavailable — Trove never guesses batch membership by import date."
             )
-            openImportedWorksButton.isEnabled = false
             recheckVisibilityButton.isHidden = true
         case .missingMapping:
             applyBanner(
                 color: .systemOrange,
                 text: "Missing durable mapping for \(batch.missingMappingTargets.count) projected target(s)."
             )
-            openImportedWorksButton.isEnabled = !batch.importedWorkIds.isEmpty
             recheckVisibilityButton.isHidden = false
         case .unowned:
             applyBanner(
                 color: .systemOrange,
                 text: "Unowned files: \(batch.unownedFileIds.count) projected file(s) are visible locally but not yet linked to a Work."
             )
-            openImportedWorksButton.isEnabled = !batch.importedWorkIds.isEmpty
             recheckVisibilityButton.isHidden = false
         }
 

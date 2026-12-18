@@ -142,6 +142,7 @@ final class MediaModel: ObservableObject {
     private var backendReader: Task<Void, Never>?
     private var sourceCloseTask: Task<SourceCloseResult, Never>?
     private var transition: Task<Void, Never>?
+    private var shutdownTask: Task<[String], Never>?
     private var wantsOpen = false
     private var wantsLibraryOpen = false
     private var observation = makeUUIDv7()
@@ -958,29 +959,63 @@ final class MediaModel: ObservableObject {
         UIApplication.shared.endBackgroundTask(identifier)
     }
 
+    /// Real awaitable cooperative shutdown used by `TroveSceneDelegate` / `TroveAppDelegate` (3A-P0-6).
+    /// Retains one shared task so repeated callers join the exact same drain and receive real errors.
+    func shutdownForQuit() async -> [String] {
+        if let existing = shutdownTask {
+            return await existing.value
+        }
+        let task = Task<[String], Never> { @MainActor in
+            self.explicitVideoIntent = nil
+            self.quitting = true
+            self.wantsOpen = false
+            self.wantsLibraryOpen = false
+            self.previewRequest?.cancel()
+            self.remuxRequest?.cancel()
+            if self.remuxRequest != nil { self.libraryMedia?.beginClose() }
+            self.libraryImage?.beginClose()
+            self.library?.beginClose()
+            await self.transition?.value
+            var errors: [String] = []
+            do {
+                try await self.closeLibraryRuntime()
+            } catch {
+                errors.append(String(describing: error))
+                self.hostError = "Quit cancelled: \(error)"
+            }
+            if let report = self.libraryCloseReport {
+                if let first = report.firstError {
+                    errors.append("library: \(first)")
+                }
+                for cleanup in report.cleanupErrors {
+                    errors.append("libraryCleanup: \(cleanup)")
+                }
+            }
+            if let src = self.sourceCloseResult, !src.complete {
+                errors.append("Media source close incomplete")
+            }
+            self.endBackgroundClose()
+            if !errors.isEmpty {
+                self.quitting = false
+            }
+            return errors
+        }
+        shutdownTask = task
+        let errors = await task.value
+        if !errors.isEmpty {
+            shutdownTask = nil
+        }
+        return errors
+    }
+
     #if targetEnvironment(macCatalyst)
     /// The app's Quit command waits for all Rust/source/stream cleanup. System force
     /// termination cannot provide this guarantee and is not used for acceptance.
     func quit() {
-        guard !quitting else { return }
-        explicitVideoIntent = nil
-        quitting = true
-        wantsOpen = false
-        wantsLibraryOpen = false
-        previewRequest?.cancel()
-        remuxRequest?.cancel()
-        if remuxRequest != nil { libraryMedia?.beginClose() }
-        libraryImage?.beginClose()
-        library?.beginClose()
-        Task {
-            await transition?.value
-            do {
-                try await closeLibraryRuntime()
-                endBackgroundClose()
+        Task { @MainActor in
+            let errors = await self.shutdownForQuit()
+            if errors.isEmpty {
                 exit(EXIT_SUCCESS)
-            } catch {
-                quitting = false
-                hostError = "Quit cancelled: \(error)"
             }
         }
     }

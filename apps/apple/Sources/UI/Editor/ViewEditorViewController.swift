@@ -5,7 +5,7 @@ import UIKit
 /// Owns zero business validation, mount digest math, or conflict detection: it renders immutable
 /// `ViewEditorSnapshot`s and dispatches typed `ViewEditorIntent`s over JSON.
 @MainActor
-final class ViewEditorViewController: UIViewController {
+final class ViewEditorViewController: UIViewController, UIAdaptivePresentationControllerDelegate {
     static let sourceOptions: [(title: String, source: ViewSource)] = [
         ("Works", .works),
         ("Similar", .similar),
@@ -26,8 +26,12 @@ final class ViewEditorViewController: UIViewController {
     private var watermark = EnvelopeWatermark()
     private var streamTasks: [Task<Void, Never>] = []
     private var connectionToken: UUID?
+    private var editorInvalidatorToken: UUID?
     private var pendingMountDiffPresentation = false
     private var saveAfterMountConfirm = false
+    private var presentedMountDiffProposedDigest: String?
+    private var presentedMountDiffBaseDigest: String?
+    private var initialLoadedSpec: ViewSpec?
     private var isApplyingSnapshot = false
 
     /// Callbacks invoked when Rust confirms a Save, Save-As, or Cancel/Close.
@@ -49,6 +53,7 @@ final class ViewEditorViewController: UIViewController {
     let conflictBannerView = UIView()
     let conflictComparisonLabel = UILabel()
     let conflictRebaseRetryButton = UIButton(type: .system)
+    let conflictMergeRetryButton = UIButton(type: .system)
     let conflictSaveAsButton = UIButton(type: .system)
     let conflictDiscardButton = UIButton(type: .system)
 
@@ -118,8 +123,10 @@ final class ViewEditorViewController: UIViewController {
         streamTasks.forEach { $0.cancel() }
         let host = self.host
         let token = connectionToken
+        let invToken = editorInvalidatorToken
         Task { @MainActor in
             if let token { host.removeConnectionObserver(token) }
+            if let invToken { host.unregisterActiveViewEditorInvalidator(invToken) }
         }
     }
 
@@ -134,6 +141,21 @@ final class ViewEditorViewController: UIViewController {
 
         connectionToken = host.observeConnection { [weak self] conn in
             self?.applyConnection(conn)
+        }
+        editorInvalidatorToken = host.registerActiveViewEditorInvalidator { [weak self] in
+            await self?.closeEditorAndDismiss()
+        }
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        // 3B-P1-19: Ensure interactive swipe-down dismissal routes through `closeEditorAndDismiss()`.
+        (navigationController?.presentationController ?? presentationController)?.delegate = self
+    }
+
+    func presentationControllerDidDismiss(_ presentationController: UIPresentationController) {
+        Task { @MainActor [weak self] in
+            await self?.closeEditorAndDismiss()
         }
     }
 
@@ -174,19 +196,23 @@ final class ViewEditorViewController: UIViewController {
         _ = await dispatch(.reRandomize(orderIndex: orderIndex, newSeed: newSeed))
     }
 
-    /// Primary Save flow respecting Rust's `mount_confirmation_required` gate (F01 / A05).
-    func triggerSave(commandId: String = "cmd-save-view-\(UUID().uuidString)") async {
+    /// Primary Save flow respecting Rust's `mount_confirmation_required` gate (F01 / A05 / 3B-P0-3).
+    func triggerSave(commandId: String = UUIDv7.generate()) async {
         guard let snap = currentSnapshot else { return }
         if snap.mountConfirmationRequired {
             saveAfterMountConfirm = true
+            if case .previewing = snap.phase {
+                pendingMountDiffPresentation = true
+                return
+            }
             if let diff = snap.preview?.mountDiff {
-                presentMountDiffConfirmation(diff: diff, draft: snap.draft)
+                presentMountDiffConfirmation(diff: diff, snapshot: snap)
             } else {
                 pendingMountDiffPresentation = true
                 _ = await dispatch(.requestPreview)
                 if let updated = currentSnapshot, let diff = updated.preview?.mountDiff, pendingMountDiffPresentation {
                     pendingMountDiffPresentation = false
-                    presentMountDiffConfirmation(diff: diff, draft: updated.draft)
+                    presentMountDiffConfirmation(diff: diff, snapshot: updated)
                 }
             }
             return
@@ -200,9 +226,21 @@ final class ViewEditorViewController: UIViewController {
         _ = await dispatch(.saveAs(newName: trimmed))
     }
 
-    func triggerConflictRebaseRetry(commandId: String = "cmd-rebase-view-\(UUID().uuidString)") async {
+    /// Explicit "Overwrite Remote with Local" resolution (3B-P1-10).
+    func triggerConflictRebaseRetry(commandId: String = UUIDv7.generate()) async {
         guard let snap = currentSnapshot else { return }
         _ = await dispatch(.resolveConflictRebaseRetry(commandId: commandId, resolvedSpec: snap.draft))
+    }
+
+    /// Explicit "Merge Remote Base + Local Changes" resolution preserving untouched remote sections (3B-P1-10).
+    func triggerConflictMergeRetry(commandId: String = UUIDv7.generate()) async {
+        guard let snap = currentSnapshot, case let .conflict(resolution) = snap.phase else { return }
+        let merged = Self.mergeConflictDraft(
+            base: initialLoadedSpec,
+            local: resolution.localDraft,
+            remote: resolution.currentRemote.spec
+        )
+        _ = await dispatch(.resolveConflictRebaseRetry(commandId: commandId, resolvedSpec: merged))
     }
 
     func triggerConflictDiscard() async {
@@ -213,11 +251,23 @@ final class ViewEditorViewController: UIViewController {
     func closeEditorAndDismiss() async {
         guard !isClosed else { return }
         isClosed = true
+        dismissMountDiffSheet()
         streamTasks.forEach { $0.cancel() }
         streamTasks.removeAll()
+        if let invToken = editorInvalidatorToken {
+            editorInvalidatorToken = nil
+            host.unregisterActiveViewEditorInvalidator(invToken)
+        }
         _ = try? await driver.close()
-        onDismissed?()
-        if presentingViewController != nil {
+        // 3B-P1-19: Invoke and clear callbacks to guarantee zero retained references after close.
+        let dismissed = onDismissed
+        onDismissed = nil
+        onSavedInPlace = nil
+        onSavedAsNewView = nil
+        dismissed?()
+        if let nav = navigationController, nav.presentingViewController != nil {
+            nav.dismiss(animated: true)
+        } else if presentingViewController != nil {
             dismiss(animated: true)
         }
     }
@@ -255,12 +305,28 @@ final class ViewEditorViewController: UIViewController {
         guard let decoded = try? UiJson.decode(ViewEditorSnapshot.self, from: envelope.json) else {
             return
         }
+        if initialLoadedSpec == nil {
+            initialLoadedSpec = decoded.draft
+        }
         currentSnapshot = decoded
+        // 3B-P0-3: If an open mount confirmation sheet was superseded by a newer mount edit or base version change, dismiss it immediately!
+        if presentedMountDiffController != nil {
+            let currentProposed = decoded.previewProposedMountDigest ?? decoded.preview?.mountDiff?.proposedDigest
+            if decoded.preview?.mountDiff == nil
+                || currentProposed != presentedMountDiffProposedDigest
+                || decoded.baseVersionDigest != presentedMountDiffBaseDigest
+            {
+                dismissMountDiffSheet()
+            }
+        }
         renderSnapshot(decoded)
 
+        if pendingMountDiffPresentation, case .previewing = decoded.phase {
+            return
+        }
         if pendingMountDiffPresentation, let diff = decoded.preview?.mountDiff {
             pendingMountDiffPresentation = false
-            presentMountDiffConfirmation(diff: diff, draft: decoded.draft)
+            presentMountDiffConfirmation(diff: diff, snapshot: decoded)
         }
     }
 
@@ -268,14 +334,16 @@ final class ViewEditorViewController: UIViewController {
         guard let decoded = try? UiJson.decode(ViewEditorFactEvent.self, from: fact.json) else { return }
         switch decoded {
         case let .savedInPlace(itemId, spec, _):
+            // 3B-P1-11: Propagate saved ViewSpec to every open ViewSession instance before dismissing!
             await host.reloadViewsCatalog()
+            await host.propagateSavedViewDefinition(viewId: itemId, spec: spec)
             onSavedInPlace?(itemId, spec)
             await closeEditorAndDismiss()
 
         case let .savedAsNewView(_, record, openUnpinnedTab):
             await host.reloadViewsCatalog()
             if openUnpinnedTab {
-                let tabId = "tab-saveas-\(record.itemId)-\(UUID().uuidString.prefix(6))"
+                let tabId = "tab-saveas-\(record.itemId)-\(UUIDv7.generate().prefix(8))"
                 _ = await host.dispatchWorkspace(.addViewTab(
                     tabId: tabId,
                     viewId: record.itemId,
@@ -289,7 +357,7 @@ final class ViewEditorViewController: UIViewController {
 
         case .mountConfirmationRequired:
             if let snap = currentSnapshot, let diff = snap.preview?.mountDiff {
-                presentMountDiffConfirmation(diff: diff, draft: snap.draft)
+                presentMountDiffConfirmation(diff: diff, snapshot: snap)
             } else {
                 pendingMountDiffPresentation = true
                 _ = await dispatch(.requestPreview)
@@ -307,20 +375,43 @@ final class ViewEditorViewController: UIViewController {
         }
     }
 
-    private func presentMountDiffConfirmation(diff: MountDiffPreview, draft: ViewSpec) {
+    private func presentMountDiffConfirmation(diff: MountDiffPreview, snapshot: ViewEditorSnapshot) {
+        // 3B-P0-3: Capture the EXACT reviewed proposed_digest & base_version_digest shown in this confirmation sheet!
+        let reviewedProposedDigest = snapshot.previewProposedMountDigest ?? diff.proposedDigest
+        let reviewedBaseDigest = snapshot.baseVersionDigest
+        presentedMountDiffProposedDigest = reviewedProposedDigest
+        presentedMountDiffBaseDigest = reviewedBaseDigest
+
         let sheet = MountDiffConfirmationViewController(
             diff: diff,
-            proposedSubroot: draft.mount?.subroot ?? [],
-            proposedPublish: draft.mount?.publish ?? false,
+            proposedSubroot: snapshot.draft.mount?.subroot ?? [],
+            proposedPublish: snapshot.draft.mount?.publish ?? false,
             onConfirm: { [weak self] in
                 guard let self else { return }
                 let shouldSave = self.saveAfterMountConfirm
                 self.saveAfterMountConfirm = false
                 self.dismissMountDiffSheet()
+
+                // Reject stale/superseded confirmation before dispatching.
+                if let live = self.currentSnapshot {
+                    let liveProposed = live.previewProposedMountDigest ?? live.preview?.mountDiff?.proposedDigest
+                    if live.preview?.mountDiff == nil
+                        || liveProposed != reviewedProposedDigest
+                        || live.baseVersionDigest != reviewedBaseDigest
+                    {
+                        self.validationBannerView.isHidden = false
+                        self.validationBannerLabel.text = "Mount diff was superseded by newer edits. Please preview again."
+                        return
+                    }
+                }
+
                 Task { @MainActor in
-                    _ = await self.dispatch(.confirmMountChanges)
+                    _ = await self.dispatch(.confirmMountChanges(
+                        proposedDigest: reviewedProposedDigest,
+                        baseVersionDigest: reviewedBaseDigest
+                    ))
                     if shouldSave, let updated = self.currentSnapshot, !updated.mountConfirmationRequired {
-                        _ = await self.dispatch(.save(commandId: "cmd-save-confirmed-\(UUID().uuidString)"))
+                        _ = await self.dispatch(.save(commandId: UUIDv7.generate()))
                     }
                 }
             },
@@ -340,6 +431,8 @@ final class ViewEditorViewController: UIViewController {
     private func dismissMountDiffSheet() {
         let sheet = presentedMountDiffController
         presentedMountDiffController = nil
+        presentedMountDiffProposedDigest = nil
+        presentedMountDiffBaseDigest = nil
         if let nav = sheet?.navigationController, nav.presentingViewController != nil {
             nav.dismiss(animated: true)
         } else if sheet?.presentingViewController != nil {
@@ -389,15 +482,16 @@ final class ViewEditorViewController: UIViewController {
         validationBannerView.isHidden = errorLines.isEmpty
         validationBannerLabel.text = errorLines.joined(separator: "\n")
 
-        // OCC Conflict banner
+        // OCC Conflict banner (3B-P1-10: real field-by-field diff + explicit resolution options)
         if case let .conflict(resolution) = snap.phase {
             conflictBannerView.isHidden = false
             let remoteVer = resolution.remoteVersion.map { "\($0.peerId):\($0.counter)" }.joined(separator: ",")
+            let diffLines = Self.describeConflictDiff(local: resolution.localDraft, remote: resolution.currentRemote.spec)
             conflictComparisonLabel.text = """
             Concurrent edit detected on server (remote version: \(remoteVer)).
-            Local draft: "\(resolution.localDraft.name)" · \(resolution.localDraft.presentation.layout.rawValue) · \(resolution.localDraft.query.orders.count) order(s)
-            Remote latest: "\(resolution.currentRemote.spec.name)" · \(resolution.currentRemote.spec.presentation.layout.rawValue) · \(resolution.currentRemote.spec.query.orders.count) order(s)
-            Choose how to resolve without overwriting remote changes:
+            Field-by-field differences (Local vs Remote):
+            \(diffLines.joined(separator: "\n"))
+            Choose an explicit resolution:
             """
         } else {
             conflictBannerView.isHidden = true
@@ -480,14 +574,13 @@ final class ViewEditorViewController: UIViewController {
             mountStatusLabel.text = "Mount plan unchanged."
             mountStatusLabel.textColor = .secondaryLabel
         }
-        reviewMountDiffButton.isEnabled = mount != nil
-
-        // Save button state
+        // Save & preview button states (3B-P0-3: disable Review/Confirm while previewing!)
         let isBusy: Bool
         switch snap.phase {
         case .saving, .previewing: isBusy = true
         default: isBusy = false
         }
+        reviewMountDiffButton.isEnabled = !isBusy && mount != nil
         saveButton.isEnabled = !isBusy && snap.permissions.canWriteViews && snap.validationErrors.isEmpty
         saveAsButton.isEnabled = !isBusy
         previewButton.isEnabled = !isBusy
@@ -857,11 +950,18 @@ final class ViewEditorViewController: UIViewController {
         conflictComparisonLabel.numberOfLines = 0
         conflictComparisonLabel.accessibilityIdentifier = "trove.editor.conflict.comparison"
 
-        var rebaseCfg = UIButton.Configuration.filled()
-        rebaseCfg.title = "Rebase & Retry"
-        conflictRebaseRetryButton.configuration = rebaseCfg
+        var overwriteCfg = UIButton.Configuration.filled()
+        overwriteCfg.title = "Overwrite Remote with Local"
+        overwriteCfg.baseBackgroundColor = .systemOrange
+        conflictRebaseRetryButton.configuration = overwriteCfg
         conflictRebaseRetryButton.accessibilityIdentifier = "trove.editor.conflict.rebase-retry"
         conflictRebaseRetryButton.addTarget(self, action: #selector(handleConflictRebaseRetry), for: .touchUpInside)
+
+        var mergeCfg = UIButton.Configuration.tinted()
+        mergeCfg.title = "Merge Remote Base + Local"
+        conflictMergeRetryButton.configuration = mergeCfg
+        conflictMergeRetryButton.accessibilityIdentifier = "trove.editor.conflict.merge-retry"
+        conflictMergeRetryButton.addTarget(self, action: #selector(handleConflictMergeRetry), for: .touchUpInside)
 
         var saveAsCfg = UIButton.Configuration.tinted()
         saveAsCfg.title = "Save As New View"
@@ -876,7 +976,12 @@ final class ViewEditorViewController: UIViewController {
         conflictDiscardButton.accessibilityIdentifier = "trove.editor.conflict.discard"
         conflictDiscardButton.addTarget(self, action: #selector(handleConflictDiscard), for: .touchUpInside)
 
-        let conflictBtns = UIStackView(arrangedSubviews: [conflictRebaseRetryButton, conflictSaveAsButton, conflictDiscardButton])
+        let conflictBtns = UIStackView(arrangedSubviews: [
+            conflictMergeRetryButton,
+            conflictRebaseRetryButton,
+            conflictSaveAsButton,
+            conflictDiscardButton,
+        ])
         conflictBtns.axis = .horizontal
         conflictBtns.spacing = 8
 
@@ -1268,6 +1373,92 @@ final class ViewEditorViewController: UIViewController {
         }
     }
 
+    @objc private func handleConflictMergeRetry() {
+        Task { @MainActor in
+            await triggerConflictMergeRetry()
+        }
+    }
+
+    private static func describeConflictDiff(local: ViewSpec, remote: ViewSpec) -> [String] {
+        var diffs: [String] = []
+        if local.name != remote.name {
+            diffs.append("• Name: local \"\(local.name)\" vs remote \"\(remote.name)\"")
+        }
+        if local.source != remote.source {
+            diffs.append("• Source: local \(local.source.kind.rawValue) vs remote \(remote.source.kind.rawValue)")
+        }
+        if local.query.predicate != remote.query.predicate {
+            let l = local.query.predicate?.displaySummary ?? "(none)"
+            let r = remote.query.predicate?.displaySummary ?? "(none)"
+            diffs.append("• Filters: local [\(l)] vs remote [\(r)]")
+        }
+        if local.query.groups != remote.query.groups {
+            diffs.append("• Groups: local [\(local.query.groups.joined(separator: ", "))] vs remote [\(remote.query.groups.joined(separator: ", "))]")
+        }
+        if local.query.orders != remote.query.orders {
+            diffs.append("• Orders: local \(local.query.orders.count) rule(s) vs remote \(remote.query.orders.count) rule(s)")
+        }
+        if local.presentation.layout != remote.presentation.layout {
+            diffs.append("• Layout: local \(local.presentation.layout.rawValue) vs remote \(remote.presentation.layout.rawValue)")
+        }
+        if local.presentation.fields != remote.presentation.fields {
+            let lf = local.presentation.fields.map(\.key).joined(separator: ", ")
+            let rf = remote.presentation.fields.map(\.key).joined(separator: ", ")
+            diffs.append("• Fields: local [\(lf)] vs remote [\(rf)]")
+        }
+        if local.presentation.inspector != remote.presentation.inspector {
+            diffs.append("• Inspector: local [\(local.presentation.inspector.joined(separator: ", "))] vs remote [\(remote.presentation.inspector.joined(separator: ", "))]")
+        }
+        if local.actions != remote.actions {
+            let la = local.actions.map(\.key).joined(separator: ", ")
+            let ra = remote.actions.map(\.key).joined(separator: ", ")
+            diffs.append("• Actions: local [\(la)] vs remote [\(ra)]")
+        }
+        if local.mount != remote.mount {
+            let lm = local.mount.map { "publish=\($0.publish), subroot=/\($0.subroot.joined(separator: "/"))" } ?? "none"
+            let rm = remote.mount.map { "publish=\($0.publish), subroot=/\($0.subroot.joined(separator: "/"))" } ?? "none"
+            diffs.append("• Mount: local (\(lm)) vs remote (\(rm))")
+        }
+        if diffs.isEmpty {
+            diffs.append("• Identical fields (version metadata changed remotely).")
+        }
+        return diffs
+    }
+
+    private static func mergeConflictDraft(base: ViewSpec?, local: ViewSpec, remote: ViewSpec) -> ViewSpec {
+        guard let base else {
+            return ViewSpec(
+                version: remote.version,
+                name: local.name,
+                source: local.source,
+                query: local.query,
+                presentation: local.presentation,
+                actions: local.actions,
+                mount: remote.mount ?? local.mount
+            )
+        }
+        let mergedName = (local.name != base.name) ? local.name : remote.name
+        let mergedSource = (local.source != base.source) ? local.source : remote.source
+        let mergedPredicate = (local.query.predicate != base.query.predicate) ? local.query.predicate : remote.query.predicate
+        let mergedGroups = (local.query.groups != base.query.groups) ? local.query.groups : remote.query.groups
+        let mergedOrders = (local.query.orders != base.query.orders) ? local.query.orders : remote.query.orders
+        let mergedGroupTz = (local.query.groupTz != base.query.groupTz) ? local.query.groupTz : remote.query.groupTz
+        let mergedLayout = (local.presentation.layout != base.presentation.layout) ? local.presentation.layout : remote.presentation.layout
+        let mergedFields = (local.presentation.fields != base.presentation.fields) ? local.presentation.fields : remote.presentation.fields
+        let mergedInspector = (local.presentation.inspector != base.presentation.inspector) ? local.presentation.inspector : remote.presentation.inspector
+        let mergedActions = (local.actions != base.actions) ? local.actions : remote.actions
+        let mergedMount = (local.mount != base.mount) ? local.mount : remote.mount
+        return ViewSpec(
+            version: max(local.version, remote.version),
+            name: mergedName,
+            source: mergedSource,
+            query: AppViewQuery(predicate: mergedPredicate, groups: mergedGroups, orders: mergedOrders, groupTz: mergedGroupTz),
+            presentation: ViewPresentation(layout: mergedLayout, fields: mergedFields, inspector: mergedInspector),
+            actions: mergedActions,
+            mount: mergedMount
+        )
+    }
+
     @objc private func handleConflictSaveAs() {
         let name = (currentSnapshot?.draft.name ?? "View") + " (Local Copy)"
         Task { @MainActor in
@@ -1386,6 +1577,9 @@ final class ViewEditorViewController: UIViewController {
               snap.permissions.canPublishMounts,
               let mount = snap.draft.mount
         else { return }
+        // 3B-P0-3: Immediately clear/dismiss any stale mount confirmation sheet on mount edit.
+        pendingMountDiffPresentation = false
+        dismissMountDiffSheet()
         let updated = mount.with(publish: mountPublishSwitch.isOn)
         Task { @MainActor in
             _ = await dispatch(.setMount(mount: updated))
@@ -1394,6 +1588,8 @@ final class ViewEditorViewController: UIViewController {
 
     @objc private func handleMountSubrootChanged() {
         guard !isApplyingSnapshot, let mount = currentSnapshot?.draft.mount else { return }
+        pendingMountDiffPresentation = false
+        dismissMountDiffSheet()
         let raw = (mountSubrootField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let components = raw.isEmpty ? [] : raw.split(separator: "/").map(String.init)
         let updated = mount.with(subroot: components)
@@ -1404,9 +1600,10 @@ final class ViewEditorViewController: UIViewController {
 
     @objc private func handleReviewMountDiff() {
         guard let snap = currentSnapshot else { return }
+        if case .previewing = snap.phase { return }
         saveAfterMountConfirm = false
         if let diff = snap.preview?.mountDiff {
-            presentMountDiffConfirmation(diff: diff, draft: snap.draft)
+            presentMountDiffConfirmation(diff: diff, snapshot: snap)
         } else {
             pendingMountDiffPresentation = true
             Task { @MainActor in

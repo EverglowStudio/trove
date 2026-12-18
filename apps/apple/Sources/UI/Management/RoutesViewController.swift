@@ -11,8 +11,12 @@ final class RoutesViewController: UIViewController {
 
     private(set) var currentSnapshot: RouteOpsSnapshot?
     private(set) var currentSubscriptions: SubscriptionOpsSnapshot?
+    private(set) var feedFetchRouteChoices: [(label: String, value: RouteChoiceValue)] = []
+    private(set) var selectedFeedFetchRoute: RouteChoiceValue?
+    private(set) var perFeedFetchRoute: [String: RouteChoiceValue] = [:]
 
     private var managementToken: UUID?
+    private var managementClearedToken: UUID?
     private var didInitialLoad = false
 
     private let scrollView = UIScrollView()
@@ -28,7 +32,8 @@ final class RoutesViewController: UIViewController {
     let feedIdField = UITextField()
     let feedUrlField = UITextField()
     let feedFirstPortField = UITextField()
-    let feedFetchRouteControl = UISegmentedControl(items: ["Direct", "Local"])
+    let feedFetchRouteHintLabel = UILabel()
+    let feedFetchRouteControl = UISegmentedControl()
     let subscribeFeedButton = UIButton(type: .system)
 
     let feedsListStack = UIStackView()
@@ -50,8 +55,10 @@ final class RoutesViewController: UIViewController {
     deinit {
         let host = self.host
         let token = managementToken
+        let clearedToken = managementClearedToken
         Task { @MainActor in
             if let token { host.removeManagementObserver(token) }
+            if let clearedToken { host.removeManagementClearedObserver(clearedToken) }
         }
     }
 
@@ -65,10 +72,15 @@ final class RoutesViewController: UIViewController {
         managementToken = host.observeManagement { [weak self] mgmt in
             self?.applyManagementSnapshot(mgmt)
         }
+        managementClearedToken = host.observeManagementCleared { [weak self] in
+            self?.handleManagementCleared()
+        }
     }
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        // 3B-P1-8: Bootstrap management session on view entry before initial catalog load.
+        _ = try? host.ensureManagementSession()
         if !didInitialLoad, host.managementDriver != nil {
             didInitialLoad = true
             Task { @MainActor in
@@ -79,18 +91,35 @@ final class RoutesViewController: UIViewController {
 
     // MARK: - Public Testable Actions
 
+    /// Explicitly selects a valid fetch route (`Direct` when enabled or an enabled route node) for subscribe/refresh (3B-P0-2).
+    func selectFeedFetchRoute(_ route: RouteChoiceValue) {
+        guard let idx = feedFetchRouteChoices.firstIndex(where: { $0.value == route }) else {
+            return
+        }
+        feedFetchRouteControl.selectedSegmentIndex = idx
+        selectedFeedFetchRoute = route
+        updateSubscribeButtonState()
+    }
+
     /// Submits a write-only route subscription URL, IMMEDIATELY clearing the input field
     /// and never retaining the raw URL anywhere in controller state or rendered labels.
+    /// Requires an explicit valid fetch route (`Direct` when enabled or an enabled route node) — NEVER `.local` or implicit `.direct` (3B-P0-2).
     func submitSubscribeRouteFeed() async {
         let subId = (feedIdField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let rawUrl = (feedUrlField.text ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
         let firstPort = UInt32(feedFirstPortField.text ?? "") ?? 10800
-        let fetchRoute: RouteChoiceValue = feedFetchRouteControl.selectedSegmentIndex == 1 ? .local : .direct
 
-        // Clear write-only URL field IMMEDIATELY before any await!
+        // Clear write-only URL field IMMEDIATELY before any validation or await!
         feedUrlField.text = ""
         guard !subId.isEmpty, !rawUrl.isEmpty else { return }
 
+        guard let fetchRoute = resolvedExplicitFeedFetchRoute() else {
+            errorBannerView.isHidden = false
+            errorBannerLabel.text = "Select an explicit fetch route (Direct when enabled, or an enabled Route Node) before subscribing."
+            return
+        }
+
+        perFeedFetchRoute[subId] = fetchRoute
         _ = await host.dispatchRoute(.subscribeRouteFeed(
             subscriptionId: subId,
             url: rawUrl,
@@ -99,8 +128,50 @@ final class RoutesViewController: UIViewController {
         ))
     }
 
+    /// Refreshes a route feed strictly using an explicitly selected or remembered valid fetch route (NEVER hardcoded `.direct`!) (3B-P0-2).
+    func refreshRouteFeed(subscriptionId: String, fetchRoute: RouteChoiceValue? = nil) async {
+        let candidate = fetchRoute ?? perFeedFetchRoute[subscriptionId] ?? resolvedExplicitFeedFetchRoute()
+        guard let chosen = candidate,
+              feedFetchRouteChoices.contains(where: { $0.value == chosen })
+        else {
+            errorBannerView.isHidden = false
+            errorBannerLabel.text = "Select an explicit enabled fetch route before refreshing feed `\(subscriptionId)`."
+            return
+        }
+        perFeedFetchRoute[subscriptionId] = chosen
+        _ = await host.dispatchRoute(.refreshRouteFeed(
+            subscriptionId: subscriptionId,
+            fetchRoute: chosen
+        ))
+    }
+
     func setProviderOverride(providerId: String, route: RouteChoiceValue) async {
-        _ = await host.dispatchRoute(.setProviderOverride(providerId: providerId, route: route))
+        // 3B-P1-13: Dispatch explicit `clearProviderOverride` when resetting to `.inherit`.
+        if route == .inherit {
+            _ = await host.dispatchRoute(.clearProviderOverride(providerId: providerId))
+        } else {
+            _ = await host.dispatchRoute(.setProviderOverride(providerId: providerId, route: route))
+        }
+    }
+
+    /// Immediately clears all cached route state on auth revocation or session replacement (3B-P0-4).
+    private func handleManagementCleared() {
+        currentSnapshot = nil
+        currentSubscriptions = nil
+        feedFetchRouteChoices.removeAll()
+        selectedFeedFetchRoute = nil
+        perFeedFetchRoute.removeAll()
+        didInitialLoad = false
+        feedUrlField.text = ""
+        feedFetchRouteControl.removeAllSegments()
+        updateSubscribeButtonState()
+        errorBannerView.isHidden = true
+        nodeStatusLabel.text = "Management session disconnected."
+        feedsListStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        nodesListStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        poolsListStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        overridesListStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        frozenRunsListStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
     }
 
     // MARK: - Snapshot Rendering
@@ -135,11 +206,73 @@ final class RoutesViewController: UIViewController {
             errorBannerView.isHidden = true
         }
 
+        rebuildFeedFetchRouteChoices(catalog: routes.catalog)
         renderFeeds(routes)
         renderNodes(routes)
         renderPools(routes)
         renderProviderOverrides(routes: routes, subscriptions: mgmt.subscriptions)
         renderFrozenRunRoutes(routes)
+    }
+
+    /// Rebuilds explicit feed fetch route choices: ONLY `Direct` (when `directEnabled`) + enabled route nodes (NEVER `.local`!) (3B-P0-2).
+    private func rebuildFeedFetchRouteChoices(catalog: RouteCatalogSnapshot) {
+        var choices: [(label: String, value: RouteChoiceValue)] = []
+        if catalog.directEnabled {
+            choices.append(("Direct", .direct))
+        }
+        for node in catalog.nodes where node.enabled {
+            choices.append(("Node: \(node.name)", .node(nodeId: node.id)))
+        }
+        feedFetchRouteChoices = choices
+
+        // Purge any remembered per-feed route that is no longer enabled.
+        let validSet = Set(choices.map(\.value))
+        perFeedFetchRoute = perFeedFetchRoute.filter { validSet.contains($0.value) }
+        if let selected = selectedFeedFetchRoute, !validSet.contains(selected) {
+            selectedFeedFetchRoute = nil
+        }
+
+        feedFetchRouteControl.removeAllSegments()
+        for (idx, item) in choices.enumerated() {
+            feedFetchRouteControl.insertSegment(withTitle: item.label, at: idx, animated: false)
+        }
+        if let selected = selectedFeedFetchRoute,
+           let idx = choices.firstIndex(where: { $0.value == selected })
+        {
+            feedFetchRouteControl.selectedSegmentIndex = idx
+        } else {
+            feedFetchRouteControl.selectedSegmentIndex = UISegmentedControl.noSegment
+        }
+        if choices.isEmpty {
+            feedFetchRouteHintLabel.text = "Fetch Route: No enabled fetch route available (enable Direct or a Route Node)."
+            feedFetchRouteHintLabel.textColor = .systemOrange
+        } else if let selected = selectedFeedFetchRoute {
+            feedFetchRouteHintLabel.text = "Selected Fetch Route: \(selected.displayLabel)"
+            feedFetchRouteHintLabel.textColor = .secondaryLabel
+        } else {
+            feedFetchRouteHintLabel.text = "Fetch Route (required): Choose Direct or an enabled Route Node."
+            feedFetchRouteHintLabel.textColor = .systemOrange
+        }
+        updateSubscribeButtonState()
+    }
+
+    private func resolvedExplicitFeedFetchRoute() -> RouteChoiceValue? {
+        if let selected = selectedFeedFetchRoute,
+           feedFetchRouteChoices.contains(where: { $0.value == selected })
+        {
+            return selected
+        }
+        let idx = feedFetchRouteControl.selectedSegmentIndex
+        if feedFetchRouteChoices.indices.contains(idx) {
+            let value = feedFetchRouteChoices[idx].value
+            selectedFeedFetchRoute = value
+            return value
+        }
+        return nil
+    }
+
+    private func updateSubscribeButtonState() {
+        subscribeFeedButton.isEnabled = (resolvedExplicitFeedFetchRoute() != nil)
     }
 
     private func renderFeeds(_ routes: RouteOpsSnapshot) {
@@ -148,6 +281,7 @@ final class RoutesViewController: UIViewController {
             feedsListStack.addArrangedSubview(makeEmptyLabel("No route subscription feeds configured on this node."))
             return
         }
+        let availableChoices = feedFetchRouteChoices
         for sub in routes.catalog.subscriptions {
             let isPending = sub.refreshPending || routes.refreshingSubscriptions.contains(sub.subscriptionId)
 
@@ -162,6 +296,9 @@ final class RoutesViewController: UIViewController {
             detail.font = .systemFont(ofSize: 11)
             detail.numberOfLines = 0
             var parts = ["\(sub.nodeCount) node(s)"]
+            if let remembered = perFeedFetchRoute[sub.subscriptionId] {
+                parts.append("Fetch route: \(remembered.displayLabel)")
+            }
             if isPending {
                 parts.append("Refresh pending (keeping last active route config)")
             }
@@ -174,18 +311,43 @@ final class RoutesViewController: UIViewController {
 
             let refreshBtn = UIButton(type: .system)
             var cfg = UIButton.Configuration.tinted()
-            cfg.title = isPending ? "Refreshing…" : "Refresh"
+            let rememberedRoute = perFeedFetchRoute[sub.subscriptionId] ?? resolvedExplicitFeedFetchRoute()
+            if isPending {
+                cfg.title = "Refreshing…"
+            } else if let rememberedRoute {
+                cfg.title = "Refresh (\(rememberedRoute.displayLabel))"
+            } else {
+                cfg.title = "Refresh via…"
+            }
             refreshBtn.configuration = cfg
-            refreshBtn.isEnabled = !isPending
+            refreshBtn.isEnabled = !isPending && !availableChoices.isEmpty
             refreshBtn.accessibilityIdentifier = "trove.routes.feed.refresh.\(sub.subscriptionId)"
-            refreshBtn.addAction(UIAction { [weak self] _ in
-                Task { @MainActor in
-                    _ = await self?.host.dispatchRoute(.refreshRouteFeed(
-                        subscriptionId: sub.subscriptionId,
-                        fetchRoute: .direct
-                    ))
+            if !availableChoices.isEmpty {
+                let menuActions = availableChoices.map { option in
+                    UIAction(
+                        title: option.label,
+                        state: option.value == rememberedRoute ? .on : .off
+                    ) { [weak self] _ in
+                        Task { @MainActor in
+                            await self?.refreshRouteFeed(subscriptionId: sub.subscriptionId, fetchRoute: option.value)
+                        }
+                    }
                 }
-            }, for: .touchUpInside)
+                if let rememberedRoute {
+                    // Preserves the user's explicit selected route on primary tap; menu available on long press!
+                    refreshBtn.showsMenuAsPrimaryAction = false
+                    refreshBtn.menu = UIMenu(title: "Choose Refresh Route", children: menuActions)
+                    refreshBtn.addAction(UIAction { [weak self] _ in
+                        Task { @MainActor in
+                            await self?.refreshRouteFeed(subscriptionId: sub.subscriptionId, fetchRoute: rememberedRoute)
+                        }
+                    }, for: .touchUpInside)
+                } else {
+                    // No route chosen yet -> force explicit choice from Direct (if enabled) / enabled nodes!
+                    refreshBtn.showsMenuAsPrimaryAction = true
+                    refreshBtn.menu = UIMenu(title: "Select Explicit Fetch Route", children: menuActions)
+                }
+            }
 
             let textStack = UIStackView(arrangedSubviews: [title, detail])
             textStack.axis = .vertical
@@ -314,12 +476,14 @@ final class RoutesViewController: UIViewController {
 
     private func renderFrozenRunRoutes(_ routes: RouteOpsSnapshot) {
         frozenRunsListStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
-        if routes.frozenRunRoutes.isEmpty {
+        // 3B-P1-13: Render Rust-populated `frozenActiveRoutes` authoritatively.
+        let frozen = !routes.frozenActiveRoutes.isEmpty ? routes.frozenActiveRoutes : routes.frozenRunRoutes
+        if frozen.isEmpty {
             frozenRunsListStack.addArrangedSubview(makeEmptyLabel("No active runs with frozen route snapshots."))
             return
         }
-        for runId in routes.frozenRunRoutes.keys.sorted() {
-            guard let choice = routes.frozenRunRoutes[runId] else { continue }
+        for runId in frozen.keys.sorted() {
+            guard let choice = frozen[runId] else { continue }
             let label = UILabel()
             label.font = .monospacedSystemFont(ofSize: 12, weight: .medium)
             label.numberOfLines = 0
@@ -332,10 +496,11 @@ final class RoutesViewController: UIViewController {
     private func availableRouteChoiceOptions(catalog: RouteCatalogSnapshot) -> [(label: String, value: RouteChoiceValue)] {
         var list: [(String, RouteChoiceValue)] = [
             ("Inherit (Clear Override)", .inherit),
-            ("Direct", .direct),
-            ("Local", .local),
         ]
-        for node in catalog.nodes {
+        if catalog.directEnabled {
+            list.append(("Direct", .direct))
+        }
+        for node in catalog.nodes where node.enabled {
             list.append(("Node: \(node.name) (\(node.id))", .node(nodeId: node.id)))
         }
         for pool in catalog.pools {
@@ -418,11 +583,19 @@ final class RoutesViewController: UIViewController {
         feedFirstPortField.placeholder = "First Port (e.g. 10800)"
         feedFirstPortField.text = "10800"
 
-        feedFetchRouteControl.selectedSegmentIndex = 0
+        feedFetchRouteHintLabel.font = .systemFont(ofSize: 11, weight: .medium)
+        feedFetchRouteHintLabel.textColor = .systemOrange
+        feedFetchRouteHintLabel.numberOfLines = 0
+        feedFetchRouteHintLabel.text = "Fetch Route (required): Choose Direct or an enabled Route Node."
+        feedFetchRouteHintLabel.accessibilityIdentifier = "trove.routes.subscribe.route-hint"
+
+        feedFetchRouteControl.accessibilityIdentifier = "trove.routes.subscribe.fetch-route"
+        feedFetchRouteControl.addTarget(self, action: #selector(handleFetchRouteSelected), for: .valueChanged)
 
         var subCfg = UIButton.Configuration.filled()
         subCfg.title = "Subscribe Feed (Write-Only URL)"
         subscribeFeedButton.configuration = subCfg
+        subscribeFeedButton.isEnabled = false
         subscribeFeedButton.accessibilityIdentifier = "trove.routes.subscribe.submit"
         subscribeFeedButton.addTarget(self, action: #selector(handleSubscribeFeed), for: .touchUpInside)
 
@@ -430,6 +603,7 @@ final class RoutesViewController: UIViewController {
             feedIdField,
             feedUrlField,
             feedFirstPortField,
+            feedFetchRouteHintLabel,
             feedFetchRouteControl,
             subscribeFeedButton,
         ]))
@@ -494,7 +668,20 @@ final class RoutesViewController: UIViewController {
         return label
     }
 
+    @objc private func handleFetchRouteSelected() {
+        let idx = feedFetchRouteControl.selectedSegmentIndex
+        if feedFetchRouteChoices.indices.contains(idx) {
+            selectedFeedFetchRoute = feedFetchRouteChoices[idx].value
+            feedFetchRouteHintLabel.text = "Selected Fetch Route: \(feedFetchRouteChoices[idx].label)"
+            feedFetchRouteHintLabel.textColor = .secondaryLabel
+        } else {
+            selectedFeedFetchRoute = nil
+        }
+        updateSubscribeButtonState()
+    }
+
     @objc private func handleReloadCatalog() {
+        _ = try? host.ensureManagementSession()
         Task { @MainActor in
             _ = await host.dispatchRoute(.loadRoutes)
         }

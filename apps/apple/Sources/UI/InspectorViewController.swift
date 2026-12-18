@@ -14,6 +14,7 @@ final class InspectorViewController: UIViewController {
     var onReloadRequested: (() -> Void)?
 
     private var inspectorToken: UUID?
+    private var writeRejectedToken: UUID?
     private var actionToken: UUID?
     private var conflictToken: UUID?
 
@@ -77,10 +78,12 @@ final class InspectorViewController: UIViewController {
         let host = self.host
         let paneId = self.paneId
         let iTok = inspectorToken
+        let wrTok = writeRejectedToken
         let aTok = actionToken
         let cTok = conflictToken
         Task { @MainActor in
             if let iTok { host.removeInspectorObserver(paneId: paneId, token: iTok) }
+            if let wrTok { host.removeInspectorWriteRejectedObserver(paneId: paneId, token: wrTok) }
             if let aTok { host.removeActionCenterObserver(aTok) }
             if let cTok { host.removeConflictObserver(cTok) }
         }
@@ -97,6 +100,11 @@ final class InspectorViewController: UIViewController {
         inspectorToken = host.observeInspector(paneId: paneId) { [weak self] snapshot in
             self?.applyInspectorSnapshot(snapshot)
         }
+        writeRejectedToken = host.observeInspectorWriteRejected(paneId: paneId) { [weak self] _, reason in
+            guard let self else { return }
+            self.ratingBlockedLabel.isHidden = false
+            self.ratingBlockedLabel.text = reason
+        }
         actionToken = host.observeActionCenter { [weak self] snapshot in
             self?.applyActionCenterSnapshot(snapshot)
         }
@@ -111,18 +119,24 @@ final class InspectorViewController: UIViewController {
         currentSnapshot.canRate && resolvedWorkIdForWrite != nil
     }
 
+    /// Reads the authoritative Rust-resolved Work ID from `InspectorSnapshot` (3A-P0-7 & 3A-P1-10).
     var resolvedWorkIdForWrite: String? {
-        guard let detail = currentSnapshot.detail else { return nil }
-        switch detail.disambiguation {
-        case let .singleWork(workId, _, _):
-            return workId
-        case let .ambiguousMultiWork(_, _, chosenWorkId):
-            return chosenWorkId
-        case .orphanFile, .nonMediaEntity:
-            return nil
-        case .none:
-            return currentSnapshot.target?.workId
+        currentSnapshot.resolvedWorkId
+    }
+
+    var resolvedArtifactIdForWrite: String? {
+        currentSnapshot.resolvedArtifactId
+    }
+
+    var resolvedBindingIdForWrite: String? {
+        currentSnapshot.resolvedBindingId
+    }
+
+    var isDisambiguationPending: Bool {
+        if case let .ambiguousMultiWork(_, _, chosenWorkId, _, _) = currentSnapshot.detail?.disambiguation {
+            return chosenWorkId == nil
         }
+        return false
     }
 
     var displayedRatingStatusText: String {
@@ -149,36 +163,15 @@ final class InspectorViewController: UIViewController {
         !conflictRow.isHidden
     }
 
-    /// Triggers rating `1..=5` stars or `0` (clear) if allowed by current Rust `InspectorSnapshot`.
+    /// Triggers rating `1..=5` stars or `0` (clear) strictly through Rust `InspectorIntent.prepareWriteAction` (3A-P0-7).
     @discardableResult
     func dispatchRating(stars: UInt8) -> Bool {
-        guard isRatingInteractive, let workId = resolvedWorkIdForWrite else {
+        guard isRatingInteractive else {
             return false
         }
-        let detail = currentSnapshot.detail
-        let input: WorkRatingInput = (stars == 0) ? .clear : .stars(stars)
-        let bindingId: String?
-        if case let .ambiguousMultiWork(_, candidates, chosen) = detail?.disambiguation,
-           let chosen,
-           let matched = candidates.first(where: { $0.workId == chosen })
-        {
-            bindingId = matched.bindingId
-        } else {
-            bindingId = currentSnapshot.target?.bindingId
-        }
-
-        let commandId = "cmd-rate-\(UUID().uuidString)"
-        let intent = ActionIntent.rateWork(
-            commandId: commandId,
-            workId: workId,
-            bindingId: bindingId,
-            expectedVersion: detail?.expectedVersion,
-            previousRating100: detail?.rating100,
-            input: input,
-            activeFilterMayExclude: false
-        )
+        let targetStars: UInt8? = (stars == 0) ? nil : stars
         Task { @MainActor in
-            _ = await host.dispatchAction(intent)
+            await host.requestInspectorRating(paneId: paneId, stars: targetStars)
         }
         return true
     }
@@ -192,7 +185,7 @@ final class InspectorViewController: UIViewController {
     @discardableResult
     func triggerUndo() -> Bool {
         guard let token = currentActionCenter.latestUndo else { return false }
-        let cmdId = "cmd-undo-\(UUID().uuidString)"
+        let cmdId = UUIDv7.generate()
         Task { @MainActor in
             _ = await host.dispatchAction(.dispatchUndo(newCommandId: cmdId, undoToken: token))
         }
@@ -550,7 +543,7 @@ final class InspectorViewController: UIViewController {
             bannerContainer.isHidden = false
             bannerLabel.text = "Catalog entry without direct media preview."
 
-        case let .ambiguousMultiWork(_, candidates, chosenWorkId):
+        case let .ambiguousMultiWork(_, candidates, chosenWorkId, _, _):
             bannerContainer.isHidden = true
             disambiguationCard.isHidden = false
             for candidate in candidates {
@@ -659,13 +652,17 @@ final class InspectorViewController: UIViewController {
         for member in members {
             var config = UIButton.Configuration.plain()
             config.title = member.title
-            config.subtitle = member.mediaKind.rawValue.uppercased()
+            config.subtitle = isDisambiguationPending
+                ? "\(member.mediaKind.rawValue.uppercased()) — Select Work above first"
+                : member.mediaKind.rawValue.uppercased()
             config.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 6, bottom: 4, trailing: 6)
             let btn = UIButton(configuration: config)
             btn.contentHorizontalAlignment = .leading
+            btn.isEnabled = !isDisambiguationPending
             btn.accessibilityIdentifier = "trove.inspector.member.\(member.fileId)"
             btn.addAction(UIAction { [weak self] _ in
-                self?.onOpenMember?(member)
+                guard let self, !self.isDisambiguationPending else { return }
+                self.onOpenMember?(member)
             }, for: .touchUpInside)
             membersStack.addArrangedSubview(btn)
         }
@@ -724,7 +721,7 @@ final class InspectorViewController: UIViewController {
     }
 
     private static func humanReason(_ code: String?, disambiguation: DisambiguationState) -> String {
-        if case let .ambiguousMultiWork(_, _, chosen) = disambiguation, chosen == nil {
+        if case let .ambiguousMultiWork(_, _, chosen, _, _) = disambiguation, chosen == nil {
             return "Select a target Work above to enable rating."
         }
         if case .orphanFile = disambiguation {

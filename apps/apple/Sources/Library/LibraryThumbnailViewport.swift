@@ -16,6 +16,10 @@ final class LibraryDirectoryViewController: UIViewController, UIScrollViewDelega
     let presentation: LibraryPresentation
     var onMeasurementsChanged: (([String: LibraryThumbnailMeasurement]) -> Void)?
 
+    private let toolbarStack = UIStackView()
+    private let rootButton = UIButton(type: .system)
+    private let refreshButton = UIButton(type: .system)
+    private let nextPageButton = UIButton(type: .system)
     private let scrollView = UIScrollView()
     private let stackView = UIStackView()
     private var rowViews: [(entry: LibraryEntry, container: UIView, thumb: LibraryThumbnailRowView)] = []
@@ -44,6 +48,30 @@ final class LibraryDirectoryViewController: UIViewController, UIScrollViewDelega
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
+
+        // 3A-P1-18: Reachable pure-UIKit library browsing controls (Root / Refresh / Next Page).
+        rootButton.setTitle("Root", for: .normal)
+        rootButton.accessibilityIdentifier = "trove.library.root"
+        rootButton.addTarget(self, action: #selector(handleRootTapped), for: .touchUpInside)
+
+        refreshButton.setTitle("Refresh", for: .normal)
+        refreshButton.accessibilityIdentifier = "trove.library.refresh"
+        refreshButton.addTarget(self, action: #selector(handleRefreshTapped), for: .touchUpInside)
+
+        nextPageButton.setTitle("Next Page", for: .normal)
+        nextPageButton.accessibilityIdentifier = "trove.library.next-page"
+        nextPageButton.addTarget(self, action: #selector(handleNextPageTapped), for: .touchUpInside)
+
+        toolbarStack.axis = .horizontal
+        toolbarStack.spacing = 8
+        toolbarStack.alignment = .center
+        toolbarStack.translatesAutoresizingMaskIntoConstraints = false
+        toolbarStack.addArrangedSubview(rootButton)
+        toolbarStack.addArrangedSubview(refreshButton)
+        toolbarStack.addArrangedSubview(nextPageButton)
+        toolbarStack.addArrangedSubview(UIView())
+        view.addSubview(toolbarStack)
+
         scrollView.delegate = self
         scrollView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(scrollView)
@@ -54,7 +82,12 @@ final class LibraryDirectoryViewController: UIViewController, UIScrollViewDelega
         scrollView.addSubview(stackView)
 
         NSLayoutConstraint.activate([
-            scrollView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            toolbarStack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 4),
+            toolbarStack.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 8),
+            toolbarStack.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -8),
+            toolbarStack.heightAnchor.constraint(equalToConstant: 30),
+
+            scrollView.topAnchor.constraint(equalTo: toolbarStack.bottomAnchor, constant: 4),
             scrollView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             scrollView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             scrollView.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
@@ -74,6 +107,18 @@ final class LibraryDirectoryViewController: UIViewController, UIScrollViewDelega
             .store(in: &cancellables)
 
         rebuildRows()
+    }
+
+    @objc private func handleRootTapped() {
+        presentation.showDirectory(nil)
+    }
+
+    @objc private func handleRefreshTapped() {
+        presentation.refresh()
+    }
+
+    @objc private func handleNextPageTapped() {
+        presentation.nextPage()
     }
 
     override func viewDidLayoutSubviews() {
@@ -106,16 +151,40 @@ final class LibraryDirectoryViewController: UIViewController, UIScrollViewDelega
         stackView.arrangedSubviews.forEach { $0.removeFromSuperview() }
         rowViews = []
         let state = presentation.state
+        rootButton.isEnabled = presentation.canBrowse && state.parentItemId != nil
+        refreshButton.isEnabled = presentation.canBrowse
+        nextPageButton.isEnabled = presentation.canBrowse && state.hasMore
+
         for entry in state.entries {
             let row = UIView()
             row.accessibilityIdentifier = "trove.library-entry.\(entry.rowIdentity)"
             let thumb = LibraryThumbnailRowView(presentation: presentation.thumbnails, entry: entry)
-            let label = UILabel()
-            label.text = entry.displayName
-            label.font = .systemFont(ofSize: 13)
-            label.lineBreakMode = .byTruncatingTail
 
-            let hstack = UIStackView(arrangedSubviews: [thumb, label])
+            // 3A-P1-18: Make every folder & file entry clickable to browse or open!
+            let entryButton = UIButton(type: .system)
+            entryButton.setTitle(entry.displayName, for: .normal)
+            entryButton.titleLabel?.font = .systemFont(ofSize: 13)
+            entryButton.titleLabel?.lineBreakMode = .byTruncatingTail
+            entryButton.contentHorizontalAlignment = .leading
+            entryButton.accessibilityIdentifier = "trove.library-entry.open.\(entry.rowIdentity)"
+            entryButton.addAction(UIAction { [weak self] _ in
+                self?.model.chooseLibraryEntry(entry)
+            }, for: .touchUpInside)
+
+            var arranged: [UIView] = [thumb, entryButton]
+            if model.canProbeLibraryEntry(entry) {
+                let probeBtn = UIButton(type: .system)
+                probeBtn.setTitle("Remux", for: .normal)
+                probeBtn.titleLabel?.font = .systemFont(ofSize: 11, weight: .medium)
+                probeBtn.accessibilityIdentifier = "trove.library-entry.probe.\(entry.rowIdentity)"
+                probeBtn.setContentHuggingPriority(.required, for: .horizontal)
+                probeBtn.addAction(UIAction { [weak self] _ in
+                    self?.model.probeLibraryVideo(entry)
+                }, for: .touchUpInside)
+                arranged.append(probeBtn)
+            }
+
+            let hstack = UIStackView(arrangedSubviews: arranged)
             hstack.axis = .horizontal
             hstack.spacing = 8
             hstack.alignment = .center

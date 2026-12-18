@@ -10,10 +10,12 @@ import WeftMediaApple
 @MainActor
 final class MediaStageViewController: UIViewController, MediaStageDrainParticipant {
     let host: UiHostController
-    let tabId: String
+    /// Mutable owning tab ID updated whenever this pane reparents across tabs (3A-P1-7).
+    var tabId: String
     let paneId: String
 
     var mediaPaneId: String { paneId }
+    var resolvedTabId: String { host.currentTabId(forPaneId: paneId) ?? tabId }
 
     /// Stable video surface instance preserved across drag-to-split / merge tree reorganizations (B01/B05).
     let videoSurfaceView = VideoSurface.SurfaceView()
@@ -26,11 +28,17 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
     private(set) var imagePresentation: ImagePresentation?
     private(set) var comicPresentation: ComicPresentation?
 
+    /// Retained unacknowledged backend resources kept alive when MPV close is unacknowledged so Rust never deadlocks (3A-P0-5).
+    private(set) var unacknowledgedRetainedResources: [AnyObject] = []
+    /// Test hook verifying unacknowledged MPV close skips Rust reader close and yields non-clean UiCloseReport.
+    var simulateUnacknowledgedBackendCloseForTesting: Bool = false
+
     /// Auditable lifecycle counters & audio state for contract verification (B01, B04, B05, close drain).
     private(set) var backendOpenCount: Int = 0
     private(set) var appliedVolume: Float = 1.0
     private(set) var effectiveMuted: Bool = true
     private(set) var audioStoppedCount: Int = 0
+    private(set) var retiredNativeGenerations: [UInt64] = []
     private(set) var acknowledgedClosePhases: [String] = []
     private(set) var isMaximized: Bool = false
     private(set) var isPinned: Bool = false
@@ -44,14 +52,31 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
     private var mediaStateTask: Task<Void, Never>?
     private var backendRequestStream: UniFfiStream<BackendRequest>?
     private var backendRequestTask: Task<Void, Never>?
+
+    // Single task-ID-deduplicated serialized work executor (3A-P0-4).
+    private var processedWorkTaskIds: Set<UInt64> = []
     private var activeTasksById: [UInt64: Task<Void, Never>] = [:]
+    private var workChainTask: Task<Void, Never>?
+
+    // Generation-safe serialized native attachment (3A-P1-6).
+    private var attachTask: Task<Void, Never>?
+    private var expectedAttachGeneration: UInt64 = 0
     private var mountedMediaGeneration: UInt64 = 0
-    private var hasDrained = false
+
+    // Idempotent shared close drain (3A-P0-6).
+    private var drainTask: Task<[String], Never>?
+    private var accumulatedDrainErrors: [String] = []
+    private var closePhaseContinuations: [CheckedContinuation<Void, Never>] = []
+
+    // Persisted media restore + player-focused inspector sync (3A-P1-8 & 3A-P1-9).
+    private var hasRestoredPersistedBinding = false
+    private var pendingRestoredPositionMs: UInt64?
+    private var lastSyncedInspectorTargetKey: String?
 
     // Native sub-stages
     private let stageCanvas = UIView()
     private var imageStageView: ImageStageView?
-    private var comicStageView: ComicStageView?
+    private(set) var comicReaderView: ComicReaderView?
 
     // Floating chrome (media starts flush at pane top edge!)
     private let topOverlayBar = UIView()
@@ -88,6 +113,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
     }
 
     deinit {
+        attachTask?.cancel()
         mediaStateTask?.cancel()
         backendRequestTask?.cancel()
         activeTasksById.values.forEach { $0.cancel() }
@@ -125,7 +151,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             self?.applyStageSnapshot(snapshot)
         }
         workToken = host.observeMediaWork(paneId: paneId) { [weak self] pending in
-            self?.handlePendingWork(pending)
+            self?.enqueuePendingWork(pending)
         }
         cancelToken = host.observeMediaTaskCancelled(paneId: paneId) { [weak self] taskId in
             self?.activeTasksById.removeValue(forKey: taskId)?.cancel()
@@ -140,16 +166,37 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
     /// Attaches a real `TroveMediaSession.openFile(path:)` + `TroveVideoBridge` + `MPVVideoBackend`
     /// onto `videoSurfaceView`'s `CAMetalLayer` without touching any external daemon.
     func attachLocalFileSession(url: URL, autoPlay: Bool = false) async throws {
-        await teardownLocalBackend()
+        attachTask?.cancel()
+        if let prev = attachTask { await prev.value }
+        expectedAttachGeneration &+= 1
+        let gen = expectedAttachGeneration
+        releaseAllNativeSurfaces()
+        _ = await teardownLocalBackend(closeRustMediaIfOwned: true)
         let opened = try await TroveMediaSession.openFile(path: url.path)
+        guard expectedAttachGeneration == gen else {
+            _ = try? await opened.close()
+            return
+        }
         let hint = MediaFileHint(name: url.lastPathComponent, mediaType: nil)
-        try await attachMediaSession(opened, hint: hint, autoPlay: autoPlay)
+        try await attachMediaSession(opened, hint: hint, autoPlay: autoPlay, expectedGeneration: gen)
     }
 
-    /// Attaches an already-opened `TroveMediaSession` (e.g. from `TroveLibraryMedia.media()`).
-    func attachMediaSession(_ opened: TroveMediaSession, hint: MediaFileHint, autoPlay: Bool) async throws {
-        mediaSession = opened
+    /// Attaches an already-opened `TroveMediaSession` (e.g. from `TroveLibraryMedia.media()`) safely for `expectedGeneration` (3A-P1-6).
+    func attachMediaSession(
+        _ opened: TroveMediaSession,
+        hint: MediaFileHint,
+        autoPlay: Bool,
+        expectedGeneration: UInt64? = nil
+    ) async throws {
+        let gen = expectedGeneration ?? expectedAttachGeneration
+        // Always clear any obsolete subviews before mounting replacement media (3A-P1-6).
+        releaseAllNativeSurfaces()
+
         let route = try await opened.selectReader(hint: hint, explicitVideo: nil)
+        guard expectedAttachGeneration == gen, !Task.isCancelled else {
+            return
+        }
+        mediaSession = opened
 
         switch route {
         case .video:
@@ -159,21 +206,30 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             let backend = MPVVideoBackend(bridge: bridge)
             let requests = try opened.attachBackend()
 
+            guard expectedAttachGeneration == gen, !Task.isCancelled else {
+                try? await requests.close()
+                _ = await backend.waitUntilClosed()
+                return
+            }
+
             videoBridge = bridge
             videoBackend = backend
             backendOpenCount += 1
             videoSurfaceView.isHidden = false
             videoSurfaceView.setVideoLayer(backend.layer)
 
+            // Apply current effective audio state directly to libmpv immediately (3A-P1-3).
+            _ = await backend.setAudio(muted: effectiveMuted, volume: Double(appliedVolume))
+
             backendRequestStream = requests
             backendRequestTask = Task { @MainActor [weak self] in
                 do {
                     for try await request in requests {
-                        guard self != nil, !Task.isCancelled else { break }
+                        guard let self, !Task.isCancelled, self.expectedAttachGeneration == gen else { break }
                         backend.apply(try bridge.request(request))
                     }
                 } catch {
-                    if let self, !Task.isCancelled {
+                    if let self, !Task.isCancelled, self.expectedAttachGeneration == gen {
                         self.reportRuntimeError(error)
                         if let closeReq = try? opened.command(command: .close),
                            let mapped = try? bridge.request(closeReq)
@@ -189,16 +245,20 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             mediaStateTask = Task { @MainActor [weak self] in
                 do {
                     for try await state in stateUpdates {
-                        guard let self, !Task.isCancelled else { break }
-                        self.handleMediaSessionState(state)
+                        guard let self, !Task.isCancelled, self.expectedAttachGeneration == gen else { break }
+                        self.handleMediaSessionState(state, mediaGeneration: gen)
                     }
                 } catch {
-                    if let self, !Task.isCancelled {
+                    if let self, !Task.isCancelled, self.expectedAttachGeneration == gen {
                         self.reportRuntimeError(error)
                     }
                 }
             }
 
+            if let seekPos = pendingRestoredPositionMs, seekPos > 0 {
+                pendingRestoredPositionMs = nil
+                _ = try? opened.command(command: .seek(positionUs: seekPos * 1_000))
+            }
             if autoPlay {
                 _ = try? opened.command(command: .play)
             } else {
@@ -209,6 +269,10 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             videoSurfaceView.isHidden = true
             let presentation = try ImagePresentation(media: opened) { [weak self] error in
                 self?.reportRuntimeError(error)
+            }
+            guard expectedAttachGeneration == gen, !Task.isCancelled else {
+                try? await presentation.close()
+                return
             }
             imagePresentation = presentation
             let stage = ImageStageView(presentation: presentation)
@@ -223,22 +287,26 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             imageStageView = stage
 
         case let .comic(format):
+            // 3A-P1-16: Mount reactive `ComicReaderView` (subscribes to ComicPresentation updates & exposes navigation).
             videoSurfaceView.isHidden = true
             let presentation = ComicPresentation(media: opened, format: format) { [weak self] error in
                 self?.reportRuntimeError(error)
             }
+            guard expectedAttachGeneration == gen, !Task.isCancelled else {
+                try? await presentation.close()
+                return
+            }
             comicPresentation = presentation
-            let stage = ComicStageView()
-            stage.refresh(presentation)
-            stage.translatesAutoresizingMaskIntoConstraints = false
-            stageCanvas.addSubview(stage)
+            let reader = ComicReaderView(presentation: presentation, minStageHeight: 200)
+            reader.translatesAutoresizingMaskIntoConstraints = false
+            stageCanvas.addSubview(reader)
             NSLayoutConstraint.activate([
-                stage.topAnchor.constraint(equalTo: stageCanvas.topAnchor),
-                stage.leadingAnchor.constraint(equalTo: stageCanvas.leadingAnchor),
-                stage.trailingAnchor.constraint(equalTo: stageCanvas.trailingAnchor),
-                stage.bottomAnchor.constraint(equalTo: stageCanvas.bottomAnchor),
+                reader.topAnchor.constraint(equalTo: stageCanvas.topAnchor),
+                reader.leadingAnchor.constraint(equalTo: stageCanvas.leadingAnchor),
+                reader.trailingAnchor.constraint(equalTo: stageCanvas.trailingAnchor),
+                reader.bottomAnchor.constraint(equalTo: stageCanvas.bottomAnchor),
             ])
-            comicStageView = stage
+            comicReaderView = reader
 
         case .source:
             videoSurfaceView.isHidden = false
@@ -247,25 +315,36 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
 
     // MARK: - MediaStageDrainParticipant (Strict Rust Audio Ownership & Close Drain)
 
-    func applyMuteAudioImmediately() {
+    func applyMuteAudioImmediately() async {
         effectiveMuted = true
         updateAudioControlsAppearance()
+        // 3A-P1-3: Await real libmpv `"mute"` completion BEFORE returning so old player mutes strictly before new player unmutes!
+        if let backend = videoBackend {
+            _ = await backend.setAudio(muted: true, volume: Double(appliedVolume))
+        }
     }
 
-    func applyAudioState(volume: Float, effectiveMuted: Bool) {
+    func applyAudioState(volume: Float, effectiveMuted: Bool) async {
         appliedVolume = max(0.0, min(1.0, volume))
         // Respect manual user_muted precedence strictly.
         let manualMuted = currentSnapshot?.userMuted ?? false
-        self.effectiveMuted = manualMuted ? true : effectiveMuted
+        let resolvedMuted = manualMuted ? true : effectiveMuted
+        self.effectiveMuted = resolvedMuted
         volumeSlider.value = appliedVolume
         updateAudioControlsAppearance()
+        if let backend = videoBackend {
+            _ = await backend.setAudio(muted: resolvedMuted, volume: Double(appliedVolume))
+        }
     }
 
-    func stopAudioTrackImmediately() {
+    func stopAudioTrackImmediately() async {
         audioStoppedCount += 1
         effectiveMuted = true
-        _ = try? mediaSession?.command(command: .pause)
         updateAudioControlsAppearance()
+        if let backend = videoBackend {
+            _ = await backend.setAudio(muted: true, volume: Double(appliedVolume))
+        }
+        _ = try? mediaSession?.command(command: .pause)
     }
 
     func pauseMediaFromWorkspace() {
@@ -280,6 +359,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
     }
 
     func openMediaBindingFromWorkspace(_ binding: MediaPaneBinding, tabId: String) {
+        self.tabId = tabId
         let target = MediaOpenTarget(
             sessionId: "workspace-\(tabId)",
             queryGeneration: 1,
@@ -299,87 +379,129 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         }
     }
 
-    /// Executes real multi-phase cooperative close drain acknowledging every Rust close work task:
-    /// `StopAudio` -> `ReleaseSurfaces` -> `AwaitBackendClose`.
+    func openMediaSequenceFromWorkspace(
+        _ sequence: MediaSequence,
+        groupIndex: Int,
+        memberIndex: Int,
+        tabId: String
+    ) {
+        self.tabId = tabId
+        Task { @MainActor in
+            _ = await host.dispatchMediaStage(
+                paneId: paneId,
+                .openSequence(sequence: sequence, groupIndex: groupIndex, memberIndex: memberIndex)
+            )
+        }
+    }
+
+    /// 3A-P0-1: Immediately detaches all protected image/video/comic surfaces and silences audio on auth revocation.
+    func detachProtectedMediaForAuthRevocation() async {
+        attachTask?.cancel()
+        expectedAttachGeneration &+= 1
+        await stopAudioTrackImmediately()
+        releaseAllNativeSurfaces()
+        titleLabel.text = "Authorization Revoked"
+        errorOverlay.isHidden = false
+        errorMessageLabel.text = "Authorization revoked"
+        retryButton.isHidden = true
+    }
+
+    /// Executes real multi-phase cooperative close drain via ONE single task-ID-deduplicated executor (3A-P0-4, P0-5, P0-6).
+    /// Concurrent/repeated callers join the exact same retained `drainTask` and receive real accumulated errors.
     func drainForClose() async -> [String] {
-        if hasDrained { return [] }
-        hasDrained = true
-        var errors: [String] = []
+        if let existing = drainTask {
+            return await existing.value
+        }
+        let task = Task<[String], Never> { @MainActor in
+            await self.performDrainForClose()
+        }
+        drainTask = task
+        return await task.value
+    }
 
-        // Initiate close state machine in Rust if not yet closing.
-        _ = await host.dispatchMediaStage(paneId: paneId, .close)
+    private func performDrainForClose() async -> [String] {
+        attachTask?.cancel()
+        if let pendingAttach = attachTask {
+            await pendingAttach.value
+        }
+        expectedAttachGeneration &+= 1
 
-        // Drive every pending work phase sequentially until Rust transitions out of close work.
-        for _ in 0..<8 {
-            let pending = host.pendingMediaStageWork(paneId: paneId)
-            if pending.isEmpty { break }
-            var progressed = false
-            for item in pending {
-                switch item.work {
-                case .stopAudio:
-                    stopAudioTrackImmediately()
-                    acknowledgedClosePhases.append("stop_audio")
-                    _ = await host.completeMediaStageWork(
-                        paneId: paneId,
-                        taskId: item.taskId,
-                        reply: .audioStopped(error: nil)
-                    )
-                    progressed = true
-
-                case .releaseSurfaces:
-                    releaseAllNativeSurfaces()
-                    acknowledgedClosePhases.append("release_surfaces")
-                    _ = await host.completeMediaStageWork(
-                        paneId: paneId,
-                        taskId: item.taskId,
-                        reply: .surfacesReleased(error: nil)
-                    )
-                    progressed = true
-
-                case .awaitBackendClose:
-                    let closeErr = await teardownLocalBackend()
-                    if let closeErr { errors.append(closeErr) }
-                    acknowledgedClosePhases.append("await_backend_close")
-                    let uiErr = closeErr.map { UiError(code: .internal, message: $0) }
-                    _ = await host.completeMediaStageWork(
-                        paneId: paneId,
-                        taskId: item.taskId,
-                        reply: .backendClosed(error: uiErr)
-                    )
-                    progressed = true
-
-                case .drainReads, .closeRustReader, .openMedia, .setPlayback, .seekMedia, .applyAudio:
-                    break
+        let hasDriver = host.hasMediaStageDriver(paneId: paneId)
+        if hasDriver {
+            let closeSnap = await host.dispatchMediaStage(paneId: paneId, .close)
+            // Enqueue any pending work emitted synchronously by `.close`.
+            if let closeSnap {
+                for item in closeSnap.pendingWork {
+                    enqueuePendingWork(item)
                 }
             }
-            if !progressed { break }
+            for item in host.pendingMediaStageWork(paneId: paneId) {
+                enqueuePendingWork(item)
+            }
+
+            // Wait until Rust reaches terminal `MediaStageClosePhase.closed` (NEVER breaking early on empty pendingWork during DrainingReads!).
+            await waitForTerminalClosePhaseIfNeeded()
         }
 
-        // Guarantee native cleanup even if no pending tasks remained.
-        releaseAllNativeSurfaces()
-        if let err = await teardownLocalBackend() {
-            errors.append(err)
+        // Wait for any serialized work task to complete.
+        if let chain = workChainTask {
+            await chain.value
         }
-        return errors
+
+        // Final safety cleanup only if native surfaces or local backend are still mounted.
+        releaseAllNativeSurfaces()
+        if videoBackend != nil || imagePresentation != nil || comicPresentation != nil || mediaSession != nil {
+            let (ack, err) = await teardownLocalBackend(closeRustMediaIfOwned: libraryMedia == nil)
+            if !ack, err == nil {
+                accumulatedDrainErrors.append("mpv backend close unacknowledged")
+            } else if let err {
+                accumulatedDrainErrors.append(err)
+            }
+        }
+        return accumulatedDrainErrors
+    }
+
+    private func isTerminalClosePhase(_ phase: MediaStageClosePhase?) -> Bool {
+        guard let phase else { return false }
+        if case .closed = phase { return true }
+        return false
+    }
+
+    private func waitForTerminalClosePhaseIfNeeded() async {
+        guard host.hasMediaStageDriver(paneId: paneId) else { return }
+        if isTerminalClosePhase(currentSnapshot?.closePhase) {
+            return
+        }
+        // If driver returned `.idle` (e.g. closed or mock that does not transition), don't hang forever.
+        if let phase = currentSnapshot?.closePhase, case .idle = phase {
+            return
+        }
+        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+            if isTerminalClosePhase(currentSnapshot?.closePhase) {
+                continuation.resume()
+            } else {
+                closePhaseContinuations.append(continuation)
+            }
+        }
+    }
+
+    private func resumeClosePhaseWaiters() {
+        guard !closePhaseContinuations.isEmpty else { return }
+        let waiters = closePhaseContinuations
+        closePhaseContinuations.removeAll()
+        for cont in waiters {
+            cont.resume()
+        }
     }
 
     // MARK: - Keyboard Action Hooks (Dispatched by WorkspaceRootViewController)
 
     func performTogglePlayPause() {
-        let shouldPlay: Bool
-        if let snap = currentSnapshot {
-            shouldPlay = snap.playbackIntent != .playing
-        } else {
-            shouldPlay = true
-        }
+        // 3A-P1-4: Dispatch ONE Rust intent per gesture (NEVER also invoke direct mediaSession.command!).
+        let currentTab = resolvedTabId
         Task { @MainActor in
-            _ = await host.dispatchWorkspace(.activateAudioPane(tabId: tabId, paneId: paneId))
+            _ = await host.dispatchWorkspace(.activateAudioPane(tabId: currentTab, paneId: paneId))
             _ = await host.dispatchMediaStage(paneId: paneId, .togglePlayPause)
-            if shouldPlay {
-                _ = try? mediaSession?.command(command: .play)
-            } else {
-                _ = try? mediaSession?.command(command: .pause)
-            }
         }
     }
 
@@ -647,95 +769,245 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         volumeSlider.value = snapshot.volume
         updateAudioControlsAppearance()
 
-        // If Rust attached a new live `TroveLibraryMedia` for a newer generation, mount it natively.
+        // 3A-P1-9: Keep a per-pane InspectorSession synced to the active media target so player-focused
+        // rating shortcuts (`1`-`5`/`0`) prepare exact OCC expected_version & previous_rating100 via Rust.
+        syncPlayerInspectorTarget(snapshot.currentTarget)
+
+        // Feed snapshot.pendingWork into the single deduplicated host-work executor (3A-P0-4).
+        for pending in snapshot.pendingWork {
+            enqueuePendingWork(pending)
+        }
+        if case .closed = snapshot.closePhase {
+            resumeClosePhaseWaiters()
+        }
+
+        // 3A-P1-6: Generation-safe serialized attachment when Rust attaches a new live `TroveLibraryMedia`.
         if let activeGen = snapshot.activeMediaGeneration,
            activeGen != mountedMediaGeneration,
+           case .idle = snapshot.closePhase,
+           !host.isAuthorizationRevoked,
            let liveMedia = host.activeMediaHandle(for: paneId)
         {
             mountedMediaGeneration = activeGen
-            let shouldAutoPlay = snapshot.playbackIntent == .playing
-            Task { @MainActor [weak self] in
+            expectedAttachGeneration = activeGen
+            let shouldAutoPlay = snapshot.playbackIntent == .playing && pendingRestoredPositionMs == nil
+            let previousAttach = attachTask
+            previousAttach?.cancel()
+            attachTask = Task { @MainActor [weak self] in
                 guard let self else { return }
-                await self.teardownLocalBackend()
+                if let previousAttach {
+                    await previousAttach.value
+                }
+                guard self.expectedAttachGeneration == activeGen, !Task.isCancelled else { return }
+                self.releaseAllNativeSurfaces()
+                _ = await self.teardownLocalBackend(closeRustMediaIfOwned: false)
+                guard self.expectedAttachGeneration == activeGen, !Task.isCancelled else { return }
                 self.libraryMedia = liveMedia
                 let info = liveMedia.info()
                 let hint = MediaFileHint(info: info)
-                try? await self.attachMediaSession(liveMedia.media(), hint: hint, autoPlay: shouldAutoPlay)
+                do {
+                    try await self.attachMediaSession(
+                        liveMedia.media(),
+                        hint: hint,
+                        autoPlay: shouldAutoPlay,
+                        expectedGeneration: activeGen
+                    )
+                } catch {
+                    guard self.expectedAttachGeneration == activeGen, !Task.isCancelled else { return }
+                    self.reportRuntimeError(error, mediaGeneration: activeGen)
+                }
             }
         }
     }
 
-    private func handlePendingWork(_ pending: PendingMediaStageWork) {
-        let task = Task { @MainActor [weak self] in
-            guard let self else { return }
-            defer { self.activeTasksById.removeValue(forKey: pending.taskId) }
-
-            switch pending.work {
-            case .stopAudio:
-                self.stopAudioTrackImmediately()
-                self.acknowledgedClosePhases.append("stop_audio")
-                _ = await self.host.completeMediaStageWork(
-                    paneId: self.paneId,
-                    taskId: pending.taskId,
-                    reply: .audioStopped(error: nil)
+    private func syncPlayerInspectorTarget(_ target: MediaOpenTarget?) {
+        let key = target.map { "\($0.rowId)|\($0.workId ?? "")|\($0.bindingId ?? "")|\($0.fileId)" }
+        guard key != lastSyncedInspectorTargetKey else { return }
+        lastSyncedInspectorTargetKey = key
+        Task { @MainActor [weak self] in
+            guard let self, !self.host.isClosed, !self.host.isAuthorizationRevoked else { return }
+            if let target {
+                _ = try? self.host.ensureInspectorSession(paneId: self.paneId)
+                let inspTarget = InspectorTarget(
+                    rowId: target.rowId,
+                    itemId: target.workId ?? target.fileId,
+                    workId: target.workId,
+                    artifactId: target.artifactId,
+                    bindingId: target.bindingId,
+                    fileId: target.fileId,
+                    expectedHash: target.expectedHash,
+                    expectedSize: target.expectedSize
                 )
-
-            case .releaseSurfaces:
-                self.releaseAllNativeSurfaces()
-                self.acknowledgedClosePhases.append("release_surfaces")
-                _ = await self.host.completeMediaStageWork(
-                    paneId: self.paneId,
-                    taskId: pending.taskId,
-                    reply: .surfacesReleased(error: nil)
-                )
-
-            case .awaitBackendClose:
-                let errMsg = await self.teardownLocalBackend()
-                self.acknowledgedClosePhases.append("await_backend_close")
-                let uiErr = errMsg.map { UiError(code: .internal, message: $0) }
-                _ = await self.host.completeMediaStageWork(
-                    paneId: self.paneId,
-                    taskId: pending.taskId,
-                    reply: .backendClosed(error: uiErr)
-                )
-
-            case let .setPlayback(_, _, playing):
-                if playing {
-                    _ = try? self.mediaSession?.command(command: .play)
-                } else {
-                    _ = try? self.mediaSession?.command(command: .pause)
-                }
-
-            case let .seekMedia(_, _, targetMs):
-                _ = try? self.mediaSession?.command(command: .seek(positionUs: targetMs * 1_000))
-
-            case let .applyAudio(_, volume, userMuted):
-                self.appliedVolume = volume
-                if userMuted { self.effectiveMuted = true }
-                self.updateAudioControlsAppearance()
-
-            case .openMedia, .drainReads, .closeRustReader:
-                break
+                _ = await self.host.dispatchInspector(paneId: self.paneId, .select(target: inspTarget))
+            } else {
+                _ = await self.host.dispatchInspector(paneId: self.paneId, .clear)
             }
         }
+    }
+
+    /// Single task-ID-deduplicated serialized work executor fed by both `facts()` and `snapshot.pendingWork` (3A-P0-3, P0-4, P0-5).
+    private func enqueuePendingWork(_ pending: PendingMediaStageWork) {
+        guard processedWorkTaskIds.insert(pending.taskId).inserted else { return }
+        let prior = workChainTask
+        let task = Task { @MainActor [weak self] in
+            if let prior { await prior.value }
+            guard let self, !Task.isCancelled else { return }
+            defer { self.activeTasksById.removeValue(forKey: pending.taskId) }
+            await self.executePendingWork(pending)
+        }
         activeTasksById[pending.taskId] = task
+        workChainTask = task
+    }
+
+    private func executePendingWork(_ pending: PendingMediaStageWork) async {
+        switch pending.work {
+        case let .retireNativeMedia(_, generation):
+            // 3A-P0-3: Release ALL native image/comic/video leases & subviews BEFORE Rust closes `prev_media`!
+            attachTask?.cancel()
+            if let priorAttach = attachTask {
+                await priorAttach.value
+            }
+            if expectedAttachGeneration <= generation {
+                expectedAttachGeneration = generation &+ 1
+            }
+            releaseAllNativeSurfaces()
+            let (acknowledged, errMsg) = await teardownLocalBackend(closeRustMediaIfOwned: false)
+            retiredNativeGenerations.append(generation)
+            let retireErr: String?
+            if !acknowledged {
+                retireErr = errMsg ?? "native backend retirement unacknowledged"
+            } else {
+                retireErr = errMsg
+            }
+            _ = await host.completeMediaStageWork(
+                paneId: paneId,
+                taskId: pending.taskId,
+                reply: .nativeMediaRetired(generation: generation, error: retireErr)
+            )
+
+        case .stopAudio:
+            await stopAudioTrackImmediately()
+            acknowledgedClosePhases.append("stop_audio")
+            _ = await host.completeMediaStageWork(
+                paneId: paneId,
+                taskId: pending.taskId,
+                reply: .audioStopped(error: nil)
+            )
+
+        case .releaseSurfaces:
+            releaseAllNativeSurfaces()
+            acknowledgedClosePhases.append("release_surfaces")
+            _ = await host.completeMediaStageWork(
+                paneId: paneId,
+                taskId: pending.taskId,
+                reply: .surfacesReleased(error: nil)
+            )
+
+        case .awaitBackendClose:
+            // 3A-P0-5: Report exact `acknowledged` status so Rust skips blocking CloseRustReader if MPV didn't ack!
+            let (acknowledged, errMsg) = await teardownLocalBackend(closeRustMediaIfOwned: libraryMedia == nil)
+            if let errMsg {
+                accumulatedDrainErrors.append(errMsg)
+            } else if !acknowledged {
+                accumulatedDrainErrors.append("mpv backend close unacknowledged")
+            }
+            acknowledgedClosePhases.append("await_backend_close")
+            let uiErr: UiError?
+            if !acknowledged {
+                uiErr = UiError(
+                    code: .failedPrecondition,
+                    message: errMsg ?? "mpv backend close unacknowledged"
+                )
+            } else {
+                uiErr = errMsg.map { UiError(code: .internal, message: $0) }
+            }
+            _ = await host.completeMediaStageWork(
+                paneId: paneId,
+                taskId: pending.taskId,
+                reply: .backendClosed(acknowledged: acknowledged, error: uiErr)
+            )
+
+        case let .setPlayback(_, _, playing):
+            // 3A-P1-4: Rust `TroveUiMediaStage` already executes playback on `TroveLibraryMedia`.
+            // Only forward directly to local `mediaSession` in standalone local-file mode (`libraryMedia == nil`).
+            if libraryMedia == nil {
+                if playing {
+                    _ = try? mediaSession?.command(command: .play)
+                } else {
+                    _ = try? mediaSession?.command(command: .pause)
+                }
+            }
+
+        case let .seekMedia(_, _, targetMs):
+            if libraryMedia == nil {
+                _ = try? mediaSession?.command(command: .seek(positionUs: targetMs * 1_000))
+            }
+
+        case let .applyAudio(_, volume, userMuted):
+            await applyAudioState(volume: volume, effectiveMuted: userMuted ? true : effectiveMuted)
+
+        case .openMedia, .drainReads, .closeRustReader:
+            break
+        }
     }
 
     private func syncPaneWorkspaceFlags(_ ws: WorkspaceSnapshot) {
-        guard let tab = ws.tabs[tabId] else { return }
-        isMaximized = (tab.maximizedPaneId == paneId)
+        // 3A-P1-7: Locate owning tab dynamically across reparenting!
+        guard let owningTab = ws.tabs.values.first(where: { $0.root.findPane(paneId) != nil }) else {
+            return
+        }
+        if tabId != owningTab.tabId {
+            tabId = owningTab.tabId
+        }
+        isMaximized = (owningTab.maximizedPaneId == paneId)
         maximizeButton.setImage(
             UIImage(systemName: isMaximized ? "arrow.down.right.and.arrow.up.left" : "arrow.up.left.and.arrow.down.right"),
             for: .normal
         )
-        if let pane = tab.root.findPane(paneId), let mediaState = pane.mediaState {
+        if let pane = owningTab.root.findPane(paneId), let mediaState = pane.mediaState {
             isPinned = mediaState.playerPinned
             pinButton.setImage(UIImage(systemName: isPinned ? "pin.fill" : "pin"), for: .normal)
             pinButton.tintColor = isPinned ? .systemYellow : .white
+
+            // 3A-P1-8: Restore persisted media binding PAUSED at its saved position on restart/rehydration!
+            if !hasRestoredPersistedBinding,
+               currentSnapshot?.currentTarget == nil,
+               let binding = mediaState.binding
+            {
+                hasRestoredPersistedBinding = true
+                if mediaState.positionMs > 0 {
+                    pendingRestoredPositionMs = mediaState.positionMs
+                }
+                let savedPos = mediaState.positionMs
+                let currentTab = owningTab.tabId
+                Task { @MainActor [weak self] in
+                    guard let self, !self.host.isClosed, !self.host.isAuthorizationRevoked else { return }
+                    let target = MediaOpenTarget(
+                        sessionId: "workspace-\(currentTab)",
+                        queryGeneration: 1,
+                        rowId: binding.rowId,
+                        title: binding.title,
+                        workId: binding.workId,
+                        artifactId: binding.artifactId,
+                        bindingId: binding.bindingId,
+                        fileId: binding.fileId,
+                        expectedHash: binding.expectedHash,
+                        expectedSize: binding.expectedSize,
+                        aliasOccurrence: binding.aliasOccurrence,
+                        mediaKind: binding.mediaKind
+                    )
+                    _ = await self.host.dispatchMediaStage(paneId: self.paneId, .openTarget(target: target))
+                    _ = await self.host.dispatchMediaStage(paneId: self.paneId, .pause)
+                    if savedPos > 0 {
+                        _ = await self.host.dispatchMediaStage(paneId: self.paneId, .seek(targetMs: savedPos))
+                    }
+                }
+            }
         }
     }
 
-    private func handleMediaSessionState(_ state: MediaState) {
+    private func handleMediaSessionState(_ state: MediaState, mediaGeneration: UInt64) {
+        guard mediaGeneration == expectedAttachGeneration else { return }
         let posMs = (state.observedPositionUs ?? 0) / 1_000
         let durMs = state.capabilities?.durationUs.map { $0 / 1_000 }
         positionLabel.text = Self.formatTime(seconds: Double(posMs) / 1000.0)
@@ -743,15 +1015,16 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             seekSlider.maximumValue = Float(durMs)
             seekSlider.value = Float(min(posMs, durMs))
         }
-        let gen = currentSnapshot?.mediaGeneration ?? 1
+        let gen = currentSnapshot?.mediaGeneration ?? mediaGeneration
+        let currentTab = resolvedTabId
         Task { @MainActor [weak self] in
-            guard let self else { return }
+            guard let self, self.expectedAttachGeneration == mediaGeneration else { return }
             _ = await self.host.dispatchMediaStage(
                 paneId: self.paneId,
                 .observePosition(mediaGeneration: gen, positionMs: posMs, durationMs: durMs)
             )
             _ = await self.host.dispatchWorkspace(.updateMediaPlayback(
-                tabId: self.tabId,
+                tabId: currentTab,
                 paneId: self.paneId,
                 positionMs: posMs,
                 isPlaying: state.phase == .playing
@@ -759,8 +1032,8 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         }
     }
 
-    private func reportRuntimeError(_ error: Error) {
-        let gen = currentSnapshot?.mediaGeneration ?? 1
+    private func reportRuntimeError(_ error: Error, mediaGeneration: UInt64? = nil) {
+        let gen = mediaGeneration ?? currentSnapshot?.mediaGeneration ?? 1
         let stageErr = MediaStageError(
             kind: .unavailable,
             message: error.localizedDescription,
@@ -788,12 +1061,17 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         videoSurfaceView.setVideoLayer(nil)
         imageStageView?.removeFromSuperview()
         imageStageView = nil
-        comicStageView?.removeFromSuperview()
-        comicStageView = nil
+        comicReaderView?.removeFromSuperview()
+        comicReaderView = nil
     }
 
+    /// Tears down native renderers & video backend.
+    /// - Parameter closeRustMediaIfOwned: `true` for local files owned directly by Swift (`libraryMedia == nil`);
+    ///   `false` during `RetireNativeMedia` or Rust-owned `TroveLibraryMedia` where Rust closes `prev_media`/`CloseRustReader`.
+    /// - Returns: `(acknowledged, errorMessage)`. If `acknowledged == false`, unacknowledged resources are retained
+    ///   and Rust reader close is NEVER invoked (3A-P0-5).
     @discardableResult
-    private func teardownLocalBackend() async -> String? {
+    private func teardownLocalBackend(closeRustMediaIfOwned: Bool) async -> (acknowledged: Bool, error: String?) {
         var firstError: String?
 
         // 1. Follow the exact Rust + libmpv close drain contract:
@@ -807,13 +1085,18 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             }
         }
 
-        var backendAcknowledged = true
+        var backendAcknowledged = !simulateUnacknowledgedBackendCloseForTesting
         if let backend = videoBackend {
             let result = await backend.waitUntilClosed()
-            backendAcknowledged = result.acknowledged
-            if !result.acknowledged && firstError == nil {
-                firstError = "Video backend did not acknowledge close (drained=\(result.result.drained), firstError=\(String(describing: result.result.firstError)))"
+            if !result.acknowledged {
+                backendAcknowledged = false
+                if firstError == nil {
+                    firstError = "Video backend did not acknowledge close (drained=\(result.result.drained), firstError=\(String(describing: result.result.firstError)))"
+                }
             }
+        }
+        if !backendAcknowledged && firstError == nil {
+            firstError = "mpv backend close unacknowledged"
         }
 
         if let reqStream = backendRequestStream {
@@ -844,46 +1127,64 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         }
 
         videoSurfaceView.setVideoLayer(nil)
+
+        if !backendAcknowledged {
+            // 3A-P0-5: RETAIN unacknowledged backend + session handles instead of discarding or blocking on session.close()!
+            if let backend = videoBackend { unacknowledgedRetainedResources.append(backend) }
+            if let bridge = videoBridge { unacknowledgedRetainedResources.append(bridge) }
+            if let session = mediaSession { unacknowledgedRetainedResources.append(session) }
+            if let libMedia = libraryMedia { unacknowledgedRetainedResources.append(libMedia) }
+            videoBackend = nil
+            videoBridge = nil
+            mediaSession = nil
+            libraryMedia = nil
+            return (acknowledged: false, error: firstError)
+        }
+
         videoBackend = nil
         videoBridge = nil
 
-        // Never await Rust session.close() behind an unacknowledged backend close (matches MediaModel.swift).
-        if backendAcknowledged, let session = mediaSession {
-            do { _ = try await session.close() }
-            catch { if firstError == nil { firstError = error.localizedDescription } }
+        if closeRustMediaIfOwned {
+            if let session = mediaSession {
+                do { _ = try await session.close() }
+                catch { if firstError == nil { firstError = error.localizedDescription } }
+            }
+            if let libMedia = libraryMedia {
+                do { _ = try await libMedia.close() }
+                catch { if firstError == nil { firstError = error.localizedDescription } }
+            }
         }
         mediaSession = nil
-        if backendAcknowledged, let libMedia = libraryMedia {
-            do { _ = try await libMedia.close() }
-            catch { if firstError == nil { firstError = error.localizedDescription } }
-        }
         libraryMedia = nil
 
-        return firstError
+        return (acknowledged: true, error: firstError)
     }
 
     // MARK: - Button Actions
 
     @objc private func handleStageTapped() {
+        let currentTab = resolvedTabId
         Task { @MainActor in
-            _ = await host.dispatchWorkspace(.focusPane(tabId: tabId, paneId: paneId))
-            _ = await host.dispatchWorkspace(.activateAudioPane(tabId: tabId, paneId: paneId))
+            _ = await host.dispatchWorkspace(.focusPane(tabId: currentTab, paneId: paneId))
+            _ = await host.dispatchWorkspace(.activateAudioPane(tabId: currentTab, paneId: paneId))
         }
     }
 
     @objc private func handlePinTapped() {
         let next = !isPinned
+        let currentTab = resolvedTabId
         Task { @MainActor in
-            _ = await host.dispatchWorkspace(.setPlayerPinned(tabId: tabId, paneId: paneId, pinned: next))
+            _ = await host.dispatchWorkspace(.setPlayerPinned(tabId: currentTab, paneId: paneId, pinned: next))
         }
     }
 
     @objc private func handleMaximizeTapped() {
+        let currentTab = resolvedTabId
         Task { @MainActor in
             if isMaximized {
-                _ = await host.dispatchWorkspace(.restoreMaximizedPane(tabId: tabId))
+                _ = await host.dispatchWorkspace(.restoreMaximizedPane(tabId: currentTab))
             } else {
-                _ = await host.dispatchWorkspace(.maximizePane(tabId: tabId, paneId: paneId))
+                _ = await host.dispatchWorkspace(.maximizePane(tabId: currentTab, paneId: paneId))
             }
         }
     }
@@ -895,25 +1196,27 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
     @objc private func handleNextItem() { performNavigateNextItem() }
 
     @objc private func handleSeekCommitted() {
+        // 3A-P1-4: Dispatch ONE Rust MediaStageIntent per seek gesture (never also call mediaSession.command directly!).
         let targetMs = UInt64(max(0, seekSlider.value))
         Task { @MainActor in
             _ = await host.dispatchMediaStage(paneId: paneId, .seek(targetMs: targetMs))
-            _ = try? mediaSession?.command(command: .seek(positionUs: targetMs * 1_000))
         }
     }
 
     @objc private func handleMuteTapped() {
         let nextMuted = !(currentSnapshot?.userMuted ?? effectiveMuted)
+        let currentTab = resolvedTabId
         Task { @MainActor in
-            _ = await host.dispatchWorkspace(.setMediaUserMuted(tabId: tabId, paneId: paneId, muted: nextMuted))
+            _ = await host.dispatchWorkspace(.setMediaUserMuted(tabId: currentTab, paneId: paneId, muted: nextMuted))
             _ = await host.dispatchMediaStage(paneId: paneId, .setUserMuted(muted: nextMuted))
         }
     }
 
     @objc private func handleVolumeChanged() {
         let vol = volumeSlider.value
+        let currentTab = resolvedTabId
         Task { @MainActor in
-            _ = await host.dispatchWorkspace(.setMediaVolume(tabId: tabId, paneId: paneId, volume: vol))
+            _ = await host.dispatchWorkspace(.setMediaVolume(tabId: currentTab, paneId: paneId, volume: vol))
             _ = await host.dispatchMediaStage(paneId: paneId, .setVolume(volume: vol))
         }
     }

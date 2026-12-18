@@ -2314,6 +2314,94 @@ struct ListColumnSpec: Sendable, Codable, Equatable, Hashable {
     }
 }
 
+struct ListColumnPreferences: Sendable, Codable, Equatable, Hashable {
+    let columns: [ListColumnSpec]
+
+    init(columns: [ListColumnSpec] = []) {
+        self.columns = columns
+    }
+}
+
+/// Wire payload accepted by Rust `TroveUiApp.open_view_with_context(..., context_json:)`.
+struct ViewOpenContextPayload: Sendable, Codable, Equatable, Hashable {
+    let layout: ViewLayout?
+    let path: [String]?
+    let columnPath: [String]?
+    let queryOverride: AppViewQuery?
+    let queryOverrideJson: String?
+    let selection: String?
+    let anchor: ViewAnchor?
+    let anchorRowId: String?
+    let listColumnPrefs: ListColumnPreferences?
+
+    enum CodingKeys: String, CodingKey {
+        case layout, path, selection, anchor
+        case columnPath = "column_path"
+        case queryOverride = "query_override"
+        case queryOverrideJson = "query_override_json"
+        case listColumnPrefs = "list_column_prefs"
+    }
+
+    init(
+        layout: ViewLayout? = nil,
+        path: [String]? = nil,
+        columnPath: [String]? = nil,
+        queryOverride: AppViewQuery? = nil,
+        queryOverrideJson: String? = nil,
+        selection: String? = nil,
+        anchor: ViewAnchor? = nil,
+        anchorRowId: String? = nil,
+        listColumnPrefs: ListColumnPreferences? = nil
+    ) {
+        self.layout = layout
+        self.path = path
+        self.columnPath = columnPath
+        self.queryOverride = queryOverride
+        self.queryOverrideJson = queryOverrideJson
+        self.selection = selection
+        self.anchor = anchor
+        self.anchorRowId = anchorRowId ?? anchor?.rowId
+        self.listColumnPrefs = listColumnPrefs
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        layout = try c.decodeIfPresent(ViewLayout.self, forKey: .layout)
+        path = try c.decodeIfPresent([String].self, forKey: .path)
+        columnPath = try c.decodeIfPresent([String].self, forKey: .columnPath)
+        queryOverride = try c.decodeIfPresent(AppViewQuery.self, forKey: .queryOverride)
+        queryOverrideJson = try c.decodeIfPresent(String.self, forKey: .queryOverrideJson)
+        selection = try c.decodeIfPresent(String.self, forKey: .selection)
+        if let parsedAnchor = try? c.decodeIfPresent(ViewAnchor.self, forKey: .anchor) {
+            anchor = parsedAnchor
+            anchorRowId = parsedAnchor.rowId
+        } else if let strAnchor = try? c.decodeIfPresent(String.self, forKey: .anchor) {
+            anchor = ViewAnchor(rowId: strAnchor, lastKnownKeys: nil)
+            anchorRowId = strAnchor
+        } else {
+            anchor = nil
+            anchorRowId = nil
+        }
+        listColumnPrefs = try c.decodeIfPresent(ListColumnPreferences.self, forKey: .listColumnPrefs)
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encodeIfPresent(layout, forKey: .layout)
+        try c.encodeIfPresent(path, forKey: .path)
+        try c.encodeIfPresent(columnPath, forKey: .columnPath)
+        try c.encodeIfPresent(queryOverride, forKey: .queryOverride)
+        try c.encodeIfPresent(queryOverrideJson, forKey: .queryOverrideJson)
+        try c.encodeIfPresent(selection, forKey: .selection)
+        if let anchor {
+            try c.encode(anchor, forKey: .anchor)
+        } else if let anchorRowId {
+            try c.encode(anchorRowId, forKey: .anchor)
+        }
+        try c.encodeIfPresent(listColumnPrefs, forKey: .listColumnPrefs)
+    }
+}
+
 struct ListColumnsLayoutSnapshot: Sendable, Codable, Equatable, Hashable {
     let isCompact: Bool
     let showStickyHeader: Bool
@@ -2469,6 +2557,9 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
     let phase: ViewPhase
     let capabilities: ViewCapabilities
     let layout: ViewLayout
+    let path: [String]
+    let activeSortField: String?
+    let activeSortDirection: OrderDirection?
     let sections: [SectionSnapshot]
     let rows: [ViewRow]
     let selection: String?
@@ -2492,7 +2583,9 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
         case sourceKind = "source_kind"
         case generation, revision
         case readVersion = "read_version"
-        case phase, capabilities, layout, sections, rows, selection, anchor
+        case phase, capabilities, layout, path, sections, rows, selection, anchor
+        case activeSortField = "active_sort_field"
+        case activeSortDirection = "active_sort_direction"
         case hasPrevious = "has_previous"
         case hasNext = "has_next"
         case residentPageCount = "resident_page_count"
@@ -2517,6 +2610,9 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
         phase: ViewPhase = .ready,
         capabilities: ViewCapabilities = .init(),
         layout: ViewLayout = .list,
+        path: [String] = [],
+        activeSortField: String? = nil,
+        activeSortDirection: OrderDirection? = nil,
         sections: [SectionSnapshot] = [],
         rows: [ViewRow] = [],
         selection: String? = nil,
@@ -2543,6 +2639,9 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
         self.phase = phase
         self.capabilities = capabilities
         self.layout = layout
+        self.path = path
+        self.activeSortField = activeSortField
+        self.activeSortDirection = activeSortDirection
         self.sections = sections
         self.rows = rows
         self.selection = selection
@@ -2572,6 +2671,9 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
         phase = try c.decode(ViewPhase.self, forKey: .phase)
         capabilities = try c.decode(ViewCapabilities.self, forKey: .capabilities)
         layout = try c.decode(ViewLayout.self, forKey: .layout)
+        path = try c.decodeIfPresent([String].self, forKey: .path) ?? []
+        activeSortField = try c.decodeIfPresent(String.self, forKey: .activeSortField)
+        activeSortDirection = try c.decodeIfPresent(OrderDirection.self, forKey: .activeSortDirection)
         sections = try c.decodeIfPresent([SectionSnapshot].self, forKey: .sections) ?? []
         rows = try c.decodeIfPresent([ViewRow].self, forKey: .rows) ?? []
         selection = try c.decodeIfPresent(String.self, forKey: .selection)
@@ -2587,6 +2689,34 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
         listColumns = try c.decodeIfPresent(ListColumnsLayoutSnapshot.self, forKey: .listColumns) ?? .init()
         resolvedMedia = try c.decodeIfPresent(MediaOpenTarget.self, forKey: .resolvedMedia)
         mediaError = try c.decodeIfPresent(UiError.self, forKey: .mediaError)
+    }
+}
+
+struct MediaOpenReadyFact: Sendable, Decodable, Equatable {
+    let target: MediaOpenTarget
+}
+
+struct ViewAuthorizationRevokedFact: Sendable, Decodable, Equatable {
+    let sessionId: String
+    let generation: UInt64
+    let clearedRowIds: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case sessionId = "session_id"
+        case generation
+        case clearedRowIds = "cleared_row_ids"
+    }
+}
+
+struct SortRejectedFact: Sendable, Decodable, Equatable {
+    let sessionId: String
+    let fieldKey: String
+    let error: UiError
+
+    enum CodingKeys: String, CodingKey {
+        case sessionId = "session_id"
+        case fieldKey = "field_key"
+        case error
     }
 }
 
@@ -2625,6 +2755,16 @@ enum PageRequestDirection: Sendable, Codable, Equatable {
 
 enum ViewIntent: Sendable, Encodable, Equatable {
     case changeQuery(spec: ViewSpec, queryOverride: AppViewQuery?)
+    case sortByField(fieldKey: String, direction: OrderDirection?)
+    case restoreContext(
+        layout: ViewLayout,
+        path: [String],
+        queryOverride: AppViewQuery?,
+        selection: String?,
+        anchor: String?,
+        listColumnPrefs: ListColumnPreferences?
+    )
+    case setListColumnPreferences(prefs: ListColumnPreferences)
     case requestPage(direction: PageRequestDirection)
     case select(rowId: String?)
     case setVisible(firstVisibleRowId: String?, visibleRowIds: [String])
@@ -2643,6 +2783,7 @@ enum ViewIntent: Sendable, Encodable, Equatable {
     case resizeListColumn(fieldKey: String, width: Double)
     case targetedWorkInvalidated(workId: String, newRating100: Int64?, removedFromFilter: Bool)
     case applyRefresh
+    case saveDefinition(spec: ViewSpec)
     case runAction(actionKey: String, rowId: String?, commandId: String, payload: JSONValue)
     case actionSettled(commandId: String)
     case reconcile
@@ -2650,8 +2791,9 @@ enum ViewIntent: Sendable, Encodable, Equatable {
     case close
 
     enum CodingKeys: String, CodingKey {
-        case kind, spec, direction, layout, text, width, payload, reason
+        case kind, spec, direction, layout, path, selection, anchor, prefs, text, width, payload, reason
         case queryOverride = "query_override"
+        case listColumnPrefs = "list_column_prefs"
         case rowId = "row_id"
         case firstVisibleRowId = "first_visible_row_id"
         case visibleRowIds = "visible_row_ids"
@@ -2674,6 +2816,21 @@ enum ViewIntent: Sendable, Encodable, Equatable {
             try c.encode("change_query", forKey: .kind)
             try c.encode(spec, forKey: .spec)
             try c.encode(queryOverride, forKey: .queryOverride)
+        case let .sortByField(fieldKey, direction):
+            try c.encode("sort_by_field", forKey: .kind)
+            try c.encode(fieldKey, forKey: .fieldKey)
+            try c.encode(direction, forKey: .direction)
+        case let .restoreContext(layout, path, queryOverride, selection, anchor, listColumnPrefs):
+            try c.encode("restore_context", forKey: .kind)
+            try c.encode(layout, forKey: .layout)
+            try c.encode(path, forKey: .path)
+            try c.encode(queryOverride, forKey: .queryOverride)
+            try c.encode(selection, forKey: .selection)
+            try c.encode(anchor, forKey: .anchor)
+            try c.encode(listColumnPrefs, forKey: .listColumnPrefs)
+        case let .setListColumnPreferences(prefs):
+            try c.encode("set_list_column_preferences", forKey: .kind)
+            try c.encode(prefs, forKey: .prefs)
         case let .requestPage(direction):
             try c.encode("request_page", forKey: .kind)
             try c.encode(direction, forKey: .direction)
@@ -2729,6 +2886,9 @@ enum ViewIntent: Sendable, Encodable, Equatable {
             try c.encode(removedFromFilter, forKey: .removedFromFilter)
         case .applyRefresh:
             try c.encode("apply_refresh", forKey: .kind)
+        case let .saveDefinition(spec):
+            try c.encode("save_definition", forKey: .kind)
+            try c.encode(spec, forKey: .spec)
         case let .runAction(actionKey, rowId, commandId, payload):
             try c.encode("run_action", forKey: .kind)
             try c.encode(actionKey, forKey: .actionKey)
@@ -2769,8 +2929,14 @@ struct WorkBindingCandidate: Sendable, Codable, Equatable, Hashable {
 
 enum DisambiguationState: Sendable, Codable, Equatable, Hashable {
     case none
-    case singleWork(workId: String, workTitle: String, rating100: Int64?)
-    case ambiguousMultiWork(fileId: String, candidates: [WorkBindingCandidate], chosenWorkId: String?)
+    case singleWork(workId: String, workTitle: String, artifactId: String? = nil, bindingId: String? = nil, rating100: Int64?)
+    case ambiguousMultiWork(
+        fileId: String,
+        candidates: [WorkBindingCandidate],
+        chosenWorkId: String?,
+        chosenArtifactId: String? = nil,
+        chosenBindingId: String? = nil
+    )
     case orphanFile(fileId: String)
     case nonMediaEntity(itemId: String)
 
@@ -2778,8 +2944,12 @@ enum DisambiguationState: Sendable, Codable, Equatable, Hashable {
         case kind, candidates, rating100
         case workId = "work_id"
         case workTitle = "work_title"
+        case artifactId = "artifact_id"
+        case bindingId = "binding_id"
         case fileId = "file_id"
         case chosenWorkId = "chosen_work_id"
+        case chosenArtifactId = "chosen_artifact_id"
+        case chosenBindingId = "chosen_binding_id"
         case itemId = "item_id"
     }
 
@@ -2792,13 +2962,17 @@ enum DisambiguationState: Sendable, Codable, Equatable, Hashable {
             self = .singleWork(
                 workId: try c.decode(String.self, forKey: .workId),
                 workTitle: try c.decode(String.self, forKey: .workTitle),
+                artifactId: try c.decodeIfPresent(String.self, forKey: .artifactId),
+                bindingId: try c.decodeIfPresent(String.self, forKey: .bindingId),
                 rating100: try c.decodeIfPresent(Int64.self, forKey: .rating100)
             )
         case "ambiguous_multi_work":
             self = .ambiguousMultiWork(
                 fileId: try c.decode(String.self, forKey: .fileId),
                 candidates: try c.decodeIfPresent([WorkBindingCandidate].self, forKey: .candidates) ?? [],
-                chosenWorkId: try c.decodeIfPresent(String.self, forKey: .chosenWorkId)
+                chosenWorkId: try c.decodeIfPresent(String.self, forKey: .chosenWorkId),
+                chosenArtifactId: try c.decodeIfPresent(String.self, forKey: .chosenArtifactId),
+                chosenBindingId: try c.decodeIfPresent(String.self, forKey: .chosenBindingId)
             )
         case "orphan_file":
             self = .orphanFile(fileId: try c.decode(String.self, forKey: .fileId))
@@ -2813,16 +2987,20 @@ enum DisambiguationState: Sendable, Codable, Equatable, Hashable {
         var c = encoder.container(keyedBy: CodingKeys.self)
         switch self {
         case .none: try c.encode("none", forKey: .kind)
-        case let .singleWork(workId, workTitle, rating100):
+        case let .singleWork(workId, workTitle, artifactId, bindingId, rating100):
             try c.encode("single_work", forKey: .kind)
             try c.encode(workId, forKey: .workId)
             try c.encode(workTitle, forKey: .workTitle)
+            try c.encodeIfPresent(artifactId, forKey: .artifactId)
+            try c.encodeIfPresent(bindingId, forKey: .bindingId)
             try c.encodeIfPresent(rating100, forKey: .rating100)
-        case let .ambiguousMultiWork(fileId, candidates, chosenWorkId):
+        case let .ambiguousMultiWork(fileId, candidates, chosenWorkId, chosenArtifactId, chosenBindingId):
             try c.encode("ambiguous_multi_work", forKey: .kind)
             try c.encode(fileId, forKey: .fileId)
             try c.encode(candidates, forKey: .candidates)
             try c.encodeIfPresent(chosenWorkId, forKey: .chosenWorkId)
+            try c.encodeIfPresent(chosenArtifactId, forKey: .chosenArtifactId)
+            try c.encodeIfPresent(chosenBindingId, forKey: .chosenBindingId)
         case let .orphanFile(fileId):
             try c.encode("orphan_file", forKey: .kind)
             try c.encode(fileId, forKey: .fileId)
@@ -2834,8 +3012,30 @@ enum DisambiguationState: Sendable, Codable, Equatable, Hashable {
 
     var resolvedWorkId: String? {
         switch self {
-        case let .singleWork(workId, _, _): return workId
-        case let .ambiguousMultiWork(_, _, chosenWorkId): return chosenWorkId
+        case let .singleWork(workId, _, _, _, _): return workId
+        case let .ambiguousMultiWork(_, _, chosenWorkId, _, _): return chosenWorkId
+        case .none, .orphanFile, .nonMediaEntity: return nil
+        }
+    }
+
+    var resolvedArtifactId: String? {
+        switch self {
+        case let .singleWork(_, _, artifactId, _, _): return artifactId
+        case let .ambiguousMultiWork(_, candidates, chosenWorkId, chosenArtifactId, _):
+            if let chosenArtifactId { return chosenArtifactId }
+            guard let chosenWorkId else { return nil }
+            return candidates.first(where: { $0.workId == chosenWorkId })?.artifactId
+        case .none, .orphanFile, .nonMediaEntity: return nil
+        }
+    }
+
+    var resolvedBindingId: String? {
+        switch self {
+        case let .singleWork(_, _, _, bindingId, _): return bindingId
+        case let .ambiguousMultiWork(_, candidates, chosenWorkId, _, chosenBindingId):
+            if let chosenBindingId { return chosenBindingId }
+            guard let chosenWorkId else { return nil }
+            return candidates.first(where: { $0.workId == chosenWorkId })?.bindingId
         case .none, .orphanFile, .nonMediaEntity: return nil
         }
     }
@@ -2993,6 +3193,52 @@ enum InspectorPhase: Sendable, Codable, Equatable, Hashable {
     }
 }
 
+struct FrozenWriteTarget: Sendable, Codable, Equatable, Hashable {
+    let targetId: String
+    let bindingId: String?
+    let expectedVersion: ItemVersion?
+    let actionKey: String
+    let params: JSONValue
+
+    enum CodingKeys: String, CodingKey {
+        case targetId = "target_id"
+        case bindingId = "binding_id"
+        case expectedVersion = "expected_version"
+        case actionKey = "action_key"
+        case params
+    }
+}
+
+enum InspectorFactEvent: Sendable, Decodable, Equatable {
+    case writePrepared(frozen: FrozenWriteTarget)
+    case writeRejected(actionKey: String, reason: String)
+    case closed
+    case unknown(kind: String)
+
+    enum CodingKeys: String, CodingKey {
+        case kind, frozen, reason
+        case actionKey = "action_key"
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let kind = try c.decode(String.self, forKey: .kind)
+        switch kind {
+        case "write_prepared":
+            self = .writePrepared(frozen: try c.decode(FrozenWriteTarget.self, forKey: .frozen))
+        case "write_rejected":
+            self = .writeRejected(
+                actionKey: try c.decode(String.self, forKey: .actionKey),
+                reason: try c.decode(String.self, forKey: .reason)
+            )
+        case "closed":
+            self = .closed
+        default:
+            self = .unknown(kind: kind)
+        }
+    }
+}
+
 struct InspectorSnapshot: Sendable, Codable, Equatable, Hashable {
     let generation: UInt64
     let phase: InspectorPhase
@@ -3001,12 +3247,18 @@ struct InspectorSnapshot: Sendable, Codable, Equatable, Hashable {
     let canPreview: Bool
     let canRate: Bool
     let ratingDisabledReason: String?
+    let resolvedWorkId: String?
+    let resolvedArtifactId: String?
+    let resolvedBindingId: String?
 
     enum CodingKeys: String, CodingKey {
         case generation, phase, target, detail
         case canPreview = "can_preview"
         case canRate = "can_rate"
         case ratingDisabledReason = "rating_disabled_reason"
+        case resolvedWorkId = "resolved_work_id"
+        case resolvedArtifactId = "resolved_artifact_id"
+        case resolvedBindingId = "resolved_binding_id"
     }
 
     init(
@@ -3016,7 +3268,10 @@ struct InspectorSnapshot: Sendable, Codable, Equatable, Hashable {
         detail: InspectorDetail? = nil,
         canPreview: Bool = false,
         canRate: Bool = false,
-        ratingDisabledReason: String? = "no_selection"
+        ratingDisabledReason: String? = "no_selection",
+        resolvedWorkId: String? = nil,
+        resolvedArtifactId: String? = nil,
+        resolvedBindingId: String? = nil
     ) {
         self.generation = generation
         self.phase = phase
@@ -3025,6 +3280,23 @@ struct InspectorSnapshot: Sendable, Codable, Equatable, Hashable {
         self.canPreview = canPreview
         self.canRate = canRate
         self.ratingDisabledReason = ratingDisabledReason
+        self.resolvedWorkId = resolvedWorkId ?? detail?.disambiguation.resolvedWorkId
+        self.resolvedArtifactId = resolvedArtifactId ?? detail?.disambiguation.resolvedArtifactId
+        self.resolvedBindingId = resolvedBindingId ?? detail?.disambiguation.resolvedBindingId
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        generation = try c.decode(UInt64.self, forKey: .generation)
+        phase = try c.decode(InspectorPhase.self, forKey: .phase)
+        target = try c.decodeIfPresent(InspectorTarget.self, forKey: .target)
+        detail = try c.decodeIfPresent(InspectorDetail.self, forKey: .detail)
+        canPreview = try c.decodeIfPresent(Bool.self, forKey: .canPreview) ?? false
+        canRate = try c.decodeIfPresent(Bool.self, forKey: .canRate) ?? false
+        ratingDisabledReason = try c.decodeIfPresent(String.self, forKey: .ratingDisabledReason)
+        resolvedWorkId = try c.decodeIfPresent(String.self, forKey: .resolvedWorkId) ?? detail?.disambiguation.resolvedWorkId
+        resolvedArtifactId = try c.decodeIfPresent(String.self, forKey: .resolvedArtifactId) ?? detail?.disambiguation.resolvedArtifactId
+        resolvedBindingId = try c.decodeIfPresent(String.self, forKey: .resolvedBindingId) ?? detail?.disambiguation.resolvedBindingId
     }
 }
 
@@ -3552,6 +3824,7 @@ struct MediaStageCloseReport: Sendable, Codable, Equatable, Hashable {
     let backendErrors: [UiError]
     let cleanupErrors: [UiError]
     let coalescedCloseRequests: UInt32
+    let skippedRustReaderClose: Bool
 
     enum CodingKeys: String, CodingKey {
         case paneId = "pane_id"
@@ -3559,6 +3832,7 @@ struct MediaStageCloseReport: Sendable, Codable, Equatable, Hashable {
         case backendErrors = "backend_errors"
         case cleanupErrors = "cleanup_errors"
         case coalescedCloseRequests = "coalesced_close_requests"
+        case skippedRustReaderClose = "skipped_rust_reader_close"
     }
 
     init(
@@ -3566,13 +3840,15 @@ struct MediaStageCloseReport: Sendable, Codable, Equatable, Hashable {
         readErrors: [UiError] = [],
         backendErrors: [UiError] = [],
         cleanupErrors: [UiError] = [],
-        coalescedCloseRequests: UInt32 = 0
+        coalescedCloseRequests: UInt32 = 0,
+        skippedRustReaderClose: Bool = false
     ) {
         self.paneId = paneId
         self.readErrors = readErrors
         self.backendErrors = backendErrors
         self.cleanupErrors = cleanupErrors
         self.coalescedCloseRequests = coalescedCloseRequests
+        self.skippedRustReaderClose = skippedRustReaderClose
     }
 
     init(from decoder: Decoder) throws {
@@ -3582,6 +3858,11 @@ struct MediaStageCloseReport: Sendable, Codable, Equatable, Hashable {
         backendErrors = try c.decodeIfPresent([UiError].self, forKey: .backendErrors) ?? []
         cleanupErrors = try c.decodeIfPresent([UiError].self, forKey: .cleanupErrors) ?? []
         coalescedCloseRequests = try c.decodeIfPresent(UInt32.self, forKey: .coalescedCloseRequests) ?? 0
+        skippedRustReaderClose = try c.decodeIfPresent(Bool.self, forKey: .skippedRustReaderClose) ?? false
+    }
+
+    var isClean: Bool {
+        !skippedRustReaderClose && readErrors.isEmpty && backendErrors.isEmpty && cleanupErrors.isEmpty
     }
 }
 
@@ -3626,6 +3907,7 @@ enum MediaStageClosePhase: Sendable, Codable, Equatable, Hashable {
 }
 
 enum MediaStageWork: Sendable, Codable, Equatable, Hashable {
+    case retireNativeMedia(paneId: String, generation: UInt64)
     case stopAudio(paneId: String, mediaGeneration: UInt64?)
     case openMedia(paneId: String, mediaGeneration: UInt64, target: MediaOpenTarget, autoPlay: Bool)
     case setPlayback(paneId: String, mediaGeneration: UInt64, playing: Bool)
@@ -3637,7 +3919,7 @@ enum MediaStageWork: Sendable, Codable, Equatable, Hashable {
     case closeRustReader(paneId: String)
 
     enum CodingKeys: String, CodingKey {
-        case kind, target, playing, volume
+        case kind, generation, target, playing, volume
         case paneId = "pane_id"
         case mediaGeneration = "media_generation"
         case autoPlay = "auto_play"
@@ -3650,6 +3932,11 @@ enum MediaStageWork: Sendable, Codable, Equatable, Hashable {
         let kind = try c.decode(String.self, forKey: .kind)
         let paneId = try c.decode(String.self, forKey: .paneId)
         switch kind {
+        case "retire_native_media":
+            self = .retireNativeMedia(
+                paneId: paneId,
+                generation: try c.decode(UInt64.self, forKey: .generation)
+            )
         case "stop_audio":
             self = .stopAudio(paneId: paneId, mediaGeneration: try c.decodeIfPresent(UInt64.self, forKey: .mediaGeneration))
         case "open_media":
@@ -3688,6 +3975,10 @@ enum MediaStageWork: Sendable, Codable, Equatable, Hashable {
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         switch self {
+        case let .retireNativeMedia(paneId, generation):
+            try c.encode("retire_native_media", forKey: .kind)
+            try c.encode(paneId, forKey: .paneId)
+            try c.encode(generation, forKey: .generation)
         case let .stopAudio(paneId, gen):
             try c.encode("stop_audio", forKey: .kind)
             try c.encode(paneId, forKey: .paneId)
@@ -3736,23 +4027,29 @@ struct PendingMediaStageWork: Sendable, Codable, Equatable, Hashable {
 }
 
 enum MediaStageReply: Sendable, Encodable, Equatable {
+    case nativeMediaRetired(generation: UInt64, error: String? = nil)
     case audioStopped(error: UiError? = nil)
     case surfacesReleased(error: UiError? = nil)
-    case backendClosed(error: UiError? = nil)
+    case backendClosed(acknowledged: Bool = true, error: UiError? = nil)
 
-    enum CodingKeys: String, CodingKey { case kind, error }
+    enum CodingKeys: String, CodingKey { case kind, generation, acknowledged, error }
 
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         switch self {
+        case let .nativeMediaRetired(generation, error):
+            try c.encode("native_media_retired", forKey: .kind)
+            try c.encode(generation, forKey: .generation)
+            try c.encodeIfPresent(error, forKey: .error)
         case let .audioStopped(error):
             try c.encode("audio_stopped", forKey: .kind)
             try c.encode(error, forKey: .error)
         case let .surfacesReleased(error):
             try c.encode("surfaces_released", forKey: .kind)
             try c.encode(error, forKey: .error)
-        case let .backendClosed(error):
+        case let .backendClosed(acknowledged, error):
             try c.encode("backend_closed", forKey: .kind)
+            try c.encode(acknowledged, forKey: .acknowledged)
             try c.encode(error, forKey: .error)
         }
     }
@@ -4067,6 +4364,44 @@ struct PendingThumbnailWork: Sendable, Codable, Equatable, Hashable {
     enum CodingKeys: String, CodingKey {
         case taskId = "task_id"
         case work
+    }
+}
+
+enum ThumbnailReply: Sendable, Encodable, Equatable {
+    case decoded(key: ThumbnailKey, generation: UInt64, leaseId: String, decodedBytes: UInt64, cacheBytes: UInt64)
+    case decodeFailed(key: ThumbnailKey, generation: UInt64, error: UiError)
+    case leaseReleased(leaseId: String)
+    case cacheEvicted(key: ThumbnailKey)
+
+    enum CodingKeys: String, CodingKey {
+        case kind, key, generation, error
+        case leaseId = "lease_id"
+        case decodedBytes = "decoded_bytes"
+        case cacheBytes = "cache_bytes"
+    }
+
+    func encode(to encoder: Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        switch self {
+        case let .decoded(key, generation, leaseId, decodedBytes, cacheBytes):
+            try c.encode("decoded", forKey: .kind)
+            try c.encode(key, forKey: .key)
+            try c.encode(generation, forKey: .generation)
+            try c.encode(leaseId, forKey: .leaseId)
+            try c.encode(decodedBytes, forKey: .decodedBytes)
+            try c.encode(cacheBytes, forKey: .cacheBytes)
+        case let .decodeFailed(key, generation, error):
+            try c.encode("decode_failed", forKey: .kind)
+            try c.encode(key, forKey: .key)
+            try c.encode(generation, forKey: .generation)
+            try c.encode(error, forKey: .error)
+        case let .leaseReleased(leaseId):
+            try c.encode("lease_released", forKey: .kind)
+            try c.encode(leaseId, forKey: .leaseId)
+        case let .cacheEvicted(key):
+            try c.encode("cache_evicted", forKey: .kind)
+            try c.encode(key, forKey: .key)
+        }
     }
 }
 
@@ -4725,6 +5060,8 @@ struct ViewEditorSnapshot: Sendable, Codable, Equatable, Hashable {
     let mountPlanChanged: Bool
     let mountConfirmationRequired: Bool
     let mountChangesConfirmed: Bool
+    let baseVersionDigest: String?
+    let previewProposedMountDigest: String?
     let preview: ViewPreviewResult?
     let lastRerandomizedScope: [String]?
 
@@ -4738,6 +5075,8 @@ struct ViewEditorSnapshot: Sendable, Codable, Equatable, Hashable {
         case mountPlanChanged = "mount_plan_changed"
         case mountConfirmationRequired = "mount_confirmation_required"
         case mountChangesConfirmed = "mount_changes_confirmed"
+        case baseVersionDigest = "base_version_digest"
+        case previewProposedMountDigest = "preview_proposed_mount_digest"
         case preview
         case lastRerandomizedScope = "last_rerandomized_scope"
     }
@@ -4755,6 +5094,8 @@ struct ViewEditorSnapshot: Sendable, Codable, Equatable, Hashable {
         mountPlanChanged: Bool = false,
         mountConfirmationRequired: Bool = false,
         mountChangesConfirmed: Bool = false,
+        baseVersionDigest: String? = nil,
+        previewProposedMountDigest: String? = nil,
         preview: ViewPreviewResult? = nil,
         lastRerandomizedScope: [String]? = nil
     ) {
@@ -4770,6 +5111,8 @@ struct ViewEditorSnapshot: Sendable, Codable, Equatable, Hashable {
         self.mountPlanChanged = mountPlanChanged
         self.mountConfirmationRequired = mountConfirmationRequired
         self.mountChangesConfirmed = mountChangesConfirmed
+        self.baseVersionDigest = baseVersionDigest
+        self.previewProposedMountDigest = previewProposedMountDigest
         self.preview = preview
         self.lastRerandomizedScope = lastRerandomizedScope
     }
@@ -4788,6 +5131,8 @@ struct ViewEditorSnapshot: Sendable, Codable, Equatable, Hashable {
         mountPlanChanged = try c.decodeIfPresent(Bool.self, forKey: .mountPlanChanged) ?? false
         mountConfirmationRequired = try c.decodeIfPresent(Bool.self, forKey: .mountConfirmationRequired) ?? false
         mountChangesConfirmed = try c.decodeIfPresent(Bool.self, forKey: .mountChangesConfirmed) ?? false
+        baseVersionDigest = try c.decodeIfPresent(String.self, forKey: .baseVersionDigest)
+        previewProposedMountDigest = try c.decodeIfPresent(String.self, forKey: .previewProposedMountDigest)
         preview = try c.decodeIfPresent(ViewPreviewResult.self, forKey: .preview)
         lastRerandomizedScope = try c.decodeIfPresent([String].self, forKey: .lastRerandomizedScope)
     }
@@ -4819,7 +5164,7 @@ enum ViewEditorIntent: Sendable, Encodable, Equatable {
     case addAction(action: ViewActionSpec)
     case setMount(mount: ViewMountSpec?)
     case requestPreview
-    case confirmMountChanges
+    case confirmMountChanges(proposedDigest: String? = nil, baseVersionDigest: String? = nil)
     case save(commandId: String)
     case resolveConflictRebaseRetry(commandId: String, resolvedSpec: ViewSpec)
     case saveAs(newName: String)
@@ -4833,6 +5178,8 @@ enum ViewEditorIntent: Sendable, Encodable, Equatable {
         case toIndex = "to_index"
         case orderIndex = "order_index"
         case newSeed = "new_seed"
+        case proposedDigest = "proposed_digest"
+        case baseVersionDigest = "base_version_digest"
         case commandId = "command_id"
         case resolvedSpec = "resolved_spec"
         case newName = "new_name"
@@ -4918,8 +5265,10 @@ enum ViewEditorIntent: Sendable, Encodable, Equatable {
             try c.encode(mount, forKey: .mount)
         case .requestPreview:
             try c.encode("request_preview", forKey: .kind)
-        case .confirmMountChanges:
+        case let .confirmMountChanges(proposedDigest, baseVersionDigest):
             try c.encode("confirm_mount_changes", forKey: .kind)
+            try c.encodeIfPresent(proposedDigest, forKey: .proposedDigest)
+            try c.encodeIfPresent(baseVersionDigest, forKey: .baseVersionDigest)
         case let .save(commandId):
             try c.encode("save", forKey: .kind)
             try c.encode(commandId, forKey: .commandId)
@@ -5407,6 +5756,7 @@ struct RouteOpsSnapshot: Sendable, Codable, Equatable {
     let catalog: RouteCatalogSnapshot
     let providerOverrides: [String: RouteChoiceValue]
     let frozenRunRoutes: [String: RouteChoiceValue]
+    let frozenActiveRoutes: [String: RouteChoiceValue]
     let refreshingSubscriptions: [String]
     let loading: Bool
     let lastError: UiError?
@@ -5417,6 +5767,7 @@ struct RouteOpsSnapshot: Sendable, Codable, Equatable {
         case catalog
         case providerOverrides = "provider_overrides"
         case frozenRunRoutes = "frozen_run_routes"
+        case frozenActiveRoutes = "frozen_active_routes"
         case refreshingSubscriptions = "refreshing_subscriptions"
         case loading
         case lastError = "last_error"
@@ -5428,6 +5779,7 @@ struct RouteOpsSnapshot: Sendable, Codable, Equatable {
         catalog: RouteCatalogSnapshot = .init(),
         providerOverrides: [String: RouteChoiceValue] = [:],
         frozenRunRoutes: [String: RouteChoiceValue] = [:],
+        frozenActiveRoutes: [String: RouteChoiceValue]? = nil,
         refreshingSubscriptions: [String] = [],
         loading: Bool = false,
         lastError: UiError? = nil,
@@ -5437,6 +5789,7 @@ struct RouteOpsSnapshot: Sendable, Codable, Equatable {
         self.catalog = catalog
         self.providerOverrides = providerOverrides
         self.frozenRunRoutes = frozenRunRoutes
+        self.frozenActiveRoutes = frozenActiveRoutes ?? frozenRunRoutes
         self.refreshingSubscriptions = refreshingSubscriptions
         self.loading = loading
         self.lastError = lastError
@@ -5448,7 +5801,10 @@ struct RouteOpsSnapshot: Sendable, Codable, Equatable {
         nodeId = try c.decode(String.self, forKey: .nodeId)
         catalog = try c.decodeIfPresent(RouteCatalogSnapshot.self, forKey: .catalog) ?? .init()
         providerOverrides = try c.decodeIfPresent([String: RouteChoiceValue].self, forKey: .providerOverrides) ?? [:]
-        frozenRunRoutes = try c.decodeIfPresent([String: RouteChoiceValue].self, forKey: .frozenRunRoutes) ?? [:]
+        let legacyFrozen = try c.decodeIfPresent([String: RouteChoiceValue].self, forKey: .frozenRunRoutes) ?? [:]
+        let canonicalFrozen = try c.decodeIfPresent([String: RouteChoiceValue].self, forKey: .frozenActiveRoutes) ?? legacyFrozen
+        frozenRunRoutes = legacyFrozen.isEmpty ? canonicalFrozen : legacyFrozen
+        frozenActiveRoutes = canonicalFrozen.isEmpty ? legacyFrozen : canonicalFrozen
         refreshingSubscriptions = try c.decodeIfPresent([String].self, forKey: .refreshingSubscriptions) ?? []
         loading = try c.decodeIfPresent(Bool.self, forKey: .loading) ?? false
         lastError = try c.decodeIfPresent(UiError.self, forKey: .lastError)
@@ -5457,6 +5813,7 @@ struct RouteOpsSnapshot: Sendable, Codable, Equatable {
 }
 
 enum RouteOpsIntent: Sendable, Encodable, Equatable {
+    case setNodeId(nodeId: String)
     case loadRoutes
     case subscribeRouteFeed(subscriptionId: String, url: String, firstPort: UInt32, fetchRoute: RouteChoiceValue)
     case importRouteFeed(subscriptionId: String, url: String, content: [UInt8], firstPort: UInt32)
@@ -5464,8 +5821,10 @@ enum RouteOpsIntent: Sendable, Encodable, Equatable {
     case enableRouteNode(nodeId: String, enabled: Bool)
     case putRoutePool(pool: RoutePoolDisplay)
     case setProviderOverride(providerId: String, route: RouteChoiceValue)
+    case clearProviderOverride(providerId: String)
     case freezeRunRoute(runCommandId: String, route: RouteChoiceValue)
     case releaseRunRoute(runCommandId: String)
+    case syncFrozenActiveRoutes(activeRoutes: [String: RouteChoiceValue])
     case close
 
     enum CodingKeys: String, CodingKey {
@@ -5476,11 +5835,15 @@ enum RouteOpsIntent: Sendable, Encodable, Equatable {
         case nodeId = "node_id"
         case providerId = "provider_id"
         case runCommandId = "run_command_id"
+        case activeRoutes = "active_routes"
     }
 
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         switch self {
+        case let .setNodeId(nodeId):
+            try c.encode("set_node_id", forKey: .kind)
+            try c.encode(nodeId, forKey: .nodeId)
         case .loadRoutes:
             try c.encode("load_routes", forKey: .kind)
         case let .subscribeRouteFeed(subscriptionId, url, firstPort, fetchRoute):
@@ -5510,6 +5873,9 @@ enum RouteOpsIntent: Sendable, Encodable, Equatable {
             try c.encode("set_provider_override", forKey: .kind)
             try c.encode(providerId, forKey: .providerId)
             try c.encode(route, forKey: .route)
+        case let .clearProviderOverride(providerId):
+            try c.encode("clear_provider_override", forKey: .kind)
+            try c.encode(providerId, forKey: .providerId)
         case let .freezeRunRoute(runCommandId, route):
             try c.encode("freeze_run_route", forKey: .kind)
             try c.encode(runCommandId, forKey: .runCommandId)
@@ -5517,6 +5883,9 @@ enum RouteOpsIntent: Sendable, Encodable, Equatable {
         case let .releaseRunRoute(runCommandId):
             try c.encode("release_run_route", forKey: .kind)
             try c.encode(runCommandId, forKey: .runCommandId)
+        case let .syncFrozenActiveRoutes(activeRoutes):
+            try c.encode("sync_frozen_active_routes", forKey: .kind)
+            try c.encode(activeRoutes, forKey: .activeRoutes)
         case .close:
             try c.encode("close", forKey: .kind)
         }
@@ -6236,6 +6605,10 @@ struct SubscriptionRowState: Sendable, Codable, Equatable {
     let activeRouteChoice: RouteChoiceValue?
     let liveProgress: SubscriptionLiveProgress?
     let runNow: RunNowState?
+    /// Authoritative Rust-computed eligibility flags & canonical `"trove"` observation key (Wave 3B P0 #5).
+    let canWithdrawPending: Bool
+    let canCancelActiveJob: Bool
+    let observationKey: JobObservationKey?
     let lastSettledRun: SettledRunSummary?
     let settledQuarantineCount: UInt64
     let runHistory: [SettledRunSummary]
@@ -6250,6 +6623,9 @@ struct SubscriptionRowState: Sendable, Codable, Equatable {
         case activeRouteChoice = "active_route_choice"
         case liveProgress = "live_progress"
         case runNow = "run_now"
+        case canWithdrawPending = "can_withdraw_pending"
+        case canCancelActiveJob = "can_cancel_active_job"
+        case observationKey = "observation_key"
         case lastSettledRun = "last_settled_run"
         case settledQuarantineCount = "settled_quarantine_count"
         case runHistory = "run_history"
@@ -6266,6 +6642,9 @@ struct SubscriptionRowState: Sendable, Codable, Equatable {
         activeRouteChoice: RouteChoiceValue? = nil,
         liveProgress: SubscriptionLiveProgress? = nil,
         runNow: RunNowState? = nil,
+        canWithdrawPending: Bool? = nil,
+        canCancelActiveJob: Bool? = nil,
+        observationKey: JobObservationKey? = nil,
         lastSettledRun: SettledRunSummary? = nil,
         settledQuarantineCount: UInt64 = 0,
         runHistory: [SettledRunSummary] = []
@@ -6280,6 +6659,17 @@ struct SubscriptionRowState: Sendable, Codable, Equatable {
         self.activeRouteChoice = activeRouteChoice
         self.liveProgress = liveProgress
         self.runNow = runNow
+        self.canWithdrawPending = canWithdrawPending ?? (runNow?.canWithdrawPending ?? false)
+        let activeCmd = activeRunCommandId ?? runNow?.runCommandId
+        self.canCancelActiveJob = canCancelActiveJob ?? (activeCmd != nil)
+        self.observationKey = observationKey ?? activeCmd.map {
+            JobObservationKey(
+                nodeId: draft.config.executionNodeId,
+                workspaceId: "default",
+                namespace: "trove",
+                runCommandId: $0
+            )
+        }
         self.lastSettledRun = lastSettledRun
         self.settledQuarantineCount = settledQuarantineCount
         self.runHistory = runHistory
@@ -6297,6 +6687,9 @@ struct SubscriptionRowState: Sendable, Codable, Equatable {
         activeRouteChoice = try c.decodeIfPresent(RouteChoiceValue.self, forKey: .activeRouteChoice)
         liveProgress = try c.decodeIfPresent(SubscriptionLiveProgress.self, forKey: .liveProgress)
         runNow = try c.decodeIfPresent(RunNowState.self, forKey: .runNow)
+        canWithdrawPending = try c.decodeIfPresent(Bool.self, forKey: .canWithdrawPending) ?? false
+        canCancelActiveJob = try c.decodeIfPresent(Bool.self, forKey: .canCancelActiveJob) ?? false
+        observationKey = try c.decodeIfPresent(JobObservationKey.self, forKey: .observationKey)
         lastSettledRun = try c.decodeIfPresent(SettledRunSummary.self, forKey: .lastSettledRun)
         settledQuarantineCount = try c.decodeIfPresent(UInt64.self, forKey: .settledQuarantineCount) ?? 0
         runHistory = try c.decodeIfPresent([SettledRunSummary].self, forKey: .runHistory) ?? []
@@ -6564,6 +6957,9 @@ struct PaidSyncPreviewState: Sendable, Codable, Equatable, Hashable {
     let createdAtMs: UInt64
     let expiresAtMs: UInt64
     let complete: Bool
+    /// Authoritative Rust-computed expiry & pause-missing eligibility (Wave 3B P0 #5).
+    let isExpired: Bool
+    let canApplyPauseMissing: Bool
     let incompleteReason: String?
     let items: [PaidSyncPreviewItemState]
     let addedCount: UInt64
@@ -6583,6 +6979,8 @@ struct PaidSyncPreviewState: Sendable, Codable, Equatable, Hashable {
         case createdAtMs = "created_at_ms"
         case expiresAtMs = "expires_at_ms"
         case complete
+        case isExpired = "is_expired"
+        case canApplyPauseMissing = "can_apply_pause_missing"
         case incompleteReason = "incomplete_reason"
         case items
         case addedCount = "added_count"
@@ -6603,6 +7001,8 @@ struct PaidSyncPreviewState: Sendable, Codable, Equatable, Hashable {
         createdAtMs: UInt64 = 0,
         expiresAtMs: UInt64,
         complete: Bool,
+        isExpired: Bool = false,
+        canApplyPauseMissing: Bool? = nil,
         incompleteReason: String? = nil,
         items: [PaidSyncPreviewItemState] = [],
         addedCount: UInt64 = 0,
@@ -6621,6 +7021,8 @@ struct PaidSyncPreviewState: Sendable, Codable, Equatable, Hashable {
         self.createdAtMs = createdAtMs
         self.expiresAtMs = expiresAtMs
         self.complete = complete
+        self.isExpired = isExpired
+        self.canApplyPauseMissing = canApplyPauseMissing ?? (complete && !isExpired)
         self.incompleteReason = incompleteReason
         self.items = items
         self.addedCount = addedCount
@@ -6642,6 +7044,8 @@ struct PaidSyncPreviewState: Sendable, Codable, Equatable, Hashable {
         createdAtMs = try c.decodeIfPresent(UInt64.self, forKey: .createdAtMs) ?? 0
         expiresAtMs = try c.decode(UInt64.self, forKey: .expiresAtMs)
         complete = try c.decode(Bool.self, forKey: .complete)
+        isExpired = try c.decodeIfPresent(Bool.self, forKey: .isExpired) ?? false
+        canApplyPauseMissing = try c.decodeIfPresent(Bool.self, forKey: .canApplyPauseMissing) ?? false
         incompleteReason = try c.decodeIfPresent(String.self, forKey: .incompleteReason)
         items = try c.decodeIfPresent([PaidSyncPreviewItemState].self, forKey: .items) ?? []
         addedCount = try c.decodeIfPresent(UInt64.self, forKey: .addedCount) ?? 0
@@ -6649,10 +7053,6 @@ struct PaidSyncPreviewState: Sendable, Codable, Equatable, Hashable {
         conflictCount = try c.decodeIfPresent(UInt64.self, forKey: .conflictCount) ?? 0
         mayPauseCount = try c.decodeIfPresent(UInt64.self, forKey: .mayPauseCount) ?? 0
         lastReceipt = try c.decodeIfPresent(PaidSyncApplyReceiptState.self, forKey: .lastReceipt)
-    }
-
-    func isExpired(nowMs: UInt64) -> Bool {
-        nowMs >= expiresAtMs
     }
 }
 
@@ -6716,6 +7116,7 @@ struct SubscriptionOpsSnapshot: Sendable, Codable, Equatable {
 }
 
 enum SubscriptionOpsIntent: Sendable, Encodable, Equatable {
+    case setNodeId(nodeId: String)
     case loadProviderGroups
     case loadGroupPage(providerId: String, reset: Bool)
     case createSubscription(commandId: String, providerId: String, draft: SubscriptionDraft)
@@ -6725,7 +7126,7 @@ enum SubscriptionOpsIntent: Sendable, Encodable, Equatable {
     case withdrawPendingRunNow(subscriptionId: String, requestId: String, expectedRevision: UInt64)
     case connectionInterrupted(reason: String)
     case reconcileRunNow
-    case syncLiveProgress(subscriptionId: String, progress: SubscriptionLiveProgress?)
+    case syncLiveProgress(subscriptionId: String, progress: SubscriptionLiveProgress?, settled: Bool = false)
     case requestPaidSyncPreview(providerId: String, accountId: String, route: RouteChoiceValue)
     case confirmApplyPaidSync(commandId: String, previewId: String, accountId: String, pauseMissing: Bool)
     case cancelPaidSyncPreview
@@ -6733,7 +7134,8 @@ enum SubscriptionOpsIntent: Sendable, Encodable, Equatable {
     case close
 
     enum CodingKeys: String, CodingKey {
-        case kind, reset, draft, config, enabled, reason, progress, route
+        case kind, reset, draft, config, enabled, reason, progress, settled, route
+        case nodeId = "node_id"
         case providerId = "provider_id"
         case commandId = "command_id"
         case subscriptionId = "subscription_id"
@@ -6749,6 +7151,9 @@ enum SubscriptionOpsIntent: Sendable, Encodable, Equatable {
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         switch self {
+        case let .setNodeId(nodeId):
+            try c.encode("set_node_id", forKey: .kind)
+            try c.encode(nodeId, forKey: .nodeId)
         case .loadProviderGroups:
             try c.encode("load_provider_groups", forKey: .kind)
         case let .loadGroupPage(providerId, reset):
@@ -6789,10 +7194,11 @@ enum SubscriptionOpsIntent: Sendable, Encodable, Equatable {
             try c.encode(reason, forKey: .reason)
         case .reconcileRunNow:
             try c.encode("reconcile_run_now", forKey: .kind)
-        case let .syncLiveProgress(subscriptionId, progress):
+        case let .syncLiveProgress(subscriptionId, progress, settled):
             try c.encode("sync_live_progress", forKey: .kind)
             try c.encode(subscriptionId, forKey: .subscriptionId)
             try c.encode(progress, forKey: .progress)
+            try c.encode(settled, forKey: .settled)
         case let .requestPaidSyncPreview(providerId, accountId, route):
             try c.encode("request_paid_sync_preview", forKey: .kind)
             try c.encode(providerId, forKey: .providerId)
@@ -7472,6 +7878,9 @@ struct ViewThisBatchState: Sendable, Codable, Equatable, Hashable {
     let totalTargets: UInt64
     let importedFileTotal: UInt64
     let importedWorkTotal: UInt64
+    /// Authoritative Rust-computed distinct imported counts (Wave 3B P0 #5).
+    let distinctFileCount: UInt64
+    let distinctWorkCount: UInt64
     let hasAuthoritativeSummary: Bool
     let importedFileIds: [String]
     let importedWorkIds: [String]
@@ -7496,6 +7905,8 @@ struct ViewThisBatchState: Sendable, Codable, Equatable, Hashable {
         case totalTargets = "total_targets"
         case importedFileTotal = "imported_file_total"
         case importedWorkTotal = "imported_work_total"
+        case distinctFileCount = "distinct_file_count"
+        case distinctWorkCount = "distinct_work_count"
         case hasAuthoritativeSummary = "has_authoritative_summary"
         case importedFileIds = "imported_file_ids"
         case importedWorkIds = "imported_work_ids"
@@ -7522,6 +7933,8 @@ struct ViewThisBatchState: Sendable, Codable, Equatable, Hashable {
         totalTargets: UInt64 = 0,
         importedFileTotal: UInt64 = 0,
         importedWorkTotal: UInt64 = 0,
+        distinctFileCount: UInt64? = nil,
+        distinctWorkCount: UInt64? = nil,
         hasAuthoritativeSummary: Bool = true,
         importedFileIds: [String] = [],
         importedWorkIds: [String] = [],
@@ -7546,6 +7959,8 @@ struct ViewThisBatchState: Sendable, Codable, Equatable, Hashable {
         self.totalTargets = totalTargets
         self.importedFileTotal = importedFileTotal
         self.importedWorkTotal = importedWorkTotal
+        self.distinctFileCount = distinctFileCount ?? (hasAuthoritativeSummary ? max(importedFileTotal, UInt64(importedFileIds.count)) : UInt64(importedFileIds.count))
+        self.distinctWorkCount = distinctWorkCount ?? (hasAuthoritativeSummary ? max(importedWorkTotal, UInt64(importedWorkIds.count)) : UInt64(importedWorkIds.count))
         self.hasAuthoritativeSummary = hasAuthoritativeSummary
         self.importedFileIds = importedFileIds
         self.importedWorkIds = importedWorkIds
@@ -7573,6 +7988,8 @@ struct ViewThisBatchState: Sendable, Codable, Equatable, Hashable {
         totalTargets = try c.decodeIfPresent(UInt64.self, forKey: .totalTargets) ?? 0
         importedFileTotal = try c.decodeIfPresent(UInt64.self, forKey: .importedFileTotal) ?? 0
         importedWorkTotal = try c.decodeIfPresent(UInt64.self, forKey: .importedWorkTotal) ?? 0
+        distinctFileCount = try c.decodeIfPresent(UInt64.self, forKey: .distinctFileCount) ?? 0
+        distinctWorkCount = try c.decodeIfPresent(UInt64.self, forKey: .distinctWorkCount) ?? 0
         hasAuthoritativeSummary = try c.decodeIfPresent(Bool.self, forKey: .hasAuthoritativeSummary) ?? false
         importedFileIds = try c.decodeIfPresent([String].self, forKey: .importedFileIds) ?? []
         importedWorkIds = try c.decodeIfPresent([String].self, forKey: .importedWorkIds) ?? []
@@ -7581,14 +7998,6 @@ struct ViewThisBatchState: Sendable, Codable, Equatable, Hashable {
         syncLagFileIds = try c.decodeIfPresent([String].self, forKey: .syncLagFileIds) ?? []
         nextCursor = try c.decodeIfPresent(String.self, forKey: .nextCursor)
         hasMore = try c.decodeIfPresent(Bool.self, forKey: .hasMore) ?? false
-    }
-
-    var distinctFileCount: UInt64 {
-        hasAuthoritativeSummary ? max(importedFileTotal, UInt64(importedFileIds.count)) : UInt64(importedFileIds.count)
-    }
-
-    var distinctWorkCount: UInt64 {
-        hasAuthoritativeSummary ? max(importedWorkTotal, UInt64(importedWorkIds.count)) : UInt64(importedWorkIds.count)
     }
 }
 
@@ -7600,6 +8009,7 @@ struct ActivitySnapshot: Sendable, Codable, Equatable {
     let hasMore: Bool
     let badge: JobsBadge
     let activeObservationCounts: [String: Int]
+    let focusedRunCommandId: String?
     let viewThisBatch: ViewThisBatchState?
     let loading: Bool
     let lastError: UiError?
@@ -7613,6 +8023,7 @@ struct ActivitySnapshot: Sendable, Codable, Equatable {
         case hasMore = "has_more"
         case badge
         case activeObservationCounts = "active_observation_counts"
+        case focusedRunCommandId = "focused_run_command_id"
         case viewThisBatch = "view_this_batch"
         case loading
         case lastError = "last_error"
@@ -7627,6 +8038,7 @@ struct ActivitySnapshot: Sendable, Codable, Equatable {
         hasMore: Bool = false,
         badge: JobsBadge = .init(),
         activeObservationCounts: [String: Int] = [:],
+        focusedRunCommandId: String? = nil,
         viewThisBatch: ViewThisBatchState? = nil,
         loading: Bool = false,
         lastError: UiError? = nil,
@@ -7639,6 +8051,7 @@ struct ActivitySnapshot: Sendable, Codable, Equatable {
         self.hasMore = hasMore
         self.badge = badge
         self.activeObservationCounts = activeObservationCounts
+        self.focusedRunCommandId = focusedRunCommandId
         self.viewThisBatch = viewThisBatch
         self.loading = loading
         self.lastError = lastError
@@ -7654,6 +8067,7 @@ struct ActivitySnapshot: Sendable, Codable, Equatable {
         hasMore = try c.decodeIfPresent(Bool.self, forKey: .hasMore) ?? false
         badge = try c.decodeIfPresent(JobsBadge.self, forKey: .badge) ?? .init()
         activeObservationCounts = try c.decodeIfPresent([String: Int].self, forKey: .activeObservationCounts) ?? [:]
+        focusedRunCommandId = try c.decodeIfPresent(String.self, forKey: .focusedRunCommandId)
         viewThisBatch = try c.decodeIfPresent(ViewThisBatchState.self, forKey: .viewThisBatch)
         loading = try c.decodeIfPresent(Bool.self, forKey: .loading) ?? false
         lastError = try c.decodeIfPresent(UiError.self, forKey: .lastError)
@@ -7662,6 +8076,7 @@ struct ActivitySnapshot: Sendable, Codable, Equatable {
 }
 
 enum ActivityIntent: Sendable, Encodable, Equatable {
+    case setNodeId(nodeId: String)
     case loadJobs(statusFilter: String?, providerFilter: String?, reset: Bool)
     case acquireObservation(key: JobObservationKey, observerId: String)
     case releaseObservation(key: JobObservationKey, observerId: String)
@@ -7670,6 +8085,7 @@ enum ActivityIntent: Sendable, Encodable, Equatable {
     case streamCompleted(key: JobObservationKey, status: ObservationLifecycleStatus)
     case tickStaleness
     case setJobExpanded(runCommandId: String, expanded: Bool)
+    case focusOrLoadJob(runCommandId: String)
     case loadMoreTargets(runCommandId: String)
     case pauseJob(runCommandId: String)
     case resumeJob(runCommandId: String)
@@ -7682,6 +8098,7 @@ enum ActivityIntent: Sendable, Encodable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case kind, reset, key, progress, status, expanded
+        case nodeId = "node_id"
         case statusFilter = "status_filter"
         case providerFilter = "provider_filter"
         case observerId = "observer_id"
@@ -7692,6 +8109,9 @@ enum ActivityIntent: Sendable, Encodable, Equatable {
     func encode(to encoder: Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
         switch self {
+        case let .setNodeId(nodeId):
+            try c.encode("set_node_id", forKey: .kind)
+            try c.encode(nodeId, forKey: .nodeId)
         case let .loadJobs(statusFilter, providerFilter, reset):
             try c.encode("load_jobs", forKey: .kind)
             try c.encode(statusFilter, forKey: .statusFilter)
@@ -7723,6 +8143,9 @@ enum ActivityIntent: Sendable, Encodable, Equatable {
             try c.encode("set_job_expanded", forKey: .kind)
             try c.encode(runCommandId, forKey: .runCommandId)
             try c.encode(expanded, forKey: .expanded)
+        case let .focusOrLoadJob(runCommandId):
+            try c.encode("focus_or_load_job", forKey: .kind)
+            try c.encode(runCommandId, forKey: .runCommandId)
         case let .loadMoreTargets(runCommandId):
             try c.encode("load_more_targets", forKey: .kind)
             try c.encode(runCommandId, forKey: .runCommandId)

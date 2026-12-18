@@ -194,7 +194,45 @@ private final class ContractWorkspaceDriver: UiWorkspaceDriver, @unchecked Senda
                             kind: targetTab.kind, root: newRoot,
                             maximizedPaneId: targetTab.maximizedPaneId, stackedSelections: targetTab.stackedSelections
                         )
+                    } else {
+                        // Cross-tab reparenting (3A-P1-7): remove from source tab, insert into target tab, select target tab!
+                        if let remainingSource = Self.removingPane(from: sourceTab.root, paneId: sourcePaneId) {
+                            tabs[sourceTabId] = WorkspaceTab(
+                                tabId: sourceTab.tabId, title: sourceTab.title, pinState: sourceTab.pinState,
+                                kind: sourceTab.kind, root: remainingSource,
+                                maximizedPaneId: sourceTab.maximizedPaneId, stackedSelections: sourceTab.stackedSelections
+                            )
+                        } else {
+                            tabs.removeValue(forKey: sourceTabId)
+                            normal.removeAll { $0 == sourceTabId }
+                        }
+                        let newTargetRoot = Self.wrappingPane(
+                            in: targetTab.root,
+                            targetPaneId: targetPaneId,
+                            movedPane: sourcePane,
+                            axis: axis,
+                            insertFirst: insertFirst
+                        )
+                        tabs[targetTabId] = WorkspaceTab(
+                            tabId: targetTab.tabId, title: targetTab.title, pinState: targetTab.pinState,
+                            kind: targetTab.kind, root: newTargetRoot,
+                            maximizedPaneId: targetTab.maximizedPaneId, stackedSelections: targetTab.stackedSelections
+                        )
+                        activeTabId = targetTabId
                     }
+                }
+
+            case "resize_split":
+                if let tabId = obj["tab_id"] as? String,
+                   let splitId = obj["split_id"] as? String,
+                   let ratio = obj["ratio"] as? Double,
+                   let tab = tabs[tabId]
+                {
+                    let updatedRoot = Self.updatingSplitRatio(in: tab.root, splitId: splitId, ratio: ratio)
+                    tabs[tabId] = WorkspaceTab(
+                        tabId: tab.tabId, title: tab.title, pinState: tab.pinState, kind: tab.kind,
+                        root: updatedRoot, maximizedPaneId: tab.maximizedPaneId, stackedSelections: tab.stackedSelections
+                    )
                 }
 
             case "merge_pane_to_center":
@@ -469,6 +507,21 @@ private final class ContractWorkspaceDriver: UiWorkspaceDriver, @unchecked Senda
             )
         }
     }
+
+    private static func updatingSplitRatio(in node: PaneNode, splitId: String, ratio: Double) -> PaneNode {
+        switch node {
+        case .leaf:
+            return node
+        case let .split(id, axis, currentRatio, first, second):
+            return .split(
+                id: id,
+                axis: axis,
+                ratio: id == splitId ? min(0.9, max(0.1, ratio)) : currentRatio,
+                first: updatingSplitRatio(in: first, splitId: splitId, ratio: ratio),
+                second: updatingSplitRatio(in: second, splitId: splitId, ratio: ratio)
+            )
+        }
+    }
 }
 
 /// Deterministic `UiViewDriver` implementing list columns, narrow compact auto-collapse preserving wide prefs,
@@ -536,8 +589,51 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
             var anchor = snap.anchor
             var phase = snap.phase
             var colNav = snap.columnNavigator
+            var rows = snap.rows
+            var activeSortField = snap.activeSortField
+            var activeSortDirection = snap.activeSortDirection
 
             switch kind {
+            case "request_page":
+                if phase == .idle {
+                    phase = rows.isEmpty ? .empty : .ready
+                }
+
+            case "sort_by_field":
+                if let fieldKey = obj["field_key"] as? String {
+                    let nextDir: OrderDirection
+                    if let dirRaw = obj["direction"] as? String, let parsed = OrderDirection(rawValue: dirRaw) {
+                        nextDir = parsed
+                    } else if activeSortField == fieldKey {
+                        nextDir = (activeSortDirection == .asc) ? .desc : .asc
+                    } else {
+                        nextDir = .asc
+                    }
+                    activeSortField = fieldKey
+                    activeSortDirection = nextDir
+                    rows.sort { lhs, rhs in
+                        let cmp: ComparisonResult
+                        switch fieldKey {
+                        case "title", "work.title", "file.name":
+                            cmp = lhs.title.localizedStandardCompare(rhs.title)
+                        default:
+                            let lv = lhs.fieldValue(for: fieldKey)?.value.formattedShort ?? lhs.title
+                            let rv = rhs.fieldValue(for: fieldKey)?.value.formattedShort ?? rhs.title
+                            cmp = lv.localizedStandardCompare(rv)
+                        }
+                        return nextDir == .asc ? (cmp == .orderedAscending) : (cmp == .orderedDescending)
+                    }
+                }
+
+            case "collapse_search_input":
+                search = SearchUiState(
+                    isActive: search.isActive,
+                    inputExpanded: false,
+                    queryText: search.queryText,
+                    readiness: search.readiness,
+                    restoreContext: search.restoreContext
+                )
+
             case "set_available_width":
                 if let width = obj["width"] as? Double {
                     let isCompact = width < cols.minWideWidth
@@ -672,8 +768,9 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
             snap = ViewSnapshot(
                 sessionId: snap.sessionId, viewId: snap.viewId, title: snap.title, sourceKind: snap.sourceKind,
                 generation: snap.generation, revision: s.revision + 1, readVersion: snap.readVersion,
-                phase: phase, capabilities: snap.capabilities, layout: layout,
-                sections: snap.sections, rows: snap.rows, selection: selection, anchor: anchor,
+                phase: phase, capabilities: snap.capabilities, layout: layout, path: snap.path,
+                activeSortField: activeSortField, activeSortDirection: activeSortDirection,
+                sections: snap.sections, rows: rows, selection: selection, anchor: anchor,
                 hasPrevious: snap.hasPrevious, hasNext: snap.hasNext,
                 residentPageCount: snap.residentPageCount, totalRows: snap.totalRows,
                 pendingActions: snap.pendingActions, refreshNotice: snap.refreshNotice,
@@ -725,6 +822,7 @@ private final class ContractInspectorDriver: UiInspectorDriver, @unchecked Senda
     func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope {
         let obj = try JSONSerialization.jsonObject(with: Data(intentJson.utf8)) as? [String: Any] ?? [:]
         let kind = obj["kind"] as? String ?? ""
+        var emittedFacts: [UiFactEvent] = []
 
         let env: UiSnapshotEnvelope = try box.withLock { pair in
             var cur = pair.1
@@ -732,20 +830,63 @@ private final class ContractInspectorDriver: UiInspectorDriver, @unchecked Senda
             case "select_disambiguated_work":
                 if let workId = obj["work_id"] as? String,
                    let detail = cur.detail,
-                   case let .ambiguousMultiWork(fileId, candidates, _) = detail.disambiguation,
+                   case let .ambiguousMultiWork(fileId, candidates, _, _, _) = detail.disambiguation,
                    let matched = candidates.first(where: { $0.workId == workId })
                 {
                     let newDetail = InspectorDetail(
                         title: detail.title, sourceProvider: detail.sourceProvider, mediaCount: detail.mediaCount,
                         rating100: matched.rating100, lockedFields: detail.lockedFields, fields: detail.fields,
                         relations: detail.relations, members: detail.members,
-                        disambiguation: .ambiguousMultiWork(fileId: fileId, candidates: candidates, chosenWorkId: workId),
+                        disambiguation: .ambiguousMultiWork(
+                            fileId: fileId,
+                            candidates: candidates,
+                            chosenWorkId: workId,
+                            chosenArtifactId: matched.artifactId,
+                            chosenBindingId: matched.bindingId
+                        ),
                         expectedVersion: detail.expectedVersion
                     )
                     cur = InspectorSnapshot(
                         generation: cur.generation + 1, phase: .ready, target: cur.target, detail: newDetail,
-                        canPreview: cur.canPreview, canRate: true, ratingDisabledReason: nil
+                        canPreview: cur.canPreview, canRate: true, ratingDisabledReason: nil,
+                        resolvedWorkId: workId,
+                        resolvedArtifactId: matched.artifactId,
+                        resolvedBindingId: matched.bindingId
                     )
+                }
+
+            case "prepare_write_action":
+                let actionKey = obj["action_key"] as? String ?? "work.rate"
+                let paramsVal: JSONValue
+                if let rawParams = obj["params"],
+                   let pData = try? JSONSerialization.data(withJSONObject: rawParams),
+                   let decodedParams = try? UiJson.decode(JSONValue.self, from: String(decoding: pData, as: UTF8.self))
+                {
+                    paramsVal = decodedParams
+                } else {
+                    paramsVal = .object([:])
+                }
+                if cur.canRate, let workId = cur.resolvedWorkId ?? cur.detail?.disambiguation.resolvedWorkId ?? cur.target?.workId {
+                    let frozen = FrozenWriteTarget(
+                        targetId: workId,
+                        bindingId: cur.resolvedBindingId ?? cur.detail?.disambiguation.resolvedBindingId,
+                        expectedVersion: cur.detail?.expectedVersion,
+                        actionKey: actionKey,
+                        params: paramsVal
+                    )
+                    let payload: [String: JSONValue] = [
+                        "kind": .string("write_prepared"),
+                        "frozen": try UiJson.decode(JSONValue.self, from: try UiJson.encode(frozen)),
+                    ]
+                    emittedFacts.append(UiFactEvent(kind: "write_prepared", json: try UiJson.encode(payload)))
+                } else {
+                    let reason = cur.ratingDisabledReason ?? "rating_blocked"
+                    let payload: [String: JSONValue] = [
+                        "kind": .string("write_rejected"),
+                        "action_key": .string(actionKey),
+                        "reason": .string(reason),
+                    ]
+                    emittedFacts.append(UiFactEvent(kind: "write_rejected", json: try UiJson.encode(payload)))
                 }
 
             case "work_rating_updated":
@@ -753,7 +894,7 @@ private final class ContractInspectorDriver: UiInspectorDriver, @unchecked Senda
                     let newRating = obj["new_rating100"] as? Int64
                     let newVerData = obj["new_version"].flatMap { try? JSONSerialization.data(withJSONObject: $0) }
                     let newVer = newVerData.flatMap { try? JSONDecoder().decode(ItemVersion.self, from: $0) }
-                    if detail.disambiguation.resolvedWorkId == workId || cur.target?.workId == workId {
+                    if detail.disambiguation.resolvedWorkId == workId || cur.resolvedWorkId == workId || cur.target?.workId == workId {
                         let updated = InspectorDetail(
                             title: detail.title, sourceProvider: detail.sourceProvider, mediaCount: detail.mediaCount,
                             rating100: newRating, lockedFields: detail.lockedFields, fields: detail.fields,
@@ -763,7 +904,10 @@ private final class ContractInspectorDriver: UiInspectorDriver, @unchecked Senda
                         )
                         cur = InspectorSnapshot(
                             generation: cur.generation + 1, phase: cur.phase, target: cur.target, detail: updated,
-                            canPreview: cur.canPreview, canRate: cur.canRate, ratingDisabledReason: cur.ratingDisabledReason
+                            canPreview: cur.canPreview, canRate: cur.canRate, ratingDisabledReason: cur.ratingDisabledReason,
+                            resolvedWorkId: cur.resolvedWorkId,
+                            resolvedArtifactId: cur.resolvedArtifactId,
+                            resolvedBindingId: cur.resolvedBindingId
                         )
                     }
                 }
@@ -776,6 +920,7 @@ private final class ContractInspectorDriver: UiInspectorDriver, @unchecked Senda
             return UiSnapshotEnvelope(revision: pair.0, generation: cur.generation, json: try UiJson.encode(cur))
         }
         stateChannel.yield(env)
+        for f in emittedFacts { factChannel.yield(f) }
         return env
     }
 
@@ -887,6 +1032,8 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
         var revision: UInt64 = 1
         var snapshot: MediaStageSnapshot
         var completedReplies: [String] = []
+        var lastBackendClosedAcknowledged: Bool?
+        var skippedRustReaderClose: Bool = false
     }
 
     let paneId: String
@@ -900,6 +1047,26 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
     }
 
     var completedReplies: [String] { box.withLock { $0.completedReplies } }
+    var lastBackendClosedAcknowledged: Bool? { box.withLock { $0.lastBackendClosedAcknowledged } }
+    var skippedRustReaderClose: Bool { box.withLock { $0.skippedRustReaderClose } }
+
+    func emitRetireNativeMedia(generation: UInt64, taskId: UInt64 = 500) throws {
+        let env: UiSnapshotEnvelope = try box.withLock { s in
+            let work = PendingMediaStageWork(taskId: taskId, work: .retireNativeMedia(paneId: paneId, generation: generation))
+            var cur = s.snapshot
+            cur = MediaStageSnapshot(
+                paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
+                playbackState: cur.playbackState, playbackIntent: cur.playbackIntent,
+                positionMs: cur.positionMs, durationMs: cur.durationMs,
+                volume: cur.volume, userMuted: cur.userMuted,
+                closePhase: cur.closePhase, pendingWork: [work]
+            )
+            s.revision += 1
+            s.snapshot = cur
+            return UiSnapshotEnvelope(revision: s.revision, generation: cur.mediaGeneration, json: try UiJson.encode(cur))
+        }
+        stateChannel.yield(env)
+    }
 
     func snapshot() throws -> UiSnapshotEnvelope {
         try box.withLock { s in
@@ -968,6 +1135,12 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
             s.completedReplies.append(kind)
             var cur = s.snapshot
             switch kind {
+            case "native_media_retired":
+                cur = MediaStageSnapshot(
+                    paneId: cur.paneId, mediaGeneration: cur.mediaGeneration + 1, currentTarget: cur.currentTarget,
+                    playbackState: .paused, playbackIntent: .paused,
+                    closePhase: cur.closePhase, pendingWork: []
+                )
             case "audio_stopped":
                 let nextWork = PendingMediaStageWork(taskId: 102, work: .releaseSurfaces(paneId: paneId))
                 cur = MediaStageSnapshot(
@@ -983,7 +1156,28 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
                     closePhase: .awaitingBackendAck, pendingWork: [nextWork]
                 )
             case "backend_closed":
-                let report = MediaStageCloseReport(paneId: paneId, readErrors: [], backendErrors: [], cleanupErrors: [], coalescedCloseRequests: 0)
+                let ack = (obj["acknowledged"] as? Bool) ?? true
+                let backendErrs: [UiError]
+                if let errObj = obj["error"], !(errObj is NSNull),
+                   let data = try? JSONSerialization.data(withJSONObject: errObj),
+                   let decodedErr = try? UiJson.decode(UiError.self, from: String(decoding: data, as: UTF8.self))
+                {
+                    backendErrs = [decodedErr]
+                } else if !ack {
+                    backendErrs = [UiError(code: .unavailable, message: "backend close unacknowledged")]
+                } else {
+                    backendErrs = []
+                }
+                s.lastBackendClosedAcknowledged = ack
+                s.skippedRustReaderClose = !ack
+                let report = MediaStageCloseReport(
+                    paneId: paneId,
+                    readErrors: [],
+                    backendErrors: backendErrs,
+                    cleanupErrors: [],
+                    coalescedCloseRequests: 0,
+                    skippedRustReaderClose: !ack
+                )
                 cur = MediaStageSnapshot(
                     paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
                     playbackState: .paused, playbackIntent: .paused,
@@ -1001,32 +1195,124 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
     }
 
     func close() async throws -> UiCloseReport {
+        let report: UiCloseReport = box.withLock { s in
+            if case let .closed(r) = s.snapshot.closePhase {
+                let errs = (r.readErrors + r.backendErrors + r.cleanupErrors).map(\.message)
+                return UiCloseReport(clean: r.isClean, errors: errs)
+            }
+            return UiCloseReport(clean: true, errors: [])
+        }
         stateChannel.finish()
         factChannel.finish()
-        return UiCloseReport(clean: true, errors: [])
+        return report
     }
 }
 
 private final class ContractThumbnailsDriver: UiThumbnailsDriver, @unchecked Sendable {
+    struct State {
+        var revision: UInt64 = 1
+        var nextTaskId: UInt64 = 1
+        var decodedKeys: [ThumbnailKey] = []
+        var pendingWork: [PendingThumbnailWork] = []
+    }
+
+    private let box = LockedBox(State())
     private let stateChannel = StreamChannel<UiSnapshotEnvelope>()
     private let factChannel = StreamChannel<UiFactEvent>()
+
+    var decodedKeys: [ThumbnailKey] { box.withLock { $0.decodedKeys } }
+
+    private func makeSnapshot(s: State) throws -> UiSnapshotEnvelope {
+        let pendingJson = try UiJson.encode(s.pendingWork)
+        let json = """
+        {"viewport_id":"v","generation":\(s.revision),"budget":{"max_active_players":2,"max_concurrent_decodes":4,"max_visible_output_leases":32,"max_decoded_pixel_bytes":67108864,"max_cache_bytes":268435456,"cache_low_watermark_bytes":134217728},"active_players":0,"visible_keys":[],"prefetch_keys":[],"ready_leases":[],"in_flight_visible":0,"in_flight_prefetch":0,"decoded_pixel_bytes":0,"cache_bytes":0,"cancelled_obsolete_count":0,"late_discarded_count":0,"closed":false,"pending_work":\(pendingJson)}
+        """
+        return UiSnapshotEnvelope(revision: s.revision, generation: 1, json: json)
+    }
+
     func snapshot() throws -> UiSnapshotEnvelope {
-        let json = #"{"viewport_id":"v","generation":1,"budget":{"max_active_players":2,"max_concurrent_decodes":4,"max_visible_output_leases":32,"max_decoded_pixel_bytes":67108864,"max_cache_bytes":268435456,"cache_low_watermark_bytes":134217728},"active_players":0,"visible_keys":[],"prefetch_keys":[],"ready_leases":[],"in_flight_visible":0,"in_flight_prefetch":0,"decoded_pixel_bytes":0,"cache_bytes":0,"cancelled_obsolete_count":0,"late_discarded_count":0,"closed":false,"pending_work":[]}"#
-        return UiSnapshotEnvelope(revision: 1, generation: 1, json: json)
+        try box.withLock { try makeSnapshot(s: $0) }
     }
     func states() -> UniFfiStream<UiSnapshotEnvelope> { stateChannel.stream() }
     func facts() -> UniFfiStream<UiFactEvent> { factChannel.stream() }
-    func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope { try snapshot() }
-    func pendingWorkJson() throws -> String { "[]" }
-    func completeWorkJson(taskId: UInt64, replyJson: String) async throws -> UiSnapshotEnvelope { try snapshot() }
+
+    func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope {
+        let obj = try JSONSerialization.jsonObject(with: Data(intentJson.utf8)) as? [String: Any] ?? [:]
+        let kind = obj["kind"] as? String ?? ""
+        let env: UiSnapshotEnvelope = try box.withLock { s in
+            if kind == "set_viewport",
+               let visibleArr = obj["visible"] as? [[String: Any]],
+               let viewportId = obj["viewport_id"] as? String
+            {
+                let gen = (obj["generation"] as? UInt64) ?? 1
+                var newWork: [PendingThumbnailWork] = []
+                for raw in visibleArr {
+                    let data = try JSONSerialization.data(withJSONObject: raw)
+                    let req = try UiJson.decode(ThumbnailRequest.self, from: String(decoding: data, as: UTF8.self))
+                    if !s.decodedKeys.contains(req.key) {
+                        let taskId = s.nextTaskId
+                        s.nextTaskId += 1
+                        newWork.append(PendingThumbnailWork(
+                            taskId: taskId,
+                            work: .decodeThumbnail(viewportId: viewportId, generation: gen, priority: .visible, request: req)
+                        ))
+                    }
+                }
+                s.pendingWork = newWork
+                s.revision += 1
+            }
+            return try makeSnapshot(s: s)
+        }
+        stateChannel.yield(env)
+        return env
+    }
+
+    func pendingWorkJson() throws -> String {
+        try box.withLock { try UiJson.encode($0.pendingWork) }
+    }
+
+    func completeWorkJson(taskId: UInt64, replyJson: String) async throws -> UiSnapshotEnvelope {
+        let obj = try JSONSerialization.jsonObject(with: Data(replyJson.utf8)) as? [String: Any] ?? [:]
+        let kind = obj["kind"] as? String ?? ""
+        let env: UiSnapshotEnvelope = try box.withLock { s in
+            s.pendingWork.removeAll { $0.taskId == taskId }
+            if kind == "decoded",
+               let rawKey = obj["key"],
+               let data = try? JSONSerialization.data(withJSONObject: rawKey),
+               let key = try? UiJson.decode(ThumbnailKey.self, from: String(decoding: data, as: UTF8.self))
+            {
+                s.decodedKeys.append(key)
+            }
+            s.revision += 1
+            return try makeSnapshot(s: s)
+        }
+        stateChannel.yield(env)
+        return env
+    }
+
     func close() async throws -> UiCloseReport { stateChannel.finish(); factChannel.finish(); return UiCloseReport(clean: true, errors: []) }
 }
 
 private final class ContractConnectionDriver: UiConnectionDriver, @unchecked Sendable {
+    private let box = LockedBox<(UInt64, ConnectionSnapshot)>((1, ConnectionSnapshot()))
     private let stateChannel = StreamChannel<UiSnapshotEnvelope>()
     private let factChannel = StreamChannel<UiFactEvent>()
+
+    func push(_ snapshot: ConnectionSnapshot) {
+        let env: UiSnapshotEnvelope? = box.withLock { pair in
+            pair.0 += 1
+            pair.1 = snapshot
+            return try? UiSnapshotEnvelope(revision: pair.0, generation: 1, json: UiJson.encode(snapshot))
+        }
+        if let env { stateChannel.yield(env) }
+    }
+
+    func emitFact(_ fact: UiFactEvent) {
+        factChannel.yield(fact)
+    }
+
     func snapshot() throws -> UiSnapshotEnvelope {
-        UiSnapshotEnvelope(revision: 1, generation: 1, json: try UiJson.encode(ConnectionSnapshot()))
+        try box.withLock { UiSnapshotEnvelope(revision: $0.0, generation: 1, json: try UiJson.encode($0.1)) }
     }
     func states() -> UniFfiStream<UiSnapshotEnvelope> { stateChannel.stream() }
     func facts() -> UniFfiStream<UiFactEvent> { factChannel.stream() }
@@ -1263,19 +1549,33 @@ final class WorkspaceUIKitContracts: XCTestCase {
         let visibleCount = vp.compactListCollectionView.visibleCells.count
         XCTAssertGreaterThanOrEqual(visibleCount, 14, "Compact List must display >= 14 rows simultaneously at 1024x600 (got \(visibleCount))")
 
-        // A08: Sticky header tap sorts; drag-resize and drag-reorder NEVER trigger sort!
+        // A08 + 3A-P1-14: Sticky header tap dispatches Rust `sort_by_field` and ACTUALLY flips row order;
+        // drag-resize and drag-reorder NEVER trigger sort!
         XCTAssertFalse(vp.stickyListHeader.isHidden)
         vp.stickyListHeader.simulateTapColumn(at: 0)
+        try await eventually {
+            vp.currentSnapshot?.activeSortField == "title"
+                && vp.currentSnapshot?.activeSortDirection == .asc
+                && vp.currentSnapshot?.rows.first?.rowId == "row-1"
+        }
         XCTAssertEqual(vp.headerSortTriggerCount, 1)
         XCTAssertEqual(vp.lastSortedFieldKey, "title")
 
+        // Second tap toggles to desc and actually reverses visible row order (`Work Title 40` first)!
+        vp.stickyListHeader.simulateTapColumn(at: 0)
+        try await eventually {
+            vp.currentSnapshot?.activeSortDirection == .desc
+                && vp.currentSnapshot?.rows.first?.rowId == "row-40"
+        }
+        XCTAssertEqual(vp.headerSortTriggerCount, 2)
+
         vp.stickyListHeader.simulateDragResizeColumn(at: 1, deltaWidth: 40)
         try await eventually { viewDriver.persistedWideColumns[1].width == 190 }
-        XCTAssertEqual(vp.headerSortTriggerCount, 1, "Drag-resize must NEVER trigger column sort")
+        XCTAssertEqual(vp.headerSortTriggerCount, 2, "Drag-resize must NEVER trigger column sort")
 
         vp.stickyListHeader.simulateDragReorderColumn(from: 1, to: 2)
         try await eventually { viewDriver.persistedWideColumns.map(\.fieldKey) == ["title", "rating", "author"] }
-        XCTAssertEqual(vp.headerSortTriggerCount, 1, "Drag-reorder must NEVER trigger column sort")
+        XCTAssertEqual(vp.headerSortTriggerCount, 2, "Drag-reorder must NEVER trigger column sort")
 
         // Narrow auto-collapse (< 494pt) hides sticky header WITHOUT mutating persisted wide column order/widths!
         _ = await host.dispatchView(sessionId: "sess-view-1", .setAvailableWidth(width: 340))
@@ -1626,6 +1926,15 @@ final class WorkspaceUIKitContracts: XCTestCase {
         XCTAssertTrue(stage1.effectiveMuted)
         XCTAssertFalse(stage2.effectiveMuted)
 
+        // 3A-P1-3: Assert REAL libmpv native audio properties (`mute` & `volume`) on BOTH MPVVideoBackend instances!
+        let backend1 = try XCTUnwrap(stage1.videoBackend)
+        let backend2 = try XCTUnwrap(stage2.videoBackend)
+        let native1AfterTransfer = await backend1.nativeAudioState()
+        let native2AfterTransfer = await backend2.nativeAudioState()
+        XCTAssertTrue(native1AfterTransfer.muted, "Previous audio owner's libmpv mute property must be true")
+        XCTAssertFalse(native2AfterTransfer.muted, "New audio owner's libmpv mute property must be false")
+        XCTAssertEqual(native2AfterTransfer.volume, 0.75, accuracy: 0.02, "New audio owner's libmpv volume must match 0.75")
+
         // Focusing a View pane must NEVER change audio ownership away from pane-media-2!
         _ = await host.dispatchWorkspace(.focusPane(tabId: "tab-main", paneId: "pane-view-1"))
         XCTAssertEqual(host.workspaceSnapshot?.activeAudioPaneId, "pane-media-2")
@@ -1640,6 +1949,11 @@ final class WorkspaceUIKitContracts: XCTestCase {
         XCTAssertEqual(host.audioEventLog[0], .muteAudioPane(paneId: "pane-media-2"))
         XCTAssertEqual(host.audioEventLog[1], .applyAudioState(paneId: "pane-media-1", volume: 0.8, effectiveMuted: true))
         XCTAssertTrue(stage1.effectiveMuted, "Manual user_muted == true must always take precedence")
+
+        let native2AfterReclaim = await backend2.nativeAudioState()
+        let native1AfterReclaim = await backend1.nativeAudioState()
+        XCTAssertTrue(native2AfterReclaim.muted, "Old audio owner pane-media-2 must be muted in libmpv")
+        XCTAssertTrue(native1AfterReclaim.muted, "Manual user_muted pane-media-1 must remain muted in libmpv")
 
         // Closing TWO simultaneous MPVVideoBackend instances MUST succeed cleanly with ZERO EGL errors!
         let closeReport = await host.closeAll()
@@ -1705,6 +2019,213 @@ final class WorkspaceUIKitContracts: XCTestCase {
         )
         let driverReplies = appDriver.mediaDrivers.withLock { $0["pane-media-1"]?.completedReplies ?? [] }
         XCTAssertEqual(driverReplies, ["audio_stopped", "surfaces_released", "backend_closed"])
+    }
+
+    // MARK: 3A-P1-7: Cross-Tab Pane Reparenting Updates Owning Tab Identity & Preserves Backend
+
+    func testCrossTabReparentingUpdatesPaneTabIdentityAndPreservesMediaStage() async throws {
+        let mp4 = FileManager.default.temporaryDirectory.appendingPathComponent("trove-xtab-\(UUID().uuidString).mp4")
+        try await VideoFixture.write(to: mp4)
+        tempURLs.append(mp4)
+
+        let mediaPane = Pane(
+            paneId: "pane-media-x",
+            kind: .media(MediaPaneState(
+                binding: nil, positionMs: 0, isPlaying: false, wasPlayingBeforeLeave: false,
+                playerPinned: false, volume: 0.8, userMuted: false
+            ))
+        )
+        let viewPaneA = Pane(paneId: "pane-view-a", kind: .view(ViewPaneState(sessionId: "sess-a", context: ViewPaneContext(viewId: "v-a"))))
+        let viewPaneB = Pane(paneId: "pane-view-b", kind: .view(ViewPaneState(sessionId: "sess-b", context: ViewPaneContext(viewId: "v-b"))))
+
+        let tabA = WorkspaceTab(
+            tabId: "tab-a", title: "Tab A", pinState: .normal, kind: .independent(viewId: "v-a"),
+            root: .split(id: "split-a", axis: .horizontal, ratio: 0.4, first: .leaf(viewPaneA), second: .leaf(mediaPane))
+        )
+        let tabB = WorkspaceTab(
+            tabId: "tab-b", title: "Tab B", pinState: .normal, kind: .independent(viewId: "v-b"),
+            root: .leaf(viewPaneB)
+        )
+        let ws = WorkspaceSnapshot(
+            workspaceId: "ws-xtab", activeTabId: "tab-a", activeFixedEntry: nil,
+            focusedPaneId: "pane-media-x", activeAudioPaneId: "pane-media-x",
+            iconOnlyTabs: [], normalTabs: ["tab-a", "tab-b"], unpinnedTabs: [], fixedBottom: [],
+            tabs: ["tab-a": tabA, "tab-b": tabB], closed: false
+        )
+
+        let appDriver = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws))
+        let host = try UiHostController(appDriver: appDriver)
+        self.host = host
+
+        let treeVC = PaneTreeContainerViewController(host: host, layoutChrome: .zeroDividerNet)
+        _ = try mountInWindow(treeVC, size: CGSize(width: 1000, height: 600))
+
+        let mediaVC = try XCTUnwrap(treeVC.mediaStageController(for: "pane-media-x"))
+        try await mediaVC.attachLocalFileSession(url: mp4, autoPlay: false)
+        XCTAssertEqual(mediaVC.tabId, "tab-a")
+        XCTAssertEqual(mediaVC.resolvedTabId, "tab-a")
+        let originalBackend = try XCTUnwrap(mediaVC.videoBackend)
+
+        // Drag pane-media-x from tab-a into tab-b!
+        await treeVC.handleDrop(
+            sourceTabId: "tab-a", sourcePaneId: "pane-media-x",
+            targetTabId: "tab-b", targetPaneId: "pane-view-b",
+            edge: .right
+        )
+
+        XCTAssertTrue(treeVC.mediaStageController(for: "pane-media-x") === mediaVC)
+        XCTAssertTrue(mediaVC.videoBackend === originalBackend)
+        XCTAssertEqual(mediaVC.tabId, "tab-b", "Cross-tab reparenting MUST update MediaStageViewController.tabId")
+        XCTAssertEqual(mediaVC.resolvedTabId, "tab-b")
+        XCTAssertEqual(host.currentTabId(forPaneId: "pane-media-x"), "tab-b")
+    }
+
+    // MARK: 3A-P0-3 & 3A-P0-5: RetireNativeMedia Before Replacement & Unacknowledged Backend Close Non-Clean Report
+
+    func testRetireNativeMediaAndUnacknowledgedBackendCloseProtocol() async throws {
+        let ws = makeSplitWorkspace(ratio: 0.35, mediaPaneCount: 1)
+        let appDriver = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws))
+        let host = try UiHostController(appDriver: appDriver)
+        self.host = host
+
+        let treeVC = PaneTreeContainerViewController(host: host, layoutChrome: .zeroDividerNet)
+        _ = try mountInWindow(treeVC, size: CGSize(width: 1000, height: 600))
+
+        let mediaVC = try XCTUnwrap(treeVC.mediaStageController(for: "pane-media-1"))
+        let stageDriver = try XCTUnwrap(appDriver.mediaDrivers.withLock { $0["pane-media-1"] })
+
+        // 1. Emit `retire_native_media` -> MediaStage releases native views & acknowledges `native_media_retired`!
+        try stageDriver.emitRetireNativeMedia(generation: 1)
+        try await eventually {
+            stageDriver.completedReplies.contains("native_media_retired")
+        }
+        XCTAssertTrue(mediaVC.retiredNativeGenerations.contains(1))
+
+        // 2. Simulate an unacknowledged MPV close end-to-end through MediaStageViewController -> host.closeAll():
+        //    driver receives `backend_closed(acknowledged: false)`, skips CloseRustReader, and returns `clean: false`!
+        mediaVC.simulateUnacknowledgedBackendCloseForTesting = true
+        let closeReport = await host.closeAll()
+        self.host = nil
+        XCTAssertEqual(stageDriver.lastBackendClosedAcknowledged, false)
+        XCTAssertTrue(stageDriver.skippedRustReaderClose)
+        XCTAssertFalse(closeReport.clean, "Unacknowledged backend close MUST report clean == false")
+        XCTAssertFalse(closeReport.errors.isEmpty)
+    }
+
+    // MARK: 3A-P0-1: Auth Revocation Invalidates All Sessions, Surfaces & Rejects Further Dispatches
+
+    func testAuthorizationRevocationInvalidatesViewsInspectorsThumbnailsAndMedia() async throws {
+        let ws = makeSplitWorkspace(ratio: 0.35, mediaPaneCount: 1)
+        let viewSnap = ViewSnapshot(
+            sessionId: "sess-view-1", viewId: "recent_imports", title: "Recent Imports",
+            layout: .list, rows: [ViewRow(rowId: "r-1", workId: "w-1", title: "Protected Work")]
+        )
+        let viewDriver = ContractViewDriver(initial: viewSnap)
+        let appDriver = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws), views: ["sess-view-1": viewDriver])
+        let host = try UiHostController(appDriver: appDriver)
+        self.host = host
+
+        let treeVC = PaneTreeContainerViewController(host: host, layoutChrome: .zeroDividerNet)
+        _ = try mountInWindow(treeVC, size: CGSize(width: 1000, height: 600))
+        try await eventually { host.viewSnapshot(for: "sess-view-1")?.rows.count == 1 }
+
+        _ = try host.ensureInspectorSession(paneId: "pane-view-1")
+        XCTAssertFalse(host.isAuthorizationRevoked)
+
+        // Revoke authorization via ConnectionSnapshot(.unauthorized) -> ALL protected caches immediately transition to empty permissionDenied!
+        appDriver.connection.push(ConnectionSnapshot(phase: .unauthorized))
+        try await eventually {
+            host.isAuthorizationRevoked
+                && host.viewSnapshot(for: "sess-view-1")?.phase == .permissionDenied
+                && host.viewSnapshot(for: "sess-view-1")?.rows.isEmpty == true
+                && host.inspectorSnapshot(for: "pane-view-1")?.phase == .permissionDenied
+                && host.inspectorSnapshot(for: "pane-view-1")?.detail == nil
+                && host.inspectorSnapshot(for: "pane-view-1")?.canRate == false
+        }
+
+        // Subsequent dispatches while revoked are rejected!
+        let intentsBefore = viewDriver.receivedIntents.count
+        _ = await host.dispatchView(sessionId: "sess-view-1", .select(rowId: "r-1"))
+        XCTAssertEqual(viewDriver.receivedIntents.count, intentsBefore)
+    }
+
+    // MARK: 3A-P1-17: Nested Split Divider Ratio & Handle View Retention Across Layouts
+
+    func testNestedSplitDividerRatioAndHandleRetention() async throws {
+        let ws = makeSplitWorkspace(ratio: 0.35, mediaPaneCount: 2)
+        let appDriver = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws))
+        let host = try UiHostController(appDriver: appDriver)
+        self.host = host
+
+        let treeVC = PaneTreeContainerViewController(host: host, layoutChrome: .zeroDividerNet)
+        _ = try mountInWindow(treeVC, size: CGSize(width: 1000, height: 600))
+
+        let nestedDividerBefore = try XCTUnwrap(treeVC.dividerHandleView(for: "split-media"))
+        // Compute ratio for nested vertical split whose union frame spans x=[350..1000], y=[0..600]:
+        let computed = try XCTUnwrap(treeVC.computeNestedSplitRatio(
+            splitId: "split-media",
+            axis: .vertical,
+            locationInCanvas: CGPoint(x: 500, y: 180)
+        ))
+        XCTAssertEqual(computed, 0.3, accuracy: 0.001, "Nested divider drag ratio must be computed strictly relative to split's union frame")
+
+        // Relayout must retain the exact divider handle UIView instance (never breaking an active drag gesture!).
+        _ = await host.dispatchWorkspace(.resizeSplit(tabId: "tab-main", splitId: "split-media", ratio: 0.3, commit: true))
+        treeVC.view.setNeedsLayout()
+        treeVC.view.layoutIfNeeded()
+        let nestedDividerAfter = try XCTUnwrap(treeVC.dividerHandleView(for: "split-media"))
+        XCTAssertTrue(nestedDividerBefore === nestedDividerAfter, "Divider handle UIView must be retained across layout passes")
+    }
+
+    // MARK: 3A-P1-15: Gallery Thumbnail Decode, Acknowledge & Render in GalleryTileCell
+
+    func testGalleryThumbnailDecodeAcknowledgeAndRender() async throws {
+        let mediaRef = MediaRef(
+            fileId: "file-thumb-1", expectedHash: "hash-thumb-1", expectedSize: 2048,
+            mediaType: "image/png", mediaKind: .image, width: 320, height: 240, durationMs: nil
+        )
+        let viewSnap = ViewSnapshot(
+            sessionId: "sess-gal", viewId: "gallery_view", title: "Gallery",
+            layout: .gallery,
+            rows: [ViewRow(rowId: "row-g1", workId: "work-g1", title: "Gallery Shot", mediaRef: mediaRef)]
+        )
+        let pane = Pane(paneId: "pane-gal", kind: .view(ViewPaneState(sessionId: "sess-gal", context: ViewPaneContext(viewId: "gallery_view", layout: .gallery))))
+        let ws = WorkspaceSnapshot(
+            workspaceId: "ws-gal", activeTabId: "tab-gal", activeFixedEntry: nil, focusedPaneId: "pane-gal",
+            activeAudioPaneId: nil, iconOnlyTabs: [], normalTabs: ["tab-gal"], unpinnedTabs: [], fixedBottom: [],
+            tabs: ["tab-gal": WorkspaceTab(tabId: "tab-gal", title: "Gallery", pinState: .normal, kind: .independent(viewId: "gallery_view"), root: .leaf(pane))],
+            closed: false
+        )
+
+        let viewDriver = ContractViewDriver(initial: viewSnap)
+        let appDriver = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws), views: ["sess-gal": viewDriver])
+        let host = try UiHostController(appDriver: appDriver)
+        self.host = host
+
+        // Inject deterministic 2x2 CGImage decoder simulating native ImageIO decode!
+        host.thumbnailDecoder = { _ in
+            let colorSpace = CGColorSpaceCreateDeviceRGB()
+            let ctx = CGContext(
+                data: nil, width: 2, height: 2, bitsPerComponent: 8, bytesPerRow: 8,
+                space: colorSpace, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            )!
+            ctx.setFillColor(UIColor.systemTeal.cgColor)
+            ctx.fill(CGRect(x: 0, y: 0, width: 2, height: 2))
+            return (ctx.makeImage()!, 16)
+        }
+
+        let treeVC = PaneTreeContainerViewController(host: host, layoutChrome: .zeroDividerNet)
+        _ = try mountInWindow(treeVC, size: CGSize(width: 900, height: 600))
+
+        let expectedKey = ThumbnailKey(fileHash: "hash-thumb-1", derivationKind: .imagePreview, pixelTier: .medium)
+        try await eventually {
+            appDriver.thumbnails.decodedKeys.contains(expectedKey) && host.decodedThumbnail(for: expectedKey) != nil
+        }
+
+        let vp = try XCTUnwrap(treeVC.viewPaneController(for: "pane-gal"))
+        vp.galleryGridCollectionView.layoutIfNeeded()
+        let firstCell = try XCTUnwrap(vp.galleryGridCollectionView.visibleCells.first as? GalleryTileCell)
+        try await eventually { firstCell.thumbnailImageView.image != nil }
     }
 
     private func eventually(_ predicate: @MainActor () -> Bool) async throws {

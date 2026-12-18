@@ -349,9 +349,12 @@ private final class ContractViewEditorDriver: UiViewEditorDriver, @unchecked Sen
                 )
 
             case "confirm_mount_changes":
-                if preview?.mountDiff != nil {
-                    mountConfirmed = true
-                    mountConfirmRequired = false
+                if let diff = preview?.mountDiff {
+                    let expectedProposed = obj["proposed_digest"] as? String
+                    if expectedProposed == nil || expectedProposed == diff.proposedDigest {
+                        mountConfirmed = true
+                        mountConfirmRequired = false
+                    }
                 }
 
             case "save":
@@ -431,6 +434,8 @@ private final class ContractViewEditorDriver: UiViewEditorDriver, @unchecked Sen
                 mountPlanChanged: mountChanged,
                 mountConfirmationRequired: mountConfirmRequired,
                 mountChangesConfirmed: mountConfirmed,
+                baseVersionDigest: snap.baseVersionDigest ?? "base-ver-1",
+                previewProposedMountDigest: preview?.mountDiff?.proposedDigest,
                 preview: preview,
                 lastRerandomizedScope: lastRerand
             )
@@ -465,6 +470,7 @@ private final class ContractManagementDriver: UiManagementDriver, @unchecked Sen
         var simulatedBatchByRunId: [String: ViewThisBatchState] = [:]
         var simulatedRecheckedBatch: ViewThisBatchState?
         var simulatedPaidSyncPreview: PaidSyncPreviewState?
+        var offPageJobs: [String: JobRowState] = [:]
         var closed: Bool = false
     }
 
@@ -479,6 +485,23 @@ private final class ContractManagementDriver: UiManagementDriver, @unchecked Sen
     var subscriptionIntentKinds: [String] { box.withLock { $0.subscriptionIntents.map(\.0) } }
     var routeIntentKinds: [String] { box.withLock { $0.routeIntents.map(\.0) } }
     var activityIntentKinds: [String] { box.withLock { $0.activityIntents.map(\.0) } }
+    var isClosed: Bool { box.withLock { $0.closed } }
+
+    func lastSubscriptionIntentPayload(kind: String) -> [String: Any]? {
+        box.withLock { $0.subscriptionIntents.last(where: { $0.0 == kind })?.1 }
+    }
+
+    func lastRouteIntentPayload(kind: String) -> [String: Any]? {
+        box.withLock { $0.routeIntents.last(where: { $0.0 == kind })?.1 }
+    }
+
+    func lastActivityIntentPayload(kind: String) -> [String: Any]? {
+        box.withLock { $0.activityIntents.last(where: { $0.0 == kind })?.1 }
+    }
+
+    func registerOffPageJob(_ job: JobRowState) {
+        box.withLock { $0.offPageJobs[job.runCommandId] = job }
+    }
 
     func updateSnapshot(_ transform: (ManagementSnapshot) -> ManagementSnapshot) {
         let env: UiSnapshotEnvelope? = box.withLock { s in
@@ -719,7 +742,20 @@ private final class ContractManagementDriver: UiManagementDriver, @unchecked Sen
                     // Frozen run routes remain STRICTLY UNTOUCHED!
                     routes = RouteOpsSnapshot(
                         nodeId: routes.nodeId, catalog: routes.catalog, providerOverrides: overrides,
-                        frozenRunRoutes: routes.frozenRunRoutes, refreshingSubscriptions: routes.refreshingSubscriptions,
+                        frozenRunRoutes: routes.frozenRunRoutes, frozenActiveRoutes: routes.frozenActiveRoutes,
+                        refreshingSubscriptions: routes.refreshingSubscriptions,
+                        loading: false, lastError: nil, closed: false
+                    )
+                }
+
+            case "clear_provider_override":
+                if let providerId = obj["provider_id"] as? String {
+                    var overrides = routes.providerOverrides
+                    overrides.removeValue(forKey: providerId)
+                    routes = RouteOpsSnapshot(
+                        nodeId: routes.nodeId, catalog: routes.catalog, providerOverrides: overrides,
+                        frozenRunRoutes: routes.frozenRunRoutes, frozenActiveRoutes: routes.frozenActiveRoutes,
+                        refreshingSubscriptions: routes.refreshingSubscriptions,
                         loading: false, lastError: nil, closed: false
                     )
                 }
@@ -747,6 +783,39 @@ private final class ContractManagementDriver: UiManagementDriver, @unchecked Sen
             var act = s.snapshot.activity
 
             switch kind {
+            case "focus_or_load_job":
+                if let runId = obj["run_command_id"] as? String {
+                    var jobs = act.jobs
+                    if let idx = jobs.firstIndex(where: { $0.runCommandId == runId }) {
+                        let j = jobs[idx]
+                        jobs[idx] = JobRowState(
+                            runCommandId: j.runCommandId, namespace: j.namespace, workspaceId: j.workspaceId,
+                            nodeId: j.nodeId, name: j.name, providerId: j.providerId, durableRevision: j.durableRevision,
+                            progress: j.progress, expanded: true, targets: j.targets,
+                            nextTargetCursor: j.nextTargetCursor, hasMoreTargets: j.hasMoreTargets,
+                            supportsPause: j.supportsPause, supportsResume: j.supportsResume,
+                            supportsCancel: j.supportsCancel, supportsRetry: j.supportsRetry, errorId: j.errorId
+                        )
+                    } else if let offPage = s.offPageJobs[runId] {
+                        let expandedJob = JobRowState(
+                            runCommandId: offPage.runCommandId, namespace: offPage.namespace, workspaceId: offPage.workspaceId,
+                            nodeId: offPage.nodeId, name: offPage.name, providerId: offPage.providerId,
+                            durableRevision: offPage.durableRevision, progress: offPage.progress, expanded: true,
+                            targets: offPage.targets, nextTargetCursor: offPage.nextTargetCursor,
+                            hasMoreTargets: offPage.hasMoreTargets, supportsPause: offPage.supportsPause,
+                            supportsResume: offPage.supportsResume, supportsCancel: offPage.supportsCancel,
+                            supportsRetry: offPage.supportsRetry, errorId: offPage.errorId
+                        )
+                        jobs.insert(expandedJob, at: 0)
+                    }
+                    act = ActivitySnapshot(
+                        nodeId: act.nodeId, workspaceId: act.workspaceId, jobs: jobs, nextCursor: act.nextCursor,
+                        hasMore: act.hasMore, badge: act.badge, activeObservationCounts: act.activeObservationCounts,
+                        focusedRunCommandId: runId, viewThisBatch: act.viewThisBatch,
+                        loading: false, lastError: nil, closed: false
+                    )
+                }
+
             case "set_job_expanded":
                 if let runId = obj["run_command_id"] as? String, let expanded = obj["expanded"] as? Bool {
                     let jobs = act.jobs.map { j in
@@ -1050,6 +1119,7 @@ private final class P3P4AppDriver: UiAppDriver, @unchecked Sendable {
     let workspace: P3P4WorkspaceDriver
     let connection: P3P4ConnectionDriver
     let listViewsCallCount = P3P4LockedBox(0)
+    let openedBatchViews = P3P4LockedBox<[(sessionId: String, runCommandId: String, workIds: [String])]>([])
 
     init(workspace: P3P4WorkspaceDriver, connection: P3P4ConnectionDriver = P3P4ConnectionDriver()) {
         self.workspace = workspace
@@ -1062,6 +1132,10 @@ private final class P3P4AppDriver: UiAppDriver, @unchecked Sendable {
     func openThumbnailsDriver() throws -> any UiThumbnailsDriver { P3P4NoopThumbDriver() }
     func openViewDriver(sessionId: String, viewId: String, specJson: String?) async throws -> any UiViewDriver {
         P3P4NoopViewDriver(viewId: viewId)
+    }
+    func openBatchViewDriver(sessionId: String, runCommandId: String, workIds: [String]) async throws -> any UiViewDriver {
+        openedBatchViews.withLock { $0.append((sessionId, runCommandId, workIds)) }
+        return P3P4NoopViewDriver(viewId: "batch:\(runCommandId)")
     }
     func openInspectorDriver() throws -> any UiInspectorDriver { P3P4NoopInspectorDriver() }
     func openMediaStageDriver(paneId: String) throws -> any UiMediaStageDriver { P3P4MediaStageDriver(paneId: paneId) }
@@ -1530,6 +1604,7 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
             supportsPaidSync: true,
             accounts: [
                 ProviderAccountOption(accountId: "acct-alpha-1", provider: "provider.alpha", label: "Alpha Main", enabled: true, credentialReady: true),
+                ProviderAccountOption(accountId: "acct-alpha-2", provider: "provider.alpha", label: "Alpha Alt", enabled: true, credentialReady: true),
                 // Cross-provider account injected intentionally to prove strict filtering!
                 ProviderAccountOption(accountId: "acct-beta-leak", provider: "provider.beta", label: "Beta Foreign Account", enabled: true, credentialReady: true),
             ],
@@ -1569,14 +1644,15 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
         self.host = host
         host.attachManagementDriver(mgmtDriver)
 
-        var fakeNowMs: UInt64 = 10_000
         let subsVC = SubscriptionsViewController(host: host)
-        subsVC.nowMsProvider = { fakeNowMs }
         _ = try mountInWindow(subsVC, size: CGSize(width: 1040, height: 760))
         subsVC.collectionView.layoutIfNeeded()
 
         // 1. Provider grouping union: all 3 groups present (with rows, empty, missing plugin)!
         XCTAssertEqual(subsVC.collectionView.numberOfSections, 3)
+
+        // Authoritative observation key uses canonical `"trove"` namespace (3B-P1-14)!
+        XCTAssertEqual(rowAccepted.observationKey?.namespace, "trove")
 
         let allTexts = collectAllTextStrings(in: subsVC.view).joined(separator: "\n")
         // First run MUST show "No runs yet" even while live progress is streaming (F04)!
@@ -1595,17 +1671,19 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
         let cancelRunningBtn = try XCTUnwrap(findView(withAccessibilityId: "trove.subscriptions.cancel-job.sub-2", in: subsVC.view))
         XCTAssertFalse(cancelRunningBtn.isHidden)
 
-        // 2. Inline schedule toggle dispatches `toggle_enabled` and NEVER cancels running job!
+        // 2. Inline schedule toggle dispatches `toggle_enabled` with canonical RFC 9562 UUIDv7 and NEVER cancels running job!
         let toggleSwitch = try XCTUnwrap(findView(withAccessibilityId: "trove.subscriptions.toggle.sub-2", in: subsVC.view) as? UISwitch)
         toggleSwitch.setOn(false, animated: false)
         toggleSwitch.sendActions(for: .valueChanged)
         try await eventually { mgmtDriver.subscriptionIntentKinds.contains("toggle_enabled") }
         XCTAssertFalse(mgmtDriver.activityIntentKinds.contains("cancel_job"))
+        let toggleCmdId = try XCTUnwrap(mgmtDriver.lastSubscriptionIntentPayload(kind: "toggle_enabled")?["command_id"] as? String)
+        assertCanonicalUUIDv7(toggleCmdId)
 
         // 3. Capability-driven Add Sheet strictly scopes accounts to `provider.alpha` (ZERO cross-provider leak!)
         let addSheet = try XCTUnwrap(subsVC.openAddSubscriptionSheet(for: "provider.alpha"))
         addSheet.loadViewIfNeeded()
-        XCTAssertEqual(addSheet.availableAccounts.map(\.accountId), ["acct-alpha-1"])
+        XCTAssertEqual(addSheet.availableAccounts.map(\.accountId), ["acct-alpha-1", "acct-alpha-2"])
         XCTAssertFalse(addSheet.availableAccounts.contains(where: { $0.accountId == "acct-beta-leak" }))
         XCTAssertEqual(addSheet.availableInitialWindows, [.currentMonth, .headOnly])
         XCTAssertEqual(addSheet.availableVideoQualities, [.best, .all])
@@ -1618,13 +1696,15 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
         let paidModal = try XCTUnwrap(subsVC.openPaidSyncModal(for: "provider.alpha"))
         paidModal.loadViewIfNeeded()
 
-        // 4a. Incomplete preview (`complete == false`) MUST strictly disable `pauseMissingSwitch`!
+        // 4a. Incomplete preview (`complete == false`) MUST strictly disable `pauseMissingSwitch` and pass `.inherit` route (3B-P0-2)!
         let incompletePreview = PaidSyncPreviewState(
             previewId: "prev-incomplete",
             provider: "provider.alpha",
             accountId: "acct-alpha-1",
             expiresAtMs: 60_000,
             complete: false,
+            isExpired: false,
+            canApplyPauseMissing: false,
             incompleteReason: "upstream page 3 timed out",
             items: [
                 PaidSyncPreviewItemState(targetKey: "creator-1", displayName: "Creator 1", status: .added),
@@ -1635,27 +1715,49 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
         mgmtDriver.setPaidSyncPreview(incompletePreview)
         await paidModal.requestPreview()
         try await eventually { paidModal.currentPreview?.previewId == "prev-incomplete" }
-        XCTAssertFalse(paidModal.pauseMissingSwitch.isEnabled, "pause_missing MUST be disabled when preview.complete == false")
+        let previewReqRoute = mgmtDriver.lastSubscriptionIntentPayload(kind: "request_paid_sync_preview")?["route"] as? [String: Any]
+        XCTAssertEqual(previewReqRoute?["kind"] as? String, "inherit", "Paid Sync preview without override must send `.inherit`, never implicit `.direct`")
+        XCTAssertFalse(paidModal.pauseMissingSwitch.isEnabled, "pause_missing MUST be disabled when preview.canApplyPauseMissing == false")
         XCTAssertFalse(paidModal.pauseMissingSwitch.isOn)
         XCTAssertFalse(paidModal.warningBannerView.isHidden)
         XCTAssertTrue(paidModal.warningBannerLabel.text?.contains("upstream page 3 timed out") == true)
         XCTAssertTrue(paidModal.confirmApplyButton.isEnabled)
 
-        // 4b. Expired preview MUST strictly disable Confirm Apply AND pauseMissingSwitch!
-        fakeNowMs = 70_000
-        paidModal.refreshExpiryState()
+        // 4b. Rust-computed expired preview (`isExpired: true`) MUST strictly disable Confirm Apply AND pauseMissingSwitch (3B-P0-5)!
+        mgmtDriver.updateSnapshot { snap in
+            let expiredPreview = PaidSyncPreviewState(
+                previewId: "prev-incomplete",
+                provider: "provider.alpha",
+                accountId: "acct-alpha-1",
+                expiresAtMs: 60_000,
+                complete: false,
+                isExpired: true,
+                canApplyPauseMissing: false,
+                incompleteReason: "upstream page 3 timed out",
+                items: incompletePreview.items,
+                addedCount: 1, existingCount: 0, conflictCount: 0, mayPauseCount: 1
+            )
+            let subs = SubscriptionOpsSnapshot(
+                nodeId: snap.subscriptions.nodeId, workspaceId: snap.subscriptions.workspaceId,
+                groups: snap.subscriptions.groups, paidSyncPreview: expiredPreview,
+                lastPaidSyncReceipt: snap.subscriptions.lastPaidSyncReceipt
+            )
+            return ManagementSnapshot(nodeId: snap.nodeId, workspaceId: snap.workspaceId, subscriptions: subs, routes: snap.routes, activity: snap.activity)
+        }
+        try await eventually { !paidModal.confirmApplyButton.isEnabled }
         XCTAssertFalse(paidModal.confirmApplyButton.isEnabled, "Expired paid-sync preview MUST disable Confirm Apply")
         XCTAssertFalse(paidModal.pauseMissingSwitch.isEnabled)
         XCTAssertTrue(paidModal.expiryCountdownLabel.text?.contains("Expired") == true)
 
-        // 4c. Complete & unexpired preview allows Confirm Apply and renders reconciliation receipt!
-        fakeNowMs = 10_000
+        // 4c. Complete & unexpired preview allows Confirm Apply, and switching account IMMEDIATELY invalidates preview & resets pauseMissingSwitch (3B-P0-1)!
         let completePreview = PaidSyncPreviewState(
             previewId: "prev-complete",
             provider: "provider.alpha",
             accountId: "acct-alpha-1",
             expiresAtMs: 90_000,
             complete: true,
+            isExpired: false,
+            canApplyPauseMissing: true,
             items: [
                 PaidSyncPreviewItemState(targetKey: "creator-1", displayName: "Creator 1", status: .added),
                 PaidSyncPreviewItemState(targetKey: "creator-2", displayName: "Creator 2", status: .existing),
@@ -1667,10 +1769,26 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
         try await eventually { paidModal.currentPreview?.previewId == "prev-complete" }
         XCTAssertTrue(paidModal.pauseMissingSwitch.isEnabled)
         XCTAssertTrue(paidModal.confirmApplyButton.isEnabled)
+        paidModal.pauseMissingSwitch.isOn = true
+
+        // Switching selected account to acct-alpha-2 MUST immediately invalidate preview, reset switch, and block Confirm Apply!
+        paidModal.selectAccount(at: 1)
+        XCTAssertNil(paidModal.currentPreview)
+        XCTAssertFalse(paidModal.pauseMissingSwitch.isOn)
+        XCTAssertFalse(paidModal.confirmApplyButton.isEnabled)
+        try await eventually { mgmtDriver.subscriptionIntentKinds.contains("cancel_paid_sync_preview") }
+
+        // Switch back to acct-alpha-1, re-fetch preview, and confirm apply with canonical UUIDv7!
+        paidModal.selectAccount(at: 0)
+        mgmtDriver.setPaidSyncPreview(completePreview)
+        await paidModal.requestPreview()
+        try await eventually { paidModal.currentPreview?.previewId == "prev-complete" }
 
         await paidModal.confirmApply()
         try await eventually { paidModal.currentReceipt != nil }
         XCTAssertTrue(mgmtDriver.subscriptionIntentKinds.contains("confirm_apply_paid_sync"))
+        let applyCmdId = try XCTUnwrap(mgmtDriver.lastSubscriptionIntentPayload(kind: "confirm_apply_paid_sync")?["command_id"] as? String)
+        assertCanonicalUUIDv7(applyCmdId)
         XCTAssertFalse(paidModal.receiptBoxView.isHidden)
         XCTAssertTrue(paidModal.receiptLabel.text?.contains("created 1") == true)
     }
@@ -1708,15 +1826,30 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
         let routesVC = RoutesViewController(host: host)
         _ = try mountInWindow(routesVC, size: CGSize(width: 980, height: 740))
 
-        // Enter a write-only URL containing a secret token and submit!
+        // 3B-P0-2: Feed fetch route choices NEVER include `.local`, and direct is omitted while `directEnabled == false`!
+        XCTAssertFalse(routesVC.feedFetchRouteChoices.contains(where: { $0.value == .local }))
+        XCTAssertFalse(routesVC.feedFetchRouteChoices.contains(where: { $0.value == .direct }))
+        XCTAssertEqual(routesVC.feedFetchRouteChoices.map(\.value), [.node(nodeId: "edge-jp-1")])
+
+        // Attempting to subscribe without explicit route selection clears URL immediately and refuses implicit Direct!
         let secretToken = "TOP_SECRET_ROUTE_TOKEN_987654321"
         routesVC.feedIdField.text = "feed-1"
         routesVC.feedUrlField.text = "https://routes.example.invalid/sub?token=\(secretToken)"
         await routesVC.submitSubscribeRouteFeed()
+        XCTAssertEqual(routesVC.feedUrlField.text, "")
+        XCTAssertFalse(mgmtDriver.routeIntentKinds.contains("subscribe_route_feed"))
 
-        // 1. Input field MUST be cleared immediately!
+        // Explicitly select enabled node `edge-jp-1` and submit!
+        routesVC.selectFeedFetchRoute(.node(nodeId: "edge-jp-1"))
+        routesVC.feedUrlField.text = "https://routes.example.invalid/sub?token=\(secretToken)"
+        await routesVC.submitSubscribeRouteFeed()
+
+        // 1. Input field MUST be cleared immediately & explicit node route used!
         XCTAssertEqual(routesVC.feedUrlField.text, "")
         XCTAssertTrue(mgmtDriver.routeIntentKinds.contains("subscribe_route_feed"))
+        let subFetchRoute = mgmtDriver.lastRouteIntentPayload(kind: "subscribe_route_feed")?["fetch_route"] as? [String: Any]
+        XCTAssertEqual(subFetchRoute?["kind"] as? String, "node")
+        XCTAssertEqual(subFetchRoute?["node_id"] as? String, "edge-jp-1")
 
         // 2. Rendered view hierarchy MUST show masked label and ZERO occurrences of the secret token!
         routesVC.view.layoutIfNeeded()
@@ -1726,8 +1859,11 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
         XCTAssertFalse(joined.contains(secretToken), "Secret route subscription URL MUST NEVER be rendered anywhere in UI")
         XCTAssertFalse(joined.contains("routes.example.invalid"))
 
-        // 3. Refresh shows pending notice while preserving active nodes!
-        _ = await host.dispatchRoute(.refreshRouteFeed(subscriptionId: "feed-1", fetchRoute: .direct))
+        // 3. Refresh preserves the user's selected fetch route (NEVER hardcoding Direct!) and shows pending notice!
+        await routesVC.refreshRouteFeed(subscriptionId: "feed-1")
+        let refreshFetchRoute = mgmtDriver.lastRouteIntentPayload(kind: "refresh_route_feed")?["fetch_route"] as? [String: Any]
+        XCTAssertEqual(refreshFetchRoute?["kind"] as? String, "node")
+        XCTAssertEqual(refreshFetchRoute?["node_id"] as? String, "edge-jp-1")
         try await eventually {
             collectAllTextStrings(in: routesVC.view).joined(separator: "\n").contains("Refresh pending")
         }
@@ -1736,10 +1872,14 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
         // 4. Changing provider override updates effective precedence while leaving frozen active run route UNTOUCHED!
         await routesVC.setProviderOverride(providerId: "provider.alpha", route: .pool(poolId: "pool-fast"))
         try await eventually { routesVC.currentSnapshot?.providerOverrides["provider.alpha"] == .pool(poolId: "pool-fast") }
-        XCTAssertEqual(routesVC.currentSnapshot?.frozenRunRoutes["run-inflight-9"], .node(nodeId: "edge-jp-1"))
+        XCTAssertEqual(routesVC.currentSnapshot?.frozenActiveRoutes["run-inflight-9"], .node(nodeId: "edge-jp-1"))
         let updatedTexts = collectAllTextStrings(in: routesVC.view).joined(separator: "\n")
         XCTAssertTrue(updatedTexts.contains("Provider Override → Pool: pool-fast"))
         XCTAssertTrue(updatedTexts.contains("Run run-inflight-9: frozen active route = Node: edge-jp-1"))
+
+        // Clearing override dispatches `clear_provider_override` (3B-P1-13)!
+        await routesVC.setProviderOverride(providerId: "provider.alpha", route: .inherit)
+        XCTAssertTrue(mgmtDriver.routeIntentKinds.contains("clear_provider_override"))
     }
 
     // MARK: - P4 Jobs, Targets, Observation Ref-Counting & View This Batch Contracts (D01-D06, F04)
@@ -1911,8 +2051,12 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
         XCTAssertTrue(batchVC.openImportedWorksButton.isEnabled)
         batchVC.triggerOpenImportedWorks()
         XCTAssertEqual(root.lastOpenedBatchWorkIds, ["work-A", "work-B"])
+        // 3B-P1-18: Verify "Open Imported Works" calls Rust `openBatchView` with exact authorized workIds!
+        try await eventually {
+            appDriver.openedBatchViews.withLock { $0.contains(where: { $0.runCommandId == "run-ready" && $0.workIds == ["work-A", "work-B"] }) }
+        }
 
-        // Case 3 (D06): SyncLag shows explicit Recheck Visibility button -> transitions to Ready on recheck!
+        // Case 3 (D06): SyncLag keeps Open Imported Works disabled even when partial IDs exist, shows Recheck Visibility -> transitions to Ready!
         mgmtDriver.setBatchState(ViewThisBatchState(
             runCommandId: "run-lag",
             coverage: .complete,
@@ -1921,10 +2065,10 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
             addedProjectedFiles: 2,
             totalTargets: 2,
             importedFileTotal: 2,
-            importedWorkTotal: 0,
+            importedWorkTotal: 1,
             hasAuthoritativeSummary: true,
             importedFileIds: ["f10", "f11"],
-            importedWorkIds: [],
+            importedWorkIds: ["work-partial"],
             syncLagFileIds: ["f10", "f11"]
         ), for: "run-lag")
         mgmtDriver.setRecheckedBatch(ViewThisBatchState(
@@ -1942,6 +2086,7 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
         ))
         _ = await host.dispatchActivity(.openViewThisBatch(runCommandId: "run-lag"))
         try await eventually { !batchVC.recheckVisibilityButton.isHidden }
+        XCTAssertFalse(batchVC.openImportedWorksButton.isEnabled, "SyncLag must NOT enable Open Imported Works before status == .ready")
         await batchVC.triggerRecheckVisibility()
         try await eventually { batchVC.currentBatch?.status == .ready && batchVC.importedWorksCountLabel.text == "1" }
         XCTAssertTrue(mgmtDriver.activityIntentKinds.contains("recheck_batch_local_visibility"))
@@ -2024,5 +2169,140 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
         XCTAssertTrue(report.errors.isEmpty)
         XCTAssertNil(stage1.videoBackend)
         XCTAssertNil(stage2.videoBackend)
+    }
+
+    // MARK: 3B-P1-15 & 3B-P1-16: Jobs Succeeded -> "completed" Filter & FocusOrLoadJob Off-Page Loading
+
+    func testJobsSucceededFilterMapsToCompletedAndFocusOrLoadOffPageJob() async throws {
+        let mgmtDriver = ContractManagementDriver(initial: ManagementSnapshot(
+            activity: ActivitySnapshot(jobs: [JobRowState(runCommandId: "run-page-1", name: "Page 1 Job")])
+        ))
+        mgmtDriver.registerOffPageJob(JobRowState(
+            runCommandId: "run-offpage-99",
+            name: "Off-Page Run Now Job",
+            providerId: "provider.alpha",
+            progress: JobProgressView(state: .running, phase: "download", displayPercent: 50),
+            expanded: false
+        ))
+        let appDriver = P3P4AppDriver(workspace: P3P4WorkspaceDriver(initial: makeDefaultWorkspace()))
+        let host = try UiHostController(appDriver: appDriver)
+        self.host = host
+        host.attachManagementDriver(mgmtDriver)
+
+        let jobsVC = JobsViewController(host: host)
+        _ = try mountInWindow(jobsVC, size: CGSize(width: 980, height: 700))
+
+        // Selecting "Succeeded" segment (index 4) MUST dispatch `status_filter == "completed"` (3B-P1-16)!
+        jobsVC.statusFilterControl.selectedSegmentIndex = 4
+        jobsVC.statusFilterControl.sendActions(for: .valueChanged)
+        try await eventually {
+            mgmtDriver.lastActivityIntentPayload(kind: "load_jobs")?["status_filter"] as? String == "completed"
+        }
+
+        // Jumping to an off-page job dispatches `focus_or_load_job`, loads & expands it, and clears pendingFocusRunCommandId!
+        jobsVC.focusJob(runCommandId: "run-offpage-99")
+        try await eventually {
+            mgmtDriver.activityIntentKinds.contains("focus_or_load_job")
+                && jobsVC.currentSnapshot?.jobs.contains(where: { $0.runCommandId == "run-offpage-99" && $0.expanded }) == true
+                && jobsVC.pendingFocusRunCommandId == nil
+        }
+    }
+
+    // MARK: 3B-P1-19: Interactive Swipe-Down Dismissal Closes Editor Driver With Zero Retain Cycle
+
+    func testViewEditorInteractiveSwipeDismissClosesDriverWithoutRetainCycle() async throws {
+        let editorSnap = ViewEditorSnapshot(
+            originalItemId: "view-swipe-1",
+            draft: ViewSpec(name: "Swipe Test", source: .works, presentation: ViewPresentation(layout: .list)),
+            permissions: EditorPermissions(canWriteViews: true, canPublishMounts: false)
+        )
+        let editorDriver = ContractViewEditorDriver(initial: editorSnap)
+        let appDriver = P3P4AppDriver(workspace: P3P4WorkspaceDriver(initial: makeDefaultWorkspace()))
+        let host = try UiHostController(appDriver: appDriver)
+        self.host = host
+        host.viewEditorDriverFactory = { _, _ in editorDriver }
+
+        let root = WorkspaceRootViewController(host: host)
+        _ = try mountInWindow(root, size: CGSize(width: 1000, height: 700))
+
+        weak var weakEditor: ViewEditorViewController?
+        do {
+            let opened = await root.openViewEditor(existingViewId: "view-swipe-1")
+            let editor = try XCTUnwrap(opened)
+            weakEditor = editor
+            editor.loadViewIfNeeded()
+            let nav = try XCTUnwrap(editor.navigationController)
+            XCTAssertTrue(nav.presentationController?.delegate === editor)
+
+            // Simulate interactive swipe-down dismissal!
+            if let pc = nav.presentationController {
+                editor.presentationControllerDidDismiss(pc)
+            }
+            if root.presentedViewController != nil {
+                root.dismiss(animated: false)
+            }
+        }
+
+        try await eventually { editorDriver.isClosed }
+        // Verify zero retain cycle keeping ViewEditorViewController alive!
+        try await eventually { weakEditor == nil }
+    }
+
+    // MARK: 3B-P0-4: Management Auth Revocation & Driver Replacement Clear Cached State & Drop Late Updates
+
+    func testManagementAuthRevocationAndSessionReplacementClearStateAndDropLateUpdates() async throws {
+        let driverA = ContractManagementDriver(initial: ManagementSnapshot(
+            nodeId: "node-a",
+            workspaceId: "ws-a",
+            subscriptions: SubscriptionOpsSnapshot(
+                nodeId: "node-a", workspaceId: "ws-a",
+                groups: [ProviderGroupState(providerId: "p.a", label: "Provider A", totalSubscriptionCount: 1)]
+            )
+        ))
+        let driverB = ContractManagementDriver(initial: ManagementSnapshot(
+            nodeId: "node-b",
+            workspaceId: "ws-b",
+            subscriptions: SubscriptionOpsSnapshot(
+                nodeId: "node-b", workspaceId: "ws-b",
+                groups: [ProviderGroupState(providerId: "p.b", label: "Provider B", totalSubscriptionCount: 1)]
+            )
+        ))
+        let connDriver = P3P4ConnectionDriver(initial: ConnectionSnapshot(phase: .connected))
+        let appDriver = P3P4AppDriver(workspace: P3P4WorkspaceDriver(initial: makeDefaultWorkspace()), connection: connDriver)
+        let host = try UiHostController(appDriver: appDriver)
+        self.host = host
+
+        var clearedCount = 0
+        _ = host.observeManagementCleared { clearedCount += 1 }
+
+        host.attachManagementDriver(driverA)
+        XCTAssertEqual(host.managementSnapshot?.nodeId, "node-a")
+
+        // Replace driver A with driver B -> previous driver closed, cleared notification fired, late A updates dropped!
+        await host.replaceManagementDriver(driverB)
+        XCTAssertTrue(driverA.isClosed)
+        XCTAssertGreaterThanOrEqual(clearedCount, 1)
+        XCTAssertEqual(host.managementSnapshot?.nodeId, "node-b")
+
+        // Late snapshot pushed by stale driver A MUST be ignored!
+        driverA.updateSnapshot { snap in
+            ManagementSnapshot(nodeId: "stale-node-a", workspaceId: snap.workspaceId, subscriptions: snap.subscriptions, routes: snap.routes, activity: snap.activity)
+        }
+        try await Task.sleep(for: .milliseconds(30))
+        XCTAssertEqual(host.managementSnapshot?.nodeId, "node-b")
+
+        // Auth revocation clears cached management snapshot and closes active driver B!
+        connDriver.push(ConnectionSnapshot(phase: .unauthorized))
+        try await eventually { host.isAuthorizationRevoked && host.managementSnapshot == nil && driverB.isClosed }
+    }
+
+    private func assertCanonicalUUIDv7(_ value: String, file: StaticString = #filePath, line: UInt = #line) {
+        let pattern = #"^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$"#
+        XCTAssertNotNil(
+            value.range(of: pattern, options: .regularExpression),
+            "Expected canonical lowercase RFC 9562 UUIDv7, got: \(value)",
+            file: file,
+            line: line
+        )
     }
 }
