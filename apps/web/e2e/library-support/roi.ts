@@ -4,7 +4,7 @@ import { readFileSync } from "node:fs";
 import { promisify } from "node:util";
 import { expect } from "playwright/test";
 import type { Page } from "playwright/test";
-import type { TroveMediaSession } from "@trove/media-ui/bindings";
+import type { TroveMediaSession } from "../../src/bindings.ts";
 import type {} from "../../src/library/evidence.ts";
 import { libraryOpened } from "./browser.ts";
 

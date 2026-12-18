@@ -1,5 +1,5 @@
 import { expect, test } from "playwright/test";
-import type { LibraryEntry } from "@trove/media-ui/bindings";
+import type { LibraryEntry } from "../src/bindings.ts";
 import { visibleThumbnailEntries } from "../src/library/entry.ts";
 
 type Candidate = Pick<LibraryEntry, "kind" | "file" | "displayName">;

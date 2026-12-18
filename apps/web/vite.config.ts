@@ -32,7 +32,8 @@ export default defineConfig(({ mode }) => {
         });
       } },
     } : {} },
-    optimizeDeps: { exclude: ["@trove/media-ui"] },
+    optimizeDeps: { exclude: ["@trove/media-ui", "@trove/components", "@trove/panels"] },
+    worker: { format: "es" },
     build: { target: "es2022", assetsInlineLimit: 0, outDir: "dist", emptyOutDir: true },
   };
 });

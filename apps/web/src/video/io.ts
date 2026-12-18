@@ -1,6 +1,6 @@
-import { releaseReference } from "@trove/media-ui/bindings";
+import { releaseReference } from "../bindings.ts";
 import { mediaError } from "../errors.ts";
-import type { Api, TroveMediaBuffer, TroveMediaLease, TroveMediaSession } from "@trove/media-ui/bindings";
+import type { Api, TroveMediaBuffer, TroveMediaLease, TroveMediaSession } from "../bindings.ts";
 import type { VideoIO, VideoLease } from "@weft-media/video";
 
 export class VideoAllocation implements VideoLease {

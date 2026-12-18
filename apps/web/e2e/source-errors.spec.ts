@@ -1,4 +1,4 @@
-import type { MediaCloseResult } from "@trove/media-ui/bindings";
+import type { MediaCloseResult } from "../src/bindings.ts";
 import { expect, test } from "playwright/test";
 import { bootWasm as boot } from "./library-support/browser.ts";
 

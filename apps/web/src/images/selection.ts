@@ -1,4 +1,4 @@
-import type { Api } from "@trove/media-ui/bindings";
+import type { Api } from "../bindings.ts";
 
 /** Thumbnail candidates use the same Rust hints as the full reader. */
 export function isImageFileName(api: Api, name: string, mediaType: string | null = null): boolean {

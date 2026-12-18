@@ -1,5 +1,5 @@
 import type { Page } from "playwright/test";
-import type { BackendReport, TroveMediaLease } from "@trove/media-ui/bindings";
+import type { BackendReport, TroveMediaLease } from "../src/bindings.ts";
 
 interface RenewalBodyError {
   operation: "read" | "cancel";

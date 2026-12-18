@@ -1,5 +1,5 @@
-import { releaseReference } from "@trove/media-ui/bindings";
-import type { LibraryEntry, TroveLibrary, TroveLibraryMedia } from "@trove/media-ui/bindings";
+import { releaseReference } from "../bindings.ts";
+import type { LibraryEntry, TroveLibrary, TroveLibraryMedia } from "../bindings.ts";
 
 export interface LibrarySelection {
   library: TroveLibrary;

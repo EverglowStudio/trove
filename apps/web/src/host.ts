@@ -1,9 +1,9 @@
 import { mediaError } from "./errors.ts";
-import { ready, UniffiError, releaseReference } from "@trove/media-ui/bindings";
+import { initWebBindings, isUniffiCancelled, releaseReference } from "./bindings.ts";
 import type {
   Api, ComicCursor, ComicDirection, ComicMode, ComicTurn, ImageState, ImageViewport, MediaCloseResult,
   MediaCommand, MediaState, TroveLibrary, TroveLibraryMedia, TroveMediaSession,
-} from "@trove/media-ui/bindings";
+} from "./bindings.ts";
 import { LibrarySelections, type LibrarySelection } from "./library/selection.ts";
 import { createSource } from "./source.ts";
 import type { SourcePresentation, SourceInput } from "./source.ts";
@@ -66,10 +66,26 @@ export class WebMediaHost {
   private lastSource: SourcePresentation | null = null;
   private lastClose: SourceCloseResult | null = null;
   private stopped = false;
-  private boot = ready.then(value => {
-    this.api = value;
-    this.publish({ runtime: "ready" });
-  }, () => this.publish({ runtime: "unavailable", issue: "The media runtime could not start. Reload this page after the application has been prepared." }));
+  private bootPromise: Promise<void> | null = null;
+
+  constructor(options: { autoStart?: boolean } = {}) {
+    if (options.autoStart !== false) {
+      void this.start();
+    }
+  }
+
+  start(): Promise<void> {
+    if (this.bootPromise) return this.bootPromise;
+    this.bootPromise = initWebBindings().then(runtime => {
+      if (this.stopped) return;
+      this.api = runtime.api;
+      this.publish({ runtime: "ready" });
+    }, () => {
+      if (this.stopped) return;
+      this.publish({ runtime: "unavailable", issue: "The media runtime could not start. Reload this page after the application has been prepared." });
+    });
+    return this.bootPromise;
+  }
 
   subscribe = (listener: () => void): (() => void) => {
     this.listeners.add(listener);
@@ -95,7 +111,7 @@ export class WebMediaHost {
   open(input: SourceInput, id: string, mount: HTMLElement): Promise<void> {
     this.selections.clear();
     return this.enqueue(async () => {
-      await this.boot;
+      await this.start();
       if (!this.api || this.stopped) return;
       try { await this.closeActive(); }
       catch (error) { this.publish({ issue: `The previous media closed with an error. ${this.describe(error)}` }); }
@@ -111,7 +127,7 @@ export class WebMediaHost {
   /** The queued open owns a supplied remux output even if the selection is already stale. */
   openLibrary(selection: LibrarySelection, output: TroveLibraryMedia | null = null): Promise<void> {
     return this.enqueue(() => this.selections.open(selection, output, async () => {
-      await this.boot;
+      await this.start();
       if (!this.api || this.stopped || !this.selections.isCurrent(selection)) return false;
       try { await this.closeActive(); }
       catch (error) { this.publish({ issue: `The previous media closed with an error. ${this.describe(error)}` }); }
@@ -220,8 +236,7 @@ export class WebMediaHost {
   private async streamFailed(attachment: Attachment, error: unknown, backend: boolean): Promise<void> {
     // Cancelling an in-flight next() rejects with the runtime's typed signal.
     // Suppress it only after this attachment explicitly cancels its streams.
-    if (attachment.cancellingStreams && this.api && error instanceof UniffiError
-      && error.errorName === "UniffiCancelled") return;
+    if (attachment.cancellingStreams && this.api && isUniffiCancelled(error)) return;
     if (backend) attachment.backendStreamError = error;
     else attachment.streamErrors.add(error);
     if (this.active !== attachment) return;

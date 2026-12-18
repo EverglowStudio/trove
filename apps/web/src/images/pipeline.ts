@@ -1,9 +1,9 @@
-import { releaseReference } from "@trove/media-ui/bindings";
+import { releaseReference } from "../bindings.ts";
 import { mediaError } from "../errors.ts";
 import type {
   Api, ImageHeader, ImageViewport, MediaError, TroveImageSession, TroveImageWork,
   TroveMediaBuffer, TroveMediaLease, TroveMediaSession,
-} from "@trove/media-ui/bindings";
+} from "../bindings.ts";
 import { imageDecoder, type BrowserImageDecoder, type BrowserImageDecoderConstructor } from "./codecs.ts";
 
 const nowUs = () => BigInt(Math.floor(performance.now() * 1000));

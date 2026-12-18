@@ -1,8 +1,8 @@
-import { releaseReference } from "@trove/media-ui/bindings";
+import { releaseReference } from "../bindings.ts";
 import { mediaError } from "../errors.ts";
 import { EncodedPacketSink, MseVideo, VideoInput } from "@weft-media/video";
 import type { VideoIO, VideoMetadata } from "@weft-media/video";
-import type { Api, BackendCapabilities, BackendEvent, BackendRequest, MediaError, TroveMediaLease, TroveMediaSession } from "@trove/media-ui/bindings";
+import type { Api, BackendCapabilities, BackendEvent, BackendRequest, MediaError, TroveMediaLease, TroveMediaSession } from "../bindings.ts";
 import type { SourcePresentation } from "../source.ts";
 import { CloseErrors } from "../close-result.ts";
 import type { SurfaceDisposal } from "../close-result.ts";

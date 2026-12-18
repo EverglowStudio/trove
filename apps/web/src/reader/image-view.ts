@@ -1,5 +1,5 @@
-import { UniffiError } from "@trove/media-ui/bindings";
-import type { Api, ImageState, ImageViewport, TroveMediaSession } from "@trove/media-ui/bindings";
+import { isUniffiCancelled } from "../bindings.ts";
+import type { Api, ImageState, ImageViewport, TroveMediaSession } from "../bindings.ts";
 import { BrowserImagePipeline } from "../images/pipeline.ts";
 import { imageEvidence } from "../images/evidence.ts";
 
@@ -48,7 +48,7 @@ export class BrowserImageView {
       }
     }
     catch (error) {
-      if (this.cancelling && error instanceof UniffiError && error.errorName === "UniffiCancelled") return;
+      if (this.cancelling && isUniffiCancelled(error)) return;
       this.failure ??= error;
       this.issue(error);
     }

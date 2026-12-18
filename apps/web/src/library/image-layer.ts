@@ -1,7 +1,7 @@
-import { UniffiError, releaseReference } from "@trove/media-ui/bindings";
+import { isUniffiCancelled, releaseReference } from "../bindings.ts";
 import type {
   Api, LibraryImageOutputInfo, LibraryImagePlacement, LibraryImageView, TroveLibraryImageOutput, TroveMediaSession,
-} from "@trove/media-ui/bindings";
+} from "../bindings.ts";
 import { BrowserImagePipeline } from "../images/pipeline.ts";
 
 interface LayerHost {
@@ -78,7 +78,7 @@ export class LibraryImageLayer {
     } catch (error) { this.streamError(error); }
   }
   private streamError(error: unknown): void {
-    if (this.cancelling && error instanceof UniffiError && error.errorName === "UniffiCancelled") return;
+    if (this.cancelling && isUniffiCancelled(error)) return;
     this.failure ??= error;
     this.host.failed(error);
   }

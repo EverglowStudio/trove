@@ -1,5 +1,5 @@
-import { releaseReference } from "@trove/media-ui/bindings";
-import type { LibraryEntry, LibraryRemuxDraft, LibraryVideoStream, MediaState, TroveLibrary, TroveLibraryMedia, TroveLibraryVideoProbe, TroveMediaSession } from "@trove/media-ui/bindings";
+import { releaseReference } from "../bindings.ts";
+import type { LibraryEntry, LibraryRemuxDraft, LibraryVideoStream, MediaState, TroveLibrary, TroveLibraryMedia, TroveLibraryVideoProbe, TroveMediaSession } from "../bindings.ts";
 
 /** Owns the source-only handles and UI draft. Rust owns the command and publication. */
 export class WebLibraryVideo {

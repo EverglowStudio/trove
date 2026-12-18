@@ -1,9 +1,9 @@
-import { UniffiError, releaseReference } from "@trove/media-ui/bindings";
+import { isUniffiCancelled, releaseReference } from "../bindings.ts";
 import { CloseErrors } from "../close-result.ts";
 import type {
   Api, ComicCursor, ComicDirection, ComicFormat, ComicMode, ComicReaderState,
   ComicTurn, MediaError, TroveComicPage, TroveComicSession, TroveMediaSession,
-} from "@trove/media-ui/bindings";
+} from "../bindings.ts";
 import { BrowserImageView } from "./image-view.ts";
 
 import type { ComicViewState } from "@trove/media-ui";
@@ -66,7 +66,7 @@ export class BrowserComicReader {
   private async consume(): Promise<void> {
     try { for await (const state of this.stream!) this.accept(state); }
     catch (error) {
-      if (this.cancelling && error instanceof UniffiError && error.errorName === "UniffiCancelled") return;
+      if (this.cancelling && isUniffiCancelled(error)) return;
       this.failure ??= error;
       if (!this.closed) this.issue(error);
     }

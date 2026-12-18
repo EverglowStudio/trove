@@ -1,0 +1,26 @@
+{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "jsx": "react-jsx",
+    "allowImportingTsExtensions": true,
+    "strict": true,
+    "exactOptionalPropertyTypes": true,
+    "noUncheckedIndexedAccess": true,
+    "noEmit": true,
+    "verbatimModuleSyntax": true,
+    "skipLibCheck": true,
+    "types": ["node"]
+  },
+  "include": [
+    "src/capabilities.ts",
+    "src/worker/protocol.ts",
+    "src/worker/runtime.ts",
+    "src/worker/wasm-backend.ts",
+    "src/worker/client.ts",
+    "src/workspace/**/*.ts",
+    "src/workspace/**/*.tsx"
+  ]
+}

@@ -7,13 +7,56 @@ surfaces and platform I/O. `TroveMediaSession` owns playback intent, observed
 state, request sequence, generation, cancellation, admission and close. There is
 no TypeScript business RPC, mock media runtime or handwritten binding declaration.
 
-The host awaits `initialize()` from the generated browser `platform.js` before
-using the `trove_ffi` namespace in `target/bindings/wasm/src/ffi/browser/index.js`.
+The host awaits `initialize()` from the generated browser `platform.js` through the
+Web-owned binding adapter (`src/bindings.ts`) before using the `trove_ffi` namespace
+in `target/bindings/wasm/src/ffi/browser/index.js`. `@trove/media-ui/bindings` no
+longer performs eager top-level WASM initialization; `src/bindings.ts` registers static
+Vite-discoverable imports via `setMediaBindings(...)` and exposes host-controlled
+`initWebBindings()`, `getWebBindings()`, and `closeWebBindings()`. `src/style.css`
+owns `@source "./";` and imports `@trove/components/style.css`, `@trove/panels/style.css`,
+and `@trove/media-ui/style.css`.
 The binding build checks the live WASM plan before compilation and compares the
 published host manifest, lockfile, target dependency graph and artifact hashes
 against the receipt. Missing or stale artifacts fail the build. The generator
 comes from the Weft checkout selected by Cargo, through the shared
 `tools/apple_sources.py`; no sibling worktree or separately cloned fork is used.
+
+## Dedicated Web Worker, OPFS vs HTTPS Capabilities, and Shared Panels
+
+`apps/web` exposes a top-level surface switcher preserving the default Media Stage
+(`/`, `#/media`) used by Playwright media/library contracts alongside the unified
+**Library & Rating Workspace** (`#/workspace`, `src/workspace/WebWorkspaceView.tsx`)
+built from `@trove/components` and `@trove/panels` (`RatingWorkspacePanel`,
+`ViewBrowserPanel`, `InspectorPanel`, `ActionBarPanel`, `ViewEditorPanel`,
+`JobsActivityPanel`).
+
+- **Dedicated Web Worker (`src/worker/trove.worker.ts`, `src/worker/runtime.ts`, `src/worker/client.ts`)**:
+  WASM initialization, OPFS SQLite library access, HTTPS peer connections, and
+  `trove-ui` sessions (`TroveUiApp`, `TroveUiConnection`, `TroveUiView`,
+  `TroveUiInspector`, `TroveUiActionCenter`, `TroveUiViewEditor`) execute inside a
+  Dedicated Web Worker rather than blocking the main UI thread. Immutable snapshots
+  stream back to React via `StoreAdapter<T>` compatible with `useSnapshotStore`,
+  enforcing monotonic per-domain revisions and deterministic clean shutdown (`close()`)
+  without resurrection.
+- **Explicit capability gating (`src/capabilities.ts`)**:
+  - **OPFS Local Mode**: `local_library: true`, `search_ready: true`, local ratings
+    and view edits enabled (`LocalSaved` or `PendingSync` when paired), while desktop
+    daemon management and directory mount publication remain disabled with explicit
+    human-readable reasons.
+  - **HTTPS Remote Paired Mode**: `remote_media: true`, `remote_management` strictly
+    gated by explicit management authorization, mount publication disabled, and
+    read-only remote connections explicitly disable write actions with human-readable
+    reasons while keeping browsing available.
+  - **Disconnected / Unauthorized**: immediately disables writes, playback, search,
+    and job controls with typed `Offline` / `Unauthorized` status badges and clears
+    revoked view, inspector, editor, and activity snapshots.
+
+Run the offline Web unit suite and UI TypeScript check with:
+
+```sh
+bun run --cwd apps/web typecheck:ui
+bun run --cwd apps/web test
+```
 
 ## Explicit Library MP4 creation
 

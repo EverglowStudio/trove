@@ -1,5 +1,5 @@
-import { UniffiError, releaseReference } from "@trove/media-ui/bindings";
-import type { Api, ImageViewport, TroveLibraryThumbnail, TroveMediaSession } from "@trove/media-ui/bindings";
+import { isUniffiCancelled, releaseReference } from "../bindings.ts";
+import type { Api, ImageViewport, TroveLibraryThumbnail, TroveMediaSession } from "../bindings.ts";
 import { BrowserImagePipeline } from "../images/pipeline.ts";
 
 interface ThumbnailHost {
@@ -69,7 +69,7 @@ export class LibraryThumbnailLayer {
     } catch (error) { this.streamError(error); }
   }
   private streamError(error: unknown): void {
-    if (this.cancelling && error instanceof UniffiError && error.errorName === "UniffiCancelled") return;
+    if (this.cancelling && isUniffiCancelled(error)) return;
     this.failed(error);
   }
   private failed(error: unknown): void {

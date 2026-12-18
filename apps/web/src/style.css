@@ -1,0 +1,76 @@
+@import "tailwindcss";
+@source "./";
+@import "@trove/components/style.css";
+@import "@trove/panels/style.css";
+@import "@trove/media-ui/style.css";
+
+/* Web application shell & surface switcher */
+.web-surface-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--trove-border, #dce1d6);
+  background: var(--trove-surface, #fafbf6);
+  color: var(--trove-text, #25302b);
+  font-size: var(--trove-font-size-sm, 12px);
+}
+
+.web-surface-nav {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.web-workspace-shell {
+  display: flex;
+  flex-direction: column;
+  gap: var(--trove-space-3, 12px);
+  padding: var(--trove-space-4, 16px);
+  max-width: 1440px;
+  margin: 0 auto;
+}
+
+.web-workspace-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--trove-space-3, 12px);
+  padding: var(--trove-space-3, 12px);
+  border: 1px solid var(--trove-border, #dce1d6);
+  border-radius: var(--trove-radius-md, 8px);
+  background: var(--trove-surface, #fafbf6);
+}
+
+.web-capability-strip {
+  display: flex;
+  align-items: flex-start;
+  flex-wrap: wrap;
+  gap: var(--trove-space-3, 12px);
+  padding: var(--trove-space-2, 8px) var(--trove-space-3, 12px);
+  border: 1px solid var(--trove-border, #dce1d6);
+  border-radius: var(--trove-radius-md, 8px);
+  background: var(--trove-surface-elevated, #fffefa);
+}
+
+.web-remote-connect-form {
+  display: flex;
+  align-items: flex-end;
+  flex-wrap: wrap;
+  gap: var(--trove-space-2, 8px);
+  padding: var(--trove-space-3, 12px);
+  border: 1px solid var(--trove-border, #dce1d6);
+  border-radius: var(--trove-radius-md, 8px);
+  background: var(--trove-surface-elevated, #fffefa);
+}
+
+.web-remote-connect-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  font-size: var(--trove-font-size-xs, 11px);
+  color: var(--trove-text-muted, #657466);
+}

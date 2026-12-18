@@ -1,7 +1,7 @@
 import { mediaError } from "./errors.ts";
 import type {
   Api, BackendRequest, MediaError, TroveMediaSession,
-} from "@trove/media-ui/bindings";
+} from "./bindings.ts";
 import type { SourcePresentation } from "./source.ts";
 import { VideoSurface } from "./video/surface.ts";
 import { CloseErrors } from "./close-result.ts";

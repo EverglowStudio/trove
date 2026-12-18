@@ -1,7 +1,7 @@
-import { ready, releaseReference, trove_ffi } from "@trove/media-ui/bindings";
+import { getTroveFfi, initWebBindings, releaseReference } from "../bindings.ts";
 import type {
-  FileThumbnailTask, MediaCloseResult, MediaError, TroveFileThumbnails, TroveMediaSession,
-} from "@trove/media-ui/bindings";
+  Api, FileThumbnailTask, MediaCloseResult, MediaError, TroveFileThumbnails, TroveMediaSession,
+} from "../bindings.ts";
 import { CloseErrors } from "../close-result.ts";
 import { createSource } from "../source.ts";
 import type { SourceInput } from "../source.ts";
@@ -12,6 +12,7 @@ export interface ThumbnailTarget { input: SourceInput; mount: HTMLElement; }
 
 /** Rust schedules the strip. Files, DOM mounts and decoder leases stay on this thread. */
 export class BrowserThumbnails {
+  private api: Api | null = null;
   private owner: TroveFileThumbnails | null = null;
   private mounts: readonly ThumbnailTarget[] = [];
   private running: Promise<void> | null = null;
@@ -21,15 +22,25 @@ export class BrowserThumbnails {
   private draining = 0;
   private mediaCloseErrors = new CloseErrors<MediaError>();
   private lastClosed: Array<{ compressed: string; decoded: string; resources: number; inFlight: number; closeResult: MediaCloseResult | null }> = [];
-  private readonly boot = ready.then(api => { this.owner = api.TroveFileThumbnails.open(); },
-    error => { this.failure = String(error); });
+  private bootPromise: Promise<void> | null = null;
+
+  private ensureBoot(): Promise<void> {
+    if (this.bootPromise) return this.bootPromise;
+    this.bootPromise = initWebBindings().then(runtime => {
+      this.api = runtime.api;
+      this.owner = runtime.api.TroveFileThumbnails.open();
+    }, error => {
+      this.failure = String(error);
+    });
+    return this.bootPromise;
+  }
 
   shutdown(): Promise<void> {
     return this.closing ??= this.release();
   }
 
   private async release(): Promise<void> {
-    if (!this.owner) await this.boot;
+    if (!this.owner && this.bootPromise) await this.bootPromise;
     const owner = this.owner;
     if (!owner) return;
     this.mounts = [];
@@ -40,9 +51,13 @@ export class BrowserThumbnails {
 
   set(targets: readonly ThumbnailTarget[]): Promise<void> {
     if (this.closing) return this.closing;
-    if (!this.owner) return this.boot.then(() => this.owner ? this.set(targets) : undefined);
+    if (!this.owner) {
+      if (!targets.length && !this.bootPromise) return Promise.resolve();
+      return this.ensureBoot().then(() => this.owner ? this.set(targets) : undefined);
+    }
     this.mounts = targets;
-    const images = targets.map(({ input }) => "file" in input && isImageFileName(trove_ffi, input.file.name));
+    const api = this.api ?? getTroveFfi();
+    const images = targets.map(({ input }) => "file" in input && isImageFileName(api, input.file.name));
     return this.handoff(this.owner, this.owner.show(images));
   }
 
@@ -68,11 +83,12 @@ export class BrowserThumbnails {
   private async attach(target: ThumbnailTarget, owner: TroveFileThumbnails, id: bigint): Promise<void> {
     let media: TroveMediaSession | null = null;
     try {
-      const source = createSource(trove_ffi, target.input);
-      try { media = trove_ffi.TroveMediaSession.openSource(source.callback); }
+      const api = this.api ?? getTroveFfi();
+      const source = createSource(api, target.input);
+      try { media = api.TroveMediaSession.openSource(source.callback); }
       catch (error) { await source.callback.close(); throw error; }
       if (!owner.isCurrent(id)) return;
-      const image = new BrowserImageView(trove_ffi, media, target.mount, state => {
+      const image = new BrowserImageView(api, media, target.mount, state => {
         target.mount.dataset.phase = state.phase;
         target.mount.title = state.derivative ? "Preview requires a derived image" : state.phase;
       }, () => { target.mount.title = "Thumbnail unavailable"; }, { thumbnail: true });

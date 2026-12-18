@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { expect } from "playwright/test";
 import type { Page } from "playwright/test";
-import type { TroveMediaReadTask, TroveMediaSession } from "@trove/media-ui/bindings";
+import type { TroveMediaReadTask, TroveMediaSession } from "../../src/bindings.ts";
 import type { LibraryInput } from "./input.ts";
 import type {} from "../../src/contracts.ts";
 import type {} from "../../src/library/bootstrap.ts";

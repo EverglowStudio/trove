@@ -1,5 +1,5 @@
-import { releaseReference } from "@trove/media-ui/bindings";
-import type { Api, LibraryEntry, LibraryThumbnailsCloseReport, LibraryView, TroveLibrary } from "@trove/media-ui/bindings";
+import { releaseReference } from "../bindings.ts";
+import type { Api, LibraryEntry, LibraryThumbnailsCloseReport, LibraryView, TroveLibrary } from "../bindings.ts";
 import { LibraryThumbnailLayer } from "./thumbnail-layer.ts";
 import { isImageFileName } from "../images/selection.ts";
 import { entryKey, visibleThumbnailEntries } from "./entry.ts";

@@ -1,4 +1,4 @@
-import type { LibraryEntry } from "@trove/media-ui/bindings";
+import type { LibraryEntry } from "../bindings.ts";
 
 export const entryKey = (entry: Pick<LibraryEntry, "itemId" | "entryId">): string => JSON.stringify([entry.itemId, entry.entryId]);
 

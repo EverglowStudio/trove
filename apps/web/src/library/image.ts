@@ -1,8 +1,8 @@
-import { UniffiError, releaseReference } from "@trove/media-ui/bindings";
+import { isUniffiCancelled, releaseReference } from "../bindings.ts";
 import type {
   Api, ImageViewport, LibraryImageCloseReport, LibraryImageView, TroveLibraryImage, TroveLibraryImageOutput,
   TroveMediaSession,
-} from "@trove/media-ui/bindings";
+} from "../bindings.ts";
 import { LibraryImageLayer } from "./image-layer.ts";
 
 /** DOM, observers and renderer lifetimes only. Rust owns selection and work. */
@@ -96,7 +96,7 @@ export class WebLibraryImage {
     } catch (error) { this.streamError(error); }
   }
   private streamError(error: unknown): void {
-    if (this.cancelling && error instanceof UniffiError && error.errorName === "UniffiCancelled") return;
+    if (this.cancelling && isUniffiCancelled(error)) return;
     this.failed(error);
   }
   private startOriginalDrain(): void {

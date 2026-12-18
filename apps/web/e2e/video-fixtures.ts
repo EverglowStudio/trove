@@ -5,7 +5,7 @@ import { join } from "node:path";
 import type { Page } from "playwright/test";
 import { boot, closed, expect, sample, test as base } from "./fixtures.ts";
 import type { VideoChannelInput } from "../src/video/channel.ts";
-import type { MediaCloseResult, MediaError, TroveMediaLease, TroveMediaSession } from "@trove/media-ui/bindings";
+import type { MediaCloseResult, MediaError, TroveMediaLease, TroveMediaSession } from "../src/bindings.ts";
 
 const corpus = process.env.TROVE_MEDIA_CORPUS!;
 const manifest = JSON.parse(readFileSync(join(corpus, "manifest.json"), "utf8")) as {

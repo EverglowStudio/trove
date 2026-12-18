@@ -1,7 +1,7 @@
-import { releaseReference } from "@trove/media-ui/bindings";
+import { releaseReference } from "./bindings.ts";
 import { mediaError } from "./errors.ts";
 import { uuidv7 } from "./uuidv7";
-import type { Api, MediaByteSource, MediaError, MediaReadCancellation, SourceDescriptor, SourceRead } from "@trove/media-ui/bindings";
+import type { Api, MediaByteSource, MediaError, MediaReadCancellation, SourceDescriptor, SourceRead } from "./bindings.ts";
 import type { RemoteDraft } from "@trove/media-ui";
 import { createVideoChannel } from "./video/channel.ts";
 import type { VideoChannelInput } from "./video/channel.ts";

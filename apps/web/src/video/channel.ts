@@ -1,6 +1,6 @@
-import { releaseReference } from "@trove/media-ui/bindings";
+import { releaseReference } from "../bindings.ts";
 import { mediaError } from "../errors.ts";
-import type { Api, MediaError, MediaReadCancellation, SourceDescriptor, SourceRead } from "@trove/media-ui/bindings";
+import type { Api, MediaError, MediaReadCancellation, SourceDescriptor, SourceRead } from "../bindings.ts";
 import type { PlatformSource } from "../source.ts";
 
 export interface VideoChannelInput {

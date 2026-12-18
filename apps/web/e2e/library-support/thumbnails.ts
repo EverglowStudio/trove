@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { expect } from "playwright/test";
 import type { Page } from "playwright/test";
-import type { TroveLibraryThumbnail, TroveMediaSession } from "@trove/media-ui/bindings";
+import type { TroveLibraryThumbnail, TroveMediaSession } from "../../src/bindings.ts";
 import type { RoiImage, RoiInput } from "./roi.ts";
 import { roiInput } from "./roi.ts";
 import { libraryOpened } from "./browser.ts";

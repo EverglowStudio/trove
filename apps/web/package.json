@@ -8,12 +8,16 @@
     "build": "vite build",
     "build:contract": "vite build --mode contract",
     "typecheck": "bun src/video/typecheck.ts",
+    "typecheck:ui": "tsc --noEmit -p tsconfig.ui.json",
+    "test": "bun test tests",
     "preview": "vite preview --host 127.0.0.1",
     "preview:contract": "vite preview --host 127.0.0.1 --mode contract",
     "test:browser": "playwright test --project=chrome"
   },
   "dependencies": {
+    "@trove/components": "workspace:*",
     "@trove/media-ui": "workspace:*",
+    "@trove/panels": "workspace:*",
     "mediabunny": "1.58.1",
     "react": "18.3.1",
     "react-dom": "18.3.1"

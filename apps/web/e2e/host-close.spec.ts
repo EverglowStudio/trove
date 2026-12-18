@@ -1,4 +1,4 @@
-import type { BackendReport } from "@trove/media-ui/bindings";
+import type { BackendReport } from "../src/bindings.ts";
 import { boot, closed, expect, sample, test } from "./fixtures.ts";
 
 test("fulfilled media close retains first and cleanup errors before the host UI projection", async ({ page }) => {

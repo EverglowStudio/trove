@@ -1,4 +1,4 @@
-import type { MediaCloseResult } from "@trove/media-ui/bindings";
+import type { MediaCloseResult } from "./bindings.ts";
 
 /** Local cleanup collection; the generated MediaCloseResult remains the wire type. */
 export class CloseErrors<T> {

@@ -1,5 +1,5 @@
 import type { Page } from "playwright/test";
-import type { TroveMediaSession } from "@trove/media-ui/bindings";
+import type { TroveMediaSession } from "../src/bindings.ts";
 import { boot, closeVideo, expect, observeObjects, openChannel, sameVideo, seekFrame, test, videoSample } from "./video-fixtures.ts";
 
 interface EofSample {

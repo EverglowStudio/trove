@@ -1,0 +1,456 @@
+/**
+ * Explicit Web runtime capability gating matrix distinguishing:
+ *   1. OPFS Local Mode (Dedicated Web Worker with OPFS SQLite),
+ *   2. HTTPS Remote Paired Mode (`open_peer` / `open_loopback`), and
+ *   3. Disconnected / Unauthorized states (immediately disabling writes, playback,
+ *      and search while clearing revoked snapshots).
+ */
+
+import { connectionPhaseToStatus, syncCommitStateToStatus } from "@trove/components";
+import type { ConnectionSyncStatus } from "@trove/components";
+import type {
+  ActivitySnapshot,
+  AvailableAction,
+  Capabilities,
+  ConnectionPhase,
+  ConnectionSnapshot,
+  InspectorSnapshot,
+  UiError,
+  ViewEditorSnapshot,
+  ViewSessionSnapshot,
+} from "@trove/panels";
+
+export type WebRuntimeMode = "opfs_local" | "https_remote" | "disconnected";
+
+export const WEB_CAPABILITY_REASONS = {
+  OPFS_MOUNT_PUBLISH: "Finder/FSKit mounts require the local desktop daemon",
+  OPFS_LOCAL_MANAGEMENT: "Local daemon management is unavailable in Web OPFS mode",
+  OPFS_REMOTE_MANAGEMENT: "Remote management requires an authenticated HTTPS peer connection",
+  OPFS_SEARCH_PREPARING: "OPFS search index is still preparing",
+  OPFS_UNAVAILABLE: "Origin Private File System (OPFS) is unavailable in this browser context",
+
+  REMOTE_MOUNT_PUBLISH: "Mount publication requires local daemon authority",
+  REMOTE_LOCAL_MANAGEMENT: "Local daemon management is unavailable in HTTPS remote mode",
+  REMOTE_READONLY_WRITE: "Offline local-only write disabled on read-only remote connection",
+  REMOTE_OFFLINE_LOCAL_WRITE: "Offline local-only OPFS writes require Web OPFS Local mode",
+  REMOTE_MANAGEMENT_UNAUTHORIZED:
+    "Remote management requires explicit authenticated management capability",
+  REMOTE_MEDIA_UNAVAILABLE: "Remote media channel is unavailable on this HTTPS connection",
+  REMOTE_SEARCH_NOT_READY: "Remote search index is not ready yet",
+
+  OFFLINE_WRITE: "Offline: connect to a library before rating or editing",
+  OFFLINE_SEARCH: "Offline: search requires an active library connection",
+  OFFLINE_PLAYBACK: "Offline: media playback requires an active library connection",
+  OFFLINE_JOBS: "Job controls are unavailable while offline",
+
+  UNAUTHORIZED_WRITE: "Unauthorized: credentials revoked — rating and view edits disabled",
+  UNAUTHORIZED_SEARCH: "Unauthorized: credentials revoked — search disabled",
+  UNAUTHORIZED_PLAYBACK: "Unauthorized: credentials revoked — media playback disabled",
+  UNAUTHORIZED_JOBS: "Unauthorized: job controls disabled after credential revocation",
+} as const;
+
+export interface CapabilityDecision {
+  readonly allowed: boolean;
+  readonly reason: string | null;
+}
+
+export interface WebCapabilityContext {
+  readonly mode: WebRuntimeMode;
+  readonly connection: ConnectionSnapshot;
+  /** True when OPFS local mode has a paired remote peer (local writes surface as PendingSync). */
+  readonly hasPairedRemote?: boolean;
+  /** True when an HTTPS remote connection permits writes (false => read-only remote). */
+  readonly remoteWritable?: boolean;
+  /** True when an HTTPS remote connection explicitly carries authenticated management capability. */
+  readonly remoteManagementAuthorized?: boolean;
+  /** True when browser OPFS storage is available (defaults to true). */
+  readonly opfsSupported?: boolean;
+}
+
+export interface WebCapabilityMatrix {
+  readonly mode: WebRuntimeMode;
+  readonly modeLabel: string;
+  readonly statusBadge: ConnectionSyncStatus;
+  readonly syncWriteStatus: ConnectionSyncStatus | null;
+  readonly capabilities: Capabilities;
+
+  readonly localLibrary: CapabilityDecision;
+  readonly remoteMedia: CapabilityDecision;
+  readonly search: CapabilityDecision;
+  readonly playback: CapabilityDecision;
+  readonly rateWork: CapabilityDecision;
+  readonly editView: CapabilityDecision;
+  readonly publishMounts: CapabilityDecision;
+  readonly localManagement: CapabilityDecision;
+  readonly remoteManagement: CapabilityDecision;
+  readonly jobControls: CapabilityDecision;
+  readonly offlineLocalWrite: CapabilityDecision;
+}
+
+function allow(): CapabilityDecision {
+  return { allowed: true, reason: null };
+}
+
+function deny(reason: string): CapabilityDecision {
+  return { allowed: false, reason };
+}
+
+function resolveLatestCommitStatus(connection: ConnectionSnapshot): ConnectionSyncStatus | null {
+  const commits = Object.values(connection.sync_commits);
+  if (commits.length === 0) return null;
+  commits.sort((a, b) => b.updated_at_ms - a.updated_at_ms);
+  const newest = commits[0];
+  return newest ? syncCommitStateToStatus(newest.state.state) : null;
+}
+
+/**
+ * Resolve the exact Web host capability matrix from the current runtime mode
+ * and Rust `ConnectionSnapshot`.
+ */
+export function resolveWebCapabilities(ctx: WebCapabilityContext): WebCapabilityMatrix {
+  const { connection, mode } = ctx;
+  const isUnauthorized = connection.phase === "unauthorized";
+  const isConnected = !connection.closed && connection.phase === "connected" && mode !== "disconnected";
+
+  if (!isConnected) {
+    const statusBadge: ConnectionSyncStatus = isUnauthorized
+      ? "Unauthorized"
+      : connection.closed || mode === "disconnected" || connection.phase === "offline"
+        ? "Offline"
+        : connectionPhaseToStatus(connection.phase);
+
+    const writeReason = isUnauthorized
+      ? WEB_CAPABILITY_REASONS.UNAUTHORIZED_WRITE
+      : WEB_CAPABILITY_REASONS.OFFLINE_WRITE;
+    const searchReason = isUnauthorized
+      ? WEB_CAPABILITY_REASONS.UNAUTHORIZED_SEARCH
+      : WEB_CAPABILITY_REASONS.OFFLINE_SEARCH;
+    const playbackReason = isUnauthorized
+      ? WEB_CAPABILITY_REASONS.UNAUTHORIZED_PLAYBACK
+      : WEB_CAPABILITY_REASONS.OFFLINE_PLAYBACK;
+    const jobReason = isUnauthorized
+      ? WEB_CAPABILITY_REASONS.UNAUTHORIZED_JOBS
+      : WEB_CAPABILITY_REASONS.OFFLINE_JOBS;
+
+    return {
+      mode: "disconnected",
+      modeLabel: isUnauthorized ? "Unauthorized" : "Disconnected",
+      statusBadge,
+      syncWriteStatus: null,
+      capabilities: {
+        local_library: false,
+        local_management: false,
+        remote_media: false,
+        remote_management: false,
+        search_ready: false,
+      },
+      localLibrary: deny(searchReason),
+      remoteMedia: deny(playbackReason),
+      search: deny(searchReason),
+      playback: deny(playbackReason),
+      rateWork: deny(writeReason),
+      editView: deny(writeReason),
+      publishMounts: deny(WEB_CAPABILITY_REASONS.OPFS_MOUNT_PUBLISH),
+      localManagement: deny(WEB_CAPABILITY_REASONS.OPFS_LOCAL_MANAGEMENT),
+      remoteManagement: deny(
+        isUnauthorized
+          ? WEB_CAPABILITY_REASONS.UNAUTHORIZED_JOBS
+          : WEB_CAPABILITY_REASONS.OPFS_REMOTE_MANAGEMENT,
+      ),
+      jobControls: deny(jobReason),
+      offlineLocalWrite: deny(writeReason),
+    };
+  }
+
+  if (mode === "opfs_local") {
+    const opfsSupported = ctx.opfsSupported ?? true;
+    const localReady = opfsSupported && connection.capabilities.local_library;
+    const searchReady = localReady && connection.capabilities.search_ready;
+    const pairedRemote = Boolean(ctx.hasPairedRemote);
+    const remoteMediaAllowed = pairedRemote && connection.capabilities.remote_media;
+    const latestCommit = resolveLatestCommitStatus(connection);
+    const defaultWriteSync: ConnectionSyncStatus = pairedRemote ? "PendingSync" : "LocalSaved";
+
+    return {
+      mode: "opfs_local",
+      modeLabel: pairedRemote ? "OPFS Local (Worker · Paired)" : "OPFS Local (Worker)",
+      statusBadge: "Connected",
+      syncWriteStatus: latestCommit ?? defaultWriteSync,
+      capabilities: {
+        local_library: localReady,
+        local_management: false,
+        remote_media: remoteMediaAllowed,
+        remote_management: false,
+        search_ready: searchReady,
+      },
+      localLibrary: localReady ? allow() : deny(WEB_CAPABILITY_REASONS.OPFS_UNAVAILABLE),
+      remoteMedia: remoteMediaAllowed
+        ? allow()
+        : deny("Remote media streaming requires a paired HTTPS remote peer"),
+      search: searchReady
+        ? allow()
+        : deny(
+            localReady
+              ? WEB_CAPABILITY_REASONS.OPFS_SEARCH_PREPARING
+              : WEB_CAPABILITY_REASONS.OPFS_UNAVAILABLE,
+          ),
+      playback: localReady ? allow() : deny(WEB_CAPABILITY_REASONS.OPFS_UNAVAILABLE),
+      rateWork: localReady ? allow() : deny(WEB_CAPABILITY_REASONS.OPFS_UNAVAILABLE),
+      editView: localReady ? allow() : deny(WEB_CAPABILITY_REASONS.OPFS_UNAVAILABLE),
+      publishMounts: deny(WEB_CAPABILITY_REASONS.OPFS_MOUNT_PUBLISH),
+      localManagement: deny(WEB_CAPABILITY_REASONS.OPFS_LOCAL_MANAGEMENT),
+      remoteManagement: deny(WEB_CAPABILITY_REASONS.OPFS_REMOTE_MANAGEMENT),
+      jobControls: deny(WEB_CAPABILITY_REASONS.OPFS_LOCAL_MANAGEMENT),
+      offlineLocalWrite: localReady ? allow() : deny(WEB_CAPABILITY_REASONS.OPFS_UNAVAILABLE),
+    };
+  }
+
+  // HTTPS Remote Paired Mode (`open_peer` / `open_loopback`)
+  const remoteWritable = ctx.remoteWritable ?? true;
+  const remoteMediaReady = connection.capabilities.remote_media;
+  const remoteManagementReady = Boolean(
+    (ctx.remoteManagementAuthorized ?? false) && connection.capabilities.remote_management,
+  );
+  const searchReady = connection.capabilities.search_ready;
+  const latestCommit = resolveLatestCommitStatus(connection);
+
+  return {
+    mode: "https_remote",
+    modeLabel: remoteWritable ? "HTTPS Remote" : "HTTPS Remote (Read-Only)",
+    statusBadge: "Connected",
+    syncWriteStatus: latestCommit ?? (remoteWritable ? "RemoteConfirmed" : null),
+    capabilities: {
+      local_library: false,
+      local_management: false,
+      remote_media: remoteMediaReady,
+      remote_management: remoteManagementReady,
+      search_ready: searchReady,
+    },
+    localLibrary: deny("OPFS local SQLite library is inactive in HTTPS remote mode"),
+    remoteMedia: remoteMediaReady
+      ? allow()
+      : deny(WEB_CAPABILITY_REASONS.REMOTE_MEDIA_UNAVAILABLE),
+    search: searchReady ? allow() : deny(WEB_CAPABILITY_REASONS.REMOTE_SEARCH_NOT_READY),
+    playback: remoteMediaReady
+      ? allow()
+      : deny(WEB_CAPABILITY_REASONS.REMOTE_MEDIA_UNAVAILABLE),
+    rateWork: remoteWritable
+      ? allow()
+      : deny(WEB_CAPABILITY_REASONS.REMOTE_READONLY_WRITE),
+    editView: remoteWritable
+      ? allow()
+      : deny(WEB_CAPABILITY_REASONS.REMOTE_READONLY_WRITE),
+    publishMounts: deny(WEB_CAPABILITY_REASONS.REMOTE_MOUNT_PUBLISH),
+    localManagement: deny(WEB_CAPABILITY_REASONS.REMOTE_LOCAL_MANAGEMENT),
+    remoteManagement: remoteManagementReady
+      ? allow()
+      : deny(WEB_CAPABILITY_REASONS.REMOTE_MANAGEMENT_UNAUTHORIZED),
+    jobControls: remoteManagementReady
+      ? allow()
+      : deny(WEB_CAPABILITY_REASONS.REMOTE_MANAGEMENT_UNAUTHORIZED),
+    offlineLocalWrite: deny(
+      remoteWritable
+        ? WEB_CAPABILITY_REASONS.REMOTE_OFFLINE_LOCAL_WRITE
+        : WEB_CAPABILITY_REASONS.REMOTE_READONLY_WRITE,
+    ),
+  };
+}
+
+/**
+ * Build explicit Web capability toolbar actions surfaced in `ActionBarPanel`
+ * so disabled host-only features display exact human-readable reasons.
+ */
+export function buildWebToolbarActions(matrix: WebCapabilityMatrix): readonly AvailableAction[] {
+  return [
+    {
+      key: "mount.publish",
+      scope: "view",
+      enabled: matrix.publishMounts.allowed,
+      disabled_reason: matrix.publishMounts.reason,
+    },
+    {
+      key: "daemon.manage",
+      scope: "view",
+      enabled: matrix.localManagement.allowed,
+      disabled_reason: matrix.localManagement.reason,
+    },
+    {
+      key: "remote.manage",
+      scope: "view",
+      enabled: matrix.remoteManagement.allowed,
+      disabled_reason: matrix.remoteManagement.reason,
+    },
+  ];
+}
+
+/**
+ * Enforce Web host capability ceilings on a `ViewEditorSnapshot` before
+ * rendering in `ViewEditorPanel` (mount publication is never permitted in Web).
+ */
+export function applyWebEditorCapabilityGating(
+  snapshot: ViewEditorSnapshot,
+  matrix: WebCapabilityMatrix,
+): ViewEditorSnapshot {
+  return {
+    ...snapshot,
+    permissions: {
+      ...snapshot.permissions,
+      can_write_views: snapshot.permissions.can_write_views && matrix.editView.allowed,
+      can_publish_mounts: snapshot.permissions.can_publish_mounts && matrix.publishMounts.allowed,
+    },
+  };
+}
+
+/**
+ * Enforce Web host capability ceilings on a `ViewSessionSnapshot` so search,
+ * rating, and view-edit controls reflect disconnection, revocation, or read-only mode.
+ */
+export function applyWebViewCapabilityGating(
+  snapshot: ViewSessionSnapshot,
+  matrix: WebCapabilityMatrix,
+): ViewSessionSnapshot {
+  const canSearch = snapshot.capabilities.can_search && matrix.search.allowed;
+  const canRate = snapshot.capabilities.can_rate && matrix.rateWork.allowed;
+  const canEditView = snapshot.capabilities.can_edit_view && matrix.editView.allowed;
+  const canRerandomize = snapshot.capabilities.can_rerandomize && matrix.editView.allowed;
+
+  if (
+    canSearch === snapshot.capabilities.can_search &&
+    canRate === snapshot.capabilities.can_rate &&
+    canEditView === snapshot.capabilities.can_edit_view &&
+    canRerandomize === snapshot.capabilities.can_rerandomize
+  ) {
+    return snapshot;
+  }
+
+  return {
+    ...snapshot,
+    capabilities: {
+      ...snapshot.capabilities,
+      can_search: canSearch,
+      can_rate: canRate,
+      can_edit_view: canEditView,
+      can_rerandomize: canRerandomize,
+    },
+  };
+}
+
+/**
+ * Create a clean disconnected or unauthorized `ConnectionSnapshot`.
+ */
+export function createRevokedConnectionSnapshot(
+  prev: ConnectionSnapshot,
+  phase: Extract<ConnectionPhase, "offline" | "unauthorized">,
+  error?: UiError | null,
+): ConnectionSnapshot {
+  return {
+    node_id: prev.node_id,
+    workspace_id: prev.workspace_id,
+    route_generation: prev.route_generation + 1,
+    phase,
+    capabilities: {
+      local_library: false,
+      local_management: false,
+      remote_media: false,
+      remote_management: false,
+      search_ready: false,
+    },
+    remote_confirmed_watermark: null,
+    sync_commits: {},
+    reconciling_commands: prev.reconciling_commands,
+    last_error: error ?? null,
+    closed: false,
+  };
+}
+
+/**
+ * Clear all sensitive rows, sections, selection, and column caches when a
+ * session disconnects or credentials are revoked.
+ */
+export function createRevokedViewSnapshot(
+  prev: ViewSessionSnapshot,
+  reason: "offline" | "unauthorized",
+): ViewSessionSnapshot {
+  return {
+    ...prev,
+    generation: prev.generation + 1,
+    revision: prev.revision + 1,
+    phase: reason === "unauthorized" ? { phase: "permission_denied" } : { phase: "disconnected" },
+    capabilities: {
+      ...prev.capabilities,
+      can_search: false,
+      can_rate: false,
+      can_edit_view: false,
+      can_rerandomize: false,
+    },
+    sections: [],
+    rows: [],
+    selection: null,
+    anchor: null,
+    has_previous: false,
+    has_next: false,
+    resident_page_count: 0,
+    total_rows: 0,
+    pending_actions: [],
+    refresh_notice: null,
+    search: {
+      is_active: false,
+      input_expanded: false,
+      query_text: "",
+      readiness: "ready",
+      restore_context: null,
+    },
+    column_navigator: null,
+    resolved_media: null,
+    media_error: null,
+  };
+}
+
+/**
+ * Clear selected entity detail and disable writes when revoked/disconnected.
+ */
+export function createRevokedInspectorSnapshot(
+  prev: InspectorSnapshot,
+  reason: "offline" | "unauthorized",
+): InspectorSnapshot {
+  return {
+    generation: prev.generation + 1,
+    phase: reason === "unauthorized" ? { phase: "permission_denied" } : { phase: "empty" },
+    target: null,
+    detail: null,
+    can_preview: false,
+    can_rate: false,
+    rating_disabled_reason:
+      reason === "unauthorized"
+        ? WEB_CAPABILITY_REASONS.UNAUTHORIZED_WRITE
+        : WEB_CAPABILITY_REASONS.OFFLINE_WRITE,
+  };
+}
+
+/**
+ * Clear revoked jobs and batch details when disconnected or unauthorized.
+ */
+export function createRevokedActivitySnapshot(
+  prev: ActivitySnapshot,
+  reason: "offline" | "unauthorized",
+): ActivitySnapshot {
+  return {
+    node_id: prev.node_id,
+    workspace_id: prev.workspace_id,
+    jobs: [],
+    next_cursor: null,
+    has_more: false,
+    badge: { active_count: 0, has_error: reason === "unauthorized" },
+    active_observation_counts: {},
+    view_this_batch: null,
+    loading: false,
+    last_error:
+      reason === "unauthorized"
+        ? {
+            code: "unauthenticated",
+            message: WEB_CAPABILITY_REASONS.UNAUTHORIZED_JOBS,
+          }
+        : null,
+    closed: false,
+  };
+}

@@ -1,7 +1,7 @@
-import { releaseReference } from "@trove/media-ui/bindings";
+import { releaseReference } from "../bindings.ts";
 import type {
   Api, LibraryRangeIo, LibraryRangeIoError, LibraryRangeRequest, LibraryRangeResponse, MediaReadCancellation,
-} from "@trove/media-ui/bindings";
+} from "../bindings.ts";
 import { MAX_CALLBACK_BYTES } from "../source.ts";
 import type { SourceCounters } from "../source.ts";
 

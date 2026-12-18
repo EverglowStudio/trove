@@ -1,5 +1,5 @@
-import { ready, UniffiError, releaseReference } from "@trove/media-ui/bindings";
-import type { Api, ImageViewport, LibraryCloseReport, LibraryImageCloseReport, LibraryEntry, LibraryView, TroveLibrary } from "@trove/media-ui/bindings";
+import { initWebBindings, isUniffiCancelled, releaseReference } from "../bindings.ts";
+import type { Api, ImageViewport, LibraryCloseReport, LibraryImageCloseReport, LibraryEntry, LibraryView, TroveLibrary } from "../bindings.ts";
 import type { WebMediaHost } from "../host.ts";
 import type { LibrarySelection } from "./selection.ts";
 import type { LibraryBootstrap } from "./bootstrap.ts";
@@ -74,7 +74,7 @@ export class WebLibraryHost {
     let library: TroveLibrary | null = null;
     let thumbnailOwner: WebLibraryThumbnails | null = null;
     try {
-      this.api = await ready;
+      this.api = (await initWebBindings()).api;
       if (this.retiring || this.stopped) return;
       range = createLibraryRangeIo(this.api);
       this.lastRange = range;
@@ -123,7 +123,7 @@ export class WebLibraryHost {
         }
       }
     } catch (error) {
-      if (connection.cancellingStates && this.api && error instanceof UniffiError && error.errorName === "UniffiCancelled") return;
+      if (connection.cancellingStates && this.api && isUniffiCancelled(error)) return;
       this.publish({ issue: this.describe(error) });
       // The owned close does not await this observer before starting shutdown.
       void this.close();

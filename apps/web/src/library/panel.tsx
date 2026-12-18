@@ -1,6 +1,6 @@
 import { useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { RefObject } from "react";
-import { trove_ffi, type LibraryEntry } from "@trove/media-ui/bindings";
+import { getWebBindings, type LibraryEntry } from "../bindings.ts";
 import type { WebLibraryHost } from "./host.ts";
 import type { WebMediaHost } from "../host.ts";
 import { entryKey } from "./entry.ts";
@@ -130,7 +130,8 @@ function LibraryRow({ entry, library, mount, disabled, phase }: {
 }
 
 function imageIssue(error: unknown): string {
-  return error instanceof trove_ffi.LibraryError || error instanceof trove_ffi.MediaError
+  const api = getWebBindings()?.api;
+  return api && (error instanceof api.LibraryError || error instanceof api.MediaError)
     ? `Image operation failed (${error.variant}).` : "The image renderer could not finish. Close it before opening another image.";
 }
 
