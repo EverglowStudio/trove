@@ -30,6 +30,10 @@ export interface JobsActivityPanelBaseProps {
     batch: ViewThisBatchState,
   ) => void;
   readonly onRetryJob?: (job: JobRowState) => void;
+  readonly onPauseJob?: (job: JobRowState) => void;
+  readonly onResumeJob?: (job: JobRowState) => void;
+  readonly onCancelJob?: (job: JobRowState) => void;
+  readonly onViewJobBatch?: (job: JobRowState) => void;
   readonly canControlJobs?: boolean;
   readonly controlDisabledReason?: string | null;
   readonly compact?: boolean;
@@ -351,6 +355,10 @@ export function JobsActivityPanel(props: JobsActivityPanelProps) {
     connection,
     onOpenBatchWorks,
     onRetryJob,
+    onPauseJob,
+    onResumeJob,
+    onCancelJob,
+    onViewJobBatch,
     canControlJobs = true,
     controlDisabledReason,
     compact = false,
@@ -443,7 +451,7 @@ export function JobsActivityPanel(props: JobsActivityPanelProps) {
         <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
           {snapshot.jobs.map((job) => (
             <ProgressRow
-              key={job.run_command_id}
+              key={`${job.node_id}::${job.workspace_id}::${job.namespace}::${job.run_command_id}`}
               snapshot={jobRowToProgressSnapshot(job, canControlJobs, controlDisabledReason)}
               expanded={job.expanded}
               compact={compact}
@@ -458,19 +466,36 @@ export function JobsActivityPanel(props: JobsActivityPanelProps) {
                 onIntent({ kind: "load_more_targets", run_command_id: job.run_command_id })
               }
               {...(job.supports_pause
-                ? { onPause: () => onIntent({ kind: "pause_job", run_command_id: job.run_command_id }) }
+                ? {
+                    onPause: () =>
+                      onPauseJob
+                        ? onPauseJob(job)
+                        : onIntent({ kind: "pause_job", run_command_id: job.run_command_id }),
+                  }
                 : {})}
               {...(job.supports_resume
-                ? { onResume: () => onIntent({ kind: "resume_job", run_command_id: job.run_command_id }) }
+                ? {
+                    onResume: () =>
+                      onResumeJob
+                        ? onResumeJob(job)
+                        : onIntent({ kind: "resume_job", run_command_id: job.run_command_id }),
+                  }
                 : {})}
               {...(job.supports_cancel
-                ? { onCancel: () => onIntent({ kind: "cancel_job", run_command_id: job.run_command_id }) }
+                ? {
+                    onCancel: () =>
+                      onCancelJob
+                        ? onCancelJob(job)
+                        : onIntent({ kind: "cancel_job", run_command_id: job.run_command_id }),
+                  }
                 : {})}
               {...(job.supports_retry && onRetryJob
                 ? { onRetry: () => onRetryJob(job) }
                 : {})}
               onViewBatch={() =>
-                onIntent({ kind: "open_view_this_batch", run_command_id: job.run_command_id })
+                onViewJobBatch
+                  ? onViewJobBatch(job)
+                  : onIntent({ kind: "open_view_this_batch", run_command_id: job.run_command_id })
               }
             />
           ))}
