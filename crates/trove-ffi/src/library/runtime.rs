@@ -324,7 +324,11 @@ impl Runtime {
         }
         #[cfg(not(unix))]
         {
-            true
+            match self.backing.as_ref() {
+                Backing::Web(super::web::Web::Peer { .. }) => true,
+                #[cfg(target_arch = "wasm32")]
+                Backing::Web(super::web::Web::Opfs { .. }) => false,
+            }
         }
     }
 

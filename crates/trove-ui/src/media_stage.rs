@@ -4,10 +4,38 @@
 //! frame/error rejection, in-place retry on read errors, and a strict multi-phase idempotent
 //! close drain (`Idle -> DrainingReads -> StoppingAudio -> ReleasingSurfaces -> AwaitingBackendAck -> AwaitingRustClose -> Closed`).
 
-use crate::error::{MediaItemKind, PaneId, UiError, ViewSessionId};
+use crate::error::{MediaItemKind, PaneId, UiError, UiErrorCode, ViewSessionId};
 use rust_state::{Context, Feature, Input, TaskId};
 use serde::{Deserialize, Serialize};
 use trove_core::library::views::SimilarWorkBinding;
+
+fn default_true() -> bool {
+    true
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn deserialize_opt_ui_error_or_string<'de, D>(
+    deserializer: D,
+) -> Result<Option<UiError>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum UiErrorOrString {
+        Structured(UiError),
+        Message(String),
+    }
+
+    let opt = Option::<UiErrorOrString>::deserialize(deserializer)?;
+    Ok(opt.map(|val| match val {
+        UiErrorOrString::Structured(err) => err,
+        UiErrorOrString::Message(msg) => UiError::new(UiErrorCode::Internal, msg),
+    }))
+}
 
 /// Fully-resolved fixed-version media target (§07).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -233,11 +261,15 @@ pub struct MediaStageCloseReport {
     pub backend_errors: Vec<UiError>,
     pub cleanup_errors: Vec<UiError>,
     pub coalesced_close_requests: u32,
+    /// True when backend release was unacknowledged and blocking Rust reader close was skipped.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub skipped_rust_reader_close: bool,
 }
 
 impl MediaStageCloseReport {
     pub fn is_clean(&self) -> bool {
-        self.read_errors.is_empty()
+        !self.skipped_rust_reader_close
+            && self.read_errors.is_empty()
             && self.backend_errors.is_empty()
             && self.cleanup_errors.is_empty()
     }
@@ -354,6 +386,12 @@ struct PendingMediaOpen {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MediaStageWork {
+    /// Instruct the native host to release image/comic/video leases for `generation`
+    /// BEFORE Rust closes the previous media reader and opens the replacement target.
+    RetireNativeMedia {
+        pane_id: PaneId,
+        generation: u64,
+    },
     StopAudio {
         pane_id: PaneId,
         /// Present for ordinary switch-time stops; `None` during close drain.
@@ -416,6 +454,11 @@ pub enum MediaStageReply {
         media_generation: u64,
         error: MediaStageError,
     },
+    NativeMediaRetired {
+        generation: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<String>,
+    },
     // Multi-phase close drain replies:
     ReadsDrained {
         error: Option<UiError>,
@@ -427,6 +470,9 @@ pub enum MediaStageReply {
         error: Option<UiError>,
     },
     BackendClosed {
+        #[serde(default = "default_true")]
+        acknowledged: bool,
+        #[serde(default, deserialize_with = "deserialize_opt_ui_error_or_string")]
         error: Option<UiError>,
     },
     RustReaderClosed {
@@ -496,6 +542,10 @@ pub struct MediaStageSession {
     boundary_notice: Option<BoundaryNotice>,
     open_slot: Option<TaskId>,
     audio_stop_slot: Option<TaskId>,
+    retire_slot: Option<TaskId>,
+    retiring_generation: Option<u64>,
+    active_native_generation: Option<u64>,
+    active_native_audio: bool,
     pending_open: Option<PendingMediaOpen>,
     seek_slot: Option<TaskId>,
     close_slot: Option<TaskId>,
@@ -524,6 +574,10 @@ impl MediaStageSession {
             boundary_notice: None,
             open_slot: None,
             audio_stop_slot: None,
+            retire_slot: None,
+            retiring_generation: None,
+            active_native_generation: None,
+            active_native_audio: false,
             pending_open: None,
             seek_slot: None,
             close_slot: None,
@@ -551,6 +605,78 @@ impl MediaStageSession {
         &self.close_phase
     }
 
+    fn maybe_start_pending_open(&mut self, cx: &mut Context<MediaStageWork, MediaStageFact>) {
+        if self.audio_stop_slot.is_some() || self.retire_slot.is_some() {
+            return;
+        }
+        if let Some(pending) = self.pending_open.take()
+            && pending.media_generation == self.media_generation
+        {
+            self.active_native_generation = Some(pending.media_generation);
+            self.active_native_audio = pending.target.media_kind.supports_audio();
+            cx.run_latest(
+                &mut self.open_slot,
+                MediaStageWork::OpenMedia {
+                    pane_id: self.pane_id.clone(),
+                    media_generation: pending.media_generation,
+                    target: Box::new(pending.target),
+                    auto_play: pending.auto_play,
+                },
+            );
+        }
+    }
+
+    fn schedule_open_with_native_retirement(
+        &mut self,
+        target: MediaOpenTarget,
+        auto_play: bool,
+        cx: &mut Context<MediaStageWork, MediaStageFact>,
+    ) {
+        if let Some(old_gen) = self.active_native_generation {
+            cx.cancel_slot(&mut self.open_slot);
+            self.pending_open = Some(PendingMediaOpen {
+                media_generation: self.media_generation,
+                target,
+                auto_play,
+            });
+            if self.active_native_audio && self.audio_stop_slot.is_none() {
+                cx.run_latest(
+                    &mut self.audio_stop_slot,
+                    MediaStageWork::StopAudio {
+                        pane_id: self.pane_id.clone(),
+                        media_generation: Some(self.media_generation),
+                    },
+                );
+            }
+            if self.retire_slot.is_none() || self.retiring_generation != Some(old_gen) {
+                self.retiring_generation = Some(old_gen);
+                cx.run_latest(
+                    &mut self.retire_slot,
+                    MediaStageWork::RetireNativeMedia {
+                        pane_id: self.pane_id.clone(),
+                        generation: old_gen,
+                    },
+                );
+            }
+        } else {
+            cx.cancel_slot(&mut self.audio_stop_slot);
+            cx.cancel_slot(&mut self.retire_slot);
+            self.retiring_generation = None;
+            self.pending_open = None;
+            self.active_native_generation = Some(self.media_generation);
+            self.active_native_audio = target.media_kind.supports_audio();
+            cx.run_latest(
+                &mut self.open_slot,
+                MediaStageWork::OpenMedia {
+                    pane_id: self.pane_id.clone(),
+                    media_generation: self.media_generation,
+                    target: Box::new(target),
+                    auto_play,
+                },
+            );
+        }
+    }
+
     fn switch_to_target(
         &mut self,
         target: MediaOpenTarget,
@@ -559,11 +685,6 @@ impl MediaStageSession {
         is_first_open: bool,
         cx: &mut Context<MediaStageWork, MediaStageFact>,
     ) {
-        let was_audio_capable = self
-            .current_target
-            .as_ref()
-            .is_some_and(|t| t.media_kind.supports_audio());
-
         cx.cancel_slot(&mut self.seek_slot);
         self.media_generation = self.media_generation.saturating_add(1);
         self.boundary_notice = None;
@@ -589,36 +710,10 @@ impl MediaStageSession {
         let work_id = target.work_id.clone();
         self.current_target = Some(target.clone());
 
-        // Track switch-time `StopAudio` with `media_generation` and serialize the replacement
-        // `OpenMedia` behind its completion so audio stops cleanly and late switch replies can
-        // never collide with close drain.
-        if was_audio_capable {
-            cx.cancel_slot(&mut self.open_slot);
-            self.pending_open = Some(PendingMediaOpen {
-                media_generation: self.media_generation,
-                target,
-                auto_play,
-            });
-            cx.run_latest(
-                &mut self.audio_stop_slot,
-                MediaStageWork::StopAudio {
-                    pane_id: self.pane_id.clone(),
-                    media_generation: Some(self.media_generation),
-                },
-            );
-        } else {
-            cx.cancel_slot(&mut self.audio_stop_slot);
-            self.pending_open = None;
-            cx.run_latest(
-                &mut self.open_slot,
-                MediaStageWork::OpenMedia {
-                    pane_id: self.pane_id.clone(),
-                    media_generation: self.media_generation,
-                    target: Box::new(target),
-                    auto_play,
-                },
-            );
-        }
+        // When replacing an already-open generation, serialize the replacement `OpenMedia`
+        // behind generation-bound `RetireNativeMedia` (and `StopAudio` when audio-capable)
+        // so native leases are released BEFORE Rust closes the previous media reader.
+        self.schedule_open_with_native_retirement(target, auto_play, cx);
         cx.fact(MediaStageFact::ItemSwitched {
             pane_id: self.pane_id.clone(),
             media_generation: self.media_generation,
@@ -867,18 +962,36 @@ impl Feature for MediaStageSession {
                         }
                         (
                             MediaStageClosePhase::AwaitingBackendAck,
-                            MediaStageReply::BackendClosed { error },
+                            MediaStageReply::BackendClosed {
+                                acknowledged,
+                                error,
+                            },
                         ) => {
                             if let Some(err) = error {
                                 self.pending_close_report.backend_errors.push(err.clone());
                             }
-                            self.close_phase = MediaStageClosePhase::AwaitingRustClose;
-                            cx.run_latest(
-                                &mut self.close_slot,
-                                MediaStageWork::CloseRustReader {
-                                    pane_id: self.pane_id.clone(),
-                                },
-                            );
+                            if !*acknowledged {
+                                self.pending_close_report.skipped_rust_reader_close = true;
+                                self.pending_close_report.backend_errors.push(UiError::new(
+                                    UiErrorCode::FailedPrecondition,
+                                    "backend close unacknowledged; skipped blocking reader close",
+                                ));
+                                let report = self.pending_close_report.clone();
+                                self.close_phase = MediaStageClosePhase::Closed {
+                                    report: Box::new(report.clone()),
+                                };
+                                cx.fact(MediaStageFact::Closed {
+                                    report: Box::new(report),
+                                });
+                            } else {
+                                self.close_phase = MediaStageClosePhase::AwaitingRustClose;
+                                cx.run_latest(
+                                    &mut self.close_slot,
+                                    MediaStageWork::CloseRustReader {
+                                        pane_id: self.pane_id.clone(),
+                                    },
+                                );
+                            }
                         }
                         (
                             MediaStageClosePhase::AwaitingRustClose,
@@ -1050,8 +1163,6 @@ impl Feature for MediaStageSession {
                     let Some(target) = self.current_target.clone() else {
                         return;
                     };
-                    cx.cancel_slot(&mut self.audio_stop_slot);
-                    self.pending_open = None;
                     self.media_generation = self.media_generation.saturating_add(1);
                     let auto_play = self.playback_intent == PlaybackIntent::Playing
                         && target.media_kind.supports_audio();
@@ -1060,15 +1171,7 @@ impl Feature for MediaStageSession {
                     } else {
                         PlaybackState::Paused
                     };
-                    cx.run_latest(
-                        &mut self.open_slot,
-                        MediaStageWork::OpenMedia {
-                            pane_id: self.pane_id.clone(),
-                            media_generation: self.media_generation,
-                            target: Box::new(target),
-                            auto_play,
-                        },
-                    );
+                    self.schedule_open_with_native_retirement(target, auto_play, cx);
                 }
                 MediaStageIntent::ObserveFrame {
                     media_generation,
@@ -1123,7 +1226,11 @@ impl Feature for MediaStageSession {
                 MediaStageIntent::Close => {
                     cx.cancel_slot(&mut self.open_slot);
                     cx.cancel_slot(&mut self.audio_stop_slot);
+                    cx.cancel_slot(&mut self.retire_slot);
                     cx.cancel_slot(&mut self.seek_slot);
+                    self.retiring_generation = None;
+                    self.active_native_generation = None;
+                    self.active_native_audio = false;
                     self.pending_open = None;
                     self.playback_state = PlaybackState::Paused;
                     self.close_phase = MediaStageClosePhase::DrainingReads;
@@ -1169,6 +1276,10 @@ impl Feature for MediaStageSession {
                             });
                             return;
                         }
+                        if self.active_native_generation == Some(*media_generation) {
+                            self.active_native_generation = None;
+                            self.active_native_audio = false;
+                        }
                         self.playback_state = PlaybackState::Error {
                             error: error.clone(),
                         };
@@ -1212,19 +1323,41 @@ impl Feature for MediaStageSession {
                             return;
                         }
                         self.audio_stop_slot = None;
-                        if let Some(pending) = self.pending_open.take()
-                            && pending.media_generation == self.media_generation
-                        {
-                            cx.run_latest(
-                                &mut self.open_slot,
-                                MediaStageWork::OpenMedia {
-                                    pane_id: self.pane_id.clone(),
-                                    media_generation: pending.media_generation,
-                                    target: Box::new(pending.target),
-                                    auto_play: pending.auto_play,
-                                },
-                            );
+                        self.active_native_audio = false;
+                        self.maybe_start_pending_open(cx);
+                    }
+                    MediaStageReply::NativeMediaRetired { generation, error } => {
+                        if self.retire_slot != Some(*id) {
+                            return;
                         }
+                        if self.retiring_generation != Some(*generation) {
+                            let expected =
+                                self.retiring_generation.unwrap_or(self.media_generation);
+                            cx.fact(MediaStageFact::StaleObservationRejected {
+                                pane_id: self.pane_id.clone(),
+                                observed_generation: *generation,
+                                current_generation: expected,
+                            });
+                            if let Some(expected_gen) = self.retiring_generation {
+                                cx.run_latest(
+                                    &mut self.retire_slot,
+                                    MediaStageWork::RetireNativeMedia {
+                                        pane_id: self.pane_id.clone(),
+                                        generation: expected_gen,
+                                    },
+                                );
+                            }
+                            return;
+                        }
+                        self.retire_slot = None;
+                        self.retiring_generation = None;
+                        self.active_native_generation = None;
+                        if let Some(err_msg) = error {
+                            self.pending_close_report
+                                .cleanup_errors
+                                .push(UiError::new(UiErrorCode::Internal, err_msg.clone()));
+                        }
+                        self.maybe_start_pending_open(cx);
                     }
                     MediaStageReply::ReadsDrained { .. }
                     | MediaStageReply::SurfacesReleased { .. }
@@ -1313,7 +1446,13 @@ mod test_store_tests {
             },
         );
 
-        let rust_id = s.receive(ack_id, MediaStageReply::BackendClosed { error: None }, |e| {
+        let rust_id = s.receive(
+            ack_id,
+            MediaStageReply::BackendClosed {
+                acknowledged: true,
+                error: None,
+            },
+            |e| {
             e.state.close_slot = None;
             e.state.close_phase = MediaStageClosePhase::AwaitingRustClose;
             let id = e.run_latest(

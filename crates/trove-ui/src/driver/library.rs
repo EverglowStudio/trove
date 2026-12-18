@@ -1119,8 +1119,14 @@ async fn resolve_open_media(
         }
     }
 
+    let pinned_artifact = binding.as_ref().and_then(|b| b.artifact_id.as_deref());
+    let pinned_binding = binding.as_ref().and_then(|b| b.binding_id.as_deref());
     let chosen_binding = if let Some(pinned_work) = &work_id {
-        work_bindings.iter().find(|wb| wb.work_id == *pinned_work)
+        work_bindings.iter().find(|wb| {
+            wb.work_id == *pinned_work
+                && pinned_artifact.is_none_or(|a| wb.artifact_id == a)
+                && pinned_binding.is_none_or(|b| wb.binding_id == b)
+        })
     } else if work_bindings.len() == 1 {
         work_bindings.first()
     } else {
@@ -1777,7 +1783,15 @@ pub async fn execute_inspector_work(library: &Library, work: InspectorWork) -> I
             });
         }
 
-        return InspectorReply::DetailLoaded {
+                let single_artifact_id = target
+                    .artifact_id
+                    .clone()
+                    .or_else(|| members.first().map(|m| m.artifact_id.clone()));
+                let single_binding_id = target
+                    .binding_id
+                    .clone()
+                    .or_else(|| members.first().map(|m| m.binding_id.clone()));
+                return InspectorReply::DetailLoaded {
             generation,
             detail: Box::new(InspectorDetail {
                 title: item.summary.title.clone(),
@@ -1791,6 +1805,8 @@ pub async fn execute_inspector_work(library: &Library, work: InspectorWork) -> I
                 disambiguation: DisambiguationState::SingleWork {
                     work_id: work_id.clone(),
                     work_title: item.summary.title,
+                    artifact_id: single_artifact_id,
+                    binding_id: single_binding_id,
                     rating100,
                 },
                 expected_version,
@@ -1829,6 +1845,8 @@ pub async fn execute_inspector_work(library: &Library, work: InspectorWork) -> I
                     DisambiguationState::SingleWork {
                         work_id: only.work_id.clone(),
                         work_title: only.work_title.clone(),
+                        artifact_id: Some(only.artifact_id.clone()),
+                        binding_id: Some(only.binding_id.clone()),
                         rating100: only.rating100,
                     }
                 } else {
@@ -1845,6 +1863,8 @@ pub async fn execute_inspector_work(library: &Library, work: InspectorWork) -> I
                             })
                             .collect(),
                         chosen_work_id: None,
+                        chosen_artifact_id: None,
+                        chosen_binding_id: None,
                     }
                 };
                 let rating100 = match &disambiguation {

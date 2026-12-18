@@ -146,6 +146,69 @@ pub enum ActionCategory {
     TaskControl,
 }
 
+impl ActionCategory {
+    /// True for any category that mutates library, configuration, or job state.
+    pub const fn is_write(self) -> bool {
+        !matches!(self, Self::ReadNav)
+    }
+}
+
+/// Authoritative execution category for known action keys so callers cannot disguise
+/// mutating commands as `ActionCategory::ReadNav`.
+pub fn canonical_category_for_action_key(action_key: &str) -> Option<ActionCategory> {
+    match action_key {
+        // Read & navigation actions (never mutate library or management state)
+        "item.open"
+        | "item.preview"
+        | "item.inspect"
+        | "work.open"
+        | "work.preview"
+        | "work.inspect"
+        | "media.open"
+        | "media.preview"
+        | "view.open"
+        | "view.refresh"
+        | "job.viewResults"
+        | "subscription.viewRuns" => Some(ActionCategory::ReadNav),
+
+        // Library & view write actions (NEVER ReadNav)
+        "work.rate"
+        | "work.clearRating"
+        | "work.clear_rating"
+        | "work.undoRating"
+        | "work.undo_rating"
+        | "rate_work"
+        | "view.save"
+        | "view.write"
+        | "view.delete"
+        | "view.rerandomize" => Some(ActionCategory::WorkWrite),
+
+        // Management configuration writes
+        "mount.publish"
+        | "daemon.manage"
+        | "remote.manage"
+        | "subscription.add"
+        | "subscription.edit"
+        | "subscription.toggleEnabled"
+        | "subscription.syncPaid"
+        | "route.refresh" => Some(ActionCategory::ConfigManage),
+
+        // Task / job control writes
+        "job.pause"
+        | "job.resume"
+        | "job.cancel"
+        | "job.retry"
+        | "subscription.runNow"
+        | "subscription.run_now" => Some(ActionCategory::TaskControl),
+
+        _ => None,
+    }
+}
+
+fn is_rating_action_key(action_key: &str) -> bool {
+    matches!(action_key, "work.rate" | "work.clearRating" | "work.clear_rating")
+}
+
 /// Typed Work rating input supporting stars (1..=5), explicit clear (0 / Clear),
 /// and exact historical values (e.g. `0` or `79`) for faithful Undo restoration.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -312,6 +375,8 @@ pub struct ActionCenterSnapshot {
     pub latest_undo: Option<UndoToken>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_persist_error: Option<UiError>,
+    #[serde(default)]
+    pub read_only_ceiling: bool,
     pub closed: bool,
 }
 
@@ -319,6 +384,12 @@ pub struct ActionCenterSnapshot {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ActionIntent {
+    /// Enforce or lift a read-only ceiling at the Rust `ActionCenter` boundary.
+    /// When `true`, all mutating commands are rejected with `UiErrorCode::PermissionDenied`
+    /// before emitting any `ActionWork`.
+    SetReadOnlyCeiling {
+        read_only: bool,
+    },
     /// Submit a generic typed command with an explicit UUIDv7 `command_id`.
     /// Duplicate clicks while an identical pending/queued command exists are deduplicated idempotently!
     Dispatch {
@@ -457,6 +528,11 @@ pub enum ActionFact {
         command_id: String,
         reason: String,
     },
+    CommandRejected {
+        command_id: String,
+        action_key: String,
+        error: UiError,
+    },
     Closed {
         unresolved_commands: Vec<PersistedPendingCommand>,
     },
@@ -487,6 +563,7 @@ pub struct ActionCenter {
     pending_close_unresolved: Option<Vec<PersistedPendingCommand>>,
     last_persist_error: Option<UiError>,
     latest_undo: Option<UndoToken>,
+    read_only_ceiling: bool,
     closing: bool,
     closed: bool,
 }
@@ -641,7 +718,7 @@ impl ActionCenter {
         self.active_by_entity
             .insert(entity_id, command_id.to_owned());
 
-        let work = if rec.action_key == "work.rate" || rec.action_key == "work.clearRating" {
+        let work = if is_rating_action_key(&rec.action_key) {
             let patch = serde_json::from_value::<RatingPatch>(rec.frozen.params.clone())
                 .unwrap_or(RatingPatch::Keep);
             ActionWork::ExecuteWorkRating {
@@ -718,7 +795,7 @@ impl ActionCenter {
             return;
         };
         let entity_id = rec.target_entity_id.clone();
-        let is_rating = rec.action_key == "work.rate" || rec.action_key == "work.clearRating";
+        let is_rating = is_rating_action_key(&rec.action_key);
         let prev_rating = rec.frozen.previous_rating100;
         let retain_playback = rec.frozen.active_filter_may_exclude;
 
@@ -833,6 +910,7 @@ impl Feature for ActionCenter {
             unresolved_count,
             latest_undo: self.latest_undo.clone(),
             last_persist_error: self.last_persist_error.clone(),
+            read_only_ceiling: self.read_only_ceiling,
             closed: self.closed,
         }
     }
@@ -912,6 +990,9 @@ impl Feature for ActionCenter {
         }
         match input {
             Input::Send(intent) => match intent {
+                ActionIntent::SetReadOnlyCeiling { read_only } => {
+                    self.read_only_ceiling = *read_only;
+                }
                 ActionIntent::Dispatch {
                     command_id,
                     category,
@@ -919,10 +1000,73 @@ impl Feature for ActionCenter {
                     frozen,
                     idempotent_reconcilable,
                 } => {
+                    let canonical = canonical_category_for_action_key(action_key);
+                    if let Some(expected_cat) = canonical
+                        && *category != expected_cat
+                    {
+                        let error = UiError::invalid_argument(format!(
+                            "action `{action_key}` category mismatch: expected `{expected_cat:?}`, got `{category:?}`"
+                        ));
+                        let now = cx.now_ms();
+                        self.commands.insert(
+                            command_id.clone(),
+                            ActionRecord {
+                                command_id: command_id.clone(),
+                                category: expected_cat,
+                                action_key: action_key.clone(),
+                                target_entity_id: frozen.target_entity_id.clone(),
+                                frozen: frozen.clone(),
+                                idempotent_reconcilable: *idempotent_reconcilable,
+                                status: CommandStatus::Failed {
+                                    error: error.clone(),
+                                },
+                                created_at_ms: now,
+                                updated_at_ms: now,
+                            },
+                        );
+                        cx.fact(ActionFact::CommandRejected {
+                            command_id: command_id.clone(),
+                            action_key: action_key.clone(),
+                            error,
+                        });
+                        return;
+                    }
+                    let effective_category = canonical.unwrap_or(*category);
+                    if self.read_only_ceiling
+                        && (effective_category.is_write()
+                            || canonical != Some(ActionCategory::ReadNav))
+                    {
+                        let error = UiError::permission_denied(format!(
+                            "action `{action_key}` rejected: read-only ceiling is active"
+                        ));
+                        let now = cx.now_ms();
+                        self.commands.insert(
+                            command_id.clone(),
+                            ActionRecord {
+                                command_id: command_id.clone(),
+                                category: effective_category,
+                                action_key: action_key.clone(),
+                                target_entity_id: frozen.target_entity_id.clone(),
+                                frozen: frozen.clone(),
+                                idempotent_reconcilable: *idempotent_reconcilable,
+                                status: CommandStatus::Failed {
+                                    error: error.clone(),
+                                },
+                                created_at_ms: now,
+                                updated_at_ms: now,
+                            },
+                        );
+                        cx.fact(ActionFact::CommandRejected {
+                            command_id: command_id.clone(),
+                            action_key: action_key.clone(),
+                            error,
+                        });
+                        return;
+                    }
                     let now = cx.now_ms();
                     let record = ActionRecord {
                         command_id: command_id.clone(),
-                        category: *category,
+                        category: effective_category,
                         action_key: action_key.clone(),
                         target_entity_id: frozen.target_entity_id.clone(),
                         frozen: frozen.clone(),
@@ -942,6 +1086,41 @@ impl Feature for ActionCenter {
                     input,
                     active_filter_may_exclude,
                 } => {
+                    if self.read_only_ceiling {
+                        let error = UiError::permission_denied(
+                            "work rating rejected: read-only ceiling is active",
+                        );
+                        let now = cx.now_ms();
+                        self.commands.insert(
+                            command_id.clone(),
+                            ActionRecord {
+                                command_id: command_id.clone(),
+                                category: ActionCategory::WorkWrite,
+                                action_key: "work.rate".into(),
+                                target_entity_id: work_id.clone(),
+                                frozen: FrozenActionTarget {
+                                    target_entity_id: work_id.clone(),
+                                    binding_id: binding_id.clone(),
+                                    expected_version: expected_version.clone(),
+                                    params: serde_json::Value::Null,
+                                    previous_rating100: *previous_rating100,
+                                    active_filter_may_exclude: *active_filter_may_exclude,
+                                },
+                                idempotent_reconcilable: true,
+                                status: CommandStatus::Failed {
+                                    error: error.clone(),
+                                },
+                                created_at_ms: now,
+                                updated_at_ms: now,
+                            },
+                        );
+                        cx.fact(ActionFact::CommandRejected {
+                            command_id: command_id.clone(),
+                            action_key: "work.rate".into(),
+                            error,
+                        });
+                        return;
+                    }
                     let patch = match input.to_rating_patch() {
                         Ok(p) => p,
                         Err(err) => {
@@ -1000,6 +1179,41 @@ impl Feature for ActionCenter {
                     new_command_id,
                     undo_token,
                 } => {
+                    if self.read_only_ceiling {
+                        let error = UiError::permission_denied(
+                            "work rating undo rejected: read-only ceiling is active",
+                        );
+                        let now = cx.now_ms();
+                        self.commands.insert(
+                            new_command_id.clone(),
+                            ActionRecord {
+                                command_id: new_command_id.clone(),
+                                category: ActionCategory::WorkWrite,
+                                action_key: "work.undo_rating".into(),
+                                target_entity_id: undo_token.work_id.clone(),
+                                frozen: FrozenActionTarget {
+                                    target_entity_id: undo_token.work_id.clone(),
+                                    binding_id: None,
+                                    expected_version: Some(undo_token.confirmed_version.clone()),
+                                    params: serde_json::Value::Null,
+                                    previous_rating100: None,
+                                    active_filter_may_exclude: false,
+                                },
+                                idempotent_reconcilable: true,
+                                status: CommandStatus::Failed {
+                                    error: error.clone(),
+                                },
+                                created_at_ms: now,
+                                updated_at_ms: now,
+                            },
+                        );
+                        cx.fact(ActionFact::CommandRejected {
+                            command_id: new_command_id.clone(),
+                            action_key: "work.undo_rating".into(),
+                            error,
+                        });
+                        return;
+                    }
                     let patch = match undo_token.restore_rating100 {
                         Some(v) => RatingPatch::Set { value: v },
                         None => RatingPatch::Clear,

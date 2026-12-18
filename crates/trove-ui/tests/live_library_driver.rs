@@ -1630,3 +1630,469 @@ async fn live_view_session_media_resolution_verifies_binding_and_detects_drift()
 
     session.close().await.unwrap();
 }
+
+// ============================================================================
+// 11. Apple P1 #14: Real SQLite SortByField flips recent_imports rows Asc/Desc
+// ============================================================================
+
+#[tokio::test]
+async fn live_recent_imports_sort_by_field_flips_order_and_rejects_invalid() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_owner, library) = open_local_library(&dir, "live-sort-by-field").await;
+
+    let seed_work = |title: &'static str, rating: i64, day: i64| {
+        let lib = library.clone();
+        async move {
+            seed_work_with_artifacts(
+                &lib,
+                title,
+                Some(rating),
+                vec![SeededArtifactSpec {
+                    title: "main",
+                    media_kind: "image",
+                    media_mime: "image/jpeg",
+                    page_ordinal: 1,
+                    latest_import_ms: Some(day),
+                    first_import_ms: Some(day),
+                    representations: vec![("img.jpg", "orig", true, 1024)],
+                }],
+            )
+            .await
+        }
+    };
+
+    let (w_charlie, _, _) = seed_work("Charlie", 20, DAY_YESTERDAY_MS).await;
+    let (w_alpha, _, _) = seed_work("Alpha", 100, DAY_TODAY_MS).await;
+    let (w_bravo, _, _) = seed_work("Bravo", 60, DAY_TODAY_MS).await;
+
+    let spec = preset_spec("recent_imports");
+    let session = LiveViewSession::start("live-sort", "recent_imports", spec, library.clone())
+        .expect("start LiveViewSession");
+    let mut updates = session.updates();
+
+    session
+        .dispatch(ViewIntent::RequestPage {
+            direction: PageRequestDirection::Initial,
+        })
+        .await
+        .unwrap();
+    let initial = wait_until(&mut updates, |v| v.phase == ViewPhase::Ready).await;
+    assert_eq!(initial.rows.len(), 3);
+
+    // Sort by `work.rating100` Ascending -> Charlie (20), Bravo (60), Alpha (100)
+    session
+        .dispatch(ViewIntent::SortByField {
+            field_key: "work.rating100".into(),
+            direction: Some(SortDirection::Asc),
+        })
+        .await
+        .unwrap();
+    let asc_rating = wait_until(&mut updates, |v| {
+        v.phase == ViewPhase::Ready
+            && v.active_sort_field.as_deref() == Some("work.rating100")
+            && v.active_sort_direction == Some(SortDirection::Asc)
+    })
+    .await;
+    let asc_ids: Vec<&str> = asc_rating
+        .rows
+        .iter()
+        .filter_map(|r| r.work_id.as_deref())
+        .collect();
+    assert_eq!(
+        asc_ids,
+        vec![w_charlie.as_str(), w_bravo.as_str(), w_alpha.as_str()]
+    );
+
+    // Toggle `work.rating100` (direction: None) -> Descending: Alpha (100), Bravo (60), Charlie (20)
+    session
+        .dispatch(ViewIntent::SortByField {
+            field_key: "work.rating100".into(),
+            direction: None,
+        })
+        .await
+        .unwrap();
+    let desc_rating = wait_until(&mut updates, |v| {
+        v.phase == ViewPhase::Ready
+            && v.active_sort_field.as_deref() == Some("work.rating100")
+            && v.active_sort_direction == Some(SortDirection::Desc)
+    })
+    .await;
+    let desc_ids: Vec<&str> = desc_rating
+        .rows
+        .iter()
+        .filter_map(|r| r.work_id.as_deref())
+        .collect();
+    assert_eq!(
+        desc_ids,
+        vec![w_alpha.as_str(), w_bravo.as_str(), w_charlie.as_str()]
+    );
+
+    // Sort by `work.title` Asc & Desc -> Alpha, Bravo, Charlie <-> Charlie, Bravo, Alpha
+    session
+        .dispatch(ViewIntent::SortByField {
+            field_key: "work.title".into(),
+            direction: Some(SortDirection::Asc),
+        })
+        .await
+        .unwrap();
+    let asc_title = wait_until(&mut updates, |v| {
+        v.phase == ViewPhase::Ready
+            && v.active_sort_field.as_deref() == Some("work.title")
+            && v.active_sort_direction == Some(SortDirection::Asc)
+    })
+    .await;
+    let asc_titles: Vec<&str> = asc_title.rows.iter().map(|r| r.title.as_str()).collect();
+    assert_eq!(asc_titles, vec!["Alpha", "Bravo", "Charlie"]);
+
+    session
+        .dispatch(ViewIntent::SortByField {
+            field_key: "work.title".into(),
+            direction: Some(SortDirection::Desc),
+        })
+        .await
+        .unwrap();
+    let desc_title = wait_until(&mut updates, |v| {
+        v.phase == ViewPhase::Ready
+            && v.active_sort_field.as_deref() == Some("work.title")
+            && v.active_sort_direction == Some(SortDirection::Desc)
+    })
+    .await;
+    let desc_titles: Vec<&str> = desc_title.rows.iter().map(|r| r.title.as_str()).collect();
+    assert_eq!(desc_titles, vec!["Charlie", "Bravo", "Alpha"]);
+
+    // Rejecting unregistered & non-sortable fields leaves current sort intact!
+    let prev_gen = desc_title.generation;
+    session
+        .dispatch(ViewIntent::SortByField {
+            field_key: "work.doesNotExist".into(),
+            direction: None,
+        })
+        .await
+        .unwrap();
+    session
+        .dispatch(ViewIntent::SortByField {
+            field_key: "work.tags".into(),
+            direction: None,
+        })
+        .await
+        .unwrap();
+    let snap_after = session.snapshot().unwrap().view;
+    assert_eq!(snap_after.generation, prev_gen);
+    assert_eq!(snap_after.active_sort_field.as_deref(), Some("work.title"));
+    assert_eq!(snap_after.active_sort_direction, Some(SortDirection::Desc));
+
+    session.close().await.unwrap();
+}
+
+// ============================================================================
+// 12. Apple P1 #10: Shared File multi-Work disambiguation resolves Work B's binding
+// ============================================================================
+
+#[tokio::test]
+async fn live_inspector_multi_work_disambiguation_resolves_exact_candidate_binding() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_owner, library) = open_local_library(&dir, "live-multi-work-disambig").await;
+
+    let shared_hash = blake3::hash(b"shared-media-file-bytes").to_hex().to_string();
+    let mut work_a_props = ItemProperties::new();
+    work_a_props.insert(RATING100.into(), json!(40));
+    let mut work_b_props = ItemProperties::new();
+    work_b_props.insert(RATING100.into(), json!(100));
+
+    let mut art_props = ItemProperties::new();
+    art_props.insert(MEDIA_KIND.into(), json!("image"));
+    art_props.insert(MEDIA_MIME.into(), json!("image/png"));
+    art_props.insert(PAGE_ORDINAL.into(), json!(1));
+
+    let mut bind_a_props = ItemProperties::new();
+    bind_a_props.insert(IS_PREFERRED.into(), json!(true));
+    bind_a_props.insert(VARIANT_KEY.into(), json!("orig-a"));
+    let mut bind_b_props = ItemProperties::new();
+    bind_b_props.insert(IS_PREFERRED.into(), json!(true));
+    bind_b_props.insert(VARIANT_KEY.into(), json!("orig-b"));
+
+    let created = library
+        .apply(
+            new_id(),
+            None,
+            vec![
+                ItemMutation::Create {
+                    temp_id: "file-shared".into(),
+                    kind: ItemContentKind::File,
+                    types: vec![catalog::CATALOG_TYPE.into(), FILE_TYPE.into()],
+                    title: "shared-photo.png".into(),
+                    properties: Default::default(),
+                    file: Some(ItemFile {
+                        hash: shared_hash.clone(),
+                        size: 4096,
+                        media_type: "image/png".into(),
+                    }),
+                },
+                ItemMutation::Create {
+                    temp_id: "work-a".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![catalog::CATALOG_TYPE.into(), WORK_TYPE.into()],
+                    title: "Work A".into(),
+                    properties: work_a_props,
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "art-a".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![catalog::CATALOG_TYPE.into(), ARTIFACT_TYPE.into()],
+                    title: "Art A".into(),
+                    properties: art_props.clone(),
+                    file: None,
+                },
+                ItemMutation::Link {
+                    temp_id: "wa".into(),
+                    parent: ItemRef::Temp("work-a".into()),
+                    child: ItemRef::Temp("art-a".into()),
+                    relation: WORK_ARTIFACT_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "bind-a".into(),
+                    parent: ItemRef::Temp("art-a".into()),
+                    child: ItemRef::Temp("file-shared".into()),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: bind_a_props,
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Create {
+                    temp_id: "work-b".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![catalog::CATALOG_TYPE.into(), WORK_TYPE.into()],
+                    title: "Work B".into(),
+                    properties: work_b_props,
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "art-b".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![catalog::CATALOG_TYPE.into(), ARTIFACT_TYPE.into()],
+                    title: "Art B".into(),
+                    properties: art_props,
+                    file: None,
+                },
+                ItemMutation::Link {
+                    temp_id: "wb".into(),
+                    parent: ItemRef::Temp("work-b".into()),
+                    child: ItemRef::Temp("art-b".into()),
+                    relation: WORK_ARTIFACT_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: Default::default(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "bind-b".into(),
+                    parent: ItemRef::Temp("art-b".into()),
+                    child: ItemRef::Temp("file-shared".into()),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: bind_b_props,
+                    order: ItemOrderTarget::End,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+
+    let file_id = created.created_items["file-shared"].clone();
+    let work_a_id = created.created_items["work-a"].clone();
+    let work_b_id = created.created_items["work-b"].clone();
+    let art_b_id = created.created_items["art-b"].clone();
+
+    let inspector = LiveInspectorSession::start(library.clone()).unwrap();
+    let mut insp_updates = inspector.updates();
+    inspector
+        .dispatch(InspectorIntent::Select {
+            target: InspectorTarget {
+                row_id: file_id.clone(),
+                item_id: Some(file_id.clone()),
+                work_id: None,
+                artifact_id: None,
+                binding_id: None,
+                file_id: Some(file_id.clone()),
+                expected_hash: Some(shared_hash.clone()),
+                expected_size: Some(4096),
+            },
+        })
+        .await
+        .unwrap();
+    let ready = wait_until(&mut insp_updates, |v| v.phase == InspectorPhase::Ready).await;
+    let detail = ready.detail.as_ref().unwrap();
+    let (cand_a, cand_b) = match &detail.disambiguation {
+        DisambiguationState::AmbiguousMultiWork { candidates, .. } => {
+            assert_eq!(candidates.len(), 2);
+            let a = candidates
+                .iter()
+                .find(|c| c.work_id == work_a_id)
+                .unwrap()
+                .clone();
+            let b = candidates
+                .iter()
+                .find(|c| c.work_id == work_b_id)
+                .unwrap()
+                .clone();
+            (a, b)
+        }
+        other => panic!("expected AmbiguousMultiWork, got {other:?}"),
+    };
+    assert_ne!(cand_a.binding_id, cand_b.binding_id);
+    assert_eq!(cand_b.artifact_id, art_b_id);
+
+    // Select Work B -> Inspector resolves Work B's exact artifact_id & binding_id!
+    inspector
+        .dispatch(InspectorIntent::SelectDisambiguatedWork {
+            work_id: work_b_id.clone(),
+        })
+        .await
+        .unwrap();
+    let after_disambig = wait_until(&mut insp_updates, |v| {
+        v.resolved_work_id.as_deref() == Some(work_b_id.as_str())
+    })
+    .await;
+    assert_eq!(
+        after_disambig.resolved_artifact_id.as_deref(),
+        Some(cand_b.artifact_id.as_str())
+    );
+    assert_eq!(
+        after_disambig.resolved_binding_id.as_deref(),
+        Some(cand_b.binding_id.as_str())
+    );
+    let member_b = &after_disambig.detail.as_ref().unwrap().members[0];
+    assert_eq!(member_b.artifact_id, cand_b.artifact_id);
+    assert_eq!(member_b.binding_id, cand_b.binding_id);
+
+    // Opening media with the disambiguated member binding resolves Work B's exact binding B2!
+    let resolved = execute_view_work(
+        &library,
+        ViewWork::ResolveOpenMedia {
+            session_id: "sess-disambig".into(),
+            generation: 1,
+            row_id: file_id.clone(),
+            row_title: member_b.title.clone(),
+            work_id: after_disambig.resolved_work_id.clone(),
+            item_id: Some(file_id.clone()),
+            binding: Some(Box::new(RowBinding {
+                artifact_id: Some(member_b.artifact_id.clone()),
+                binding_id: Some(member_b.binding_id.clone()),
+                file_id: Some(member_b.file_id.clone()),
+                expected_hash: Some(member_b.expected_hash.clone()),
+                expected_size: Some(member_b.expected_size),
+                entry_identity: None,
+                directory_key: None,
+                alias_occurrence: None,
+                is_directory: false,
+            })),
+            member_index: None,
+            scope: ItemQueryScope::All,
+            read_version: None,
+        },
+    )
+    .await;
+    match resolved {
+        ViewReply::MediaResolved { target, .. } => {
+            assert_eq!(target.work_id.as_deref(), Some(work_b_id.as_str()));
+            assert_eq!(
+                target.artifact_id.as_deref(),
+                Some(cand_b.artifact_id.as_str())
+            );
+            assert_eq!(
+                target.binding_id.as_deref(),
+                Some(cand_b.binding_id.as_str())
+            );
+            assert_eq!(target.file_id, file_id);
+        }
+        other => panic!("expected MediaResolved for Work B, got {other:?}"),
+    }
+
+    inspector.close().await.unwrap();
+}
+
+// ============================================================================
+// 13. Wave 3B P1 #18: Batch works view displays ONLY explicit authorized work_ids
+// ============================================================================
+
+#[tokio::test]
+async fn live_batch_works_view_displays_only_authorized_imported_works() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_owner, library) = open_local_library(&dir, "live-batch-view").await;
+
+    let (w1, _, _) = seed_work_with_artifacts(
+        &library,
+        "Batch Work 1",
+        None,
+        vec![SeededArtifactSpec {
+            title: "p1",
+            media_kind: "image",
+            media_mime: "image/jpeg",
+            page_ordinal: 1,
+            latest_import_ms: Some(DAY_TODAY_MS),
+            first_import_ms: Some(DAY_TODAY_MS),
+            representations: vec![("p1.jpg", "orig", true, 512)],
+        }],
+    )
+    .await;
+    let (_w2_excluded, _, _) = seed_work_with_artifacts(
+        &library,
+        "Unrelated Work 2",
+        None,
+        vec![SeededArtifactSpec {
+            title: "p2",
+            media_kind: "image",
+            media_mime: "image/jpeg",
+            page_ordinal: 1,
+            latest_import_ms: Some(DAY_TODAY_MS),
+            first_import_ms: Some(DAY_TODAY_MS),
+            representations: vec![("p2.jpg", "orig", true, 512)],
+        }],
+    )
+    .await;
+    let (w3, _, _) = seed_work_with_artifacts(
+        &library,
+        "Batch Work 3",
+        None,
+        vec![SeededArtifactSpec {
+            title: "p3",
+            media_kind: "image",
+            media_mime: "image/jpeg",
+            page_ordinal: 1,
+            latest_import_ms: Some(DAY_YESTERDAY_MS),
+            first_import_ms: Some(DAY_YESTERDAY_MS),
+            representations: vec![("p3.jpg", "orig", true, 512)],
+        }],
+    )
+    .await;
+
+    let spec = build_batch_works_view_spec("run-batch-42", &[w1.clone(), w3.clone()])
+        .expect("valid batch works view spec");
+    let session = LiveViewSession::start("live-batch", "batch:run-batch-42", spec, library.clone())
+        .expect("start batch LiveViewSession");
+    let mut updates = session.updates();
+    session
+        .dispatch(ViewIntent::RequestPage {
+            direction: PageRequestDirection::Initial,
+        })
+        .await
+        .unwrap();
+    let snap = wait_until(&mut updates, |v| v.phase == ViewPhase::Ready).await;
+    let returned_ids: std::collections::BTreeSet<&str> = snap
+        .rows
+        .iter()
+        .filter_map(|r| r.work_id.as_deref())
+        .collect();
+    assert_eq!(returned_ids.len(), 2);
+    assert!(returned_ids.contains(w1.as_str()));
+    assert!(returned_ids.contains(w3.as_str()));
+
+    session.close().await.unwrap();
+}

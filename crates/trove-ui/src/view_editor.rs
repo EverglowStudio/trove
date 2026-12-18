@@ -162,6 +162,21 @@ pub enum ViewEditorPhase {
     },
 }
 
+/// Deterministic canonical digest string for an optional `ItemVersion` used to bind
+/// `ConfirmMountChanges` strictly to the reviewed base version (Wave 3B P0 #3).
+pub fn canonical_item_version_digest(version: Option<&ItemVersion>) -> Option<String> {
+    let ver = version?;
+    let mut pairs: Vec<(u64, u32)> = ver.iter().map(|p| (p.peer_id, p.counter)).collect();
+    pairs.sort_unstable();
+    Some(
+        pairs
+            .into_iter()
+            .map(|(peer_id, counter)| format!("{peer_id}:{counter}"))
+            .collect::<Vec<_>>()
+            .join(","),
+    )
+}
+
 /// Snapshot emitted by `ViewEditorSession`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -179,6 +194,10 @@ pub struct ViewEditorSnapshot {
     pub mount_plan_changed: bool,
     pub mount_confirmation_required: bool,
     pub mount_changes_confirmed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_version_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preview_proposed_mount_digest: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preview: Option<ViewPreviewResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -273,7 +292,14 @@ pub enum ViewEditorIntent {
     /// Run isolated preview query + mount diff check (zero writes or mount publish).
     RequestPreview,
     /// Explicitly confirm mount publication changes after inspecting `MountDiffPreview`.
-    ConfirmMountChanges,
+    /// When `proposed_digest` or `base_version_digest` is supplied, strictly verifies it matches
+    /// the reviewed preview proof and current draft/base version (Wave 3B P0 #3).
+    ConfirmMountChanges {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        proposed_digest: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        base_version_digest: Option<String>,
+    },
     /// Save in place using OCC `expected_version`.
     Save {
         command_id: String,
@@ -890,6 +916,11 @@ impl Feature for ViewEditorSession {
             mount_plan_changed: self.mount_plan_changed,
             mount_confirmation_required: self.mount_confirmation_required(),
             mount_changes_confirmed: self.has_valid_mount_confirmation(),
+            base_version_digest: canonical_item_version_digest(self.expected_version.as_ref()),
+            preview_proposed_mount_digest: self
+                .last_successful_preview
+                .as_ref()
+                .and_then(|proof| proof.proposed_digest.clone()),
             preview: self.preview.clone(),
             last_rerandomized_scope: self.last_rerandomized_scope.clone(),
         }
@@ -1117,6 +1148,14 @@ impl Feature for ViewEditorSession {
                     self.draft.mount = mount.as_deref().cloned();
                     self.confirmed_mount = None;
                     self.last_successful_preview = None;
+                    cx.cancel_slot(&mut self.preview_slot);
+                    self.in_flight_preview = None;
+                    if let Some(preview) = &mut self.preview {
+                        preview.mount_diff = None;
+                    }
+                    if matches!(self.phase, ViewEditorPhase::Previewing) {
+                        self.phase = ViewEditorPhase::Editing;
+                    }
                     self.recompute_validation();
                 }
                 ViewEditorIntent::RequestPreview => {
@@ -1129,13 +1168,49 @@ impl Feature for ViewEditorSession {
                     }
                     self.dispatch_isolated_preview(cx);
                 }
-                ViewEditorIntent::ConfirmMountChanges => {
+                ViewEditorIntent::ConfirmMountChanges {
+                    proposed_digest,
+                    base_version_digest,
+                } => {
                     self.recompute_validation();
                     if !self.has_matching_successful_preview() {
                         self.confirmed_mount = None;
                         cx.fact(ViewEditorFact::ValidationBlocked {
                             errors: vec![
                                 "mount confirmation requires a matching successful preview for the current draft and base version"
+                                    .into(),
+                            ],
+                        });
+                        return;
+                    }
+                    let Some(proof) = self.last_successful_preview.as_ref() else {
+                        self.confirmed_mount = None;
+                        cx.fact(ViewEditorFact::ValidationBlocked {
+                            errors: vec!["missing reviewed mount preview proof".into()],
+                        });
+                        return;
+                    };
+                    if let Some(supplied_proposed) = proposed_digest
+                        && proof.proposed_digest.as_deref() != Some(supplied_proposed.as_str())
+                    {
+                        self.confirmed_mount = None;
+                        cx.fact(ViewEditorFact::ValidationBlocked {
+                            errors: vec![
+                                "mount confirmation proposed_digest does not match reviewed preview"
+                                    .into(),
+                            ],
+                        });
+                        return;
+                    }
+                    let current_base_digest =
+                        canonical_item_version_digest(proof.base_version.as_ref());
+                    if let Some(supplied_base) = base_version_digest
+                        && current_base_digest.as_deref() != Some(supplied_base.as_str())
+                    {
+                        self.confirmed_mount = None;
+                        cx.fact(ViewEditorFact::ValidationBlocked {
+                            errors: vec![
+                                "mount confirmation base_version_digest does not match reviewed base version"
                                     .into(),
                             ],
                         });

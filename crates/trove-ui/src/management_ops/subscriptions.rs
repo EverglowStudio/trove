@@ -6,6 +6,7 @@
 //! and `PaidSyncPreviewState` rejecting expired previews & forbidding disabling missing
 //! items when `complete == false`.
 
+use super::activity::JobObservationKey;
 use super::routes::{EffectiveRouteDisplay, RouteChoiceValue};
 use crate::error::UiError;
 use rust_state::{Context, Feature, Input, TaskId};
@@ -15,6 +16,9 @@ use trove_core::library::{
     catalog::{SubscriptionConfig, SubscriptionDraft},
     views::ProviderManifestMetadata,
 };
+
+/// Canonical job observation namespace for Trove management jobs (Wave 3B P0 #5).
+pub const CANONICAL_OBSERVATION_NAMESPACE: &str = "trove";
 
 /// Account option scoped strictly to one provider group (C01: no cross-group leakage).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,6 +159,15 @@ pub struct SubscriptionRowState {
     pub live_progress: Option<SubscriptionLiveProgress>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub run_now: Option<RunNowState>,
+    /// Rust-computed eligibility flag for withdrawing a pending RunNow wakeup (Wave 3B P0 #5).
+    #[serde(default)]
+    pub can_withdraw_pending: bool,
+    /// Rust-computed eligibility flag for explicitly cancelling an active running job (Wave 3B P0 #5).
+    #[serde(default)]
+    pub can_cancel_active_job: bool,
+    /// Authoritative shared observation key using canonical namespace `"trove"` when a run is active.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation_key: Option<JobObservationKey>,
     /// Plane 4: Most recent settled run summary (`None` = "No runs yet"; preserved across active runs!).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_settled_run: Option<SettledRunSummary>,
@@ -275,6 +288,12 @@ pub struct PaidSyncPreviewState {
     pub created_at_ms: u64,
     pub expires_at_ms: u64,
     pub complete: bool,
+    /// Rust-computed expiry flag evaluated against the authoritative Rust clock (Wave 3B P0 #5).
+    #[serde(default)]
+    pub is_expired: bool,
+    /// Rust-computed eligibility for `pause_missing`: strictly `complete && !is_expired` (Wave 3B P0 #5).
+    #[serde(default)]
+    pub can_apply_pause_missing: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incomplete_reason: Option<String>,
     pub items: Vec<PaidSyncPreviewItemState>,
@@ -376,6 +395,10 @@ pub struct SubscriptionOpsSnapshot {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SubscriptionOpsIntent {
+    /// Update authoritative executor `node_id` resolved from connected management backend (Wave 3B P1 #7).
+    SetNodeId {
+        node_id: String,
+    },
     LoadProviderGroups,
     LoadGroupPage {
         provider_id: String,
@@ -419,9 +442,12 @@ pub enum SubscriptionOpsIntent {
     },
     ReconcileRunNow,
     /// Mirror live progress from shared `ActivitySession` without modifying config or settled history (F04).
+    /// When `settled == true`, clears transient active RunNow & cancel controls cleanly (Wave 3B P1 #14).
     SyncLiveProgress {
         subscription_id: String,
         progress: Option<SubscriptionLiveProgress>,
+        #[serde(default)]
+        settled: bool,
     },
     /// Request read-only paid-subscription inventory preview (C03).
     RequestPaidSyncPreview {
@@ -516,6 +542,8 @@ pub enum SubscriptionOpsWork {
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum SubscriptionOpsReply {
     ProviderGroupsLoaded {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        node_id: Option<String>,
         groups: Vec<ProviderGroupState>,
     },
     GroupPageLoaded {
@@ -636,6 +664,7 @@ pub struct SubscriptionOps {
     paid_sync_apply_tasks: BTreeMap<String, (String, TaskId)>,
     /// Dedicated per-subscription RunNow tracking independent of paginated rows (P1-20).
     run_now_tracker: BTreeMap<String, TrackedRunNow>,
+    last_clock_ms: u64,
     loading_groups: bool,
     last_error: Option<UiError>,
     closed: bool,
@@ -654,6 +683,7 @@ impl SubscriptionOps {
             paid_sync_preview_slot: None,
             paid_sync_apply_tasks: BTreeMap::new(),
             run_now_tracker: BTreeMap::new(),
+            last_clock_ms: 0,
             loading_groups: false,
             last_error: None,
             closed: false,
@@ -669,6 +699,19 @@ impl SubscriptionOps {
         self.run_now_tracker.get(subscription_id).map(|t| &t.state)
     }
 
+    fn effective_clock_ms(&self, preview: &PaidSyncPreviewState) -> u64 {
+        const EPOCH_MS_THRESHOLD: u64 = 1_000_000_000_000;
+        if preview.expires_at_ms >= EPOCH_MS_THRESHOLD && self.last_clock_ms < EPOCH_MS_THRESHOLD {
+            let wall_ms = web_time::SystemTime::now()
+                .duration_since(web_time::UNIX_EPOCH)
+                .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+                .unwrap_or(0);
+            wall_ms.max(self.last_clock_ms)
+        } else {
+            self.last_clock_ms
+        }
+    }
+
     fn apply_tracked_run_now_to_row(&self, row: &mut SubscriptionRowState) {
         if let Some(tracked) = self.run_now_tracker.get(&row.subscription_id) {
             row.run_now = Some(tracked.state.clone());
@@ -678,6 +721,22 @@ impl SubscriptionOps {
                 row.active_run_command_id = Some(run_cmd.to_owned());
             }
         }
+        row.can_withdraw_pending = row
+            .run_now
+            .as_ref()
+            .is_some_and(RunNowState::can_withdraw_pending);
+        let active_cmd = row.active_run_command_id.as_deref().or_else(|| {
+            row.run_now
+                .as_ref()
+                .and_then(RunNowState::run_command_id)
+        });
+        row.can_cancel_active_job = active_cmd.is_some();
+        row.observation_key = active_cmd.map(|cmd| JobObservationKey {
+            node_id: self.node_id.clone(),
+            workspace_id: self.workspace_id.clone(),
+            namespace: CANONICAL_OBSERVATION_NAMESPACE.to_owned(),
+            run_command_id: cmd.to_owned(),
+        });
     }
 
     fn find_row_mut(&mut self, subscription_id: &str) -> Option<&mut SubscriptionRowState> {
@@ -716,11 +775,17 @@ impl Feature for SubscriptionOps {
                 g
             })
             .collect();
+        let paid_sync_preview = self.paid_sync_preview.clone().map(|mut pv| {
+            let now_ms = self.effective_clock_ms(&pv);
+            pv.is_expired = pv.is_expired(now_ms);
+            pv.can_apply_pause_missing = pv.complete && !pv.is_expired;
+            pv
+        });
         SubscriptionOpsSnapshot {
             node_id: self.node_id.clone(),
             workspace_id: self.workspace_id.clone(),
             groups,
-            paid_sync_preview: self.paid_sync_preview.clone(),
+            paid_sync_preview,
             last_paid_sync_receipt: self.last_paid_sync_receipt.clone(),
             in_flight_paid_sync_applies: self.paid_sync_apply_tasks.keys().cloned().collect(),
             loading_groups: self.loading_groups,
@@ -762,8 +827,15 @@ impl Feature for SubscriptionOps {
         if self.closed {
             return;
         }
+        self.last_clock_ms = cx.now_ms();
         match input {
             Input::Send(intent) => match intent {
+                SubscriptionOpsIntent::SetNodeId { node_id } => {
+                    let trimmed = node_id.trim();
+                    if !trimmed.is_empty() {
+                        self.node_id = trimmed.to_owned();
+                    }
+                }
                 SubscriptionOpsIntent::LoadProviderGroups => {
                     self.loading_groups = true;
                     self.last_error = None;
@@ -1025,10 +1097,32 @@ impl Feature for SubscriptionOps {
                 SubscriptionOpsIntent::SyncLiveProgress {
                     subscription_id,
                     progress,
+                    settled,
                 } => {
                     // Updates ONLY transient live progress on the matching row —
                     // NEVER writes back into `draft` and NEVER erases `last_settled_run` (F04)!
-                    if let Some(row) = self.find_row_mut(subscription_id) {
+                    if *settled {
+                        if let Some(tracked) = self.run_now_tracker.get(subscription_id)
+                            && tracked.state.run_command_id().is_some()
+                        {
+                            self.run_now_tracker.remove(subscription_id);
+                        }
+                        if let Some(row) = self.find_row_mut(subscription_id) {
+                            row.live_progress = None;
+                            row.active_run_command_id = None;
+                            row.active_route_choice = None;
+                            if row
+                                .run_now
+                                .as_ref()
+                                .is_some_and(|st| st.run_command_id().is_some())
+                            {
+                                row.run_now = None;
+                            }
+                        }
+                    } else if let Some(row) = self.find_row_mut(subscription_id) {
+                        if let Some(live) = progress {
+                            row.active_run_command_id = Some(live.run_command_id.clone());
+                        }
                         row.live_progress = progress.clone();
                     }
                 }
@@ -1094,7 +1188,8 @@ impl Feature for SubscriptionOps {
                         cx.fact(SubscriptionOpsFact::PaidSyncRejected { reason });
                         return;
                     }
-                    if let Err(err) = preview.validate_apply(cx.now_ms(), *pause_missing) {
+                    let effective_now = self.effective_clock_ms(preview);
+                    if let Err(err) = preview.validate_apply(effective_now, *pause_missing) {
                         self.last_error = Some(err.clone());
                         cx.fact(SubscriptionOpsFact::PaidSyncRejected {
                             reason: err.message,
@@ -1155,9 +1250,14 @@ impl Feature for SubscriptionOps {
                 }
             },
             Input::Receive { id, reply } => match reply {
-                SubscriptionOpsReply::ProviderGroupsLoaded { groups } => {
+                SubscriptionOpsReply::ProviderGroupsLoaded { node_id, groups } => {
                     if self.groups_slot == Some(*id) {
                         self.groups_slot = None;
+                    }
+                    if let Some(nid) = node_id
+                        && !nid.trim().is_empty()
+                    {
+                        self.node_id = nid.trim().to_owned();
                     }
                     self.loading_groups = false;
                     self.last_error = None;

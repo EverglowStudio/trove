@@ -19,10 +19,10 @@ pub use routes::{
     mask_route_subscription_label, resolve_effective_route,
 };
 pub use subscriptions::{
-    PaidSyncApplyReceiptState, PaidSyncItemStatus, PaidSyncPreviewItemState, PaidSyncPreviewState,
-    PaidSyncReconcileItemState, PaidSyncReconcileOutcome, ProviderAccountOption,
-    ProviderGroupState, RunNowState, SettledRunSummary, SubscriptionLiveProgress, SubscriptionOps,
-    SubscriptionOpsFact, SubscriptionOpsIntent, SubscriptionOpsMetric, SubscriptionOpsReply,
-    SubscriptionOpsSnapshot, SubscriptionOpsWork, SubscriptionRowState,
-    validate_subscription_draft,
+    CANONICAL_OBSERVATION_NAMESPACE, PaidSyncApplyReceiptState, PaidSyncItemStatus,
+    PaidSyncPreviewItemState, PaidSyncPreviewState, PaidSyncReconcileItemState,
+    PaidSyncReconcileOutcome, ProviderAccountOption, ProviderGroupState, RunNowState,
+    SettledRunSummary, SubscriptionLiveProgress, SubscriptionOps, SubscriptionOpsFact,
+    SubscriptionOpsIntent, SubscriptionOpsMetric, SubscriptionOpsReply, SubscriptionOpsSnapshot,
+    SubscriptionOpsWork, SubscriptionRowState, validate_subscription_draft,
 };

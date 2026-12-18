@@ -42,6 +42,27 @@ pub struct TroveLibrary {
     inner: Arc<runtime::Runtime>,
 }
 
+#[cfg(target_arch = "wasm32")]
+#[uniffi::export]
+impl TroveLibrary {
+    /// Open or initialize a production OPFS-backed SQLite Trove library on `wasm32`.
+    ///
+    /// When `create == false`, refuses to initialize an uninitialized/missing database
+    /// (`LibraryError::NotFound`). When `create == true`, initializes an empty valid Trove
+    /// catalog & view schema with zero sample fixtures.
+    #[uniffi::constructor]
+    pub async fn open_opfs(
+        storage_key: String,
+        workspace_id: String,
+        create: bool,
+    ) -> Result<Arc<Self>, LibraryError> {
+        weft_core::spawn(web::open_opfs(storage_key, workspace_id, create))
+            .wait()
+            .await
+            .map_err(|_| LibraryError::Worker)?
+    }
+}
+
 #[cfg(all(feature = "library-example", any(unix, target_arch = "wasm32")))]
 #[uniffi::export]
 impl TroveLibrary {

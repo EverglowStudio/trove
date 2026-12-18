@@ -81,11 +81,59 @@ pub(super) enum Web {
         io: Arc<dyn LibraryRangeIo>,
         cleanup: Arc<Mutex<Option<LibraryRangeIoError>>>,
     },
-    #[cfg(all(feature = "library-example", target_arch = "wasm32"))]
+    #[cfg(target_arch = "wasm32")]
     Opfs {
         owner: Arc<weft_core::service::Owner>,
-        handle: web_sys::FileSystemFileHandle,
+        #[cfg(feature = "library-example")]
+        example_handle: Option<web_sys::FileSystemFileHandle>,
     },
+}
+
+#[cfg(target_arch = "wasm32")]
+pub(super) async fn open_opfs(
+    storage_key: String,
+    workspace_id: String,
+    create: bool,
+) -> Result<Arc<TroveLibrary>, LibraryError> {
+    if !super::valid_scope(&storage_key) || !super::valid_scope(&workspace_id) {
+        return Err(LibraryError::InvalidInput);
+    }
+    let owner = weft_core::service::Owner::open(&format!("sqlite:trove-{storage_key}.db")).await?;
+    let client = Client::direct(owner.clone());
+    let prepared = async {
+        let library = trove_core::library::Library::new(client.clone(), workspace_id.clone());
+        let state = library.state().await?;
+        if state.head == 0 {
+            if !create {
+                return Err(LibraryError::NotFound);
+            }
+            let cat_res = library.catalog().initialize().await?;
+            if !cat_res.receipt.durable {
+                return Err(LibraryError::Storage);
+            }
+            let view_res = library.view_store().initialize().await?;
+            if !view_res.receipt.durable {
+                return Err(LibraryError::Storage);
+            }
+        }
+        Ok::<(), LibraryError>(())
+    }
+    .await;
+    if let Err(error) = prepared {
+        let closed = client.close().await;
+        owner.close().await?;
+        return Err(if closed { error } else { LibraryError::Worker });
+    }
+    assemble(
+        client,
+        workspace_id,
+        Web::Opfs {
+            owner,
+            #[cfg(feature = "library-example")]
+            example_handle: None,
+        },
+    )
+    .await
 }
 
 pub(super) async fn open_owned(
@@ -209,9 +257,20 @@ impl Web {
                     representation.clone(),
                 ))
             }
-            #[cfg(all(feature = "library-example", target_arch = "wasm32"))]
-            Self::Opfs { handle, .. } => {
-                super::example::source(handle, &file, representation.clone()).await?
+            #[cfg(target_arch = "wasm32")]
+            Self::Opfs {
+                #[cfg(feature = "library-example")]
+                example_handle,
+                ..
+            } => {
+                #[cfg(feature = "library-example")]
+                if let Some(handle) = example_handle {
+                    super::example::source(handle, &file, representation.clone()).await?
+                } else {
+                    return Err(LibraryError::Unsupported);
+                }
+                #[cfg(not(feature = "library-example"))]
+                return Err(LibraryError::Unsupported);
             }
         };
         let inner = match MediaSession::open(source.clone()) {
@@ -261,7 +320,7 @@ impl Web {
                     record(&mut report, source::io_error(error).into());
                 }
             }
-            #[cfg(all(feature = "library-example", target_arch = "wasm32"))]
+            #[cfg(target_arch = "wasm32")]
             Self::Opfs { .. } => {}
         }
         report.client_cleanup_acknowledged = client.close().await;
@@ -272,7 +331,7 @@ impl Web {
         if !report.client_local_drained {
             record(&mut report, LibraryError::Worker);
         }
-        #[cfg(all(feature = "library-example", target_arch = "wasm32"))]
+        #[cfg(target_arch = "wasm32")]
         if let Self::Opfs { owner, .. } = self
             && let Err(error) = owner.close().await
         {

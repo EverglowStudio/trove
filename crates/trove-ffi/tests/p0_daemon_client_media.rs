@@ -408,7 +408,11 @@ async fn drive_media_stage_close_with_host_acks(stage: &Arc<TroveUiMediaStage>) 
     stage
         .complete_work_json(
             backend_task_id,
-            serde_json::to_string(&MediaStageReply::BackendClosed { error: None }).unwrap(),
+            serde_json::to_string(&MediaStageReply::BackendClosed {
+                acknowledged: true,
+                error: None,
+            })
+            .unwrap(),
         )
         .await
         .expect("complete AwaitBackendClose");
@@ -1322,6 +1326,30 @@ async fn p0_daemon_client_connect_ui_sessions_and_fixed_media() {
     assert!(next_env.generation > gen1);
     let stage_snap: serde_json::Value = serde_json::from_str(&next_env.json).unwrap();
     assert_eq!(stage_snap["current_target"]["file_id"], mp4_file_id);
+    // Apple P0 #3: replacing active gen1 MUST emit `RetireNativeMedia { generation: gen1 }` FIRST
+    // before opening gen2 (`mp4_file_id`)!
+    let retire_task_id = stage_snap["pending_work"]
+        .as_array()
+        .and_then(|arr| {
+            arr.iter().find(|w| {
+                w["work"]["kind"] == "retire_native_media"
+                    && w["work"]["generation"].as_u64() == Some(gen1)
+            })
+        })
+        .expect("switching active media MUST emit RetireNativeMedia for previous generation")["task_id"]
+        .as_u64()
+        .unwrap();
+    media_stage
+        .complete_work_json(
+            retire_task_id,
+            serde_json::to_string(&MediaStageReply::NativeMediaRetired {
+                generation: gen1,
+                error: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .expect("complete RetireNativeMedia");
     // Wait until Rust actually opens `mp4_file_id` and publishes `active_media_generation`!
     let _ = wait_envelope(&mut stage_states, |v: &serde_json::Value| {
         v["media_generation"].as_u64() == Some(next_env.generation)
@@ -2698,6 +2726,449 @@ async fn ui_sessions_hardening_contracts_p1_7_through_15() {
     drop(ac1);
     let main_ui_close = ui_app.close().await;
     assert!(main_ui_close.clean, "main ui_app close: {main_ui_close:?}");
+    let lib_close = daemon_lib.close().await;
+    assert_eq!(lib_close.first_error, None);
+    drop(direct_lib);
+    drop(owner);
+    host.close().await.expect("close host");
+}
+
+#[tokio::test]
+async fn ffi_final_review_contracts_retire_unack_close_restore_context_batch_view_and_readonly() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let daemon_root = dir.path().join("daemon-data");
+    let staging_dir = dir.path().join("staging");
+    let app_cache_root = dir.path().join("app-private-cache");
+    std::fs::create_dir_all(&staging_dir).unwrap();
+    std::fs::create_dir_all(&app_cache_root).unwrap();
+
+    let host = TroveHost::initialize(host_config(daemon_root.clone()))
+        .await
+        .expect("TroveHost::initialize");
+    let endpoints = host.listen().expect("TroveHost::listen");
+    let platform_sock = endpoints.platform.to_str().unwrap().to_owned();
+    let management_sock = endpoints.management.to_str().unwrap().to_owned();
+
+    let owner = host.files().owner();
+    let direct_lib = Library::local(owner.clone(), WS_P0);
+    direct_lib.catalog().initialize().await.unwrap();
+    direct_lib.view_store().initialize().await.unwrap();
+
+    let png_bytes = generate_real_png(16, 16);
+    let png_manifest = import_blob(&host, &staging_dir, "one.png", &png_bytes).await;
+    let png2_bytes = generate_real_png(24, 24);
+    let png2_manifest = import_blob(&host, &staging_dir, "two.png", &png2_bytes).await;
+
+    let dirs = direct_lib
+        .apply(
+            "final:dirs".into(),
+            None,
+            vec![ItemMutation::Create {
+                temp_id: "photos".into(),
+                kind: ItemContentKind::Metadata,
+                types: vec![DIRECTORY_TYPE.into()],
+                title: "photos".into(),
+                properties: ItemProperties::new(),
+                file: None,
+            }],
+        )
+        .await
+        .unwrap()
+        .created_items;
+    let photos_dir = dirs["photos"].clone();
+
+    let (w1_id, f1_id) = seed_work_in_dir(
+        &direct_lib,
+        SeedWorkSpec {
+            dir_id: &photos_dir,
+            work_title: "Work One",
+            media_kind: "image",
+            media_mime: "image/png",
+            file_name: "one.png",
+            manifest: &png_manifest,
+            import_ms: IMPORT_TS_MS,
+        },
+    )
+    .await;
+    let (w2_id, f2_id) = seed_work_in_dir(
+        &direct_lib,
+        SeedWorkSpec {
+            dir_id: &photos_dir,
+            work_title: "Work Two",
+            media_kind: "image",
+            media_mime: "image/png",
+            file_name: "two.png",
+            manifest: &png2_manifest,
+            import_ms: IMPORT_TS_MS + 1_000,
+        },
+    )
+    .await;
+    let p0_space = direct_lib.space();
+    owner
+        .item_mark_local_ready(p0_space.clone(), f1_id.clone())
+        .await
+        .expect("mark f1 ready");
+    owner
+        .item_mark_local_ready(p0_space, f2_id.clone())
+        .await
+        .expect("mark f2 ready");
+
+    let daemon_lib = TroveLibrary::connect_daemon(
+        platform_sock,
+        Some(management_sock),
+        WS_P0.into(),
+        None,
+        app_cache_root.to_string_lossy().to_string(),
+        LibraryLocation::Local,
+    )
+    .await
+    .expect("connect_daemon");
+    let ui_app =
+        TroveUiApp::from_library(daemon_lib.clone(), "mac-node-final".into(), None).unwrap();
+
+    // 1. Apple P0 #3: Generation-bound RetireNativeMedia emitted BEFORE prev_media.close()!
+    let stage = ui_app
+        .open_media_stage("pane-retire-ffi".into())
+        .expect("open_media_stage");
+    let mut stage_states = stage.states();
+    let target1 = MediaOpenTarget {
+        session_id: "s1".into(),
+        query_generation: 1,
+        row_id: w1_id.clone(),
+        title: "Work One".into(),
+        work_id: Some(w1_id.clone()),
+        artifact_id: None,
+        binding_id: None,
+        file_id: f1_id.clone(),
+        expected_hash: png_manifest.hash.clone(),
+        expected_size: png_manifest.size,
+        alias_occurrence: None,
+        media_kind: MediaItemKind::Image,
+    };
+    let target2 = MediaOpenTarget {
+        session_id: "s1".into(),
+        query_generation: 1,
+        row_id: w2_id.clone(),
+        title: "Work Two".into(),
+        work_id: Some(w2_id.clone()),
+        artifact_id: None,
+        binding_id: None,
+        file_id: f2_id.clone(),
+        expected_hash: png2_manifest.hash.clone(),
+        expected_size: png2_manifest.size,
+        alias_occurrence: None,
+        media_kind: MediaItemKind::Image,
+    };
+    let open1 = stage
+        .dispatch_json(
+            serde_json::to_string(&MediaStageIntent::OpenTarget { target: target1 }).unwrap(),
+        )
+        .await
+        .unwrap();
+    let gen1 = open1.generation;
+    let _ = wait_envelope(&mut stage_states, |v: &serde_json::Value| {
+        v["active_media_generation"].as_u64() == Some(gen1)
+    })
+    .await;
+    assert_eq!(
+        stage.active_media().unwrap().info().file.hash,
+        png_manifest.hash
+    );
+
+    // Replace active gen 1 with target 2 -> MUST emit RetireNativeMedia { generation: gen1 }
+    // and MUST STILL keep gen 1 open (not yet closed) until NativeMediaRetired arrives!
+    let open2 = stage
+        .dispatch_json(
+            serde_json::to_string(&MediaStageIntent::OpenTarget { target: target2 }).unwrap(),
+        )
+        .await
+        .unwrap();
+    let gen2 = open2.generation;
+    assert!(gen2 > gen1);
+    let pending: serde_json::Value =
+        serde_json::from_str(&stage.pending_work_json().unwrap()).unwrap();
+    let retire_task = pending
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| {
+            w["work"]["kind"] == "retire_native_media"
+                && w["work"]["generation"].as_u64() == Some(gen1)
+        })
+        .expect("RetireNativeMedia must be in pending_work before OpenMedia runs")["task_id"]
+        .as_u64()
+        .unwrap();
+    assert_eq!(
+        stage.active_media().unwrap().info().file.hash,
+        png_manifest.hash,
+        "prev_media MUST NOT be closed before NativeMediaRetired acknowledgement"
+    );
+
+    // Acknowledge NativeMediaRetired -> OpenMedia runs prev_media.close() and opens target 2!
+    stage
+        .complete_work_json(
+            retire_task,
+            serde_json::to_string(&MediaStageReply::NativeMediaRetired {
+                generation: gen1,
+                error: None,
+            })
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    let _ = wait_envelope(&mut stage_states, |v: &serde_json::Value| {
+        v["active_media_generation"].as_u64() == Some(gen2)
+    })
+    .await;
+    assert_eq!(
+        stage.active_media().unwrap().info().file.hash,
+        png2_manifest.hash
+    );
+
+    // 2. Apple P0 #5: BackendClosed { acknowledged: false } finishes IMMEDIATELY in terminal
+    //    Closed with clean=false WITHOUT blocking even while a backend is attached & unacknowledged!
+    let held_media = stage.active_media().unwrap();
+    let mut attached_backend = held_media
+        .media()
+        .attach_backend()
+        .expect("attach backend that intentionally never acknowledges release");
+
+    stage
+        .dispatch_json(serde_json::to_string(&MediaStageIntent::Close).unwrap())
+        .await
+        .unwrap();
+    let (_, stop_snap): (_, serde_json::Value) =
+        wait_envelope(&mut stage_states, |v: &serde_json::Value| {
+            v["close_phase"]["phase"] == "stopping_audio"
+        })
+        .await;
+    let stop_id = stop_snap["pending_work"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["work"]["kind"] == "stop_audio")
+        .unwrap()["task_id"]
+        .as_u64()
+        .unwrap();
+    stage
+        .complete_work_json(
+            stop_id,
+            serde_json::to_string(&MediaStageReply::AudioStopped { error: None }).unwrap(),
+        )
+        .await
+        .unwrap();
+    let (_, surf_snap): (_, serde_json::Value) =
+        wait_envelope(&mut stage_states, |v: &serde_json::Value| {
+            v["close_phase"]["phase"] == "releasing_surfaces"
+        })
+        .await;
+    let surf_id = surf_snap["pending_work"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["work"]["kind"] == "release_surfaces")
+        .unwrap()["task_id"]
+        .as_u64()
+        .unwrap();
+    stage
+        .complete_work_json(
+            surf_id,
+            serde_json::to_string(&MediaStageReply::SurfacesReleased { error: None }).unwrap(),
+        )
+        .await
+        .unwrap();
+    let (_, ack_snap): (_, serde_json::Value) =
+        wait_envelope(&mut stage_states, |v: &serde_json::Value| {
+            v["close_phase"]["phase"] == "awaiting_backend_ack"
+        })
+        .await;
+    let ack_id = ack_snap["pending_work"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["work"]["kind"] == "await_backend_close")
+        .unwrap()["task_id"]
+        .as_u64()
+        .unwrap();
+
+    // Send BackendClosed with `acknowledged: false`!
+    stage
+        .complete_work_json(
+            ack_id,
+            r#"{"kind":"backend_closed","acknowledged":false,"error":"mpv unack"}"#.into(),
+        )
+        .await
+        .unwrap();
+    let _ = wait_envelope(&mut stage_states, |v: &serde_json::Value| {
+        v["close_phase"]["phase"] == "closed"
+    })
+    .await;
+    drop(stage_states);
+    let unack_report = tokio::time::timeout(Duration::from_secs(2), stage.close())
+        .await
+        .expect("unacknowledged BackendClosed MUST NOT block in close()");
+    assert!(!unack_report.clean);
+    assert!(
+        unack_report.errors.iter().any(|e| e.contains("mpv unack")),
+        "unexpected unack report: {unack_report:?}"
+    );
+    assert!(
+        unack_report
+            .errors
+            .iter()
+            .any(|e| e.contains("backend close unacknowledged; skipped blocking reader close")),
+        "unexpected unack report: {unack_report:?}"
+    );
+    // Confirm the underlying MediaSession is STILL awaiting backend release right after
+    // `stage.close()` returned, proving `stage.close()` skipped blocking `media.close().await`!
+    assert!(
+        held_media.media().snapshot().close_result.is_none(),
+        "stage.close() must return while unacknowledged backend has still not reported Closed"
+    );
+    // Now release the test backend purely so `daemon_lib.close()` at end-of-test can tear down cleanly.
+    let close_req = tokio::time::timeout(DEADLINE, async {
+        while let Some(item) = attached_backend.next().await {
+            let req = item.expect("backend request during teardown");
+            if req.target.intent == PlaybackIntent::Closed {
+                return req;
+            }
+        }
+        panic!("expected backend close request");
+    })
+    .await
+    .expect("backend close request timeout");
+    held_media
+        .media()
+        .report_backend(BackendReport {
+            sequence: close_req.sequence,
+            generation: close_req.generation,
+            event: BackendEvent::Closed {
+                result: MediaCloseResult::default(),
+            },
+        })
+        .expect("report backend Closed for test teardown");
+    drop(attached_backend);
+    let _ = held_media.close().await;
+    drop(held_media);
+    drop(stage);
+
+    // 3. Apple P1 #8: TroveUiApp::open_view_with_context restores layout, path, selection,
+    //    anchor, and custom ListColumnPreferences atomically!
+    let mut custom_cols = trove_ui::ListColumnPreferences::default_works_list();
+    custom_cols.columns.swap(0, 1);
+    custom_cols.columns[1].width = 333.0;
+    let ctx_json = serde_json::json!({
+        "layout": "column",
+        "path": ["Archive", "2026"],
+        "selection": w1_id,
+        "anchor": w1_id,
+        "list_column_prefs": custom_cols,
+    })
+    .to_string();
+    let restored_view = ui_app
+        .open_view_with_context(
+            "sess-ctx".into(),
+            "recent_imports".into(),
+            None,
+            Some(ctx_json),
+        )
+        .await
+        .expect("open_view_with_context");
+    let mut restored_states = restored_view.states();
+    let (_, restored_snap) = wait_envelope(&mut restored_states, |s: &ViewSnapshot| {
+        s.phase == ViewPhase::Ready
+    })
+    .await;
+    assert_eq!(restored_snap.layout, trove_core::library::views::ViewLayout::Column);
+    assert_eq!(restored_snap.path, vec!["Archive".to_owned(), "2026".to_owned()]);
+    assert_eq!(restored_snap.selection.as_deref(), Some(w1_id.as_str()));
+    assert_eq!(
+        restored_snap.list_columns.visible_columns[0].field_key,
+        "work.rating100"
+    );
+    assert_eq!(restored_snap.list_columns.visible_columns[1].width, 333.0);
+    drop(restored_states);
+    let _ = restored_view.close().await;
+
+    // 4. Web P1 #14: ActionCenter rejects disguised category AND enforces read_only_ceiling!
+    let ac = ui_app.open_action_center().expect("open_action_center");
+    let mut ac_facts = ac.facts();
+    ac.dispatch_json(
+        serde_json::to_string(&ActionIntent::Dispatch {
+            command_id: "cmd-bad-cat".into(),
+            category: ActionCategory::ReadNav,
+            action_key: "work.rate".into(),
+            frozen: FrozenActionTarget {
+                target_entity_id: w1_id.clone(),
+                binding_id: None,
+                expected_version: None,
+                params: serde_json::json!({ "stars": 5 }),
+                previous_rating100: None,
+                active_filter_may_exclude: false,
+            },
+            idempotent_reconcilable: true,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let rej_fact = tokio::time::timeout(DEADLINE, ac_facts.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(rej_fact.kind, "command_rejected");
+    assert!(rej_fact.json.contains("invalid_argument"));
+
+    ac.dispatch_json(
+        serde_json::to_string(&ActionIntent::SetReadOnlyCeiling { read_only: true }).unwrap(),
+    )
+    .await
+    .unwrap();
+    ac.dispatch_json(
+        serde_json::to_string(&ActionIntent::RateWork {
+            command_id: "cmd-ro-blocked".into(),
+            work_id: w1_id.clone(),
+            binding_id: None,
+            expected_version: None,
+            previous_rating100: None,
+            input: WorkRatingInput::Stars { stars: 4 },
+            active_filter_may_exclude: false,
+        })
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let ro_fact = tokio::time::timeout(DEADLINE, ac_facts.next())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert_eq!(ro_fact.kind, "command_rejected");
+    assert!(ro_fact.json.contains("permission_denied"));
+    drop(ac_facts);
+
+    // 5. Wave 3B P1 #18: TroveUiApp::open_batch_view opens ONLY the requested authorized Work ID!
+    let batch_view = ui_app
+        .open_batch_view(
+            "sess-batch".into(),
+            "run-imported-77".into(),
+            vec![w2_id.clone()],
+        )
+        .await
+        .expect("open_batch_view");
+    let mut batch_states = batch_view.states();
+    let (_, batch_snap) = wait_envelope(&mut batch_states, |s: &ViewSnapshot| {
+        s.phase == ViewPhase::Ready
+    })
+    .await;
+    assert_eq!(batch_snap.rows.len(), 1);
+    assert_eq!(batch_snap.rows[0].work_id.as_deref(), Some(w2_id.as_str()));
+    drop(batch_states);
+    let _ = batch_view.close().await;
+
+    let app_close = ui_app.close().await;
+    assert!(app_close.clean, "ui_app close: {app_close:?}");
     let lib_close = daemon_lib.close().await;
     assert_eq!(lib_close.first_error, None);
     drop(direct_lib);

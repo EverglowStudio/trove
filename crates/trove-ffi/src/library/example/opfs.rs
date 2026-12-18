@@ -89,7 +89,15 @@ pub(in crate::library) async fn open(root: String, create: bool) -> Result<Arc<T
         owner.close().await?;
         return Err(if closed { error } else { LibraryError::Worker });
     }
-    web::assemble(client, WORKSPACE.into(), web::Web::Opfs { owner, handle }).await
+    web::assemble(
+        client,
+        WORKSPACE.into(),
+        web::Web::Opfs {
+            owner,
+            example_handle: Some(handle),
+        },
+    )
+    .await
 }
 
 struct Snapshot {

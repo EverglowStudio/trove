@@ -12,11 +12,130 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use trove_core::library::{
     ItemQueryScope, ItemReadVersion,
     views::{
-        ActionScope, AppViewQuery, CursorSortKey, DEFAULT_PAGE_SIZE, DirectoryKey, EntryIdentity,
-        FieldFormat, FieldRegistry, ViewAnchor, ViewGeneration, ViewLayout, ViewRef,
-        ViewSourceKind, ViewSpec,
+        ActionScope, AppPredicate, AppViewQuery, CursorSortKey, DEFAULT_PAGE_SIZE, DirectoryKey,
+        EntryIdentity, FieldFormat, FieldOp, FieldOrigin, FieldRegistry, OrderDirection, OrderKind,
+        ScopedOrder, VIEW_SPEC_VERSION, ViewActionSpec, ViewAnchor, ViewFieldDisplay,
+        ViewGeneration, ViewLayout, ViewPresentation, ViewRef, ViewSource, ViewSourceKind,
+        ViewSpec, validate_view_spec,
     },
 };
+
+/// Canonical sort direction alias used by typed `ViewIntent::SortByField`.
+pub type SortDirection = OrderDirection;
+
+const MAX_IN_PREDICATE_ITEMS: usize = 128;
+
+/// Construct a validated `Works` `ViewSpec` scoped strictly to an explicit deduplicated
+/// list of authorized `work_ids` from a job batch (Wave 3B P1 #18).
+pub fn build_batch_works_view_spec(
+    run_command_id: &str,
+    work_ids: &[String],
+) -> Result<ViewSpec, UiError> {
+    let trimmed_run = run_command_id.trim();
+    if trimmed_run.is_empty() {
+        return Err(UiError::invalid_argument(
+            "run_command_id must not be empty",
+        ));
+    }
+    let mut seen = BTreeSet::new();
+    let mut deduped = Vec::new();
+    for raw in work_ids {
+        let id = raw.trim();
+        if !id.is_empty() && seen.insert(id.to_owned()) {
+            deduped.push(id.to_owned());
+        }
+    }
+    if deduped.is_empty() {
+        return Err(UiError::invalid_argument(
+            "batch view requires at least one authorized work_id",
+        ));
+    }
+    let mut chunks = Vec::new();
+    for chunk in deduped.chunks(MAX_IN_PREDICATE_ITEMS) {
+        let arr = chunk
+            .iter()
+            .cloned()
+            .map(serde_json::Value::String)
+            .collect();
+        chunks.push(AppPredicate::field(
+            "work.id",
+            FieldOp::In,
+            serde_json::Value::Array(arr),
+        ));
+    }
+    let predicate = if chunks.len() == 1 {
+        chunks.pop().expect("single chunk")
+    } else {
+        AppPredicate::any(chunks)
+    };
+    let clean_run: String = trimmed_run
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(120)
+        .collect();
+    let name = if clean_run.is_empty() {
+        "Imported Works".to_owned()
+    } else {
+        format!("Imported Works ({clean_run})")
+    };
+    let spec = ViewSpec {
+        version: VIEW_SPEC_VERSION,
+        name,
+        source: ViewSource::Works,
+        query: AppViewQuery {
+            predicate: Some(predicate),
+            groups: Vec::new(),
+            orders: vec![ScopedOrder::field(
+                Vec::<String>::new(),
+                "work.latestImport",
+                OrderDirection::Desc,
+            )],
+            group_tz: None,
+        },
+        presentation: ViewPresentation {
+            layout: ViewLayout::List,
+            fields: vec![
+                ViewFieldDisplay::new("work.title", FieldFormat::Text),
+                ViewFieldDisplay::new("work.rating100", FieldFormat::Rating),
+                ViewFieldDisplay::new("work.mediaCount", FieldFormat::Number),
+                ViewFieldDisplay::new("work.latestImport", FieldFormat::Date),
+                ViewFieldDisplay::new("work.source", FieldFormat::Badge),
+            ],
+            inspector: vec![
+                "work.title".into(),
+                "work.rating100".into(),
+                "work.mediaCount".into(),
+                "work.latestImport".into(),
+                "work.source".into(),
+            ],
+        },
+        actions: vec![
+            ViewActionSpec::new("item.open", ActionScope::Row),
+            ViewActionSpec::new("item.preview", ActionScope::Row),
+            ViewActionSpec::new("work.rate", ActionScope::Row),
+        ],
+        mount: None,
+    };
+    validate_view_spec(&spec).map_err(|err| UiError::invalid_argument(err.to_string()))?;
+    Ok(spec)
+}
+
+fn deserialize_opt_anchor_row_id<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum AnchorInput {
+        RowId(String),
+        Anchor(ViewAnchor),
+    }
+    let raw = Option::<AnchorInput>::deserialize(deserializer)?;
+    Ok(raw.map(|value| match value {
+        AnchorInput::RowId(row_id) => row_id,
+        AnchorInput::Anchor(anchor) => anchor.row_id,
+    }))
+}
 
 /// Maximum number of pages resident in memory simultaneously (previous + current + next).
 pub const MAX_RESIDENT_PAGES: usize = 3;
@@ -713,6 +832,12 @@ pub struct ViewSnapshot {
     pub phase: ViewPhase,
     pub capabilities: ViewCapabilities,
     pub layout: ViewLayout,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub path: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_sort_field: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_sort_direction: Option<SortDirection>,
     pub sections: Vec<SectionSnapshot>,
     pub rows: Vec<ViewRow>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -743,6 +868,32 @@ pub enum ViewIntent {
     ChangeQuery {
         spec: Box<ViewSpec>,
         query_override: Option<AppViewQuery>,
+    },
+    /// Sort the active view by a registered sortable field, validating against `FieldRegistry`,
+    /// toggling Asc/Desc when `direction` is omitted, preserving current anchor, and requerying immediately.
+    SortByField {
+        field_key: String,
+        #[serde(default)]
+        direction: Option<SortDirection>,
+    },
+    /// Atomically restore full view pane context (layout, path, query override, selection, anchor,
+    /// and device-local list column preferences) and immediately trigger initial/relocate page query.
+    RestoreContext {
+        layout: ViewLayout,
+        #[serde(default)]
+        path: Vec<String>,
+        #[serde(default)]
+        query_override: Option<Box<AppViewQuery>>,
+        #[serde(default)]
+        selection: Option<String>,
+        #[serde(default, deserialize_with = "deserialize_opt_anchor_row_id")]
+        anchor: Option<String>,
+        #[serde(default)]
+        list_column_prefs: Option<ListColumnPreferences>,
+    },
+    /// Replace device-local List column preferences cleanly (e.g., on restart hydration).
+    SetListColumnPreferences {
+        prefs: ListColumnPreferences,
     },
     RequestPage {
         direction: PageRequestDirection,
@@ -986,6 +1137,12 @@ pub enum ViewFact {
         generation: u64,
         cleared_row_ids: Vec<String>,
     },
+    /// Published when `SortByField` is rejected by `FieldRegistry` or `validate_view_spec`.
+    SortRejected {
+        session_id: ViewSessionId,
+        field_key: String,
+        error: UiError,
+    },
     Closed {
         session_id: ViewSessionId,
     },
@@ -1027,6 +1184,7 @@ pub struct ViewSession {
     search_checkpoint_base_index: usize,
     search_window_start_index: usize,
     directory_mount: Option<DirectoryMountContext>,
+    restored_path: Vec<String>,
     column_navigator: Option<ColumnNavigator>,
     list_column_prefs: ListColumnPreferences,
     available_width: f64,
@@ -1054,14 +1212,18 @@ impl ViewSession {
         spec: ViewSpec,
     ) -> Self {
         let layout = spec.presentation.layout;
+        let restored_path = match &spec.source {
+            ViewSource::Directory { subroot, .. } => subroot.clone(),
+            _ => Vec::new(),
+        };
         let column_navigator = if spec.source.kind() == ViewSourceKind::Directory
             || layout == ViewLayout::Column
         {
-            let root_path = match &spec.source {
-                trove_core::library::views::ViewSource::Directory { subroot, .. } => subroot.clone(),
-                _ => Vec::new(),
-            };
-            Some(ColumnNavigator::new(spec.name.clone(), root_path, None))
+            Some(ColumnNavigator::new(
+                spec.name.clone(),
+                restored_path.clone(),
+                None,
+            ))
         } else {
             None
         };
@@ -1088,6 +1250,7 @@ impl ViewSession {
             search_checkpoint_base_index: 0,
             search_window_start_index: 0,
             directory_mount: None,
+            restored_path,
             column_navigator,
             list_column_prefs: ListColumnPreferences::default(),
             available_width: 1000.0,
@@ -1301,6 +1464,42 @@ impl ViewSession {
         (sections, rows)
     }
 
+    fn active_sort_rule(&self) -> (Option<String>, Option<SortDirection>) {
+        let effective = self.effective_spec();
+        if let Some(root_field) = effective.query.orders.iter().find_map(|order| {
+            if order.scope.is_empty()
+                && let OrderKind::Field { field, direction } = &order.kind
+            {
+                Some((field.clone(), *direction))
+            } else {
+                None
+            }
+        }) {
+            return (Some(root_field.0), Some(root_field.1));
+        }
+        effective
+            .query
+            .orders
+            .iter()
+            .find_map(|order| match &order.kind {
+                OrderKind::Field { field, direction } => {
+                    Some((Some(field.clone()), Some(*direction)))
+                }
+                OrderKind::Random { .. } => None,
+            })
+            .unwrap_or((None, None))
+    }
+
+    fn current_path(&self) -> Vec<String> {
+        if let Some(nav) = &self.column_navigator {
+            let nav_path = nav.current_path();
+            if !nav_path.is_empty() {
+                return nav_path;
+            }
+        }
+        self.restored_path.clone()
+    }
+
     fn has_random_order(&self) -> bool {
         let spec = self.effective_spec();
         spec.query
@@ -1415,6 +1614,8 @@ impl Feature for ViewSession {
         } else {
             self.spec.source.kind()
         };
+        let (active_sort_field, active_sort_direction) = self.active_sort_rule();
+        let path = self.current_path();
         ViewSnapshot {
             session_id: self.session_id.clone(),
             view_id: self.view_id.clone(),
@@ -1426,6 +1627,9 @@ impl Feature for ViewSession {
             phase: self.phase.clone(),
             capabilities: ViewCapabilities::for_source(effective_source, self.has_random_order()),
             layout: self.layout,
+            path,
+            active_sort_field,
+            active_sort_direction,
             sections,
             rows,
             selection: self.selection.clone(),
@@ -1489,6 +1693,165 @@ impl Feature for ViewSession {
                         None => PageRequestDirection::Initial,
                     };
                     self.dispatch_primary_query(dir, cx);
+                }
+                ViewIntent::SortByField {
+                    field_key,
+                    direction,
+                } => {
+                    let effective_source = if self.search.is_active {
+                        ViewSourceKind::Search
+                    } else {
+                        self.spec.source.kind()
+                    };
+                    let registry = FieldRegistry;
+                    let Some(desc) = registry.get(effective_source, field_key) else {
+                        let error = UiError::invalid_argument(format!(
+                            "field `{field_key}` is not registered for source `{effective_source:?}`"
+                        ));
+                        cx.fact(ViewFact::SortRejected {
+                            session_id: self.session_id.clone(),
+                            field_key: field_key.clone(),
+                            error,
+                        });
+                        return;
+                    };
+                    if desc.origin == FieldOrigin::Live {
+                        let error = UiError::invalid_argument(format!(
+                            "live field `{field_key}` is not sortable"
+                        ));
+                        cx.fact(ViewFact::SortRejected {
+                            session_id: self.session_id.clone(),
+                            field_key: field_key.clone(),
+                            error,
+                        });
+                        return;
+                    }
+                    if !desc.capabilities.sort {
+                        let error = UiError::invalid_argument(format!(
+                            "field `{field_key}` does not support sorting"
+                        ));
+                        cx.fact(ViewFact::SortRejected {
+                            session_id: self.session_id.clone(),
+                            field_key: field_key.clone(),
+                            error,
+                        });
+                        return;
+                    }
+                    let current = self.effective_spec();
+                    let next_direction = match direction {
+                        Some(explicit) => *explicit,
+                        None => {
+                            let same_root_dir = current.query.orders.iter().find_map(|order| {
+                                if order.scope.is_empty()
+                                    && let OrderKind::Field { field, direction } = &order.kind
+                                    && field == field_key
+                                {
+                                    Some(*direction)
+                                } else {
+                                    None
+                                }
+                            });
+                            match same_root_dir {
+                                Some(SortDirection::Asc) => SortDirection::Desc,
+                                Some(SortDirection::Desc) | None => SortDirection::Asc,
+                            }
+                        }
+                    };
+                    let mut next_query = current.query.clone();
+                    // Root column sort flattens group partitions so `validate_view_spec`
+                    // accepts any sortable member field (e.g. `work.rating100` on `recent_imports`).
+                    next_query.groups.clear();
+                    next_query.orders = vec![ScopedOrder::field(
+                        Vec::<String>::new(),
+                        field_key.clone(),
+                        next_direction,
+                    )];
+                    let mut candidate_spec = self.spec.clone();
+                    candidate_spec.query = next_query.clone();
+                    if let Err(err) = validate_view_spec(&candidate_spec) {
+                        cx.fact(ViewFact::SortRejected {
+                            session_id: self.session_id.clone(),
+                            field_key: field_key.clone(),
+                            error: UiError::invalid_argument(err.to_string()),
+                        });
+                        return;
+                    }
+                    self.query_override = Some(next_query);
+                    self.refresh_notice = None;
+                    let dir = match self.anchor.clone() {
+                        Some(mut anchor) => {
+                            // Clear stale sort keys from the previous ordering so relocation
+                            // matches `row_id` cleanly under the new sort order.
+                            anchor.last_known_keys = None;
+                            self.anchor = Some(anchor.clone());
+                            PageRequestDirection::Relocate { anchor }
+                        }
+                        None => PageRequestDirection::Initial,
+                    };
+                    self.dispatch_primary_query(dir, cx);
+                }
+                ViewIntent::RestoreContext {
+                    layout,
+                    path,
+                    query_override,
+                    selection,
+                    anchor,
+                    list_column_prefs,
+                } => {
+                    let supported =
+                        ViewCapabilities::for_source(self.spec.source.kind(), self.has_random_order())
+                            .supported_layouts;
+                    if supported.contains(layout) {
+                        self.layout = *layout;
+                    }
+                    self.restored_path = path.clone();
+                    if let Some(prefs) = list_column_prefs {
+                        self.list_column_prefs = prefs.clone();
+                    }
+                    if let Some(override_q) = query_override {
+                        let mut candidate = self.spec.clone();
+                        candidate.query = (**override_q).clone();
+                        if validate_view_spec(&candidate).is_ok() {
+                            self.query_override = Some((**override_q).clone());
+                        }
+                    } else {
+                        self.query_override = None;
+                    }
+                    if self.layout == ViewLayout::Column || !path.is_empty() {
+                        let title = path
+                            .last()
+                            .cloned()
+                            .unwrap_or_else(|| self.spec.name.clone());
+                        if let Some(nav) = &mut self.column_navigator {
+                            if let Some(root) = nav.columns.first_mut() {
+                                root.path = path.clone();
+                                root.title = title;
+                            }
+                            nav.columns.truncate(1);
+                            nav.inspector_file = None;
+                        } else if self.layout == ViewLayout::Column {
+                            self.column_navigator =
+                                Some(ColumnNavigator::new(title, path.clone(), None));
+                        }
+                    }
+                    self.selection = selection.clone();
+                    self.anchor = anchor.as_ref().map(|row_id| ViewAnchor {
+                        row_id: row_id.clone(),
+                        last_known_keys: self
+                            .find_row(row_id)
+                            .filter(|row| !row.sort_keys.is_empty())
+                            .map(|row| row.sort_keys.clone()),
+                    });
+                    self.refresh_notice = None;
+                    let dir = match self.anchor.clone() {
+                        Some(anchor) => PageRequestDirection::Relocate { anchor },
+                        None => PageRequestDirection::Initial,
+                    };
+                    self.dispatch_primary_query(dir, cx);
+                }
+                ViewIntent::SetListColumnPreferences { prefs } => {
+                    self.list_column_prefs = prefs.clone();
+                    self.revision = self.revision.saturating_add(1);
                 }
                 ViewIntent::RequestPage { direction } => match direction {
                     PageRequestDirection::Initial | PageRequestDirection::Relocate { .. } => {

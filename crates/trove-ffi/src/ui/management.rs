@@ -115,6 +115,9 @@ impl PublishState {
                 {
                     return Ok(None);
                 }
+                if !published.view.node_id.trim().is_empty() {
+                    self.node_id = published.view.node_id.clone();
+                }
                 self.subs_rev = published.revision;
                 self.last_subs = published.view;
                 "subscriptions_updated"
@@ -124,6 +127,9 @@ impl PublishState {
                     || (published.revision == self.routes_rev && published.view == self.last_routes)
                 {
                     return Ok(None);
+                }
+                if !published.view.node_id.trim().is_empty() {
+                    self.node_id = published.view.node_id.clone();
                 }
                 self.routes_rev = published.revision;
                 self.last_routes = published.view;
@@ -135,6 +141,9 @@ impl PublishState {
                         && published.view == self.last_activity)
                 {
                     return Ok(None);
+                }
+                if !published.view.node_id.trim().is_empty() {
+                    self.node_id = published.view.node_id.clone();
                 }
                 self.activity_rev = published.revision;
                 self.last_activity = published.view;
@@ -158,6 +167,9 @@ impl PublishState {
         if subs.revision > self.subs_rev
             || (subs.revision == self.subs_rev && subs.view != self.last_subs)
         {
+            if !subs.view.node_id.trim().is_empty() {
+                self.node_id = subs.view.node_id.clone();
+            }
             self.subs_rev = subs.revision;
             self.last_subs = subs.view;
             changed = true;
@@ -165,6 +177,9 @@ impl PublishState {
         if routes.revision > self.routes_rev
             || (routes.revision == self.routes_rev && routes.view != self.last_routes)
         {
+            if !routes.view.node_id.trim().is_empty() {
+                self.node_id = routes.view.node_id.clone();
+            }
             self.routes_rev = routes.revision;
             self.last_routes = routes.view;
             changed = true;
@@ -172,6 +187,9 @@ impl PublishState {
         if activity.revision > self.activity_rev
             || (activity.revision == self.activity_rev && activity.view != self.last_activity)
         {
+            if !activity.view.node_id.trim().is_empty() {
+                self.node_id = activity.view.node_id.clone();
+            }
             self.activity_rev = activity.revision;
             self.last_activity = activity.view;
             changed = true;

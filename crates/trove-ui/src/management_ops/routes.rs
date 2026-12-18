@@ -221,6 +221,9 @@ pub struct RouteOpsSnapshot {
     pub provider_overrides: BTreeMap<String, RouteChoiceValue>,
     /// Frozen active routes for in-flight runs; immune to subsequent config/override edits!
     pub frozen_run_routes: BTreeMap<String, RouteChoiceValue>,
+    /// Canonical alias exposing live frozen active routes for in-flight runs (Wave 3B P1 #13).
+    #[serde(default)]
+    pub frozen_active_routes: BTreeMap<String, RouteChoiceValue>,
     pub refreshing_subscriptions: BTreeSet<String>,
     pub loading: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -232,6 +235,10 @@ pub struct RouteOpsSnapshot {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum RouteOpsIntent {
+    /// Update authoritative executor `node_id` resolved from connected management backend (Wave 3B P1 #7).
+    SetNodeId {
+        node_id: String,
+    },
     LoadRoutes,
     /// Write-only URL feed subscription: URL is dispatched in work and NEVER retained in state!
     SubscribeRouteFeed {
@@ -261,6 +268,10 @@ pub enum RouteOpsIntent {
         provider_id: String,
         route: RouteChoiceValue,
     },
+    /// Clear a persisted provider-level route override back to `Inherit` (Wave 3B P1 #13).
+    ClearProviderOverride {
+        provider_id: String,
+    },
     /// Freeze the exact active route for an in-flight run command (C04).
     FreezeRunRoute {
         run_command_id: String,
@@ -268,6 +279,10 @@ pub enum RouteOpsIntent {
     },
     ReleaseRunRoute {
         run_command_id: String,
+    },
+    /// Synchronize live active-run frozen routes observed from subscriptions/activity (Wave 3B P1 #13).
+    SyncFrozenActiveRoutes {
+        active_routes: BTreeMap<String, RouteChoiceValue>,
     },
     Close,
 }
@@ -278,6 +293,16 @@ pub enum RouteOpsIntent {
 pub enum RouteOpsWork {
     ListRoutes {
         node_id: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        workspace_id: String,
+    },
+    PersistProviderRouteOverride {
+        node_id: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        workspace_id: String,
+        provider_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        route: Option<RouteChoiceValue>,
     },
     SubscribeFeed {
         node_id: String,
@@ -315,6 +340,15 @@ pub enum RouteOpsWork {
 pub enum RouteOpsReply {
     RoutesLoaded {
         catalog: RouteCatalogSnapshot,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        provider_overrides: Option<BTreeMap<String, RouteChoiceValue>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        frozen_active_routes: Option<BTreeMap<String, RouteChoiceValue>>,
+    },
+    ProviderRouteOverridePersisted {
+        provider_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        route: Option<RouteChoiceValue>,
     },
     MutationSucceeded {
         subscription_id: Option<String>,
@@ -347,6 +381,7 @@ pub enum RouteOpsMetric {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RouteOps {
     node_id: String,
+    workspace_id: String,
     catalog: RouteCatalogSnapshot,
     provider_overrides: BTreeMap<String, RouteChoiceValue>,
     frozen_run_routes: BTreeMap<String, RouteChoiceValue>,
@@ -359,8 +394,13 @@ pub struct RouteOps {
 
 impl RouteOps {
     pub fn new(node_id: impl Into<String>) -> Self {
+        Self::for_workspace(node_id, String::new())
+    }
+
+    pub fn for_workspace(node_id: impl Into<String>, workspace_id: impl Into<String>) -> Self {
         Self {
             node_id: node_id.into(),
+            workspace_id: workspace_id.into(),
             catalog: RouteCatalogSnapshot::default(),
             provider_overrides: BTreeMap::new(),
             frozen_run_routes: BTreeMap::new(),
@@ -370,6 +410,11 @@ impl RouteOps {
             last_error: None,
             closed: false,
         }
+    }
+
+    pub fn with_workspace(mut self, workspace_id: impl Into<String>) -> Self {
+        self.workspace_id = workspace_id.into();
+        self
     }
 
     /// Resolve effective route for a subscription using current provider overrides and catalog.
@@ -414,6 +459,7 @@ impl Feature for RouteOps {
             catalog,
             provider_overrides: self.provider_overrides.clone(),
             frozen_run_routes: self.frozen_run_routes.clone(),
+            frozen_active_routes: self.frozen_run_routes.clone(),
             refreshing_subscriptions: self.refreshing_subscriptions.clone(),
             loading: self.loading,
             last_error: self.last_error.clone(),
@@ -452,12 +498,19 @@ impl Feature for RouteOps {
         }
         match input {
             Input::Send(intent) => match intent {
+                RouteOpsIntent::SetNodeId { node_id } => {
+                    let trimmed = node_id.trim();
+                    if !trimmed.is_empty() {
+                        self.node_id = trimmed.to_owned();
+                    }
+                }
                 RouteOpsIntent::LoadRoutes => {
                     self.loading = true;
                     cx.run_latest(
                         &mut self.list_slot,
                         RouteOpsWork::ListRoutes {
                             node_id: self.node_id.clone(),
+                            workspace_id: self.workspace_id.clone(),
                         },
                     );
                 }
@@ -527,15 +580,27 @@ impl Feature for RouteOps {
                     });
                 }
                 RouteOpsIntent::SetProviderOverride { provider_id, route } => {
-                    // Only affects future commands; `frozen_run_routes` remain untouched (C04)!
-                    if *route == RouteChoiceValue::Inherit {
-                        self.provider_overrides.remove(provider_id);
-                    } else {
-                        self.provider_overrides
-                            .insert(provider_id.clone(), route.clone());
-                    }
-                    cx.fact(RouteOpsFact::ProviderOverrideChanged {
+                    // Persists override via ManagementBackend; ONLY affects future commands and
+                    // NEVER mutates `frozen_run_routes` (C04, Wave 3B P1 #13)!
+                    let persisted_route = match route {
+                        RouteChoiceValue::Inherit => None,
+                        other => Some(other.clone()),
+                    };
+                    self.last_error = None;
+                    cx.run(RouteOpsWork::PersistProviderRouteOverride {
+                        node_id: self.node_id.clone(),
+                        workspace_id: self.workspace_id.clone(),
                         provider_id: provider_id.clone(),
+                        route: persisted_route,
+                    });
+                }
+                RouteOpsIntent::ClearProviderOverride { provider_id } => {
+                    self.last_error = None;
+                    cx.run(RouteOpsWork::PersistProviderRouteOverride {
+                        node_id: self.node_id.clone(),
+                        workspace_id: self.workspace_id.clone(),
+                        provider_id: provider_id.clone(),
+                        route: None,
                     });
                 }
                 RouteOpsIntent::FreezeRunRoute {
@@ -549,6 +614,13 @@ impl Feature for RouteOps {
                 RouteOpsIntent::ReleaseRunRoute { run_command_id } => {
                     self.frozen_run_routes.remove(run_command_id);
                 }
+                RouteOpsIntent::SyncFrozenActiveRoutes { active_routes } => {
+                    for (run_id, route) in active_routes {
+                        self.frozen_run_routes
+                            .entry(run_id.clone())
+                            .or_insert_with(|| route.clone());
+                    }
+                }
                 RouteOpsIntent::Close => {
                     self.closed = true;
                     cx.cancel_slot(&mut self.list_slot);
@@ -556,15 +628,44 @@ impl Feature for RouteOps {
                 }
             },
             Input::Receive { id, reply } => match reply {
-                RouteOpsReply::RoutesLoaded { catalog } => {
+                RouteOpsReply::RoutesLoaded {
+                    catalog,
+                    provider_overrides,
+                    frozen_active_routes,
+                } => {
                     if self.list_slot == Some(*id) {
                         self.list_slot = None;
                     }
                     self.loading = false;
                     self.last_error = None;
                     self.catalog = catalog.clone();
+                    if let Some(overrides) = provider_overrides {
+                        self.provider_overrides = overrides.clone();
+                    }
+                    if let Some(frozen) = frozen_active_routes {
+                        for (run_id, route) in frozen {
+                            self.frozen_run_routes
+                                .entry(run_id.clone())
+                                .or_insert_with(|| route.clone());
+                        }
+                    }
                     cx.fact(RouteOpsFact::CatalogUpdated {
                         generation: catalog.generation,
+                    });
+                }
+                RouteOpsReply::ProviderRouteOverridePersisted { provider_id, route } => {
+                    match route {
+                        Some(choice) if *choice != RouteChoiceValue::Inherit => {
+                            self.provider_overrides
+                                .insert(provider_id.clone(), choice.clone());
+                        }
+                        _ => {
+                            self.provider_overrides.remove(provider_id);
+                        }
+                    }
+                    self.last_error = None;
+                    cx.fact(RouteOpsFact::ProviderOverrideChanged {
+                        provider_id: provider_id.clone(),
                     });
                 }
                 RouteOpsReply::MutationSucceeded { subscription_id } => {
@@ -578,6 +679,7 @@ impl Feature for RouteOps {
                         &mut self.list_slot,
                         RouteOpsWork::ListRoutes {
                             node_id: self.node_id.clone(),
+                            workspace_id: self.workspace_id.clone(),
                         },
                     );
                 }

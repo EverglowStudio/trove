@@ -495,6 +495,12 @@ pub struct ViewThisBatchState {
     pub imported_file_total: u64,
     /// Authoritative whole-command distinct imported Work count (from `JobResultsSummary` when present).
     pub imported_work_total: u64,
+    /// Rust-computed distinct imported File count for direct UI display without client-side recounting (Wave 3B P0 #5).
+    #[serde(default)]
+    pub distinct_file_count: u64,
+    /// Rust-computed distinct imported Work count for direct UI display without client-side recounting (Wave 3B P0 #5).
+    #[serde(default)]
+    pub distinct_work_count: u64,
     /// True once whole-command authoritative counts from `JobResultsSummary` have been applied.
     pub has_authoritative_summary: bool,
     /// Exact deduplicated file IDs imported by this batch.
@@ -530,6 +536,8 @@ impl ViewThisBatchState {
             total_targets: 0,
             imported_file_total: 0,
             imported_work_total: 0,
+            distinct_file_count: 0,
+            distinct_work_count: 0,
             has_authoritative_summary: false,
             imported_file_ids: Vec::new(),
             imported_work_ids: Vec::new(),
@@ -744,6 +752,8 @@ impl ViewThisBatchState {
     }
 
     fn recompute_status(&mut self) {
+        self.distinct_file_count = self.imported_file_count() as u64;
+        self.distinct_work_count = self.imported_work_count() as u64;
         self.status = if matches!(
             self.coverage,
             ResultsCoverage::Expired | ResultsCoverage::Evicted | ResultsCoverage::Unavailable
@@ -768,6 +778,7 @@ struct SharedObservationEntry {
     observers: BTreeSet<String>,
     watch_task: Option<TaskId>,
     disconnected_at_ms: Option<u64>,
+    last_frame_received_at_ms: Option<u64>,
     reconnect_attempts: u32,
     last_completed_status: Option<ObservationLifecycleStatus>,
 }
@@ -785,6 +796,8 @@ pub struct ActivitySnapshot {
     pub badge: JobsBadge,
     pub active_observation_counts: BTreeMap<String, usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub focused_run_command_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view_this_batch: Option<ViewThisBatchState>,
     pub loading: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -796,6 +809,10 @@ pub struct ActivitySnapshot {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum ActivityIntent {
+    /// Update authoritative executor `node_id` resolved from connected management backend (Wave 3B P1 #7).
+    SetNodeId {
+        node_id: String,
+    },
     LoadJobs {
         status_filter: Option<String>,
         provider_filter: Option<String>,
@@ -834,6 +851,11 @@ pub enum ActivityIntent {
     SetJobExpanded {
         run_command_id: String,
         expanded: bool,
+    },
+    /// Focus and expand a job by `run_command_id`, fetching it via durable `GetJob` if it is
+    /// absent from the currently loaded page (Wave 3B P1 #15).
+    FocusOrLoadJob {
+        run_command_id: String,
     },
     LoadMoreTargets {
         run_command_id: String,
@@ -1003,6 +1025,8 @@ pub struct ActivitySession {
     observations: BTreeMap<JobObservationKey, SharedObservationEntry>,
     job_observation_guards: BTreeMap<String, ObservationGuard>,
     target_observation_guards: BTreeMap<(String, String), ObservationGuard>,
+    focused_run_command_id: Option<String>,
+    pending_focus_job_id: Option<String>,
     view_this_batch: Option<ViewThisBatchState>,
     jobs_slot: Option<TaskId>,
     loading: bool,
@@ -1024,6 +1048,8 @@ impl ActivitySession {
             observations: BTreeMap::new(),
             job_observation_guards: BTreeMap::new(),
             target_observation_guards: BTreeMap::new(),
+            focused_run_command_id: None,
+            pending_focus_job_id: None,
             view_this_batch: None,
             jobs_slot: None,
             loading: false,
@@ -1171,6 +1197,11 @@ impl Feature for ActivitySession {
             .iter()
             .map(|(k, v)| (k.run_command_id.clone(), v.observers.len()))
             .collect();
+        let view_this_batch = self.view_this_batch.clone().map(|mut b| {
+            b.distinct_file_count = b.imported_file_count() as u64;
+            b.distinct_work_count = b.imported_work_count() as u64;
+            b
+        });
         ActivitySnapshot {
             node_id: self.node_id.clone(),
             workspace_id: self.workspace_id.clone(),
@@ -1179,7 +1210,8 @@ impl Feature for ActivitySession {
             has_more: self.has_more,
             badge: self.badge(),
             active_observation_counts,
-            view_this_batch: self.view_this_batch.clone(),
+            focused_run_command_id: self.focused_run_command_id.clone(),
+            view_this_batch,
             loading: self.loading,
             last_error: self.last_error.clone(),
             closed: self.closed,
@@ -1236,6 +1268,12 @@ impl Feature for ActivitySession {
         }
         match input {
             Input::Send(intent) => match intent {
+                ActivityIntent::SetNodeId { node_id } => {
+                    let trimmed = node_id.trim();
+                    if !trimmed.is_empty() {
+                        self.node_id = trimmed.to_owned();
+                    }
+                }
                 ActivityIntent::LoadJobs {
                     status_filter,
                     provider_filter,
@@ -1308,6 +1346,7 @@ impl Feature for ActivitySession {
                     }
                     if let Some(obs) = self.observations.get_mut(key) {
                         obs.disconnected_at_ms = None;
+                        obs.last_frame_received_at_ms = Some(cx.now_ms());
                         if progress.observation_status == ObservationLifecycleStatus::Live {
                             obs.reconnect_attempts = 0;
                             obs.last_completed_status = None;
@@ -1430,12 +1469,15 @@ impl Feature for ActivitySession {
                                 .disconnected_at_ms
                                 .is_some_and(|t| now.saturating_sub(t) >= OBSERVATION_STALE_AFTER_MS);
                             let by_silence = self.jobs.get(&key.run_command_id).is_some_and(|j| {
+                                let last_sample = entry
+                                    .last_frame_received_at_ms
+                                    .or_else(|| (j.progress.last_sample_at_ms > 0).then_some(j.progress.last_sample_at_ms));
                                 j.progress.state.is_active()
                                     && j.progress.observation_status
                                         == ObservationLifecycleStatus::Live
-                                    && j.progress.last_sample_at_ms > 0
-                                    && now.saturating_sub(j.progress.last_sample_at_ms)
-                                        >= OBSERVATION_STALE_AFTER_MS
+                                    && last_sample.is_some_and(|t| {
+                                        now.saturating_sub(t) >= OBSERVATION_STALE_AFTER_MS
+                                    })
                             });
                             (by_disconnect || by_silence).then(|| key.clone())
                         })
@@ -1460,6 +1502,32 @@ impl Feature for ActivitySession {
                             run_command_id: run_command_id.clone(),
                             after_target_key: String::new(),
                             limit: 64,
+                        });
+                    }
+                }
+                ActivityIntent::FocusOrLoadJob { run_command_id } => {
+                    self.focused_run_command_id = Some(run_command_id.clone());
+                    if let Some(job) = self.jobs.get_mut(run_command_id) {
+                        self.pending_focus_job_id = None;
+                        job.expanded = true;
+                        if job.targets.is_empty() {
+                            cx.run(ActivityWork::ListJobTargets {
+                                workspace_id: self.workspace_id.clone(),
+                                run_command_id: run_command_id.clone(),
+                                after_target_key: String::new(),
+                                limit: 64,
+                            });
+                        }
+                    } else {
+                        self.pending_focus_job_id = Some(run_command_id.clone());
+                        cx.run(ActivityWork::ReadDurableJobState {
+                            key: JobObservationKey {
+                                node_id: self.node_id.clone(),
+                                workspace_id: self.workspace_id.clone(),
+                                namespace: super::subscriptions::CANONICAL_OBSERVATION_NAMESPACE
+                                    .to_owned(),
+                                run_command_id: run_command_id.clone(),
+                            },
                         });
                     }
                 }
@@ -1589,7 +1657,25 @@ impl Feature for ActivitySession {
                     self.has_more = next_cursor.as_ref().is_some_and(|c| !c.is_empty());
                 }
                 ActivityReply::DurableJobLoaded { key, job } => {
+                    let loaded_id = job.run_command_id.clone();
                     self.merge_job((**job).clone());
+                    if self.pending_focus_job_id.as_deref() == Some(loaded_id.as_str()) {
+                        self.pending_focus_job_id = None;
+                        let should_load_targets = if let Some(stored) = self.jobs.get_mut(&loaded_id) {
+                            stored.expanded = true;
+                            stored.targets.is_empty()
+                        } else {
+                            false
+                        };
+                        if should_load_targets {
+                            cx.run(ActivityWork::ListJobTargets {
+                                workspace_id: self.workspace_id.clone(),
+                                run_command_id: loaded_id,
+                                after_target_key: String::new(),
+                                limit: 64,
+                            });
+                        }
+                    }
                     // ONLY re-establish watch when the durable job is actively Running/Draining
                     // (NEVER auto-rewatch Pending, Paused, Unobserved, or terminal jobs — P1-13)!
                     let actively_executing = matches!(

@@ -11,7 +11,7 @@ mod session;
 use futures::{StreamExt, future::join_all};
 use rust_runtime::{BoxFuture, BoxStream, CancellationToken, TaskHandle};
 use rust_state::TaskId;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     sync::{
@@ -24,7 +24,7 @@ use tokio::sync::{Notify, broadcast, watch};
 use trove_core::library::{
     ItemReadVersion, Library,
     views::{
-        OrderKind, ViewRecord, ViewSource, ViewSpec,
+        AppViewQuery, OrderKind, ViewAnchor, ViewLayout, ViewRecord, ViewSource, ViewSpec,
         presets::{AppBuiltinMountRefs, AppBuiltinViewPreset, app_builtin_views_with_refs},
     },
 };
@@ -32,14 +32,14 @@ use trove_ui::{
     ActionCenter, ActionCenterSnapshot, ActionIntent, BoundaryNotice, Capabilities,
     CommandPersistenceStore, ConnectionIntent, ConnectionPhase, ConnectionReply, ConnectionSession,
     ConnectionSnapshot, ConnectionWork, EditorPermissions, InMemoryCommandStore, InspectorIntent,
-    InspectorSession, InspectorSnapshot, LayoutChrome, MediaItemKind, MediaOpenTarget,
-    MediaStageClosePhase, MediaStageError, MediaStageErrorKind, MediaStageIntent, MediaStageReply,
-    MediaStageSession, MediaStageSnapshot, MediaStageWork, OutputLease, PlaybackIntent,
-    PlaybackState, Rect, ResourceBudget, ThumbnailIntent, ThumbnailKey, ThumbnailReply,
-    ThumbnailWindowSession, ThumbnailWindowSnapshot, ThumbnailWork, UiError, UiErrorCode,
-    ViewEditorIntent, ViewEditorSession, ViewEditorSnapshot, ViewIntent, ViewSession, ViewSnapshot,
-    WorkspaceIntent, WorkspaceReply, WorkspaceSession, WorkspaceSnapshot, WorkspaceWork,
-    compute_layout_with_stacks,
+    InspectorSession, InspectorSnapshot, LayoutChrome, ListColumnPreferences, MediaItemKind,
+    MediaOpenTarget, MediaStageClosePhase, MediaStageError, MediaStageErrorKind, MediaStageIntent,
+    MediaStageReply, MediaStageSession, MediaStageSnapshot, MediaStageWork, OutputLease,
+    PageRequestDirection, PlaybackIntent, PlaybackState, Rect, ResourceBudget, ThumbnailIntent,
+    ThumbnailKey, ThumbnailReply, ThumbnailWindowSession, ThumbnailWindowSnapshot, ThumbnailWork,
+    UiError, UiErrorCode, ViewEditorIntent, ViewEditorSession, ViewEditorSnapshot, ViewIntent,
+    ViewSession, ViewSnapshot, WorkspaceIntent, WorkspaceReply, WorkspaceSession,
+    WorkspaceSnapshot, WorkspaceWork, build_batch_works_view_spec, compute_layout_with_stacks,
     driver::{
         execute_action_work_with_store, execute_inspector_work, execute_view_editor_work,
         execute_view_work, read_consistent_view_record,
@@ -702,54 +702,69 @@ impl TroveUiApp {
             }
             None => self.resolve_view_spec(&view_id).await?,
         };
+        self.open_view_with_spec(session_id, view_id, spec).await
+    }
 
-        let driver_lib = self.core_library.clone();
-        let initial = ViewSession::new(session_id.clone(), view_id, spec);
-        let session = Arc::new(FactSession::start(
-            initial,
-            |v: &ViewSnapshot| v.generation,
-            WorkFactMode::FactsOnly,
-            move |_id, work, _cancel| {
-                let lib = driver_lib.clone();
-                async move { Some(execute_view_work(&lib, work).await) }
-            },
-        )?);
-
-        // Forward live Library changes into the ViewSession so refresh banners and staleness stay exact.
-        let watch_cancel = CancellationToken::new();
-        let watch_stop = watch_cancel.clone();
-        let watch_session = session.clone();
-        let mut watch_stream = self.core_library.watch();
-        let watch_task = rust_runtime::spawn(async move {
-            loop {
-                tokio::select! {
-                    biased;
-                    _ = watch_stop.cancelled() => break,
-                    item = watch_stream.next() => match item {
-                        Some(Ok(space_state)) => {
-                            let new_version = ItemReadVersion::from(&space_state);
-                            if watch_session
-                                .dispatch(ViewIntent::ExternalChangeObserved { new_version })
-                                .await
-                                .is_err()
-                            {
-                                break;
-                            }
-                        }
-                        Some(Err(_)) => continue,
-                        None => break,
-                    }
-                }
+    /// Open a live `ViewSession` and atomically restore a serialized view pane context
+    /// (`layout`, `path`/`column_path`, `query_override`/`query_override_json`, `selection`,
+    /// `anchor`, and device-local `list_column_prefs`), immediately issuing the initial or
+    /// anchor-relocate page query (Apple P1 #8).
+    pub async fn open_view_with_context(
+        &self,
+        session_id: String,
+        view_id: String,
+        spec_json: Option<String>,
+        context_json: Option<String>,
+    ) -> Result<Arc<TroveUiView>, UiFfiError> {
+        let _guard = self.registry.enter_factory(&self.library)?;
+        if session_id.trim().is_empty() || view_id.trim().is_empty() {
+            return Err(UiFfiError::invalid_input(
+                "session_id and view_id must be non-empty",
+            ));
+        }
+        let spec = match spec_json {
+            Some(json) => {
+                let spec: ViewSpec =
+                    serde_json::from_str(&json).map_err(UiFfiError::invalid_json)?;
+                spec.validate().map_err(UiFfiError::from)?;
+                spec
             }
-        });
+            None => self.resolve_view_spec(&view_id).await?,
+        };
+        let restore_intent = match context_json {
+            Some(ctx_json) if !ctx_json.trim().is_empty() => {
+                Some(parse_view_open_context(&ctx_json, spec.presentation.layout)?)
+            }
+            _ => None,
+        };
+        let handle = self.open_view_with_spec(session_id, view_id, spec).await?;
+        if let Some(intent) = restore_intent {
+            let _ = handle.session.dispatch(intent).await?;
+        }
+        Ok(handle)
+    }
 
-        let handle = Arc::new(TroveUiView {
-            session,
-            watch_cancel,
-            watch_task: Mutex::new(Some(watch_task)),
-        });
-        self.registry
-            .register_or_drain_async(ChildTag::View { session_id }, &handle)
+    /// Open a live `TroveUiView` scoped strictly to an explicit list of authorized imported
+    /// `work_ids` from a job batch (Wave 3B P1 #18), immediately requesting its initial page.
+    pub async fn open_batch_view(
+        &self,
+        session_id: String,
+        run_command_id: String,
+        work_ids: Vec<String>,
+    ) -> Result<Arc<TroveUiView>, UiFfiError> {
+        let _guard = self.registry.enter_factory(&self.library)?;
+        if session_id.trim().is_empty() {
+            return Err(UiFfiError::invalid_input("session_id must be non-empty"));
+        }
+        let spec =
+            build_batch_works_view_spec(&run_command_id, &work_ids).map_err(UiFfiError::from)?;
+        let view_id = format!("batch:{}", run_command_id.trim());
+        let handle = self.open_view_with_spec(session_id, view_id, spec).await?;
+        let _ = handle
+            .session
+            .dispatch(ViewIntent::RequestPage {
+                direction: PageRequestDirection::Initial,
+            })
             .await?;
         Ok(handle)
     }
@@ -1134,7 +1149,8 @@ impl TroveUiApp {
                         // Platform-owned directives: NEVER fabricate instant success. The host
                         // observes these via `pending_work_json()` / snapshot / `facts()` and
                         // must settle them via `complete_work_json(task_id, reply_json)`.
-                        MediaStageWork::StopAudio { .. }
+                        MediaStageWork::RetireNativeMedia { .. }
+                        | MediaStageWork::StopAudio { .. }
                         | MediaStageWork::ReleaseSurfaces { .. }
                         | MediaStageWork::AwaitBackendClose { .. } => {
                             cancel.cancelled().await;
@@ -1521,6 +1537,63 @@ impl TroveUiApp {
         Ok(out)
     }
 
+    async fn open_view_with_spec(
+        &self,
+        session_id: String,
+        view_id: String,
+        spec: ViewSpec,
+    ) -> Result<Arc<TroveUiView>, UiFfiError> {
+        let driver_lib = self.core_library.clone();
+        let initial = ViewSession::new(session_id.clone(), view_id, spec);
+        let session = Arc::new(FactSession::start(
+            initial,
+            |v: &ViewSnapshot| v.generation,
+            WorkFactMode::FactsOnly,
+            move |_id, work, _cancel| {
+                let lib = driver_lib.clone();
+                async move { Some(execute_view_work(&lib, work).await) }
+            },
+        )?);
+
+        // Forward live Library changes into the ViewSession so refresh banners and staleness stay exact.
+        let watch_cancel = CancellationToken::new();
+        let watch_stop = watch_cancel.clone();
+        let watch_session = session.clone();
+        let mut watch_stream = self.core_library.watch();
+        let watch_task = rust_runtime::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = watch_stop.cancelled() => break,
+                    item = watch_stream.next() => match item {
+                        Some(Ok(space_state)) => {
+                            let new_version = ItemReadVersion::from(&space_state);
+                            if watch_session
+                                .dispatch(ViewIntent::ExternalChangeObserved { new_version })
+                                .await
+                                .is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Some(Err(_)) => continue,
+                        None => break,
+                    }
+                }
+            }
+        });
+
+        let handle = Arc::new(TroveUiView {
+            session,
+            watch_cancel,
+            watch_task: Mutex::new(Some(watch_task)),
+        });
+        self.registry
+            .register_or_drain_async(ChildTag::View { session_id }, &handle)
+            .await?;
+        Ok(handle)
+    }
+
     async fn resolve_view_spec(&self, view_id: &str) -> Result<ViewSpec, UiFfiError> {
         match self.core_library.view_store().get(view_id.to_owned()).await {
             Ok(record) => return Ok(record.spec),
@@ -1791,10 +1864,66 @@ fn map_media_error_to_stage_error(err: MediaError) -> MediaStageError {
 fn is_media_stage_host_work(work: &MediaStageWork) -> bool {
     matches!(
         work,
-        MediaStageWork::StopAudio { .. }
+        MediaStageWork::RetireNativeMedia { .. }
+            | MediaStageWork::StopAudio { .. }
             | MediaStageWork::ReleaseSurfaces { .. }
             | MediaStageWork::AwaitBackendClose { .. }
     )
+}
+
+#[derive(Deserialize)]
+struct ViewOpenContextInput {
+    #[serde(default)]
+    layout: Option<ViewLayout>,
+    #[serde(default)]
+    path: Option<Vec<String>>,
+    #[serde(default)]
+    column_path: Option<Vec<String>>,
+    #[serde(default)]
+    query_override: Option<AppViewQuery>,
+    #[serde(default)]
+    query_override_json: Option<String>,
+    #[serde(default)]
+    selection: Option<String>,
+    #[serde(default)]
+    anchor: Option<serde_json::Value>,
+    #[serde(default)]
+    list_column_prefs: Option<ListColumnPreferences>,
+}
+
+fn parse_view_open_context(
+    context_json: &str,
+    default_layout: ViewLayout,
+) -> Result<ViewIntent, UiFfiError> {
+    let raw: ViewOpenContextInput =
+        serde_json::from_str(context_json).map_err(UiFfiError::invalid_json)?;
+    let query_override = match (raw.query_override, raw.query_override_json) {
+        (Some(q), _) => Some(Box::new(q)),
+        (None, Some(q_json)) if !q_json.trim().is_empty() => {
+            let parsed: AppViewQuery =
+                serde_json::from_str(&q_json).map_err(UiFfiError::invalid_json)?;
+            Some(Box::new(parsed))
+        }
+        _ => None,
+    };
+    let anchor = match raw.anchor {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(row_id)) => Some(row_id),
+        Some(other) => {
+            let parsed: ViewAnchor =
+                serde_json::from_value(other).map_err(UiFfiError::invalid_json)?;
+            Some(parsed.row_id)
+        }
+    };
+    let path = raw.path.or(raw.column_path).unwrap_or_default();
+    Ok(ViewIntent::RestoreContext {
+        layout: raw.layout.unwrap_or(default_layout),
+        path,
+        query_override,
+        selection: raw.selection,
+        anchor,
+        list_column_prefs: raw.list_column_prefs,
+    })
 }
 
 fn extract_builtin_mount_refs(persisted: &[ViewRecord]) -> AppBuiltinMountRefs {
@@ -2289,9 +2418,11 @@ impl TroveUiMediaStage {
                         ));
                     }
                 }
+                let mut skipped_rust_reader_close = false;
                 if let Ok(view) = self.session.current_view()
                     && let MediaStageClosePhase::Closed { report } = view.close_phase
                 {
+                    skipped_rust_reader_close = report.skipped_rust_reader_close;
                     for err in report
                         .read_errors
                         .into_iter()
@@ -2300,17 +2431,25 @@ impl TroveUiMediaStage {
                     {
                         errors.push(err.message);
                     }
+                    if skipped_rust_reader_close && errors.is_empty() {
+                        errors.push(
+                            "backend close unacknowledged; skipped blocking reader close".into(),
+                        );
+                    }
                 }
-                // Always close any remaining Rust media handle so readers/CAS pins never leak.
+                // Close any remaining Rust media handle UNLESS backend release was unacknowledged
+                // (calling blocking `media.close().await` without backend release ack would deadlock!).
                 let leftover = self
                     .active_media
                     .lock()
                     .unwrap_or_else(|err| err.into_inner())
                     .take();
-                if let Some((_, media)) = leftover
-                    && let Err(err) = media.close().await
-                {
-                    errors.push(err.to_string());
+                if let Some((_, media)) = leftover {
+                    if skipped_rust_reader_close {
+                        media.begin_close();
+                    } else if let Err(err) = media.close().await {
+                        errors.push(err.to_string());
+                    }
                 }
                 let shutdown = self.session.shutdown().await;
                 errors.extend(shutdown.errors);

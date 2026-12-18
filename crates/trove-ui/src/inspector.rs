@@ -30,6 +30,10 @@ pub enum DisambiguationState {
         work_id: String,
         work_title: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        artifact_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binding_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         rating100: Option<i64>,
     },
     /// File belongs to >1 visible Works: user must pick one before rating or work-level writes!
@@ -38,6 +42,10 @@ pub enum DisambiguationState {
         candidates: Vec<WorkBindingCandidate>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         chosen_work_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chosen_artifact_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        chosen_binding_id: Option<String>,
     },
     /// Isolated/orphan file with zero visible Work bindings: preview allowed, rating explicitly disabled!
     OrphanFile {
@@ -54,6 +62,46 @@ impl DisambiguationState {
         match self {
             Self::SingleWork { work_id, .. } => Some(work_id.as_str()),
             Self::AmbiguousMultiWork { chosen_work_id, .. } => chosen_work_id.as_deref(),
+            Self::None | Self::OrphanFile { .. } | Self::NonMediaEntity { .. } => None,
+        }
+    }
+
+    /// Return the unambiguous Artifact ID paired with the resolved Work binding, if known.
+    pub fn resolved_artifact_id(&self) -> Option<&str> {
+        match self {
+            Self::SingleWork { artifact_id, .. } => artifact_id.as_deref(),
+            Self::AmbiguousMultiWork {
+                candidates,
+                chosen_work_id,
+                chosen_artifact_id,
+                ..
+            } => chosen_artifact_id.as_deref().or_else(|| {
+                let chosen = chosen_work_id.as_deref()?;
+                candidates
+                    .iter()
+                    .find(|c| c.work_id == chosen)
+                    .map(|c| c.artifact_id.as_str())
+            }),
+            Self::None | Self::OrphanFile { .. } | Self::NonMediaEntity { .. } => None,
+        }
+    }
+
+    /// Return the unambiguous Binding ID paired with the resolved Work binding, if known.
+    pub fn resolved_binding_id(&self) -> Option<&str> {
+        match self {
+            Self::SingleWork { binding_id, .. } => binding_id.as_deref(),
+            Self::AmbiguousMultiWork {
+                candidates,
+                chosen_work_id,
+                chosen_binding_id,
+                ..
+            } => chosen_binding_id.as_deref().or_else(|| {
+                let chosen = chosen_work_id.as_deref()?;
+                candidates
+                    .iter()
+                    .find(|c| c.work_id == chosen)
+                    .map(|c| c.binding_id.as_str())
+            }),
             Self::None | Self::OrphanFile { .. } | Self::NonMediaEntity { .. } => None,
         }
     }
@@ -199,6 +247,12 @@ pub struct InspectorSnapshot {
     pub can_rate: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rating_disabled_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_work_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_artifact_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub resolved_binding_id: Option<String>,
 }
 
 /// Intents driving `InspectorSession`.
@@ -306,12 +360,13 @@ impl InspectorSession {
                 "inspector detail is not loaded",
             ));
         };
-        let binding_id = self
-            .target
-            .as_ref()
-            .and_then(|t| t.binding_id.clone());
+        let binding_id = detail
+            .disambiguation
+            .resolved_binding_id()
+            .map(str::to_owned)
+            .or_else(|| self.target.as_ref().and_then(|t| t.binding_id.clone()));
 
-        if matches!(action_key, "work.rate" | "work.clearRating") {
+        if matches!(action_key, "work.rate" | "work.clearRating" | "work.clear_rating") {
             let Some(work_id) = detail.disambiguation.resolved_work_id() else {
                 let reason = detail
                     .disambiguation
@@ -322,21 +377,9 @@ impl InspectorSession {
             if detail.locked_fields.iter().any(|f| f == "rating100") {
                 return Err(UiError::failed_precondition("rating100 field is locked"));
             }
-            let chosen_binding = match &detail.disambiguation {
-                DisambiguationState::AmbiguousMultiWork {
-                    candidates,
-                    chosen_work_id: Some(chosen),
-                    ..
-                } => candidates
-                    .iter()
-                    .find(|c| c.work_id == *chosen)
-                    .map(|c| c.binding_id.clone())
-                    .or(binding_id),
-                _ => binding_id,
-            };
             return Ok(FrozenWriteTarget {
                 target_id: work_id.to_owned(),
-                binding_id: chosen_binding,
+                binding_id,
                 expected_version: detail.expected_version.clone(),
                 action_key: action_key.to_owned(),
                 params,
@@ -388,6 +431,20 @@ impl Feature for InspectorSession {
             }
             None => (false, false, Some("no_selection".to_owned())),
         };
+        let (resolved_work_id, resolved_artifact_id, resolved_binding_id) = match &self.detail {
+            Some(detail) => (
+                detail.disambiguation.resolved_work_id().map(str::to_owned),
+                detail
+                    .disambiguation
+                    .resolved_artifact_id()
+                    .map(str::to_owned),
+                detail
+                    .disambiguation
+                    .resolved_binding_id()
+                    .map(str::to_owned),
+            ),
+            None => (None, None, None),
+        };
         InspectorSnapshot {
             generation: self.generation,
             phase: self.phase.clone(),
@@ -396,6 +453,9 @@ impl Feature for InspectorSession {
             can_preview,
             can_rate,
             rating_disabled_reason,
+            resolved_work_id,
+            resolved_artifact_id,
+            resolved_binding_id,
         }
     }
 
@@ -459,14 +519,32 @@ impl Feature for InspectorSession {
                 InspectorIntent::SelectDisambiguatedWork { work_id } => {
                     if let Some(detail) = &mut self.detail
                         && let DisambiguationState::AmbiguousMultiWork {
+                            file_id,
                             candidates,
                             chosen_work_id,
-                            ..
+                            chosen_artifact_id,
+                            chosen_binding_id,
                         } = &mut detail.disambiguation
-                        && let Some(cand) = candidates.iter().find(|c| c.work_id == *work_id)
+                        && let Some(cand) = candidates.iter().find(|c| c.work_id == *work_id).cloned()
                     {
-                        *chosen_work_id = Some(work_id.clone());
+                        let disambiguated_file_id = file_id.clone();
+                        *chosen_work_id = Some(cand.work_id.clone());
+                        *chosen_artifact_id = Some(cand.artifact_id.clone());
+                        *chosen_binding_id = Some(cand.binding_id.clone());
                         detail.rating100 = cand.rating100;
+                        // Synchronize active member binding identity so opening media after
+                        // disambiguation uses the chosen Work's exact `(work_id, artifact_id, binding_id, file_id)`.
+                        for member in &mut detail.members {
+                            if member.file_id == disambiguated_file_id {
+                                member.artifact_id = cand.artifact_id.clone();
+                                member.binding_id = cand.binding_id.clone();
+                            }
+                        }
+                        if let Some(target) = &mut self.target {
+                            target.work_id = Some(cand.work_id);
+                            target.artifact_id = Some(cand.artifact_id);
+                            target.binding_id = Some(cand.binding_id);
+                        }
                     }
                 }
                 InspectorIntent::PrepareWriteAction { action_key, params } => {
@@ -641,6 +719,8 @@ mod test_store_tests {
                     disambiguation: DisambiguationState::SingleWork {
                         work_id: "w-a".into(),
                         work_title: "Stale A".into(),
+                        artifact_id: None,
+                        binding_id: None,
                         rating100: None,
                     },
                     expected_version: None,
@@ -660,6 +740,8 @@ mod test_store_tests {
             disambiguation: DisambiguationState::SingleWork {
                 work_id: "w-b".into(),
                 work_title: "Work B".into(),
+                artifact_id: None,
+                binding_id: None,
                 rating100: Some(80),
             },
             expected_version: None,

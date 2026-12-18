@@ -151,7 +151,7 @@ pub use action_center::{
     ActionCategory, ActionCenter, ActionCenterSnapshot, ActionFact, ActionIntent, ActionMetric,
     ActionRecord, ActionReply, ActionWork, CommandPersistenceStore, CommandReceipt, CommandStatus,
     FrozenActionTarget, InMemoryCommandStore, PersistedPendingCommand, ReconcileOutcome, UndoToken,
-    WorkRatingInput, is_work_rated, matches_min_stars,
+    WorkRatingInput, canonical_category_for_action_key, is_work_rated, matches_min_stars,
 };
 pub use connection::{
     Capabilities, ConnectionFact, ConnectionIntent, ConnectionMetric, ConnectionPhase,
@@ -167,17 +167,18 @@ pub use inspector::{
 pub use management_ops::{
     ActivityFact, ActivityIntent, ActivityMetric, ActivityReply, ActivitySession, ActivitySnapshot,
     ActivityWork, BatchResultEntry, BatchResultOutcome, BatchResultsSummary, BatchViewStatus,
-    EffectiveRouteDisplay, EffectiveRouteSource, JobObservationKey, JobProgressView, JobRowState,
-    JobTargetRowState, MAX_WATCH_RECONNECT_ATTEMPTS, OBSERVATION_STALE_AFTER_MS,
-    ObservationLifecycleStatus, ObservationWatermark, ObservedJobState, PaidSyncApplyReceiptState,
-    PaidSyncItemStatus, PaidSyncPreviewItemState, PaidSyncPreviewState,
-    PaidSyncReconcileItemState, PaidSyncReconcileOutcome, ProviderAccountOption,
-    ProviderGroupState, ResultsCoverage, RouteCatalogSnapshot, RouteChoiceValue, RouteNodeDisplay,
-    RouteOps, RouteOpsFact, RouteOpsIntent, RouteOpsMetric, RouteOpsReply, RouteOpsSnapshot,
-    RouteOpsWork, RoutePoolDisplay, RouteSubscriptionDisplay, RunNowState, SettledRunSummary,
-    StageMeterView, SubscriptionLiveProgress, SubscriptionOps, SubscriptionOpsFact,
-    SubscriptionOpsIntent, SubscriptionOpsMetric, SubscriptionOpsReply, SubscriptionOpsSnapshot,
-    SubscriptionOpsWork, SubscriptionRowState, TotalKind, ViewThisBatchState, WaitingReason,
+    CANONICAL_OBSERVATION_NAMESPACE, EffectiveRouteDisplay, EffectiveRouteSource,
+    JobObservationKey, JobProgressView, JobRowState, JobTargetRowState,
+    MAX_WATCH_RECONNECT_ATTEMPTS, OBSERVATION_STALE_AFTER_MS, ObservationLifecycleStatus,
+    ObservationWatermark, ObservedJobState, PaidSyncApplyReceiptState, PaidSyncItemStatus,
+    PaidSyncPreviewItemState, PaidSyncPreviewState, PaidSyncReconcileItemState,
+    PaidSyncReconcileOutcome, ProviderAccountOption, ProviderGroupState, ResultsCoverage,
+    RouteCatalogSnapshot, RouteChoiceValue, RouteNodeDisplay, RouteOps, RouteOpsFact,
+    RouteOpsIntent, RouteOpsMetric, RouteOpsReply, RouteOpsSnapshot, RouteOpsWork,
+    RoutePoolDisplay, RouteSubscriptionDisplay, RunNowState, SettledRunSummary, StageMeterView,
+    SubscriptionLiveProgress, SubscriptionOps, SubscriptionOpsFact, SubscriptionOpsIntent,
+    SubscriptionOpsMetric, SubscriptionOpsReply, SubscriptionOpsSnapshot, SubscriptionOpsWork,
+    SubscriptionRowState, TotalKind, ViewThisBatchState, WaitingReason,
     mask_route_subscription_label, resolve_effective_route, validate_subscription_draft,
 };
 pub use media_stage::{
@@ -198,7 +199,7 @@ pub use view_editor::{
     ConflictResolution, EditorPermissions, OrderTargetDescription, SourceChangeImpact,
     ViewEditorFact, ViewEditorIntent, ViewEditorMetric, ViewEditorPhase, ViewEditorReply,
     ViewEditorSession, ViewEditorSnapshot, ViewEditorWork, ViewPreviewResult,
-    describe_order_targets,
+    canonical_item_version_digest, describe_order_targets,
 };
 pub use view_session::{
     AvailableAction, Badge, BadgeTone, ColumnNavigator, ColumnNavigatorSnapshot,
@@ -206,8 +207,9 @@ pub use view_session::{
     ListColumnPreferences, ListColumnSpec, ListColumnsLayoutSnapshot, MAX_RESIDENT_PAGES,
     MAX_SEARCH_CHECKPOINTS, MediaRef, OpenedColumnRequest, PageRequestDirection, RefreshNotice,
     ResidentPage, RowBinding, RowFieldValue, SearchReadinessPhase, SearchRestoreContext,
-    SearchUiState, SectionSnapshot, VIEW_PAGE_SIZE, ViewCapabilities, ViewFact, ViewIntent,
-    ViewMetric, ViewPhase, ViewReply, ViewRow, ViewSession, ViewSnapshot, ViewWork,
+    SearchUiState, SectionSnapshot, SortDirection, VIEW_PAGE_SIZE, ViewCapabilities, ViewFact,
+    ViewIntent, ViewMetric, ViewPhase, ViewReply, ViewRow, ViewSession, ViewSnapshot, ViewWork,
+    build_batch_works_view_spec,
 };
 pub use workspace::{
     ComputedDivider, ComputedLayout, ComputedPaneLayout, DEFAULT_EQUAL_RATIO,
