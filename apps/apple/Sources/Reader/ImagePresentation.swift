@@ -1,6 +1,5 @@
 import Combine
 import QuartzCore
-import SwiftUI
 import TroveFfiApple
 import UIKit
 
@@ -108,6 +107,7 @@ final class ImageStageView: UIView, UIGestureRecognizerDelegate {
         super.init(frame: .zero)
         clipsToBounds = true
         backgroundColor = .secondarySystemBackground
+        accessibilityIdentifier = "trove.image-surface"
         addSubview(presentation.pipeline.imageView)
         addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(pinch(_:))))
         let pan = UIPanGestureRecognizer(target: self, action: #selector(pan(_:)))
@@ -139,39 +139,155 @@ final class ImageStageView: UIView, UIGestureRecognizerDelegate {
     @objc private func fit() { presentation.zoom(1, centerX: 0.5, centerY: 0.5) }
 }
 
-struct ImageStage: UIViewRepresentable {
+/// Pure UIKit controls hosting `ImageStageView` and image metadata/zoom/animation controls.
+@MainActor
+final class ImageReaderView: UIView {
     let presentation: ImagePresentation
-    func makeUIView(context: Context) -> ImageStageView { ImageStageView(presentation: presentation) }
-    func updateUIView(_ view: ImageStageView, context: Context) { view.setNeedsLayout() }
+    let stageView: ImageStageView
+    private var cancellables: Set<AnyCancellable> = []
+
+    private let stack = UIStackView()
+    private let phaseLabel = UILabel()
+    private let dimensionsLabel = UILabel()
+    private let animationButton = UIButton(type: .system)
+    private let frameLabel = UILabel()
+    private let zoomSlider = UISlider()
+    private let zoomLabel = UILabel()
+    private let fitButton = UIButton(type: .system)
+    private let derivativeLabel = UILabel()
+    private let errorLabel = UILabel()
+
+    init(presentation: ImagePresentation, minStageHeight: CGFloat = 320) {
+        self.presentation = presentation
+        stageView = ImageStageView(presentation: presentation)
+        super.init(frame: .zero)
+        configureUI(minStageHeight: minStageHeight)
+        presentation.$state
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.refresh() }
+            .store(in: &cancellables)
+        refresh()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+    private func configureUI(minStageHeight: CGFloat) {
+        stack.axis = .vertical
+        stack.spacing = 8
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: topAnchor),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+
+        stageView.translatesAutoresizingMaskIntoConstraints = false
+        stageView.heightAnchor.constraint(greaterThanOrEqualToConstant: minStageHeight).isActive = true
+        stack.addArrangedSubview(stageView)
+
+        phaseLabel.font = .systemFont(ofSize: 12)
+        phaseLabel.accessibilityIdentifier = "trove.image-phase"
+        dimensionsLabel.font = .systemFont(ofSize: 12)
+        dimensionsLabel.accessibilityIdentifier = "trove.image-dimensions"
+
+        animationButton.accessibilityIdentifier = "trove.image-animation"
+        animationButton.addTarget(self, action: #selector(toggleAnimation), for: .touchUpInside)
+
+        frameLabel.font = .systemFont(ofSize: 12)
+        frameLabel.accessibilityIdentifier = "trove.image-frame"
+
+        zoomSlider.minimumValue = 1
+        zoomSlider.maximumValue = 8
+        zoomSlider.accessibilityLabel = "Image zoom"
+        zoomSlider.accessibilityIdentifier = "trove.image-zoom"
+        zoomSlider.addTarget(self, action: #selector(zoomChanged), for: .valueChanged)
+
+        zoomLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .regular)
+        fitButton.setTitle("Fit image", for: .normal)
+        fitButton.accessibilityIdentifier = "trove.image-fit"
+        fitButton.addTarget(self, action: #selector(fitTapped), for: .touchUpInside)
+
+        derivativeLabel.font = .systemFont(ofSize: 12)
+        derivativeLabel.numberOfLines = 0
+        derivativeLabel.accessibilityIdentifier = "trove.image-derivative"
+
+        errorLabel.font = .systemFont(ofSize: 12)
+        errorLabel.textColor = .systemRed
+        errorLabel.numberOfLines = 0
+
+        for sub in [phaseLabel, dimensionsLabel, animationButton, frameLabel, zoomSlider, zoomLabel, fitButton, derivativeLabel, errorLabel] {
+            stack.addArrangedSubview(sub)
+        }
+    }
+
+    func refresh() {
+        let state = presentation.state
+        phaseLabel.text = String(describing: state.phase)
+        if let metadata = state.metadata {
+            dimensionsLabel.text = "\(metadata.width) × \(metadata.height)"
+            dimensionsLabel.isHidden = false
+            animationButton.isHidden = !state.canAnimate
+            frameLabel.isHidden = !state.canAnimate
+            animationButton.setTitle(state.animating ? "Pause animation" : "Play animation", for: .normal)
+            frameLabel.text = "Frame \(state.frameIndex)"
+        } else {
+            dimensionsLabel.isHidden = true
+            animationButton.isHidden = true
+            frameLabel.isHidden = true
+        }
+        if let viewport = state.viewport, state.canAdjustView {
+            zoomSlider.isHidden = false
+            zoomLabel.isHidden = false
+            fitButton.isHidden = false
+            zoomSlider.value = Float(viewport.zoom)
+            zoomLabel.text = String(format: "%.2f×", viewport.zoom)
+        } else {
+            zoomSlider.isHidden = true
+            zoomLabel.isHidden = true
+            fitButton.isHidden = true
+        }
+        if let derivative = state.derivative {
+            derivativeLabel.text = "Derived preview required: \(String(describing: derivative.reason)). The original is unchanged."
+            derivativeLabel.isHidden = false
+        } else {
+            derivativeLabel.isHidden = true
+        }
+        if let error = state.error {
+            errorLabel.text = String(describing: error)
+            errorLabel.isHidden = false
+        } else {
+            errorLabel.isHidden = true
+        }
+    }
+
+    @objc private func toggleAnimation() { presentation.animate(!presentation.state.animating) }
+    @objc private func zoomChanged() { presentation.zoom(Double(zoomSlider.value)) }
+    @objc private func fitTapped() { presentation.zoom(1, centerX: 0.5, centerY: 0.5) }
 }
 
-struct ImageReaderControls: View {
-    @ObservedObject var presentation: ImagePresentation
-    var body: some View {
-        Section("Image") {
-            ImageStage(presentation: presentation).frame(height: 320).id(ObjectIdentifier(presentation))
-                .accessibilityIdentifier("trove.image-surface")
-            Text(String(describing: presentation.state.phase)).accessibilityIdentifier("trove.image-phase")
-            if let metadata = presentation.state.metadata {
-                Text("\(metadata.width) × \(metadata.height)").accessibilityIdentifier("trove.image-dimensions")
-                if presentation.state.canAnimate {
-                    Button(presentation.state.animating ? "Pause animation" : "Play animation") {
-                        presentation.animate(!presentation.state.animating)
-                    }.accessibilityIdentifier("trove.image-animation")
-                    Text("Frame \(presentation.state.frameIndex)").accessibilityIdentifier("trove.image-frame")
-                }
-            }
-            if let view = presentation.state.viewport, presentation.state.canAdjustView {
-                Slider(value: Binding(get: { presentation.state.viewport?.zoom ?? 1 }, set: { presentation.zoom($0) }), in: 1...8, step: 0.25)
-                    .accessibilityLabel("Image zoom").accessibilityIdentifier("trove.image-zoom")
-                Text("\(view.zoom, specifier: "%.2f")×")
-                Button("Fit image") { presentation.zoom(1, centerX: 0.5, centerY: 0.5) }.accessibilityIdentifier("trove.image-fit")
-            }
-            if let derivative = presentation.state.derivative {
-                Text("Derived preview required: \(String(describing: derivative.reason)). The original is unchanged.")
-                    .accessibilityIdentifier("trove.image-derivative")
-            }
-            if let error = presentation.state.error { Text(String(describing: error)).foregroundStyle(.red) }
-        }
+@MainActor
+final class ImageReaderViewController: UIViewController {
+    let readerView: ImageReaderView
+
+    init(presentation: ImagePresentation) {
+        readerView = ImageReaderView(presentation: presentation)
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+        readerView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(readerView)
+        NSLayoutConstraint.activate([
+            readerView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
+            readerView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
+            readerView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            readerView.bottomAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -12),
+        ])
     }
 }

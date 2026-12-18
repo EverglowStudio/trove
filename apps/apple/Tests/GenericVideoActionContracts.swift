@@ -1,5 +1,4 @@
 import Foundation
-import SwiftUI
 import TroveFfiApple
 import UIKit
 import XCTest
@@ -163,7 +162,7 @@ final class GenericVideoActionContracts: XCTestCase {
         let model = MediaModel()
         self.model = model
         let window = UIWindow(windowScene: scene)
-        window.rootViewController = UIHostingController(rootView: MediaView(model: model))
+        window.rootViewController = MediaHostViewController(model: model)
         window.makeKeyAndVisible()
         self.window = window
         return model

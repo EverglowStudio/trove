@@ -1,5 +1,4 @@
 import Combine
-import SwiftUI
 import TroveFfiApple
 import UIKit
 
@@ -44,20 +43,21 @@ final class ComicPresentation: ObservableObject {
 
     init(media: TroveMediaSession, format: ComicFormat, report: @escaping (Error) -> Void) {
         self.media = media; self.report = report
-        opening = Task {
+        opening = Task { [weak self] in
+            guard let self else { return }
             do {
                 let comic = try await TroveComicSession.open(media: media, format: format)
                 self.comic = comic
-                if retired { return }
-                info = try comic.info()
-                showIndex(nil)
-                let updates = comic.states(); stream = updates
-                reader = Task { [weak self] in
+                if self.retired { return }
+                self.info = try comic.info()
+                self.showIndex(nil)
+                let updates = comic.states(); self.stream = updates
+                self.reader = Task { [weak self] in
                     do { for try await state in updates { self?.accept(state) } }
                     catch { self?.record(error) }
                 }
-                accept(comic.snapshot())
-            } catch { record(error); throw error }
+                self.accept(comic.snapshot())
+            } catch { self.record(error); throw error }
         }
     }
     private func record(_ error: Error) {
@@ -72,7 +72,6 @@ final class ComicPresentation: ObservableObject {
     }
     private func accept(_ next: ComicReaderState) {
         guard !retired, !next.closed else { return }
-        // Commands may advance the snapshot before queued stream values arrive.
         if let state, next.generation <= state.generation { return }
         state = next
         pending = next
@@ -85,7 +84,6 @@ final class ComicPresentation: ObservableObject {
         }
     }
     private func releasePages() async {
-        // Drop all page handles after their real image/media drain, before archive close.
         for page in pages { page.image.beginClose() }
         for page in pages {
             do { try await page.close() } catch { record(error) }
@@ -106,7 +104,6 @@ final class ComicPresentation: ObservableObject {
                 do {
                     let page = try await comic.openPage(rank: rank)
                     let pageMedia = page.media(); candidateMedia = pageMedia
-                    // Archive, page-media and image generations are distinct domains.
                     guard !retired, page.generation() == comic.snapshot().generation else {
                         try await pageMedia.close().requireSuccess(); candidateMedia = nil; break
                     }
@@ -155,8 +152,6 @@ final class ComicPresentation: ObservableObject {
         if comic == nil { do { _ = try media.command(command: .close) } catch { record(error) } }
         let task = Task { @MainActor in
             _ = await self.opening?.result
-            // Start the archive reader's cooperative cancellation before waiting for a page
-            // read. Keep the close task and all page owners until actual drain.
             let archiveClose = Task { @MainActor in
                 do { try await self.comic?.close() } catch { self.record(error) }
             }
@@ -179,7 +174,12 @@ final class ComicStageView: UIScrollView, UIScrollViewDelegate {
     var presentation: ComicPresentation?
     private var views: [UInt32: ImageStageView] = [:]
     private var lastFirst: UInt32?
-    override init(frame: CGRect) { super.init(frame: frame); delegate = self; backgroundColor = .secondarySystemBackground }
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        delegate = self
+        backgroundColor = .secondarySystemBackground
+        accessibilityIdentifier = "trove.comic-surface"
+    }
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
     func refresh(_ presentation: ComicPresentation) {
         self.presentation = presentation
@@ -215,58 +215,175 @@ final class ComicStageView: UIScrollView, UIScrollViewDelegate {
     }
 }
 
-struct ComicStage: UIViewRepresentable {
-    @ObservedObject var presentation: ComicPresentation
-    func makeUIView(context: Context) -> ComicStageView { ComicStageView() }
-    func updateUIView(_ view: ComicStageView, context: Context) { view.refresh(presentation) }
+/// Pure UIKit comic reader controls hosting `ComicStageView` and archive navigation.
+@MainActor
+final class ComicReaderView: UIView {
+    let presentation: ComicPresentation
+    let stageView = ComicStageView()
+    private var cancellables: Set<AnyCancellable> = []
+
+    private let stack = UIStackView()
+    private let positionLabel = UILabel()
+    private let previousButton = UIButton(type: .system)
+    private let nextButton = UIButton(type: .system)
+    private let layoutControl = UISegmentedControl(items: ["Single", "Double", "Strip"])
+    private let directionControl = UISegmentedControl(items: ["LTR", "RTL"])
+    private let pageField = UITextField()
+    private let goButton = UIButton(type: .system)
+    private let errorLabel = UILabel()
+
+    init(presentation: ComicPresentation, minStageHeight: CGFloat = 420) {
+        self.presentation = presentation
+        super.init(frame: .zero)
+        configureUI(minStageHeight: minStageHeight)
+        presentation.objectWillChange
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in self?.refresh() }
+            }
+            .store(in: &cancellables)
+        refresh()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+    private func configureUI(minStageHeight: CGFloat) {
+        stack.axis = .vertical
+        stack.spacing = 8
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: topAnchor),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+
+        stageView.translatesAutoresizingMaskIntoConstraints = false
+        stageView.heightAnchor.constraint(greaterThanOrEqualToConstant: minStageHeight).isActive = true
+        stack.addArrangedSubview(stageView)
+
+        positionLabel.font = .monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        positionLabel.accessibilityIdentifier = "trove.comic-position"
+        stack.addArrangedSubview(positionLabel)
+
+        previousButton.setTitle("Previous page", for: .normal)
+        previousButton.accessibilityIdentifier = "trove.comic-previous"
+        previousButton.addTarget(self, action: #selector(handlePrev), for: .touchUpInside)
+
+        nextButton.setTitle("Next page", for: .normal)
+        nextButton.accessibilityIdentifier = "trove.comic-next"
+        nextButton.addTarget(self, action: #selector(handleNext), for: .touchUpInside)
+
+        let navRow = UIStackView(arrangedSubviews: [previousButton, nextButton])
+        navRow.axis = .horizontal
+        navRow.spacing = 12
+        navRow.distribution = .fillEqually
+        stack.addArrangedSubview(navRow)
+
+        layoutControl.selectedSegmentIndex = 0
+        layoutControl.accessibilityIdentifier = "trove.comic-layout"
+        layoutControl.addTarget(self, action: #selector(handleLayoutChanged), for: .valueChanged)
+        stack.addArrangedSubview(layoutControl)
+
+        directionControl.selectedSegmentIndex = 0
+        directionControl.accessibilityIdentifier = "trove.comic-direction"
+        directionControl.addTarget(self, action: #selector(handleDirectionChanged), for: .valueChanged)
+        stack.addArrangedSubview(directionControl)
+
+        pageField.borderStyle = .roundedRect
+        pageField.placeholder = "Page"
+        pageField.keyboardType = .numberPad
+        pageField.accessibilityIdentifier = "trove.comic-page"
+
+        goButton.setTitle("Go", for: .normal)
+        goButton.accessibilityIdentifier = "trove.comic-go"
+        goButton.addTarget(self, action: #selector(handleGo), for: .touchUpInside)
+
+        let pageRow = UIStackView(arrangedSubviews: [pageField, goButton])
+        pageRow.axis = .horizontal
+        pageRow.spacing = 8
+        stack.addArrangedSubview(pageRow)
+
+        errorLabel.font = .systemFont(ofSize: 12)
+        errorLabel.textColor = .systemRed
+        errorLabel.numberOfLines = 0
+        stack.addArrangedSubview(errorLabel)
+    }
+
+    func refresh() {
+        stageView.refresh(presentation)
+        if let state = presentation.state, !state.closed {
+            positionLabel.text = "\(state.visible.map { String($0 + 1) }.joined(separator: " · ")) / \(state.pageCount)"
+            previousButton.isEnabled = state.canTurnBackward
+            nextButton.isEnabled = state.canTurnForward
+            switch state.mode {
+            case .paged: layoutControl.selectedSegmentIndex = 0
+            case .doublePage: layoutControl.selectedSegmentIndex = 1
+            case .verticalStrip: layoutControl.selectedSegmentIndex = 2
+            }
+            directionControl.selectedSegmentIndex = state.direction == .leftToRight ? 0 : 1
+        } else {
+            previousButton.isEnabled = false
+            nextButton.isEnabled = false
+        }
+        let errors = presentation.pageErrors.keys.sorted().compactMap { rank in
+            presentation.pageErrors[rank].map { "Page \(rank + 1): \($0)" }
+        }
+        errorLabel.text = errors.joined(separator: "\n")
+        errorLabel.isHidden = errors.isEmpty
+    }
+
+    @objc private func handlePrev() { presentation.turn(.backward) }
+    @objc private func handleNext() { presentation.turn(.forward) }
+
+    @objc private func handleLayoutChanged() {
+        let direction = presentation.state?.direction ?? .leftToRight
+        let mode: ComicMode
+        switch layoutControl.selectedSegmentIndex {
+        case 1: mode = .doublePage
+        case 2: mode = .verticalStrip
+        default: mode = .paged
+        }
+        presentation.layout(mode, direction: direction)
+    }
+
+    @objc private func handleDirectionChanged() {
+        let mode = presentation.state?.mode ?? .paged
+        let direction: ComicDirection = directionControl.selectedSegmentIndex == 1 ? .rightToLeft : .leftToRight
+        presentation.layout(mode, direction: direction)
+    }
+
+    @objc private func handleGo() {
+        guard let state = presentation.state,
+              let text = pageField.text,
+              let page = UInt32(text),
+              page > 0, page <= state.pageCount else { return }
+        presentation.goTo(page - 1)
+    }
 }
 
-struct ComicReaderControls: View {
-    @ObservedObject var presentation: ComicPresentation
-    @State private var pageDraft = ""
-    var body: some View {
-        Section("Comic") {
-            ComicStage(presentation: presentation).frame(height: 420).accessibilityIdentifier("trove.comic-surface")
-            if let state = presentation.state, !state.closed {
-                Text("\(state.visible.map { String($0 + 1) }.joined(separator: " · ")) / \(state.pageCount)")
-                    .accessibilityIdentifier("trove.comic-position")
-                HStack {
-                    Button("Previous page") { presentation.turn(.backward) }.disabled(!state.canTurnBackward).accessibilityIdentifier("trove.comic-previous")
-                    Spacer()
-                    Button("Next page") { presentation.turn(.forward) }.disabled(!state.canTurnForward).accessibilityIdentifier("trove.comic-next")
-                }
-                Picker("Layout", selection: Binding(get: { state.mode }, set: { presentation.layout($0, direction: state.direction) })) {
-                    Text("Single page").tag(ComicMode.paged)
-                    Text("Double page").tag(ComicMode.doublePage)
-                    Text("Vertical strip").tag(ComicMode.verticalStrip)
-                }.accessibilityIdentifier("trove.comic-layout")
-                Picker("Direction", selection: Binding(get: { state.direction }, set: { presentation.layout(state.mode, direction: $0) })) {
-                    Text("Left to right").tag(ComicDirection.leftToRight)
-                    Text("Right to left").tag(ComicDirection.rightToLeft)
-                }.accessibilityIdentifier("trove.comic-direction")
-                HStack {
-                    TextField("Page", text: $pageDraft).keyboardType(.numberPad).accessibilityIdentifier("trove.comic-page")
-                    Button("Go") { if let page = UInt32(pageDraft), page > 0, page <= state.pageCount { presentation.goTo(page - 1) } }
-                        .accessibilityIdentifier("trove.comic-go")
-                }
-            }
-            if presentation.info?.access == .sequentialReplay {
-                Text("This archive replays earlier entries on a cache miss. Backward navigation can take longer; decoder memory is unknown.").font(.footnote)
-            }
-            DisclosureGroup("Pages in natural order") {
-                if let index = presentation.index {
-                    ForEach(Array(index.pages.enumerated()), id: \.element.entry) { offset, page in
-                        Button("\(index.first + UInt32(offset) + 1). \(page.name)") { presentation.goTo(index.first + UInt32(offset)) }
-                    }
-                    HStack {
-                        Button("Earlier entries") { presentation.showIndex(index.previous) }.disabled(index.previous == nil)
-                        Button("Later entries") { presentation.showIndex(index.next) }.disabled(index.next == nil)
-                    }
-                }
-            }
-            ForEach(presentation.pageErrors.keys.sorted(), id: \.self) { rank in
-                Text("Page \(rank + 1): \(presentation.pageErrors[rank] ?? "Unavailable")").foregroundStyle(.red)
-            }
-        }
+@MainActor
+final class ComicReaderViewController: UIViewController {
+    let readerView: ComicReaderView
+
+    init(presentation: ComicPresentation) {
+        readerView = ComicReaderView(presentation: presentation)
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+        readerView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(readerView)
+        NSLayoutConstraint.activate([
+            readerView.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
+            readerView.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 12),
+            readerView.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -12),
+            readerView.bottomAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -12),
+        ])
     }
 }

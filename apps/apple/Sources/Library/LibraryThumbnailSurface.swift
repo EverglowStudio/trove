@@ -1,5 +1,5 @@
+import Combine
 import Foundation
-import SwiftUI
 import TroveFfiApple
 import UIKit
 
@@ -60,8 +60,6 @@ final class LibraryThumbnailSurface {
         guard preparing == nil, !retiring else { return }
         preparing = Task { @MainActor in
             do {
-                // This media is the real bounded output, never the large Original.
-                // Decode its full oriented PNG once; UIKit fits the retained image.
                 try await self.image.pipeline.load()
                 guard !self.retiring else { throw LibraryError.Cancelled }
                 guard let metadata = self.image.pipeline.snapshot().metadata else {
@@ -104,7 +102,6 @@ final class LibraryThumbnailSurface {
         guard prepared, !retiring, let stage, stage.window != nil else { return }
         do { try attach(to: stage) }
         catch let error as LibraryError where error == .NotReady {
-            // Keep the actual decoded surface hidden while Rust validates it.
         } catch {
             if let error = error as? LibraryError, error == .Cancelled || error == .Closed || error == .VersionChanged {
                 beginClose()
@@ -131,7 +128,6 @@ final class LibraryThumbnailSurface {
         image.beginClose()
         closing = Task { @MainActor in
             var errors: [Error] = []
-            // Start the decoder/UIImage pump before awaiting any Rust media close.
             do { try await self.image.close() } catch { errors.append(error) }
             await self.preparing?.value
             do { try await self.output.close() } catch { errors.append(error) }
@@ -160,35 +156,92 @@ final class LibraryThumbnailStageView: UIView {
         isUserInteractionEnabled = false
         surface.mount(self)
     }
+
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
-    override func layoutSubviews() { super.layoutSubviews(); surface.refresh() }
-    override func didMoveToWindow() { super.didMoveToWindow(); surface.refresh() }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        surface.refresh()
+    }
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        if newWindow == nil { surface.unmount(self) }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil { surface.mount(self) }
+    }
 }
 
+/// Pure UIKit fixed-size thumbnail cell view observing `LibraryThumbnailPresentation`.
 @MainActor
-private struct LibraryThumbnailStage: UIViewRepresentable {
-    let surface: LibraryThumbnailSurface
-    func makeUIView(context: Context) -> LibraryThumbnailStageView { LibraryThumbnailStageView(surface: surface) }
-    func updateUIView(_ view: LibraryThumbnailStageView, context: Context) { view.setNeedsLayout() }
-    static func dismantleUIView(_ view: LibraryThumbnailStageView, coordinator: ()) { view.surface.unmount(view) }
-}
-
-struct LibraryThumbnailRowView: View {
-    @ObservedObject var presentation: LibraryThumbnailPresentation
+final class LibraryThumbnailRowView: UIView {
+    private let presentation: LibraryThumbnailPresentation
     let entry: LibraryEntry
+    private var cancellables: Set<AnyCancellable> = []
+    private var stageView: LibraryThumbnailStageView?
+    private let placeholderImageView = UIImageView()
 
-    var body: some View {
-        Group {
-            if let surface = presentation.surfaces[entry.rowIdentity], !surface.retiring {
-                LibraryThumbnailStage(surface: surface).id(ObjectIdentifier(surface))
-            } else if let error = presentation.state.rows.first(where: { $0.source.rowIdentity == entry.rowIdentity })?.error {
-                Image(systemName: "exclamationmark.triangle").foregroundStyle(.secondary)
-                    .accessibilityLabel("Thumbnail unavailable: \(String(describing: error))")
+    init(presentation: LibraryThumbnailPresentation, entry: LibraryEntry) {
+        self.presentation = presentation
+        self.entry = entry
+        super.init(frame: CGRect(x: 0, y: 0, width: 40, height: 48))
+        clipsToBounds = true
+        accessibilityIdentifier = "trove.library-thumbnail.\(entry.rowIdentity)"
+
+        placeholderImageView.contentMode = .scaleAspectFit
+        placeholderImageView.tintColor = .secondaryLabel
+        placeholderImageView.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(placeholderImageView)
+        NSLayoutConstraint.activate([
+            placeholderImageView.centerXAnchor.constraint(equalTo: centerXAnchor),
+            placeholderImageView.centerYAnchor.constraint(equalTo: centerYAnchor),
+            placeholderImageView.widthAnchor.constraint(equalToConstant: 24),
+            placeholderImageView.heightAnchor.constraint(equalToConstant: 24),
+            widthAnchor.constraint(equalToConstant: 40),
+            heightAnchor.constraint(equalToConstant: 48),
+        ])
+
+        presentation.objectWillChange
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in self?.refresh() }
+            }
+            .store(in: &cancellables)
+        refresh()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        stageView?.frame = bounds
+    }
+
+    func refresh() {
+        if let surface = presentation.surfaces[entry.rowIdentity], !surface.retiring {
+            if stageView?.surface !== surface {
+                stageView?.removeFromSuperview()
+                let stage = LibraryThumbnailStageView(surface: surface)
+                stage.frame = bounds
+                stage.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+                addSubview(stage)
+                stageView = stage
+            }
+            placeholderImageView.isHidden = true
+        } else {
+            stageView?.removeFromSuperview()
+            stageView = nil
+            placeholderImageView.isHidden = false
+            if let error = presentation.state.rows.first(where: { $0.source.rowIdentity == entry.rowIdentity })?.error {
+                placeholderImageView.image = UIImage(systemName: "exclamationmark.triangle")
+                placeholderImageView.accessibilityLabel = "Thumbnail unavailable: \(String(describing: error))"
             } else {
-                Image(systemName: entry.kind == .folder ? "folder" : "doc").foregroundStyle(.secondary)
+                placeholderImageView.image = UIImage(systemName: entry.kind == .folder ? "folder" : "doc")
+                placeholderImageView.accessibilityLabel = entry.displayName
             }
         }
-        .frame(width: 40, height: 48)
-        .accessibilityIdentifier("trove.library-thumbnail.\(entry.rowIdentity)")
     }
 }

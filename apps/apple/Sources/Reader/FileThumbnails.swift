@@ -1,7 +1,7 @@
 import Combine
 import Foundation
-import SwiftUI
 import TroveFfiApple
+import UIKit
 
 @MainActor
 private struct ThumbnailEntry {
@@ -90,55 +90,106 @@ final class FileThumbnails: ObservableObject {
     }
 }
 
-struct SelectedFiles: View {
-    @ObservedObject var model: MediaModel
-    @ObservedObject private var thumbnails: FileThumbnails
-    @State private var page: UInt32 = 0
-    init(model: MediaModel) { self.model = model; self.thumbnails = model.thumbnails }
-    private var visible: FileThumbnailPage {
+/// Pure UIKit view displaying a paged strip of locally selected files and thumbnails.
+@MainActor
+final class SelectedFilesView: UIView {
+    private let model: MediaModel
+    private var page: UInt32 = 0
+    private var cancellables: Set<AnyCancellable> = []
+    private let stack = UIStackView()
+
+    init(model: MediaModel) {
+        self.model = model
+        super.init(frame: .zero)
+        stack.axis = .vertical
+        stack.spacing = 6
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: topAnchor),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+        model.objectWillChange
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in self?.refresh() }
+            }
+            .store(in: &cancellables)
+        model.thumbnails.objectWillChange
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in self?.rebuildRows() }
+            }
+            .store(in: &cancellables)
+        refresh()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+    private var visiblePage: FileThumbnailPage {
         fileThumbnailPage(total: UInt32(clamping: model.selections.count), page: page)
     }
-    private func urls(_ range: FileThumbnailPage) -> ArraySlice<URL> {
-        model.selections[Int(range.start)..<Int(range.end)]
-    }
-    var body: some View {
-        if !model.selections.isEmpty {
-            let range = visible
-            Section("Selected files") {
-                ForEach(urls(range), id: \.self) { url in
-                    Button { model.choose(url) } label: {
-                        HStack {
-                            FileThumbnail(presentation: thumbnails.image(for: url))
-                            Text(url.lastPathComponent).lineLimit(2)
-                        }
-                    }.disabled(model.transitioning || model.quitting)
-                }
-                if let error = thumbnails.closeError { Text("Thumbnail close: \(error)").font(.footnote).foregroundStyle(.red) }
-                if range.pageCount > 1 {
-                    HStack {
-                        Button("Previous files") { page = range.index - 1 }.disabled(range.index == 0).accessibilityIdentifier("trove.files-previous")
-                        Spacer(); Text("\(range.index + 1) / \(range.pageCount)")
-                        Spacer()
-                        Button("Next files") { page = range.index + 1 }.disabled(range.index + 1 == range.pageCount).accessibilityIdentifier("trove.files-next")
-                    }
-                }
-            }
-            .onAppear { refresh() }
-            .onDisappear { thumbnails.show([]) }
-            .onChange(of: page) { _ in refresh() }
-            .onChange(of: model.selections) { _ in page = 0; refresh() }
-            .onChange(of: model.isOpen) { _ in refresh() }
-        }
-    }
-    private func refresh() { thumbnails.show(model.isOpen ? Array(urls(visible)) : []) }
-}
 
-private struct FileThumbnail: View {
-    let presentation: ImagePresentation?
-    var body: some View {
-        Group {
-            if let presentation { ImageStage(presentation: presentation).id(ObjectIdentifier(presentation)) }
-            else { Image(systemName: "doc").foregroundStyle(.secondary) }
-        }.frame(width: 40, height: 48).accessibilityHidden(true)
+    private func refresh() {
+        let range = visiblePage
+        let urls = model.isOpen ? Array(model.selections[Int(range.start)..<Int(range.end)]) : []
+        model.thumbnails.show(urls)
+        rebuildRows()
+    }
+
+    private func rebuildRows() {
+        stack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        isHidden = model.selections.isEmpty
+        guard !model.selections.isEmpty else { return }
+        let range = visiblePage
+        for url in model.selections[Int(range.start)..<Int(range.end)] {
+            let row = UIStackView()
+            row.axis = .horizontal
+            row.spacing = 8
+            row.alignment = .center
+            if let pres = model.thumbnails.image(for: url) {
+                let stage = ImageStageView(presentation: pres)
+                stage.translatesAutoresizingMaskIntoConstraints = false
+                NSLayoutConstraint.activate([
+                    stage.widthAnchor.constraint(equalToConstant: 40),
+                    stage.heightAnchor.constraint(equalToConstant: 48),
+                ])
+                row.addArrangedSubview(stage)
+            }
+            let button = UIButton(type: .system)
+            button.setTitle(url.lastPathComponent, for: .normal)
+            button.isEnabled = !model.transitioning && !model.quitting
+            button.addAction(UIAction { [weak self] _ in self?.model.choose(url) }, for: .touchUpInside)
+            row.addArrangedSubview(button)
+            stack.addArrangedSubview(row)
+        }
+        if range.pageCount > 1 {
+            let prev = UIButton(type: .system)
+            prev.setTitle("Previous files", for: .normal)
+            prev.accessibilityIdentifier = "trove.files-previous"
+            prev.isEnabled = range.index > 0
+            prev.addAction(UIAction { [weak self] _ in
+                guard let self, self.page > 0 else { return }
+                self.page -= 1
+                self.refresh()
+            }, for: .touchUpInside)
+
+            let next = UIButton(type: .system)
+            next.setTitle("Next files", for: .normal)
+            next.accessibilityIdentifier = "trove.files-next"
+            next.isEnabled = range.index + 1 < range.pageCount
+            next.addAction(UIAction { [weak self] _ in
+                guard let self else { return }
+                self.page += 1
+                self.refresh()
+            }, for: .touchUpInside)
+
+            let pager = UIStackView(arrangedSubviews: [prev, next])
+            pager.axis = .horizontal
+            pager.distribution = .fillEqually
+            stack.addArrangedSubview(pager)
+        }
     }
 }

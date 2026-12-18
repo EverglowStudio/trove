@@ -1,6 +1,5 @@
 import Combine
 import Foundation
-import SwiftUI
 import TroveFfiApple
 import UIKit
 import XCTest
@@ -35,14 +34,33 @@ private struct LibraryThumbnailFixture: Decodable {
 }
 
 @MainActor
-private struct ThumbnailContractRows: View {
+private final class ThumbnailContractRowsViewController: UIViewController {
     let presentation: LibraryThumbnailPresentation
     let entries: [LibraryEntry]
-    var body: some View {
-        VStack {
-            ForEach(entries, id: \.rowIdentity) { entry in
-                LibraryThumbnailRowView(presentation: presentation, entry: entry)
-            }
+
+    init(presentation: LibraryThumbnailPresentation, entries: [LibraryEntry]) {
+        self.presentation = presentation
+        self.entries = entries
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+        let stack = UIStackView()
+        stack.axis = .vertical
+        stack.spacing = 4
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            stack.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+        ])
+        for entry in entries {
+            stack.addArrangedSubview(LibraryThumbnailRowView(presentation: presentation, entry: entry))
         }
     }
 }
@@ -53,22 +71,49 @@ private final class ThumbnailContractVisibility: ObservableObject {
     @Published var measurements: [String: LibraryThumbnailMeasurement] = [:]
 }
 
-/// The product directory and the same Form viewport modifier, with no test row implementation.
+/// Pure UIKit product directory host matching the thumbnail viewport measurement contract.
 @MainActor
-private struct ThumbnailContractDirectory: View {
+private final class ThumbnailContractDirectoryViewController: UIViewController {
     let model: MediaModel
     let presentation: LibraryPresentation
-    @ObservedObject var visibility: ThumbnailContractVisibility
-    var body: some View {
-        Form {
-            if visibility.mounted {
-                Section { LibraryDirectory(model: model, presentation: presentation, selectedMedia: {}) }
+    let visibility: ThumbnailContractVisibility
+    private var directoryController: LibraryDirectoryViewController?
+    private var cancellables: Set<AnyCancellable> = []
+
+    init(model: MediaModel, presentation: LibraryPresentation, visibility: ThumbnailContractVisibility) {
+        self.model = model
+        self.presentation = presentation
+        self.visibility = visibility
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+        let dirVC = LibraryDirectoryViewController(model: model, presentation: presentation)
+        dirVC.onMeasurementsChanged = { [weak self] measured in
+            self?.visibility.measurements = measured
+        }
+        addChild(dirVC)
+        dirVC.view.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(dirVC.view)
+        NSLayoutConstraint.activate([
+            dirVC.view.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            dirVC.view.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            dirVC.view.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            dirVC.view.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+        ])
+        dirVC.didMove(toParent: self)
+        directoryController = dirVC
+
+        visibility.$mounted
+            .receive(on: RunLoop.main)
+            .sink { [weak self] isMounted in
+                self?.directoryController?.isDirectoryMounted = isMounted
             }
-        }
-        .modifier(LibraryThumbnailViewport(presentation: presentation))
-        .onPreferenceChange(LibraryThumbnailFramesKey.self) { [measurements = $visibility.measurements] in
-            measurements.wrappedValue = $0
-        }
+            .store(in: &cancellables)
     }
 }
 
@@ -158,7 +203,7 @@ final class LibraryThumbnailContracts: XCTestCase {
         let fixture = try LibraryThumbnailFixture.read("TROVE_M13_THUMBNAIL_PAIR_MANIFEST")
         let presentation = try await open(fixture, paired: true)
         let entries = try aliasEntries(fixture, in: presentation)
-        try mount(ThumbnailContractRows(presentation: presentation.thumbnails, entries: entries))
+        try mount(ThumbnailContractRowsViewController(presentation: presentation.thumbnails, entries: entries))
         admit([entries[0]], in: presentation)
         try await ready([entries[0]], in: presentation)
         let first = try surface(entries[0], in: presentation)
@@ -212,7 +257,7 @@ final class LibraryThumbnailContracts: XCTestCase {
         let fixture = try LibraryThumbnailFixture.read("TROVE_M13_THUMBNAIL_PAIR_MANIFEST")
         let presentation = try await open(fixture, paired: true)
         let entry = try aliasEntries(fixture, in: presentation)[0]
-        try mount(ThumbnailContractRows(presentation: presentation.thumbnails, entries: [entry]))
+        try mount(ThumbnailContractRowsViewController(presentation: presentation.thumbnails, entries: [entry]))
         admit([entry], in: presentation)
         try await ready([entry], in: presentation)
         let surface = try surface(entry, in: presentation)
@@ -242,7 +287,7 @@ final class LibraryThumbnailContracts: XCTestCase {
         let fixture = try LibraryThumbnailFixture.read("TROVE_M13_THUMBNAIL_PAIR_MANIFEST")
         let presentation = try await open(fixture, paired: true)
         let entries = try aliasEntries(fixture, in: presentation)
-        try mount(ThumbnailContractRows(presentation: presentation.thumbnails, entries: entries))
+        try mount(ThumbnailContractRowsViewController(presentation: presentation.thumbnails, entries: entries))
         admit(entries, in: presentation)
         try await ready(entries, in: presentation)
         let surfaces = try entries.map { try surface($0, in: presentation) }
@@ -303,7 +348,7 @@ final class LibraryThumbnailContracts: XCTestCase {
         try await folder(fixture, in: presentation)
         _ = try aliasEntries(fixture, in: presentation)
         let visibility = ThumbnailContractVisibility()
-        try mount(ThumbnailContractDirectory(model: model, presentation: presentation, visibility: visibility))
+        try mount(ThumbnailContractDirectoryViewController(model: model, presentation: presentation, visibility: visibility))
         try await eventually("measured directory pixels") { presentation.thumbnails.surfaces.values.contains { visible($0) } }
         let old = Array(presentation.thumbnails.surfaces.values)
         XCTAssertLessThanOrEqual(presentation.library.snapshot().thumbnails.rows.count, 4)
@@ -430,10 +475,10 @@ final class LibraryThumbnailContracts: XCTestCase {
         XCTAssertEqual(state.budget.decodedBytes, 0, file: file, line: line)
     }
 
-    private func mount<V: View>(_ view: V) throws {
+    private func mount(_ controller: UIViewController) throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
-        window.rootViewController = UIHostingController(rootView: view)
+        window.rootViewController = controller
         window.makeKeyAndVisible()
         self.window = window
     }

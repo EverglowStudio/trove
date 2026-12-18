@@ -1,5 +1,5 @@
+import Combine
 import Foundation
-import SwiftUI
 import TroveFfiApple
 import UIKit
 import XCTest
@@ -37,17 +37,69 @@ private struct LibraryImageFixture: Decodable {
     }
 }
 
-/// Mount the real controls in the test viewport. The full MediaView Form also
-/// contains the directory and Source sections before the lazy image row.
+/// Mount the real pure-UIKit image controls in the test viewport.
 @MainActor
-private struct LibraryImageContractSurface: View {
-    @ObservedObject var model: MediaModel
+private final class LibraryImageContractSurfaceViewController: UIViewController {
+    private let model: MediaModel
+    private var cancellables: Set<AnyCancellable> = []
+    private var mountedView: UIView?
+    private var mountedLibraryImage: LibraryImagePresentation?
+    private var mountedImage: ImagePresentation?
 
-    var body: some View {
-        Form {
-            if let image = model.libraryImage { LibraryImageReaderControls(presentation: image) }
-            else if let image = model.image { ImageReaderControls(presentation: image) }
+    init(model: MediaModel) {
+        self.model = model
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+        model.objectWillChange
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in self?.refresh() }
+            }
+            .store(in: &cancellables)
+        refresh()
+    }
+
+    private func refresh() {
+        if let image = model.libraryImage {
+            if mountedLibraryImage === image { return }
+            clear()
+            let reader = LibraryImageReaderView(presentation: image)
+            install(reader)
+            mountedLibraryImage = image
+        } else if let image = model.image {
+            if mountedImage === image { return }
+            clear()
+            let reader = ImageReaderView(presentation: image)
+            install(reader)
+            mountedImage = image
+        } else {
+            clear()
         }
+    }
+
+    private func clear() {
+        mountedView?.removeFromSuperview()
+        mountedView = nil
+        mountedLibraryImage = nil
+        mountedImage = nil
+    }
+
+    private func install(_ child: UIView) {
+        child.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(child)
+        NSLayoutConstraint.activate([
+            child.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            child.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            child.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            child.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+        ])
+        mountedView = child
     }
 }
 
@@ -179,7 +231,7 @@ final class LibraryImageContracts: XCTestCase {
             XCTFail("Unexpected Original renderer failure: \(error)")
         }
         self.renderer = renderer
-        try mount(Form { ImageReaderControls(presentation: renderer) })
+        try mount(ImageReaderViewController(presentation: renderer))
         try await eventually(.originalSubmitted) { renderer.state.phase == .submitted }
         let image = LibraryImagePresentation(selection: try XCTUnwrap(library).selectImage(original: original))
         self.image = image
@@ -454,7 +506,7 @@ final class LibraryImageContracts: XCTestCase {
         let entry = try XCTUnwrap(library.state.entries.first { $0.itemId == fixture.imageItemId })
         model.chooseLibraryEntry(entry)
         try await eventually(.originalOpened) { !model.transitioning && model.image != nil }
-        try mount(LibraryImageContractSurface(model: model))
+        try mount(LibraryImageContractSurfaceViewController(model: model))
         return model
     }
 
@@ -492,10 +544,10 @@ final class LibraryImageContracts: XCTestCase {
         XCTAssertEqual(budget.decodedBytes, 0, file: file, line: line)
     }
 
-    private func mount<V: View>(_ view: V) throws {
+    private func mount(_ controller: UIViewController) throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
-        window.rootViewController = UIHostingController(rootView: view)
+        window.rootViewController = controller
         window.makeKeyAndVisible()
         self.window = window
     }

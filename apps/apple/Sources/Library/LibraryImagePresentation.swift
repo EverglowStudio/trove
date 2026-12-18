@@ -1,6 +1,5 @@
 import Combine
 import Foundation
-import SwiftUI
 import TroveFfiApple
 import UIKit
 
@@ -14,7 +13,6 @@ struct LibraryImageLayout: Equatable {
         guard size.width.isFinite, size.height.isFinite, scale.isFinite,
             size.width > 0, size.height > 0, scale > 0 else { return nil }
         self.scale = scale
-        // Cap before multiplication and conversion; never widen the image pipeline's viewport.
         width = UInt32(max(1, min(4096, (min(size.width, 4096 / scale) * scale).rounded())))
         height = UInt32(max(1, min(4096, (min(size.height, 4096 / scale) * scale).rounded())))
     }
@@ -55,11 +53,7 @@ final class LibraryImageSurface {
         image = try ImagePresentation(media: media, clock: false, report: report)
         image.pipeline.imageView.isHidden = true
         image.pipeline.imageView.accessibilityLabel = info.kind == .preview ? "Library image preview" : "Library image detail"
-        // Integer PNG dimensions can round differently from its source region.
-        // Map the complete PNG to Rust's exact footprint, without another fit.
         image.pipeline.imageView.contentMode = .scaleToFill
-        // Replace the Preview beneath this region before compositing alpha;
-        // otherwise two copies of a translucent pixel would darken the result.
         if info.kind == .detail { image.pipeline.imageView.backgroundColor = .secondarySystemBackground }
         self.finished = finished
         let updates = media.states()
@@ -84,8 +78,6 @@ final class LibraryImageSurface {
     }
 
     func prepare() async throws {
-        // The PNG is already an oriented region. Decode its own full image once;
-        // original source_region and viewport must not become a second crop.
         let pixels = info.outputPixels
         try await image.pipeline.setView(ImageViewport(width: pixels.width, height: pixels.height,
             zoom: 1, centerX: 0.5, centerY: 0.5))
@@ -97,7 +89,6 @@ final class LibraryImageSurface {
         prepared = true
     }
 
-    /// This is the visible commit boundary, after every asynchronous decode.
     @discardableResult
     func attach(selection: TroveLibraryImage, layout: LibraryImageLayout, to stage: UIView) throws -> LibraryImagePlacement {
         guard prepared, !retiring else { throw LibraryError.Cancelled }
@@ -105,7 +96,6 @@ final class LibraryImageSurface {
         guard placement.clipWidth == layout.width, placement.clipHeight == layout.height else {
             throw LibraryError.NotReady
         }
-        // Same MainActor, with no suspension from currentness check to visibility.
         let view = image.pipeline.imageView
         view.frame = layout.frame(placement)
         stage.addSubview(view)
@@ -141,7 +131,6 @@ final class LibraryImageSurface {
 
     func drain() async {
         beginClose()
-        // finished retains every cleanup error before this task completes.
         _ = await closing!.result
     }
 }
@@ -165,8 +154,6 @@ final class LibraryImagePresentation: ObservableObject {
     private var preparing: Task<Void, Error>?
     private var closing: Task<LibraryImageCloseReport, Error>?
     private var surfaces: [ObjectIdentifier: LibraryImageSurface] = [:]
-    // Only live foreign observers are retained. Rust admits/cancels/coalesces
-    // requests; no pending viewport, local business epoch or retry is stored.
     private var requests: [UUID: Task<Void, Never>] = [:]
     private weak var stage: LibraryImageStageView?
 
@@ -246,15 +233,10 @@ final class LibraryImagePresentation: ObservableObject {
         do {
             try await surface.prepare()
             guard !retiring else { throw LibraryError.Cancelled }
-            // A Preview may finish before this lazy row has any viewport.
-            // Its decoded pixels stay hidden until attach validates a real
-            // Rust epoch. Do not submit the initial epoch 0 as a stale demand.
             let view = selection.snapshot()
             if surface.info.kind != .preview || view.viewport != nil {
                 do { _ = try output.ensureCurrent(viewEpoch: view.viewEpoch) }
                 catch let error as LibraryError where error == .NotReady {
-                    // Retain hidden pixels during source revalidation. Every
-                    // visible attachment still performs the original check.
                 }
             }
             switch surface.info.kind {
@@ -351,8 +333,6 @@ final class LibraryImagePresentation: ObservableObject {
                 limited = placement.resolutionLimited
             } catch {
                 surface.hide()
-                // NotReady includes source revalidation: retain the whole Preview
-                // for the next Rust state, while no pixels remain visible.
                 if let error = error as? LibraryError, error == .Cancelled || error == .Closed {
                     surface.beginClose()
                 } else if (error as? LibraryError) != .NotReady { reportOperation(error) }
@@ -375,8 +355,6 @@ final class LibraryImagePresentation: ObservableObject {
         guard !errors.isEmpty else { return }
         platformCleanupErrors.append(contentsOf: errors)
         operationError = String(describing: errors[0])
-        // Stop further admission after a platform cleanup failure; the retained
-        // list covers only the finite owners already closing, not session history.
         beginClose()
     }
 
@@ -388,8 +366,6 @@ final class LibraryImagePresentation: ObservableObject {
         selection.beginClose()
         for surface in surfaces.values { surface.beginClose() }
         closing = Task { @MainActor in
-            // Pumps were started before any wait. Accepted late outputs remain
-            // owned by their foreign waiter and are drained by accept().
             _ = await self.preparing?.result
             for task in Array(self.requests.values) { await task.value }
             for surface in Array(self.surfaces.values) {
@@ -401,8 +377,6 @@ final class LibraryImagePresentation: ObservableObject {
                 self.closeReport = report
                 result = .success(report)
             } catch {
-                // The generated async method can throw without returning a
-                // report. Keep that fact separate from platform cleanup.
                 self.ownedCloseError = error
                 result = .failure(error)
             }
@@ -435,6 +409,7 @@ final class LibraryImageStageView: UIView, UIGestureRecognizerDelegate {
         super.init(frame: .zero)
         clipsToBounds = true
         backgroundColor = .secondarySystemBackground
+        accessibilityIdentifier = "trove.library-image-surface"
         clip.clipsToBounds = true
         addSubview(clip)
         addGestureRecognizer(UIPinchGestureRecognizer(target: self, action: #selector(pinch(_:))))
@@ -446,7 +421,18 @@ final class LibraryImageStageView: UIView, UIGestureRecognizerDelegate {
         addGestureRecognizer(reset)
         presentation.mount(self)
     }
+
     required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+    override func willMove(toWindow newWindow: UIWindow?) {
+        super.willMove(toWindow: newWindow)
+        if newWindow == nil { presentation.unmount(self) }
+    }
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        if window != nil { presentation.mount(self) }
+    }
 
     override func layoutSubviews() {
         super.layoutSubviews()
@@ -475,74 +461,136 @@ final class LibraryImageStageView: UIView, UIGestureRecognizerDelegate {
     @objc private func fit() { presentation.fit() }
 }
 
+/// Pure UIKit viewer for ROI library images (preview + on-demand detail tiles).
 @MainActor
-private struct LibraryImageStage: UIViewRepresentable {
+final class LibraryImageReaderView: UIView {
     let presentation: LibraryImagePresentation
-    func makeUIView(context: Context) -> LibraryImageStageView { LibraryImageStageView(presentation: presentation) }
-    func updateUIView(_ view: LibraryImageStageView, context: Context) { view.setNeedsLayout() }
-    static func dismantleUIView(_ view: LibraryImageStageView, coordinator: ()) { view.presentation.unmount(view) }
-}
+    let stageView: LibraryImageStageView
+    private var cancellables: Set<AnyCancellable> = []
 
-struct LibraryImageReaderControls: View {
-    @ObservedObject var presentation: LibraryImagePresentation
-    var body: some View {
-        Section("Library image") {
-            LibraryImageStage(presentation: presentation).frame(height: 320).id(ObjectIdentifier(presentation))
-                .accessibilityIdentifier("trove.library-image-surface")
-            Text(String(describing: presentation.state.phase)).accessibilityIdentifier("trove.library-image-phase")
-            if let metadata = presentation.state.originalMetadata {
-                Text("\(metadata.orientedWidth) × \(metadata.orientedHeight)")
-                    .accessibilityIdentifier("trove.library-image-dimensions")
+    private let stack = UIStackView()
+    private let phaseLabel = UILabel()
+    private let dimensionsLabel = UILabel()
+    private let zoomSlider = UISlider()
+    private let fitButton = UIButton(type: .system)
+    private let detailButton = UIButton(type: .system)
+    private let previewSizeLabel = UILabel()
+    private let detailSizeLabel = UILabel()
+    private let limitedLabel = UILabel()
+    private let errorLabel = UILabel()
+
+    init(presentation: LibraryImagePresentation, minStageHeight: CGFloat = 320) {
+        self.presentation = presentation
+        stageView = LibraryImageStageView(presentation: presentation)
+        super.init(frame: .zero)
+        configureUI(minStageHeight: minStageHeight)
+        presentation.objectWillChange
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in self?.refresh() }
             }
-            if presentation.state.sourceValidationPending {
-                ProgressView("Checking image source").accessibilityIdentifier("trove.library-image-validation")
-            }
-            if presentation.state.viewport != nil {
-                Slider(value: Binding(get: { presentation.state.viewport?.zoom ?? 1 },
-                    set: { presentation.zoom($0) }), in: 1...8, step: 0.25,
-                    onEditingChanged: { if !$0 { presentation.requestDetail() } })
-                    .accessibilityLabel("Image zoom").accessibilityIdentifier("trove.library-image-zoom")
-                HStack {
-                    Button("Fit image") { presentation.fit() }.accessibilityIdentifier("trove.library-image-fit")
-                    Button("Load detail") { presentation.requestDetail() }.accessibilityIdentifier("trove.library-image-detail")
-                }.disabled(presentation.retiring)
-            }
-            if let preview = presentation.preview {
-                Text("Preview · \(preview.info.outputPixels.width) × \(preview.info.outputPixels.height)")
-                    .accessibilityIdentifier("trove.library-image-preview-size")
-            }
-            if let detail = presentation.detail, !detail.retiring {
-                Text("Detail · \(detail.info.outputPixels.width) × \(detail.info.outputPixels.height)")
-                    .accessibilityIdentifier("trove.library-image-detail-size")
-            }
-            if presentation.resolutionLimited {
-                Text("Resolution limited at this zoom").accessibilityIdentifier("trove.library-image-resolution-limited")
-            }
-            if let error = presentation.state.error { Text(String(describing: error)).foregroundStyle(.red) }
-            if let error = presentation.operationError { Text(error).foregroundStyle(.red) }
+            .store(in: &cancellables)
+        refresh()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+    private func configureUI(minStageHeight: CGFloat) {
+        stack.axis = .vertical
+        stack.spacing = 8
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: topAnchor),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor),
+        ])
+
+        stageView.translatesAutoresizingMaskIntoConstraints = false
+        stageView.heightAnchor.constraint(greaterThanOrEqualToConstant: minStageHeight).isActive = true
+        stack.addArrangedSubview(stageView)
+
+        phaseLabel.font = .systemFont(ofSize: 12)
+        phaseLabel.accessibilityIdentifier = "trove.library-image-phase"
+        dimensionsLabel.font = .systemFont(ofSize: 12)
+        dimensionsLabel.accessibilityIdentifier = "trove.library-image-dimensions"
+
+        zoomSlider.minimumValue = 1
+        zoomSlider.maximumValue = 8
+        zoomSlider.accessibilityLabel = "Image zoom"
+        zoomSlider.accessibilityIdentifier = "trove.library-image-zoom"
+        zoomSlider.addTarget(self, action: #selector(zoomChanged), for: .valueChanged)
+        zoomSlider.addTarget(self, action: #selector(zoomEnded), for: [.touchUpInside, .touchUpOutside])
+
+        fitButton.setTitle("Fit image", for: .normal)
+        fitButton.accessibilityIdentifier = "trove.library-image-fit"
+        fitButton.addTarget(self, action: #selector(handleFit), for: .touchUpInside)
+
+        detailButton.setTitle("Load detail", for: .normal)
+        detailButton.accessibilityIdentifier = "trove.library-image-detail"
+        detailButton.addTarget(self, action: #selector(handleDetail), for: .touchUpInside)
+
+        let buttons = UIStackView(arrangedSubviews: [fitButton, detailButton])
+        buttons.axis = .horizontal
+        buttons.spacing = 12
+        buttons.distribution = .fillEqually
+
+        previewSizeLabel.font = .systemFont(ofSize: 12)
+        previewSizeLabel.accessibilityIdentifier = "trove.library-image-preview-size"
+        detailSizeLabel.font = .systemFont(ofSize: 12)
+        detailSizeLabel.accessibilityIdentifier = "trove.library-image-detail-size"
+        limitedLabel.font = .systemFont(ofSize: 12)
+        limitedLabel.text = "Resolution limited at this zoom"
+        limitedLabel.accessibilityIdentifier = "trove.library-image-resolution-limited"
+        errorLabel.font = .systemFont(ofSize: 12)
+        errorLabel.textColor = .systemRed
+        errorLabel.numberOfLines = 0
+
+        for view in [phaseLabel, dimensionsLabel, zoomSlider, buttons, previewSizeLabel, detailSizeLabel, limitedLabel, errorLabel] {
+            stack.addArrangedSubview(view)
         }
     }
-}
 
-struct LibraryImageCloseDetails: View {
-    let report: LibraryImageCloseReport?
-    let ownedError: Error?
-    let platformErrors: [Error]
-    var body: some View {
-        DisclosureGroup("Image selection close result") {
-            if let report {
-                Text(report.firstError.map { String(describing: $0) } ?? "No primary error")
-                    .accessibilityIdentifier("trove.library-image-close-result")
-                Text("Operation settled: \(report.operationSettled.description)")
-                Text("Media drained: \(report.mediaDrained.description)")
-                ForEach(Array(report.cleanupErrors.enumerated()), id: \.offset) { _, error in
-                    Text(String(describing: error)).foregroundStyle(.red)
-                }
-            } else { Text("Image close report unavailable") }
-            if let ownedError { Text("Image close call: \(String(describing: ownedError))").foregroundStyle(.red) }
-            ForEach(Array(platformErrors.enumerated()), id: \.offset) { _, error in
-                Text("Platform cleanup: \(String(describing: error))").foregroundStyle(.red)
-            }
+    func refresh() {
+        let state = presentation.state
+        phaseLabel.text = String(describing: state.phase)
+        if let meta = state.originalMetadata {
+            dimensionsLabel.text = "\(meta.orientedWidth) × \(meta.orientedHeight)"
+            dimensionsLabel.isHidden = false
+        } else {
+            dimensionsLabel.isHidden = true
         }
+        if let viewport = state.viewport {
+            zoomSlider.isHidden = false
+            zoomSlider.value = Float(viewport.zoom)
+            fitButton.isEnabled = !presentation.retiring
+            detailButton.isEnabled = !presentation.retiring
+        } else {
+            zoomSlider.isHidden = true
+            fitButton.isEnabled = false
+            detailButton.isEnabled = false
+        }
+        if let preview = presentation.preview {
+            previewSizeLabel.text = "Preview · \(preview.info.outputPixels.width) × \(preview.info.outputPixels.height)"
+            previewSizeLabel.isHidden = false
+        } else {
+            previewSizeLabel.isHidden = true
+        }
+        if let detail = presentation.detail, !detail.retiring {
+            detailSizeLabel.text = "Detail · \(detail.info.outputPixels.width) × \(detail.info.outputPixels.height)"
+            detailSizeLabel.isHidden = false
+        } else {
+            detailSizeLabel.isHidden = true
+        }
+        limitedLabel.isHidden = !presentation.resolutionLimited
+        let errs = [state.error.map { String(describing: $0) }, presentation.operationError].compactMap { $0 }
+        errorLabel.text = errs.joined(separator: "\n")
+        errorLabel.isHidden = errs.isEmpty
     }
+
+    @objc private func zoomChanged() { presentation.zoom(Double(zoomSlider.value)) }
+    @objc private func zoomEnded() { presentation.requestDetail() }
+    @objc private func handleFit() { presentation.fit() }
+    @objc private func handleDetail() { presentation.requestDetail() }
 }

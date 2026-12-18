@@ -1,7 +1,7 @@
+import Combine
 import CryptoKit
 import Foundation
 import QuartzCore
-import SwiftUI
 import TroveFfiApple
 import UIKit
 import XCTest
@@ -57,15 +57,98 @@ private struct MediaMeasurementManifest: Decodable {
 }
 
 @MainActor
-private struct MediaMeasurementProductSurface: View {
-    @ObservedObject var model: MediaModel
-    var body: some View {
-        Form {
-            if let image = model.libraryImage { LibraryImageReaderControls(presentation: image) }
-            else if let image = model.image { ImageReaderControls(presentation: image) }
-            if let comic = model.comic { ComicReaderControls(presentation: comic) }
-            VideoControls(model: model)
+private final class MediaMeasurementProductSurfaceViewController: UIViewController {
+    private let model: MediaModel
+    private var cancellables: Set<AnyCancellable> = []
+    private let stack = UIStackView()
+    private let imageSlot = UIView()
+    private let comicSlot = UIView()
+    private let videoControls: VideoControlsView
+
+    private var mountedLibraryImage: LibraryImagePresentation?
+    private var mountedImage: ImagePresentation?
+    private var mountedComic: ComicPresentation?
+
+    init(model: MediaModel) {
+        self.model = model
+        self.videoControls = VideoControlsView(model: model)
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) is unavailable") }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+        stack.axis = .vertical
+        stack.spacing = 8
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(stack)
+        stack.addArrangedSubview(imageSlot)
+        stack.addArrangedSubview(comicSlot)
+        stack.addArrangedSubview(videoControls)
+        NSLayoutConstraint.activate([
+            stack.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor),
+            stack.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            stack.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            stack.bottomAnchor.constraint(lessThanOrEqualTo: view.bottomAnchor),
+        ])
+        model.objectWillChange
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in
+                Task { @MainActor [weak self] in self?.refresh() }
+            }
+            .store(in: &cancellables)
+        refresh()
+    }
+
+    private func refresh() {
+        if let image = model.libraryImage {
+            if mountedLibraryImage !== image {
+                imageSlot.subviews.forEach { $0.removeFromSuperview() }
+                mountFill(LibraryImageReaderView(presentation: image), in: imageSlot)
+                mountedLibraryImage = image
+                mountedImage = nil
+            }
+            imageSlot.isHidden = false
+        } else if let image = model.image {
+            if mountedImage !== image {
+                imageSlot.subviews.forEach { $0.removeFromSuperview() }
+                mountFill(ImageReaderView(presentation: image), in: imageSlot)
+                mountedImage = image
+                mountedLibraryImage = nil
+            }
+            imageSlot.isHidden = false
+        } else {
+            imageSlot.subviews.forEach { $0.removeFromSuperview() }
+            imageSlot.isHidden = true
+            mountedLibraryImage = nil
+            mountedImage = nil
         }
+
+        if let comic = model.comic {
+            if mountedComic !== comic {
+                comicSlot.subviews.forEach { $0.removeFromSuperview() }
+                mountFill(ComicReaderView(presentation: comic), in: comicSlot)
+                mountedComic = comic
+            }
+            comicSlot.isHidden = false
+        } else {
+            comicSlot.subviews.forEach { $0.removeFromSuperview() }
+            comicSlot.isHidden = true
+            mountedComic = nil
+        }
+    }
+
+    private func mountFill(_ child: UIView, in container: UIView) {
+        child.translatesAutoresizingMaskIntoConstraints = false
+        container.addSubview(child)
+        NSLayoutConstraint.activate([
+            child.topAnchor.constraint(equalTo: container.topAnchor),
+            child.leadingAnchor.constraint(equalTo: container.leadingAnchor),
+            child.trailingAnchor.constraint(equalTo: container.trailingAnchor),
+            child.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+        ])
     }
 }
 
@@ -402,7 +485,7 @@ final class MediaMeasurementCaller: XCTestCase {
                 "new_model": true, "new_app_process": "not inferred; coordinator invocation required"]
             let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
             let window = UIWindow(windowScene: scene)
-            window.rootViewController = UIHostingController(rootView: MediaMeasurementProductSurface(model: model))
+            window.rootViewController = MediaMeasurementProductSurfaceViewController(model: model)
             window.makeKeyAndVisible(); self.window = window
             report["viewport"] = ["width": window.bounds.width, "height": window.bounds.height, "scale": window.screen.scale]
             if let configuration = manifest.library {

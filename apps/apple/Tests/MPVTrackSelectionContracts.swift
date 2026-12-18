@@ -1,5 +1,4 @@
 import Foundation
-import SwiftUI
 import TroveFfiApple
 import UIKit
 import XCTest
@@ -31,7 +30,7 @@ final class MPVTrackSelectionContracts: XCTestCase {
         let model = MediaModel()
         self.model = model
         let window = UIWindow(windowScene: scene)
-        window.rootViewController = UIHostingController(rootView: Form { VideoControls(model: model) })
+        window.rootViewController = VideoControlsViewController(model: model)
         window.makeKeyAndVisible()
         self.window = window
         model.choose(URL(fileURLWithPath: path))

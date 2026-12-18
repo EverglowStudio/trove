@@ -1,0 +1,561 @@
+import UIKit
+
+/// Arbitrary binary pane-tree container querying Rust `workspace.computeLayoutJson(width:height:chromeJson:)`
+/// on every layout pass, resize, trait change, and workspace update.
+///
+/// Key invariants:
+/// 1. Maintains a stable `[String: UIViewController]` registry keyed strictly by `pane_id`.
+///    Reorganizing, splitting, or merging panes re-parents the EXACT SAME `UIViewController`
+///    (and its live `MediaStageViewController` / `VideoSurface.SurfaceView` `CAMetalLayer`)
+///    without ever recreating `MPVVideoBackend` or `TroveLibraryMedia`.
+/// 2. Applies exact Rust `ComputedPaneLayout.frame` and `ComputedDivider.frame` coordinates.
+/// 3. Supports interactive split divider dragging (`ResizeSplit`), narrow `StackedSubtree`
+///    switching (`SelectStackedPane`), and drag-to-split / merge (`SplitPaneAtEdge` / `MergePaneToCenter`).
+@MainActor
+final class PaneTreeContainerViewController: UIViewController {
+    struct DragPayload: Sendable {
+        let sourceTabId: String
+        let sourcePaneId: String
+    }
+
+    let host: UiHostController
+    var layoutChrome: LayoutChrome = .net {
+        didSet {
+            if layoutChrome != oldValue {
+                recomputeAndApplyLayout()
+            }
+        }
+    }
+
+    private(set) var currentWorkspace: WorkspaceSnapshot?
+    private(set) var lastComputedLayout: ComputedLayout?
+
+    /// Stable registry keyed strictly by `pane_id` across splits, moves, merges, and tab switches.
+    private(set) var paneControllers: [String: UIViewController] = [:]
+    private var paneWrappers: [String: PaneWrapperView] = [:]
+    private var dividerViews: [SplitDividerHandleView] = []
+
+    private let stackedBar = UIView()
+    private let stackedControl = UISegmentedControl()
+    private var stackedBarHeightConstraint: NSLayoutConstraint!
+    private var activeStackedSubtree: StackedSubtree?
+    private let canvasView = UIView()
+
+    private var workspaceToken: UUID?
+
+    init(host: UiHostController, layoutChrome: LayoutChrome = .net) {
+        self.host = host
+        self.layoutChrome = layoutChrome
+        super.init(nibName: nil, bundle: nil)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) {
+        fatalError("init(coder:) has not been implemented")
+    }
+
+    deinit {
+        let host = self.host
+        let token = workspaceToken
+        Task { @MainActor in
+            if let token { host.removeWorkspaceObserver(token) }
+        }
+    }
+
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = .systemBackground
+        view.accessibilityIdentifier = "trove.pane-tree"
+
+        stackedBar.translatesAutoresizingMaskIntoConstraints = false
+        stackedBar.backgroundColor = .secondarySystemBackground
+        stackedBar.isHidden = true
+        stackedBar.accessibilityIdentifier = "trove.pane-tree.stacked-bar"
+        view.addSubview(stackedBar)
+
+        stackedControl.translatesAutoresizingMaskIntoConstraints = false
+        stackedControl.addTarget(self, action: #selector(handleStackedSegmentChanged), for: .valueChanged)
+        stackedBar.addSubview(stackedControl)
+
+        canvasView.translatesAutoresizingMaskIntoConstraints = false
+        canvasView.backgroundColor = .systemBackground
+        view.addSubview(canvasView)
+
+        stackedBarHeightConstraint = stackedBar.heightAnchor.constraint(equalToConstant: 0)
+        NSLayoutConstraint.activate([
+            stackedBar.topAnchor.constraint(equalTo: view.topAnchor),
+            stackedBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            stackedBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            stackedBarHeightConstraint,
+
+            stackedControl.centerYAnchor.constraint(equalTo: stackedBar.centerYAnchor),
+            stackedControl.leadingAnchor.constraint(equalTo: stackedBar.leadingAnchor, constant: 8),
+            stackedControl.trailingAnchor.constraint(lessThanOrEqualTo: stackedBar.trailingAnchor, constant: -8),
+
+            canvasView.topAnchor.constraint(equalTo: stackedBar.bottomAnchor),
+            canvasView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            canvasView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            canvasView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+        ])
+
+        workspaceToken = host.observeWorkspace { [weak self] snapshot in
+            self?.applyWorkspaceSnapshot(snapshot)
+        }
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        recomputeAndApplyLayout()
+    }
+
+    override func traitCollectionDidChange(_ previousTraitCollection: UITraitCollection?) {
+        super.traitCollectionDidChange(previousTraitCollection)
+        recomputeAndApplyLayout()
+    }
+
+    // MARK: - Public Lookup & Testable Programmatic Drag/Drop Helpers
+
+    func paneController(for paneId: String) -> UIViewController? {
+        paneControllers[paneId]
+    }
+
+    func mediaStageController(for paneId: String) -> MediaStageViewController? {
+        paneControllers[paneId] as? MediaStageViewController
+    }
+
+    func viewPaneController(for paneId: String) -> ViewPaneViewController? {
+        paneControllers[paneId] as? ViewPaneViewController
+    }
+
+    func frameForPane(_ paneId: String) -> CGRect? {
+        paneWrappers[paneId]?.frame
+    }
+
+    var isStackedDegradationBarVisible: Bool {
+        !stackedBar.isHidden
+    }
+
+    /// Programmatic drop entrypoint used by BOTH `UIDropInteraction` and XCTest drag-to-split / merge contracts.
+    /// - Passing `edge == nil` dispatches `WorkspaceIntent.mergePaneToCenter`.
+    /// - Passing `edge != nil` dispatches `WorkspaceIntent.splitPaneAtEdge`.
+    func handleDrop(
+        sourceTabId: String,
+        sourcePaneId: String,
+        targetTabId: String,
+        targetPaneId: String,
+        edge: DropEdge?
+    ) async {
+        if let edge {
+            _ = await host.dispatchWorkspace(.splitPaneAtEdge(
+                sourceTabId: sourceTabId,
+                sourcePaneId: sourcePaneId,
+                targetTabId: targetTabId,
+                targetPaneId: targetPaneId,
+                edge: edge
+            ))
+        } else {
+            _ = await host.dispatchWorkspace(.mergePaneToCenter(
+                sourceTabId: sourceTabId,
+                sourcePaneId: sourcePaneId,
+                targetTabId: targetTabId,
+                targetPaneId: targetPaneId
+            ))
+        }
+    }
+
+    // MARK: - Registry Reconciliation & Rust Layout Application
+
+    private func applyWorkspaceSnapshot(_ snapshot: WorkspaceSnapshot) {
+        currentWorkspace = snapshot
+        reconcilePaneRegistry(snapshot)
+        recomputeAndApplyLayout()
+    }
+
+    private func reconcilePaneRegistry(_ snapshot: WorkspaceSnapshot) {
+        // 1. Collect every pane currently alive across ALL open tabs.
+        var alivePanes: [String: (tabId: String, pane: Pane)] = [:]
+        for (tabId, tab) in snapshot.tabs {
+            for pane in tab.root.collectPanes() {
+                alivePanes[pane.paneId] = (tabId: tabId, pane: pane)
+            }
+        }
+
+        // 2. Remove ONLY controllers whose pane_id no longer exists in ANY tab.
+        let removedIds = Set(paneControllers.keys).subtracting(alivePanes.keys)
+        for paneId in removedIds {
+            if let vc = paneControllers.removeValue(forKey: paneId) {
+                vc.willMove(toParent: nil)
+                vc.view.removeFromSuperview()
+                vc.removeFromParent()
+            }
+            if let wrapper = paneWrappers.removeValue(forKey: paneId) {
+                wrapper.removeFromSuperview()
+            }
+        }
+
+        // 3. Ensure every alive pane has a stable UIViewController & wrapper without ever replacing existing ones!
+        for (paneId, entry) in alivePanes {
+            if let existingWrapper = paneWrappers[paneId] {
+                existingWrapper.tabId = entry.tabId
+                continue
+            }
+
+            let controller: UIViewController
+            switch entry.pane.kind {
+            case let .view(viewState):
+                controller = ViewPaneViewController(
+                    host: host,
+                    tabId: entry.tabId,
+                    paneId: paneId,
+                    sessionId: viewState.sessionId,
+                    viewId: viewState.context.viewId
+                )
+            case .media:
+                controller = MediaStageViewController(
+                    host: host,
+                    tabId: entry.tabId,
+                    paneId: paneId
+                )
+            }
+
+            let wrapper = PaneWrapperView(tabId: entry.tabId, paneId: paneId)
+            wrapper.onFocusRequested = { [weak self] tabId, paneId in
+                guard let self else { return }
+                Task { @MainActor in
+                    _ = await self.host.dispatchWorkspace(.focusPane(tabId: tabId, paneId: paneId))
+                }
+            }
+            wrapper.onDropCommitted = { [weak self] payload, targetTabId, targetPaneId, edge in
+                guard let self else { return }
+                Task { @MainActor in
+                    await self.handleDrop(
+                        sourceTabId: payload.sourceTabId,
+                        sourcePaneId: payload.sourcePaneId,
+                        targetTabId: targetTabId,
+                        targetPaneId: targetPaneId,
+                        edge: edge
+                    )
+                }
+            }
+
+            addChild(controller)
+            controller.view.frame = wrapper.bounds
+            controller.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            wrapper.addSubview(controller.view)
+            controller.didMove(toParent: self)
+
+            wrapper.isHidden = true
+            canvasView.addSubview(wrapper)
+
+            paneControllers[paneId] = controller
+            paneWrappers[paneId] = wrapper
+        }
+    }
+
+    func recomputeAndApplyLayout() {
+        guard let ws = currentWorkspace, let activeTab = ws.activeTab else {
+            return
+        }
+        let canvasBounds = canvasView.bounds
+        let width = Double(canvasBounds.width > 1 ? canvasBounds.width : view.bounds.width)
+        let height = Double(canvasBounds.height > 1 ? canvasBounds.height : view.bounds.height)
+        guard width > 1, height > 1 else { return }
+
+        guard let layout = host.computeWorkspaceLayout(width: width, height: height, chrome: layoutChrome) else {
+            return
+        }
+        lastComputedLayout = layout
+
+        // Update narrow stacked degradation bar if Rust degraded a split subtree.
+        updateStackedBar(layout: layout, activeTab: activeTab)
+
+        let activePaneIds = Set(activeTab.root.collectPanes().map(\.paneId))
+        let focusedPaneId = ws.focusedPaneId
+
+        for (paneId, wrapper) in paneWrappers {
+            guard activePaneIds.contains(paneId), let computed = layout.panes[paneId] else {
+                wrapper.isHidden = true
+                continue
+            }
+            if computed.degradation.stackedHidden {
+                wrapper.isHidden = true
+                continue
+            }
+            wrapper.isHidden = false
+            wrapper.frame = computed.frame.cgRect
+            wrapper.setFocused(paneId == focusedPaneId)
+
+            if let viewVC = paneControllers[paneId] as? ViewPaneViewController {
+                viewVC.applyDegradation(computed.degradation)
+            }
+        }
+
+        rebuildDividers(layout.dividers, tabId: activeTab.tabId)
+    }
+
+    private func updateStackedBar(layout: ComputedLayout, activeTab: WorkspaceTab) {
+        guard let firstStacked = layout.degradation.stackedSubtrees.first, firstStacked.paneIds.count > 1 else {
+            activeStackedSubtree = nil
+            stackedBar.isHidden = true
+            stackedBarHeightConstraint.constant = 0
+            return
+        }
+
+        activeStackedSubtree = firstStacked
+        stackedBar.isHidden = false
+        stackedBarHeightConstraint.constant = 32
+
+        stackedControl.removeAllSegments()
+        for (idx, paneId) in firstStacked.paneIds.enumerated() {
+            let label: String
+            if let pane = activeTab.root.findPane(paneId) {
+                switch pane.kind {
+                case let .view(v): label = v.context.viewId
+                case let .media(m): label = m.binding?.title ?? "Media"
+                }
+            } else {
+                label = paneId
+            }
+            stackedControl.insertSegment(withTitle: label, at: idx, animated: false)
+            if paneId == firstStacked.activePaneId {
+                stackedControl.selectedSegmentIndex = idx
+            }
+        }
+    }
+
+    private func rebuildDividers(_ dividers: [ComputedDivider], tabId: String) {
+        dividerViews.forEach { $0.removeFromSuperview() }
+        dividerViews.removeAll()
+
+        let canvasSize = canvasView.bounds.size
+        for div in dividers {
+            let handle = SplitDividerHandleView(divider: div)
+            // Keep visual thickness crisp while offering a generous 8pt hit target for drag resizing.
+            let visualRect = div.frame.cgRect
+            let hitRect: CGRect
+            if div.axis == .horizontal {
+                hitRect = CGRect(
+                    x: visualRect.midX - 4,
+                    y: visualRect.minY,
+                    width: max(8, visualRect.width),
+                    height: visualRect.height
+                )
+            } else {
+                hitRect = CGRect(
+                    x: visualRect.minX,
+                    y: visualRect.midY - 4,
+                    width: visualRect.width,
+                    height: max(8, visualRect.height)
+                )
+            }
+            handle.frame = hitRect
+            handle.onRatioChanged = { [weak self] splitId, axis, locationInCanvas, commit in
+                guard let self else { return }
+                let raw: Double
+                if axis == .horizontal {
+                    raw = Double(locationInCanvas.x / max(1, canvasSize.width))
+                } else {
+                    raw = Double(locationInCanvas.y / max(1, canvasSize.height))
+                }
+                let clamped = max(0.1, min(0.9, raw))
+                Task { @MainActor in
+                    _ = await self.host.dispatchWorkspace(.resizeSplit(
+                        tabId: tabId,
+                        splitId: splitId,
+                        ratio: clamped,
+                        commit: commit
+                    ))
+                }
+            }
+            canvasView.addSubview(handle)
+            dividerViews.append(handle)
+        }
+    }
+
+    @objc private func handleStackedSegmentChanged() {
+        guard let subtree = activeStackedSubtree,
+              let tabId = currentWorkspace?.activeTabId,
+              subtree.paneIds.indices.contains(stackedControl.selectedSegmentIndex)
+        else { return }
+        let selectedPaneId = subtree.paneIds[stackedControl.selectedSegmentIndex]
+        Task { @MainActor in
+            _ = await host.dispatchWorkspace(.selectStackedPane(
+                tabId: tabId,
+                splitId: subtree.splitId,
+                paneId: selectedPaneId
+            ))
+        }
+    }
+}
+
+// MARK: - Pane Wrapper with Native Drag-to-Split & Drop Zone Overlay
+
+@MainActor
+private final class PaneWrapperView: UIView, UIDragInteractionDelegate, UIDropInteractionDelegate {
+    var tabId: String
+    let paneId: String
+
+    var onFocusRequested: ((String, String) -> Void)?
+    var onDropCommitted: ((PaneTreeContainerViewController.DragPayload, String, String, DropEdge?) -> Void)?
+
+    private let dropOverlay = UIView()
+
+    init(tabId: String, paneId: String) {
+        self.tabId = tabId
+        self.paneId = paneId
+        super.init(frame: .zero)
+        clipsToBounds = true
+        layer.borderWidth = 1
+        layer.borderColor = UIColor.separator.cgColor
+        accessibilityIdentifier = "trove.pane-wrapper.\(paneId)"
+
+        dropOverlay.backgroundColor = UIColor.tintColor.withAlphaComponent(0.18)
+        dropOverlay.layer.borderColor = UIColor.tintColor.cgColor
+        dropOverlay.layer.borderWidth = 2
+        dropOverlay.isHidden = true
+        dropOverlay.isUserInteractionEnabled = false
+        addSubview(dropOverlay)
+
+        addInteraction(UIDragInteraction(delegate: self))
+        addInteraction(UIDropInteraction(delegate: self))
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    func setFocused(_ focused: Bool) {
+        layer.borderColor = focused ? UIColor.tintColor.cgColor : UIColor.separator.cgColor
+        layer.borderWidth = focused ? 1.5 : 0.5
+    }
+
+    override func hitTest(_ point: CGPoint, with event: UIEvent?) -> UIView? {
+        let hit = super.hitTest(point, with: event)
+        if hit != nil {
+            onFocusRequested?(tabId, paneId)
+        }
+        return hit
+    }
+
+    // MARK: UIDragInteractionDelegate
+
+    func dragInteraction(_ interaction: UIDragInteraction, itemsForBeginning session: any UIDragSession) -> [UIDragItem] {
+        let provider = NSItemProvider(object: paneId as NSString)
+        let item = UIDragItem(itemProvider: provider)
+        item.localObject = PaneTreeContainerViewController.DragPayload(sourceTabId: tabId, sourcePaneId: paneId)
+        return [item]
+    }
+
+    // MARK: UIDropInteractionDelegate
+
+    func dropInteraction(_ interaction: UIDropInteraction, canHandle session: any UIDropSession) -> Bool {
+        session.localDragSession != nil
+    }
+
+    func dropInteraction(_ interaction: UIDropInteraction, sessionDidUpdate session: any UIDropSession) -> UIDropProposal {
+        let point = session.location(in: self)
+        let edge = computeDropEdge(at: point)
+        showDropHighlight(for: edge)
+        return UIDropProposal(operation: .move)
+    }
+
+    func dropInteraction(_ interaction: UIDropInteraction, sessionDidExit session: any UIDropSession) {
+        dropOverlay.isHidden = true
+    }
+
+    func dropInteraction(_ interaction: UIDropInteraction, performDrop session: any UIDropSession) {
+        dropOverlay.isHidden = true
+        guard let payload = session.items.first?.localObject as? PaneTreeContainerViewController.DragPayload else {
+            return
+        }
+        if payload.sourceTabId == tabId && payload.sourcePaneId == paneId {
+            return
+        }
+        let edge = computeDropEdge(at: session.location(in: self))
+        onDropCommitted?(payload, tabId, paneId, edge)
+    }
+
+    private func computeDropEdge(at point: CGPoint) -> DropEdge? {
+        let w = max(1, bounds.width)
+        let h = max(1, bounds.height)
+        let rx = point.x / w
+        let ry = point.y / h
+        if rx < 0.25 { return .left }
+        if rx > 0.75 { return .right }
+        if ry < 0.25 { return .top }
+        if ry > 0.75 { return .bottom }
+        return nil // center merge
+    }
+
+    private func showDropHighlight(for edge: DropEdge?) {
+        bringSubviewToFront(dropOverlay)
+        dropOverlay.isHidden = false
+        switch edge {
+        case .left:
+            dropOverlay.frame = CGRect(x: 0, y: 0, width: bounds.width * 0.5, height: bounds.height)
+        case .right:
+            dropOverlay.frame = CGRect(x: bounds.width * 0.5, y: 0, width: bounds.width * 0.5, height: bounds.height)
+        case .top:
+            dropOverlay.frame = CGRect(x: 0, y: 0, width: bounds.width, height: bounds.height * 0.5)
+        case .bottom:
+            dropOverlay.frame = CGRect(x: 0, y: bounds.height * 0.5, width: bounds.width, height: bounds.height * 0.5)
+        case nil:
+            dropOverlay.frame = bounds.insetBy(dx: 8, dy: 8)
+        }
+    }
+}
+
+// MARK: - Interactive Split Divider Handle
+
+@MainActor
+private final class SplitDividerHandleView: UIView {
+    let divider: ComputedDivider
+    var onRatioChanged: ((String, SplitAxis, CGPoint, Bool) -> Void)?
+
+    private let line = UIView()
+
+    init(divider: ComputedDivider) {
+        self.divider = divider
+        super.init(frame: .zero)
+        backgroundColor = .clear
+        accessibilityIdentifier = "trove.split-divider.\(divider.splitId)"
+
+        line.backgroundColor = .separator
+        line.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(line)
+
+        if divider.axis == .horizontal {
+            NSLayoutConstraint.activate([
+                line.centerXAnchor.constraint(equalTo: centerXAnchor),
+                line.topAnchor.constraint(equalTo: topAnchor),
+                line.bottomAnchor.constraint(equalTo: bottomAnchor),
+                line.widthAnchor.constraint(equalToConstant: 1),
+            ])
+        } else {
+            NSLayoutConstraint.activate([
+                line.centerYAnchor.constraint(equalTo: centerYAnchor),
+                line.leadingAnchor.constraint(equalTo: leadingAnchor),
+                line.trailingAnchor.constraint(equalTo: trailingAnchor),
+                line.heightAnchor.constraint(equalToConstant: 1),
+            ])
+        }
+
+        let pan = UIPanGestureRecognizer(target: self, action: #selector(handlePan(_:)))
+        addGestureRecognizer(pan)
+    }
+
+    @available(*, unavailable)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    @objc private func handlePan(_ gesture: UIPanGestureRecognizer) {
+        guard let container = superview else { return }
+        let location = gesture.location(in: container)
+        switch gesture.state {
+        case .changed:
+            onRatioChanged?(divider.splitId, divider.axis, location, false)
+        case .ended:
+            onRatioChanged?(divider.splitId, divider.axis, location, true)
+        default:
+            break
+        }
+    }
+}

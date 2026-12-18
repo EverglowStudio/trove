@@ -6,6 +6,7 @@ let project = Project(
     settings: .settings(base: [
         "SWIFT_VERSION": "6.0",
         "SWIFT_STRICT_CONCURRENCY": "complete",
+        "MACOSX_DEPLOYMENT_TARGET": "13.1",
         "CODE_SIGNING_ALLOWED": "NO",
         "CODE_SIGNING_REQUIRED": "NO",
     ]),
@@ -20,7 +21,17 @@ let project = Project(
                 "CFBundleDisplayName": "Trove",
                 "NSLocalNetworkUsageDescription": "Trove connects to your paired library on your local network to browse and play your files.",
                 "UILaunchScreen": [:],
-                "UIApplicationSceneManifest": ["UIApplicationSupportsMultipleScenes": false],
+                "UIApplicationSceneManifest": [
+                    "UIApplicationSupportsMultipleScenes": false,
+                    "UISceneConfigurations": [
+                        "UIWindowSceneSessionRoleApplication": [
+                            [
+                                "UISceneConfigurationName": "Default Configuration",
+                                "UISceneDelegateClassName": "$(PRODUCT_MODULE_NAME).TroveSceneDelegate",
+                            ],
+                        ],
+                    ],
+                ],
             ]),
             sources: ["Sources/**"],
             dependencies: [.package(product: "TroveFfiApple"), .package(product: "WeftMediaApple")],

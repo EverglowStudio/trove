@@ -1,6 +1,5 @@
 import CryptoKit
 import Foundation
-import SwiftUI
 import TroveFfiApple
 import UIKit
 import XCTest
@@ -204,7 +203,7 @@ final class LibraryMediaContracts: XCTestCase {
         model.chooseLibraryEntry(try entry(fixture.imageItemId, in: library))
         try await eventually { !model.transitioning && model.image != nil }
         let image = try XCTUnwrap(model.image)
-        try mount(Form { ImageReaderControls(presentation: image) })
+        try mount(ImageReaderViewController(presentation: image))
         try await eventually { image.state.phase == .submitted }
         XCTAssertEqual(image.state.metadata?.width, fixture.imageWidth)
         XCTAssertEqual(image.state.metadata?.height, fixture.imageHeight)
@@ -215,7 +214,7 @@ final class LibraryMediaContracts: XCTestCase {
         model.chooseLibraryEntry(try entry(fixture.comicItemId, in: library))
         try await eventually { !model.transitioning && model.comic != nil }
         let comic = try XCTUnwrap(model.comic)
-        try mount(Form { ComicReaderControls(presentation: comic) })
+        try mount(ComicReaderViewController(presentation: comic))
         try await eventually { comic.pages.first?.image.state.phase == .submitted }
         XCTAssertNil(image.pipeline.imageView.image)
         XCTAssertEqual(image.state.phase, .closed)
@@ -224,7 +223,7 @@ final class LibraryMediaContracts: XCTestCase {
 
         model.chooseLibraryEntry(try entry(fixture.videoItemId, in: library))
         try await eventually { !model.transitioning && model.canControlVideo }
-        try mount(Form { VideoControls(model: model) })
+        try mount(VideoControlsViewController(model: model))
         model.videoCommand(.play)
         try await eventually { model.state?.phase == .playing && (model.state?.presentedReports ?? 0) > 0 }
         XCTAssertTrue(comic.pages.isEmpty)
@@ -257,14 +256,14 @@ final class LibraryMediaContracts: XCTestCase {
         XCTAssertFalse(model.isOpen, "Reopening a Library returns to Rust's root page; it does not retarget an old row")
     }
 
-    private func mount<V: View>(_ view: V) throws {
+    private func mount(_ controller: UIViewController) throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         if window == nil {
             let window = UIWindow(windowScene: scene)
             window.makeKeyAndVisible()
             self.window = window
         }
-        window?.rootViewController = UIHostingController(rootView: view)
+        window?.rootViewController = controller
     }
 
     private func eventually(_ predicate: @MainActor () -> Bool) async throws {

@@ -1,5 +1,4 @@
 import Foundation
-import SwiftUI
 import TroveFfiApple
 import UIKit
 import XCTest
@@ -149,7 +148,7 @@ final class LibraryRemuxContracts: XCTestCase {
         XCTAssertEqual(try self.entry(entry.itemId, in: library), entry)
         XCTAssertEqual(model.state?.source.identity, .cas(hash: remux.file.hash))
         XCTAssertEqual(model.state?.source.size, remux.file.size)
-        try mount(Form { VideoControls(model: model) })
+        try mount(VideoControlsViewController(model: model))
         model.videoCommand(.play)
         try await eventually("actual presented frames") {
             model.state?.phase == .playing && (model.state?.presentedReports ?? 0) > 0
@@ -392,10 +391,10 @@ final class LibraryRemuxContracts: XCTestCase {
         // clientCleanupAcknowledged remains separate; false is never a drain receipt.
     }
 
-    private func mount<V: View>(_ view: V) throws {
+    private func mount(_ controller: UIViewController) throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
-        window.rootViewController = UIHostingController(rootView: view)
+        window.rootViewController = controller
         window.makeKeyAndVisible()
         self.window = window
     }

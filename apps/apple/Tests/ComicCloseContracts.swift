@@ -1,6 +1,5 @@
 import CryptoKit
 import Foundation
-import SwiftUI
 import TroveFfiApple
 import UIKit
 import XCTest
@@ -112,7 +111,7 @@ final class ComicCloseContracts: XCTestCase {
         self.comic = comic
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
-        window.rootViewController = UIHostingController(rootView: Form { ComicReaderControls(presentation: comic) })
+        window.rootViewController = ComicReaderViewController(presentation: comic)
         window.makeKeyAndVisible(); self.window = window
         try await eventually { comic.pages.first?.image.state.phase == .submitted }
         XCTAssertEqual(comic.index?.pages.map(\.name), ["page-1.png", "page-2.jpg", "page-3-broken.png", "page-10.png"])

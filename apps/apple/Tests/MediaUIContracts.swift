@@ -2,7 +2,6 @@ import Combine
 import CoreGraphics
 import CryptoKit
 import Foundation
-import SwiftUI
 import TroveFfiApple
 import UIKit
 import XCTest
@@ -42,10 +41,10 @@ final class MediaUIContracts: XCTestCase {
         let expected = try XCTUnwrap(rows.first(where: { $0["path"] as? String == relative })?["sha256"] as? String)
         return try verified(relative, sha256: expected)
     }
-    private func mount<V: View>(_ view: V) throws {
+    private func mount(_ controller: UIViewController) throws {
         let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
         let window = UIWindow(windowScene: scene)
-        window.rootViewController = UIHostingController(rootView: view)
+        window.rootViewController = controller
         window.makeKeyAndVisible(); self.window = window
     }
     private func openImage(_ path: String) async throws -> ImagePresentation {
@@ -53,7 +52,7 @@ final class MediaUIContracts: XCTestCase {
         self.media = media
         let image = try ImagePresentation(media: media) { error in XCTFail("Unexpected image failure: \(error)") }
         self.image = image
-        try mount(Form { ImageReaderControls(presentation: image) })
+        try mount(ImageReaderViewController(presentation: image))
         try await eventually { image.state.phase == .submitted }
         XCTAssertNil(media.snapshot().capabilities)
         return image
@@ -123,7 +122,7 @@ final class MediaUIContracts: XCTestCase {
         self.media = media
         let comic = ComicPresentation(media: media, format: .zip) { error in XCTFail("Unexpected archive error: \(error)") }
         self.comic = comic
-        try mount(Form { ComicReaderControls(presentation: comic) })
+        try mount(ComicReaderViewController(presentation: comic))
         try await eventually { comic.pages.first?.image.state.phase == .submitted }
         XCTAssertEqual(comic.index?.pages.map(\.name), ["page-1.png", "page-2.jpg", "page-3-broken.png", "page-10.png"])
         comic.layout(.doublePage, direction: .rightToLeft)
@@ -145,7 +144,7 @@ final class MediaUIContracts: XCTestCase {
         self.media = media
         let comic = ComicPresentation(media: media, format: .zip) { error in XCTFail("Unexpected archive error: \(error)") }
         self.comic = comic
-        try mount(Form { ComicReaderControls(presentation: comic) })
+        try mount(ComicReaderViewController(presentation: comic))
         try await eventually { comic.pages.first?.image.state.phase == .submitted }
 
         var previousGeneration: UInt64?
@@ -192,7 +191,11 @@ final class MediaUIContracts: XCTestCase {
             try await eventually { strip.image(for: alpha) != nil }
             XCTAssertNil(strip.image(for: archive))
             let old = try XCTUnwrap(strip.image(for: alpha))
-            try mount(Form { ImageStage(presentation: old).frame(height: 96) })
+            let stageHost = UIViewController()
+            let stageView = ImageStageView(presentation: old)
+            stageView.frame = CGRect(x: 0, y: 0, width: 320, height: 96)
+            stageHost.view.addSubview(stageView)
+            try mount(stageHost)
             try await eventually { old.state.phase == .submitted }
             XCTAssertNotNil(old.pipeline.imageView.image)
 
@@ -228,7 +231,7 @@ final class MediaUIContracts: XCTestCase {
 
     func testProductSelectionAndBackgroundDrainWithoutVideoAttachment() async throws {
         let model = MediaModel()
-        try mount(MediaView(model: model))
+        try mount(MediaHostViewController(model: model))
         model.select(.success([try fixture("image/animation.gif"), try fixture("image/orientation-6.jpg")]))
         try await eventually { model.image?.state.phase == .submitted && !model.transitioning }
         model.image?.animate(true)
@@ -251,7 +254,7 @@ final class MediaUIContracts: XCTestCase {
             media = source
             let reader = ComicPresentation(media: source, format: format) { error in XCTFail("Native archive failed: \(error)") }
             comic = reader
-            try mount(Form { ComicReaderControls(presentation: reader) })
+            try mount(ComicReaderViewController(presentation: reader))
             try await eventually { reader.pages.first?.image.state.phase == .submitted }
             XCTAssertEqual(reader.info?.access, .sequentialReplay)
             XCTAssertNil(reader.info?.decoderScratchBytes)
