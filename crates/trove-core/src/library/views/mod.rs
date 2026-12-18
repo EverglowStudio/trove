@@ -1,10 +1,13 @@
-//! Derived views over canonical metadata. Saved definitions are ordinary Items;
-//! their directory namespaces remain read-only for CLI/UI and mount consumers.
+//! Derived views over canonical metadata. Persisted `trove:view` definitions are ordinary
+//! Metadata Items; their optional directory namespaces remain read-only for CLI/UI and mount consumers.
+
 mod backend;
 mod calendar;
+pub mod codec;
 #[cfg(not(target_arch = "wasm32"))]
 mod compiler;
 pub mod date_layout;
+pub mod engine;
 mod executor;
 mod file_names;
 mod footprint;
@@ -19,21 +22,43 @@ pub use footprint::{
     localize_similar_media_refresh, read_native_work_ownership,
 };
 mod lower;
+pub mod migration_tool;
+pub mod model;
 pub mod names;
 mod plan;
 pub mod presets;
+pub mod published_works;
 mod query;
 pub mod read;
 mod readable_names;
-pub mod saved;
+pub mod registry;
+pub mod schema;
+pub mod store;
 mod types;
+
 #[cfg(not(target_arch = "wasm32"))]
 pub use compiler::{ViewCompilationCache, ViewCompiler, ViewReadSnapshot};
 
+pub use engine::{
+    AggregatedWork, AggregatedWorkMember, AppViewEngine, CursorSortKey, PageDirection,
+    SimilarClusterInfo, SimilarMemberRow, SimilarWorkBinding, SortAtom, VIEW_CURSOR_VERSION,
+    ViewAnchor, ViewCursor, ViewQueryPage, ViewQueryRequest, ViewResultRow, ViewRowPayload,
+    ViewSectionHeader, WorkRepresentation, canonical_random_key, canonical_random_key_hex,
+    compare_random_siblings, generate_random_seed,
+};
 pub use executor::{
     DEFAULT_MATERIALIZE_MAX_ENTRIES, DEFAULT_MATERIALIZE_MEMORY_BUDGET_BYTES, ImportDayPartitions,
     MaterializeBudget, MaterializeStats, MaterializedDirectory, PartitionedViewRefresh, Views,
     validate_components,
+};
+pub use model::{
+    ActionScope, AllPredicate, AnyPredicate, AppPredicate, AppViewQuery, CREATED_VIEW,
+    DEFAULT_PAGE_SIZE, FieldFormat, FieldOp, FieldPredicate, MountPresetKind, NotPredicate,
+    OrderDirection, OrderKind, RANDOM_ORDER_VERSION, ScopedOrder, SidebarPinState, TimeBound,
+    TimeRangePredicate, VIEW_DEFINITION_PROPERTY, VIEW_ENABLED_PROPERTY, VIEW_SCHEMA_ID,
+    VIEW_SPEC_VERSION, VIEW_TYPE, ViewActionSpec, ViewFieldDisplay, ViewLayout, ViewMountSpec,
+    ViewPresentation, ViewRecord, ViewRecordList, ViewSource, ViewSourceKind, ViewSpec,
+    WrappedTimeRange,
 };
 pub use plan::{
     MAX_CLUSTER_BUCKET_SIZE, PlanDigestInputs, RENDERER_VERSION, SIMILAR_MEDIA_BUCKET_SIZE,
@@ -41,17 +66,29 @@ pub use plan::{
     renderer_version_tag, split_group,
 };
 pub use presets::{
-    DateSourceLabel, NativeViewLayout, ProviderDiagnosticRule, ProviderManifestMetadata,
-    ProviderSubscriptionCapabilities, ProviderViewSpec, SubscriptionTargetCapabilities,
+    AppBuiltinMountRefs, AppBuiltinViewPreset, DateSourceLabel, NativeViewLayout,
+    ProviderDiagnosticRule, ProviderManifestMetadata, ProviderSubscriptionCapabilities,
+    ProviderViewSpec, SubscriptionTargetCapabilities, app_builtin_views,
+    app_builtin_views_with_refs,
 };
 pub use query::{CompiledQuery, Match, OccurrenceMatch, QueryRef, QueryRegistry, QuerySpec};
-pub use saved::{SavedPresetKind, SavedView, SavedViewList, SavedViews};
+pub use registry::{
+    ActionCategory, ActionDescriptor, ActionRegistry, FieldCapabilities, FieldDescriptor,
+    FieldOrigin, FieldRegistry, FieldValueType, validate_view_spec,
+};
+pub use schema::view_schema;
+pub use store::{MountDiffPreview, SaveAsResult, ViewStore};
 pub use types::*;
 
 impl super::Library {
-    /// Saved definitions use the existing Item transport and mutation receipts.
-    pub fn saved_views(&self) -> SavedViews<'_> {
-        SavedViews::new(self)
+    /// Unified `trove:view` persistence, reference validation, mount compilation, and Save-As.
+    pub fn view_store(&self) -> ViewStore<'_> {
+        ViewStore::new(self)
+    }
+
+    /// Execute scoped app view queries (`Works`, `Similar`) with keyset pagination and anchor relocation.
+    pub fn view_engine(&self) -> AppViewEngine<'_> {
+        AppViewEngine::new(self)
     }
 
     /// Borrow the existing Client. No pool, background owner, or persistent view

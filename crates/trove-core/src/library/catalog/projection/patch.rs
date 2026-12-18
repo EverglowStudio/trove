@@ -52,6 +52,40 @@ pub enum WorkBodyPatch {
     Retire,
 }
 
+/// Explicit mutation intent for a `trove:work`'s `trove:rating100` property.
+///
+/// Star semantics:
+/// - `1..=5` stars map to `20, 40, 60, 80, 100`.
+/// - `0` / `Clear` explicitly deletes `trove:rating100` so the Work becomes unrated (`Missing`).
+/// - Historical `0` stored in `trove:rating100` remains rated (`Present`), and historical
+///   non-star values like `79` are preserved verbatim without rounding.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum RatingPatch {
+    /// Leave `trove:rating100` untouched (default).
+    #[default]
+    Keep,
+    /// Set `trove:rating100` to an explicit integer score in `0..=100`.
+    Set { value: i64 },
+    /// Explicitly delete `trove:rating100` so the Work is unrated (`Missing`).
+    Clear,
+}
+
+impl RatingPatch {
+    /// Convert a UI star action (`0` = Clear, `1..=5` = `20..=100`) into a `RatingPatch`.
+    pub fn from_stars(stars: u8) -> Result<Self, ConnectError> {
+        match stars {
+            0 => Ok(Self::Clear),
+            1..=5 => Ok(Self::Set {
+                value: i64::from(stars) * 20,
+            }),
+            _ => Err(ConnectError::invalid_argument(
+                "star rating must be between 0 and 5",
+            )),
+        }
+    }
+}
+
 /// Typed, validated metadata patch applied to an existing `trove:work`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -79,6 +113,9 @@ pub struct WorkMetadataPatch {
     pub visibility: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rating100: Option<i64>,
+    /// Explicitly delete `trove:rating100` (cannot be combined with `rating100: Some(_)`).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub clear_rating100: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user_note: Option<String>,
     /// Additional aliases merged (deduplicated union) into `trove:aliases`.
@@ -108,6 +145,47 @@ impl WorkMetadataPatch {
     /// or committing any graph or promotion work.
     pub fn validate(&self) -> Result<(), ConnectError> {
         validate_patch_inputs(self)
+    }
+
+    /// Decode the combined `(rating100, clear_rating100)` fields into a typed `RatingPatch`.
+    pub fn rating_patch(&self) -> Result<RatingPatch, ConnectError> {
+        match (self.rating100, self.clear_rating100) {
+            (Some(_), true) => Err(ConnectError::invalid_argument(
+                "ambiguous rating patch: specify rating100 or clear_rating100, not both",
+            )),
+            (None, true) => Ok(RatingPatch::Clear),
+            (Some(value), false) => Ok(RatingPatch::Set { value }),
+            (None, false) => Ok(RatingPatch::Keep),
+        }
+    }
+
+    /// Apply a typed `RatingPatch` to this metadata patch.
+    pub fn with_rating(mut self, rating: RatingPatch) -> Self {
+        match rating {
+            RatingPatch::Keep => {
+                self.rating100 = None;
+                self.clear_rating100 = false;
+            }
+            RatingPatch::Set { value } => {
+                self.rating100 = Some(value);
+                self.clear_rating100 = false;
+            }
+            RatingPatch::Clear => {
+                self.rating100 = None;
+                self.clear_rating100 = true;
+            }
+        }
+        self
+    }
+
+    /// Construct a rating-only patch from a `RatingPatch`.
+    pub fn for_rating(rating: RatingPatch) -> Self {
+        Self::default().with_rating(rating)
+    }
+
+    /// Construct a rating-only patch from a star value (`0` = Clear, `1..=5` = `20..=100`).
+    pub fn for_stars(stars: u8) -> Result<Self, ConnectError> {
+        Ok(Self::for_rating(RatingPatch::from_stars(stars)?))
     }
 }
 
@@ -784,21 +862,36 @@ impl Catalog<'_> {
                 applied_fields.push("visibility".to_owned());
             }
         }
-        if let Some(rating) = patch.rating100 {
-            if is_locked("rating100") {
-                skipped_locked_fields.insert("rating100".to_owned());
-            } else if work
-                .properties
-                .get(facts::RATING100)
-                .and_then(Value::as_i64)
-                != Some(rating)
-            {
-                mutations.push(ItemMutation::SetProperty {
-                    item: ItemRef::Id(work_id.to_owned()),
-                    key: facts::RATING100.into(),
-                    value: Some(rating.into()),
-                });
-                applied_fields.push("rating100".to_owned());
+        match patch.rating_patch()? {
+            RatingPatch::Keep => {}
+            RatingPatch::Clear => {
+                if is_locked("rating100") {
+                    skipped_locked_fields.insert("rating100".to_owned());
+                } else if work.properties.contains_key(facts::RATING100) {
+                    mutations.push(ItemMutation::SetProperty {
+                        item: ItemRef::Id(work_id.to_owned()),
+                        key: facts::RATING100.into(),
+                        value: None,
+                    });
+                    applied_fields.push("rating100".to_owned());
+                }
+            }
+            RatingPatch::Set { value: rating } => {
+                if is_locked("rating100") {
+                    skipped_locked_fields.insert("rating100".to_owned());
+                } else if work
+                    .properties
+                    .get(facts::RATING100)
+                    .and_then(Value::as_i64)
+                    != Some(rating)
+                {
+                    mutations.push(ItemMutation::SetProperty {
+                        item: ItemRef::Id(work_id.to_owned()),
+                        key: facts::RATING100.into(),
+                        value: Some(rating.into()),
+                    });
+                    applied_fields.push("rating100".to_owned());
+                }
             }
         }
         if let Some(note) = &patch.user_note {
@@ -1497,7 +1590,7 @@ fn validate_patch_inputs(patch: &WorkMetadataPatch) -> Result<(), ConnectError> 
         nonempty(vis, 64, "work visibility")?;
         facts::validate_public_text(vis, "work visibility")?;
     }
-    if let Some(rating) = patch.rating100
+    if let RatingPatch::Set { value: rating } = patch.rating_patch()?
         && !(0..=100).contains(&rating)
     {
         return Err(ConnectError::invalid_argument(

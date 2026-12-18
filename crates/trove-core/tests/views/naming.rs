@@ -2,18 +2,23 @@ use super::*;
 use std::collections::BTreeMap;
 
 async fn save_date_view(library: &Library) -> String {
-    let saved = library.saved_views();
-    saved.initialize().await.unwrap();
+    let store = library.view_store();
+    store.initialize().await.unwrap();
     let definition = presets::date_type_with_providers(&test_providers());
     let query = presets::registry()
         .unwrap()
         .compile(&definition.query)
         .unwrap();
-    saved
-        .create("date-type".into(), None, definition, query, true)
+    store
+        .create(
+            "date-type".into(),
+            None,
+            ViewSpec::for_mount("date-type", definition, query, Vec::new(), true),
+            true,
+        )
         .await
         .unwrap()
-        .created_items[saved::CREATED_VIEW]
+        .created_items[CREATED_VIEW]
         .clone()
 }
 
@@ -29,7 +34,7 @@ async fn saved_members_fixture() {
     let library = Library::new(Client::direct(owner.clone()), "saved-members");
     initialize(&library).await;
     let view = save_date_view(&library).await;
-    let saved = library.saved_views();
+    let store = library.view_store();
 
     let initial = library
         .apply(
@@ -145,7 +150,7 @@ async fn saved_members_fixture() {
             .unwrap();
     }
 
-    let plan = saved.open(view.clone()).await.unwrap();
+    let plan = store.open_mount(view.clone()).await.unwrap();
     let list = |directory| ViewPageRequest {
         view: plan.definition.identity.clone(),
         directory,
@@ -158,7 +163,7 @@ async fn saved_members_fixture() {
     loop {
         let mut req = list(plan.root.clone());
         req.after = after;
-        let page = saved.page(view.clone(), req).await.unwrap();
+        let page = store.page_mount(view.clone(), req).await.unwrap();
         day_entries.extend(page.entries);
         if !page.has_more {
             break;
@@ -190,15 +195,15 @@ async fn saved_members_fixture() {
             "st.素材组 [20-02-01] Old source message.mp4",
         ),
     ] {
-        let entries = saved
-            .page(view.clone(), list(directory(day)))
+        let entries = store
+            .page_mount(view.clone(), list(directory(day)))
             .await
             .unwrap()
             .entries;
         assert_eq!(entries[0].name, "other");
         let other = directory(&entries[0]);
-        let non_videos = saved
-            .page(view.clone(), list(other.clone()))
+        let non_videos = store
+            .page_mount(view.clone(), list(other.clone()))
             .await
             .unwrap()
             .entries;
@@ -209,8 +214,8 @@ async fn saved_members_fixture() {
             assert!(non_videos.is_empty());
             (directory(day), entries.into_iter().skip(1).collect())
         };
-        let found = saved
-            .lookup(
+        let found = store
+            .lookup_mount(
                 view.clone(),
                 ViewLookupRequest {
                     view: plan.definition.identity.clone(),
@@ -265,7 +270,7 @@ async fn published_members_fixture() {
     let catalog = library.catalog();
     catalog.initialize().await.unwrap();
     let view = save_date_view(&library).await;
-    let saved = library.saved_views();
+    let store = library.view_store();
 
     let bytes = b"shared source bytes";
     let input = temp.path().join("source");
@@ -347,9 +352,9 @@ async fn published_members_fixture() {
             .await
             .unwrap();
 
-        let plan = saved.open(view.clone()).await.unwrap();
+        let plan = store.open_mount(view.clone()).await.unwrap();
         let lookup = |directory, name: &str| {
-            saved.lookup(
+            store.lookup_mount(
                 view.clone(),
                 ViewLookupRequest {
                     view: plan.definition.identity.clone(),

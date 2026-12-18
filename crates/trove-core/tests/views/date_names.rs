@@ -27,18 +27,23 @@ async fn dynamic_date_names_fixture() {
     // Even a provider that splits creators and groups Works cannot nest videos.
     spec.date_creator_split_at = Some(1);
     spec.group_as_work_in_date_type = true;
-    let saved = library.saved_views();
-    saved.initialize().await.unwrap();
+    let store = library.view_store();
+    store.initialize().await.unwrap();
     let definition = presets::date_type_with_providers(std::slice::from_ref(&spec));
     let matching = presets::registry()
         .unwrap()
         .compile(&definition.query)
         .unwrap();
-    let view = saved
-        .create("date-type".into(), None, definition, matching, true)
+    let view = store
+        .create(
+            "date-type".into(),
+            None,
+            ViewSpec::for_mount("date-type", definition, matching, Vec::new(), true),
+            true,
+        )
         .await
         .unwrap()
-        .created_items[saved::CREATED_VIEW]
+        .created_items[CREATED_VIEW]
         .clone();
     let input = temp.path().join("input");
     let bytes = b"one body, distinct members";
@@ -319,10 +324,10 @@ async fn listing_on_day(
     owner: &std::sync::Arc<Owner>,
     date: &str,
 ) -> Vec<ViewEntry> {
-    let saved = library.saved_views();
-    let plan = saved.open(id.into()).await.unwrap();
+    let store = library.view_store();
+    let plan = store.open_mount(id.into()).await.unwrap();
     let lookup = |directory, name: String| {
-        saved.lookup(
+        store.lookup_mount(
             id.into(),
             ViewLookupRequest {
                 view: plan.definition.identity.clone(),
@@ -355,8 +360,8 @@ async fn listing_on_day(
     let mut entries = Vec::new();
     let mut after = String::new();
     loop {
-        let page = saved
-            .page(
+        let page = store
+            .page_mount(
                 id.into(),
                 ViewPageRequest {
                     view: plan.definition.identity.clone(),
@@ -434,18 +439,23 @@ async fn dotted_provider_date_names_fixture() {
         date_source_label: None,
         date_creator_split_at: None,
     };
-    let saved = library.saved_views();
-    saved.initialize().await.unwrap();
+    let store = library.view_store();
+    store.initialize().await.unwrap();
     let definition = presets::date_type_with_providers(std::slice::from_ref(&dotted_spec));
     let matching = presets::registry()
         .unwrap()
         .compile(&definition.query)
         .unwrap();
-    let view = saved
-        .create("date-type-dotted".into(), None, definition, matching, true)
+    let view = store
+        .create(
+            "date-type-dotted".into(),
+            None,
+            ViewSpec::for_mount("date-type-dotted", definition, matching, Vec::new(), true),
+            true,
+        )
         .await
         .unwrap()
-        .created_items[saved::CREATED_VIEW]
+        .created_items[CREATED_VIEW]
         .clone();
 
     let input = temp.path().join("clip.bin");

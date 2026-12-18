@@ -14,8 +14,8 @@ async fn creator_boundary() {
     let owner = Owner::open(&db).await.unwrap();
     let library = Library::local(owner.clone(), "creator-layout");
     initialize(&library).await;
-    let saved = library.saved_views();
-    saved.initialize().await.unwrap();
+    let store = library.view_store();
+    store.initialize().await.unwrap();
     let mut spec = test_providers().remove(0);
     // Exercise dynamic threshold splitting with a crisp small threshold (no materialized properties).
     spec.date_creator_split_at = Some(10);
@@ -24,11 +24,16 @@ async fn creator_boundary() {
         .unwrap()
         .compile(&definition.query)
         .unwrap();
-    let view = saved
-        .create("date-type".into(), None, definition, matching, true)
+    let view = store
+        .create(
+            "date-type".into(),
+            None,
+            ViewSpec::for_mount("date-type", definition, matching, Vec::new(), true),
+            true,
+        )
         .await
         .unwrap()
-        .created_items[saved::CREATED_VIEW]
+        .created_items[CREATED_VIEW]
         .clone();
 
     let ids = library
@@ -183,8 +188,8 @@ async fn read_creator_page(
     split: bool,
     count: usize,
 ) -> EntryIdentity {
-    let saved = library.saved_views();
-    let plan = saved.open(view.into()).await.unwrap();
+    let store = library.view_store();
+    let plan = store.open_mount(view.into()).await.unwrap();
     let compiler = ViewCompiler::new(
         owner.clone(),
         library.space(),
@@ -195,7 +200,7 @@ async fn read_creator_page(
     );
     let views = compiler.views(&plan).unwrap();
     let lookup = |directory, name: &str| {
-        saved.lookup(
+        store.lookup_mount(
             view.into(),
             ViewLookupRequest {
                 view: plan.definition.identity.clone(),
@@ -323,8 +328,8 @@ async fn placeholder_bin_views_fixture() {
     let owner = Owner::open(&db).await.unwrap();
     let library = Library::local(owner.clone(), "placeholder-bin");
     initialize(&library).await;
-    let saved = library.saved_views();
-    saved.initialize().await.unwrap();
+    let store = library.view_store();
+    store.initialize().await.unwrap();
 
     let channel_spec = ProviderViewSpec {
         id: "chan".into(),
@@ -341,28 +346,43 @@ async fn placeholder_bin_views_fixture() {
     let registry = presets::registry().unwrap();
     let date_def = presets::date_type_with_providers(std::slice::from_ref(&channel_spec));
     let date_match = registry.compile(&date_def.query).unwrap();
-    let date_view = saved
-        .create("date-type".into(), None, date_def, date_match, true)
+    let date_view = store
+        .create(
+            "date-type".into(),
+            None,
+            ViewSpec::for_mount("date-type", date_def, date_match, Vec::new(), true),
+            true,
+        )
         .await
         .unwrap()
-        .created_items[saved::CREATED_VIEW]
+        .created_items[CREATED_VIEW]
         .clone();
 
     let native_def = presets::native_with_providers(std::slice::from_ref(&channel_spec));
     let native_match = registry.compile(&native_def.query).unwrap();
-    let native_view = saved
-        .create("native".into(), None, native_def, native_match, true)
+    let native_view = store
+        .create(
+            "native".into(),
+            None,
+            ViewSpec::for_mount("native", native_def, native_match, Vec::new(), true),
+            true,
+        )
         .await
         .unwrap()
-        .created_items[saved::CREATED_VIEW]
+        .created_items[CREATED_VIEW]
         .clone();
 
     let (rated_def, rated_match) = presets::rated_program().unwrap();
-    let rated_view = saved
-        .create("rated".into(), None, rated_def, rated_match, true)
+    let rated_view = store
+        .create(
+            "rated".into(),
+            None,
+            ViewSpec::for_mount("rated", rated_def, rated_match, Vec::new(), true),
+            true,
+        )
         .await
         .unwrap()
-        .created_items[saved::CREATED_VIEW]
+        .created_items[CREATED_VIEW]
         .clone();
 
     let mut mutations = vec![
@@ -578,7 +598,7 @@ async fn placeholder_bin_views_fixture() {
         .unwrap();
 
     // 1. Verify `date-type`: video renders `.mp4`, binary document remains `.bin`, cold lookup matches.
-    let date_plan = saved.open(date_view.clone()).await.unwrap();
+    let date_plan = store.open_mount(date_view.clone()).await.unwrap();
     let date_compiler = ViewCompiler::new(
         owner.clone(),
         library.space(),
@@ -588,8 +608,8 @@ async fn placeholder_bin_views_fixture() {
         },
     );
     let date_views = date_compiler.views(&date_plan).unwrap();
-    let day = saved
-        .lookup(
+    let day = store
+        .lookup_mount(
             date_view.clone(),
             ViewLookupRequest {
                 view: date_plan.definition.identity.clone(),
@@ -602,8 +622,8 @@ async fn placeholder_bin_views_fixture() {
         .unwrap()
         .entry
         .unwrap();
-    let obsolete = saved
-        .lookup(
+    let obsolete = store
+        .lookup_mount(
             date_view.clone(),
             ViewLookupRequest {
                 view: date_plan.definition.identity.clone(),
@@ -632,8 +652,8 @@ async fn placeholder_bin_views_fixture() {
         "ch.Feed Alpha [26-06-02 16.00] 3761.mp4"
     );
     assert_eq!(
-        saved
-            .lookup(
+        store
+            .lookup_mount(
                 date_view.clone(),
                 ViewLookupRequest {
                     view: date_plan.definition.identity.clone(),
@@ -650,8 +670,8 @@ async fn placeholder_bin_views_fixture() {
         Some("ch.Feed Alpha [26-06-02 16.00] 3761.mp4")
     );
 
-    let other_dir = saved
-        .lookup(
+    let other_dir = store
+        .lookup_mount(
             date_view.clone(),
             ViewLookupRequest {
                 view: date_plan.definition.identity.clone(),
@@ -681,7 +701,7 @@ async fn placeholder_bin_views_fixture() {
     );
 
     // 2. Verify `native` (`ChannelDateFlat`): video renders `3761.mp4` and supports cold lookup.
-    let native_plan = saved.open(native_view.clone()).await.unwrap();
+    let native_plan = store.open_mount(native_view.clone()).await.unwrap();
     let native_compiler = ViewCompiler::new(
         owner.clone(),
         library.space(),
@@ -691,8 +711,8 @@ async fn placeholder_bin_views_fixture() {
         },
     );
     let native_views = native_compiler.views(&native_plan).unwrap();
-    let chan_dir = saved
-        .lookup(
+    let chan_dir = store
+        .lookup_mount(
             native_view.clone(),
             ViewLookupRequest {
                 view: native_plan.definition.identity.clone(),
@@ -705,8 +725,8 @@ async fn placeholder_bin_views_fixture() {
         .unwrap()
         .entry
         .unwrap();
-    let feed_dir = saved
-        .lookup(
+    let feed_dir = store
+        .lookup_mount(
             native_view.clone(),
             ViewLookupRequest {
                 view: native_plan.definition.identity.clone(),
@@ -719,8 +739,8 @@ async fn placeholder_bin_views_fixture() {
         .unwrap()
         .entry
         .unwrap();
-    let native_day = saved
-        .lookup(
+    let native_day = store
+        .lookup_mount(
             native_view.clone(),
             ViewLookupRequest {
                 view: native_plan.definition.identity.clone(),
@@ -745,8 +765,8 @@ async fn placeholder_bin_views_fixture() {
     let native_names: Vec<&str> = native_entries.iter().map(|e| e.name.as_str()).collect();
     assert_eq!(native_names, vec!["3761.mp4", "9001.bin"]);
     assert_eq!(
-        saved
-            .lookup(
+        store
+            .lookup_mount(
                 native_view.clone(),
                 ViewLookupRequest {
                     view: native_plan.definition.identity.clone(),
@@ -764,7 +784,7 @@ async fn placeholder_bin_views_fixture() {
     );
 
     // 3. Verify `rated`: rated video renders flat as `3761.mp4` and supports cold lookup.
-    let rated_plan = saved.open(rated_view.clone()).await.unwrap();
+    let rated_plan = store.open_mount(rated_view.clone()).await.unwrap();
     let rated_compiler = ViewCompiler::new(
         owner.clone(),
         library.space(),
@@ -786,8 +806,8 @@ async fn placeholder_bin_views_fixture() {
     assert_eq!(rated_entries.len(), 1);
     assert_eq!(rated_entries[0].name, "3761.mp4");
     assert_eq!(
-        saved
-            .lookup(
+        store
+            .lookup_mount(
                 rated_view.clone(),
                 ViewLookupRequest {
                     view: rated_plan.definition.identity.clone(),

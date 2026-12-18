@@ -689,7 +689,7 @@ async fn rated_hybrid_and_all_user_views_fixture() {
         &long_nfd_title,
     ))
     .await;
-    Box::pin(verify_rated_saved_view_replace_preserves_root_key(&library)).await;
+    Box::pin(verify_rated_view_replace_preserves_root_key(&library)).await;
     Box::pin(verify_native_and_date_type_views(
         &library,
         &expected_creator_dir,
@@ -842,9 +842,9 @@ async fn verify_rated_view(
     );
 }
 
-async fn verify_rated_saved_view_replace_preserves_root_key(library: &Library) {
-    let saved = library.saved_views();
-    saved.initialize().await.unwrap();
+async fn verify_rated_view_replace_preserves_root_key(library: &Library) {
+    let store = library.view_store();
+    store.initialize().await.unwrap();
     let (hybrid_def, hybrid_matching) = presets::rated_program().unwrap();
     let mut legacy_def = hybrid_def.clone();
     legacy_def.tree = Node {
@@ -857,34 +857,44 @@ async fn verify_rated_saved_view_replace_preserves_root_key(library: &Library) {
             },
         },
     };
-    let created = saved
+    let created = store
         .create(
             "create-legacy-rated".into(),
             None,
-            legacy_def,
-            hybrid_matching.clone(),
+            ViewSpec::for_mount(
+                "rated",
+                legacy_def,
+                hybrid_matching.clone(),
+                Vec::new(),
+                true,
+            ),
             true,
         )
         .await
         .unwrap();
-    let item_id = created.created_items[trove_core::library::views::saved::CREATED_VIEW].clone();
-    let old_plan = saved.open(item_id.clone()).await.unwrap();
+    let item_id = created.created_items[CREATED_VIEW].clone();
+    let old_plan = store.open_mount(item_id.clone()).await.unwrap();
     assert_eq!(old_plan.root.node, "rated:files");
 
-    saved
+    store
         .replace(
             "replace-with-hybrid-rated".into(),
             None,
-            trove_core::library::views::SavedView {
+            ViewRecord {
                 item_id: item_id.clone(),
-                definition: hybrid_def,
-                matching: hybrid_matching,
+                spec: ViewSpec::for_mount(
+                    "rated",
+                    hybrid_def,
+                    hybrid_matching,
+                    Vec::new(),
+                    true,
+                ),
                 enabled: true,
             },
         )
         .await
         .unwrap();
-    let new_plan = saved.open(item_id).await.unwrap();
+    let new_plan = store.open_mount(item_id).await.unwrap();
     assert_eq!(
         new_plan.root, old_plan.root,
         "in-place replace of trove:rated must keep the exact same encoded root DirectoryKey"

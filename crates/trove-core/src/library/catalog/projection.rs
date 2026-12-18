@@ -14,7 +14,7 @@ pub use super::identity::{
 };
 pub use batches::PublicationPlan;
 pub use patch::{
-    PlannedWorkMetadataPatch, WorkBodyPatch, WorkBodyVersion, WorkMetadataPatch,
+    PlannedWorkMetadataPatch, RatingPatch, WorkBodyPatch, WorkBodyVersion, WorkMetadataPatch,
     WorkMetadataPatchResult,
 };
 pub use promote::{

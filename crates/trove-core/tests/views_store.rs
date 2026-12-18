@@ -1,14 +1,14 @@
 #![cfg(not(target_arch = "wasm32"))]
 
-#[path = "saved_views/errors.rs"]
+#[path = "views_store/errors.rs"]
 mod errors;
-#[path = "saved_views/lifecycle.rs"]
+#[path = "views_store/lifecycle.rs"]
 mod lifecycle;
 
 use std::collections::{BTreeMap, BTreeSet};
 use trove_core::library::{
     catalog::{facts::*, *},
-    views::{names::*, presets, read::ViewReadState, saved::*, *},
+    views::{names::*, presets, published_works, read::ViewReadState, *},
     *,
 };
 use weft_core::{
@@ -32,15 +32,20 @@ fn compile(definition: &ViewDefinition) -> CompiledQuery {
         .unwrap()
 }
 
+fn mount_spec(definition: ViewDefinition, matching: CompiledQuery) -> ViewSpec {
+    let name = definition.identity.id.clone();
+    ViewSpec::for_mount(name, definition, matching, Vec::new(), true)
+}
+
 async fn initialize(library: &Library) {
     let catalog = library.catalog().initialize().await.unwrap();
-    // Catalog v4 definitions are independent of saved-view schemas.
+    // Catalog v4 definitions are independent of view-store schemas.
     assert_eq!(catalog.created_items.len(), 82);
-    let saved = library.saved_views().initialize().await.unwrap();
-    assert_eq!(saved.created_items.len(), 3);
-    let retried = library.saved_views().initialize().await.unwrap();
+    let views = library.view_store().initialize().await.unwrap();
+    assert_eq!(views.created_items.len(), 3);
+    let retried = library.view_store().initialize().await.unwrap();
     assert!(retried.receipt.duplicate);
-    assert_eq!(retried.created_items, saved.created_items);
+    assert_eq!(retried.created_items, views.created_items);
 }
 
 fn item(temp: &str, title: &str, properties: ItemProperties, types: Vec<String>) -> ItemMutation {
@@ -173,8 +178,6 @@ async fn fixture(library: &Library) -> BTreeMap<String, String> {
         .await
         .unwrap();
     let mut bindings = Vec::new();
-    // Reuse the existing complete Work -> Artifact -> binding/File fixture
-    // shape, with enough independent bindings to require a continuation page.
     for i in 0..130 {
         bindings.push(link(
             &format!("binding-{i}"),

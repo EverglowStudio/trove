@@ -186,7 +186,7 @@ impl ViewPlan {
         format: u32,
         root: &DirectoryKey,
         expected_digest: &str,
-    ) -> Option<saved::SavedPresetKind> {
+    ) -> Option<MountPresetKind> {
         if self.root.view != self.definition.identity.id
             || self.root.node != self.definition.tree.id
             || !self.root.groups.is_empty()
@@ -209,10 +209,7 @@ impl ViewPlan {
             runtime_components.push((id, bytes));
         }
         let renderer_version = renderer_version_tag();
-        for kind in [
-            saved::SavedPresetKind::Native,
-            saved::SavedPresetKind::DateType,
-        ] {
+        for kind in [MountPresetKind::Native, MountPresetKind::DateType] {
             let definition_bytes = serde_json::to_vec(&(
                 "preset",
                 kind,
@@ -1041,15 +1038,15 @@ pub(crate) fn page_limit(after: &str, limit: u32) -> Result<(), ConnectError> {
     Ok(())
 }
 
-pub(crate) fn detect_preset_kind(definition: &ViewDefinition) -> Option<saved::SavedPresetKind> {
+pub(crate) fn detect_preset_kind(definition: &ViewDefinition) -> Option<MountPresetKind> {
     // Only recognize definitions whose branch tree already matches the canonical
     // provider-id-sorted preset tree so one digest can never represent two
     // different branch listing or cursor orders.
     if definition.tree == presets::native_with_providers(&definition.providers).tree {
-        return Some(saved::SavedPresetKind::Native);
+        return Some(MountPresetKind::Native);
     }
     if definition.tree == presets::date_type_with_providers(&definition.providers).tree {
-        return Some(saved::SavedPresetKind::DateType);
+        return Some(MountPresetKind::DateType);
     }
     None
 }

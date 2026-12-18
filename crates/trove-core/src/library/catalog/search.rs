@@ -3,12 +3,19 @@
 mod index;
 mod projection;
 #[cfg(not(target_arch = "wasm32"))]
-mod rpc;
+pub(crate) mod rpc;
 mod text;
 
-use super::Catalog;
+use super::{
+    ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, Catalog, FILE_TYPE, WORK_ARTIFACT_RELATION, WORK_TYPE,
+    facts::{
+        IS_PREFERRED, MEDIA_KIND, MEDIA_ROLE, PAGE_ORDINAL, PRESENTATION_FACTS, PresentationFacts,
+        RATING100, VARIANT_KEY,
+    },
+};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use weft_core::{ConnectError, ErrorCode, items::*, service::Owner};
 use weft_storage::Store;
@@ -16,7 +23,7 @@ use weft_storage::Store;
 pub use projection::ALIASES_PROPERTY;
 use projection::Document;
 #[cfg(not(target_arch = "wasm32"))]
-pub use rpc::SearchService;
+pub use rpc::{READINESS_PATH, SEARCH_PATH, SearchService};
 use text::{LiteralQuery, QueryText};
 
 const HIT_BATCH: usize = 64;
@@ -126,6 +133,81 @@ pub struct SearchWarmupStep {
     pub incarnation: String,
     pub ready: bool,
     pub progressed: bool,
+}
+
+/// One ordered playable media member of a resolved `SearchKind::Work` hit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkMediaMember {
+    pub artifact_id: String,
+    pub artifact_title: String,
+    pub binding_id: String,
+    pub file_id: String,
+    pub file: ItemFile,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_ordinal: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub original_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub is_preferred: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variant_key: Option<String>,
+}
+
+/// Live visible Work binding attached to a resolved `SearchKind::File` hit.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkFileBinding {
+    pub work_id: String,
+    pub work_title: String,
+    pub artifact_id: String,
+    pub artifact_title: String,
+    pub binding_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_role: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rating100: Option<i64>,
+}
+
+/// Typed, version-checked target resolved from a `SearchHit`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ResolvedSearchHit {
+    Directory {
+        item_id: String,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path_hint: Option<String>,
+        read_version: ItemReadVersion,
+    },
+    Work {
+        work_id: String,
+        title: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rating100: Option<i64>,
+        members: Vec<WorkMediaMember>,
+        read_version: ItemReadVersion,
+    },
+    File {
+        file_id: String,
+        title: String,
+        file: ItemFile,
+        /// All live visible Work bindings (empty => orphan/isolated file, >1 => disambiguate).
+        work_bindings: Vec<WorkFileBinding>,
+        /// True when `work_bindings` is empty: previewable within scope, NOT rateable.
+        isolated: bool,
+        read_version: ItemReadVersion,
+    },
+    Entity {
+        item_id: String,
+        entity_kind: SearchKind,
+        title: String,
+        read_version: ItemReadVersion,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -334,11 +416,515 @@ impl Catalog<'_> {
 
     /// Inspect graph watermark, `trove:work_body` sync readiness, and local search
     /// watermark without blocking or triggering index rebuild work.
+    ///
+    /// Uses the local Owner directly when present, and calls the `CatalogSearch/Readiness`
+    /// Connect RPC over UDS or remote transport otherwise.
     pub async fn search_readiness(&self) -> Result<SearchReadiness, ConnectError> {
-        let owner = self.library.search_owner.as_ref().ok_or_else(|| {
-            ConnectError::failed_precondition("catalog search readiness requires the local owner")
-        })?;
-        search_readiness(owner, self.library.space()).await
+        if let Some(owner) = &self.library.search_owner {
+            return search_readiness(owner, self.library.space()).await;
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        return rpc::readiness(&self.library.client, self.library.space()).await;
+        #[cfg(target_arch = "wasm32")]
+        Err(ConnectError::unimplemented(
+            "catalog search readiness requires a search-enabled library",
+        ))
+    }
+
+    /// Resolve a `SearchHit` into its live visible Directory, Work content sequence,
+    /// or File + Work bindings, validating optional `read_version` against the live graph.
+    pub async fn resolve_search_hit(
+        &self,
+        hit: &SearchHit,
+        read_version: Option<&ItemReadVersion>,
+    ) -> Result<ResolvedSearchHit, ConnectError> {
+        self.resolve_search_hit_checked(hit, &ItemQueryScope::All, read_version, None)
+            .await
+    }
+
+    /// Resolve a `SearchHit` within an explicit authorization `scope`, checking optional
+    /// `read_version` and optional `expected_file` (hash + size) so deleted, revoked, or
+    /// replaced hits can never silently open another file.
+    pub async fn resolve_search_hit_checked(
+        &self,
+        hit: &SearchHit,
+        scope: &ItemQueryScope,
+        read_version: Option<&ItemReadVersion>,
+        expected_file: Option<&ItemFile>,
+    ) -> Result<ResolvedSearchHit, ConnectError> {
+        let current_version = ItemReadVersion::from(&self.library.state().await?);
+        if let Some(expected) = read_version
+            && *expected != current_version
+        {
+            return Err(ConnectError::aborted(
+                "catalog version changed since search hit; re-run search",
+            ));
+        }
+
+        // Verify authorization & visibility inside `scope` at `current_version`.
+        let allowed = crate::library::views::engine::batch::filter_ids_in_scope(
+            self.library,
+            scope,
+            std::slice::from_ref(&hit.item_id),
+            &current_version,
+        )
+        .await?;
+        if !allowed.contains(&hit.item_id) {
+            return Err(ConnectError::not_found(
+                "search hit item is not accessible in current scope",
+            ));
+        }
+
+        let item = self.library.get(hit.item_id.clone()).await?;
+        if !item.summary.alive {
+            return Err(ConnectError::not_found("search hit item was removed"));
+        }
+
+        let resolved = match hit.kind {
+            SearchKind::Directory => {
+                if item.summary.kind != ItemContentKind::Metadata {
+                    return Err(ConnectError::failed_precondition(
+                        "search hit is no longer a directory",
+                    ));
+                }
+                let path_hint = self
+                    .resolve_directory_path_hint(&item, scope, &current_version)
+                    .await?;
+                ResolvedSearchHit::Directory {
+                    item_id: item.summary.id,
+                    title: item.summary.title,
+                    path_hint,
+                    read_version: current_version.clone(),
+                }
+            }
+            SearchKind::Work => {
+                if !item.summary.types.iter().any(|t| t == WORK_TYPE) {
+                    return Err(ConnectError::failed_precondition(
+                        "search hit is no longer a work",
+                    ));
+                }
+                let rating100 = item.properties.get(RATING100).and_then(Value::as_i64);
+                let members = self
+                    .resolve_work_media_members(&item.summary.id, scope, &current_version)
+                    .await?;
+                ResolvedSearchHit::Work {
+                    work_id: item.summary.id,
+                    title: item.summary.title,
+                    rating100,
+                    members,
+                    read_version: current_version.clone(),
+                }
+            }
+            SearchKind::File => {
+                if item.summary.kind != ItemContentKind::File {
+                    return Err(ConnectError::failed_precondition(
+                        "search hit is no longer a file",
+                    ));
+                }
+                let file = item.summary.file.clone().ok_or_else(|| {
+                    ConnectError::failed_precondition("search hit file payload is missing")
+                })?;
+                if let Some(exp) = expected_file
+                    && (file.hash != exp.hash || file.size != exp.size)
+                {
+                    return Err(ConnectError::aborted(
+                        "file content hash or size changed since search hit",
+                    ));
+                }
+                let work_bindings = self
+                    .resolve_file_work_bindings(&item.summary.id, scope, &current_version)
+                    .await?;
+                let isolated = work_bindings.is_empty();
+                ResolvedSearchHit::File {
+                    file_id: item.summary.id,
+                    title: item.summary.title,
+                    file,
+                    work_bindings,
+                    isolated,
+                    read_version: current_version.clone(),
+                }
+            }
+            SearchKind::Person | SearchKind::PublicIdentity | SearchKind::Tag => {
+                ResolvedSearchHit::Entity {
+                    item_id: item.summary.id,
+                    entity_kind: hit.kind,
+                    title: item.summary.title,
+                    read_version: current_version.clone(),
+                }
+            }
+        };
+
+        let final_version = ItemReadVersion::from(&self.library.state().await?);
+        if final_version != current_version {
+            return Err(ConnectError::aborted(
+                "catalog version changed during search hit resolution",
+            ));
+        }
+        Ok(resolved)
+    }
+
+    async fn resolve_directory_path_hint(
+        &self,
+        item: &Item,
+        scope: &ItemQueryScope,
+        read_version: &ItemReadVersion,
+    ) -> Result<Option<String>, ConnectError> {
+        let mut segments = vec![item.summary.title.clone()];
+        let mut current = item.summary.id.clone();
+        let mut visited = BTreeSet::from([current.clone()]);
+
+        for _ in 0..64 {
+            let parents = self
+                .library
+                .query(
+                    ItemQuery {
+                        scope: ItemQueryScope::Parents {
+                            child: current.clone(),
+                            relation: DIRECTORY_RELATION.into(),
+                        },
+                        predicate: ItemPredicate::default(),
+                        order: Vec::new(),
+                    },
+                    String::new(),
+                    16,
+                )
+                .await?;
+            let mut next_parent: Option<(String, String, Option<String>)> = None;
+            for entry in parents.entries {
+                if !entry.item.alive {
+                    continue;
+                }
+                let Some(edge) = entry.edge else {
+                    continue;
+                };
+                if !edge.alive || !edge.visible || visited.contains(&entry.item.id) {
+                    continue;
+                }
+                if !self
+                    .id_visible_in_scope(&entry.item.id, scope, read_version)
+                    .await?
+                {
+                    continue;
+                }
+                let edge_name = (!edge.name.is_empty()).then_some(edge.name);
+                next_parent = Some((entry.item.id, entry.item.title, edge_name));
+                break;
+            }
+            let Some((parent_id, parent_title, edge_name)) = next_parent else {
+                break;
+            };
+            if let Some(name) = edge_name
+                && let Some(last) = segments.last_mut()
+            {
+                *last = name;
+            }
+            visited.insert(parent_id.clone());
+            segments.push(parent_title);
+            current = parent_id;
+        }
+
+        segments.reverse();
+        let non_empty: Vec<String> = segments
+            .into_iter()
+            .filter(|s| !s.is_empty())
+            .collect();
+        Ok((!non_empty.is_empty()).then(|| non_empty.join("/")))
+    }
+
+    async fn resolve_work_media_members(
+        &self,
+        work_id: &str,
+        scope: &ItemQueryScope,
+        read_version: &ItemReadVersion,
+    ) -> Result<Vec<WorkMediaMember>, ConnectError> {
+        use crate::library::views::engine::batch;
+
+        let art_map = batch::fetch_assertions_batched(
+            self.library,
+            &[work_id.to_owned()],
+            WORK_ARTIFACT_RELATION,
+            ItemRelationDirection::Outgoing,
+            Some(ARTIFACT_TYPE),
+            Vec::new(),
+            read_version,
+        )
+        .await?;
+        let Some(art_rows) = art_map.get(work_id) else {
+            return Ok(Vec::new());
+        };
+        let mut artifact_ids = Vec::new();
+        let mut artifact_titles = BTreeMap::new();
+        for row in art_rows {
+            if self
+                .id_visible_in_scope(&row.item.id, scope, read_version)
+                .await?
+            {
+                artifact_ids.push(row.item.id.clone());
+                artifact_titles.insert(row.item.id.clone(), row.item.title.clone());
+            }
+        }
+        artifact_ids.sort();
+        artifact_ids.dedup();
+        if artifact_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let art_props = batch::fetch_item_properties_batched(
+            self.library,
+            &artifact_ids,
+            &[MEDIA_KIND, MEDIA_ROLE, PAGE_ORDINAL, PRESENTATION_FACTS],
+            read_version,
+        )
+        .await?;
+        let rep_map = batch::fetch_assertions_batched(
+            self.library,
+            &artifact_ids,
+            ARTIFACT_FILE_RELATION,
+            ItemRelationDirection::Outgoing,
+            Some(FILE_TYPE),
+            Vec::new(),
+            read_version,
+        )
+        .await?;
+
+        let mut members = Vec::new();
+        for art_id in artifact_ids {
+            let Some(file_rows) = rep_map.get(&art_id) else {
+                continue;
+            };
+            let a_props = art_props.get(&art_id);
+            let mut candidates: Vec<(u8, u8, String, WorkMediaMember)> = Vec::new();
+            for row in file_rows {
+                if row.item.kind != ItemContentKind::File {
+                    continue;
+                }
+                let Some(item_file) = row.item.file.clone() else {
+                    continue;
+                };
+                if !self
+                    .id_visible_in_scope(&row.item.id, scope, read_version)
+                    .await?
+                {
+                    continue;
+                }
+                let is_preferred = row
+                    .edge
+                    .properties
+                    .get(IS_PREFERRED)
+                    .and_then(Value::as_bool);
+                let variant_key = row
+                    .edge
+                    .properties
+                    .get(VARIANT_KEY)
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let media_role = row
+                    .edge
+                    .properties
+                    .get(MEDIA_ROLE)
+                    .and_then(Value::as_str)
+                    .or_else(|| a_props.and_then(|p| p.get(MEDIA_ROLE)).and_then(Value::as_str))
+                    .map(str::to_owned);
+                let media_kind = a_props
+                    .and_then(|p| p.get(MEDIA_KIND))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let page_ordinal = a_props
+                    .and_then(|p| p.get(PAGE_ORDINAL))
+                    .and_then(Value::as_i64);
+                let original_name = row
+                    .edge
+                    .properties
+                    .get(PRESENTATION_FACTS)
+                    .or_else(|| a_props.and_then(|p| p.get(PRESENTATION_FACTS)))
+                    .and_then(|v| serde_json::from_value::<PresentationFacts>(v.clone()).ok())
+                    .and_then(|p| p.original_name);
+
+                let pref_rank = match is_preferred {
+                    Some(true) => 0,
+                    None => 1,
+                    Some(false) => 2,
+                };
+                let role_rank = match media_role.as_deref() {
+                    Some("primary" | "attachment" | "ugoira") | None => 0,
+                    Some("cover") => 1,
+                    _ => 2,
+                };
+                candidates.push((
+                    pref_rank,
+                    role_rank,
+                    row.edge.id.clone(),
+                    WorkMediaMember {
+                        artifact_id: art_id.clone(),
+                        artifact_title: artifact_titles.get(&art_id).cloned().unwrap_or_default(),
+                        binding_id: row.edge.id.clone(),
+                        file_id: row.item.id.clone(),
+                        file: item_file,
+                        media_kind,
+                        media_role,
+                        page_ordinal,
+                        original_name,
+                        is_preferred,
+                        variant_key,
+                    },
+                ));
+            }
+            if let Some((_, _, _, best)) = candidates
+                .into_iter()
+                .min_by(|a, b| (a.0, a.1, &a.2).cmp(&(b.0, b.1, &b.2)))
+            {
+                members.push(best);
+            }
+        }
+        members.sort_by(|a, b| {
+            let role_group = |role: Option<&str>| match role {
+                Some("cover") => 1u8,
+                _ => 0u8,
+            };
+            (
+                role_group(a.media_role.as_deref()),
+                a.page_ordinal.is_none(),
+                a.page_ordinal.unwrap_or(i64::MAX),
+                a.artifact_id.as_str(),
+            )
+                .cmp(&(
+                    role_group(b.media_role.as_deref()),
+                    b.page_ordinal.is_none(),
+                    b.page_ordinal.unwrap_or(i64::MAX),
+                    b.artifact_id.as_str(),
+                ))
+        });
+        Ok(members)
+    }
+
+    async fn resolve_file_work_bindings(
+        &self,
+        file_id: &str,
+        scope: &ItemQueryScope,
+        read_version: &ItemReadVersion,
+    ) -> Result<Vec<WorkFileBinding>, ConnectError> {
+        use crate::library::views::engine::batch;
+
+        let rep_map = batch::fetch_assertions_batched(
+            self.library,
+            &[file_id.to_owned()],
+            ARTIFACT_FILE_RELATION,
+            ItemRelationDirection::Incoming,
+            Some(ARTIFACT_TYPE),
+            Vec::new(),
+            read_version,
+        )
+        .await?;
+        let Some(rep_rows) = rep_map.get(file_id) else {
+            return Ok(Vec::new());
+        };
+        let mut artifact_ids = Vec::new();
+        for row in rep_rows {
+            if self
+                .id_visible_in_scope(&row.item.id, scope, read_version)
+                .await?
+            {
+                artifact_ids.push(row.item.id.clone());
+            }
+        }
+        artifact_ids.sort();
+        artifact_ids.dedup();
+        if artifact_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let work_map = batch::fetch_assertions_batched(
+            self.library,
+            &artifact_ids,
+            WORK_ARTIFACT_RELATION,
+            ItemRelationDirection::Incoming,
+            Some(WORK_TYPE),
+            Vec::new(),
+            read_version,
+        )
+        .await?;
+        let mut work_ids = BTreeSet::new();
+        for rows in work_map.values() {
+            for row in rows {
+                if self
+                    .id_visible_in_scope(&row.item.id, scope, read_version)
+                    .await?
+                {
+                    work_ids.insert(row.item.id.clone());
+                }
+            }
+        }
+        let work_id_list: Vec<String> = work_ids.iter().cloned().collect();
+        let work_props = batch::fetch_item_properties_batched(
+            self.library,
+            &work_id_list,
+            &[RATING100],
+            read_version,
+        )
+        .await?;
+
+        let mut bindings = Vec::new();
+        let mut seen = BTreeSet::new();
+        for rep in rep_rows {
+            let art_id = &rep.item.id;
+            let Some(works) = work_map.get(art_id) else {
+                continue;
+            };
+            let media_role = rep
+                .edge
+                .properties
+                .get(MEDIA_ROLE)
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            for w in works {
+                if !work_ids.contains(&w.item.id) {
+                    continue;
+                }
+                if !seen.insert((w.item.id.clone(), art_id.clone(), rep.edge.id.clone())) {
+                    continue;
+                }
+                let rating100 = work_props
+                    .get(&w.item.id)
+                    .and_then(|p| p.get(RATING100))
+                    .and_then(Value::as_i64);
+                bindings.push(WorkFileBinding {
+                    work_id: w.item.id.clone(),
+                    work_title: w.item.title.clone(),
+                    artifact_id: art_id.clone(),
+                    artifact_title: rep.item.title.clone(),
+                    binding_id: rep.edge.id.clone(),
+                    media_role: media_role.clone(),
+                    rating100,
+                });
+            }
+        }
+        bindings.sort_by(|a, b| {
+            (a.work_id.as_str(), a.artifact_id.as_str(), a.binding_id.as_str()).cmp(&(
+                b.work_id.as_str(),
+                b.artifact_id.as_str(),
+                b.binding_id.as_str(),
+            ))
+        });
+        Ok(bindings)
+    }
+
+    async fn id_visible_in_scope(
+        &self,
+        item_id: &str,
+        scope: &ItemQueryScope,
+        read_version: &ItemReadVersion,
+    ) -> Result<bool, ConnectError> {
+        if *scope == ItemQueryScope::All {
+            return Ok(true);
+        }
+        let allowed = crate::library::views::engine::batch::filter_ids_in_scope(
+            self.library,
+            scope,
+            &[item_id.to_owned()],
+            read_version,
+        )
+        .await?;
+        Ok(allowed.contains(item_id))
     }
 
     /// Execute at most one bounded search warmup / incremental catch-up step

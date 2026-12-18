@@ -1595,28 +1595,27 @@ async fn custom_native_mtimes_and_partitions_fixture() {
     //    groups (creators) AND property groups (unknown providers) (#24, #25).
     let mut custom_def = presets::native_with_providers(std::slice::from_ref(&alpha));
     custom_def.identity.id = "custom:native-clone".into();
-    let saved = library.saved_views();
-    saved.initialize().await.unwrap();
+    let store = library.view_store();
+    store.initialize().await.unwrap();
     let matching = presets::registry()
         .unwrap()
         .compile(&custom_def.query)
         .unwrap();
-    let saved_id = saved
+    let view_id = store
         .create(
             "custom-native".into(),
             None,
-            custom_def.clone(),
-            matching,
+            ViewSpec::for_mount("custom-native", custom_def.clone(), matching, Vec::new(), true),
             false,
         )
         .await
         .unwrap()
-        .created_items[saved::CREATED_VIEW]
+        .created_items[CREATED_VIEW]
         .clone();
-    let custom_plan = saved.open(saved_id.clone()).await.unwrap();
-    let custom_roots = saved
-        .page(
-            saved_id.clone(),
+    let custom_plan = store.open_mount(view_id.clone()).await.unwrap();
+    let custom_roots = store
+        .page_mount(
+            view_id.clone(),
             ViewPageRequest {
                 view: custom_plan.definition.identity.clone(),
                 directory: custom_plan.root.clone(),
@@ -1655,9 +1654,9 @@ async fn custom_native_mtimes_and_partitions_fixture() {
 
     // Verify creator directory under alpha got exact latest semantic mtime (2026-06-15) via Tier 1A relation batching!
     let alpha_dir = directory(alpha_entry);
-    let creators = saved
-        .page(
-            saved_id,
+    let creators = store
+        .page_mount(
+            view_id,
             ViewPageRequest {
                 view: custom_plan.definition.identity.clone(),
                 directory: alpha_dir,

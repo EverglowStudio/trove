@@ -11,6 +11,17 @@ message Page {
   bytes page_json = 1;
 }
 
+message ReadinessRequest {
+  string workspace_id = 1;
+}
+
+message ReadinessResponse {
+  // Serialized `SearchReadiness` distinguishing graph watermark, work_body sync
+  // readiness, and local `trove_search` index watermark.
+  bytes readiness_json = 1;
+}
+
 service CatalogSearch {
   rpc Search(Request) returns (Page);
+  rpc Readiness(ReadinessRequest) returns (ReadinessResponse);
 }

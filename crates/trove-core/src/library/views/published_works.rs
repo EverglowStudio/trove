@@ -1,5 +1,5 @@
-//! An opt-in saved Work list. Built-in native/date_type rules are unchanged.
-use super::super::*;
+//! An opt-in Work list mount definition ordered by Published time descending.
+use super::*;
 use crate::library::{ItemQueryOrder, ItemSortDirection, catalog::facts::TimeField};
 use names::{NameTemplate, NameToken};
 

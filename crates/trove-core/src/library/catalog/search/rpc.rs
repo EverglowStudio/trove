@@ -1,4 +1,4 @@
-use super::{SearchPage, SearchRequest};
+use super::{SearchPage, SearchReadiness, SearchRequest};
 use connectrpc::{Limits, RequestContext, Response, ServiceRequest, ServiceResult};
 use std::sync::Arc;
 use weft_core::{ConnectError, client::Client, items::ItemSpaceKey, service::Owner};
@@ -10,9 +10,11 @@ mod proto {
 
 use proto::trove::library::search::v1 as wire;
 
-const PATH: &str = "/trove.library.search.v1.CatalogSearch/Search";
+pub const SEARCH_PATH: &str = "/trove.library.search.v1.CatalogSearch/Search";
+pub const READINESS_PATH: &str = "/trove.library.search.v1.CatalogSearch/Readiness";
 const MAX_QUERY_JSON: usize = 128 * 1024;
 const MAX_REPLY_JSON: usize = 2 * 1024 * 1024;
+const MAX_READINESS_JSON: usize = 64 * 1024;
 
 /// Mount on trusted local IPC, or on the authenticated listener for exactly
 /// one configured Library workspace. The host continues to authenticate IPC
@@ -39,13 +41,40 @@ impl SearchService {
 
     pub fn register(self, router: connectrpc::Router) -> connectrpc::Router {
         use wire::CatalogSearchExt;
-        Arc::new(self).register(router).with_route_limits(
-            PATH,
-            Limits::default()
-                .with_max_request_body_size(MAX_QUERY_JSON * 2)
-                .with_max_message_size(MAX_REPLY_JSON * 2)
-                .with_element_memory_limit(MAX_REPLY_JSON * 2),
-        )
+        Arc::new(self)
+            .register(router)
+            .with_route_limits(
+                SEARCH_PATH,
+                Limits::default()
+                    .with_max_request_body_size(MAX_QUERY_JSON * 2)
+                    .with_max_message_size(MAX_REPLY_JSON * 2)
+                    .with_element_memory_limit(MAX_REPLY_JSON * 2),
+            )
+            .with_route_limits(
+                READINESS_PATH,
+                Limits::default()
+                    .with_max_request_body_size(4096)
+                    .with_max_message_size(MAX_READINESS_JSON * 2)
+                    .with_element_memory_limit(MAX_READINESS_JSON * 2),
+            )
+    }
+
+    fn authorize(&self, ctx: &RequestContext, workspace_id: &str) -> Result<(), ConnectError> {
+        if ctx.header("x-weft-remote").is_some() || ctx.header("x-weft-pair").is_some() {
+            return Err(ConnectError::permission_denied(
+                "catalog search requires the target Library endpoint",
+            ));
+        }
+        if self
+            .workspace
+            .as_deref()
+            .is_some_and(|space| space != workspace_id)
+        {
+            return Err(ConnectError::permission_denied(
+                "catalog search workspace is not authorized",
+            ));
+        }
+        Ok(())
     }
 }
 
@@ -56,21 +85,8 @@ impl wire::CatalogSearch for SearchService {
         ctx: RequestContext,
         request: ServiceRequest<'_, wire::Request>,
     ) -> ServiceResult<wire::Page> {
-        if ctx.header("x-weft-remote").is_some() || ctx.header("x-weft-pair").is_some() {
-            return Err(ConnectError::permission_denied(
-                "catalog search requires the target Library endpoint",
-            ));
-        }
         let request = request.to_owned_message();
-        if self
-            .workspace
-            .as_deref()
-            .is_some_and(|space| space != request.workspace_id)
-        {
-            return Err(ConnectError::permission_denied(
-                "catalog search workspace is not authorized",
-            ));
-        }
+        self.authorize(&ctx, &request.workspace_id)?;
         if request.query_json.len() > MAX_QUERY_JSON {
             return Err(ConnectError::resource_exhausted(
                 "catalog search request is too large",
@@ -92,6 +108,31 @@ impl wire::CatalogSearch for SearchService {
         }
         Ok(Response::new(wire::Page {
             page_json,
+            ..Default::default()
+        }))
+    }
+
+    async fn readiness(
+        &self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, wire::ReadinessRequest>,
+    ) -> ServiceResult<wire::ReadinessResponse> {
+        let request = request.to_owned_message();
+        self.authorize(&ctx, &request.workspace_id)?;
+        let space = ItemSpaceKey {
+            app_id: "trove".into(),
+            workspace_id: request.workspace_id,
+        };
+        let result = super::search_readiness(&self.owner, space).await?;
+        let readiness_json = serde_json::to_vec(&result)
+            .map_err(|_| ConnectError::internal("catalog search readiness encoding failed"))?;
+        if readiness_json.len() > MAX_READINESS_JSON {
+            return Err(ConnectError::resource_exhausted(
+                "catalog search readiness response is too large",
+            ));
+        }
+        Ok(Response::new(wire::ReadinessResponse {
+            readiness_json,
             ..Default::default()
         }))
     }
@@ -129,6 +170,33 @@ pub(super) async fn search(
             .into_owned();
             serde_json::from_slice(&response.page_json)
                 .map_err(|_| ConnectError::internal("invalid catalog search response"))
+        })
+        .await
+}
+
+pub(crate) async fn readiness(
+    client: &Client,
+    space: ItemSpaceKey,
+) -> Result<SearchReadiness, ConnectError> {
+    let (transport, config) = client.connection().ok_or_else(|| {
+        ConnectError::failed_precondition("direct catalog search readiness requires Library::local")
+    })?;
+    client
+        .run(async move {
+            let response = wire::CatalogSearchClient::new(
+                transport,
+                config
+                    .with_default_max_message_size(MAX_READINESS_JSON * 2)
+                    .with_default_element_memory_limit(MAX_READINESS_JSON * 2),
+            )
+            .readiness(wire::ReadinessRequest {
+                workspace_id: space.workspace_id,
+                ..Default::default()
+            })
+            .await?
+            .into_owned();
+            serde_json::from_slice(&response.readiness_json)
+                .map_err(|_| ConnectError::internal("invalid catalog search readiness response"))
         })
         .await
 }

@@ -15,13 +15,13 @@ use trove_core::library::{
         },
     },
     views::{
-        DateGroupKey, DatePolicy, DateSourceReduce, DateSourceSelector, DateTimeZone,
-        DateUnitSelector, DirectoryKey, EntryIdentity, GroupValue, MaterializeBudget, MemberOpen,
-        MinimumDate, NativeRefreshPlan, NativeViewLayout, Node, ObjectsChangeCandidates,
-        ObjectsRefreshPlan, Operation, ProviderViewSpec, QueryRef, QueryRegistry, QuerySpec,
-        ResultUnit, SavedPresetKind, ViewDefinition, ViewEntry, ViewPageRequest, ViewPlan, ViewRef,
-        ViewTarget, Views, date_layout, localize_native_refresh, localize_objects_refresh,
-        localize_objects_refresh_candidates,
+        CREATED_VIEW, DateGroupKey, DatePolicy, DateSourceReduce, DateSourceSelector,
+        DateTimeZone, DateUnitSelector, DirectoryKey, EntryIdentity, GroupValue, MaterializeBudget,
+        MemberOpen, MinimumDate, MountPresetKind, NativeRefreshPlan, NativeViewLayout, Node,
+        ObjectsChangeCandidates, ObjectsRefreshPlan, Operation, ProviderViewSpec, QueryRef,
+        QueryRegistry, QuerySpec, ResultUnit, ViewDefinition, ViewEntry, ViewPageRequest, ViewPlan,
+        ViewRef, ViewSpec, ViewTarget, Views, date_layout, localize_native_refresh,
+        localize_objects_refresh, localize_objects_refresh_candidates,
         names::{NameTemplate, NameToken},
         presets::{self, DATE_TYPE_VIEW, NATIVE_VIEW},
         read_native_work_ownership, renderer_version_tag,
@@ -151,7 +151,7 @@ fn objects_view_fixture() -> (ViewDefinition, QueryRegistry) {
 async fn init_library(owner: &Arc<Owner>, workspace: &str) -> Library {
     let library = Library::new(Client::direct(Arc::clone(owner)), workspace);
     library.catalog().initialize().await.unwrap();
-    library.saved_views().initialize().await.unwrap();
+    library.view_store().initialize().await.unwrap();
     library
 }
 
@@ -280,7 +280,7 @@ async fn objects_localization_handles_single_dual_and_last_edge_removal_with_exa
         .item_apply(open_schema.command(library.space()).unwrap())
         .await
         .unwrap();
-    library.saved_views().initialize().await.unwrap();
+    library.view_store().initialize().await.unwrap();
 
     // Seed 10 unrelated baseline files (5 typed `trove:file`, 5 untyped linked files)
     // so local recomputation counts (1 or 2) are provably distinct from a full scan (10+).
@@ -1458,42 +1458,57 @@ async fn zero_crdt_write_hot_switch_digest_matches_across_peers_and_reopen() {
     let date_def = presets::date_type_with_providers(std::slice::from_ref(&alpha_v1));
     let (objects_def, objects_reg) = objects_view_fixture();
 
-    let saved = library.saved_views();
-    let native_id = saved
+    let store = library.view_store();
+    let native_id = store
         .create(
             "save-native".into(),
             None,
-            native_def.clone(),
-            registry.compile(&native_def.query).unwrap(),
+            ViewSpec::for_mount(
+                "native",
+                native_def.clone(),
+                registry.compile(&native_def.query).unwrap(),
+                Vec::new(),
+                true,
+            ),
             true,
         )
         .await
         .unwrap()
-        .created_items[trove_core::library::views::saved::CREATED_VIEW]
+        .created_items[CREATED_VIEW]
         .clone();
-    let date_id = saved
+    let date_id = store
         .create(
             "save-date".into(),
             None,
-            date_def.clone(),
-            registry.compile(&date_def.query).unwrap(),
+            ViewSpec::for_mount(
+                "date-type",
+                date_def.clone(),
+                registry.compile(&date_def.query).unwrap(),
+                Vec::new(),
+                true,
+            ),
             true,
         )
         .await
         .unwrap()
-        .created_items[trove_core::library::views::saved::CREATED_VIEW]
+        .created_items[CREATED_VIEW]
         .clone();
-    let objects_id = saved
+    let objects_id = store
         .create(
             "save-objects".into(),
             None,
-            objects_def.clone(),
-            objects_reg.compile(&objects_def.query).unwrap(),
+            ViewSpec::for_mount(
+                "_objects",
+                objects_def.clone(),
+                objects_reg.compile(&objects_def.query).unwrap(),
+                Vec::new(),
+                true,
+            ),
             true,
         )
         .await
         .unwrap()
-        .created_items[trove_core::library::views::saved::CREATED_VIEW]
+        .created_items[CREATED_VIEW]
         .clone();
 
     // Save a preset with persisted user overrides (`minimum_date` + `group_tz`).
@@ -1513,37 +1528,42 @@ async fn zero_crdt_write_hot_switch_digest_matches_across_peers_and_reopen() {
         },
         reduce: DateSourceReduce::Earliest,
     });
-    let custom_date_id = saved
+    let custom_date_id = store
         .create(
             "save-custom-date".into(),
             None,
-            custom_date_def.clone(),
-            registry.compile(&custom_date_def.query).unwrap(),
+            ViewSpec::for_mount(
+                "custom-date",
+                custom_date_def.clone(),
+                registry.compile(&custom_date_def.query).unwrap(),
+                Vec::new(),
+                true,
+            ),
             true,
         )
         .await
         .unwrap()
-        .created_items[trove_core::library::views::saved::CREATED_VIEW]
+        .created_items[CREATED_VIEW]
         .clone();
 
     assert_eq!(
-        saved.get(native_id.clone()).await.unwrap().preset_kind(),
-        Some(SavedPresetKind::Native)
+        store.get(native_id.clone()).await.unwrap().preset_kind(),
+        Some(MountPresetKind::Native)
     );
     assert_eq!(
-        saved.get(date_id.clone()).await.unwrap().preset_kind(),
-        Some(SavedPresetKind::DateType)
+        store.get(date_id.clone()).await.unwrap().preset_kind(),
+        Some(MountPresetKind::DateType)
     );
     assert_eq!(
-        saved
+        store
             .get(custom_date_id.clone())
             .await
             .unwrap()
             .preset_kind(),
-        Some(SavedPresetKind::DateType)
+        Some(MountPresetKind::DateType)
     );
     assert_eq!(
-        saved.get(objects_id.clone()).await.unwrap().preset_kind(),
+        store.get(objects_id.clone()).await.unwrap().preset_kind(),
         None
     );
 
@@ -1551,12 +1571,12 @@ async fn zero_crdt_write_hot_switch_digest_matches_across_peers_and_reopen() {
 
     // Peer A (`[alpha_v1, beta_v1]`) vs Peer B (`[beta_v1, alpha_v1]`) produce identical digests
     // with ZERO CRDT writes!
-    let native_peer_a = saved
-        .open_with_runtime_providers(native_id.clone(), &[alpha_v1.clone(), beta_v1.clone()])
+    let native_peer_a = store
+        .open_mount_with_runtime_providers(native_id.clone(), &[alpha_v1.clone(), beta_v1.clone()])
         .await
         .unwrap();
-    let native_peer_b = saved
-        .open_with_runtime_providers(native_id.clone(), &[beta_v1.clone(), alpha_v1.clone()])
+    let native_peer_b = store
+        .open_mount_with_runtime_providers(native_id.clone(), &[beta_v1.clone(), alpha_v1.clone()])
         .await
         .unwrap();
     assert_eq!(native_peer_a.generation.plan, native_peer_b.generation.plan);
@@ -1573,16 +1593,19 @@ async fn zero_crdt_write_hot_switch_digest_matches_across_peers_and_reopen() {
         renderer_version_tag()
     );
 
-    let date_v1_plan = saved
-        .open_with_runtime_providers(date_id.clone(), &[alpha_v1.clone(), beta_v1.clone()])
+    let date_v1_plan = store
+        .open_mount_with_runtime_providers(date_id.clone(), &[alpha_v1.clone(), beta_v1.clone()])
         .await
         .unwrap();
-    let objects_v1_plan = saved
-        .open_with_runtime_providers(objects_id.clone(), &[alpha_v1.clone(), beta_v1.clone()])
+    let objects_v1_plan = store
+        .open_mount_with_runtime_providers(objects_id.clone(), &[alpha_v1.clone(), beta_v1.clone()])
         .await
         .unwrap();
-    let custom_v1_plan = saved
-        .open_with_runtime_providers(custom_date_id.clone(), &[alpha_v1.clone(), beta_v1.clone()])
+    let custom_v1_plan = store
+        .open_mount_with_runtime_providers(
+            custom_date_id.clone(),
+            &[alpha_v1.clone(), beta_v1.clone()],
+        )
         .await
         .unwrap();
     assert_eq!(custom_v1_plan.definition.dates.group_tz, utc);
@@ -1605,20 +1628,23 @@ async fn zero_crdt_write_hot_switch_digest_matches_across_peers_and_reopen() {
         layout: NativeViewLayout::CreatorFlat,
         ..alpha_v1
     };
-    let native_v2_plan = saved
-        .open_with_runtime_providers(native_id.clone(), &[beta_v1.clone(), alpha_v2.clone()])
+    let native_v2_plan = store
+        .open_mount_with_runtime_providers(native_id.clone(), &[beta_v1.clone(), alpha_v2.clone()])
         .await
         .unwrap();
-    let date_v2_plan = saved
-        .open_with_runtime_providers(date_id.clone(), &[beta_v1.clone(), alpha_v2.clone()])
+    let date_v2_plan = store
+        .open_mount_with_runtime_providers(date_id.clone(), &[beta_v1.clone(), alpha_v2.clone()])
         .await
         .unwrap();
-    let objects_v2_plan = saved
-        .open_with_runtime_providers(objects_id.clone(), &[beta_v1.clone(), alpha_v2.clone()])
+    let objects_v2_plan = store
+        .open_mount_with_runtime_providers(objects_id.clone(), &[beta_v1.clone(), alpha_v2.clone()])
         .await
         .unwrap();
-    let custom_v2_plan = saved
-        .open_with_runtime_providers(custom_date_id.clone(), &[beta_v1.clone(), alpha_v2.clone()])
+    let custom_v2_plan = store
+        .open_mount_with_runtime_providers(
+            custom_date_id.clone(),
+            &[beta_v1.clone(), alpha_v2.clone()],
+        )
         .await
         .unwrap();
 
@@ -1674,8 +1700,8 @@ async fn zero_crdt_write_hot_switch_digest_matches_across_peers_and_reopen() {
     let reopened_owner = Owner::open(&db).await.unwrap();
     let reopened_library = Library::new(Client::direct(Arc::clone(&reopened_owner)), "hotswitch");
     let reopened_native = reopened_library
-        .saved_views()
-        .open_with_runtime_providers(native_id, &[alpha_v2, beta_v1])
+        .view_store()
+        .open_mount_with_runtime_providers(native_id, &[alpha_v2, beta_v1])
         .await
         .unwrap();
     assert_eq!(
@@ -2135,7 +2161,7 @@ async fn objects_multi_page_first_links_merge_prevents_false_unchanged_and_fails
         .item_apply(open_schema.command(library.space()).unwrap())
         .await
         .unwrap();
-    library.saved_views().initialize().await.unwrap();
+    library.view_store().initialize().await.unwrap();
 
     // Seed:
     // - `f_new`: untyped File with 0 incoming edges (NOT visible at v0).

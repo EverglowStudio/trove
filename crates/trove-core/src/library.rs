@@ -65,6 +65,19 @@ impl Library {
         catalog::Catalog::new(self)
     }
 
+    /// Query catalog search readiness explicitly over the remote / UDS Connect RPC
+    /// (`trove.library.search.v1.CatalogSearch/Readiness`).
+    pub async fn search_readiness_remote(
+        &self,
+    ) -> Result<catalog::search::SearchReadiness, ConnectError> {
+        #[cfg(not(target_arch = "wasm32"))]
+        return catalog::search::rpc::readiness(&self.client, self.space()).await;
+        #[cfg(target_arch = "wasm32")]
+        Err(ConnectError::unimplemented(
+            "remote catalog search readiness is unavailable on wasm32",
+        ))
+    }
+
     /// Match the canonical Boolean predicate and ordered keys in SQL before paging.
     /// Children/Parents expose individual assertions; ScopeEdge filters that same edge.
     pub async fn query(

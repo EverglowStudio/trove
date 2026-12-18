@@ -31,7 +31,7 @@ use trove_core::library::{
     },
     views::{
         EntryIdentity, GroupValue, QueryRegistry, RENDERER_VERSION, SimilarMediaRefreshPlan,
-        ViewFootprint, ViewLookupRequest, ViewPageRequest, ViewTarget, Views,
+        ViewFootprint, ViewLookupRequest, ViewPageRequest, ViewSpec, ViewTarget, Views,
         date_layout::{self, SimilarMediaNameInputs},
         localize_similar_media_refresh, parse_cluster_key_num,
         presets::{self, SIMILAR_MEDIA_QUERY, SIMILAR_MEDIA_VIEW, SIMILAR_MEDIA_VIEW_VERSION},
@@ -931,27 +931,28 @@ async fn similar_media_view_renders_four_tiers_orders_by_sort_ordinal_and_requir
     )
     .await;
 
-    // Save & open via SavedViews to verify full saved-view round-trip.
-    let saved = library.saved_views();
-    saved.initialize().await.unwrap();
+    // Save & open via ViewStore to verify full `trove:view` round-trip.
+    let store = library.view_store();
+    store.initialize().await.unwrap();
     let (def, matching) = presets::similar_media_program().unwrap();
     assert_eq!(def.identity.id, SIMILAR_MEDIA_VIEW);
     assert_eq!(def.identity.version, SIMILAR_MEDIA_VIEW_VERSION);
     assert_eq!(def.query.id, SIMILAR_MEDIA_QUERY);
-    let view_item = saved
-        .create("similar-media".into(), None, def, matching, true)
+    let spec = ViewSpec::for_mount("similar-media", def, matching, Vec::new(), true);
+    let view_item = store
+        .create("similar-media".into(), None, spec, true)
         .await
         .unwrap()
         .created_items["view"]
         .clone();
 
-    let plan = saved.open(view_item.clone()).await.unwrap();
+    let plan = store.open_mount(view_item.clone()).await.unwrap();
     assert!(plan.has_partitioned_similar_media(&plan.root));
     assert!(plan.is_partitioned(&plan.root));
 
     // Root lists all 4 fixed tiers in exact order.
-    let root_page = saved
-        .page(
+    let root_page = store
+        .page_mount(
             view_item.clone(),
             ViewPageRequest {
                 view: plan.definition.identity.clone(),
@@ -980,8 +981,8 @@ async fn similar_media_view_renders_four_tiers_orders_by_sort_ordinal_and_requir
 
     // Tier `01-exact` lists non-empty savings band `05-under-50MB` (singleton `G99999` is excluded, empty bands omitted).
     let exact_tier_dir = tier_key(SIM_TIER_EXACT);
-    let exact_bands_page = saved
-        .page(
+    let exact_bands_page = store
+        .page_mount(
             view_item.clone(),
             ViewPageRequest {
                 view: plan.definition.identity.clone(),
@@ -1007,8 +1008,8 @@ async fn similar_media_view_renders_four_tiers_orders_by_sort_ordinal_and_requir
     };
 
     // Lookup inside `01-exact` matches `05-under-50MB` and rejects empty/unknown bands.
-    let looked_band = saved
-        .lookup(
+    let looked_band = store
+        .lookup_mount(
             view_item.clone(),
             ViewLookupRequest {
                 view: plan.definition.identity.clone(),
@@ -1030,8 +1031,8 @@ async fn similar_media_view_renders_four_tiers_orders_by_sort_ordinal_and_requir
         SIM_SAVINGS_50MB_200MB,
         "G00001-G00100",
     ] {
-        let missing = saved
-            .lookup(
+        let missing = store
+            .lookup_mount(
                 view_item.clone(),
                 ViewLookupRequest {
                     view: plan.definition.identity.clone(),
@@ -1046,8 +1047,8 @@ async fn similar_media_view_renders_four_tiers_orders_by_sort_ordinal_and_requir
     }
 
     // Band `01-exact/05-under-50MB`: ordered by `sort_ordinal` (`G00001 #01`, `G00001 #02`, `G00002 #01`, `G00002 #02`).
-    let exact_page = saved
-        .page(
+    let exact_page = store
+        .page_mount(
             view_item.clone(),
             ViewPageRequest {
                 view: plan.definition.identity.clone(),
@@ -1091,8 +1092,8 @@ async fn similar_media_view_renders_four_tiers_orders_by_sort_ordinal_and_requir
     );
 
     // Lookup inside `01-exact/05-under-50MB` matches paged entry exactly.
-    let looked = saved
-        .lookup(
+    let looked = store
+        .lookup_mount(
             view_item.clone(),
             ViewLookupRequest {
                 view: plan.definition.identity.clone(),
@@ -1106,8 +1107,8 @@ async fn similar_media_view_renders_four_tiers_orders_by_sort_ordinal_and_requir
     assert_eq!(looked.entry.as_ref(), Some(&exact_page.entries[1]));
 
     // Tier `02-high-similar`: empty (0 bands).
-    let high_page = saved
-        .page(
+    let high_page = store
+        .page_mount(
             view_item.clone(),
             ViewPageRequest {
                 view: plan.definition.identity.clone(),
@@ -1122,8 +1123,8 @@ async fn similar_media_view_renders_four_tiers_orders_by_sort_ordinal_and_requir
     assert!(high_page.entries.is_empty());
 
     // Tier `03-clip-overlap`: `05-under-50MB` holds CLIP note, `eff_res == 0` omission, and bare unrepresented file skipped.
-    let clip_bands = saved
-        .page(
+    let clip_bands = store
+        .page_mount(
             view_item.clone(),
             ViewPageRequest {
                 view: plan.definition.identity.clone(),
@@ -1140,8 +1141,8 @@ async fn similar_media_view_renders_four_tiers_orders_by_sort_ordinal_and_requir
     let ViewTarget::Directory { key: clip_band_dir } = clip_bands.entries[0].target.clone() else {
         panic!("expected clip savings band directory");
     };
-    let clip_page = saved
-        .page(
+    let clip_page = store
+        .page_mount(
             view_item.clone(),
             ViewPageRequest {
                 view: plan.definition.identity.clone(),
@@ -1173,8 +1174,8 @@ async fn similar_media_view_renders_four_tiers_orders_by_sort_ordinal_and_requir
     );
 
     // Tier `04-edit-match`: `05-under-50MB` rank tie disambiguated cleanly with ` (2)` before `.mp4`.
-    let edit_bands = saved
-        .page(
+    let edit_bands = store
+        .page_mount(
             view_item.clone(),
             ViewPageRequest {
                 view: plan.definition.identity.clone(),
@@ -1191,8 +1192,8 @@ async fn similar_media_view_renders_four_tiers_orders_by_sort_ordinal_and_requir
     let ViewTarget::Directory { key: edit_band_dir } = edit_bands.entries[0].target.clone() else {
         panic!("expected edit savings band directory");
     };
-    let edit_page = saved
-        .page(
+    let edit_page = store
+        .page_mount(
             view_item.clone(),
             ViewPageRequest {
                 view: plan.definition.identity.clone(),

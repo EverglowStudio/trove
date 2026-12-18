@@ -1091,7 +1091,7 @@ fn rated_work_folder_node(id: &str) -> Node {
 
 fn rated_hybrid_node() -> Node {
     // Keep the root node ID as `"rated:files"` so replacing an existing
-    // `trove:rated` SavedView in place preserves the encoded root
+    // `trove:rated` view in place preserves the encoded root
     // `DirectoryKey` for live generation swap.
     node(
         "rated:files",
@@ -1666,4 +1666,343 @@ fn template(tokens: Vec<NameToken>) -> NameTemplate {
         tokens,
         separator: " ".into(),
     }
+}
+
+/// Optional persisted directory-mount `trove:view` Item UUIDs referenced by the
+/// built-in directory app views (`native`, `imported-file`, `stash`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppBuiltinMountRefs {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_view_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub imported_file_view_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stash_view_id: Option<String>,
+}
+
+/// One built-in app view preset with its stable slug, default sidebar pinning state,
+/// and validated `ViewSpec`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AppBuiltinViewPreset {
+    pub id: String,
+    pub pin_state: SidebarPinState,
+    pub spec: ViewSpec,
+}
+
+/// Built-in app view presets for the unified workspace:
+/// - Icon-only pinned: `subscriptions`, `recent_imports` (replaces `date-type` in app,
+///   merges by Work, hides `_objects`), `rated`.
+/// - Normal pinned: `native`, `imported_file` (subroot `["imported-files"]`, Column layout),
+///   `stash` (subroot `["Stash %2F", "data"]`), `similar` (4-level hierarchy with persisted
+///   random seed on `["similarity", "savingsBand"]`).
+pub fn app_builtin_views_with_refs(
+    refs: &AppBuiltinMountRefs,
+    similar_seed: String,
+) -> Vec<AppBuiltinViewPreset> {
+    let dir_presentation = |layout: ViewLayout| ViewPresentation {
+        layout,
+        fields: vec![
+            ViewFieldDisplay::new("dir.name", FieldFormat::Text),
+            ViewFieldDisplay::new("dir.kind", FieldFormat::Badge),
+            ViewFieldDisplay::new("dir.mtime", FieldFormat::Date),
+            ViewFieldDisplay::new("dir.fileSize", FieldFormat::Number),
+        ],
+        inspector: vec![
+            "dir.path".into(),
+            "dir.mime".into(),
+            "dir.workTitle".into(),
+            "dir.rating100".into(),
+        ],
+    };
+    let dir_actions = || {
+        vec![
+            ViewActionSpec::new("item.open", ActionScope::Row),
+            ViewActionSpec::new("item.preview", ActionScope::Row),
+            ViewActionSpec::new("work.rate", ActionScope::Row).with_input("stars"),
+        ]
+    };
+
+    vec![
+        AppBuiltinViewPreset {
+            id: "subscriptions".into(),
+            pin_state: SidebarPinState::IconOnly,
+            spec: ViewSpec {
+                version: VIEW_SPEC_VERSION,
+                name: "Subscriptions".into(),
+                source: ViewSource::Subscriptions,
+                query: AppViewQuery {
+                    predicate: None,
+                    groups: vec!["subscription.provider".into()],
+                    orders: vec![
+                        ScopedOrder::field(
+                            std::iter::empty::<&str>(),
+                            "subscription.provider",
+                            OrderDirection::Asc,
+                        ),
+                        ScopedOrder::field(
+                            ["subscription.provider"],
+                            "subscription.name",
+                            OrderDirection::Asc,
+                        ),
+                    ],
+                    group_tz: None,
+                },
+                presentation: ViewPresentation {
+                    layout: ViewLayout::List,
+                    fields: vec![
+                        ViewFieldDisplay::new("subscription.name", FieldFormat::Text),
+                        ViewFieldDisplay::new("subscription.enabled", FieldFormat::Toggle),
+                        ViewFieldDisplay::new("subscription.interval", FieldFormat::Duration),
+                        ViewFieldDisplay::new("schedule.nextRun", FieldFormat::Date),
+                        ViewFieldDisplay::new("run.progress", FieldFormat::Progress),
+                        ViewFieldDisplay::new("route.effective", FieldFormat::Badge),
+                        ViewFieldDisplay::new("history.lastImported", FieldFormat::Number),
+                    ],
+                    inspector: vec![
+                        "subscription.provider".into(),
+                        "schedule.blockedReason".into(),
+                        "route.configured".into(),
+                        "history.lastRunAt".into(),
+                        "history.lastStatus".into(),
+                    ],
+                },
+                actions: vec![
+                    ViewActionSpec::new("subscription.add", ActionScope::Group),
+                    ViewActionSpec::new("subscription.syncPaid", ActionScope::Group),
+                    ViewActionSpec::new("subscription.runNow", ActionScope::Row),
+                ],
+                mount: None,
+            },
+        },
+        AppBuiltinViewPreset {
+            id: "recent_imports".into(),
+            pin_state: SidebarPinState::IconOnly,
+            spec: ViewSpec {
+                version: VIEW_SPEC_VERSION,
+                name: "Recent Imports".into(),
+                source: ViewSource::Works,
+                query: AppViewQuery {
+                    predicate: None,
+                    groups: vec!["work.importDay".into()],
+                    orders: vec![
+                        ScopedOrder::field(
+                            std::iter::empty::<&str>(),
+                            "work.importDay",
+                            OrderDirection::Desc,
+                        ),
+                        ScopedOrder::field(
+                            ["work.importDay"],
+                            "work.latestImport",
+                            OrderDirection::Desc,
+                        ),
+                        ScopedOrder::field(["work.importDay"], "work.id", OrderDirection::Asc),
+                    ],
+                    group_tz: Some(date_layout::GROUP_TZ.into()),
+                },
+                presentation: ViewPresentation {
+                    layout: ViewLayout::List,
+                    fields: vec![
+                        ViewFieldDisplay::new("work.title", FieldFormat::Text),
+                        ViewFieldDisplay::new("work.mediaCount", FieldFormat::Number),
+                        ViewFieldDisplay::new("work.rating100", FieldFormat::Rating),
+                        ViewFieldDisplay::new("work.latestImport", FieldFormat::Date),
+                    ],
+                    inspector: vec![
+                        "work.source".into(),
+                        "work.latestImport".into(),
+                        "work.members".into(),
+                    ],
+                },
+                actions: vec![
+                    ViewActionSpec::new("work.rate", ActionScope::Row).with_input("stars"),
+                    ViewActionSpec::new("work.clearRating", ActionScope::Row),
+                ],
+                mount: None,
+            },
+        },
+        AppBuiltinViewPreset {
+            id: "rated".into(),
+            pin_state: SidebarPinState::IconOnly,
+            spec: ViewSpec {
+                version: VIEW_SPEC_VERSION,
+                name: "Rated".into(),
+                source: ViewSource::Works,
+                query: AppViewQuery {
+                    predicate: Some(AppPredicate::present("work.rating100")),
+                    groups: Vec::new(),
+                    orders: vec![ScopedOrder::field(
+                        std::iter::empty::<&str>(),
+                        "work.title",
+                        OrderDirection::Asc,
+                    )],
+                    group_tz: Some(date_layout::GROUP_TZ.into()),
+                },
+                presentation: ViewPresentation {
+                    layout: ViewLayout::List,
+                    fields: vec![
+                        ViewFieldDisplay::new("work.title", FieldFormat::Text),
+                        ViewFieldDisplay::new("work.rating100", FieldFormat::Rating),
+                        ViewFieldDisplay::new("work.mediaCount", FieldFormat::Number),
+                        ViewFieldDisplay::new("work.latestImport", FieldFormat::Date),
+                    ],
+                    inspector: vec![
+                        "work.source".into(),
+                        "work.latestImport".into(),
+                        "work.members".into(),
+                    ],
+                },
+                actions: vec![
+                    ViewActionSpec::new("work.rate", ActionScope::Row).with_input("stars"),
+                    ViewActionSpec::new("work.clearRating", ActionScope::Row),
+                ],
+                mount: None,
+            },
+        },
+        AppBuiltinViewPreset {
+            id: "native".into(),
+            pin_state: SidebarPinState::Normal,
+            spec: ViewSpec {
+                version: VIEW_SPEC_VERSION,
+                name: "native".into(),
+                source: ViewSource::Directory {
+                    view_id: refs.native_view_id.clone(),
+                    subroot: Vec::new(),
+                },
+                query: AppViewQuery::default(),
+                presentation: dir_presentation(ViewLayout::Column),
+                actions: dir_actions(),
+                mount: None,
+            },
+        },
+        AppBuiltinViewPreset {
+            id: "imported_file".into(),
+            pin_state: SidebarPinState::Normal,
+            spec: ViewSpec {
+                version: VIEW_SPEC_VERSION,
+                name: "imported-file".into(),
+                source: ViewSource::Directory {
+                    view_id: refs.imported_file_view_id.clone(),
+                    subroot: vec!["imported-files".into()],
+                },
+                query: AppViewQuery::default(),
+                presentation: dir_presentation(ViewLayout::Column),
+                actions: dir_actions(),
+                mount: None,
+            },
+        },
+        AppBuiltinViewPreset {
+            id: "stash".into(),
+            pin_state: SidebarPinState::Normal,
+            spec: ViewSpec {
+                version: VIEW_SPEC_VERSION,
+                name: "stash".into(),
+                source: ViewSource::Directory {
+                    view_id: refs.stash_view_id.clone(),
+                    subroot: vec!["Stash %2F".into(), "data".into()],
+                },
+                query: AppViewQuery::default(),
+                presentation: dir_presentation(ViewLayout::Column),
+                actions: dir_actions(),
+                mount: None,
+            },
+        },
+        AppBuiltinViewPreset {
+            id: "similar".into(),
+            pin_state: SidebarPinState::Normal,
+            spec: ViewSpec {
+                version: VIEW_SPEC_VERSION,
+                name: "similar".into(),
+                source: ViewSource::Similar,
+                query: AppViewQuery {
+                    predicate: None,
+                    groups: vec![
+                        "similarity".into(),
+                        "savingsBand".into(),
+                        "cluster".into(),
+                    ],
+                    orders: vec![
+                        ScopedOrder::field(
+                            std::iter::empty::<&str>(),
+                            "tierOrder",
+                            OrderDirection::Asc,
+                        ),
+                        ScopedOrder::field(
+                            ["similarity"],
+                            "savingsBandOrder",
+                            OrderDirection::Asc,
+                        ),
+                        ScopedOrder::random(["similarity", "savingsBand"], similar_seed),
+                        ScopedOrder::field(
+                            ["similarity", "savingsBand", "cluster"],
+                            "clarityRank",
+                            OrderDirection::Asc,
+                        ),
+                    ],
+                    group_tz: Some(date_layout::GROUP_TZ.into()),
+                },
+                presentation: ViewPresentation {
+                    layout: ViewLayout::List,
+                    fields: vec![
+                        ViewFieldDisplay::new("file.title", FieldFormat::Text),
+                        ViewFieldDisplay::new("clarityRank", FieldFormat::Number),
+                        ViewFieldDisplay::new("clarityScore", FieldFormat::Number),
+                        ViewFieldDisplay::new("clarityGrade", FieldFormat::Badge),
+                        ViewFieldDisplay::new("effectiveResolution", FieldFormat::Number),
+                        ViewFieldDisplay::new("fileSize", FieldFormat::Number),
+                        ViewFieldDisplay::new("reclaimableBytes", FieldFormat::Number),
+                    ],
+                    inspector: vec![
+                        "clusterKey".into(),
+                        "algoVersion".into(),
+                        "work.title".into(),
+                        "work.rating100".into(),
+                    ],
+                },
+                actions: vec![
+                    ViewActionSpec::new("item.open", ActionScope::Row),
+                    ViewActionSpec::new("work.rate", ActionScope::Row).with_input("stars"),
+                    ViewActionSpec::new("view.rerandomize", ActionScope::Group),
+                ],
+                mount: None,
+            },
+        },
+    ]
+}
+
+/// Built-in app view presets with a freshly generated persisted random seed for `similar`.
+pub fn app_builtin_views() -> Vec<AppBuiltinViewPreset> {
+    app_builtin_views_with_refs(&AppBuiltinMountRefs::default(), engine::generate_random_seed())
+}
+
+#[test]
+fn app_builtin_views_all_validate_and_hide_objects() {
+    let presets = app_builtin_views();
+    assert_eq!(presets.len(), 7);
+    assert!(!presets.iter().any(|p| p.id == "_objects" || p.spec.name == "_objects"));
+    for preset in &presets {
+        preset
+            .spec
+            .validate()
+            .unwrap_or_else(|e| panic!("preset `{}` failed validation: {e}", preset.id));
+        assert!(preset.spec.mount.is_none());
+    }
+    let imported = presets.iter().find(|p| p.id == "imported_file").unwrap();
+    assert_eq!(imported.spec.presentation.layout, ViewLayout::Column);
+    assert_eq!(
+        imported.spec.source,
+        ViewSource::Directory {
+            view_id: None,
+            subroot: vec!["imported-files".into()],
+        }
+    );
+    let stash = presets.iter().find(|p| p.id == "stash").unwrap();
+    assert_eq!(
+        stash.spec.source,
+        ViewSource::Directory {
+            view_id: None,
+            subroot: vec!["Stash %2F".into(), "data".into()],
+        }
+    );
 }
