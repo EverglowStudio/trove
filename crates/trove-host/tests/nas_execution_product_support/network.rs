@@ -148,11 +148,14 @@ impl Server {
         };
         let receiver = RetentionReceiver::new(host.management(), owner.clone(), access.clone())?;
         let control = RetentionControl::new(receiver.clone(), access, authorizer(&bearer))?;
-        let router = weft_core::rpc::router(weft_core::rpc::Handler::Owner {
-            owner: owner.clone(),
-            allow_proxy: false,
-        });
-        let peer = weft_core::peer::PeerService::new(owner, scope())?;
+        let peer_scope = scope();
+        let router = weft_core::rpc::router(weft_core::rpc::Handler::for_workspace(
+            owner.clone(),
+            false,
+            peer_scope.app_id.clone(),
+            peer_scope.workspace_id.clone(),
+        ));
+        let peer = weft_core::peer::PeerService::new(owner, peer_scope)?;
         let identity = PeerFact::from(peer.identity());
         let router = control.register(peer.register(router));
         let listener =

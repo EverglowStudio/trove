@@ -1786,6 +1786,38 @@ async fn local_daemon_control_issues_grants_and_resolves_pairings_exclusively_ov
         .expect("manifest authorized via management-issued grant");
     assert_eq!(live_manifest, manifest);
 
+    // 1b. Scoped UDS grant client on platform.sock can access WORKSPACE ItemService and
+    //     ViewQueryService, while cross-workspace ItemService access to OTHER_WORKSPACE is denied.
+    let scoped_ws_a = Library::new(scoped_client.clone(), WORKSPACE);
+    assert!(scoped_ws_a.state().await.is_ok());
+    let scoped_ws_b = Library::new(scoped_client.clone(), OTHER_WORKSPACE);
+    assert_eq!(
+        scoped_ws_b
+            .state()
+            .await
+            .expect_err("ws-a grant client must be denied ItemService on ws-b")
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    let view_query = trove_core::library::views::ViewQueryClient::new(
+        scoped_client.clone(),
+        WORKSPACE,
+    );
+    let default_spec = trove_core::library::views::presets::app_builtin_views()
+        .into_iter()
+        .find(|view| matches!(view.spec.source, trove_core::library::views::ViewSource::Works))
+        .expect("builtin Works view")
+        .spec;
+    let view_page = view_query
+        .query_view_page(
+            &default_spec,
+            trove_core::library::views::ViewQueryRequest::default(),
+            &[],
+        )
+        .await
+        .expect("ViewQueryService must be registered on local platform.sock");
+    assert!(view_page.rows.is_empty());
+
     // 2. Register an enabled SshLoopback pairing and a disabled pairing on Owner, then
     //    verify resolve_local_paired_endpoint over management.sock returns the enabled one
     //    with redacted Debug and rejects disabled/missing pairings.
@@ -1843,6 +1875,61 @@ async fn local_daemon_control_issues_grants_and_resolves_pairings_exclusively_ov
         .connect_client()
         .expect("construct authenticated loopback Client");
     paired_client.close().await;
+
+    // 2b. Live pairing revocation: disabling an active pairing on Owner must IMMEDIATELY
+    //     cause resolve_local_paired_endpoint to reject it, and re-enabling with a rotated
+    //     token must immediately return the new token without daemon restart.
+    owner
+        .item_pair(weft_core::proto::weft::items::v1::PairRequest {
+            scope: Some(weft_core::proto::weft::items::v1::ItemSpaceKey {
+                app_id: "trove".into(),
+                workspace_id: WORKSPACE.into(),
+                ..Default::default()
+            })
+            .into(),
+            pairing_id: "loopback-peer".into(),
+            base_url: "http://127.0.0.1:49152/".into(),
+            trusted_cert_pem: String::new(),
+            bearer_token: secret_token.clone(),
+            enabled: false,
+            ssh_loopback: true,
+            ..Default::default()
+        })
+        .await
+        .expect("disable active loopback pairing live");
+    let live_revoked_err = trove_host::resolve_local_paired_endpoint(
+        &endpoints.management,
+        WORKSPACE,
+        "loopback-peer",
+    )
+    .await
+    .expect_err("live disabled pairing must be rejected immediately");
+    assert_eq!(live_revoked_err.code, ErrorCode::FailedPrecondition);
+
+    let rotated_token = "c".repeat(64);
+    owner
+        .item_pair(weft_core::proto::weft::items::v1::PairRequest {
+            scope: Some(weft_core::proto::weft::items::v1::ItemSpaceKey {
+                app_id: "trove".into(),
+                workspace_id: WORKSPACE.into(),
+                ..Default::default()
+            })
+            .into(),
+            pairing_id: "loopback-peer".into(),
+            base_url: "http://127.0.0.1:49152/".into(),
+            trusted_cert_pem: String::new(),
+            bearer_token: rotated_token.clone(),
+            enabled: true,
+            ssh_loopback: true,
+            ..Default::default()
+        })
+        .await
+        .expect("re-enable loopback pairing with rotated token");
+    let rotated =
+        trove_host::resolve_local_paired_endpoint(&endpoints.management, WORKSPACE, "loopback-peer")
+            .await
+            .expect("resolve rotated pairing");
+    assert_eq!(rotated.bearer_token, rotated_token);
 
     let disabled_err = trove_host::resolve_local_paired_endpoint(
         &endpoints.management,

@@ -554,7 +554,11 @@ impl TroveHost {
             )
             .with_subscriber(self.files.logging().dispatch()),
         );
-        let router = platform_router(self.files.owner(), true, Arc::new(|_| Ok(())));
+        let router = local_platform_router(
+            self.files.owner(),
+            self.file_grants.clone(),
+            Arc::new(|_| Ok(())),
+        );
         let router = match &admission.preview {
             Some(preview) => preview.register(router),
             None => router,
@@ -686,23 +690,113 @@ impl TroveHost {
 }
 
 /// Compose the platform and Trove's optional replication services on one transport.
+///
+/// When `local` is `true`, mounts trusted local UDS services (`Handler::local_owner`,
+/// `SearchService::local`, `ViewQueryService::local`).
+/// When `local` is `false`, item/relay handlers fail closed until scoped to a workspace;
+/// remote listeners MUST use [`platform_router_for_workspace`].
 pub fn platform_router(
     owner: Arc<weft_core::service::Owner>,
     local: bool,
     authorize: weft_account_private::Authorizer,
 ) -> connectrpc::Router {
-    use trove_core::library::catalog::search::SearchService;
-    let handler = weft_core::rpc::Handler::Owner {
-        owner: owner.clone(),
-        allow_proxy: local,
+    use trove_core::library::{catalog::search::SearchService, views::ViewQueryService};
+    let handler = if local {
+        weft_core::rpc::Handler::local_owner(owner.clone())
+    } else {
+        weft_core::rpc::Handler::Owner {
+            owner: owner.clone(),
+            allow_proxy: false,
+        }
     };
     let router = weft_route::register(handler.clone(), weft_core::rpc::router(handler));
     let router = weft_account_private::PrivateService::register(owner.clone(), authorize, router);
     if local {
-        SearchService::local(owner).register(router)
+        let router = SearchService::local(owner.clone()).register(router);
+        ViewQueryService::local(owner).register(router)
     } else {
         router
     }
+}
+
+/// Compose the remote platform, replication, search, and view-query services on one
+/// transport, strictly scoped to a single `"trove"` workspace.
+pub fn platform_router_for_workspace(
+    owner: Arc<weft_core::service::Owner>,
+    workspace_id: impl Into<String>,
+    authorize: weft_account_private::Authorizer,
+) -> connectrpc::Router {
+    use trove_core::library::{catalog::search::SearchService, views::ViewQueryService};
+    let workspace_id = workspace_id.into();
+    let handler = weft_core::rpc::Handler::for_workspace(
+        owner.clone(),
+        false,
+        "trove",
+        workspace_id.clone(),
+    );
+    let router = weft_route::register(handler.clone(), weft_core::rpc::router(handler));
+    let router = weft_account_private::PrivateService::register(owner.clone(), authorize, router);
+    if workspace_id.is_empty() {
+        return router;
+    }
+    let router = SearchService::for_workspace(owner.clone(), workspace_id.clone()).register(router);
+    ViewQueryService::for_workspace(owner, workspace_id).register(router)
+}
+
+fn local_platform_router(
+    owner: Arc<weft_core::service::Owner>,
+    grants: Arc<FileWorkspaceGrants>,
+    authorize: weft_account_private::Authorizer,
+) -> connectrpc::Router {
+    use trove_core::library::{catalog::search::SearchService, views::ViewQueryService};
+    let handler = weft_core::rpc::Handler::scoped_owner(
+        owner.clone(),
+        true,
+        local_item_space_authorizer(grants),
+    );
+    let router = weft_route::register(handler.clone(), weft_core::rpc::router(handler));
+    let router = weft_account_private::PrivateService::register(owner.clone(), authorize, router);
+    let router = SearchService::local(owner.clone()).register(router);
+    ViewQueryService::local(owner).register(router)
+}
+
+fn local_item_space_authorizer(
+    grants: Arc<FileWorkspaceGrants>,
+) -> weft_core::rpc::ItemSpaceAuthorizer {
+    Arc::new(move |ctx, space| {
+        let headers = ctx.headers();
+        if headers.contains_key(FILE_GRANT_HEADER) {
+            let (trusted_workspace, _) = authorize_workspace_grant(ctx, &grants)?;
+            if space.app_id != "trove" || space.workspace_id != trusted_workspace {
+                return Err(ConnectError::permission_denied(
+                    "item space is not authorized for this file workspace grant",
+                ));
+            }
+            return Ok(());
+        }
+        let mut workspace_values = headers.get_all(WORKSPACE_HEADER).iter();
+        if let Some(raw_workspace) = workspace_values.next() {
+            if workspace_values.next().is_some() {
+                return Err(ConnectError::permission_denied(
+                    "ambiguous x-trove-workspace header",
+                ));
+            }
+            let asserted_workspace = raw_workspace
+                .to_str()
+                .map_err(|_| ConnectError::permission_denied("invalid x-trove-workspace header"))?;
+            if asserted_workspace.is_empty()
+                || asserted_workspace.len() > 128
+                || asserted_workspace.contains('\0')
+                || space.app_id != "trove"
+                || space.workspace_id != asserted_workspace
+            {
+                return Err(ConnectError::permission_denied(
+                    "item space does not match x-trove-workspace",
+                ));
+            }
+        }
+        Ok(())
+    })
 }
 
 fn authorize_workspace_grant(

@@ -118,10 +118,12 @@ struct PeerServer {
 impl PeerServer {
     async fn start(host: &Arc<TroveHost>, tls: &TlsFixture, bind_addr: SocketAddr) -> Self {
         let owner = host.files().owner();
-        let rpc_router = router(Handler::Owner {
-            owner: owner.clone(),
-            allow_proxy: false,
-        });
+        let rpc_router = router(Handler::for_workspace(
+            owner.clone(),
+            false,
+            "trove",
+            WORKSPACE,
+        ));
         let rpc_router = PeerService::new(
             owner,
             PeerScope {

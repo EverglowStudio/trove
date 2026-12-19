@@ -105,11 +105,14 @@ impl Server {
             weft_core::lan::LanConfig::from_pem(certificate.as_bytes(), key.as_bytes(), &bearer)?;
         let config = host.files().with_lan_files(config)?;
         let owner = host.files().owner();
-        let router = weft_core::rpc::router(weft_core::rpc::Handler::Owner {
-            owner: owner.clone(),
-            allow_proxy: false,
-        });
-        let peer = weft_core::peer::PeerService::new(owner, scope())?;
+        let peer_scope = scope();
+        let router = weft_core::rpc::router(weft_core::rpc::Handler::for_workspace(
+            owner.clone(),
+            false,
+            peer_scope.app_id.clone(),
+            peer_scope.workspace_id.clone(),
+        ));
+        let peer = weft_core::peer::PeerService::new(owner, peer_scope)?;
         let identity = PeerFact::from(peer.identity());
         let router = peer.register(router);
         let listener = tokio::net::TcpListener::bind(SocketAddr::new(input.e_bind_ip, 0)).await?;

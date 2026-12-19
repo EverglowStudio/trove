@@ -908,8 +908,11 @@ mod tests {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
 
-        let router =
-            crate::platform_router(host.files.owner().clone(), false, Arc::new(|_| Ok(())));
+        let router = crate::platform_router_for_workspace(
+            host.files.owner().clone(),
+            "remote-dir-capture",
+            Arc::new(|_| Ok(())),
+        );
         let router = weft_core::peer::PeerService::new(
             host.files.owner().clone(),
             PeerScope {

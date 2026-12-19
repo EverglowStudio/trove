@@ -398,7 +398,7 @@ async fn execute(args: Args) -> std::result::Result<(), DaemonError> {
     if let Command::Views(views_args) = args.command {
         if args.data_root.is_some() || args.cas_root.is_some() || args.progress_file.is_some() {
             return Err(DaemonError::Host(Error::Invalid(
-                "views subcommands use --target-root and do not accept --data-root, --cas-root, or --progress-file",
+                "views subcommands use their own target flags and do not accept --data-root, --cas-root, or --progress-file",
             )));
         }
         return views::run_command(views_args.command)
@@ -1457,9 +1457,35 @@ mod tests {
         let Command::Views(views_args) = args.command else {
             panic!("expected views subcommand");
         };
-        let views::ViewsCommand::MigrateRehearsal(rehearsal) = views_args.command;
+        let views::ViewsCommand::MigrateRehearsal(rehearsal) = views_args.command else {
+            panic!("expected migrate-rehearsal subcommand");
+        };
         assert_eq!(rehearsal.snapshot, PathBuf::from("/tmp/legacy.json"));
         assert_eq!(rehearsal.target_root, PathBuf::from("/tmp/rehearsal"));
         assert_eq!(rehearsal.workspace, "rehearsal-ws");
+        assert!(!rehearsal.dry_run);
+
+        let dry_args = Args::try_parse_from([
+            "trove-daemon",
+            "views",
+            "migrate-dry-run",
+            "--snapshot",
+            "/tmp/legacy.json",
+            "--platform-socket",
+            "/tmp/platform.sock",
+            "--workspace",
+            "rehearsal-ws",
+        ])
+        .unwrap();
+        let Command::Views(dry_views) = dry_args.command else {
+            panic!("expected views subcommand");
+        };
+        let views::ViewsCommand::MigrateDryRun(dry) = dry_views.command else {
+            panic!("expected migrate-dry-run subcommand");
+        };
+        assert_eq!(dry.snapshot, PathBuf::from("/tmp/legacy.json"));
+        assert_eq!(dry.platform_socket, Some(PathBuf::from("/tmp/platform.sock")));
+        assert!(dry.library_root.is_none());
+        assert_eq!(dry.workspace, "rehearsal-ws");
     }
 }

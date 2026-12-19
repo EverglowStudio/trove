@@ -343,10 +343,12 @@ pub struct Server {
 
 impl Server {
     pub async fn open(host: &TroveHost) -> Self {
-        let router = weft_core::rpc::router(weft_core::rpc::Handler::Owner {
-            owner: host.files().owner(),
-            allow_proxy: false,
-        });
+        let router = weft_core::rpc::router(weft_core::rpc::Handler::for_workspace(
+            host.files().owner(),
+            false,
+            "trove",
+            "m13-remux-host",
+        ));
         Self::listen(host.register_remote_remux(router).unwrap()).await
     }
 

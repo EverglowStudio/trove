@@ -72,9 +72,14 @@ impl MacRole {
             let identity = peer.identity();
             let identity = PeerInstance { node_id: identity.node_id, service_generation: identity.service_generation };
             let observations = Observation::new(host.files(), identity.clone(), space.clone(), mount_id.clone());
-            let router = peer.register(weft_core::rpc::router(weft_core::rpc::Handler::Owner {
-                owner: host.files().owner(), allow_proxy: false,
-            }));
+            let router = peer.register(weft_core::rpc::router(
+                weft_core::rpc::Handler::for_workspace(
+                    host.files().owner(),
+                    false,
+                    space.app_id.clone(),
+                    space.workspace_id.clone(),
+                ),
+            ));
             let router = observation::register(observations.clone(), router);
             let listener = tokio::net::TcpListener::bind(config.listen).await
                 .map_err(|e| Error::io("bind Mac file listener", e))?;

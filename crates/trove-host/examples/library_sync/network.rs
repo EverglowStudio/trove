@@ -345,9 +345,20 @@ impl Service {
         let upstream = format!("http://{}", origin_listener.local_addr()?);
         let url = format!("http://{}", proxy_listener.local_addr()?);
         let stop = CancellationToken::new();
+        let expected_space = super::evidence::space();
+        let authorize: weft_core::rpc::ItemSpaceAuthorizer = Arc::new(move |_ctx, space| {
+            if *space == expected_space {
+                Ok(())
+            } else {
+                Err(connectrpc::ConnectError::permission_denied(
+                    "item space is not authorized for this endpoint",
+                ))
+            }
+        });
         let origin = tokio::spawn(lan::serve_ssh_loopback(
             origin_listener,
             owner,
+            authorize,
             stop.clone(),
             access,
         ));

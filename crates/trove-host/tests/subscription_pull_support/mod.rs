@@ -87,10 +87,9 @@ pub fn router(owner: &Arc<Owner>) -> connectrpc::Router {
         },
     )
     .unwrap()
-    .register(weft_core::rpc::router(weft_core::rpc::Handler::Owner {
-        owner: owner.clone(),
-        allow_proxy: false,
-    }))
+    .register(weft_core::rpc::router(
+        weft_core::rpc::Handler::for_workspace(owner.clone(), false, "trove", SCOPE),
+    ))
 }
 
 pub fn entry(id: &str, bytes: u64) -> Target {

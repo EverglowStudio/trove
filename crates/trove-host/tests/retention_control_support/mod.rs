@@ -119,10 +119,12 @@ impl Server {
         let allow = Arc::new(AtomicBool::new(true));
         let service = Self::service(f, faults.clone(), allow.clone());
         let scope = service.inner.scope().clone();
-        let router = weft_core::rpc::router(weft_core::rpc::Handler::Owner {
-            owner: f.target.files().owner(),
-            allow_proxy: false,
-        });
+        let router = weft_core::rpc::router(weft_core::rpc::Handler::for_workspace(
+            f.target.files().owner(),
+            false,
+            "trove",
+            "p25",
+        ));
         let router = weft_core::peer::PeerService::new(
             f.target.files().owner(),
             weft_core::peer::PeerScope {

@@ -46,10 +46,12 @@ impl Lan {
         )
         .unwrap();
         let configured = host.files().with_lan_files(config.clone()).unwrap();
-        let router = weft_core::rpc::router(weft_core::rpc::Handler::Owner {
-            owner: host.files().owner(),
-            allow_proxy: false,
-        });
+        let router = weft_core::rpc::router(weft_core::rpc::Handler::for_workspace(
+            host.files().owner(),
+            false,
+            "trove",
+            "p25",
+        ));
         let router = PeerService::new(
             host.files().owner(),
             PeerScope {

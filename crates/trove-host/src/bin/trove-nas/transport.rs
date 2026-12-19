@@ -104,19 +104,18 @@ impl Transport {
         };
         let trash_scope =
             trove_management::recently_deleted::TrashScope::library_owner(&lan.workspace_id)?;
-        let router = trove_host::platform_router(owner.clone(), false, lan.account_private);
-        let router = trove_core::library::catalog::search::SearchService::for_workspace(
+        let router = trove_host::platform_router_for_workspace(
             owner.clone(),
             lan.workspace_id.clone(),
-        )
-        .register(router);
+            lan.account_private,
+        );
         let router = match lan.receiver {
             Some(receiver) => receiver.register(router),
             None => weft_core::peer::PeerService::new(
                 owner.clone(),
                 weft_core::peer::PeerScope {
                     app_id: "trove".into(),
-                    workspace_id: lan.workspace_id,
+                    workspace_id: lan.workspace_id.clone(),
                 },
             )
             .map_err(|_| Error::Invalid("invalid NAS peer scope"))?
@@ -141,7 +140,8 @@ impl Transport {
         let router = match lan.management_authorizer {
             Some(authorize) => Arc::new(
                 trove_management::rpc::Rpc::new(management.clone(), authorize)
-                    .with_trash_scope(trash_scope),
+                    .with_trash_scope(trash_scope)
+                    .with_workspace_scope(lan.workspace_id.clone()),
             )
             .register(router),
             None => router,

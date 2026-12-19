@@ -428,9 +428,11 @@ impl BridgeRuntime {
             plugins: project_plugins(&local_plugins.plugins, false),
             ready_accounts: local_accounts,
         });
-        let local_jobs =
-            live_jobs::snapshot_jobs(|page| async move { self.management.jobs(page).await.ok() })
-                .await;
+        let local_jobs = live_jobs::snapshot_jobs(|mut page| async move {
+            page.workspace_id = Some(self.local_destination.workspace_id.clone());
+            self.management.jobs(page).await.ok()
+        })
+        .await;
         jobs.extend(
             local_jobs
                 .into_iter()
@@ -563,7 +565,8 @@ impl BridgeRuntime {
         .ok()
         .and_then(|r| r.ok())
         .map(|c| c.into_owned());
-        let jobs = live_jobs::snapshot_jobs(|page| async move {
+        let jobs = live_jobs::snapshot_jobs(|mut page| async move {
+            page.workspace_id = Some(remote.workspace_id.clone());
             tokio::time::timeout(RPC_TIMEOUT, remote.rpc.list_jobs(page))
                 .await
                 .ok()?
@@ -648,19 +651,19 @@ impl BridgeRuntime {
             BridgeAction::GetJob {
                 node_id,
                 command_id,
-            } => self.get_job(&node_id, &command_id).await,
+            } => Box::pin(self.get_job(&node_id, &command_id)).await,
             BridgeAction::SubmitCapture {
                 command_ids,
                 target_node_id,
                 route_mode,
                 capture,
             } => {
-                self.handle_submit_capture(
+                Box::pin(self.handle_submit_capture(
                     &target_node_id,
                     route_mode.as_deref(),
                     *capture,
                     command_ids,
-                )
+                ))
                 .await
             }
             BridgeAction::CheckCatalogDedup {
@@ -669,32 +672,29 @@ impl BridgeRuntime {
                 work_external_ids,
                 media_external_ids,
             } => {
-                self.handle_catalog_dedup(
+                Box::pin(self.handle_catalog_dedup(
                     &target_node_id,
                     &provider,
                     work_external_ids,
                     media_external_ids,
-                )
+                ))
                 .await
             }
             BridgeAction::JobAction {
                 node_id,
                 command_id,
                 job_action,
-            } => {
-                self.handle_job_action(&node_id, &command_id, job_action)
-                    .await
-            }
+            } => Box::pin(self.handle_job_action(&node_id, &command_id, job_action)).await,
             BridgeAction::QuerySubscription {
                 target_node_id,
                 provider,
                 canonical_creator_id,
             } => {
-                self.handle_query_subscription(
+                Box::pin(self.handle_query_subscription(
                     target_node_id.as_deref(),
                     &provider,
                     &canonical_creator_id,
-                )
+                ))
                 .await
             }
             BridgeAction::CreateSubscription {
@@ -708,7 +708,7 @@ impl BridgeRuntime {
                 include_tag_mode,
                 video_quality,
             } => {
-                self.handle_create_subscription(
+                Box::pin(self.handle_create_subscription(
                     &target_node_id,
                     &provider,
                     &canonical_creator_id,
@@ -718,7 +718,7 @@ impl BridgeRuntime {
                     include_tags,
                     include_tag_mode,
                     video_quality,
-                )
+                ))
                 .await
             }
             BridgeAction::UpdateSubscription {
@@ -731,7 +731,7 @@ impl BridgeRuntime {
                 video_quality,
                 ..
             } => {
-                self.handle_update_subscription(
+                Box::pin(self.handle_update_subscription(
                     &target_node_id,
                     &subscription_id,
                     &expected_revision,
@@ -739,17 +739,15 @@ impl BridgeRuntime {
                     include_tag_mode,
                     enabled,
                     video_quality,
-                )
+                ))
                 .await
             }
             BridgeAction::ExternalOperation {
                 target_node_id,
                 provider,
                 operation,
-            } => {
-                self.handle_external_operation(&target_node_id, &provider, operation)
-                    .await
-            }
+            } => Box::pin(self.handle_external_operation(&target_node_id, &provider, operation))
+                .await,
             _ => BridgeResult::Error {
                 code: BridgeErrorCode::InvalidRequest,
                 block_reason: None,
@@ -759,7 +757,7 @@ impl BridgeRuntime {
             tokio::select! {
                 biased;
                 _ = stop.cancelled() => {}
-                snap = self.collect_snapshot() => { updates.send_replace(snap); }
+                snap = Box::pin(self.collect_snapshot()) => { updates.send_replace(snap); }
             }
         }
         BridgeResponseFrame {
@@ -1010,40 +1008,70 @@ impl BridgeRuntime {
         command_id: &str,
         action: BridgeJobAction,
     ) -> BridgeResult {
-        if action != BridgeJobAction::Cancel {
+        if !matches!(
+            action,
+            BridgeJobAction::Cancel | BridgeJobAction::Pause | BridgeJobAction::Resume
+        ) {
             return BridgeResult::Error {
                 code: BridgeErrorCode::InvalidRequest,
                 block_reason: None,
             };
         }
         if node_id == self.local_node_id {
-            match self.management.cancel(command_id).await {
+            let workspace = Some(self.local_destination.workspace_id.as_str());
+            let outcome: std::result::Result<Job, BridgeErrorCode> = match action {
+                BridgeJobAction::Cancel => self
+                    .management
+                    .cancel_in_workspace(command_id, workspace)
+                    .await
+                    .map_err(map_management_failure),
+                BridgeJobAction::Pause => self
+                    .management
+                    .pause_in_workspace(command_id, workspace)
+                    .await
+                    .map_err(map_management_error),
+                BridgeJobAction::Resume => self
+                    .management
+                    .resume_in_workspace(command_id, workspace)
+                    .await
+                    .map_err(map_management_error),
+                BridgeJobAction::Retry => Err(BridgeErrorCode::InvalidRequest),
+            };
+            match outcome {
                 Ok(job) => BridgeResult::JobUpdated {
-                    job: self.observations.observe(
-                        live_jobs::project_job(node_id, &job, None),
-                        unix_ms().unwrap_or(0),
-                    ),
+                    job: self.observe_job(node_id, &job).await,
                 },
-                Err(_) => BridgeResult::Error {
-                    code: BridgeErrorCode::Failed,
+                Err(code) => BridgeResult::Error {
+                    code,
                     block_reason: None,
                 },
             }
         } else if let Some(remote) = self.remotes.iter().find(|r| r.node_id == node_id) {
-            match tokio::time::timeout(
-                RPC_TIMEOUT,
-                remote.rpc.cancel_job(JobKey {
-                    command_id: command_id.to_owned(),
-                    ..Default::default()
-                }),
-            )
-            .await
-            {
+            let key = JobKey {
+                command_id: command_id.to_owned(),
+                workspace_id: Some(remote.workspace_id.clone()),
+                ..Default::default()
+            };
+            let rpc_result = match action {
+                BridgeJobAction::Cancel => {
+                    tokio::time::timeout(RPC_TIMEOUT, remote.rpc.cancel_job(key)).await
+                }
+                BridgeJobAction::Pause => {
+                    tokio::time::timeout(RPC_TIMEOUT, remote.rpc.pause_job(key)).await
+                }
+                BridgeJobAction::Resume => {
+                    tokio::time::timeout(RPC_TIMEOUT, remote.rpc.resume_job(key)).await
+                }
+                BridgeJobAction::Retry => {
+                    return BridgeResult::Error {
+                        code: BridgeErrorCode::InvalidRequest,
+                        block_reason: None,
+                    };
+                }
+            };
+            match rpc_result {
                 Ok(Ok(job)) => BridgeResult::JobUpdated {
-                    job: self.observations.observe(
-                        live_jobs::project_job(node_id, &job.into_owned(), None),
-                        unix_ms().unwrap_or(0),
-                    ),
+                    job: self.observe_job(node_id, &job.into_owned()).await,
                 },
                 Ok(Err(e)) if !is_uncertain_connect_error(&e) => BridgeResult::Error {
                     code: map_connect_error(e),
@@ -3011,15 +3039,22 @@ fn is_uncertain_connect_error(error: &connectrpc::ConnectError) -> bool {
     )
 }
 
-fn map_management_failure(failure: trove_management::Failure) -> BridgeErrorCode {
-    match failure.cause {
+fn map_management_error(error: trove_management::Error) -> BridgeErrorCode {
+    match error {
         trove_management::Error::NotFound => BridgeErrorCode::NotFound,
-        trove_management::Error::Conflict => BridgeErrorCode::Conflict,
+        trove_management::Error::Conflict | trove_management::Error::Disabled => {
+            BridgeErrorCode::Conflict
+        }
         trove_management::Error::Invalid(_) | trove_management::Error::IntegrationProtocol(_) => {
             BridgeErrorCode::InvalidRequest
         }
+        trove_management::Error::Catalog(err) => map_connect_error((*err).clone()),
         _ => BridgeErrorCode::Failed,
     }
+}
+
+fn map_management_failure(failure: trove_management::Failure) -> BridgeErrorCode {
+    map_management_error(failure.cause)
 }
 
 fn map_connect_error(error: connectrpc::ConnectError) -> BridgeErrorCode {
@@ -6407,5 +6442,450 @@ mod tests {
         drop(browser_write);
         drop(browser_read);
         native_host.await.unwrap().unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn job_action_pause_and_resume_execute_cleanly_on_local_and_remote_nodes() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::{net::UnixListener, sync::Notify};
+        use trove_management::api::ManagementServiceExt;
+        use weft_core::{ConnectError, client::Client};
+        use weft_plugin_host::{Endpoint, Registration};
+        use weft_plugin_sdk::{
+            Call, DiscoverRequest, DiscoveryFrame, DiscoveryStream, Manifest, PROTOCOL_VERSION,
+            Plugin as SdkPlugin, PluginStream, ReadFrame, ReadRequest, Server as SdkServer, Target,
+        };
+
+        struct GatedPauseResumePlugin {
+            entered: Arc<Notify>,
+            gate_first: Arc<AtomicBool>,
+        }
+
+        impl SdkPlugin for GatedPauseResumePlugin {
+            fn manifest(&self) -> Manifest {
+                Manifest {
+                    plugin_id: "trove.pause-fixture".into(),
+                    artifact: "v1".into(),
+                    protocol_version: PROTOCOL_VERSION,
+                    capabilities: vec!["discover".into(), "read".into()],
+                    ..Default::default()
+                }
+            }
+            async fn discover_stream(
+                &self,
+                call: Call,
+                request: DiscoverRequest,
+            ) -> std::result::Result<DiscoveryStream, ConnectError> {
+                if self.gate_first.swap(false, Ordering::SeqCst) {
+                    self.entered.notify_waiters();
+                    let stop = call.cancelled;
+                    return Ok(Box::pin(async_stream::try_stream! {
+                        stop.cancelled().await;
+                        if false {
+                            yield DiscoveryFrame::default();
+                        }
+                    }));
+                }
+                let frame = DiscoveryFrame {
+                    invocation: Some(call.invocation).into(),
+                    sequence: 1,
+                    r#final: true,
+                    entry: Some(Target {
+                        id: request.target,
+                        display_name: "resumed-file.bin".into(),
+                        version: "v1".into(),
+                        directory: false,
+                        size: Some(11),
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                };
+                Ok(Box::pin(futures::stream::iter([Ok(frame)])))
+            }
+            async fn read(
+                &self,
+                call: Call,
+                _request: ReadRequest,
+            ) -> std::result::Result<PluginStream, ConnectError> {
+                let data = b"resumed-ok!".to_vec();
+                Ok(Box::pin(async_stream::try_stream! {
+                    yield ReadFrame {
+                        invocation: Some(call.invocation.clone()).into(),
+                        sequence: 1,
+                        offset: 0,
+                        data: data.clone(),
+                        ..Default::default()
+                    };
+                    yield ReadFrame {
+                        invocation: Some(call.invocation).into(),
+                        sequence: 2,
+                        offset: data.len() as u64,
+                        complete: true,
+                        ..Default::default()
+                    };
+                }))
+            }
+        }
+
+        let dir = tempfile::Builder::new()
+            .prefix("pr-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let make_host = |name: &str| {
+            let root = dir.path().join(name);
+            async move {
+                let host = TroveHost::initialize(crate::Config {
+                    files: weft_file_host::Config {
+                        data_root: root,
+                        log_filter: "warn".into(),
+                        ingest: weft_ingest::Config {
+                            provider_capacity: Default::default(),
+                            lease_ms: 3_000,
+                            call_timeout: Duration::from_secs(30),
+                            max_staging_bytes: 16 * 1024 * 1024,
+                        },
+                    },
+                    routes: None,
+                })
+                .await
+                .unwrap();
+                host.management()
+                    .enable_route(api::RouteEnable {
+                        node_id: "direct".into(),
+                        enabled: true,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                host
+            }
+        };
+
+        let local_host = make_host("local").await;
+        let remote_host = make_host("remote").await;
+        let plugin_stop = CancellationToken::new();
+
+        let attach_plugin = |host: &Arc<TroveHost>, sock_name: &str| {
+            let sock = dir.path().join(sock_name);
+            let entered = Arc::new(Notify::new());
+            let gate_first = Arc::new(AtomicBool::new(true));
+            let listener = UnixListener::bind(&sock).unwrap();
+            let server = SdkServer::new(GatedPauseResumePlugin {
+                entered: entered.clone(),
+                gate_first,
+            })
+            .unwrap();
+            let task = tokio::spawn(server.serve(listener, plugin_stop.clone()));
+            let host = host.clone();
+            async move {
+                host.management()
+                    .register(
+                        Registration {
+                            plugin_id: "trove.pause-fixture".into(),
+                            artifact: "v1".into(),
+                            endpoint: Endpoint::DevelopmentSocket(sock),
+                            startup_timeout: Duration::from_secs(5),
+                            shutdown_timeout: Duration::from_secs(2),
+                        },
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                (entered, task)
+            }
+        };
+
+        let (local_entered, local_plugin_task) = attach_plugin(&local_host, "local.sock").await;
+        let (remote_entered, remote_plugin_task) = attach_plugin(&remote_host, "remote.sock").await;
+
+        // Serve remote_host's ManagementService over authenticated TLS scoped to "ws-remote".
+        let rcgen::CertifiedKey { cert, signing_key } =
+            rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+        let cert_pem = cert.pem();
+        let bearer = "p5-native-bridge-pause-resume-token-0123456789abcdef";
+        let lan_cfg = weft_core::lan::LanConfig::from_pem(
+            cert_pem.as_bytes(),
+            signing_key.serialize_pem().as_bytes(),
+            bearer,
+        )
+        .unwrap();
+        let remote_router = crate::platform_router_for_workspace(
+            remote_host.files().owner(),
+            "ws-remote",
+            Arc::new(|_| Ok(())),
+        );
+        let remote_router = Arc::new(
+            trove_management::rpc::Rpc::new(remote_host.management(), Arc::new(|_| Ok(())))
+                .with_workspace_scope("ws-remote"),
+        )
+        .register(remote_router);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let remote_url = format!("https://{}", listener.local_addr().unwrap());
+        let remote_stop = weft_core::CancellationToken::new();
+        let remote_server = tokio::spawn(weft_core::lan::serve_lan_service(
+            listener,
+            weft_core::rpc::configured_service(remote_router),
+            remote_stop.clone(),
+            lan_cfg,
+        ));
+
+        let remote_client = Client::peer(&remote_url, &cert_pem, bearer).unwrap();
+        let (remote_transport, remote_cfg) = remote_client.connection().unwrap();
+        let remote_rpc = ManagementServiceClient::new(remote_transport, remote_cfg);
+        let remote_node_id = remote_host.files().owner().identity().to_owned();
+        let local_node_id = local_host.files().owner().identity().to_owned();
+
+        let runtime = BridgeRuntime {
+            observations: Default::default(),
+            local_node_id: local_node_id.clone(),
+            local_label: "Local".into(),
+            local_destination: Destination {
+                workspace_id: "ws-local".into(),
+                parent_item_id: None,
+                route: RouteChoice {
+                    selection: Some(route_choice::Selection::Direct(true)),
+                    ..Default::default()
+                },
+                max_file_bytes: 1024 * 1024,
+            },
+            management: local_host.management(),
+            remotes: vec![RemoteBridgePeer {
+                node_id: remote_node_id.clone(),
+                label: "Remote NAS".into(),
+                workspace_id: "ws-remote".into(),
+                parent_item_id: None,
+                max_file_bytes: 1024 * 1024,
+                has_scheduler: false,
+                default_route_mode: Some("direct".into()),
+                rpc: remote_rpc,
+            }],
+        };
+
+        // 1. Local: create job in ws-local AND another job in ws-other.
+        let local_source = runtime
+            .ensure_local_source("trove.pause-fixture", "item:local-1", "resumed-file")
+            .await
+            .unwrap();
+        let other_source_id = uuid::Uuid::now_v7().to_string();
+        local_host
+            .management()
+            .store
+            .mutate(Mutation {
+                command_id: uuid::Uuid::now_v7().to_string(),
+                expected_revision: 0,
+                record: Some(Record {
+                    revision: 0,
+                    value: Some(record::Value::Source(Box::new(Source {
+                        id: other_source_id.clone(),
+                        workspace_id: "ws-other".into(),
+                        provider: "trove.pause-fixture".into(),
+                        remote_id: "item:other-1".into(),
+                        label: "other".into(),
+                        entry_name: "other-file".into(),
+                        enabled: true,
+                        execution_node_id: local_node_id.clone(),
+                        ..Default::default()
+                    }))),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let other_cmd = uuid::Uuid::now_v7().to_string();
+        local_host
+            .management()
+            .submit(Submit {
+                command_id: other_cmd.clone(),
+                source_id: other_source_id,
+                artifact: "v1".into(),
+                max_file_bytes: 1024 * 1024,
+                start: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let local_cmd = uuid::Uuid::now_v7().to_string();
+        local_host
+            .management()
+            .submit(Submit {
+                command_id: local_cmd.clone(),
+                source_id: local_source.id.clone(),
+                artifact: "v1".into(),
+                max_file_bytes: 1024 * 1024,
+                start: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let _local_exec = local_host
+            .management()
+            .start(Start {
+                command_id: local_cmd.clone(),
+                anonymous: true,
+                route: Some(RouteChoice {
+                    selection: Some(route_choice::Selection::Direct(true)),
+                    ..Default::default()
+                })
+                .into(),
+                return_on_admission: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), local_entered.notified())
+            .await
+            .expect("local job entered gated discover");
+
+        // Workspace isolation: cross-workspace local Pause/Resume must fail closed (NotFound).
+        assert!(matches!(
+            runtime
+                .handle_job_action(&local_node_id, &other_cmd, BridgeJobAction::Pause)
+                .await,
+            BridgeResult::Error {
+                code: BridgeErrorCode::NotFound,
+                ..
+            }
+        ));
+
+        // Local Pause -> transitions cleanly to Paused with can_resume=true, can_pause=false.
+        let BridgeResult::JobUpdated { job: local_paused } = runtime
+            .handle_job_action(&local_node_id, &local_cmd, BridgeJobAction::Pause)
+            .await
+        else {
+            panic!("expected JobUpdated from local Pause");
+        };
+        assert_eq!(local_paused.state, BridgeJobState::Paused);
+        assert!(local_paused.can_resume);
+        assert!(!local_paused.can_pause);
+        assert_eq!(local_paused.eta_kind, Some(native::BridgeEtaKind::Paused));
+
+        // Local Resume -> transitions cleanly back to active/completed and completes durably.
+        let BridgeResult::JobUpdated { job: local_resumed } = runtime
+            .handle_job_action(&local_node_id, &local_cmd, BridgeJobAction::Resume)
+            .await
+        else {
+            panic!("expected JobUpdated from local Resume");
+        };
+        assert!(
+            matches!(
+                local_resumed.state,
+                BridgeJobState::Pending | BridgeJobState::Running | BridgeJobState::Completed
+            ),
+            "unexpected state after local Resume: {:?}",
+            local_resumed.state
+        );
+        let local_done = local_host
+            .management()
+            .wait_in_workspace(&local_cmd, Some("ws-local"))
+            .await
+            .unwrap();
+        assert_eq!(local_done.state, "completed");
+
+        // 2. Remote: start a real remote job, then Pause and Resume through BridgeRuntime over TLS.
+        let remote_source_id = uuid::Uuid::now_v7().to_string();
+        remote_host
+            .management()
+            .store
+            .mutate(Mutation {
+                command_id: uuid::Uuid::now_v7().to_string(),
+                expected_revision: 0,
+                record: Some(Record {
+                    revision: 0,
+                    value: Some(record::Value::Source(Box::new(Source {
+                        id: remote_source_id.clone(),
+                        workspace_id: "ws-remote".into(),
+                        provider: "trove.pause-fixture".into(),
+                        remote_id: "item:remote-1".into(),
+                        label: "remote".into(),
+                        entry_name: "remote-resumed-file".into(),
+                        enabled: true,
+                        execution_node_id: remote_node_id.clone(),
+                        ..Default::default()
+                    }))),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let remote_cmd = uuid::Uuid::now_v7().to_string();
+        remote_host
+            .management()
+            .submit(Submit {
+                command_id: remote_cmd.clone(),
+                source_id: remote_source_id,
+                artifact: "v1".into(),
+                max_file_bytes: 1024 * 1024,
+                start: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let _remote_exec = remote_host
+            .management()
+            .start(Start {
+                command_id: remote_cmd.clone(),
+                anonymous: true,
+                route: Some(RouteChoice {
+                    selection: Some(route_choice::Selection::Direct(true)),
+                    ..Default::default()
+                })
+                .into(),
+                return_on_admission: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), remote_entered.notified())
+            .await
+            .expect("remote job entered gated discover");
+
+        let BridgeResult::JobUpdated { job: remote_paused } = runtime
+            .handle_job_action(&remote_node_id, &remote_cmd, BridgeJobAction::Pause)
+            .await
+        else {
+            panic!("expected JobUpdated from remote Pause");
+        };
+        assert_eq!(remote_paused.state, BridgeJobState::Paused);
+        assert!(remote_paused.can_resume);
+        assert!(!remote_paused.can_pause);
+
+        let BridgeResult::JobUpdated {
+            job: remote_resumed,
+        } = runtime
+            .handle_job_action(&remote_node_id, &remote_cmd, BridgeJobAction::Resume)
+            .await
+        else {
+            panic!("expected JobUpdated from remote Resume");
+        };
+        assert!(
+            matches!(
+                remote_resumed.state,
+                BridgeJobState::Pending | BridgeJobState::Running | BridgeJobState::Completed
+            ),
+            "unexpected state after remote Resume: {:?}",
+            remote_resumed.state
+        );
+        let remote_done = remote_host
+            .management()
+            .wait_in_workspace(&remote_cmd, Some("ws-remote"))
+            .await
+            .unwrap();
+        assert_eq!(remote_done.state, "completed");
+
+        drop(runtime);
+        remote_client.close().await;
+        remote_stop.cancel();
+        let _ = remote_server.await;
+        plugin_stop.cancel();
+        let _ = local_plugin_task.await;
+        let _ = remote_plugin_task.await;
+        remote_host.close().await.unwrap();
+        local_host.close().await.unwrap();
     }
 }
