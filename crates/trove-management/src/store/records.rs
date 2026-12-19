@@ -33,6 +33,9 @@ pub(crate) const KIND_INVENTORY_PENDING_EFFECT: &str = "inventory-pending-effect
 pub(crate) const KIND_ACCOUNT_IDENTITY_STATE: &str = "account-identity-state";
 pub const KIND_LOCAL_MEMBER_IDENTITY: &str = "local-member-identity";
 pub const KIND_SUBSCRIPTION_PROJECTION_QUARANTINE: &str = "subscription-projection-quarantine";
+pub const KIND_TARGET_PROJECTION_BODY_STATE: &str = "target-projection-body-state";
+pub const KIND_WORK_BODY_CONFLICT_FENCE: &str = "work-body-conflict-fence";
+const WORK_BODY_CONFLICT_FENCE_PROVIDER: &str = "work-body-conflict";
 pub const KIND_WORK_PROMOTION_PLAN: &str = "work-promotion-plan";
 pub(crate) const KIND_SUBSCRIPTION_ENABLED_CMD: &str = "subscription-enabled-cmd";
 pub(crate) const KIND_PAID_SYNC_PREVIEW: &str = "paid-sync-preview";
@@ -194,6 +197,57 @@ impl PersistedLocalMember {
         }
         Ok(())
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TargetProjectionBodyState {
+    pub version: u32,
+    pub workspace_id: String,
+    pub command_id: String,
+    pub target_key: String,
+    pub baseline: trove_core::library::catalog::projection::ObservedWorkBodyBaseline,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub conflicted: bool,
+}
+
+impl TargetProjectionBodyState {
+    pub fn validate(&self) -> Result<()> {
+        if self.version != EXT_VERSION {
+            return Err(Error::Schema);
+        }
+        text(&self.workspace_id, 256)?;
+        uuid(&self.command_id)?;
+        text(&self.target_key, 256)?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WorkBodyConflictFence {
+    pub version: u32,
+    pub workspace_id: String,
+    pub work_key: String,
+    pub command_id: String,
+    pub target_key: String,
+}
+
+impl WorkBodyConflictFence {
+    pub fn validate(&self) -> Result<()> {
+        if self.version != EXT_VERSION {
+            return Err(Error::Schema);
+        }
+        text(&self.workspace_id, 256)?;
+        text(&self.work_key, 4096)?;
+        uuid(&self.command_id)?;
+        text(&self.target_key, 256)?;
+        Ok(())
+    }
+}
+
+fn work_body_conflict_fence_remote_key(work_key: &str) -> String {
+    blake3::hash(work_key.as_bytes()).to_hex().to_string()
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1030,6 +1084,8 @@ pub(crate) fn is_internal_kind(kind: &str) -> bool {
             | KIND_ACCOUNT_IDENTITY_STATE
             | KIND_LOCAL_MEMBER_IDENTITY
             | KIND_SUBSCRIPTION_PROJECTION_QUARANTINE
+            | KIND_TARGET_PROJECTION_BODY_STATE
+            | KIND_WORK_BODY_CONFLICT_FENCE
             | KIND_WORK_PROMOTION_PLAN
             | KIND_SUBSCRIPTION_ENABLED_CMD
             | KIND_PAID_SYNC_PREVIEW
@@ -2275,6 +2331,124 @@ impl ManagementStore {
         )
     }
 
+    pub(crate) async fn target_projection_body_state(
+        &self,
+        workspace_id: &str,
+        command_id: &str,
+        target_key: &str,
+    ) -> Result<Option<TargetProjectionBodyState>> {
+        text(workspace_id, 256)?;
+        uuid(command_id)?;
+        text(target_key, 256)?;
+        let record: Option<TargetProjectionBodyState> = read_ext_in(
+            &self.connection,
+            KIND_TARGET_PROJECTION_BODY_STATE,
+            workspace_id,
+            command_id,
+            target_key,
+        )
+        .await?;
+        if let Some(ref state) = record {
+            state.validate()?;
+        }
+        Ok(record)
+    }
+
+    pub(crate) async fn save_target_projection_body_state(
+        &self,
+        state: &TargetProjectionBodyState,
+    ) -> Result<()> {
+        state.validate()?;
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            upsert_ext_in(
+                &tx,
+                KIND_TARGET_PROJECTION_BODY_STATE,
+                &state.workspace_id,
+                &state.command_id,
+                &state.target_key,
+                state,
+            )
+            .await
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    pub(crate) async fn clear_target_projection_body_state(
+        &self,
+        workspace_id: &str,
+        command_id: &str,
+        target_key: &str,
+    ) -> Result<()> {
+        text(workspace_id, 256)?;
+        uuid(command_id)?;
+        text(target_key, 256)?;
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            delete_ext_in(
+                &tx,
+                KIND_TARGET_PROJECTION_BODY_STATE,
+                workspace_id,
+                command_id,
+                target_key,
+            )
+            .await
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    pub(crate) async fn work_body_conflict_fence(
+        &self,
+        workspace_id: &str,
+        work_key: &str,
+    ) -> Result<Option<WorkBodyConflictFence>> {
+        text(workspace_id, 256)?;
+        text(work_key, 4096)?;
+        let remote_key = work_body_conflict_fence_remote_key(work_key);
+        let record: Option<WorkBodyConflictFence> = read_ext_in(
+            &self.connection,
+            KIND_WORK_BODY_CONFLICT_FENCE,
+            workspace_id,
+            WORK_BODY_CONFLICT_FENCE_PROVIDER,
+            &remote_key,
+        )
+        .await?;
+        if let Some(ref fence) = record {
+            fence.validate()?;
+            if fence.work_key != work_key {
+                return Err(Error::Schema);
+            }
+        }
+        Ok(record)
+    }
+
+    pub(crate) async fn save_work_body_conflict_fence(
+        &self,
+        fence: &WorkBodyConflictFence,
+    ) -> Result<()> {
+        fence.validate()?;
+        let remote_key = work_body_conflict_fence_remote_key(&fence.work_key);
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            upsert_ext_in(
+                &tx,
+                KIND_WORK_BODY_CONFLICT_FENCE,
+                &fence.workspace_id,
+                WORK_BODY_CONFLICT_FENCE_PROVIDER,
+                &remote_key,
+                fence,
+            )
+            .await
+        }
+        .await;
+        finish(tx, result).await
+    }
+
     pub(crate) async fn record_projection_quarantine(
         &self,
         record: &SubscriptionProjectionQuarantine,
@@ -2544,6 +2718,28 @@ pub(super) async fn validate_offline_row(
             if record.workspace_id != row.workspace
                 || record.provider_id != row.provider
                 || expected_remote != row.remote_key
+            {
+                return Err(Error::Schema);
+            }
+            Ok(())
+        }
+        KIND_TARGET_PROJECTION_BODY_STATE => {
+            let state: TargetProjectionBodyState = decode_ext(&row.payload)?;
+            state.validate()?;
+            if state.workspace_id != row.workspace
+                || state.command_id != row.provider
+                || state.target_key != row.remote_key
+            {
+                return Err(Error::Schema);
+            }
+            Ok(())
+        }
+        KIND_WORK_BODY_CONFLICT_FENCE => {
+            let fence: WorkBodyConflictFence = decode_ext(&row.payload)?;
+            fence.validate()?;
+            if fence.workspace_id != row.workspace
+                || row.provider != WORK_BODY_CONFLICT_FENCE_PROVIDER
+                || work_body_conflict_fence_remote_key(&fence.work_key) != row.remote_key
             {
                 return Err(Error::Schema);
             }

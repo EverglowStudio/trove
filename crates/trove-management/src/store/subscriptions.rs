@@ -2444,6 +2444,8 @@ impl ManagementStore {
                 capture_replay: None,
                 view: view.cloned(),
                 view_frozen: true,
+                replaced_by_command_id: None,
+                replaces_command_id: None,
             };
             let mut row = binding::ActiveModel {
                 command_id: Set(command.clone()),

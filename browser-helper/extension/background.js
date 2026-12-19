@@ -37,6 +37,8 @@ import { registerInstalledAdapters } from "./adapters/installed.js";
 const RECONNECT = "trove-native-reconnect";
 const UI_PREFS_KEY = "troveUiPrefsV1";
 const UNCONFIRMED_OPS_SESSION_KEY = "troveUnconfirmedOpsV1";
+const JOB_REPLACEMENTS_SESSION_KEY = "troveJobReplacementsV1";
+const MAX_JOB_REPLACEMENTS = 256;
 const PREVIEW_HEADER_RULE_ID_START = 10001;
 const PREVIEW_HEADER_RULE_ID_END = PREVIEW_HEADER_RULE_ID_START + MAX_PREVIEW_HEADER_RULES - 1;
 const MAX_VIEW_MODE_SITES = 128;
@@ -189,6 +191,7 @@ const receiptStep = (action) => sendBridgeRpc(action, BRIDGE_RPC_TIMEOUT_MS, uui
 const receipts = new CaptureReceipts(chrome.storage.session, broadcastBridgeState, receiptStep);
 const relayReceipts = new RelayReceipts(chrome.storage.session, broadcastBridgeState, receiptStep);
 const unconfirmedOps = new Map();
+const jobReplacements = new Map();
 const importRelay = createRelayImport({
   sendBridgeRpc,
   observeImport: (action, id) => relayReceipts.observe(action, id),
@@ -1251,6 +1254,110 @@ function notifyTabObservationsUpdated(tabId) {
   } catch { /* No popup or SidePanel currently listening. */ }
 }
 
+function persistJobReplacements() {
+  if (typeof chrome?.storage?.session?.set !== "function") return;
+  try {
+    void Promise.resolve(
+      chrome.storage.session.set({
+        [JOB_REPLACEMENTS_SESSION_KEY]: Object.fromEntries([...jobReplacements.entries()].slice(-MAX_JOB_REPLACEMENTS))
+      })
+    ).catch(() => {});
+  } catch { /* Best-effort session persistence. */ }
+}
+
+let jobReplacementsHydrationPromise = null;
+function hydrateJobReplacements() {
+  if (jobReplacementsHydrationPromise) return jobReplacementsHydrationPromise;
+  jobReplacementsHydrationPromise = (async () => {
+    if (typeof chrome?.storage?.session?.get !== "function") return;
+    try {
+      const stored = await chrome.storage.session.get(JOB_REPLACEMENTS_SESSION_KEY);
+      const map = stored?.[JOB_REPLACEMENTS_SESSION_KEY];
+      if (!map || typeof map !== "object" || Array.isArray(map)) return;
+      for (const [key, nextId] of Object.entries(map).slice(-MAX_JOB_REPLACEMENTS)) {
+        if (typeof key === "string" && key.includes("/") && typeof nextId === "string" && nextId.length > 0 && !jobReplacements.has(key)) {
+          jobReplacements.set(key, nextId);
+        }
+      }
+      while (jobReplacements.size > MAX_JOB_REPLACEMENTS) {
+        jobReplacements.delete(jobReplacements.keys().next().value);
+      }
+      if (jobReplacements.size > 0) {
+        bridgeState = { ...bridgeState, job_replacements: Object.fromEntries(jobReplacements) };
+      }
+    } catch { /* Ignore unavailable session storage. */ }
+  })();
+  return jobReplacementsHydrationPromise;
+}
+
+function recordJobReplacement(nodeId, oldCommandId, newCommandId) {
+  if (typeof nodeId !== "string" || !nodeId
+      || typeof oldCommandId !== "string" || !oldCommandId
+      || typeof newCommandId !== "string" || !newCommandId
+      || oldCommandId === newCommandId) {
+    return false;
+  }
+  const key = `${nodeId}/${oldCommandId}`;
+  if (jobReplacements.get(key) === newCommandId) return false;
+  jobReplacements.set(key, newCommandId);
+  while (jobReplacements.size > MAX_JOB_REPLACEMENTS) {
+    jobReplacements.delete(jobReplacements.keys().next().value);
+  }
+  persistJobReplacements();
+  bridgeState = { ...bridgeState, job_replacements: Object.fromEntries(jobReplacements) };
+  return true;
+}
+
+function deleteJobReplacement(nodeId, oldCommandId) {
+  if (typeof nodeId !== "string" || !nodeId || typeof oldCommandId !== "string" || !oldCommandId) {
+    return false;
+  }
+  const key = `${nodeId}/${oldCommandId}`;
+  if (!jobReplacements.delete(key)) return false;
+  persistJobReplacements();
+  bridgeState = { ...bridgeState, job_replacements: Object.fromEntries(jobReplacements) };
+  return true;
+}
+
+function pruneReplacementsTargeting(nodeId, targetCommandId) {
+  if (typeof nodeId !== "string" || !nodeId || typeof targetCommandId !== "string" || !targetCommandId) {
+    return false;
+  }
+  const prefix = `${nodeId}/`;
+  let changed = false;
+  for (const [k, v] of [...jobReplacements.entries()]) {
+    if (k.startsWith(prefix) && v === targetCommandId) {
+      jobReplacements.delete(k);
+      changed = true;
+    }
+  }
+  if (changed) {
+    persistJobReplacements();
+    bridgeState = { ...bridgeState, job_replacements: Object.fromEntries(jobReplacements) };
+  }
+  return changed;
+}
+
+function observeJobReplacementsFromList(jobs) {
+  let changed = false;
+  for (const job of jobs ?? []) {
+    if (!job || typeof job !== "object") continue;
+    if (typeof job.replaced_by_command_id === "string" && job.replaced_by_command_id) {
+      changed = recordJobReplacement(job.node_id, job.command_id, job.replaced_by_command_id) || changed;
+    } else if (job.can_retry === true) {
+      changed = deleteJobReplacement(job.node_id, job.command_id) || changed;
+    }
+    if (typeof job.replaces_command_id === "string" && job.replaces_command_id) {
+      if (!(job.state === "cancelled" && !job.replaced_by_command_id)) {
+        changed = recordJobReplacement(job.node_id, job.replaces_command_id, job.command_id) || changed;
+      }
+    } else if (job.state === "cancelled") {
+      changed = pruneReplacementsTargeting(job.node_id, job.command_id) || changed;
+    }
+  }
+  return changed;
+}
+
 function persistUnconfirmedOps() {
   if (typeof chrome?.storage?.session?.set !== "function") return;
   try {
@@ -1871,13 +1978,47 @@ async function open() {
           }
         }
         if (frame.result?.type === "bridge_state" && frame.result.state) {
-          bridgeState = frame.result.state;
+          observeJobReplacementsFromList(frame.result.state.jobs);
+          bridgeState = {
+            ...frame.result.state,
+            job_replacements: Object.fromEntries(jobReplacements)
+          };
           stateChanged = true;
         } else if (frame.result?.type === "preferences" && frame.result.preferences) {
           bridgeState = { ...bridgeState, preferences: frame.result.preferences };
           stateChanged = true;
         } else if (frame.result?.type === "job_updated" && frame.result.job) {
-          if (upsertBridgeStateJob(frame.result.job)) {
+          const updated = frame.result.job;
+          const requestedOldId = pending?.action?.kind === "job_action"
+            && pending.action.job_action === "retry"
+            && pending.action.node_id === updated.node_id
+            && pending.action.command_id !== updated.command_id
+            ? pending.action.command_id
+            : null;
+          const replacedOldId = updated.replaces_command_id || requestedOldId;
+          if (replacedOldId) {
+            recordJobReplacement(updated.node_id, replacedOldId, updated.command_id);
+          }
+          if (updated.replaced_by_command_id) {
+            recordJobReplacement(updated.node_id, updated.command_id, updated.replaced_by_command_id);
+          }
+          if (upsertBridgeStateJob(updated)) {
+            if (replacedOldId) {
+              bridgeState = {
+                ...bridgeState,
+                jobs: (bridgeState.jobs ?? []).map((j) =>
+                  (j.node_id === updated.node_id && (j.run_command_id ?? j.command_id) === replacedOldId)
+                    ? { ...j, can_retry: false, replaced_by_command_id: updated.command_id }
+                    : j
+                ),
+                job_replacements: Object.fromEntries(jobReplacements)
+              };
+            } else if (jobReplacements.size > 0) {
+              bridgeState = {
+                ...bridgeState,
+                job_replacements: Object.fromEntries(jobReplacements)
+              };
+            }
             stateChanged = true;
           }
         } else if (frame.result?.type === "external_operation" && frame.result.result?.operation_id
@@ -1988,18 +2129,28 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     return false;
   }
   if (message?.type === "bridge_snapshot" && Object.keys(message).length === 1) {
-    void Promise.all([readUiPrefs(), hydrateUnconfirmedOps(), receipts.restore().catch(() => {}), relayReceipts.restore()]).then(([prefs]) => {
+    void Promise.all([readUiPrefs(), hydrateUnconfirmedOps(), hydrateJobReplacements(), receipts.restore().catch(() => {}), relayReceipts.restore()]).then(([prefs]) => {
       const connected = isBridgeConnected();
       const connecting = isPortOpen() && !connected;
+      const stateWithReplacements = {
+        ...bridgeState,
+        job_replacements: Object.fromEntries(jobReplacements)
+      };
       respond({
         connected,
         connecting,
-        state: bridgeState,
+        state: stateWithReplacements,
         prefs,
         ...taskSnapshot()
       });
     });
     return true;
+  }
+  if (message?.type === "record_job_replacement") {
+    const changed = recordJobReplacement(message.node_id, message.old_command_id, message.new_command_id);
+    if (changed) broadcastBridgeState();
+    respond({ ok: true });
+    return false;
   }
   if (message?.type === "bridge_reconnect" && Object.keys(message).length === 1) {
     void (async () => {
@@ -2246,6 +2397,7 @@ if (chrome.runtime?.onConnect?.addListener) {
 
 registerDevReload(chrome);
 void hydrateUnconfirmedOps();
+void hydrateJobReplacements();
 void receipts.restore().catch(() => {});
 void relayReceipts.restore();
 void sniffer.hydrate();

@@ -1631,6 +1631,111 @@ async fn capture_replay_spec_strictly_rejects_secret_headers_and_round_trips_bin
         .unwrap();
     assert!(untouched.capture_replay.is_none());
 
+    // 7. Comprehensive P0-1 matrix: case, separator, percent-encoding, and nested URL/JSON
+    //    token variants in page URL, media URL, Referer, Origin, and ObservedSnapshot MUST
+    //    all fail closed (`from_capture == None`), while clean public inputs succeed.
+    let token_variants = [
+        "https://capture.invalid/item?accessToken=SECRET_MARKER",
+        "https://capture.invalid/item?access-token=SECRET_MARKER",
+        "https://capture.invalid/item?access.token=SECRET_MARKER",
+        "https://capture.invalid/item?access%5Ftoken=SECRET_MARKER",
+        "https://capture.invalid/item?%61ccess%54oken=SECRET_MARKER",
+        "https://capture.invalid/item?next=https%3A%2F%2Fcdn.invalid%2Fv%3FaccessToken%3DSECRET_MARKER",
+        "https://capture.invalid/item?next=%2Fv%3FaccessToken%3DSECRET_MARKER",
+        "https://capture.invalid/item?meta=%7B%22accessToken%22%3A%22SECRET_MARKER%22%7D",
+        "https://capture.invalid/proxy/v.mp4%3FaccessToken%3DSECRET_MARKER",
+    ];
+    for variant in token_variants {
+        let mut bad_media = capture("browser");
+        bad_media.media[0].url = variant.into();
+        let mid = media_id(&bad_media, &bad_media.media[0]).unwrap();
+        assert!(
+            store::CaptureReplaySpec::from_capture(
+                &bad_media,
+                &mid,
+                &RouteSelection::Direct,
+                false
+            )
+            .is_none(),
+            "media url variant {variant} must not build replay spec"
+        );
+
+        let mut bad_page = capture("browser");
+        bad_page.page.url = variant.into();
+        let mid = media_id(&bad_page, &bad_page.media[0]).unwrap();
+        assert!(
+            store::CaptureReplaySpec::from_capture(&bad_page, &mid, &RouteSelection::Direct, false)
+                .is_none(),
+            "page url variant {variant} must not build replay spec"
+        );
+
+        let mut bad_ref = capture("browser");
+        bad_ref.media[0]
+            .headers
+            .values
+            .push(trove_browser_contract::CapturedHeader {
+                name: "referer".into(),
+                value: variant.into(),
+            });
+        let mid = media_id(&bad_ref, &bad_ref.media[0]).unwrap();
+        assert!(
+            store::CaptureReplaySpec::from_capture(&bad_ref, &mid, &RouteSelection::Direct, false)
+                .is_none(),
+            "referer variant {variant} must not build replay spec"
+        );
+
+        let mut bad_snap = capture("alpha");
+        bad_snap.observed_snapshot = Some(trove_browser_contract::ObservedSnapshot {
+            schema: "work_snapshot_v1".into(),
+            work_id: "w-1".into(),
+            canonical_url: "https://capture.invalid/work/1".into(),
+            author: Some(trove_browser_contract::ObservedAuthor {
+                id: "a-1".into(),
+                display_name: Some("Author".into()),
+                handle: None,
+                profile_url: Some("https://capture.invalid/author/1".into()),
+            }),
+            title: Some("[Artist] Clean Title [English]".into()),
+            body: None,
+            published_at: None,
+            tags: vec![],
+            assets: vec![trove_browser_contract::ObservedAsset {
+                asset_id: "asset-1".into(),
+                kind: trove_browser_contract::ObservedAssetKind::Image,
+                url: variant.into(),
+                display_name: None,
+                mime_type: None,
+                width: None,
+                height: None,
+                duration_ms: None,
+                bitrate_bps: None,
+                size_bytes: None,
+                index: None,
+            }],
+        });
+        let mid = media_id(&bad_snap, &bad_snap.media[0]).unwrap();
+        assert!(
+            store::CaptureReplaySpec::from_capture(&bad_snap, &mid, &RouteSelection::Direct, true)
+                .is_none(),
+            "snapshot asset variant {variant} must not build replay spec"
+        );
+    }
+
+    // Positive secret-free case with bracketed gallery title still succeeds.
+    let mut clean_gallery = capture("browser");
+    clean_gallery.page.title = "[Circle (Author)] Clean Gallery Vol. 4 [English]".into();
+    clean_gallery.page.url = "https://capture.invalid/g/123456/abcdef0123/?p=2".into();
+    let clean_mid = media_id(&clean_gallery, &clean_gallery.media[0]).unwrap();
+    assert!(
+        store::CaptureReplaySpec::from_capture(
+            &clean_gallery,
+            &clean_mid,
+            &RouteSelection::Direct,
+            false
+        )
+        .is_some()
+    );
+
     drop(jobs);
     drop(store);
     platform.close().await.unwrap();

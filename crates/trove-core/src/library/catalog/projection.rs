@@ -56,6 +56,7 @@ const BODY_CONFLICT_NEWLY_CREATED: &str = "newly created work body was concurren
 const BODY_CONFLICT_LOCKED: &str =
     "work body became locked concurrently during publication body write";
 const BODY_CONFLICT_EDIT: &str = "publication work body was concurrently modified";
+const BODY_CONFLICT_SUMMARY: &str = "work summary was concurrently modified during publication";
 
 /// Returns true when a Connect `Aborted` error represents a semantic work-body
 /// content/lock conflict rather than a retryable catalog graph version CAS race.
@@ -65,8 +66,47 @@ pub fn is_body_conflict_abort(error: &ConnectError) -> bool {
     error.code == ErrorCode::Aborted
         && matches!(
             error.message.as_deref(),
-            Some(BODY_CONFLICT_NEWLY_CREATED | BODY_CONFLICT_LOCKED | BODY_CONFLICT_EDIT)
+            Some(
+                BODY_CONFLICT_NEWLY_CREATED
+                    | BODY_CONFLICT_LOCKED
+                    | BODY_CONFLICT_EDIT
+                    | BODY_CONFLICT_SUMMARY
+            )
         )
+}
+
+/// First-observed work body/summary baseline captured before a target mutates
+/// a Work. Persisted (using fixed-size hashes) across CAS retries, repairs,
+/// and restarts so an unrelated graph commit can proceed while any concurrent
+/// user edit to the Work's unlocked summary or long body is detected and never
+/// overwritten.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ObservedWorkBodyBaseline {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_summary_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_body_item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_body_version: Option<ItemVersion>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_body_text_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_body_item_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_provider_summary_hash: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_provider_body_hash: Option<String>,
+}
+
+fn body_text_hash(text: &str) -> String {
+    blake3::hash(text.as_bytes()).to_hex().to_string()
+}
+
+fn non_empty_text_hash(text: Option<&str>) -> Option<String> {
+    text.filter(|s| !s.is_empty()).map(body_text_hash)
 }
 
 enum ProjectionAttemptError {
@@ -601,6 +641,12 @@ fn derive_source_host(source_host: Option<&str>, source_url: Option<&str>) -> Op
 impl PublicationMetadata {
     pub fn work_external_id(&self) -> &ExternalId {
         &self.0.work.external_id
+    }
+
+    /// True when the metadata envelope explicitly supplies replacement body or
+    /// summary text (as opposed to omitting both fields).
+    pub fn replaces_body_text(&self) -> bool {
+        self.0.work.replaces_body_text()
     }
 
     /// Canonical Work `ExternalId` scoped under `(provider, account_scope)`.
@@ -1831,6 +1877,219 @@ impl Catalog<'_> {
             .await
     }
 
+    /// Capture the first-observed work summary and `trove:work_body` baseline
+    /// before this target applies its first graph or body mutation.
+    pub async fn capture_work_body_baseline(
+        &self,
+        provider: &str,
+        account_scope: Option<&str>,
+        public: &PublicationMetadata,
+        retained_work: Option<&Item>,
+        retained_body: Option<&Item>,
+    ) -> Result<ObservedWorkBodyBaseline, ConnectError> {
+        let norm_provider = publication_provider(provider);
+        let explicit_scope = AccountScope::from_optional(account_scope)?;
+        let effective_scope = public.effective_account_scope(norm_provider, &explicit_scope)?;
+        let existing_work = if let Some(work) = retained_work {
+            Some(work.clone())
+        } else {
+            let scoped_work_ext = identity::scoped_work_external_id(
+                norm_provider,
+                &effective_scope,
+                &public.0.work.external_id,
+            )?;
+            let matches = self
+                .lookup(Some(WORK_TYPE.into()), scoped_work_ext, String::new(), 2)
+                .await?;
+            match matches.entries.as_slice() {
+                [] => None,
+                [entry] => Some(self.library.get(entry.item.id.clone()).await?),
+                _ => {
+                    return Err(ConnectError::failed_precondition(
+                        "duplicate publication catalog record",
+                    ));
+                }
+            }
+        };
+
+        let expected_provider_summary_hash = public
+            .0
+            .work
+            .inline_summary()
+            .as_deref()
+            .map(body_text_hash);
+        let expected_provider_body_hash = public.0.work.body_document().map(body_text_hash);
+
+        let Some(work) = existing_work else {
+            return Ok(ObservedWorkBodyBaseline {
+                work_id: None,
+                initial_summary_hash: None,
+                initial_body_item_id: None,
+                initial_body_version: None,
+                initial_body_text_hash: None,
+                created_body_item_id: None,
+                expected_provider_summary_hash,
+                expected_provider_body_hash,
+            });
+        };
+
+        let initial_summary_hash = work
+            .properties
+            .get(SUMMARY_PROPERTY)
+            .and_then(Value::as_str)
+            .map(body_text_hash);
+
+        let existing_body = if retained_work.is_some() {
+            retained_body.cloned()
+        } else if work.summary.alive {
+            self.find_work_body(&work.summary.id).await?
+        } else {
+            None
+        };
+
+        let (initial_body_item_id, initial_body_version, initial_body_text_hash) =
+            if let Some(body) = existing_body {
+                let current = self
+                    .library
+                    .client
+                    .item_body_get(ItemBodyKey {
+                        space: self.library.space(),
+                        item_id: body.summary.id.clone(),
+                    })
+                    .await?;
+                (
+                    Some(body.summary.id),
+                    Some(current.state.applied_version),
+                    non_empty_text_hash(current.text.as_deref()),
+                )
+            } else {
+                (None, None, None)
+            };
+
+        Ok(ObservedWorkBodyBaseline {
+            work_id: Some(work.summary.id),
+            initial_summary_hash,
+            initial_body_item_id,
+            initial_body_version,
+            initial_body_text_hash,
+            created_body_item_id: None,
+            expected_provider_summary_hash,
+            expected_provider_body_hash,
+        })
+    }
+
+    /// Verify that a Work's current unlocked summary and `trove:work_body` have
+    /// not diverged from a previously observed baseline (or this target's own
+    /// intended provider text). Returns a semantic body-conflict `Aborted` error
+    /// if a concurrent edit is detected.
+    pub async fn verify_work_body_baseline(
+        &self,
+        provider: &str,
+        account_scope: Option<&str>,
+        public: &PublicationMetadata,
+        baseline: &ObservedWorkBodyBaseline,
+        retained_work: Option<&Item>,
+        retained_body: Option<&Item>,
+    ) -> Result<(), ConnectError> {
+        let work_item = if let Some(work) = retained_work {
+            Some(work.clone())
+        } else if let Some(work_id) = baseline.work_id.as_deref() {
+            match self.library.get(work_id.to_owned()).await {
+                Ok(item) => Some(item),
+                Err(error) if error.code == ErrorCode::NotFound => None,
+                Err(error) => return Err(error),
+            }
+        } else {
+            let norm_provider = publication_provider(provider);
+            let explicit_scope = AccountScope::from_optional(account_scope)?;
+            let effective_scope = public.effective_account_scope(norm_provider, &explicit_scope)?;
+            let scoped_work_ext = identity::scoped_work_external_id(
+                norm_provider,
+                &effective_scope,
+                &public.0.work.external_id,
+            )?;
+            let matches = self
+                .lookup(Some(WORK_TYPE.into()), scoped_work_ext, String::new(), 2)
+                .await?;
+            match matches.entries.as_slice() {
+                [] => None,
+                [entry] => Some(self.library.get(entry.item.id.clone()).await?),
+                _ => None,
+            }
+        };
+
+        let Some(work_item) = work_item else {
+            return Ok(());
+        };
+        if facts::is_field_locked(&facts::read_locked_fields(&work_item), "body") {
+            return Ok(());
+        }
+
+        let current_summary_hash = work_item
+            .properties
+            .get(SUMMARY_PROPERTY)
+            .and_then(Value::as_str)
+            .map(body_text_hash);
+        if current_summary_hash != baseline.initial_summary_hash
+            && current_summary_hash != baseline.expected_provider_summary_hash
+        {
+            return Err(ConnectError::aborted(BODY_CONFLICT_SUMMARY));
+        }
+
+        let current_body = if retained_work.is_some() {
+            retained_body.cloned()
+        } else if work_item.summary.alive {
+            self.find_work_body(&work_item.summary.id).await?
+        } else {
+            None
+        };
+
+        if let Some(init_body_id) = baseline.initial_body_item_id.as_deref() {
+            match current_body {
+                None => {
+                    if baseline.expected_provider_body_hash.is_some() {
+                        return Err(ConnectError::aborted(BODY_CONFLICT_EDIT));
+                    }
+                }
+                Some(body) => {
+                    if body.summary.id != init_body_id {
+                        return Err(ConnectError::aborted(BODY_CONFLICT_EDIT));
+                    }
+                    let current = self
+                        .library
+                        .client
+                        .item_body_get(ItemBodyKey {
+                            space: self.library.space(),
+                            item_id: body.summary.id,
+                        })
+                        .await?;
+                    let current_hash = non_empty_text_hash(current.text.as_deref());
+                    if current_hash != baseline.expected_provider_body_hash
+                        && Some(&current.state.applied_version)
+                            != baseline.initial_body_version.as_ref()
+                        && current_hash != baseline.initial_body_text_hash
+                    {
+                        return Err(ConnectError::aborted(BODY_CONFLICT_EDIT));
+                    }
+                }
+            }
+        } else if let Some(body) = current_body {
+            let current = self
+                .library
+                .client
+                .item_body_get(ItemBodyKey {
+                    space: self.library.space(),
+                    item_id: body.summary.id,
+                })
+                .await?;
+            let current_hash = non_empty_text_hash(current.text.as_deref());
+            if current_hash.is_some() && current_hash != baseline.expected_provider_body_hash {
+                return Err(ConnectError::aborted(BODY_CONFLICT_NEWLY_CREATED));
+            }
+        }
+        Ok(())
+    }
+
     /// Project an already-parsed zero-media work envelope with bounded CAS retries.
     pub async fn project_work_metadata(
         &self,
@@ -1838,6 +2097,27 @@ impl Catalog<'_> {
         view: Option<&ProviderViewSpec>,
         account_scope: Option<&str>,
         public: &PublicationMetadata,
+    ) -> Result<String, ConnectError> {
+        let mut baseline = None;
+        self.project_work_metadata_with_baseline(
+            provider,
+            view,
+            account_scope,
+            public,
+            &mut baseline,
+        )
+        .await
+    }
+
+    /// Project an already-parsed zero-media work envelope with bounded CAS retries
+    /// while preserving a caller-tracked first-observed work body baseline.
+    pub async fn project_work_metadata_with_baseline(
+        &self,
+        provider: &str,
+        view: Option<&ProviderViewSpec>,
+        account_scope: Option<&str>,
+        public: &PublicationMetadata,
+        baseline: &mut Option<ObservedWorkBodyBaseline>,
     ) -> Result<String, ConnectError> {
         let mut version = self.library.state().await?.applied_version;
         for retry in 0..=MAX_PROJECTION_CAS_RETRIES {
@@ -1848,6 +2128,7 @@ impl Catalog<'_> {
                     account_scope,
                     public,
                     version.clone(),
+                    baseline,
                 )
                 .await
             {
@@ -1881,12 +2162,42 @@ impl Catalog<'_> {
         public: &PublicationMetadata,
         version: ItemVersion,
     ) -> Result<String, ConnectError> {
-        self.project_work_metadata_at_inner(provider, view, account_scope, public, version)
-            .await
-            .map_err(|err| match err {
-                ProjectionAttemptError::GraphCasConflict { error, .. }
-                | ProjectionAttemptError::Other(error) => error,
-            })
+        let mut baseline = None;
+        self.project_work_metadata_at_with_baseline(
+            provider,
+            view,
+            account_scope,
+            public,
+            version,
+            &mut baseline,
+        )
+        .await
+    }
+
+    /// Project a zero-media work envelope against an observed catalog version,
+    /// enforcing a caller-tracked first-observed work body baseline.
+    pub async fn project_work_metadata_at_with_baseline(
+        &self,
+        provider: &str,
+        view: Option<&ProviderViewSpec>,
+        account_scope: Option<&str>,
+        public: &PublicationMetadata,
+        version: ItemVersion,
+        baseline: &mut Option<ObservedWorkBodyBaseline>,
+    ) -> Result<String, ConnectError> {
+        self.project_work_metadata_at_inner(
+            provider,
+            view,
+            account_scope,
+            public,
+            version,
+            baseline,
+        )
+        .await
+        .map_err(|err| match err {
+            ProjectionAttemptError::GraphCasConflict { error, .. }
+            | ProjectionAttemptError::Other(error) => error,
+        })
     }
 
     async fn project_work_metadata_at_inner(
@@ -1896,6 +2207,7 @@ impl Catalog<'_> {
         account_scope: Option<&str>,
         public: &PublicationMetadata,
         version: ItemVersion,
+        baseline: &mut Option<ObservedWorkBodyBaseline>,
     ) -> Result<String, ProjectionAttemptError> {
         nonempty(provider, 1024, "publication provider")?;
         if public.has_media() {
@@ -1903,6 +2215,24 @@ impl Catalog<'_> {
                 "publication with media requires a PublishedFile; use project_metadata",
             )
             .into());
+        }
+        if public.replaces_body_text() {
+            if let Some(existing) = baseline.as_ref() {
+                self.verify_work_body_baseline(
+                    provider,
+                    account_scope,
+                    public,
+                    existing,
+                    None,
+                    None,
+                )
+                .await?;
+            } else {
+                *baseline = Some(
+                    self.capture_work_body_baseline(provider, account_scope, public, None, None)
+                        .await?,
+                );
+            }
         }
         let (work_ref, plan) = self
             .plan_work_publication(provider, view, account_scope, public, None)
@@ -1928,14 +2258,26 @@ impl Catalog<'_> {
                 .cloned()
                 .ok_or_else(|| ConnectError::internal("missing created work item"))?,
         };
-        self.finalize_publication_body(
+        let created_body_id = progress
+            .created_items
+            .get(WORK_BODY_TEMP_ID)
+            .map(String::as_str);
+        if let Some(b) = baseline.as_mut() {
+            if b.work_id.is_none() {
+                b.work_id = Some(work_id.clone());
+            }
+            if let Some(created) = created_body_id {
+                b.created_body_item_id = Some(created.to_owned());
+            }
+        }
+        self.finalize_publication_body_inner(
+            Some(provider),
+            account_scope,
             public,
             Some(&work_id),
-            progress
-                .created_items
-                .get(WORK_BODY_TEMP_ID)
-                .map(String::as_str),
+            created_body_id,
             &progress.version,
+            baseline.as_ref(),
         )
         .await
         .map_err(|error| {
@@ -1973,10 +2315,32 @@ impl Catalog<'_> {
         public: &PublicationMetadata,
         cache: &mut Option<ProjectedWorkCache>,
     ) -> Result<(), ConnectError> {
+        let mut baseline = None;
+        self.project_metadata_cached_with_baseline(provider, file, public, cache, &mut baseline)
+            .await
+    }
+
+    /// Apply an already parsed envelope with bounded CAS retries, work cache,
+    /// and a caller-tracked first-observed work body baseline.
+    pub async fn project_metadata_cached_with_baseline(
+        &self,
+        provider: &str,
+        file: PublishedFile<'_>,
+        public: &PublicationMetadata,
+        cache: &mut Option<ProjectedWorkCache>,
+        baseline: &mut Option<ObservedWorkBodyBaseline>,
+    ) -> Result<(), ConnectError> {
         let mut version = self.library.state().await?.applied_version;
         for retry in 0..=MAX_PROJECTION_CAS_RETRIES {
             match self
-                .project_metadata_at_cached_inner(provider, file, public, version.clone(), cache)
+                .project_metadata_at_cached_inner(
+                    provider,
+                    file,
+                    public,
+                    version.clone(),
+                    cache,
+                    baseline,
+                )
                 .await
             {
                 Ok(()) => return Ok(()),
@@ -2027,7 +2391,30 @@ impl Catalog<'_> {
         version: ItemVersion,
         cache: &mut Option<ProjectedWorkCache>,
     ) -> Result<(), ConnectError> {
-        self.project_metadata_at_cached_inner(provider, file, public, version, cache)
+        let mut baseline = None;
+        self.project_metadata_at_cached_with_baseline(
+            provider,
+            file,
+            public,
+            version,
+            cache,
+            &mut baseline,
+        )
+        .await
+    }
+
+    /// Apply against an observed catalog version, using `cache` and enforcing
+    /// a caller-tracked first-observed work body baseline.
+    pub async fn project_metadata_at_cached_with_baseline(
+        &self,
+        provider: &str,
+        file: PublishedFile<'_>,
+        public: &PublicationMetadata,
+        version: ItemVersion,
+        cache: &mut Option<ProjectedWorkCache>,
+        baseline: &mut Option<ObservedWorkBodyBaseline>,
+    ) -> Result<(), ConnectError> {
+        self.project_metadata_at_cached_inner(provider, file, public, version, cache, baseline)
             .await
             .map_err(|err| match err {
                 ProjectionAttemptError::GraphCasConflict { error, .. }
@@ -2042,6 +2429,7 @@ impl Catalog<'_> {
         public: &PublicationMetadata,
         version: ItemVersion,
         cache: &mut Option<ProjectedWorkCache>,
+        baseline: &mut Option<ObservedWorkBodyBaseline>,
     ) -> Result<(), ProjectionAttemptError> {
         nonempty(provider, 1024, "publication provider")?;
         let norm_provider = publication_provider(provider);
@@ -2066,6 +2454,31 @@ impl Catalog<'_> {
             default_role,
             &public.0,
         )?;
+
+        if public.replaces_body_text() {
+            if let Some(existing) = baseline.as_ref() {
+                self.verify_work_body_baseline(
+                    provider,
+                    file.account_scope,
+                    public,
+                    existing,
+                    None,
+                    None,
+                )
+                .await?;
+            } else {
+                *baseline = Some(
+                    self.capture_work_body_baseline(
+                        provider,
+                        file.account_scope,
+                        public,
+                        None,
+                        None,
+                    )
+                    .await?,
+                );
+            }
+        }
 
         if let Some(cached) = cache.as_ref()
             && cached.workspace_id == workspace_id
@@ -2097,13 +2510,19 @@ impl Catalog<'_> {
                         ProjectionAttemptError::Other(error)
                     }
                 })?;
-            self.finalize_publication_body_scoped(
-                provider,
+            if let Some(b) = baseline.as_mut()
+                && b.work_id.is_none()
+            {
+                b.work_id = Some(work_id.clone());
+            }
+            self.finalize_publication_body_inner(
+                Some(provider),
                 file.account_scope,
                 public,
                 Some(&work_id),
                 None,
                 &progress.version,
+                baseline.as_ref(),
             )
             .await
             .map_err(|error| {
@@ -2132,6 +2551,7 @@ impl Catalog<'_> {
                 file,
                 public,
                 None,
+                None,
                 &BTreeSet::new(),
                 None,
             )
@@ -2157,16 +2577,26 @@ impl Catalog<'_> {
                 .cloned()
                 .ok_or_else(|| ConnectError::internal("missing created work item"))?,
         };
-        self.finalize_publication_body_scoped(
-            provider,
+        let created_body_id = progress
+            .created_items
+            .get(WORK_BODY_TEMP_ID)
+            .map(String::as_str);
+        if let Some(b) = baseline.as_mut() {
+            if b.work_id.is_none() {
+                b.work_id = Some(work_id.clone());
+            }
+            if let Some(created) = created_body_id {
+                b.created_body_item_id = Some(created.to_owned());
+            }
+        }
+        self.finalize_publication_body_inner(
+            Some(provider),
             file.account_scope,
             public,
             Some(&work_id),
-            progress
-                .created_items
-                .get(WORK_BODY_TEMP_ID)
-                .map(String::as_str),
+            created_body_id,
             &progress.version,
+            baseline.as_ref(),
         )
         .await
         .map_err(|error| {
@@ -2208,6 +2638,7 @@ impl Catalog<'_> {
             work_id,
             created_work_body_id,
             expected_graph_version,
+            None,
         )
         .await
     }
@@ -2231,10 +2662,39 @@ impl Catalog<'_> {
             work_id,
             created_work_body_id,
             expected_graph_version,
+            None,
         )
         .await
     }
 
+    /// Account-scoped variant of `finalize_publication_body` that verifies the
+    /// Work's unlocked summary and body against `baseline` so unrelated graph
+    /// commits proceed while any concurrent user body/summary edit aborts with
+    /// a semantic body conflict.
+    #[allow(clippy::too_many_arguments)]
+    pub async fn finalize_publication_body_with_baseline(
+        &self,
+        provider: &str,
+        account_scope: Option<&str>,
+        metadata: &PublicationMetadata,
+        work_id: Option<&str>,
+        created_work_body_id: Option<&str>,
+        expected_graph_version: &ItemVersion,
+        baseline: Option<&ObservedWorkBodyBaseline>,
+    ) -> Result<(), ConnectError> {
+        self.finalize_publication_body_inner(
+            Some(provider),
+            account_scope,
+            metadata,
+            work_id,
+            created_work_body_id,
+            expected_graph_version,
+            baseline,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn finalize_publication_body_inner(
         &self,
         provider: Option<&str>,
@@ -2243,6 +2703,7 @@ impl Catalog<'_> {
         work_id: Option<&str>,
         created_work_body_id: Option<&str>,
         expected_graph_version: &ItemVersion,
+        baseline: Option<&ObservedWorkBodyBaseline>,
     ) -> Result<(), ConnectError> {
         self.finalize_publication_body_with_hook(
             provider,
@@ -2251,6 +2712,7 @@ impl Catalog<'_> {
             work_id,
             created_work_body_id,
             expected_graph_version,
+            baseline,
             || async {},
         )
         .await
@@ -2265,6 +2727,7 @@ impl Catalog<'_> {
         work_id: Option<&str>,
         created_work_body_id: Option<&str>,
         expected_graph_version: &ItemVersion,
+        baseline: Option<&ObservedWorkBodyBaseline>,
         before_body_edit: F,
     ) -> Result<(), ConnectError>
     where
@@ -2275,14 +2738,11 @@ impl Catalog<'_> {
             return Ok(());
         };
         facts::validate_public_text(body_text, "work body")?;
-        if self.library.state().await?.applied_version != *expected_graph_version {
-            return Err(ConnectError::aborted(
-                "catalog changed before finalizing publication work body",
-            ));
-        }
 
-        // Always resolve the parent Work so the `body` lock is verified even
-        // when `created_work_body_id` was supplied.
+        // Always resolve the parent Work first so concurrent user body/summary
+        // edits are classified as semantic body conflicts even when the catalog
+        // graph version also advanced (e.g. `patch_work_metadata` updating
+        // `trove:summary` alongside `trove:work_body`).
         let resolved_work_id = if let Some(id) = work_id {
             id.to_owned()
         } else {
@@ -2304,21 +2764,62 @@ impl Catalog<'_> {
             work.item.id.clone()
         };
 
+        let graph_version_before_read = self.library.state().await?.applied_version;
         let work_item = self.library.get(resolved_work_id.clone()).await?;
+        if !work_item.summary.alive {
+            return Err(ConnectError::aborted(
+                "parent work is no longer alive before finalizing publication work body",
+            ));
+        }
         if facts::is_field_locked(&facts::read_locked_fields(&work_item), "body") {
             return Ok(());
         }
 
+        if let Some(baseline) = baseline {
+            let current_summary_hash = work_item
+                .properties
+                .get(SUMMARY_PROPERTY)
+                .and_then(Value::as_str)
+                .map(body_text_hash);
+            if current_summary_hash != baseline.initial_summary_hash
+                && current_summary_hash != baseline.expected_provider_summary_hash
+            {
+                return Err(ConnectError::aborted(BODY_CONFLICT_SUMMARY));
+            }
+        }
+
+        let attached_body = self.find_work_body(&resolved_work_id).await?;
         let body_id = if let Some(id) = created_work_body_id {
+            if let Some(attached) = attached_body.as_ref()
+                && attached.summary.id != id
+            {
+                return Err(ConnectError::aborted(BODY_CONFLICT_EDIT));
+            }
+            if attached_body.is_none() {
+                if baseline.is_some() {
+                    return Err(ConnectError::aborted(BODY_CONFLICT_EDIT));
+                }
+                return Err(ConnectError::aborted(
+                    "catalog changed before finalizing publication work body",
+                ));
+            }
             id.to_owned()
         } else {
-            self.find_work_body(&resolved_work_id)
-                .await?
-                .map(|item| item.summary.id)
-                .ok_or_else(|| {
+            attached_body.map(|item| item.summary.id).ok_or_else(|| {
+                if baseline.is_some() {
+                    ConnectError::aborted(BODY_CONFLICT_EDIT)
+                } else {
                     ConnectError::failed_precondition("work body missing after publication")
-                })?
+                }
+            })?
         };
+        if let Some(baseline) = baseline
+            && let Some(init_body_id) = baseline.initial_body_item_id.as_deref()
+            && body_id != init_body_id
+        {
+            return Err(ConnectError::aborted(BODY_CONFLICT_EDIT));
+        }
+
         let key = ItemBodyKey {
             space: self.library.space(),
             item_id: body_id.clone(),
@@ -2327,20 +2828,64 @@ impl Catalog<'_> {
         let prev_text = current.text.clone();
         let prev_version = current.state.applied_version.clone();
 
-        if self.library.state().await?.applied_version != *expected_graph_version {
-            return Err(ConnectError::aborted(
-                "catalog changed while reading publication work body",
-            ));
-        }
-        if created_work_body_id.is_some()
+        let newly_created = created_work_body_id.is_some()
+            || baseline.is_some_and(|b| b.initial_body_item_id.is_none());
+        if newly_created
             && prev_text
                 .as_deref()
                 .is_some_and(|existing| !existing.is_empty() && existing != body_text)
         {
             return Err(ConnectError::aborted(BODY_CONFLICT_NEWLY_CREATED));
         }
+        if let Some(baseline) = baseline
+            && baseline.initial_body_item_id.is_some()
+            && prev_text.as_deref() != Some(body_text)
+            && Some(&prev_version) != baseline.initial_body_version.as_ref()
+            && non_empty_text_hash(prev_text.as_deref()) != baseline.initial_body_text_hash
+        {
+            return Err(ConnectError::aborted(BODY_CONFLICT_EDIT));
+        }
         if prev_text.as_deref() == Some(body_text) {
             return Ok(());
+        }
+
+        let graph_version_after_read = self.library.state().await?.applied_version;
+        if baseline.is_none() && graph_version_after_read != *expected_graph_version {
+            return Err(ConnectError::aborted(
+                "catalog changed before finalizing publication work body",
+            ));
+        }
+        if graph_version_after_read != graph_version_before_read {
+            // Re-verify work summary, lock, and body attachment if the graph advanced
+            // during our read; unrelated graph commits may proceed safely.
+            let work_recheck = self.library.get(resolved_work_id.clone()).await?;
+            if !work_recheck.summary.alive {
+                return Err(ConnectError::aborted(
+                    "catalog changed while reading publication work body",
+                ));
+            }
+            if facts::is_field_locked(&facts::read_locked_fields(&work_recheck), "body") {
+                return Ok(());
+            }
+            if let Some(baseline) = baseline {
+                let current_summary_hash = work_recheck
+                    .properties
+                    .get(SUMMARY_PROPERTY)
+                    .and_then(Value::as_str)
+                    .map(body_text_hash);
+                if current_summary_hash != baseline.initial_summary_hash
+                    && current_summary_hash != baseline.expected_provider_summary_hash
+                {
+                    return Err(ConnectError::aborted(BODY_CONFLICT_SUMMARY));
+                }
+            }
+            let still_attached = self
+                .find_work_body(&resolved_work_id)
+                .await?
+                .is_some_and(|b| b.summary.id == body_id);
+            if !still_attached {
+                return Err(ConnectError::aborted(BODY_CONFLICT_EDIT));
+            }
         }
 
         before_body_edit().await;
@@ -2356,21 +2901,46 @@ impl Catalog<'_> {
                 }
             })?;
 
-        // Post-write linearizability guard (Codex P1-9): if a concurrent graph
-        // commit locked `body` while `item_body_edit` was in flight, roll the
-        // body back to its exact prior content (CAS-guarded on `after_version`
-        // so any newer user body edit is preserved) and abort cleanly.
-        if self.library.state().await?.applied_version != *expected_graph_version {
-            let work_after = self.library.get(resolved_work_id).await?;
-            if facts::is_field_locked(&facts::read_locked_fields(&work_after), "body") {
-                if let Some(old_text) = prev_text.as_deref()
-                    && let Some(applied_ver) = after_version.as_ref()
-                {
+        // Post-write linearizability guard: if a concurrent graph commit locked
+        // `body`, modified `trove:summary`, or detached `has_body` while
+        // `item_body_edit` was in flight, roll the body back to its exact prior
+        // content (CAS-guarded on `after_version` so any newer user body edit is
+        // preserved) and abort with a semantic body conflict.
+        let post_graph_version = self.library.state().await?.applied_version;
+        if post_graph_version != graph_version_after_read {
+            let work_after = self.library.get(resolved_work_id.clone()).await?;
+            let locked = facts::is_field_locked(&facts::read_locked_fields(&work_after), "body");
+            let summary_raced = baseline.is_some_and(|b| {
+                let current_summary_hash = work_after
+                    .properties
+                    .get(SUMMARY_PROPERTY)
+                    .and_then(Value::as_str)
+                    .map(body_text_hash);
+                current_summary_hash != b.initial_summary_hash
+                    && current_summary_hash != b.expected_provider_summary_hash
+            });
+            let detached = !work_after.summary.alive
+                || !self
+                    .find_work_body(&resolved_work_id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|b| b.summary.id == body_id);
+            if locked || summary_raced || detached {
+                if let Some(applied_ver) = after_version.as_ref() {
+                    let rollback_text = prev_text.as_deref().unwrap_or("");
                     let _ = self
-                        .write_work_body_text(&body_id, old_text, Some(applied_ver))
+                        .write_work_body_text(&body_id, rollback_text, Some(applied_ver))
                         .await;
                 }
-                return Err(ConnectError::aborted(BODY_CONFLICT_LOCKED));
+                let reason = if locked {
+                    BODY_CONFLICT_LOCKED
+                } else if summary_raced {
+                    BODY_CONFLICT_SUMMARY
+                } else {
+                    BODY_CONFLICT_EDIT
+                };
+                return Err(ConnectError::aborted(reason));
             }
         }
         Ok(())
@@ -2616,6 +3186,30 @@ impl Catalog<'_> {
         metadata: &PublicationMetadata,
         retained_work: Option<&Item>,
     ) -> Result<(ItemRef, PublicationPlan), ConnectError> {
+        self.plan_work_publication_with_retained_body(
+            provider,
+            view,
+            account_scope,
+            metadata,
+            retained_work,
+            None,
+        )
+        .await
+    }
+
+    /// Plan graph mutations for a zero-media work publication against a hidden
+    /// retained Work, supplying any pre-existing hidden `trove:has_body` edge
+    /// and `trove:work_body` item so `HAS_BODY_RELATION` cardinality `One` is
+    /// respected.
+    pub async fn plan_work_publication_with_retained_body(
+        &self,
+        provider: &str,
+        view: Option<&ProviderViewSpec>,
+        account_scope: Option<&str>,
+        metadata: &PublicationMetadata,
+        retained_work: Option<&Item>,
+        retained_body: Option<(&str, &Item)>,
+    ) -> Result<(ItemRef, PublicationPlan), ConnectError> {
         if metadata.has_media() {
             return Err(ConnectError::invalid_argument(
                 "plan_work_publication does not accept media envelopes",
@@ -2640,6 +3234,7 @@ impl Catalog<'_> {
                 &effective_scope,
                 &metadata.0,
                 retained_work,
+                retained_body,
                 &mut plan,
             )
             .await?;
@@ -2666,6 +3261,31 @@ impl Catalog<'_> {
         .await
     }
 
+    /// Plan a publication against a hidden retained Work, supplying any
+    /// pre-existing hidden `trove:has_body` edge and `trove:work_body` item
+    /// read inside the storage layer.
+    pub async fn plan_publication_with_retained_body(
+        &self,
+        provider: &str,
+        publication: PublishedFile<'_>,
+        metadata: &PublicationMetadata,
+        retained_work: Option<&Item>,
+        retained_body: Option<(&str, &Item)>,
+    ) -> Result<PublicationPlan, ConnectError> {
+        let (_, plan) = self
+            .plan_publication_resolved_with_file_transfers(
+                provider,
+                publication,
+                metadata,
+                retained_work,
+                retained_body,
+                &BTreeSet::new(),
+                None,
+            )
+            .await?;
+        Ok(plan)
+    }
+
     pub(super) async fn plan_publication_with_file_transfers(
         &self,
         provider: &str,
@@ -2681,6 +3301,7 @@ impl Catalog<'_> {
                 publication,
                 metadata,
                 retained_work,
+                None,
                 allowed_transfer_file_keys,
                 variant_key_override,
             )
@@ -2688,12 +3309,14 @@ impl Catalog<'_> {
         Ok(plan)
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn plan_publication_resolved_with_file_transfers(
         &self,
         provider: &str,
         publication: PublishedFile<'_>,
         metadata: &PublicationMetadata,
         retained_work: Option<&Item>,
+        retained_body: Option<(&str, &Item)>,
         allowed_transfer_file_keys: &BTreeSet<String>,
         variant_key_override: Option<&str>,
     ) -> Result<(ItemRef, PublicationPlan), ConnectError> {
@@ -2740,6 +3363,7 @@ impl Catalog<'_> {
                 &effective_scope,
                 public,
                 retained_work,
+                retained_body,
                 &mut plan,
             )
             .await?;
@@ -2859,6 +3483,7 @@ impl Catalog<'_> {
         effective_scope: &AccountScope,
         public: &PublicMetadata,
         retained_work: Option<&Item>,
+        retained_body: Option<(&str, &Item)>,
         plan: &mut PublicationPlan,
     ) -> Result<ItemRef, ConnectError> {
         let scoped_work_ext =
@@ -2918,6 +3543,9 @@ impl Catalog<'_> {
 
         if !body_locked && public.work.body_document().is_some() {
             let existing_body = match &work {
+                ItemRef::Id(_) if retained_work.is_some() => {
+                    retained_body.map(|(_, body)| body.clone())
+                }
                 ItemRef::Id(work_id) => self.find_work_body(work_id).await?,
                 ItemRef::Temp(_) => None,
             };
@@ -2961,15 +3589,20 @@ impl Catalog<'_> {
                     .await?;
                 }
             }
-        } else if !body_locked
-            && public.work.replaces_body_text()
-            && let ItemRef::Id(work_id) = &work
-            && let Some((edge_id, body)) = self.find_work_body_with_edge(work_id).await?
-        {
-            plan.mutations.push(ItemMutation::Unlink { edge_id });
-            plan.mutations.push(ItemMutation::Delete {
-                item: ItemRef::Id(body.summary.id),
-            });
+        } else if !body_locked && public.work.replaces_body_text() {
+            let existing_body_edge = match &work {
+                ItemRef::Id(_) if retained_work.is_some() => {
+                    retained_body.map(|(edge_id, body)| (edge_id.to_owned(), body.clone()))
+                }
+                ItemRef::Id(work_id) => self.find_work_body_with_edge(work_id).await?,
+                ItemRef::Temp(_) => None,
+            };
+            if let Some((edge_id, body)) = existing_body_edge {
+                plan.mutations.push(ItemMutation::Unlink { edge_id });
+                plan.mutations.push(ItemMutation::Delete {
+                    item: ItemRef::Id(body.summary.id),
+                });
+            }
         }
 
         // Both the account namespace and the view's default role are known only here.
@@ -3490,6 +4123,7 @@ mod tests {
                 Some(&work_id),
                 None,
                 &pinned_graph_ver,
+                None,
                 || async {
                     catalog
                         .patch_work_metadata(

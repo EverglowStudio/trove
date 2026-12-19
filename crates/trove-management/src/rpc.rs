@@ -151,6 +151,27 @@ impl Rpc {
             .cloned()
             .ok_or_else(|| ConnectError::permission_denied("library authority required"))
     }
+
+    /// Derive the effective workspace scope from trusted server-side authority:
+    /// - `serve_local` (`local_admin`) may omit or explicitly supply a workspace.
+    /// - A workspace-bound router (`workspace_scope` or `trash_scope`) ALWAYS enforces
+    ///   its bound workspace and rejects any conflicting request `workspace_id`.
+    /// - An unbound non-local router rejects privileged bulk/retry RPCs when
+    ///   `require_authority` is set, preventing unscoped remote escapes.
+    fn authorized_workspace(
+        &self,
+        context: &RequestContext,
+        requested: Option<&str>,
+        require_authority: bool,
+    ) -> std::result::Result<Option<String>, ConnectError> {
+        (self.authorize)(context)?;
+        if !self.local_admin && require_authority && self.bound_workspace().is_none() {
+            return Err(ConnectError::permission_denied(
+                "library authority required",
+            ));
+        }
+        self.resolve_workspace_filter(requested)
+    }
     async fn in_operation_scope<F: Future>(&self, future: F) -> F::Output {
         crate::runtime::operations::OPERATION_SCOPE
             .scope(
@@ -1078,8 +1099,10 @@ impl ManagementService for Rpc {
         context: RequestContext,
         request: ServiceRequest<'_, RetryJobRequest>,
     ) -> ServiceResult<impl Encodable<Job> + Send + use<'a>> {
-        (self.authorize)(&context)?;
-        let request = request.to_owned_message();
+        let mut request = request.to_owned_message();
+        let effective_ws =
+            self.authorized_workspace(&context, request.workspace_id.as_deref(), true)?;
+        request.workspace_id = effective_ws.clone();
         let return_on_admission = request.return_on_admission;
         let (target_command_id, execution) = self
             .finish("retry_job", self.management.retry_job(request))
@@ -1087,7 +1110,11 @@ impl ManagementService for Rpc {
             .body;
         if return_on_admission {
             return self
-                .finish("retry_job", self.management.job(&target_command_id))
+                .finish(
+                    "retry_job",
+                    self.management
+                        .job_in_workspace(&target_command_id, effective_ws.as_deref()),
+                )
                 .await;
         }
         execution
@@ -1096,26 +1123,35 @@ impl ManagementService for Rpc {
             .map(Response::new)
             .map_err(|e| e.connect_error())
     }
-    unary!(
-        repair_projections,
-        RepairProjectionsRequest,
-        RepairProjectionsResponse,
-        |m: Arc<Management>, r: RepairProjectionsRequest| async move {
-            m.repair_pending_projections(r.command_id.as_deref()).await
-        }
-    );
+    async fn repair_projections<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, RepairProjectionsRequest>,
+    ) -> ServiceResult<impl Encodable<RepairProjectionsResponse> + Send + use<'a>> {
+        let request = request.to_owned_message();
+        let effective_ws =
+            self.authorized_workspace(&context, request.workspace_id.as_deref(), true)?;
+        self.finish(
+            "repair_projections",
+            self.management.repair_pending_projections_in_workspace(
+                request.command_id.as_deref(),
+                effective_ws.as_deref(),
+            ),
+        )
+        .await
+    }
     async fn pause_job<'a>(
         &'a self,
         context: RequestContext,
         request: ServiceRequest<'_, JobKey>,
     ) -> ServiceResult<impl Encodable<Job> + Send + use<'a>> {
-        (self.authorize)(&context)?;
         let key = request.to_owned_message();
-        let workspace = self.resolve_workspace_filter(key.workspace_id.as_deref())?;
+        let effective_ws =
+            self.authorized_workspace(&context, key.workspace_id.as_deref(), false)?;
         self.finish(
             "pause_job",
             self.management
-                .pause_in_workspace(&key.command_id, workspace.as_deref()),
+                .pause_in_workspace(&key.command_id, effective_ws.as_deref()),
         )
         .await
     }
@@ -1124,13 +1160,13 @@ impl ManagementService for Rpc {
         context: RequestContext,
         request: ServiceRequest<'_, JobKey>,
     ) -> ServiceResult<impl Encodable<Job> + Send + use<'a>> {
-        (self.authorize)(&context)?;
         let key = request.to_owned_message();
-        let workspace = self.resolve_workspace_filter(key.workspace_id.as_deref())?;
+        let effective_ws =
+            self.authorized_workspace(&context, key.workspace_id.as_deref(), false)?;
         self.finish(
             "resume_job",
             self.management
-                .resume_in_workspace(&key.command_id, workspace.as_deref()),
+                .resume_in_workspace(&key.command_id, effective_ws.as_deref()),
         )
         .await
     }
@@ -1154,11 +1190,11 @@ impl ManagementService for Rpc {
         context: RequestContext,
         request: ServiceRequest<'_, JobKey>,
     ) -> ServiceResult<impl Encodable<Job> + Send + use<'a>> {
-        (self.authorize)(&context)?;
         let key = request.to_owned_message();
-        let workspace = self.resolve_workspace_filter(key.workspace_id.as_deref())?;
+        let effective_ws =
+            self.authorized_workspace(&context, key.workspace_id.as_deref(), false)?;
         self.management
-            .cancel_in_workspace(&key.command_id, workspace.as_deref())
+            .cancel_in_workspace(&key.command_id, effective_ws.as_deref())
             .with_subscriber(self.management.dispatch())
             .await
             .map(Response::new)
@@ -1169,13 +1205,13 @@ impl ManagementService for Rpc {
         context: RequestContext,
         request: ServiceRequest<'_, JobKey>,
     ) -> ServiceResult<impl Encodable<Job> + Send + use<'a>> {
-        (self.authorize)(&context)?;
         let key = request.to_owned_message();
-        let workspace = self.resolve_workspace_filter(key.workspace_id.as_deref())?;
+        let effective_ws =
+            self.authorized_workspace(&context, key.workspace_id.as_deref(), false)?;
         self.finish(
             "get_job",
             self.management
-                .job_in_workspace(&key.command_id, workspace.as_deref()),
+                .job_in_workspace(&key.command_id, effective_ws.as_deref()),
         )
         .await
     }
@@ -1184,13 +1220,13 @@ impl ManagementService for Rpc {
         context: RequestContext,
         request: ServiceRequest<'_, JobKey>,
     ) -> ServiceResult<impl Encodable<JobProgress> + Send + use<'a>> {
-        (self.authorize)(&context)?;
         let key = request.to_owned_message();
-        let workspace = self.resolve_workspace_filter(key.workspace_id.as_deref())?;
+        let effective_ws =
+            self.authorized_workspace(&context, key.workspace_id.as_deref(), false)?;
         self.finish(
             "get_job_progress",
             self.management
-                .progress_in_workspace(&key.command_id, workspace.as_deref()),
+                .progress_in_workspace(&key.command_id, effective_ws.as_deref()),
         )
         .await
     }
@@ -1199,12 +1235,12 @@ impl ManagementService for Rpc {
         context: RequestContext,
         request: ServiceRequest<'_, JobKey>,
     ) -> ServiceResult<connectrpc::ServiceStream<impl Encodable<JobProgress> + Send + use<>>> {
-        (self.authorize)(&context)?;
         let key = request.to_owned_message();
-        let workspace = self.resolve_workspace_filter(key.workspace_id.as_deref())?;
+        let effective_ws =
+            self.authorized_workspace(&context, key.workspace_id.as_deref(), false)?;
         let stream = self
             .finish("watch_job_progress", async {
-                if let Some(workspace_id) = workspace {
+                if let Some(workspace_id) = effective_ws {
                     let space = weft_storage::items::ItemSpaceKey {
                         app_id: "trove".into(),
                         workspace_id,
@@ -1275,11 +1311,16 @@ impl ManagementService for Rpc {
         context: RequestContext,
         request: ServiceRequest<'_, JobPage>,
     ) -> ServiceResult<impl Encodable<Jobs> + Send + use<'a>> {
-        (self.authorize)(&context)?;
         let mut request = request.to_owned_message();
-        request.workspace_id = self.resolve_workspace_filter(request.workspace_id.as_deref())?;
-        self.finish("list_jobs", self.management.jobs(request))
-            .await
+        let effective_ws =
+            self.authorized_workspace(&context, request.workspace_id.as_deref(), false)?;
+        request.workspace_id = effective_ws.clone();
+        self.finish(
+            "list_jobs",
+            self.management
+                .jobs_in_workspace(request, effective_ws.as_deref()),
+        )
+        .await
     }
     async fn list_job_targets<'a>(
         &'a self,

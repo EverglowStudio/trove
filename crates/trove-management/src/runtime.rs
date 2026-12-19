@@ -35,9 +35,9 @@ use crate::{
 };
 use futures::FutureExt;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     future::Future,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, Weak},
     time::Duration,
 };
 use tokio_util::sync::CancellationToken;
@@ -70,11 +70,6 @@ impl Execution {
         self.handed_off.load(std::sync::atomic::Ordering::Acquire)
     }
 }
-enum RetryReservation {
-    InFlight,
-    Replaced(Box<Execution>),
-}
-
 pub(crate) struct Admission {
     pub(crate) closed: bool,
     pub(crate) paused: bool,
@@ -85,7 +80,7 @@ pub(crate) struct Admission {
     executions: BTreeMap<String, Execution>,
     delegated: BTreeMap<String, progress::DelegatedExecution>,
     delegated_settled_attempts: BTreeMap<String, u64>,
-    retry_reservations: BTreeMap<String, RetryReservation>,
+    retry_in_flight: BTreeSet<String>,
 }
 
 /// Join handles for the 5 background owner loops so `demote_owner()` and
@@ -400,9 +395,9 @@ async fn run_projection_repairs(
                 let Some(manager) = manager.upgrade() else {
                     return Ok(());
                 };
-                match manager.repair_pending_projections(Some(&id)).await {
-                    Ok(resp) if resp.targets_remaining == 0 && resp.skipped_active == 0 => {}
-                    Ok(_) if attempts + 1 < MAX_BACKGROUND_PROJECTION_REPAIRS => {
+                match Box::pin(manager.repair_pending_projections_detailed(Some(&id), None)).await {
+                    Ok((_, false)) => {}
+                    Ok((_, true)) if attempts + 1 < MAX_BACKGROUND_PROJECTION_REPAIRS => {
                         let delay = Duration::from_secs((2u64 << attempts.min(4)).min(30));
                         queue
                             .lock()
@@ -441,35 +436,24 @@ async fn run_projection_repairs(
     }
 }
 
-struct RetryReservationGuard<'a> {
-    management: &'a Management,
+struct RetryInFlightGuard {
+    management: Arc<Management>,
     command_id: String,
-    armed: bool,
 }
 
-impl<'a> RetryReservationGuard<'a> {
-    fn disarm(mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for RetryReservationGuard<'_> {
+impl Drop for RetryInFlightGuard {
     fn drop(&mut self) {
-        if self.armed {
-            let mut admission = self
-                .management
-                .admission
-                .lock()
-                .expect("management admission");
-            if matches!(
-                admission.retry_reservations.get(&self.command_id),
-                Some(RetryReservation::InFlight)
-            ) {
-                admission.retry_reservations.remove(&self.command_id);
-            }
-        }
+        self.management
+            .admission
+            .lock()
+            .expect("management admission")
+            .retry_in_flight
+            .remove(&self.command_id);
     }
 }
+
+#[cfg(test)]
+type AsyncTestHook = Arc<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
 
 /// The native product coordinator borrows shared services. `close` pauses and
 /// joins ingest and releases every route; host then closes Host/routes/files/DB
@@ -488,6 +472,12 @@ pub struct Management {
     projection_repair_queue: Arc<Mutex<BTreeMap<String, (u8, tokio::time::Instant)>>>,
     projection_repair_wake: Arc<tokio::sync::Notify>,
     projection_repair_task: std::sync::OnceLock<Completion<()>>,
+    projection_repair_locks: Arc<Mutex<BTreeMap<String, Weak<tokio::sync::Mutex<()>>>>>,
+    retry_handoffs: TaskTracker,
+    #[cfg(test)]
+    pub(crate) retry_after_bind_hook: Arc<Mutex<Option<AsyncTestHook>>>,
+    #[cfg(test)]
+    pub(crate) start_before_remember_hook: Arc<Mutex<Option<AsyncTestHook>>>,
     #[cfg(test)]
     pub(crate) version_commit_hook: Mutex<
         Option<
@@ -1118,6 +1108,12 @@ impl Management {
             projection_repair_queue: Arc::new(Mutex::new(BTreeMap::new())),
             projection_repair_wake: Arc::new(tokio::sync::Notify::new()),
             projection_repair_task: Default::default(),
+            projection_repair_locks: Arc::new(Mutex::new(BTreeMap::new())),
+            retry_handoffs: TaskTracker::new(),
+            #[cfg(test)]
+            retry_after_bind_hook: Default::default(),
+            #[cfg(test)]
+            start_before_remember_hook: Default::default(),
             #[cfg(test)]
             version_commit_hook: Mutex::new(None),
             #[cfg(test)]
@@ -1153,7 +1149,7 @@ impl Management {
                 executions: BTreeMap::new(),
                 delegated: BTreeMap::new(),
                 delegated_settled_attempts: BTreeMap::new(),
-                retry_reservations: BTreeMap::new(),
+                retry_in_flight: BTreeSet::new(),
             }),
             stop,
             active_token: Mutex::new(None),
@@ -2724,23 +2720,65 @@ impl Management {
             .clone()
     }
 
+    pub(crate) fn projection_repair_lock(&self, command_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        let mut locks = self
+            .projection_repair_locks
+            .lock()
+            .expect("management projection repair locks");
+        if let Some(existing) = locks.get(command_id).and_then(Weak::upgrade) {
+            return existing;
+        }
+        locks.retain(|_, weak| weak.strong_count() > 0);
+        let lock = Arc::new(tokio::sync::Mutex::new(()));
+        locks.insert(command_id.to_owned(), Arc::downgrade(&lock));
+        lock
+    }
+
     pub async fn repair_pending_projections(
         &self,
         command_id: Option<&str>,
     ) -> Result<RepairProjectionsResponse> {
+        self.repair_pending_projections_in_workspace(command_id, None)
+            .await
+    }
+
+    pub async fn repair_pending_projections_in_workspace(
+        &self,
+        command_id: Option<&str>,
+        workspace_id: Option<&str>,
+    ) -> Result<RepairProjectionsResponse> {
+        Box::pin(self.repair_pending_projections_detailed(command_id, workspace_id))
+            .await
+            .map(|(resp, _)| resp)
+    }
+
+    async fn repair_pending_projections_detailed(
+        &self,
+        command_id: Option<&str>,
+        workspace_id: Option<&str>,
+    ) -> Result<(RepairProjectionsResponse, bool)> {
         let _work = self.admit_work()?;
         if let Some(id) = command_id {
             store::uuid(id)?;
         }
+        if let Some(ws) = workspace_id {
+            store::text(ws, 256)?;
+        }
         if !self.store.has_catalog() {
-            return Ok(RepairProjectionsResponse::default());
+            return Ok((RepairProjectionsResponse::default(), false));
         }
 
         let mut response = RepairProjectionsResponse::default();
+        let mut has_retryable_failure = false;
         let jobs = self.ingest.jobs();
 
         let ids: Vec<String> = if let Some(id) = command_id {
             let binding = self.store.binding(id).await?;
+            if let Some(ws) = workspace_id
+                && binding.request.space.workspace_id != ws
+            {
+                return Err(Error::NotFound);
+            }
             if binding.request.incremental.is_some() {
                 return Err(Error::Conflict);
             }
@@ -2749,14 +2787,21 @@ impl Management {
             let mut all = Vec::new();
             let mut after = String::new();
             loop {
-                let page = self.store.binding_ids(&after, store::MAX_PAGE).await?;
+                let (page, has_more) = if workspace_id.is_some() {
+                    self.store
+                        .filtered_binding_ids(&after, store::MAX_PAGE, None, None, workspace_id)
+                        .await?
+                } else {
+                    let page = self.store.binding_ids(&after, store::MAX_PAGE).await?;
+                    let has_more = page.len() == store::MAX_PAGE as usize;
+                    (page, has_more)
+                };
                 let Some(last) = page.last().cloned() else {
                     break;
                 };
                 after = last;
-                let full = page.len() == store::MAX_PAGE as usize;
                 all.extend(page);
-                if !full {
+                if !has_more {
                     break;
                 }
             }
@@ -2772,8 +2817,18 @@ impl Management {
                 Err(Error::NotFound) if command_id.is_none() => continue,
                 Err(error) => return Err(error),
             };
+            if let Some(ws) = workspace_id
+                && binding.request.space.workspace_id != ws
+            {
+                continue;
+            }
             if binding.request.incremental.is_some() {
                 continue;
+            }
+            let repair_lock = self.projection_repair_lock(&id);
+            let _repair_guard = repair_lock.lock().await;
+            if self.stop.is_cancelled() {
+                return Err(Error::Closed);
             }
             let active = self
                 .admission
@@ -2784,6 +2839,7 @@ impl Management {
                 .is_some_and(|e| e.done.completed().is_none());
             if active {
                 response.skipped_active += 1;
+                has_retryable_failure = true;
                 continue;
             }
             let record = match jobs.query(&binding.request.key).await {
@@ -2802,30 +2858,45 @@ impl Management {
             let library = self.store.library(&binding.request.space.workspace_id)?;
             let mut publications = match self.publication_consumer_checked(&binding).await {
                 Ok(publications) => publications,
-                Err(Error::NotFound) if command_id.is_none() => {
+                Err(Error::NotFound) => {
                     tracing::warn!(
                         target: "trove::management",
                         job_id = %id,
                         provider_id = %binding.request.plugin_id,
+                        artifact = %binding.request.artifact,
                         targets_remaining = before_pending,
-                        "skipping legacy unprojected targets because provider plugin is unregistered and view is not frozen"
+                        "leaving legacy unprojected targets pending because binding view is not frozen and pinned plugin artifact is unavailable"
                     );
-                    response.targets_remaining += before_pending;
-                    continue;
+                    let _ = self
+                        .store
+                        .set_job_diagnostic(&id, Some("projection_view_unverified"))
+                        .await;
+                    if command_id.is_none() {
+                        response.targets_remaining += before_pending;
+                        continue;
+                    }
+                    return Err(Error::NotFound);
                 }
                 Err(error) => return Err(error),
             };
-            let drain_result = publications
-                .drain_with_retry(&library, jobs, &binding.request, &self.stop)
-                .await;
+            let drain_result = Box::pin(publications.drain_with_retry(
+                &library,
+                jobs,
+                &binding.request,
+                &self.stop,
+            ))
+            .await;
+            let projected_now = publications.confirmed_projected();
             let after_pending = count_pending_projections(jobs, &binding.request.key).await?;
-            let projected_now = before_pending.saturating_sub(after_pending);
             response.targets_projected += projected_now;
             response.targets_remaining += after_pending;
-            if projected_now > 0 || (drain_result.is_ok() && after_pending == 0) {
+            if projected_now > 0 {
                 response.jobs_repaired += 1;
             }
             if let Err(failure) = drain_result {
+                if matches!(failure, scheduler::ProjectionFailure::Retry(_)) {
+                    has_retryable_failure = true;
+                }
                 tracing::warn!(
                     target: "trove::management",
                     job_id = %id,
@@ -2845,20 +2916,41 @@ impl Management {
                 let _ = self.store.set_job_diagnostic(&id, None).await;
             }
         }
-        Ok(response)
+        Ok((response, has_retryable_failure))
     }
 
     /// Retry a failed non-incremental job from its durable replay input
     /// (`CaptureReplaySpec` or `recovery_start`). Resumes the same `command_id`
-    /// when the plugin artifact and source revision match; binds and starts a new
-    /// `command_id` on the same `source_id` when the plugin artifact has been upgraded.
+    /// when the plugin artifact and source revision match; atomically binds and
+    /// hands off a replacement `command_id` on the same `source_id` when the
+    /// plugin artifact has been upgraded. Binding-to-admission ownership lives
+    /// in a host-owned task so caller disconnects cannot leave orphaned pending
+    /// jobs or duplicate replacements.
     pub async fn retry_job(&self, request: RetryJobRequest) -> Result<(String, Execution)> {
-        let _work = self.admit_work()?;
+        let work_token = self.admit_work()?;
         store::uuid(&request.command_id)?;
+        if let Some(ws) = request.workspace_id.as_deref() {
+            store::text(ws, 256)?;
+        }
+        let manager = self.self_weak().upgrade().ok_or(Error::Closed)?;
 
-        // Reserve exclusivity by original command_id before any async repair or binding
-        // work so concurrent upgraded retries cannot spawn duplicate replacement jobs.
+        // Check workspace authorization & basic eligibility BEFORE acquiring
+        // host-owned retry resources or waking any plugin.
+        let initial_binding = self.store.binding(&request.command_id).await?;
+        if let Some(ws) = request.workspace_id.as_deref()
+            && initial_binding.request.space.workspace_id != ws
         {
+            return Err(Error::NotFound);
+        }
+        if initial_binding.request.incremental.is_some() || initial_binding.placement.is_some() {
+            return Err(Error::Conflict);
+        }
+
+        // Reserve per-command in-flight exclusivity AND acquire the shutdown-drained
+        // handoff tracker token under the SAME admission mutex that `close_inner` uses
+        // to close admission, so shutdown can never finish `retry_handoffs.wait()` before
+        // an accepted handoff is tracked.
+        let handoff_token = {
             let mut admission = self.admission.lock().expect("management admission");
             if admission.closed {
                 return Err(Error::Closed);
@@ -2870,34 +2962,60 @@ impl Management {
             {
                 return Err(Error::Conflict);
             }
-            match admission.retry_reservations.get(&request.command_id) {
-                Some(RetryReservation::InFlight) => return Err(Error::Conflict),
-                Some(RetryReservation::Replaced(execution)) => match execution.done.completed() {
-                    None => return Err(Error::Conflict),
-                    Some(Ok(job)) if job.state == "completed" => return Err(Error::Conflict),
-                    _ => {}
-                },
-                None => {}
+            if !admission.retry_in_flight.insert(request.command_id.clone()) {
+                return Err(Error::Conflict);
             }
-            admission
-                .retry_reservations
-                .insert(request.command_id.clone(), RetryReservation::InFlight);
-        }
-        let guard = RetryReservationGuard {
-            management: self,
+            self.retry_handoffs.token()
+        };
+        let in_flight_guard = RetryInFlightGuard {
+            management: manager.clone(),
             command_id: request.command_id.clone(),
-            armed: true,
         };
 
+        let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            let _handoff = handoff_token;
+            let _work = work_token;
+            let _in_flight = in_flight_guard;
+            let outcome = manager.retry_job_owned(request).await;
+            let _ = reply_tx.send(outcome);
+        });
+        reply_rx.await.map_err(|_| Error::Closed)?
+    }
+
+    async fn retry_job_owned(&self, request: RetryJobRequest) -> Result<(String, Execution)> {
         let binding = self.store.binding(&request.command_id).await?;
+        if let Some(ws) = request.workspace_id.as_deref()
+            && binding.request.space.workspace_id != ws
+        {
+            return Err(Error::NotFound);
+        }
         if binding.request.incremental.is_some() || binding.placement.is_some() {
             return Err(Error::Conflict);
         }
+
+        // Durable replacement link: if `A` was already superseded by `B`, NEVER
+        // create a third command `C`. If `B` was bound right before a crash/failover
+        // and is still `Pending (attempt == 0)` and unstarted, adopt `B`; otherwise
+        // reject clearly with `Conflict`.
+        if let Some(existing_replacement) = binding.replaced_by_command_id.as_deref() {
+            return self
+                .adopt_or_reject_existing_replacement(
+                    existing_replacement,
+                    request.workspace_id.as_deref(),
+                    request.route.as_option(),
+                )
+                .await;
+        }
+
         // First drain any already-downloaded unprojected targets on the failed job
         // so already-published work is visible before attempting a retry.
         if self.store.has_catalog() {
             let _ = self
-                .repair_pending_projections(Some(&request.command_id))
+                .repair_pending_projections_in_workspace(
+                    Some(&request.command_id),
+                    request.workspace_id.as_deref(),
+                )
                 .await;
         }
         let (record, _) = self
@@ -2939,50 +3057,7 @@ impl Management {
         let reuse_command = current_artifact == binding.request.artifact
             && source_record.revision == binding.source_revision;
 
-        // Validate and materialize the complete retry input BEFORE binding any
-        // replacement command so invalid routes or capacity failures never leave
-        // orphaned pending jobs.
-        enum PreparedRetry {
-            Capture {
-                captured: capture::Input,
-                persisted_spec: Box<store::CaptureReplaySpec>,
-                route: RouteChoice,
-            },
-            Selectors {
-                start: Start,
-            },
-        }
-        let prepared = if let Some(spec) = &binding.capture_replay {
-            let (captured, resolved_route) =
-                capture::Input::from_replay_spec(spec, request.route.as_option())?;
-            let persisted_spec = Box::new(spec.with_route(resolved_route.clone()));
-            PreparedRetry::Capture {
-                captured,
-                persisted_spec,
-                route: resolved_route.to_route_choice(),
-            }
-        } else if let Some(saved_start) = &binding.recovery_start {
-            let mut start = saved_start.clone();
-            start.return_on_admission = false;
-            if let Some(choice) = request.route.as_option()
-                && let Some(selection) = choice.selection.as_ref()
-            {
-                match selection {
-                    route_choice::Selection::Local(true)
-                        if binding.request.plugin_id == "weft.local-import" => {}
-                    route_choice::Selection::Direct(true) => {}
-                    route_choice::Selection::Node(id) | route_choice::Selection::Pool(id) => {
-                        weft_route::validate_route_id(id)
-                            .map_err(|_| Error::Invalid("invalid retry route choice"))?;
-                    }
-                    _ => return Err(Error::Invalid("invalid retry route choice")),
-                }
-                start.route = Some(choice.clone()).into();
-            }
-            PreparedRetry::Selectors { start }
-        } else {
-            return Err(Error::Invalid("job does not have durable retry input"));
-        };
+        let prepared = prepare_retry_input(&binding, request.route.as_option())?;
 
         check_download(&self.download_admission).await?;
         let candidate_command_id = if reuse_command {
@@ -3012,9 +3087,10 @@ impl Management {
                     (None, Some(recovery))
                 }
             };
-            let (new_binding, _) = self
+            match self
                 .store
-                .bind_retry_job(
+                .bind_replacement_retry_job(
+                    &request.command_id,
                     Submit {
                         command_id: candidate_command_id.clone(),
                         source_id: binding.source_id.clone(),
@@ -3025,20 +3101,114 @@ impl Management {
                     },
                     initial_replay,
                     initial_recovery,
-                    Some(current_view),
+                    current_view,
                 )
-                .await?;
-            (candidate_command_id, new_binding, true)
+                .await?
+            {
+                store::jobs::BindReplacementOutcome::Created {
+                    binding: new_binding,
+                    ..
+                } => (candidate_command_id, *new_binding, true),
+                store::jobs::BindReplacementOutcome::AlreadyReplaced(existing_id) => {
+                    return self
+                        .adopt_or_reject_existing_replacement(
+                            &existing_id,
+                            request.workspace_id.as_deref(),
+                            request.route.as_option(),
+                        )
+                        .await;
+                }
+            }
         };
 
-        let start_result = match prepared {
+        #[cfg(test)]
+        if newly_bound {
+            let hook = self
+                .retry_after_bind_hook
+                .lock()
+                .expect("retry_after_bind_hook")
+                .clone();
+            if let Some(hook) = hook {
+                hook().await;
+            }
+        }
+
+        let start_result = self
+            .start_prepared_retry(&target_command_id, &target_binding, prepared)
+            .await;
+        match start_result {
+            Ok(execution) => Ok((target_command_id.clone(), execution)),
+            Err(error) => {
+                if newly_bound {
+                    self.compensate_unstarted_replacement(&request.command_id, &target_binding)
+                        .await;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    async fn adopt_or_reject_existing_replacement(
+        &self,
+        replacement_id: &str,
+        workspace_id: Option<&str>,
+        route_override: Option<&RouteChoice>,
+    ) -> Result<(String, Execution)> {
+        let replacement = self.store.binding(replacement_id).await?;
+        if let Some(ws) = workspace_id
+            && replacement.request.space.workspace_id != ws
+        {
+            return Err(Error::NotFound);
+        }
+        let active = self
+            .admission
+            .lock()
+            .expect("management admission")
+            .executions
+            .get(replacement_id)
+            .is_some_and(|e| e.done.completed().is_none());
+        if active {
+            return Err(Error::Conflict);
+        }
+        let (record, _) = self
+            .ingest
+            .jobs()
+            .query_with_transfer(&replacement.request.key)
+            .await?;
+        let unstarted = matches!(
+            record,
+            JobRecord::Full(ref snapshot)
+                if snapshot.state == JobState::Pending && snapshot.attempt == 0
+        );
+        if !unstarted {
+            return Err(Error::Conflict);
+        }
+        let prepared = prepare_retry_input(&replacement, route_override)?;
+        check_download(&self.download_admission).await?;
+        {
+            let admission = self.admission.lock().expect("management admission");
+            admission.execution_capacity(replacement_id)?;
+        }
+        let execution = self
+            .start_prepared_retry(replacement_id, &replacement, prepared)
+            .await?;
+        Ok((replacement_id.to_owned(), execution))
+    }
+
+    async fn start_prepared_retry(
+        &self,
+        target_command_id: &str,
+        target_binding: &Binding,
+        prepared: PreparedRetry,
+    ) -> Result<Execution> {
+        match prepared {
             PreparedRetry::Capture {
                 captured,
                 persisted_spec,
                 route,
             } => {
                 let start = Start {
-                    command_id: target_command_id.clone(),
+                    command_id: target_command_id.to_owned(),
                     anonymous: true,
                     route: Some(route).into(),
                     return_on_admission: false,
@@ -3055,32 +3225,36 @@ impl Management {
                 .await
             }
             PreparedRetry::Selectors { mut start } => {
-                start.command_id = target_command_id.clone();
+                start.command_id = target_command_id.to_owned();
                 self.start_file(start, None, Some(target_binding.clone()), None)
                     .await
             }
-        };
-        let execution = match start_result {
-            Ok(execution) => execution,
-            Err(error) => {
-                if newly_bound {
-                    // Compensate a freshly bound unstarted replacement so it never
-                    // remains as an orphaned pending job consuming quota or blocking drain.
-                    let _ = execution::withdraw(&self.ingest, &target_binding).await;
-                }
-                return Err(error);
-            }
-        };
-
-        {
-            let mut admission = self.admission.lock().expect("management admission");
-            admission.retry_reservations.insert(
-                request.command_id,
-                RetryReservation::Replaced(Box::new(execution.clone())),
-            );
         }
-        guard.disarm();
-        Ok((target_command_id, execution))
+    }
+
+    async fn compensate_unstarted_replacement(
+        &self,
+        original_command_id: &str,
+        replacement: &Binding,
+    ) {
+        let replacement_id = &replacement.request.key.command_id;
+        let active = self
+            .admission
+            .lock()
+            .expect("management admission")
+            .executions
+            .get(replacement_id)
+            .is_some_and(|e| e.done.completed().is_none());
+        if active {
+            return;
+        }
+        execution::compensate_pre_claim_replacement(
+            &self.store,
+            &self.ingest,
+            original_command_id,
+            replacement,
+        )
+        .await;
     }
 
     pub async fn job(&self, command_id: &str) -> Result<Job> {
@@ -3142,9 +3316,12 @@ impl Management {
             )
             .await?;
         }
-        let (active_execution, completed_error_id) = {
+        let (active_execution, completed_error_id, retry_in_flight) = {
             let admission = self.admission.lock().expect("management admission");
-            match admission.executions.get(&binding.request.key.command_id) {
+            let retry_in_flight = admission
+                .retry_in_flight
+                .contains(&binding.request.key.command_id);
+            let (active, err_id) = match admission.executions.get(&binding.request.key.command_id) {
                 Some(execution) => match execution.done.completed() {
                     None => (
                         !execution.pause.is_cancelled() && !execution.cancel.is_cancelled(),
@@ -3154,8 +3331,12 @@ impl Management {
                     Some(Ok(_)) => (false, None),
                 },
                 None => (false, None),
-            }
+            };
+            (active, err_id, retry_in_flight)
         };
+        if retry_in_flight {
+            value.can_retry = false;
+        }
         if let Some(error_id) = completed_error_id {
             value.error_id = Some(error_id);
         }
@@ -3177,8 +3358,19 @@ impl Management {
         Ok(value)
     }
     pub async fn jobs(&self, page: JobPage) -> Result<Jobs> {
+        self.jobs_in_workspace(page, None).await
+    }
+
+    pub async fn jobs_in_workspace(
+        &self,
+        page: JobPage,
+        workspace_id: Option<&str>,
+    ) -> Result<Jobs> {
         if !page.after.is_empty() {
             store::uuid(&page.after)?;
+        }
+        if let Some(ws) = workspace_id {
+            store::text(ws, 256)?;
         }
         let state_filter = match page.state.as_deref() {
             None | Some("") => None,
@@ -3199,13 +3391,20 @@ impl Management {
                 Some(provider)
             }
         };
-        let workspace_filter = match page.workspace_id.as_deref() {
-            None | Some("") => None,
-            Some(workspace) => {
-                store::text(workspace, 256)?;
-                Some(workspace)
+        let workspace_filter = match (
+            workspace_id.filter(|ws| !ws.is_empty()),
+            page.workspace_id.as_deref().filter(|ws| !ws.is_empty()),
+        ) {
+            (Some(bound), Some(req)) if bound != req => {
+                return Err(Error::Invalid("workspace scope mismatch"));
             }
+            (Some(bound), _) => Some(bound),
+            (None, Some(req)) => Some(req),
+            (None, None) => None,
         };
+        if let Some(workspace) = workspace_filter {
+            store::text(workspace, 256)?;
+        }
         let (ids, next) =
             if state_filter.is_some() || provider_filter.is_some() || workspace_filter.is_some() {
                 let (ids, has_more) = self
@@ -3558,7 +3757,7 @@ impl Management {
     }
 
     async fn close_inner(&self, shutdown: bool) -> std::result::Result<(), Failure> {
-        let (executions, delegated_monitors) = {
+        let delegated_monitors = {
             let mut admission = self.admission.lock().expect("management admission");
             admission.closed = true;
             for execution in admission.executions.values() {
@@ -3572,10 +3771,7 @@ impl Management {
                 .filter_map(progress::DelegatedExecution::stop_for_shutdown)
                 .collect::<Vec<_>>();
             self.stop.cancel();
-            (
-                admission.executions.values().cloned().collect::<Vec<_>>(),
-                monitors,
-            )
+            monitors
         };
         let draining_gen = self.owner_gate.transition_to_demoted();
         self.cancel_enrichment_runs();
@@ -3593,6 +3789,12 @@ impl Management {
         }
         self.discovery_queries.close();
         self.discovery_queries.wait().await;
+        self.retry_handoffs.close();
+        self.retry_handoffs.wait().await;
+        let executions = {
+            let admission = self.admission.lock().expect("management admission");
+            admission.executions.values().cloned().collect::<Vec<_>>()
+        };
         self.close_external().await;
         self.close_retentions().await;
         self.close_enrichment().await;
@@ -3694,6 +3896,53 @@ pub fn provider_views_from_plugins(plugins: &Plugins) -> Result<Vec<ProviderView
     }
     Ok(specs)
 }
+enum PreparedRetry {
+    Capture {
+        captured: capture::Input,
+        persisted_spec: Box<store::CaptureReplaySpec>,
+        route: RouteChoice,
+    },
+    Selectors {
+        start: Start,
+    },
+}
+
+fn prepare_retry_input(
+    binding: &Binding,
+    route_override: Option<&RouteChoice>,
+) -> Result<PreparedRetry> {
+    if let Some(spec) = &binding.capture_replay {
+        let (captured, resolved_route) = capture::Input::from_replay_spec(spec, route_override)?;
+        let persisted_spec = Box::new(spec.with_route(resolved_route.clone()));
+        Ok(PreparedRetry::Capture {
+            captured,
+            persisted_spec,
+            route: resolved_route.to_route_choice(),
+        })
+    } else if let Some(saved_start) = &binding.recovery_start {
+        let mut start = saved_start.clone();
+        start.return_on_admission = false;
+        if let Some(choice) = route_override
+            && let Some(selection) = choice.selection.as_ref()
+        {
+            match selection {
+                route_choice::Selection::Local(true)
+                    if binding.request.plugin_id == "weft.local-import" => {}
+                route_choice::Selection::Direct(true) => {}
+                route_choice::Selection::Node(id) | route_choice::Selection::Pool(id) => {
+                    weft_route::validate_route_id(id)
+                        .map_err(|_| Error::Invalid("invalid retry route choice"))?;
+                }
+                _ => return Err(Error::Invalid("invalid retry route choice")),
+            }
+            start.route = Some(choice.clone()).into();
+        }
+        Ok(PreparedRetry::Selectors { start })
+    } else {
+        Err(Error::Invalid("job does not have durable retry input"))
+    }
+}
+
 async fn count_pending_projections(
     jobs: &weft_ingest::jobs::JobStore,
     key: &weft_ingest::jobs::JobKey,
@@ -3743,8 +3992,11 @@ fn job_wire(
         .into(),
         can_retry: binding.request.incremental.is_none()
             && binding.placement.is_none()
+            && binding.replaced_by_command_id.is_none()
             && record.state() == JobState::Failed
             && (binding.capture_replay.is_some() || binding.recovery_start.is_some()),
+        replaced_by_command_id: binding.replaced_by_command_id.clone(),
+        replaces_command_id: binding.replaces_command_id.clone(),
         ..Default::default()
     };
     if let Some(transfer) = transfer {
@@ -4034,7 +4286,10 @@ mod resume_drain_tests {
             .into(),
             ..Default::default()
         };
-        store.remember_start(&start, false).await.unwrap();
+        store
+            .remember_start(&start, false, false, None, None)
+            .await
+            .unwrap();
         let binding = store.binding(&cmd_id).await.unwrap();
         let _ = ingest.pause_by_user(&binding.request.key).await.unwrap();
 
@@ -4112,3 +4367,6 @@ mod resume_drain_tests {
         let _ = tokio::time::timeout(Duration::from_secs(5), server_task).await;
     }
 }
+
+#[cfg(all(test, unix))]
+mod retry_repair_tests;

@@ -1,19 +1,21 @@
 //! Publish a new page or zero-media work of a retained Work without restoring its deleted siblings.
 use super::*;
 use trove_core::library::{
-    ItemEdge, ItemMutation, ItemRef, ItemVersion, Library,
+    Item, ItemEdge, ItemMutation, ItemRef, ItemVersion, Library,
     catalog::{
-        ROLE_PROPERTY, SOURCE_PROPERTY,
+        HAS_BODY_RELATION, ROLE_PROPERTY, SOURCE_PROPERTY, WORK_BODY_TYPE,
         batch_budget::CatalogBatchProgress,
         identity::AccountScope,
         projection::{
-            ProjectedWorkCache, PublicationMetadata, PublicationPlan, PublishedFile,
-            WORK_BODY_TEMP_ID, is_body_conflict_abort,
+            ObservedWorkBodyBaseline, ProjectedWorkCache, PublicationMetadata, PublicationPlan,
+            PublishedFile, WORK_BODY_TEMP_ID, is_body_conflict_abort,
         },
     },
     views::ProviderViewSpec,
 };
-use weft_storage::items::publication::{publication_edges_between, publication_state};
+use weft_storage::items::publication::{
+    publication_edges_between, publication_edges_from, publication_item, publication_state,
+};
 
 const MAX_SUBSCRIBED_PROJECTION_CAS_RETRIES: usize = 8;
 
@@ -64,6 +66,7 @@ impl ManagementStore {
         .await
     }
 
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn project_subscribed_member_cached(
         &self,
@@ -76,6 +79,67 @@ impl ManagementStore {
         reference: Option<&weft_ingest::jobs::PublicationRef>,
         work_cache: &mut Option<ProjectedWorkCache>,
     ) -> Result<()> {
+        let mut baseline = None;
+        self.project_subscribed_member_cached_with_baseline(
+            platform,
+            library,
+            provider,
+            file,
+            public,
+            variant_key,
+            reference,
+            work_cache,
+            &mut baseline,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn project_subscribed_member_cached_with_baseline(
+        &self,
+        platform: &weft_storage::Store,
+        library: &Library,
+        provider: &str,
+        file: PublishedFile<'_>,
+        public: &PublicationMetadata,
+        variant_key: &str,
+        reference: Option<&weft_ingest::jobs::PublicationRef>,
+        work_cache: &mut Option<ProjectedWorkCache>,
+        baseline: &mut Option<ObservedWorkBodyBaseline>,
+    ) -> Result<()> {
+        self.project_subscribed_member_with_hook(
+            platform,
+            library,
+            provider,
+            file,
+            public,
+            variant_key,
+            reference,
+            work_cache,
+            baseline,
+            || async {},
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn project_subscribed_member_with_hook<F, Fut>(
+        &self,
+        platform: &weft_storage::Store,
+        library: &Library,
+        provider: &str,
+        file: PublishedFile<'_>,
+        public: &PublicationMetadata,
+        variant_key: &str,
+        reference: Option<&weft_ingest::jobs::PublicationRef>,
+        work_cache: &mut Option<ProjectedWorkCache>,
+        baseline: &mut Option<ObservedWorkBodyBaseline>,
+        mut after_retained_graph_commit: F,
+    ) -> Result<()>
+    where
+        F: FnMut() -> Fut,
+        Fut: std::future::Future<Output = ()>,
+    {
         let space = library.space();
         let requested_scope = AccountScope::from_optional(file.account_scope).map_err(catalog)?;
         let scope = public
@@ -123,19 +187,18 @@ impl ManagementStore {
                 .one(&self.connection)
                 .await?;
             let mut observed_version = version.clone();
-            let attempt = async {
+            let attempt = Box::pin(async {
                 let Some(row) = retained else {
-                    return library
-                        .catalog()
-                        .project_metadata_at_cached(
-                            provider,
-                            file,
-                            public,
-                            version.clone(),
-                            work_cache,
-                        )
-                        .await
-                        .map_err(catalog);
+                    return Box::pin(library.catalog().project_metadata_at_cached_with_baseline(
+                        provider,
+                        file,
+                        public,
+                        version.clone(),
+                        work_cache,
+                        baseline,
+                    ))
+                    .await
+                    .map_err(catalog);
                 };
                 let work_id = decode_entry(&row)?
                     .member
@@ -146,52 +209,101 @@ impl ManagementStore {
                 if work.summary.alive {
                     // The retained Work is already live (e.g. a sibling artifact or secondary variant
                     // was deleted), so standard projection updates it natively without touching hidden siblings.
-                    return library
-                        .catalog()
-                        .project_metadata_at_cached(
-                            provider,
-                            file,
-                            public,
-                            version.clone(),
-                            work_cache,
-                        )
-                        .await
-                        .map_err(catalog);
+                    return Box::pin(library.catalog().project_metadata_at_cached_with_baseline(
+                        provider,
+                        file,
+                        public,
+                        version.clone(),
+                        work_cache,
+                        baseline,
+                    ))
+                    .await
+                    .map_err(catalog);
                 }
                 *work_cache = None;
-                let planned = library
-                    .catalog()
-                    .plan_publication(provider, file, public, Some(&work))
-                    .await
-                    .map_err(catalog)?;
-                let progress = self
-                    .apply_retained_publication(
-                        platform,
-                        &space,
-                        &work_id,
-                        version.clone(),
-                        planned,
-                        "member-publication",
-                    )
+                let retained_body = self
+                    .find_retained_work_body_with_edge(&space, &work_id)
                     .await?;
-                observed_version = progress.version.clone();
-                library
-                    .catalog()
-                    .finalize_publication_body_scoped(
+                if public.replaces_body_text() {
+                    let body_ref = retained_body.as_ref().map(|(_, item)| item);
+                    if let Some(existing) = baseline.as_ref() {
+                        library
+                            .catalog()
+                            .verify_work_body_baseline(
+                                provider,
+                                file.account_scope,
+                                public,
+                                existing,
+                                Some(&work),
+                                body_ref,
+                            )
+                            .await
+                            .map_err(catalog)?;
+                    } else {
+                        *baseline = Some(
+                            library
+                                .catalog()
+                                .capture_work_body_baseline(
+                                    provider,
+                                    file.account_scope,
+                                    public,
+                                    Some(&work),
+                                    body_ref,
+                                )
+                                .await
+                                .map_err(catalog)?,
+                        );
+                    }
+                }
+                let planned = Box::pin(
+                    library.catalog().plan_publication_with_retained_body(
                         provider,
-                        file.account_scope,
+                        file,
                         public,
-                        Some(&work_id),
-                        progress
-                            .created_items
-                            .get(WORK_BODY_TEMP_ID)
-                            .map(String::as_str),
-                        &progress.version,
-                    )
-                    .await
-                    .map_err(catalog)?;
+                        Some(&work),
+                        retained_body
+                            .as_ref()
+                            .map(|(edge_id, body)| (edge_id.as_str(), body)),
+                    ),
+                )
+                .await
+                .map_err(catalog)?;
+                let progress = Box::pin(self.apply_retained_publication(
+                    platform,
+                    &space,
+                    &work_id,
+                    version.clone(),
+                    planned,
+                    "member-publication",
+                ))
+                .await?;
+                observed_version = progress.version.clone();
+                let created_body_id = progress
+                    .created_items
+                    .get(WORK_BODY_TEMP_ID)
+                    .map(String::as_str);
+                if let Some(b) = baseline.as_mut() {
+                    if b.work_id.is_none() {
+                        b.work_id = Some(work_id.clone());
+                    }
+                    if let Some(created) = created_body_id {
+                        b.created_body_item_id = Some(created.to_owned());
+                    }
+                }
+                after_retained_graph_commit().await;
+                Box::pin(library.catalog().finalize_publication_body_with_baseline(
+                    provider,
+                    file.account_scope,
+                    public,
+                    Some(&work_id),
+                    created_body_id,
+                    &progress.version,
+                    baseline.as_ref(),
+                ))
+                .await
+                .map_err(catalog)?;
                 Ok(())
-            }
+            })
             .await;
             match attempt {
                 Ok(()) => return Ok(()),
@@ -215,9 +327,8 @@ impl ManagementStore {
         unreachable!("bounded loop always returns")
     }
 
-    /// Project a zero-media subscribed Work envelope (no File/Artifact bytes),
-    /// reusing any retained Work UUID without restoring deleted sibling Artifacts.
-    pub(crate) async fn project_subscribed_work(
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn project_subscribed_work_with_baseline(
         &self,
         platform: &weft_storage::Store,
         library: &Library,
@@ -225,6 +336,7 @@ impl ManagementStore {
         view: Option<&ProviderViewSpec>,
         account_scope: Option<&str>,
         public: &PublicationMetadata,
+        baseline: &mut Option<ObservedWorkBodyBaseline>,
     ) -> Result<String> {
         let space = library.space();
         let requested_scope = AccountScope::from_optional(account_scope).map_err(catalog)?;
@@ -247,19 +359,18 @@ impl ManagementStore {
                 .one(&self.connection)
                 .await?;
             let mut observed_version = version.clone();
-            let attempt = async {
+            let attempt = Box::pin(async {
                 let Some(row) = retained else {
-                    return library
-                        .catalog()
-                        .project_work_metadata_at(
-                            provider,
-                            view,
-                            account_scope,
-                            public,
-                            version.clone(),
-                        )
-                        .await
-                        .map_err(catalog);
+                    return Box::pin(library.catalog().project_work_metadata_at_with_baseline(
+                        provider,
+                        view,
+                        account_scope,
+                        public,
+                        version.clone(),
+                        baseline,
+                    ))
+                    .await
+                    .map_err(catalog);
                 };
                 let work_id = decode_entry(&row)?
                     .member
@@ -268,51 +379,100 @@ impl ManagementStore {
                     .work_id;
                 let work = library.get(work_id.clone()).await.map_err(catalog)?;
                 if work.summary.alive {
-                    return library
-                        .catalog()
-                        .project_work_metadata_at(
-                            provider,
-                            view,
-                            account_scope,
-                            public,
-                            version.clone(),
-                        )
-                        .await
-                        .map_err(catalog);
-                }
-                let (_, planned) = library
-                    .catalog()
-                    .plan_work_publication(provider, view, account_scope, public, Some(&work))
-                    .await
-                    .map_err(catalog)?;
-                let progress = self
-                    .apply_retained_publication(
-                        platform,
-                        &space,
-                        &work_id,
-                        version.clone(),
-                        planned,
-                        "work-publication",
-                    )
-                    .await?;
-                observed_version = progress.version.clone();
-                library
-                    .catalog()
-                    .finalize_publication_body_scoped(
+                    return Box::pin(library.catalog().project_work_metadata_at_with_baseline(
                         provider,
+                        view,
                         account_scope,
                         public,
-                        Some(&work_id),
-                        progress
-                            .created_items
-                            .get(WORK_BODY_TEMP_ID)
-                            .map(String::as_str),
-                        &progress.version,
-                    )
+                        version.clone(),
+                        baseline,
+                    ))
                     .await
-                    .map_err(catalog)?;
+                    .map_err(catalog);
+                }
+                let retained_body = self
+                    .find_retained_work_body_with_edge(&space, &work_id)
+                    .await?;
+                if public.replaces_body_text() {
+                    let body_ref = retained_body.as_ref().map(|(_, item)| item);
+                    if let Some(existing) = baseline.as_ref() {
+                        library
+                            .catalog()
+                            .verify_work_body_baseline(
+                                provider,
+                                account_scope,
+                                public,
+                                existing,
+                                Some(&work),
+                                body_ref,
+                            )
+                            .await
+                            .map_err(catalog)?;
+                    } else {
+                        *baseline = Some(
+                            library
+                                .catalog()
+                                .capture_work_body_baseline(
+                                    provider,
+                                    account_scope,
+                                    public,
+                                    Some(&work),
+                                    body_ref,
+                                )
+                                .await
+                                .map_err(catalog)?,
+                        );
+                    }
+                }
+                let (_, planned) = Box::pin(
+                    library.catalog().plan_work_publication_with_retained_body(
+                        provider,
+                        view,
+                        account_scope,
+                        public,
+                        Some(&work),
+                        retained_body
+                            .as_ref()
+                            .map(|(edge_id, body)| (edge_id.as_str(), body)),
+                    ),
+                )
+                .await
+                .map_err(catalog)?;
+                let progress = Box::pin(self.apply_retained_publication(
+                    platform,
+                    &space,
+                    &work_id,
+                    version.clone(),
+                    planned,
+                    "work-publication",
+                ))
+                .await?;
+                observed_version = progress.version.clone();
+                let created_body_id = progress
+                    .created_items
+                    .get(WORK_BODY_TEMP_ID)
+                    .map(String::as_str);
+                if let Some(b) = baseline.as_mut() {
+                    if b.work_id.is_none() {
+                        b.work_id = Some(work_id.clone());
+                    }
+                    if let Some(created) = created_body_id {
+                        b.created_body_item_id = Some(created.to_owned());
+                    }
+                }
+                Box::pin(library.catalog().finalize_publication_body_with_baseline(
+                    provider,
+                    account_scope,
+                    public,
+                    Some(&work_id),
+                    created_body_id,
+                    &progress.version,
+                    baseline.as_ref(),
+                ))
+                .await
+                .map_err(catalog)?;
                 Ok(work_id)
-            }
+            })
             .await;
             match attempt {
                 Ok(work_id) => return Ok(work_id),
@@ -330,6 +490,119 @@ impl ManagementStore {
             }
         }
         unreachable!("bounded loop always returns")
+    }
+
+    /// Capture the first-observed work body/summary baseline for either a live Work
+    /// or a hidden retained Work so it can be persisted durably before the first
+    /// graph mutation of a target.
+    pub(crate) async fn capture_target_body_baseline(
+        &self,
+        library: &Library,
+        provider: &str,
+        account_scope: Option<&str>,
+        public: &PublicationMetadata,
+        allow_retained: bool,
+    ) -> Result<ObservedWorkBodyBaseline> {
+        let space = library.space();
+        let requested_scope = AccountScope::from_optional(account_scope).map_err(catalog)?;
+        let scope = public
+            .effective_account_scope(provider, &requested_scope)
+            .map_err(catalog)?;
+        let scope_str = scope.as_str();
+        if allow_retained {
+            let work_key = public
+                .work_external_id_scoped(provider, &scope)
+                .and_then(|id| id.key())
+                .map_err(catalog)?;
+            if let Some(row) = entry::Entity::find()
+                .filter(entry::Column::Workspace.eq(&space.workspace_id))
+                .filter(entry::Column::SourceWorkKey.eq(&work_key))
+                .filter(entry::Column::State.is_in([RECOVERABLE, EXPIRED]))
+                .order_by_asc(entry::Column::TrashId)
+                .one(&self.connection)
+                .await?
+            {
+                let work_id = decode_entry(&row)?
+                    .member
+                    .into_option()
+                    .ok_or(Error::Schema)?
+                    .work_id;
+                let work = library.get(work_id.clone()).await.map_err(catalog)?;
+                if !work.summary.alive {
+                    let retained_body = self
+                        .find_retained_work_body_with_edge(&space, &work_id)
+                        .await?;
+                    return library
+                        .catalog()
+                        .capture_work_body_baseline(
+                            provider,
+                            scope_str,
+                            public,
+                            Some(&work),
+                            retained_body.as_ref().map(|(_, item)| item),
+                        )
+                        .await
+                        .map_err(catalog);
+                }
+            }
+        }
+        library
+            .catalog()
+            .capture_work_body_baseline(provider, scope_str, public, None, None)
+            .await
+            .map_err(catalog)
+    }
+
+    async fn find_retained_work_body_with_edge(
+        &self,
+        space: &ItemSpaceKey,
+        work_id: &str,
+    ) -> Result<Option<(String, Item)>> {
+        let tx = self.begin().await?;
+        let result = async {
+            let mut found: Option<(String, Item)> = None;
+            let mut after: Option<String> = None;
+            loop {
+                let page = publication_edges_from(
+                    &tx,
+                    space,
+                    work_id,
+                    HAS_BODY_RELATION,
+                    after.as_deref(),
+                    store::MAX_PAGE,
+                )
+                .await
+                .map_err(item_error)?;
+                let full = page.len() == store::MAX_PAGE as usize;
+                after = page.last().map(|edge| edge.id.clone());
+                for edge in page {
+                    if !edge.alive {
+                        continue;
+                    }
+                    let Some(body) = publication_item(&tx, space, &edge.child)
+                        .await
+                        .map_err(item_error)?
+                    else {
+                        continue;
+                    };
+                    if !body.summary.alive
+                        || !body.summary.types.iter().any(|ty| ty == WORK_BODY_TYPE)
+                    {
+                        continue;
+                    }
+                    if found.replace((edge.id, body)).is_some() {
+                        return Err(catalog(connectrpc::ConnectError::failed_precondition(
+                            "work has multiple trove:work_body items",
+                        )));
+                    }
+                }
+                if !full {
+                    return Ok(found);
+                }
+            }
+        }
+        .await;
+        store::finish(tx, result).await
     }
 
     async fn apply_retained_publication(

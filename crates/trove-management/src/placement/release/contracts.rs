@@ -511,6 +511,8 @@ async fn prepared_lookup_is_complete_or_capacity_and_survives_actual_reopen() {
             capture_replay: None,
             view: None,
             view_frozen: false,
+            replaced_by_command_id: None,
+            replaces_command_id: None,
             start_on_submit: false,
             recovery_start: None,
             source_id: p.intent.source_id.clone(),

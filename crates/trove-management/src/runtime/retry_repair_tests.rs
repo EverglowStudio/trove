@@ -1,0 +1,1432 @@
+use super::*;
+use sea_orm::{
+    ConnectionTrait,
+    sea_query::{Alias, Expr, ExprTrait, Query},
+};
+use std::{
+    path::PathBuf,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    },
+    time::Duration,
+};
+use tokio::{net::UnixListener, sync::Notify};
+use trove_browser_contract::{
+    Capture, CapturedMedia, CapturedPage, ScopedHeaders, media_id, unix_ms,
+};
+use weft_core::{files::FileStore, managed_files::ManagedFiles, service::Owner};
+use weft_ingest::{Config, IngestRuntime};
+use weft_plugin_host::{Endpoint, Host, Registration};
+use weft_plugin_sdk::{
+    Call, ConnectError, DiscoverRequest, DiscoveryFrame, DiscoveryStream, Manifest,
+    PROTOCOL_VERSION, Plugin, PluginStream, ReadFrame, ReadRequest, Server, Target,
+};
+
+const BODY: &[u8] = b"retry-repair-contract-bytes";
+
+fn new_id() -> String {
+    uuid::Uuid::now_v7().to_string()
+}
+
+struct MiniHarness {
+    root: tempfile::TempDir,
+    platform: Arc<Store>,
+    files: Arc<ManagedFiles>,
+    host: Arc<Host>,
+    route_owner: Arc<Owner>,
+    routes: Arc<RouteRuntime>,
+    logging: Arc<Logging>,
+    ingest: Arc<IngestRuntime>,
+    management: Arc<Management>,
+}
+
+impl MiniHarness {
+    async fn open_with_db(db_url: String, cas_dir: PathBuf) -> Self {
+        let root = tempfile::Builder::new()
+            .prefix("rr-test-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let platform = Arc::new(Store::open(&db_url).await.unwrap());
+        let mut store = ManagementStore::open(&platform).await.unwrap();
+        let route_owner = Owner::open(&db_url).await.unwrap();
+        store.attach_owner(&route_owner);
+        let logs = root.path().join("logs");
+        store.attach_host_operations(logs.clone(), cas_dir.clone());
+        let host = Arc::new(Host::new());
+        let routes = weft_route::attach_routes(&route_owner, None, host.capacity())
+            .await
+            .unwrap();
+        let files = Arc::new(ManagedFiles::new(FileStore::open(&cas_dir).unwrap()));
+        let ingest = Arc::new(
+            IngestRuntime::open(
+                platform.clone(),
+                files.clone(),
+                root.path().join("staging"),
+                Config {
+                    provider_capacity: host.capacity(),
+                    lease_ms: 3000,
+                    call_timeout: Duration::from_secs(15),
+                    max_staging_bytes: 4 * 1024 * 1024,
+                },
+            )
+            .await
+            .unwrap(),
+        );
+        let logging = Arc::new(Logging::open(logs, "info").unwrap());
+        let management = Management::new(
+            store,
+            platform.clone(),
+            ingest.clone(),
+            host.clone(),
+            Some(routes.clone()),
+            logging.clone(),
+        );
+        Self {
+            root,
+            platform,
+            files,
+            host,
+            route_owner,
+            routes,
+            logging,
+            ingest,
+            management,
+        }
+    }
+
+    async fn finish(self) {
+        let _ = self.management.close().await;
+        self.host.close().await.unwrap();
+        self.routes.close().await.unwrap();
+        self.route_owner.close().await.unwrap();
+        self.files.close().await.unwrap();
+        self.logging.close().await.unwrap();
+        drop(self.management);
+        drop(self.ingest);
+        Arc::try_unwrap(self.platform)
+            .ok()
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+        self.root.close().unwrap();
+    }
+}
+
+struct TogglePlugin {
+    artifact: String,
+    fail_reads: Arc<AtomicBool>,
+    read_attempts: Arc<AtomicUsize>,
+}
+
+impl Plugin for TogglePlugin {
+    fn manifest(&self) -> Manifest {
+        Manifest {
+            plugin_id: "trove.browser".into(),
+            artifact: self.artifact.clone(),
+            protocol_version: PROTOCOL_VERSION,
+            capabilities: vec!["discover".into(), "read".into()],
+            ..Default::default()
+        }
+    }
+
+    async fn discover_stream(
+        &self,
+        call: Call,
+        request: DiscoverRequest,
+    ) -> std::result::Result<DiscoveryStream, ConnectError> {
+        Ok(Box::pin(futures::stream::iter([Ok(DiscoveryFrame {
+            invocation: Some(call.invocation).into(),
+            sequence: 1,
+            r#final: true,
+            entry: Some(Target {
+                id: request.target,
+                display_name: "sample.bin".into(),
+                version: "v1".into(),
+                directory: false,
+                size: Some(BODY.len() as u64),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })])))
+    }
+
+    async fn read(
+        &self,
+        call: Call,
+        _request: ReadRequest,
+    ) -> std::result::Result<PluginStream, ConnectError> {
+        self.read_attempts.fetch_add(1, Ordering::SeqCst);
+        if self.fail_reads.load(Ordering::SeqCst) {
+            return Err(ConnectError::unavailable("synthetic transient error"));
+        }
+        Ok(Box::pin(async_stream::try_stream! {
+            yield ReadFrame {
+                invocation: Some(call.invocation.clone()).into(),
+                sequence: 1,
+                offset: 0,
+                data: BODY.to_vec(),
+                ..Default::default()
+            };
+            yield ReadFrame {
+                invocation: Some(call.invocation).into(),
+                sequence: 2,
+                offset: BODY.len() as u64,
+                complete: true,
+                ..Default::default()
+            };
+        }))
+    }
+}
+
+struct RegisteredPluginServer {
+    sock: PathBuf,
+    stop: CancellationToken,
+    join: tokio::task::JoinHandle<std::io::Result<()>>,
+}
+
+impl RegisteredPluginServer {
+    async fn start<P: Plugin + 'static>(
+        h: &MiniHarness,
+        plugin_id: &str,
+        artifact: &str,
+        plugin: P,
+    ) -> Self {
+        let sock = h.root.path().join(format!("{}.sock", new_id()));
+        let listener = UnixListener::bind(&sock).unwrap();
+        let stop = CancellationToken::new();
+        let join = tokio::spawn(Server::new(plugin).unwrap().serve(listener, stop.clone()));
+        h.management
+            .register(
+                Registration {
+                    plugin_id: plugin_id.into(),
+                    artifact: artifact.into(),
+                    endpoint: Endpoint::DevelopmentSocket(sock.clone()),
+                    startup_timeout: Duration::from_secs(5),
+                    shutdown_timeout: Duration::from_secs(2),
+                },
+                None,
+            )
+            .await
+            .unwrap();
+        Self { sock, stop, join }
+    }
+
+    async fn stop(self, h: &MiniHarness, plugin_id: &str) {
+        let _ = h.management.remove_plugin(plugin_id).await;
+        self.stop.cancel();
+        self.join.await.unwrap().unwrap();
+        let _ = std::fs::remove_file(self.sock);
+    }
+}
+
+fn public_capture(suffix: &str) -> Capture {
+    let now = unix_ms().unwrap();
+    Capture {
+        version: 1,
+        capture_id: new_id(),
+        provider: "browser".into(),
+        captured_at_ms: now,
+        expires_at_ms: now + 300_000,
+        page: CapturedPage {
+            url: format!("https://origin-a.invalid/works/{suffix}"),
+            title: format!("Work {suffix}"),
+            source_key: None,
+            headers: None,
+        },
+        media: vec![CapturedMedia {
+            url: format!("https://origin-a.invalid/media/{suffix}.bin"),
+            display_name: format!("{suffix}.bin"),
+            source_key: None,
+            headers: ScopedHeaders {
+                origin: "https://origin-a.invalid".into(),
+                values: Vec::new(),
+            },
+        }],
+        page_metadata: None,
+        selected_asset_ids: Vec::new(),
+        observed_snapshot: None,
+    }
+}
+
+async fn submit_and_fail_capture(
+    h: &MiniHarness,
+    ws: &str,
+    cap: &Capture,
+    artifact: &str,
+) -> (Source, String) {
+    let source = Source {
+        id: new_id(),
+        workspace_id: ws.into(),
+        provider: "trove.browser".into(),
+        remote_id: media_id(cap, &cap.media[0]).unwrap(),
+        label: "Capture".into(),
+        entry_name: cap.media[0].display_name.clone(),
+        execution_node_id: h.platform.identity().await.unwrap(),
+        enabled: true,
+        ..Default::default()
+    };
+    h.management
+        .store
+        .mutate(Mutation {
+            command_id: new_id(),
+            record: Some(Record {
+                value: Some(record::Value::Source(source.clone().into())),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let cmd = new_id();
+    h.management
+        .submit(Submit {
+            command_id: cmd.clone(),
+            source_id: source.id.clone(),
+            artifact: artifact.into(),
+            max_file_bytes: 1024,
+            start: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let start = Start {
+        command_id: cmd.clone(),
+        anonymous: true,
+        route: Some(RouteChoice {
+            selection: Some(route_choice::Selection::Direct(true)),
+            ..Default::default()
+        })
+        .into(),
+        captured_file: Some(CapturedFileInput {
+            capture_v1_json: cap.encode(unix_ms().unwrap()).unwrap(),
+            media_id: media_id(cap, &cap.media[0]).unwrap(),
+            ..Default::default()
+        })
+        .into(),
+        ..Default::default()
+    };
+    let _ = h
+        .management
+        .start(start)
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap_err();
+    (source, cmd)
+}
+
+async fn assert_no_unstarted_pending_orphans(h: &MiniHarness) {
+    let jobs = h
+        .management
+        .jobs(JobPage {
+            limit: 128,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .jobs;
+    for job in jobs {
+        assert!(
+            !(job.state == "pending" && job.attempt.unwrap_or(0) == 0),
+            "unexpected orphaned pending(attempt=0) job {}",
+            job.command_id
+        );
+    }
+}
+
+async fn run_disconnect_window_case(window: &str) {
+    let dir = tempfile::Builder::new()
+        .prefix("p1-1-win-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let db_url = format!("sqlite:{}", dir.path().join("data.db").display());
+    let cas_dir = dir.path().join("cas");
+    let h = MiniHarness::open_with_db(db_url, cas_dir).await;
+
+    let srv_v1 = RegisteredPluginServer::start(
+        &h,
+        "trove.browser",
+        "v1",
+        TogglePlugin {
+            artifact: "v1".into(),
+            fail_reads: Arc::new(AtomicBool::new(true)),
+            read_attempts: Arc::new(AtomicUsize::new(0)),
+        },
+    )
+    .await;
+    let cap = public_capture(window);
+    let (_, cmd_a) = submit_and_fail_capture(&h, "ws-p1-1", &cap, "v1").await;
+    assert!(h.management.job(&cmd_a).await.unwrap().can_retry);
+
+    srv_v1.stop(&h, "trove.browser").await;
+
+    let attempts_v2 = Arc::new(AtomicUsize::new(0));
+    let srv_v2 = RegisteredPluginServer::start(
+        &h,
+        "trove.browser",
+        "v2",
+        TogglePlugin {
+            artifact: "v2".into(),
+            fail_reads: Arc::new(AtomicBool::new(false)),
+            read_attempts: attempts_v2.clone(),
+        },
+    )
+    .await;
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let hook: AsyncTestHook = {
+        let entered = entered.clone();
+        let release = release.clone();
+        Arc::new(move || {
+            let entered = entered.clone();
+            let release = release.clone();
+            Box::pin(async move {
+                entered.notify_one();
+                release.notified().await;
+            })
+        })
+    };
+    match window {
+        "window1" => {
+            *h.management
+                .retry_after_bind_hook
+                .lock()
+                .expect("retry_after_bind_hook") = Some(hook);
+        }
+        "window2" => {
+            *h.management
+                .start_before_remember_hook
+                .lock()
+                .expect("start_before_remember_hook") = Some(hook);
+        }
+        _ => unreachable!(),
+    }
+
+    // Drive retry_job until the exact disconnect window, then drop the caller Future!
+    let mut caller_future = Box::pin(h.management.retry_job(RetryJobRequest {
+        command_id: cmd_a.clone(),
+        ..Default::default()
+    }));
+    tokio::select! {
+        biased;
+        _ = entered.notified() => {}
+        res = &mut caller_future => panic!("retry_job completed before hitting {window}: {}", res.is_ok()),
+    }
+    drop(caller_future);
+
+    let cmd_b = h
+        .management
+        .job(&cmd_a)
+        .await
+        .unwrap()
+        .replaced_by_command_id
+        .expect("replacement link must be persisted before disconnect window");
+    let mut admitted = h.management.admitted.subscribe();
+
+    // Release the host-owned handoff so it finishes binding -> start -> remember -> execution.
+    release.notify_one();
+
+    // Deterministically await execution admission + completion without wall-clock sleeps.
+    let done_b = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let execution = h
+                .management
+                .admission
+                .lock()
+                .expect("management admission")
+                .executions
+                .get(&cmd_b)
+                .cloned();
+            if let Some(execution) = execution {
+                return execution.wait().await.unwrap();
+            }
+            let job_b = h.management.job(&cmd_b).await.unwrap();
+            if job_b.state == "completed" {
+                return job_b;
+            }
+            admitted.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("replacement B must complete after caller drop");
+
+    assert_eq!(done_b.published_files, 1);
+    assert_eq!(done_b.replaces_command_id.as_deref(), Some(cmd_a.as_str()));
+    assert_eq!(attempts_v2.load(Ordering::SeqCst), 1);
+
+    let job_a = h.management.job(&cmd_a).await.unwrap();
+    assert!(!job_a.can_retry);
+    assert_eq!(
+        job_a.replaced_by_command_id.as_deref(),
+        Some(cmd_b.as_str())
+    );
+    assert_no_unstarted_pending_orphans(&h).await;
+
+    srv_v2.stop(&h, "trove.browser").await;
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p1_1_window_1_caller_drop_after_bind_still_runs_replacement_without_orphan() {
+    run_disconnect_window_case("window1").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p1_1_window_2_caller_drop_before_remember_still_runs_replacement_without_orphan() {
+    run_disconnect_window_case("window2").await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p1_1_restart_recovers_unstarted_replacement_and_adopt_does_not_create_third_command() {
+    let dir = tempfile::Builder::new()
+        .prefix("p1-1-rec-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let db_url = format!("sqlite:{}", dir.path().join("data.db").display());
+    let cas_dir = dir.path().join("cas");
+
+    // Part A: simulate crash immediately after bind_replacement_retry_job (B is Pending, attempt == 0).
+    let (cmd_a, cmd_b) = {
+        let h = MiniHarness::open_with_db(db_url.clone(), cas_dir.clone()).await;
+        let srv_v1 = RegisteredPluginServer::start(
+            &h,
+            "trove.browser",
+            "v1",
+            TogglePlugin {
+                artifact: "v1".into(),
+                fail_reads: Arc::new(AtomicBool::new(true)),
+                read_attempts: Arc::new(AtomicUsize::new(0)),
+            },
+        )
+        .await;
+        let cap = public_capture("crash-recovery");
+        let (src, cmd_a) = submit_and_fail_capture(&h, "ws-rec", &cap, "v1").await;
+        let binding_a = h.management.store.binding(&cmd_a).await.unwrap();
+        let replay = binding_a.capture_replay.clone().expect("replay persisted");
+        let cmd_b = new_id();
+        let outcome = h
+            .management
+            .store
+            .bind_replacement_retry_job(
+                &cmd_a,
+                Submit {
+                    command_id: cmd_b.clone(),
+                    source_id: src.id,
+                    artifact: "v2".into(),
+                    max_file_bytes: 1024,
+                    start: Some(false),
+                    ..Default::default()
+                },
+                Some(replay),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        assert!(matches!(
+            outcome,
+            store::jobs::BindReplacementOutcome::Created { .. }
+        ));
+        srv_v1.stop(&h, "trove.browser").await;
+        h.finish().await;
+        (cmd_a, cmd_b)
+    };
+
+    // Reopen and register v2 -> dispatch recovery automatically runs unstarted B once!
+    let h2 = MiniHarness::open_with_db(db_url.clone(), cas_dir.clone()).await;
+    let attempts_v2 = Arc::new(AtomicUsize::new(0));
+    let mut admitted_h2 = h2.management.admitted.subscribe();
+    let srv_v2 = RegisteredPluginServer::start(
+        &h2,
+        "trove.browser",
+        "v2",
+        TogglePlugin {
+            artifact: "v2".into(),
+            fail_reads: Arc::new(AtomicBool::new(false)),
+            read_attempts: attempts_v2.clone(),
+        },
+    )
+    .await;
+
+    let done_b = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let execution = h2
+                .management
+                .admission
+                .lock()
+                .expect("management admission")
+                .executions
+                .get(&cmd_b)
+                .cloned();
+            if let Some(execution) = execution {
+                return execution.wait().await.unwrap();
+            }
+            let job_b = h2.management.job(&cmd_b).await.unwrap();
+            if job_b.state == "completed" {
+                return job_b;
+            }
+            admitted_h2.changed().await.unwrap();
+        }
+    })
+    .await
+    .expect("dispatch recovery must start and complete unstarted replacement B");
+    assert_eq!(done_b.published_files, 1);
+    assert_eq!(attempts_v2.load(Ordering::SeqCst), 1);
+    assert!(matches!(
+        h2.management
+            .retry_job(RetryJobRequest {
+                command_id: cmd_a.clone(),
+                ..Default::default()
+            })
+            .await,
+        Err(Error::Conflict)
+    ));
+
+    // Part B: when an unstarted replacement B2 already exists (before any dispatch trigger),
+    // calling retry_job(A2) adopts B2 directly instead of creating a third command C2.
+    let srv_v1_tmp = {
+        srv_v2.stop(&h2, "trove.browser").await;
+        RegisteredPluginServer::start(
+            &h2,
+            "trove.browser",
+            "v1",
+            TogglePlugin {
+                artifact: "v1".into(),
+                fail_reads: Arc::new(AtomicBool::new(true)),
+                read_attempts: Arc::new(AtomicUsize::new(0)),
+            },
+        )
+        .await
+    };
+    let cap2 = public_capture("adopt-existing");
+    let (src2, cmd_a2) = submit_and_fail_capture(&h2, "ws-rec", &cap2, "v1").await;
+    let replay2 = h2
+        .management
+        .store
+        .binding(&cmd_a2)
+        .await
+        .unwrap()
+        .capture_replay
+        .expect("replay persisted");
+    srv_v1_tmp.stop(&h2, "trove.browser").await;
+
+    let attempts_v2_adopt = Arc::new(AtomicUsize::new(0));
+    let srv_v2_adopt = RegisteredPluginServer::start(
+        &h2,
+        "trove.browser",
+        "v2",
+        TogglePlugin {
+            artifact: "v2".into(),
+            fail_reads: Arc::new(AtomicBool::new(false)),
+            read_attempts: attempts_v2_adopt.clone(),
+        },
+    )
+    .await;
+
+    // Bind unstarted B2 AFTER v2 is already registered so no dispatch recovery runs yet.
+    let cmd_b2 = new_id();
+    let _ = h2
+        .management
+        .store
+        .bind_replacement_retry_job(
+            &cmd_a2,
+            Submit {
+                command_id: cmd_b2.clone(),
+                source_id: src2.id,
+                artifact: "v2".into(),
+                max_file_bytes: 1024,
+                start: Some(false),
+                ..Default::default()
+            },
+            Some(replay2),
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    let jobs_before_adopt = h2
+        .management
+        .jobs(JobPage {
+            limit: 128,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .jobs
+        .len();
+
+    let (adopted_id, exec) = h2
+        .management
+        .retry_job(RetryJobRequest {
+            command_id: cmd_a2.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(adopted_id, cmd_b2, "retry_job(A2) must adopt unstarted B2");
+    let done_b2 = exec.wait().await.unwrap();
+    assert_eq!(done_b2.state, "completed");
+    assert_eq!(done_b2.published_files, 1);
+    assert_eq!(attempts_v2_adopt.load(Ordering::SeqCst), 1);
+    let jobs_after_adopt = h2
+        .management
+        .jobs(JobPage {
+            limit: 128,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .jobs
+        .len();
+    assert_eq!(
+        jobs_after_adopt, jobs_before_adopt,
+        "adopting B2 must never create a third command C2"
+    );
+    assert_no_unstarted_pending_orphans(&h2).await;
+
+    srv_v2_adopt.stop(&h2, "trove.browser").await;
+    h2.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p1_4_concurrent_global_and_single_repair_over_16_targets_never_double_projects_or_double_counts()
+ {
+    const TOTAL_PAGES: usize = 20;
+
+    struct Gallery20Plugin;
+    impl Plugin for Gallery20Plugin {
+        fn manifest(&self) -> Manifest {
+            Manifest {
+                plugin_id: "trove.gallery20".into(),
+                artifact: "v1".into(),
+                protocol_version: PROTOCOL_VERSION,
+                capabilities: vec!["discover".into(), "read".into()],
+                ..Default::default()
+            }
+        }
+        async fn discover_stream(
+            &self,
+            call: Call,
+            request: DiscoverRequest,
+        ) -> std::result::Result<DiscoveryStream, ConnectError> {
+            if request.target == "gallery-root" {
+                let mut frame = DiscoveryFrame {
+                    invocation: Some(call.invocation).into(),
+                    sequence: 1,
+                    r#final: true,
+                    entry: Some(Target {
+                        id: "gallery-root".into(),
+                        display_name: "Gallery 20".into(),
+                        version: "v1".into(),
+                        directory: true,
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                };
+                if !request.describe_only {
+                    for idx in 1..=TOTAL_PAGES {
+                        let name = format!("page-{idx:02}.png");
+                        let payload = format!("page-bytes-{idx:02}");
+                        let public_meta = serde_json::json!({
+                            "author": { "external_id": { "namespace": "trove.gallery20", "value": "creator-20" } },
+                            "work": { "external_id": { "namespace": "trove.gallery20", "value": "work-20" }, "title": "Gallery 20" },
+                            "media": { "external_id": { "namespace": "trove.gallery20", "value": format!("p-{idx:02}") }, "name": name, "kind": "image" }
+                        });
+                        frame.targets.push(Target {
+                            id: format!("child:{idx:02}"),
+                            display_name: name,
+                            version: "v1".into(),
+                            directory: false,
+                            size: Some(payload.len() as u64),
+                            public_metadata: serde_json::to_vec(&public_meta).unwrap(),
+                            ..Default::default()
+                        });
+                    }
+                }
+                return Ok(Box::pin(futures::stream::iter([Ok(frame)])));
+            }
+            let idx = request
+                .target
+                .strip_prefix("child:")
+                .ok_or_else(|| ConnectError::not_found("unknown child"))?
+                .to_owned();
+            let payload = format!("page-bytes-{idx}");
+            Ok(Box::pin(futures::stream::iter([Ok(DiscoveryFrame {
+                invocation: Some(call.invocation).into(),
+                sequence: 1,
+                r#final: true,
+                entry: Some(Target {
+                    id: request.target,
+                    display_name: format!("page-{idx}.png"),
+                    version: "v1".into(),
+                    directory: false,
+                    size: Some(payload.len() as u64),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })])))
+        }
+        async fn read(
+            &self,
+            call: Call,
+            request: ReadRequest,
+        ) -> std::result::Result<PluginStream, ConnectError> {
+            let idx = request
+                .target
+                .id
+                .strip_prefix("child:")
+                .ok_or_else(|| ConnectError::not_found("unknown child"))?
+                .to_owned();
+            let payload = format!("page-bytes-{idx}").into_bytes();
+            Ok(Box::pin(async_stream::try_stream! {
+                yield ReadFrame {
+                    invocation: Some(call.invocation.clone()).into(),
+                    sequence: 1,
+                    offset: 0,
+                    data: payload.clone(),
+                    ..Default::default()
+                };
+                yield ReadFrame {
+                    invocation: Some(call.invocation).into(),
+                    sequence: 2,
+                    offset: payload.len() as u64,
+                    complete: true,
+                    ..Default::default()
+                };
+            }))
+        }
+    }
+
+    let dir = tempfile::Builder::new()
+        .prefix("p1-4-db-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let db_url = format!("sqlite:{}", dir.path().join("data.db").display());
+    let cas_dir = dir.path().join("cas");
+    let h = MiniHarness::open_with_db(db_url, cas_dir).await;
+    let srv = RegisteredPluginServer::start(&h, "trove.gallery20", "v1", Gallery20Plugin).await;
+
+    let source = Source {
+        id: new_id(),
+        workspace_id: "ws-p1-4".into(),
+        provider: "trove.gallery20".into(),
+        remote_id: "gallery-root".into(),
+        label: "Gallery 20".into(),
+        entry_name: "Gallery 20".into(),
+        execution_node_id: h.platform.identity().await.unwrap(),
+        enabled: true,
+        ..Default::default()
+    };
+    h.management
+        .store
+        .mutate(Mutation {
+            command_id: new_id(),
+            record: Some(Record {
+                value: Some(record::Value::Source(source.clone().into())),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let cmd_20 = new_id();
+    h.management
+        .submit(Submit {
+            command_id: cmd_20.clone(),
+            source_id: source.id,
+            artifact: "v1".into(),
+            max_file_bytes: 1024,
+            start: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let done = h
+        .management
+        .start(Start {
+            command_id: cmd_20.clone(),
+            anonymous: true,
+            route: Some(RouteChoice {
+                selection: Some(route_choice::Selection::Direct(true)),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(done.state, "completed");
+    assert_eq!(done.published_files, TOTAL_PAGES as u64);
+
+    // Flip all 20 targets (crossing the 16-target chunk boundary!) back to unprojected and remove plugin.
+    assert_eq!(
+        h.platform
+            .connection()
+            .execute(
+                Query::update()
+                    .table(Alias::new("weft_ingest_target"))
+                    .value(Alias::new("projected"), false)
+                    .and_where(Expr::col(Alias::new("command_id")).eq(&cmd_20))
+                    .and_where(Expr::col(Alias::new("projected")).eq(true)),
+            )
+            .await
+            .unwrap()
+            .rows_affected(),
+        TOTAL_PAGES as u64
+    );
+    srv.stop(&h, "trove.gallery20").await;
+
+    // Hold the workspace projection_lock while spawning concurrent global + single-command repairs.
+    let held_lock = h.management.projection_lock("ws-p1-4").lock_owned().await;
+    let repair_lock = h.management.projection_repair_lock(&cmd_20);
+    let m1 = h.management.clone();
+    let m2 = h.management.clone();
+    let cmd_clone = cmd_20.clone();
+    let t_global = tokio::spawn(async move { m1.repair_pending_projections(None).await.unwrap() });
+    let t_single = tokio::spawn(async move {
+        m2.repair_pending_projections(Some(&cmd_clone))
+            .await
+            .unwrap()
+    });
+    // Deterministically wait until the first repair acquires `projection_repair_lock`
+    // and blocks on `held_lock` (`projection_lock`) without wall-clock sleeps.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while repair_lock.try_lock().is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("repair task must acquire per-command repair lock while projection_lock is held");
+    drop(held_lock);
+
+    let (r_global, r_single) = tokio::join!(t_global, t_single);
+    let r_global = r_global.unwrap();
+    let r_single = r_single.unwrap();
+
+    assert_eq!(
+        r_global.targets_projected + r_single.targets_projected,
+        TOTAL_PAGES as u64,
+        "sum of confirmed projected targets across concurrent repairs must equal exact count (got global={}, single={})",
+        r_global.targets_projected,
+        r_single.targets_projected
+    );
+    assert!(
+        (r_global.targets_projected == TOTAL_PAGES as u64 && r_single.targets_projected == 0)
+            || (r_global.targets_projected == 0
+                && r_single.targets_projected == TOTAL_PAGES as u64),
+        "per-command repair serialization must assign all 20 targets to one caller and 0 to the other (global={}, single={})",
+        r_global.targets_projected,
+        r_single.targets_projected
+    );
+    assert_eq!(r_global.targets_remaining, 0);
+    assert_eq!(r_single.targets_remaining, 0);
+    assert_eq!(r_global.jobs_repaired + r_single.jobs_repaired, 1);
+
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p1_11_12_pre_claim_scratch_failure_withdraws_replacement_and_clears_both_link_directions()
+{
+    let dir = tempfile::Builder::new()
+        .prefix("p1-11-scratch-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let db_url = format!("sqlite:{}", dir.path().join("data.db").display());
+    let cas_dir = dir.path().join("cas");
+
+    // Open a harness with a tiny scratch budget (16 bytes) so any plugin with `uses_scratch = true`
+    // and `max_file_bytes = 1024` deterministically fails scratch admission BEFORE its first claim!
+    let root = tempfile::Builder::new()
+        .prefix("rr-scratch-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let platform = Arc::new(Store::open(&db_url).await.unwrap());
+    let mut store = ManagementStore::open(&platform).await.unwrap();
+    let route_owner = Owner::open(&db_url).await.unwrap();
+    store.attach_owner(&route_owner);
+    let logs = root.path().join("logs");
+    store.attach_host_operations(logs.clone(), cas_dir.clone());
+    let host = Arc::new(Host::new());
+    let routes = weft_route::attach_routes(&route_owner, None, host.capacity())
+        .await
+        .unwrap();
+    let files = Arc::new(ManagedFiles::new(FileStore::open(&cas_dir).unwrap()));
+    let ingest = Arc::new(
+        IngestRuntime::open(
+            platform.clone(),
+            files.clone(),
+            root.path().join("staging"),
+            Config {
+                provider_capacity: host.capacity(),
+                lease_ms: 3000,
+                call_timeout: Duration::from_secs(15),
+                max_staging_bytes: 4 * 1024 * 1024,
+            },
+        )
+        .await
+        .unwrap(),
+    );
+    let logging = Arc::new(Logging::open(logs, "info").unwrap());
+    let scratch = crate::scratch::ScratchAdmission::new(
+        crate::scratch::ScratchLocation::explicit(root.path().join("missing-scratch-dir")),
+        crate::scratch::ScratchPolicy {
+            min_headroom_bytes: 0,
+            max_shared_usage_bytes: 16,
+            safety_margin_bytes: 0,
+            default_reservation_bytes: 1024,
+            recheck_interval: Duration::from_millis(50),
+        },
+    );
+    let management = Management::new_with_admissions(
+        store,
+        platform.clone(),
+        ingest.clone(),
+        host.clone(),
+        Some(routes.clone()),
+        logging.clone(),
+        None,
+        Some(scratch),
+    );
+    let h = MiniHarness {
+        root,
+        platform,
+        files,
+        host,
+        route_owner,
+        routes,
+        logging,
+        ingest,
+        management,
+    };
+
+    // Register v1 via DevelopmentSocket (`uses_scratch = false`) so initial attempt fails on read.
+    let srv_v1 = RegisteredPluginServer::start(
+        &h,
+        "trove.browser",
+        "v1",
+        TogglePlugin {
+            artifact: "v1".into(),
+            fail_reads: Arc::new(AtomicBool::new(true)),
+            read_attempts: Arc::new(AtomicUsize::new(0)),
+        },
+    )
+    .await;
+    let cap = public_capture("scratch-fail");
+    let (_, cmd_a) = submit_and_fail_capture(&h, "ws-scratch", &cap, "v1").await;
+    assert!(h.management.job(&cmd_a).await.unwrap().can_retry);
+    srv_v1.stop(&h, "trove.browser").await;
+
+    // Register v2 via `host.register` + `attach_plugin` (`uses_scratch = true`) so replacement B
+    // passes `remember_start` and then fails scratch admission BEFORE its first ingest claim!
+    let sock_v2 = h.root.path().join(format!("{}.sock", new_id()));
+    let listener_v2 = UnixListener::bind(&sock_v2).unwrap();
+    let stop_v2 = CancellationToken::new();
+    let attempts_v2 = Arc::new(AtomicUsize::new(0));
+    let join_v2 = tokio::spawn(
+        Server::new(TogglePlugin {
+            artifact: "v2".into(),
+            fail_reads: Arc::new(AtomicBool::new(false)),
+            read_attempts: attempts_v2.clone(),
+        })
+        .unwrap()
+        .serve(listener_v2, stop_v2.clone()),
+    );
+    let handle_v2 = h
+        .host
+        .register(Registration {
+            plugin_id: "trove.browser".into(),
+            artifact: "v2".into(),
+            endpoint: Endpoint::DevelopmentSocket(sock_v2.clone()),
+            startup_timeout: Duration::from_secs(5),
+            shutdown_timeout: Duration::from_secs(2),
+        })
+        .await
+        .unwrap();
+    h.management.attach_plugin(handle_v2, None).await.unwrap();
+
+    let (cmd_b, exec_b) = h
+        .management
+        .retry_job(RetryJobRequest {
+            command_id: cmd_a.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_ne!(cmd_b, cmd_a);
+    let err_b = exec_b.wait().await.unwrap_err();
+    assert_eq!(attempts_v2.load(Ordering::SeqCst), 0);
+    let _ = err_b;
+
+    // B must be withdrawn to Cancelled (attempt == 0), ZERO Pending(attempt == 0) orphans,
+    // and BOTH directions of the replacement link cleared so A is retryable again!
+    let job_b = h.management.job(&cmd_b).await.unwrap();
+    assert_eq!(job_b.state, "cancelled");
+    assert_eq!(job_b.attempt, Some(0));
+    assert_eq!(job_b.replaces_command_id, None);
+
+    let job_a = h.management.job(&cmd_a).await.unwrap();
+    assert_eq!(job_a.replaced_by_command_id, None);
+    assert!(job_a.can_retry);
+    assert_no_unstarted_pending_orphans(&h).await;
+
+    let _ = h.management.remove_plugin("trove.browser").await;
+    stop_v2.cancel();
+    join_v2.await.unwrap().unwrap();
+    let _ = std::fs::remove_file(sock_v2);
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p1_8_body_conflict_does_not_suppress_retryable_repair_of_unrelated_transient_target() {
+    use crate::store::records::TargetProjectionBodyState;
+    use trove_core::library::{
+        ItemMutation, ItemRef,
+        catalog::{
+            ExternalId, WORK_TYPE,
+            projection::{PublicationMetadata, WorkBodyPatch, WorkMetadataPatch},
+        },
+    };
+
+    let dir = tempfile::Builder::new()
+        .prefix("p1-8-bg-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let db_url = format!("sqlite:{}", dir.path().join("data.db").display());
+    let cas_dir = dir.path().join("cas");
+    let h = MiniHarness::open_with_db(db_url, cas_dir).await;
+    let workspace = "ws-p1-8";
+    let library = h.management.store.library(workspace).unwrap();
+    library.catalog().initialize().await.unwrap();
+
+    let provider_body = format!(
+        "PROVIDER_BODY\n{}",
+        "Long provider body for background retry masking check. ".repeat(64)
+    );
+    let user_body = format!(
+        "USER_BODY\n{}",
+        "User unlocked body that must stay fenced during retry. ".repeat(64)
+    );
+
+    // 2-target gallery plugin: target 1 is a healthy file on Work 1 (which we will temporarily
+    // tombstone to trigger a retryable failure), target 2 is a file on Work 2 (which has a body conflict).
+    struct TwoTargetPlugin {
+        provider_body: String,
+    }
+    impl Plugin for TwoTargetPlugin {
+        fn manifest(&self) -> Manifest {
+            Manifest {
+                plugin_id: "trove.p18".into(),
+                artifact: "v1".into(),
+                protocol_version: PROTOCOL_VERSION,
+                capabilities: vec!["discover".into(), "read".into()],
+                ..Default::default()
+            }
+        }
+        async fn discover_stream(
+            &self,
+            call: Call,
+            request: DiscoverRequest,
+        ) -> std::result::Result<DiscoveryStream, ConnectError> {
+            if request.target == "root" {
+                let mut frame = DiscoveryFrame {
+                    invocation: Some(call.invocation).into(),
+                    sequence: 1,
+                    r#final: true,
+                    entry: Some(Target {
+                        id: "root".into(),
+                        display_name: "Root".into(),
+                        version: "v1".into(),
+                        directory: true,
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                };
+                if !request.describe_only {
+                    let meta1 = serde_json::json!({
+                        "work": { "external_id": { "namespace": "trove.p18", "value": "w1" }, "title": "Work 1" },
+                        "media": { "external_id": { "namespace": "trove.p18", "value": "m1" }, "name": "a.bin", "kind": "image" }
+                    });
+                    let meta2 = serde_json::json!({
+                        "work": {
+                            "external_id": { "namespace": "trove.p18", "value": "w2" },
+                            "title": "Work 2",
+                            "body": self.provider_body,
+                            "body_format": "markdown"
+                        },
+                        "media": { "external_id": { "namespace": "trove.p18", "value": "m2" }, "name": "b.bin", "kind": "image" }
+                    });
+                    frame.targets.push(Target {
+                        id: "child:a".into(),
+                        display_name: "a.bin".into(),
+                        version: "v1".into(),
+                        directory: false,
+                        size: Some(4),
+                        public_metadata: serde_json::to_vec(&meta1).unwrap(),
+                        ..Default::default()
+                    });
+                    frame.targets.push(Target {
+                        id: "child:b".into(),
+                        display_name: "b.bin".into(),
+                        version: "v1".into(),
+                        size: Some(4),
+                        directory: false,
+                        public_metadata: serde_json::to_vec(&meta2).unwrap(),
+                        ..Default::default()
+                    });
+                }
+                return Ok(Box::pin(futures::stream::iter([Ok(frame)])));
+            }
+            Ok(Box::pin(futures::stream::iter([Ok(DiscoveryFrame {
+                invocation: Some(call.invocation).into(),
+                sequence: 1,
+                r#final: true,
+                entry: Some(Target {
+                    id: request.target,
+                    display_name: "x.bin".into(),
+                    version: "v1".into(),
+                    directory: false,
+                    size: Some(4),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })])))
+        }
+        async fn read(
+            &self,
+            call: Call,
+            _request: ReadRequest,
+        ) -> std::result::Result<PluginStream, ConnectError> {
+            Ok(Box::pin(async_stream::try_stream! {
+                yield ReadFrame {
+                    invocation: Some(call.invocation.clone()).into(),
+                    sequence: 1,
+                    offset: 0,
+                    data: b"abcd".to_vec(),
+                    ..Default::default()
+                };
+                yield ReadFrame {
+                    invocation: Some(call.invocation).into(),
+                    sequence: 2,
+                    offset: 4,
+                    complete: true,
+                    ..Default::default()
+                };
+            }))
+        }
+    }
+
+    let srv = RegisteredPluginServer::start(
+        &h,
+        "trove.p18",
+        "v1",
+        TwoTargetPlugin {
+            provider_body: provider_body.clone(),
+        },
+    )
+    .await;
+    let source = Source {
+        id: new_id(),
+        workspace_id: workspace.into(),
+        provider: "trove.p18".into(),
+        remote_id: "root".into(),
+        label: "P18".into(),
+        entry_name: "P18".into(),
+        execution_node_id: h.platform.identity().await.unwrap(),
+        enabled: true,
+        ..Default::default()
+    };
+    h.management
+        .store
+        .mutate(Mutation {
+            command_id: new_id(),
+            record: Some(Record {
+                value: Some(record::Value::Source(source.clone().into())),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let cmd = new_id();
+    h.management
+        .submit(Submit {
+            command_id: cmd.clone(),
+            source_id: source.id,
+            artifact: "v1".into(),
+            max_file_bytes: 1024,
+            start: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let done = h
+        .management
+        .start(Start {
+            command_id: cmd.clone(),
+            anonymous: true,
+            route: Some(RouteChoice {
+                selection: Some(route_choice::Selection::Direct(true)),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(done.state, "completed");
+    srv.stop(&h, "trove.p18").await;
+
+    // Look up targets, mark BOTH unprojected; tombstone target A's File item (retryable transient)
+    // and seed durable body conflict on target B!
+    let key = weft_ingest::jobs::JobKey {
+        namespace: "trove".into(),
+        command_id: cmd.clone(),
+    };
+    let targets = h.ingest.jobs().targets(&key, "", 10).await.unwrap();
+    let target_a = targets.iter().find(|t| t.source.id == "child:a").unwrap();
+    let target_b = targets.iter().find(|t| t.source.id == "child:b").unwrap();
+    let file_a_id = target_a.item_id.clone().unwrap();
+    let work2_id = library
+        .catalog()
+        .lookup(
+            Some(WORK_TYPE.into()),
+            ExternalId {
+                namespace: "trove.p18".into(),
+                value: "w2".into(),
+            },
+            String::new(),
+            2,
+        )
+        .await
+        .unwrap()
+        .entries[0]
+        .item
+        .id
+        .clone();
+    let meta2 = PublicationMetadata::parse(&target_b.source.public_metadata).unwrap();
+    let baseline_b = h
+        .management
+        .store
+        .capture_target_body_baseline(&library, "trove.p18", None, &meta2, false)
+        .await
+        .unwrap();
+    library
+        .catalog()
+        .patch_work_metadata(
+            &work2_id,
+            &WorkMetadataPatch {
+                body: WorkBodyPatch::Set {
+                    text: user_body.clone(),
+                },
+                ..Default::default()
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap();
+    h.management
+        .store
+        .save_target_projection_body_state(&TargetProjectionBodyState {
+            version: 1,
+            workspace_id: workspace.into(),
+            command_id: cmd.clone(),
+            target_key: target_b.key.clone(),
+            baseline: baseline_b,
+            conflicted: false,
+        })
+        .await
+        .unwrap();
+    // Temporarily delete target A's File item -> retryable failure on target A!
+    library
+        .apply(
+            format!("tombstone-a-{}", new_id()),
+            None,
+            vec![ItemMutation::Delete {
+                item: ItemRef::Id(file_a_id.clone()),
+            }],
+        )
+        .await
+        .unwrap();
+    h.platform
+        .connection()
+        .execute(
+            Query::update()
+                .table(Alias::new("weft_ingest_target"))
+                .value(Alias::new("projected"), false)
+                .and_where(Expr::col(Alias::new("command_id")).eq(&cmd))
+                .and_where(
+                    Expr::col(Alias::new("target_key"))
+                        .is_in([target_a.key.clone(), target_b.key.clone()]),
+                ),
+        )
+        .await
+        .unwrap();
+
+    // Pass 1: target A has a retryable transient failure AND target B has a body conflict ->
+    // `has_retryable_failure` MUST be `true` so the background worker retries target A!
+    let (resp1, retryable1) = h
+        .management
+        .repair_pending_projections_detailed(Some(&cmd), None)
+        .await
+        .unwrap();
+    assert_eq!(resp1.targets_remaining, 2);
+    assert!(
+        retryable1,
+        "body conflict on target B must NOT suppress background retry of transient target A"
+    );
+
+    // Restore target A's File item -> Pass 2 projects target A and returns `retryable == false`
+    // because only permanently fenced target B remains!
+    library
+        .apply(
+            format!("restore-a-{}", new_id()),
+            None,
+            vec![ItemMutation::Restore {
+                item: ItemRef::Id(file_a_id),
+            }],
+        )
+        .await
+        .unwrap();
+    let (resp2, retryable2) = h
+        .management
+        .repair_pending_projections_detailed(Some(&cmd), None)
+        .await
+        .unwrap();
+    assert_eq!(resp2.targets_projected, 1);
+    assert_eq!(resp2.targets_remaining, 1);
+    assert!(
+        !retryable2,
+        "once only body-conflicted target B remains, background loop must stop retrying"
+    );
+    assert_eq!(
+        library
+            .catalog()
+            .read_work_body_text(&work2_id)
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(user_body.as_str())
+    );
+
+    h.finish().await;
+}

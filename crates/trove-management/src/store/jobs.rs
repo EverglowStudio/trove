@@ -209,28 +209,39 @@ impl CaptureReplaySpec {
     }
 
     pub(crate) fn validate_non_secret(&self, plugin_id: &str, source: &str) -> Result<()> {
-        use trove_core::library::catalog::facts::{validate_public_text, validate_public_url};
+        use trove_core::library::catalog::facts::{
+            validate_replay_public_text, validate_replay_public_url,
+        };
 
         fn check_public_url(raw: &str, field: &str) -> Result<()> {
-            validate_public_url(raw, field).map_err(|_| Error::Schema)?;
+            validate_replay_public_url(raw, field).map_err(|_| Error::Schema)
+        }
+        fn check_public_origin(raw: &str, field: &str) -> Result<()> {
+            check_public_url(raw, field)?;
             let parsed = reqwest::Url::parse(raw).map_err(|_| Error::Schema)?;
-            if parsed.fragment().is_some() {
+            if parsed.query().is_some()
+                || parsed.fragment().is_some()
+                || !matches!(parsed.path(), "" | "/")
+            {
                 return Err(Error::Schema);
             }
             Ok(())
         }
         fn check_public_text(raw: &str, field: &str) -> Result<()> {
-            validate_public_text(raw, field).map_err(|_| Error::Schema)
+            validate_replay_public_text(raw, field).map_err(|_| Error::Schema)
         }
         fn check_scoped_headers(headers: &ScopedHeaders) -> Result<()> {
-            check_public_url(&headers.origin, "capture replay header origin")?;
-            for header in &headers.values {
+            let ScopedHeaders { origin, values } = headers;
+            check_public_origin(origin, "capture replay header origin")?;
+            for header in values {
                 if !is_allowed_replay_header(&header.name) {
                     return Err(Error::Schema);
                 }
                 let lower = header.name.trim().to_ascii_lowercase();
-                if matches!(lower.as_str(), "referer" | "origin") {
-                    check_public_url(&header.value, "capture replay header url")?;
+                if lower == "origin" {
+                    check_public_origin(&header.value, "capture replay origin header")?;
+                } else if lower == "referer" {
+                    check_public_url(&header.value, "capture replay referer header")?;
                 } else {
                     check_public_text(&header.value, "capture replay header value")?;
                 }
@@ -238,88 +249,146 @@ impl CaptureReplaySpec {
             Ok(())
         }
 
-        if format!("trove.{}", self.provider) != plugin_id || self.media_id != source {
+        let Self {
+            provider,
+            media_id,
+            route,
+            page,
+            media,
+            page_metadata,
+            selected_asset_ids,
+            observed_snapshot,
+        } = self;
+
+        if format!("trove.{provider}") != plugin_id || media_id != source {
             return Err(Error::Schema);
         }
-        self.route.validate()?;
+        route.validate()?;
 
-        check_public_url(&self.page.url, "capture replay page url")?;
-        check_public_text(&self.page.title, "capture replay page title")?;
-        if let Some(key) = &self.page.source_key {
+        let CapturedPage {
+            url: page_url,
+            title: page_title,
+            source_key: page_source_key,
+            headers: page_headers,
+        } = page;
+        check_public_url(page_url, "capture replay page url")?;
+        check_public_text(page_title, "capture replay page title")?;
+        if let Some(key) = page_source_key {
             check_public_text(key, "capture replay page source key")?;
         }
-        if let Some(headers) = &self.page.headers {
+        if let Some(headers) = page_headers {
             check_scoped_headers(headers)?;
         }
-        for item in &self.media {
-            check_public_url(&item.url, "capture replay media url")?;
-            check_public_text(&item.display_name, "capture replay media display name")?;
-            if let Some(key) = &item.source_key {
+        for CapturedMedia {
+            url,
+            display_name,
+            source_key,
+            headers,
+        } in media
+        {
+            check_public_url(url, "capture replay media url")?;
+            check_public_text(display_name, "capture replay media display name")?;
+            if let Some(key) = source_key {
                 check_public_text(key, "capture replay media source key")?;
             }
-            check_scoped_headers(&item.headers)?;
+            check_scoped_headers(headers)?;
         }
-        if let Some(meta) = &self.page_metadata {
-            if let Some(title) = &meta.title {
+        if let Some(trove_browser_contract::CapturedPageMetadata {
+            title,
+            author,
+            summary,
+            published_at,
+            tags,
+            canonical_url,
+        }) = page_metadata
+        {
+            if let Some(title) = title {
                 check_public_text(title, "capture replay metadata title")?;
             }
-            if let Some(author) = &meta.author {
+            if let Some(author) = author {
                 check_public_text(author, "capture replay metadata author")?;
             }
-            if let Some(summary) = &meta.summary {
+            if let Some(summary) = summary {
                 check_public_text(summary, "capture replay metadata summary")?;
             }
-            if let Some(published_at) = &meta.published_at {
+            if let Some(published_at) = published_at {
                 check_public_text(published_at, "capture replay metadata published_at")?;
             }
-            for tag in &meta.tags {
+            for tag in tags {
                 check_public_text(tag, "capture replay metadata tag")?;
             }
-            if let Some(canonical_url) = &meta.canonical_url {
+            if let Some(canonical_url) = canonical_url {
                 check_public_url(canonical_url, "capture replay metadata canonical_url")?;
             }
         }
-        for asset_id in &self.selected_asset_ids {
+        for asset_id in selected_asset_ids {
             check_public_text(asset_id, "capture replay selected asset id")?;
         }
-        if let Some(snapshot) = &self.observed_snapshot {
-            check_public_text(&snapshot.schema, "capture replay snapshot schema")?;
-            check_public_text(&snapshot.work_id, "capture replay snapshot work_id")?;
-            check_public_url(
-                &snapshot.canonical_url,
-                "capture replay snapshot canonical_url",
-            )?;
-            if let Some(author) = &snapshot.author {
-                check_public_text(&author.id, "capture replay snapshot author id")?;
-                if let Some(name) = &author.display_name {
+        if let Some(trove_browser_contract::ObservedSnapshot {
+            schema,
+            work_id,
+            canonical_url,
+            author,
+            title,
+            body,
+            published_at,
+            tags,
+            assets,
+        }) = observed_snapshot
+        {
+            check_public_text(schema, "capture replay snapshot schema")?;
+            check_public_text(work_id, "capture replay snapshot work_id")?;
+            check_public_url(canonical_url, "capture replay snapshot canonical_url")?;
+            if let Some(trove_browser_contract::ObservedAuthor {
+                id,
+                display_name,
+                handle,
+                profile_url,
+            }) = author
+            {
+                check_public_text(id, "capture replay snapshot author id")?;
+                if let Some(name) = display_name {
                     check_public_text(name, "capture replay snapshot author display_name")?;
                 }
-                if let Some(handle) = &author.handle {
+                if let Some(handle) = handle {
                     check_public_text(handle, "capture replay snapshot author handle")?;
                 }
-                if let Some(profile_url) = &author.profile_url {
+                if let Some(profile_url) = profile_url {
                     check_public_url(profile_url, "capture replay snapshot author profile_url")?;
                 }
             }
-            if let Some(title) = &snapshot.title {
+            if let Some(title) = title {
                 check_public_text(title, "capture replay snapshot title")?;
             }
-            if let Some(body) = &snapshot.body {
+            if let Some(body) = body {
                 check_public_text(body, "capture replay snapshot body")?;
             }
-            if let Some(published_at) = &snapshot.published_at {
+            if let Some(published_at) = published_at {
                 check_public_text(published_at, "capture replay snapshot published_at")?;
             }
-            for tag in &snapshot.tags {
+            for tag in tags {
                 check_public_text(tag, "capture replay snapshot tag")?;
             }
-            for asset in &snapshot.assets {
-                check_public_text(&asset.asset_id, "capture replay snapshot asset_id")?;
-                check_public_url(&asset.url, "capture replay snapshot asset url")?;
-                if let Some(name) = &asset.display_name {
+            for trove_browser_contract::ObservedAsset {
+                asset_id,
+                kind: _,
+                url,
+                display_name,
+                mime_type,
+                width: _,
+                height: _,
+                duration_ms: _,
+                bitrate_bps: _,
+                size_bytes: _,
+                index: _,
+            } in assets
+            {
+                check_public_text(asset_id, "capture replay snapshot asset_id")?;
+                check_public_url(url, "capture replay snapshot asset url")?;
+                if let Some(name) = display_name {
                     check_public_text(name, "capture replay snapshot asset display_name")?;
                 }
-                if let Some(mime) = &asset.mime_type {
+                if let Some(mime) = mime_type {
                     check_public_text(mime, "capture replay snapshot asset mime_type")?;
                 }
             }
@@ -371,6 +440,15 @@ pub(crate) struct Binding {
     pub view: Option<trove_core::library::views::ProviderViewSpec>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub view_frozen: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_by_command_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces_command_id: Option<String>,
+}
+
+pub(crate) enum BindReplacementOutcome {
+    Created { binding: Box<Binding> },
+    AlreadyReplaced(String),
 }
 
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -499,25 +577,254 @@ impl ManagementStore {
     }
 
     /// Persist the product binding and its ingest submission in one transaction.
+    #[cfg(test)]
     pub(crate) async fn bind_job(&self, submit: Submit) -> Result<(Binding, JobRecord)> {
-        self.bind_submission(submit, None, None, None, None).await
-    }
-    pub(crate) async fn bind_retry_job(
-        &self,
-        submit: Submit,
-        capture_replay: Option<CaptureReplaySpec>,
-        recovery_start: Option<Start>,
-        frozen_view: Option<Option<trove_core::library::views::ProviderViewSpec>>,
-    ) -> Result<(Binding, JobRecord)> {
-        self.bind_submission(submit, None, capture_replay, recovery_start, frozen_view)
+        self.bind_submission(submit, None, None, None, None, None)
             .await
     }
+    pub(crate) async fn bind_job_with_frozen_view(
+        &self,
+        submit: Submit,
+        frozen_view: Option<(String, Option<trove_core::library::views::ProviderViewSpec>)>,
+    ) -> Result<(Binding, JobRecord)> {
+        self.bind_submission(submit, None, None, None, frozen_view, None)
+            .await
+    }
+    /// Atomically bind a replacement command `B` for a failed command `A` and
+    /// record `A.replaced_by_command_id = Some(B)` + `B.replaces_command_id = Some(A)`
+    /// in the same SQL transaction so restarts, rollbacks, and concurrent retries
+    /// can never create duplicate replacement commands.
+    pub(crate) async fn bind_replacement_retry_job(
+        &self,
+        original_command_id: &str,
+        mut submit: Submit,
+        capture_replay: Option<CaptureReplaySpec>,
+        recovery_start: Option<Start>,
+        frozen_view: Option<trove_core::library::views::ProviderViewSpec>,
+    ) -> Result<BindReplacementOutcome> {
+        uuid(original_command_id)?;
+        validate::known_fields(&submit)?;
+        let key = job_key(&submit.command_id)?;
+        if submit.command_id == original_command_id {
+            return Err(Error::Conflict);
+        }
+        uuid(&submit.source_id)?;
+        let defaults = self.plugin_defaults.read().await;
+        if defaults.is_none() || !submit.artifact.is_empty() {
+            text(&submit.artifact, 256)?;
+        }
+        submit.start = Some(false);
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            let orig_row = binding::Entity::find_by_id(original_command_id.to_owned())
+                .one(&tx)
+                .await?
+                .ok_or(Error::NotFound)?;
+            let mut orig_binding = binding_projection::decode(&orig_row)?;
+            if orig_binding.request.incremental.is_some() || orig_binding.placement.is_some() {
+                return Err(Error::Conflict);
+            }
+            if let Some(existing) = orig_binding.replaced_by_command_id.clone() {
+                return Ok(BindReplacementOutcome::AlreadyReplaced(existing));
+            }
+            let orig_job =
+                weft_ingest::JobStore::query_connection(&tx, &orig_binding.request.key).await?;
+            if orig_job.state() != weft_ingest::JobState::Failed {
+                return Err(Error::Conflict);
+            }
+            if orig_binding.source_id != submit.source_id {
+                return Err(Error::Conflict);
+            }
+            let source = read(&tx, "source", &submit.source_id).await?;
+            let revision = source.revision;
+            let Some(record::Value::Source(source)) = source.value else {
+                return Err(Error::Schema);
+            };
+            if source.execution_node_id != self.node_id {
+                return Err(Error::Conflict);
+            }
+            if !source.enabled {
+                return Err(Error::Disabled);
+            }
+            if let Some(defaults) = defaults.as_ref() {
+                let current = defaults
+                    .plugins
+                    .get(&source.provider)
+                    .ok_or(Error::NotFound)?;
+                if submit.artifact.is_empty() {
+                    submit.artifact.clone_from(current);
+                } else if current != &submit.artifact {
+                    return Err(Error::Conflict);
+                }
+            }
+            let digest = blake3::hash(&encode(&submit)?).to_hex().to_string();
+            let publication_scope = publication_scope(
+                &source.id,
+                &source.provider,
+                &source.workspace_id,
+                &self.node_id,
+            )?;
+            let new_binding = Binding {
+                executor: executor(defaults.as_ref())?,
+                start_on_submit: false,
+                recovery_start,
+                source_id: source.id,
+                source_revision: revision,
+                placement: None,
+                capture_writeback: None,
+                capture_replay,
+                view: frozen_view,
+                view_frozen: true,
+                replaced_by_command_id: None,
+                replaces_command_id: Some(original_command_id.to_owned()),
+                request: SubmitJob {
+                    key,
+                    incremental: None,
+                    publication_scope,
+                    expected_root: None,
+                    target_node: self.node_id.clone(),
+                    plugin_id: source.provider,
+                    artifact: submit.artifact,
+                    space: ItemSpaceKey {
+                        app_id: "trove".into(),
+                        workspace_id: source.workspace_id,
+                    },
+                    parent_item_id: source.parent_item_id,
+                    source: source.remote_id,
+                    name: source.entry_name,
+                    max_file_bytes: submit.max_file_bytes,
+                },
+            };
+            new_binding.request.validate()?;
+            let mut new_row = binding::ActiveModel {
+                command_id: Set(submit.command_id),
+                digest: Set(digest),
+                source_id: Set(submit.source_id),
+                ..Default::default()
+            };
+            binding_projection::set(&mut new_row, &new_binding)?;
+            binding::Entity::insert(new_row)
+                .exec_without_returning(&tx)
+                .await?;
+
+            orig_binding.replaced_by_command_id = Some(new_binding.request.key.command_id.clone());
+            let mut orig_active: binding::ActiveModel = orig_row.into();
+            binding_projection::set(&mut orig_active, &orig_binding)?;
+            orig_active.update(&tx).await?;
+
+            let _record = weft_ingest::jobs::JobStore::submit_in_transaction(
+                &tx,
+                &new_binding.request,
+                self.job_budget,
+            )
+            .await
+            .map_err(Error::from)?;
+            weft_storage::notify_changed(&tx).await?;
+            Ok(BindReplacementOutcome::Created {
+                binding: Box::new(new_binding),
+            })
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    /// Atomically clear BOTH `original.replaced_by_command_id` and
+    /// `replacement.replaces_command_id` ONLY when `replacement_command_id` is
+    /// confirmed terminally `Cancelled` with `attempt == 0`. Fails closed on
+    /// query errors and never unlinks a live or pending replacement.
+    pub(crate) async fn clear_replacement_if_unstarted(
+        &self,
+        original_command_id: &str,
+        replacement_command_id: &str,
+    ) -> Result<()> {
+        uuid(original_command_id)?;
+        uuid(replacement_command_id)?;
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            let Some(orig_row) = binding::Entity::find_by_id(original_command_id.to_owned())
+                .one(&tx)
+                .await?
+            else {
+                return Ok(());
+            };
+            let mut orig_binding = binding_projection::decode(&orig_row)?;
+            if orig_binding.replaced_by_command_id.as_deref() != Some(replacement_command_id) {
+                return Ok(());
+            }
+            let repl_key = job_key(replacement_command_id)?;
+            let repl_job = weft_ingest::JobStore::query_connection(&tx, &repl_key).await?;
+            let confirmed_unstarted_cancelled = matches!(
+                repl_job,
+                JobRecord::Full(ref snapshot)
+                    if snapshot.state == weft_ingest::JobState::Cancelled && snapshot.attempt == 0
+            );
+            if !confirmed_unstarted_cancelled {
+                return Ok(());
+            }
+            orig_binding.replaced_by_command_id = None;
+            let mut orig_active: binding::ActiveModel = orig_row.into();
+            binding_projection::set(&mut orig_active, &orig_binding)?;
+            orig_active.update(&tx).await?;
+
+            if let Some(repl_row) = binding::Entity::find_by_id(replacement_command_id.to_owned())
+                .one(&tx)
+                .await?
+            {
+                let mut repl_binding = binding_projection::decode(&repl_row)?;
+                if repl_binding.replaces_command_id.as_deref() == Some(original_command_id) {
+                    repl_binding.replaces_command_id = None;
+                    let mut repl_active: binding::ActiveModel = repl_row.into();
+                    binding_projection::set(&mut repl_active, &repl_binding)?;
+                    repl_active.update(&tx).await?;
+                }
+            }
+            Ok(())
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    /// Durably freeze the bound plugin version's `ProviderViewSpec` (including
+    /// explicitly freezing `None` when the plugin declares no view) on first
+    /// admission across every execution path (explicit `start`, `dispatch`, etc.).
+    pub(crate) async fn freeze_binding_view(
+        &self,
+        command_id: &str,
+        view: Option<trove_core::library::views::ProviderViewSpec>,
+    ) -> Result<()> {
+        uuid(command_id)?;
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            let Some(row) = binding::Entity::find_by_id(command_id.to_owned())
+                .one(&tx)
+                .await?
+            else {
+                return Err(Error::NotFound);
+            };
+            let mut binding = binding_projection::decode(&row)?;
+            if binding.view_frozen || binding.request.incremental.is_some() {
+                return Ok(());
+            }
+            binding.view = view;
+            binding.view_frozen = true;
+            let mut active: binding::ActiveModel = row.into();
+            binding_projection::set(&mut active, &binding)?;
+            active.update(&tx).await?;
+            Ok(())
+        }
+        .await;
+        finish(tx, result).await
+    }
+
     pub(crate) async fn bind_file_job(
         &self,
         submit: Submit,
         placement: Option<crate::placement::PlacementIntent>,
     ) -> Result<Binding> {
-        self.bind_submission(submit, placement, None, None, None)
+        self.bind_submission(submit, placement, None, None, None, None)
             .await
             .map(|(binding, _)| binding)
     }
@@ -528,7 +835,8 @@ impl ManagementStore {
         placement: Option<crate::placement::PlacementIntent>,
         initial_capture_replay: Option<CaptureReplaySpec>,
         initial_recovery_start: Option<Start>,
-        initial_frozen_view: Option<Option<trove_core::library::views::ProviderViewSpec>>,
+        initial_frozen_view: Option<(String, Option<trove_core::library::views::ProviderViewSpec>)>,
+        replaces_command_id: Option<String>,
     ) -> Result<(Binding, JobRecord)> {
         validate::known_fields(&submit)?;
         let key = job_key(&submit.command_id)?;
@@ -612,8 +920,10 @@ impl ManagementStore {
                 &self.node_id,
             )?;
             let (view, view_frozen) = match initial_frozen_view {
-                Some(view) => (view, true),
-                None => (None, false),
+                Some((expected_artifact, view)) if expected_artifact == submit.artifact => {
+                    (view, true)
+                }
+                _ => (None, false),
             };
             let mut binding = Binding {
                 executor: executor(defaults.as_ref())?,
@@ -628,6 +938,8 @@ impl ManagementStore {
                 capture_replay: initial_capture_replay,
                 view,
                 view_frozen,
+                replaced_by_command_id: None,
+                replaces_command_id,
                 request: SubmitJob {
                     key,
                     incremental: None,
@@ -710,6 +1022,15 @@ impl ManagementStore {
                 .await?
                 .ok_or(Error::NotFound)?;
             let mut binding = binding_projection::decode(&row)?;
+            // A superseded binding cannot start a new attempt through ordinary StartJob.
+            if binding.replaced_by_command_id.is_some() {
+                let job =
+                    weft_ingest::JobStore::query_connection(&tx, &binding.request.key).await?;
+                return match job.state() {
+                    weft_ingest::JobState::Completed | weft_ingest::JobState::Cancelled => Ok(()),
+                    _ => Err(Error::Conflict),
+                };
+            }
             // A one-shot capture cannot start a new provider attempt with ordinary selectors.
             // Replaying a terminal job only observes its already committed result.
             if binding.capture_writeback.is_some() && !captured {
@@ -884,7 +1205,8 @@ impl ManagementStore {
             .await?)
     }
 
-    /// Page matching product file intents filtered server-side by job state, provider_id, and/or workspace_id.
+    /// Page matching product file intents filtered server-side by job state,
+    /// provider_id, and/or workspace_id BEFORE pagination and binding decode.
     /// Returns `(ids, has_more)` using a `limit + 1` probe so continuation cursors never stall.
     pub(crate) async fn filtered_binding_ids(
         &self,

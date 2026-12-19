@@ -1380,13 +1380,15 @@ pub(super) fn project_job_entry(
         error_code: job.failure_kind.clone().filter(|code| {
             code.len() <= 64 && code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         }),
-        can_retry: job.can_retry,
+        can_retry: job.can_retry && job.replaced_by_command_id.is_none(),
         can_cancel: matches!(
             state,
             BridgeJobState::Pending | BridgeJobState::Running | BridgeJobState::Paused
         ),
         can_pause: active && job.can_pause,
         can_resume: state == BridgeJobState::Paused && job.can_resume,
+        replaced_by_command_id: job.replaced_by_command_id.clone(),
+        replaces_command_id: job.replaces_command_id.clone(),
         local_date_type_path: None,
         updated_at_ms: 0,
         progress: BridgeProgress {
@@ -1756,6 +1758,48 @@ mod tests {
         let projected = project_job("node", &retryable_failed, None);
         assert!(projected.can_retry);
         assert!(!projected.can_cancel);
+        assert_eq!(projected.replaced_by_command_id, None);
+        assert_eq!(projected.replaces_command_id, None);
+
+        // Superseded failed job must never advertise can_retry and forwards replacement linkage.
+        let superseded_failed = Job {
+            command_id: "cmd-old".into(),
+            provider_id: "trove.example".into(),
+            state: "failed".into(),
+            can_retry: true,
+            replaced_by_command_id: Some("cmd-new".into()),
+            ..Default::default()
+        };
+        let projected = project_job("node", &superseded_failed, None);
+        assert!(!projected.can_retry);
+        assert_eq!(projected.replaced_by_command_id.as_deref(), Some("cmd-new"));
+
+        let replacement = Job {
+            command_id: "cmd-new".into(),
+            provider_id: "trove.example".into(),
+            state: "completed".into(),
+            can_retry: false,
+            replaces_command_id: Some("cmd-old".into()),
+            ..Default::default()
+        };
+        let projected = project_job("node", &replacement, None);
+        assert!(!projected.can_retry);
+        assert_eq!(projected.replaces_command_id.as_deref(), Some("cmd-old"));
+
+        // Verify proto binary & JSON wire round-trip (fields 25/26/27 keep field 24 free for main).
+        let encoded_bin = buffa::Message::encode_to_vec(&superseded_failed);
+        let decoded_bin: Job = buffa::Message::decode_from_slice(&encoded_bin).unwrap();
+        assert_eq!(decoded_bin.can_retry, superseded_failed.can_retry);
+        assert_eq!(
+            decoded_bin.replaced_by_command_id,
+            superseded_failed.replaced_by_command_id
+        );
+        let encoded_json = serde_json::to_string(&replacement).unwrap();
+        let decoded_json: Job = serde_json::from_str(&encoded_json).unwrap();
+        assert_eq!(
+            decoded_json.replaces_command_id,
+            replacement.replaces_command_id
+        );
     }
 
     #[test]

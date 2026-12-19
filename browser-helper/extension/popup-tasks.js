@@ -28,8 +28,10 @@ const jobKey = (node, id) => node + "/" + id;
 const join = (...parts) => parts.filter(Boolean).join(" · ");
 
 function acceptJob(row, job) {
-  // An exact lookup can return after a newer push. Only enrich the missing name.
-  const older = row.job?.updated_at_ms > job.updated_at_ms;
+  // An exact lookup can return after a newer push. Only apply timestamp ordering
+  // within the same command_id; switching to a replacement command always wins.
+  const sameCommand = row.job?.command_id === job.command_id;
+  const older = sameCommand && row.job?.updated_at_ms > job.updated_at_ms;
   if ((!older || !row.title) && job.title && job.title !== job.command_id) row.title = job.title;
   if (!older) row.job = job;
   row.readError = null;
@@ -123,12 +125,65 @@ export function createImportTasks({ doc, api, formatBytes, refreshBridgeState })
   const el = (id) => doc.getElementById(id);
   let rows = new Map();
   let jobs = new Map();
+  const replacements = new Map();
   let reading = false;
   let closed = false;
   let order = 0;
 
+  function noteReplacement(nodeId, oldCommandId, newCommandId, persist = false) {
+    if (!nodeId || !oldCommandId || !newCommandId || oldCommandId === newCommandId) return false;
+    const k = jobKey(nodeId, oldCommandId);
+    const changed = replacements.get(k) !== newCommandId;
+    if (changed) replacements.set(k, newCommandId);
+    if (persist && changed && typeof api?.runtime?.sendMessage === "function") {
+      void Promise.resolve(api.runtime.sendMessage({
+        type: "record_job_replacement",
+        node_id: nodeId,
+        old_command_id: oldCommandId,
+        new_command_id: newCommandId
+      })).catch(() => {});
+    }
+    return changed;
+  }
+
+  function resolveCommandId(nodeId, commandId) {
+    let cur = commandId;
+    const seen = new Set([cur]);
+    for (let hops = 0; hops < 32; hops += 1) {
+      const next = replacements.get(jobKey(nodeId, cur));
+      if (!next || seen.has(next)) break;
+      seen.add(next);
+      cur = next;
+    }
+    return cur;
+  }
+
   function update({ connected, state, captures, relays }) {
     jobs = new Map((state.jobs ?? []).map((j) => [jobKey(j.node_id, j.command_id), j]));
+    if (state.job_replacements && typeof state.job_replacements === "object") {
+      replacements.clear();
+      for (const [k, nextId] of Object.entries(state.job_replacements)) {
+        const sep = k.indexOf("/");
+        if (sep > 0 && typeof nextId === "string" && nextId) {
+          noteReplacement(k.slice(0, sep), k.slice(sep + 1), nextId, false);
+        }
+      }
+    }
+    for (const j of state.jobs ?? []) {
+      if (j.replaced_by_command_id) {
+        noteReplacement(j.node_id, j.command_id, j.replaced_by_command_id, false);
+      } else if (j.can_retry === true) {
+        replacements.delete(jobKey(j.node_id, j.command_id));
+      }
+      if (j.replaces_command_id && !(j.state === "cancelled" && !j.replaced_by_command_id)) {
+        noteReplacement(j.node_id, j.replaces_command_id, j.command_id, false);
+      } else if (j.state === "cancelled" && !j.replaces_command_id) {
+        const prefix = `${j.node_id}/`;
+        for (const [k, v] of [...replacements.entries()]) {
+          if (k.startsWith(prefix) && v === j.command_id) replacements.delete(k);
+        }
+      }
+    }
     const next = new Map();
     function add(key, ref, fields) {
       const node = state.nodes?.find((n) => n.node_id === ref.target_node_id);
@@ -148,12 +203,19 @@ export function createImportTasks({ doc, api, formatBytes, refreshBridgeState })
           const key = jobKey(batch.target_node_id, command.command_id);
           const row = add(key, batch, { entry, command });
           const sent = !["unsent", "rejected"].includes(command.admission);
-          const live = sent && jobs.get(key);
+          const trackedId = resolveCommandId(batch.target_node_id, command.command_id);
+          row.trackedCommandId = trackedId;
+          if (row.job && row.job.command_id !== trackedId) {
+            row.job = null;
+          }
+          const live = sent && jobs.get(jobKey(batch.target_node_id, trackedId));
           if (live) acceptJob(row, live);
           row.action = !sent || entry.submitting ? null : {
-            kind: "get_job", node_id: batch.target_node_id, command_id: command.command_id
+            kind: "get_job", node_id: batch.target_node_id, command_id: trackedId
           };
-          row.due = live ? !row.title && !row.lastRead : !terminalJob(row.job);
+          row.due = live
+            ? (!row.title && !row.lastRead) || Boolean(live.replaced_by_command_id)
+            : (!terminalJob(row.job) || Boolean(row.job?.replaced_by_command_id));
         }
       }
     }
@@ -197,7 +259,7 @@ export function createImportTasks({ doc, api, formatBytes, refreshBridgeState })
     }
   }
 
-  async function read(row) {
+  async function read(row, depth = 0) {
     if (row.busy) return;
     row.busy = true;
     row.lastRead = ++order;
@@ -210,7 +272,25 @@ export function createImportTasks({ doc, api, formatBytes, refreshBridgeState })
     const result = reply?.result;
     const job = result?.type === "job_updated" && result.job;
     if (action.kind === "get_job" && job?.node_id === action.node_id && job.command_id === action.command_id) {
-      acceptJob(row, job);
+      if (job.replaced_by_command_id) {
+        noteReplacement(job.node_id, job.command_id, job.replaced_by_command_id, true);
+        const nextId = resolveCommandId(job.node_id, job.command_id);
+        row.trackedCommandId = nextId;
+        row.action = { kind: "get_job", node_id: job.node_id, command_id: nextId };
+        const cachedNext = jobs.get(jobKey(job.node_id, nextId));
+        if (cachedNext) {
+          acceptJob(row, cachedNext);
+          row.due = Boolean(cachedNext.replaced_by_command_id);
+        } else if (depth < 8 && nextId !== action.command_id) {
+          row.job = null;
+          row.due = true;
+          render();
+          await read(row, depth + 1);
+          return;
+        }
+      } else {
+        acceptJob(row, job);
+      }
     } else if (row.relay && reply?.receipt_update) {
       row.readError = null;
       const receipt = reply.receipt_update.view;
@@ -319,15 +399,27 @@ export function createImportTasks({ doc, api, formatBytes, refreshBridgeState })
     }
     if (job && !relay) {
       const act = async (job_action) => {
-        await api.runtime.sendMessage({ type: "bridge_rpc", action: {
+        const reply = await api.runtime.sendMessage({ type: "bridge_rpc", action: {
           kind: "job_action", node_id: job.node_id, command_id: job.command_id, job_action
         } });
+        const updated = reply?.result?.type === "job_updated" ? reply.result.job : null;
+        if (job_action === "retry" && updated && updated.node_id === job.node_id) {
+          if (updated.command_id !== job.command_id) {
+            noteReplacement(job.node_id, job.command_id, updated.command_id, true);
+            const nextId = resolveCommandId(job.node_id, updated.command_id);
+            row.trackedCommandId = nextId;
+            row.action = { kind: "get_job", node_id: job.node_id, command_id: nextId };
+          }
+          acceptJob(row, updated);
+          row.due = !terminalJob(updated) || Boolean(updated.replaced_by_command_id);
+          render();
+        }
         await refreshBridgeState();
       };
       if (job.can_pause) button("暂停", () => act("pause"));
       if (job.can_resume) button("继续", () => act("resume"));
       if (job.can_cancel) button("取消", () => act("cancel"));
-      if (job.can_retry) button("重试", () => act("retry"));
+      if (job.can_retry && !job.replaced_by_command_id && job.state !== "completed") button("重试", () => act("retry"));
       if (job.state === "completed" && job.local_date_type_path) {
         button("在 Finder 中定位", () => api.runtime.sendMessage({ type: "bridge_rpc",
           action: { kind: "locate_local_item", path: job.local_date_type_path } }));

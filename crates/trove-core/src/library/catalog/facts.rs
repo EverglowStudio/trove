@@ -650,13 +650,39 @@ pub fn fact_property_mutations(
 /// Shared across live catalog projection, historical `native_import`, and public
 /// property/text validation.
 pub fn validate_public_url(raw: &str, field: &str) -> Result<(), ConnectError> {
-    validate_public_url_at_depth(raw, field, 0)
+    validate_public_url_at_depth(raw, field, 0, false)
 }
 
-const MAX_PERCENT_DECODE_LAYERS: usize = 3;
+const MAX_PERCENT_DECODE_LAYERS: usize = 4;
 const MAX_NESTED_URL_VALIDATION_DEPTH: usize = 3;
 
-fn validate_public_url_at_depth(raw: &str, field: &str, depth: usize) -> Result<(), ConnectError> {
+/// Strictly validate a URL that will be durably persisted in a secret-free capture
+/// replay specification. Fails closed on fragments, >4-layer nested percent-encoding,
+/// or any query/path/nested credential parameter that cannot be proven strictly public.
+pub fn validate_replay_public_url(raw: &str, field: &str) -> Result<(), ConnectError> {
+    validate_public_url_at_depth(raw, field, 0, true)?;
+    let parsed = url::Url::parse(raw)
+        .map_err(|_| ConnectError::invalid_argument(format!("invalid {field}")))?;
+    if parsed.fragment().is_some() {
+        return Err(ConnectError::invalid_argument(format!(
+            "{field} must not contain a URL fragment"
+        )));
+    }
+    Ok(())
+}
+
+/// Strictly validate text or an allowlisted non-URL header value that will be
+/// durably persisted in a secret-free capture replay specification.
+pub fn validate_replay_public_text(text: &str, field: &str) -> Result<(), ConnectError> {
+    validate_public_text_inner(text, field, true)
+}
+
+fn validate_public_url_at_depth(
+    raw: &str,
+    field: &str,
+    depth: usize,
+    strict_replay: bool,
+) -> Result<(), ConnectError> {
     if depth > MAX_NESTED_URL_VALIDATION_DEPTH {
         return Err(ConnectError::invalid_argument(format!(
             "{field} exceeds maximum nested URL validation depth"
@@ -679,11 +705,16 @@ fn validate_public_url_at_depth(raw: &str, field: &str, depth: usize) -> Result<
     let mut has_signing_pair_param = false;
 
     let mut inspect_query_pair = |raw_key: &str, raw_val: &str| -> Result<(), ConnectError> {
-        let (key_layers, key_nul) = bounded_percent_decode_layers(raw_key, true);
-        let (val_layers, val_nul) = bounded_percent_decode_layers(raw_val, true);
+        let (key_layers, key_nul, key_truncated) = bounded_percent_decode_layers(raw_key, true);
+        let (val_layers, val_nul, val_truncated) = bounded_percent_decode_layers(raw_val, true);
         if key_nul || val_nul {
             return Err(ConnectError::invalid_argument(format!(
                 "{field} must not contain encoded NUL bytes"
+            )));
+        }
+        if strict_replay && (key_truncated || val_truncated) {
+            return Err(ConnectError::invalid_argument(format!(
+                "{field} exceeds bounded percent-encoding depth"
             )));
         }
         for key_layer in &key_layers {
@@ -725,7 +756,8 @@ fn validate_public_url_at_depth(raw: &str, field: &str, depth: usize) -> Result<
                     "{field} must not contain private URLs or local paths in query values"
                 )));
             }
-            validate_inline_urls_single_layer(val_layer, field, depth + 1)?;
+            validate_inline_urls_single_layer(val_layer, field, depth + 1, strict_replay)?;
+            validate_nested_query_or_json(val_layer, field, depth + 1, strict_replay)?;
         }
         Ok(())
     };
@@ -734,14 +766,20 @@ fn validate_public_url_at_depth(raw: &str, field: &str, depth: usize) -> Result<
         inspect_query_pair(&key, &value)?;
     }
     if let Some(raw_query) = parsed.query() {
-        let (query_layers, query_nul) = bounded_percent_decode_layers(raw_query, false);
+        let (query_layers, query_nul, query_truncated) =
+            bounded_percent_decode_layers(raw_query, false);
         if query_nul {
             return Err(ConnectError::invalid_argument(format!(
                 "{field} must not contain encoded NUL bytes"
             )));
         }
-        for layer in query_layers.iter().skip(1) {
-            for pair in layer.split('&') {
+        if strict_replay && query_truncated {
+            return Err(ConnectError::invalid_argument(format!(
+                "{field} exceeds bounded percent-encoding depth in query"
+            )));
+        }
+        for layer in &query_layers {
+            for pair in layer.split(['&', ';']) {
                 if pair.is_empty() {
                     continue;
                 }
@@ -750,16 +788,16 @@ fn validate_public_url_at_depth(raw: &str, field: &str, depth: usize) -> Result<
             }
         }
     }
-    if has_expiry_param && has_signing_pair_param {
-        return Err(ConnectError::invalid_argument(format!(
-            "{field} must not contain expiring signed download parameters"
-        )));
-    }
-
-    let (path_layers, path_nul) = bounded_percent_decode_layers(parsed.path(), false);
+    let (path_layers, path_nul, path_truncated) =
+        bounded_percent_decode_layers(parsed.path(), false);
     if path_nul {
         return Err(ConnectError::invalid_argument(format!(
             "{field} must not contain encoded NUL bytes in path"
+        )));
+    }
+    if strict_replay && path_truncated {
+        return Err(ConnectError::invalid_argument(format!(
+            "{field} exceeds bounded percent-encoding depth in path"
         )));
     }
     for path_layer in &path_layers {
@@ -779,6 +817,30 @@ fn validate_public_url_at_depth(raw: &str, field: &str, depth: usize) -> Result<
                 return Err(ConnectError::invalid_argument(format!(
                     "{field} must not contain signed CDN path tokens"
                 )));
+            }
+        }
+        if let Some((_, embedded_query)) = path_layer.split_once('?') {
+            for pair in embedded_query.split(['&', ';']) {
+                if pair.is_empty() {
+                    continue;
+                }
+                let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+                inspect_query_pair(k, v)?;
+            }
+        }
+        for token in path_layer.split(['/', ';', ',', '~', '&']) {
+            if let Some((k, v)) = token.split_once('=')
+                && !k.is_empty()
+            {
+                let key_lower = k.trim().to_ascii_lowercase();
+                if is_forbidden_url_query_key(&key_lower) {
+                    return Err(ConnectError::invalid_argument(format!(
+                        "{field} must not contain credential path parameters"
+                    )));
+                }
+                if strict_replay {
+                    validate_nested_query_or_json(v, field, depth + 1, true)?;
+                }
             }
         }
         if contains_jwt(path_layer)
@@ -823,12 +885,23 @@ fn validate_public_url_at_depth(raw: &str, field: &str, depth: usize) -> Result<
             )));
         }
     }
+    if has_expiry_param && has_signing_pair_param {
+        return Err(ConnectError::invalid_argument(format!(
+            "{field} must not contain expiring signed download parameters"
+        )));
+    }
 
     if let Some(fragment) = parsed.fragment() {
-        let (frag_layers, frag_nul) = bounded_percent_decode_layers(fragment, false);
+        let (frag_layers, frag_nul, frag_truncated) =
+            bounded_percent_decode_layers(fragment, false);
         if frag_nul {
             return Err(ConnectError::invalid_argument(format!(
                 "{field} must not contain encoded NUL bytes in fragment"
+            )));
+        }
+        if strict_replay && frag_truncated {
+            return Err(ConnectError::invalid_argument(format!(
+                "{field} exceeds bounded percent-encoding depth in fragment"
             )));
         }
         for frag_layer in &frag_layers {
@@ -852,6 +925,19 @@ fn validate_public_url_at_depth(raw: &str, field: &str, depth: usize) -> Result<
                     )));
                 }
             }
+            for pair in frag_layer.split(['&', ';']) {
+                if let Some((k, v)) = pair.split_once('=')
+                    && !k.is_empty()
+                {
+                    let key_lower = k.trim().to_ascii_lowercase();
+                    if is_forbidden_url_query_key(&key_lower) {
+                        return Err(ConnectError::invalid_argument(format!(
+                            "{field} must not contain credential fragments"
+                        )));
+                    }
+                    validate_nested_query_or_json(v, field, depth + 1, strict_replay)?;
+                }
+            }
             if contains_jwt(frag_layer)
                 || contains_bearer_token(frag_layer)
                 || contains_credential_header(frag_layer)
@@ -867,73 +953,344 @@ fn validate_public_url_at_depth(raw: &str, field: &str, depth: usize) -> Result<
                     "{field} must not contain private URLs or local paths in fragment"
                 )));
             }
-            validate_inline_urls_single_layer(frag_layer, field, depth + 1)?;
+            validate_inline_urls_single_layer(frag_layer, field, depth + 1, strict_replay)?;
         }
     }
     Ok(())
 }
 
-fn is_forbidden_url_query_key(lower: &str) -> bool {
+fn has_nested_query_or_json_structure(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    (trimmed.starts_with("//") && trimmed.len() > 2)
+        || trimmed.contains('?')
+        || trimmed.contains('=')
+        || (trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+        || (trimmed.contains('{') && trimmed.contains(':'))
+}
+
+fn validate_nested_query_or_json(
+    value: &str,
+    field: &str,
+    depth: usize,
+    strict_replay: bool,
+) -> Result<(), ConnectError> {
+    if !has_nested_query_or_json_structure(value) && !(strict_replay && value.contains(':')) {
+        return Ok(());
+    }
+    if depth > MAX_NESTED_URL_VALIDATION_DEPTH {
+        if strict_replay {
+            return Err(ConnectError::invalid_argument(format!(
+                "{field} exceeds maximum nested validation depth"
+            )));
+        }
+        return Ok(());
+    }
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    if trimmed.starts_with("//") && trimmed.len() > 2 {
+        let synthetic = format!("https:{trimmed}");
+        validate_public_url_at_depth(&synthetic, field, depth, strict_replay)?;
+    }
+    if let Some((_, query_part)) = trimmed.split_once('?') {
+        let query_part = query_part.split('#').next().unwrap_or(query_part);
+        validate_embedded_kv_query(query_part, field, depth, strict_replay)?;
+    } else if trimmed.contains('=')
+        && (trimmed.contains('&') || trimmed.contains(';') || strict_replay)
+    {
+        validate_embedded_kv_query(trimmed, field, depth, strict_replay)?;
+    }
+    if ((trimmed.starts_with('{') && trimmed.ends_with('}'))
+        || (trimmed.starts_with('[') && trimmed.ends_with(']')))
+        && let Ok(parsed_json) = serde_json::from_str::<Value>(trimmed)
+    {
+        validate_nested_json_value(&parsed_json, field, depth, strict_replay)?;
+    }
+    if strict_replay && trimmed.contains(':') {
+        let in_braces = trimmed.contains('{');
+        for part in trimmed.split([',', '{', '}', '[', ']']) {
+            if let Some((raw_k, raw_v)) = part.split_once(':') {
+                let raw_trimmed = raw_k.trim();
+                let quoted = (raw_trimmed.starts_with('"') && raw_trimmed.ends_with('"'))
+                    || (raw_trimmed.starts_with('\'') && raw_trimmed.ends_with('\''));
+                if !quoted && !in_braces {
+                    continue;
+                }
+                let candidate_key = raw_trimmed.trim_matches(|ch: char| matches!(ch, '"' | '\''));
+                if !candidate_key.is_empty()
+                    && !candidate_key.contains(char::is_whitespace)
+                    && is_forbidden_url_query_key(&candidate_key.to_ascii_lowercase())
+                {
+                    return Err(ConnectError::invalid_argument(format!(
+                        "{field} must not contain credential key-value pairs"
+                    )));
+                }
+                let val_trimmed = raw_v
+                    .trim()
+                    .trim_matches(|ch: char| matches!(ch, '"' | '\''));
+                if has_nested_query_or_json_structure(val_trimmed) {
+                    validate_nested_query_or_json(val_trimmed, field, depth + 1, strict_replay)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn validate_embedded_kv_query(
+    raw_query: &str,
+    field: &str,
+    depth: usize,
+    strict_replay: bool,
+) -> Result<(), ConnectError> {
+    if depth > MAX_NESTED_URL_VALIDATION_DEPTH {
+        if strict_replay {
+            return Err(ConnectError::invalid_argument(format!(
+                "{field} exceeds maximum nested query validation depth"
+            )));
+        }
+        return Ok(());
+    }
+    let mut has_expiry = false;
+    let mut has_signing = false;
+    for pair in raw_query.split(['&', ';']) {
+        let Some((raw_k, raw_v)) = pair.split_once('=') else {
+            continue;
+        };
+        let raw_k = raw_k.trim();
+        if raw_k.is_empty() {
+            continue;
+        }
+        let (k_layers, k_nul, k_trunc) = bounded_percent_decode_layers(raw_k, true);
+        let (v_layers, v_nul, v_trunc) = bounded_percent_decode_layers(raw_v, true);
+        if k_nul || v_nul {
+            return Err(ConnectError::invalid_argument(format!(
+                "{field} must not contain encoded NUL bytes in nested query"
+            )));
+        }
+        if strict_replay && (k_trunc || v_trunc) {
+            return Err(ConnectError::invalid_argument(format!(
+                "{field} exceeds bounded percent-encoding depth in nested query"
+            )));
+        }
+        for kl in &k_layers {
+            let lower = kl.trim().to_ascii_lowercase();
+            if is_forbidden_url_query_key(&lower) {
+                return Err(ConnectError::invalid_argument(format!(
+                    "{field} must not contain credentials in nested query parameters"
+                )));
+            }
+            if is_expiry_query_key(&lower) {
+                has_expiry = true;
+            }
+            if is_signing_pair_query_key(&lower) {
+                has_signing = true;
+            }
+        }
+        for vl in &v_layers {
+            if contains_jwt(vl) || contains_bearer_token(vl) || contains_credential_header(vl) {
+                return Err(ConnectError::invalid_argument(format!(
+                    "{field} must not contain credentials in nested query values"
+                )));
+            }
+            validate_inline_urls_single_layer(vl, field, depth + 1, strict_replay)?;
+            if has_nested_query_or_json_structure(vl) {
+                validate_nested_query_or_json(vl, field, depth + 1, strict_replay)?;
+            }
+        }
+    }
+    if has_expiry && has_signing {
+        return Err(ConnectError::invalid_argument(format!(
+            "{field} must not contain expiring signed parameters in nested query"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_nested_json_value(
+    value: &Value,
+    field: &str,
+    depth: usize,
+    strict_replay: bool,
+) -> Result<(), ConnectError> {
+    let max_depth = if strict_replay {
+        MAX_NESTED_URL_VALIDATION_DEPTH
+    } else {
+        MAX_NESTED_URL_VALIDATION_DEPTH + 4
+    };
+    if depth > max_depth {
+        return Err(ConnectError::invalid_argument(format!(
+            "{field} nested JSON exceeds maximum depth"
+        )));
+    }
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => Ok(()),
+        Value::String(s) => {
+            if has_any_url_scheme_prefix(s.trim()) {
+                validate_public_url_at_depth(s.trim(), field, depth + 1, strict_replay)
+            } else {
+                validate_public_text_at_depth(s, field, depth + 1, strict_replay)
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                validate_nested_json_value(item, field, depth + 1, strict_replay)?;
+            }
+            Ok(())
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                if is_forbidden_secret_key(k) || is_forbidden_url_query_key(&k.to_ascii_lowercase())
+                {
+                    return Err(ConnectError::invalid_argument(format!(
+                        "{field} must not contain credential keys in nested JSON"
+                    )));
+                }
+                validate_nested_json_value(v, field, depth + 1, strict_replay)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+fn is_forbidden_normalized_url_key(norm: &str) -> bool {
+    if norm.is_empty() {
+        return false;
+    }
     matches!(
-        lower,
+        norm,
         "signature"
             | "sig"
-            | "key-pair-id"
+            | "keypairid"
             | "policy"
-            | "x-amz-signature"
-            | "x-amz-credential"
-            | "x-amz-security-token"
-            | "x-amz-expires"
-            | "x-goog-signature"
-            | "x-goog-credential"
-            | "x-oss-signature"
-            | "x-signature"
-            | "x-token"
-            | "x-auth-token"
-            | "auth_key"
-            | "access_token"
-            | "refresh_token"
-            | "id_token"
-            | "auth_token"
-            | "session_token"
-            | "global_file_token"
+            | "xamzsignature"
+            | "xamzcredential"
+            | "xamzsecuritytoken"
+            | "xamzexpires"
+            | "xgoogsignature"
+            | "xgoogcredential"
+            | "xosssignature"
+            | "xsignature"
+            | "xtoken"
+            | "xauthtoken"
+            | "xaccesstoken"
+            | "xapikey"
+            | "xsecret"
+            | "authkey"
+            | "accesskey"
+            | "accesskeyid"
+            | "accesstoken"
+            | "refreshtoken"
+            | "idtoken"
+            | "authtoken"
+            | "bearertoken"
+            | "sessiontoken"
+            | "csrftoken"
+            | "xsrftoken"
+            | "oauthtoken"
+            | "globalfiletoken"
+            | "filetoken"
+            | "downloadtoken"
+            | "captchatoken"
             | "token"
             | "cookie"
+            | "cookies"
+            | "setcookie"
             | "expires"
             | "session"
-            | "session_id"
             | "sessionid"
+            | "phpsessid"
+            | "jsessionid"
             | "auth"
             | "authorization"
-            | "api_key"
+            | "proxyauthorization"
             | "apikey"
             | "secret"
+            | "secretkey"
+            | "privatekey"
+            | "signingkey"
+            | "clientsecret"
+            | "appsecret"
             | "password"
             | "passwd"
             | "pwd"
+            | "passphrase"
+            | "credential"
+            | "credentials"
             | "jwt"
+            | "bearer"
+            | "hmac"
             | "hdnea"
             | "hdnts"
-            | "cf_chl_tk"
-            | "__cf_chl_tk"
-            | "__cf_chl_rt_tk"
-            | "__cf_chl_f_tk"
-            | "client_ip"
-            | "ip_address"
-    )
+            | "cfchltk"
+            | "cfchlrtk"
+            | "cfchlftk"
+            | "clientip"
+            | "ipaddress"
+            | "remoteip"
+            | "xforwardedfor"
+            | "xrealip"
+    ) || norm.ends_with("token")
+        || norm.ends_with("secret")
+        || norm.ends_with("signature")
+        || norm.ends_with("apikey")
+        || norm.ends_with("authkey")
+        || norm.ends_with("accesskey")
+        || norm.ends_with("privatekey")
+        || norm.ends_with("signingkey")
+        || norm.ends_with("secretkey")
+        || norm.ends_with("password")
+        || norm.ends_with("passwd")
+        || norm.ends_with("passphrase")
+        || norm.ends_with("cookie")
+        || norm.ends_with("cookies")
+        || norm.ends_with("credential")
+        || norm.ends_with("credentials")
+        || norm.ends_with("sessionid")
+        || norm.ends_with("sessid")
+        || norm.ends_with("authorization")
+}
+
+fn is_forbidden_url_query_key(lower: &str) -> bool {
+    let whole: String = lower
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .collect();
+    if is_forbidden_normalized_url_key(&whole) {
+        return true;
+    }
+    for segment in lower.split(['.', '[', ']', ':', '/']) {
+        let seg_norm: String = segment
+            .chars()
+            .filter(|ch| ch.is_ascii_alphanumeric())
+            .collect();
+        if is_forbidden_normalized_url_key(&seg_norm) {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_expiry_query_key(lower: &str) -> bool {
+    let norm: String = lower
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .collect();
     matches!(
-        lower,
+        norm.as_str(),
         "exp"
             | "expire"
+            | "expireat"
+            | "expiresat"
             | "e"
             | "ttl"
             | "validto"
-            | "valid_to"
             | "validuntil"
-            | "valid_until"
             | "deadline"
             | "ts"
             | "t"
@@ -941,8 +1298,12 @@ fn is_expiry_query_key(lower: &str) -> bool {
 }
 
 fn is_signing_pair_query_key(lower: &str) -> bool {
+    let norm: String = lower
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric())
+        .collect();
     matches!(
-        lower,
+        norm.as_str(),
         "key"
             | "hash"
             | "h"
@@ -967,15 +1328,37 @@ fn is_signing_pair_query_key(lower: &str) -> bool {
 /// authorization/cookie headers while preserving canonical public URLs and legitimate
 /// private-library relative paths.
 pub fn validate_public_text(text: &str, field: &str) -> Result<(), ConnectError> {
+    validate_public_text_inner(text, field, false)
+}
+
+fn validate_public_text_inner(
+    text: &str,
+    field: &str,
+    strict_replay: bool,
+) -> Result<(), ConnectError> {
+    validate_public_text_at_depth(text, field, 0, strict_replay)
+}
+
+fn validate_public_text_at_depth(
+    text: &str,
+    field: &str,
+    depth: usize,
+    strict_replay: bool,
+) -> Result<(), ConnectError> {
     if text.contains('\0') {
         return Err(ConnectError::invalid_argument(format!(
             "{field} must not contain NUL bytes"
         )));
     }
-    let (layers, saw_nul) = bounded_percent_decode_layers(text, false);
+    let (layers, saw_nul, truncated) = bounded_percent_decode_layers(text, false);
     if saw_nul {
         return Err(ConnectError::invalid_argument(format!(
             "{field} must not contain percent-encoded NUL bytes"
+        )));
+    }
+    if strict_replay && truncated {
+        return Err(ConnectError::invalid_argument(format!(
+            "{field} exceeds bounded percent-encoding depth"
         )));
     }
     for layer in &layers {
@@ -989,7 +1372,24 @@ pub fn validate_public_text(text: &str, field: &str) -> Result<(), ConnectError>
                 "{field} must not contain embedded HTTP authorization or cookie headers"
             )));
         }
-        validate_inline_urls_single_layer(layer, field, 0)?;
+        if strict_replay && contains_bearer_token(layer) {
+            return Err(ConnectError::invalid_argument(format!(
+                "{field} must not contain embedded bearer tokens"
+            )));
+        }
+        validate_inline_urls_single_layer(layer, field, depth, strict_replay)?;
+        if strict_replay {
+            for token in layer.split_whitespace() {
+                let cleaned = token.trim_matches(|ch: char| {
+                    matches!(
+                        ch,
+                        '"' | '\'' | '<' | '>' | '(' | ')' | '[' | ']' | '{' | '}' | '`'
+                    )
+                });
+                validate_nested_query_or_json(cleaned, field, depth + 1, true)?;
+            }
+            validate_nested_query_or_json(layer, field, depth + 1, true)?;
+        }
         if contains_embedded_local_path_in_prose(layer) {
             return Err(ConnectError::invalid_argument(format!(
                 "{field} must not contain embedded local filesystem paths"
@@ -1441,7 +1841,7 @@ fn validate_public_map_key(key: &str, field: &str) -> Result<(), ConnectError> {
             "{field} must not contain control or NUL characters"
         )));
     }
-    let (layers, saw_nul) = bounded_percent_decode_layers(key, false);
+    let (layers, saw_nul, _) = bounded_percent_decode_layers(key, false);
     if saw_nul {
         return Err(ConnectError::invalid_argument(format!(
             "{field} must not contain encoded NUL bytes"
@@ -1666,6 +2066,7 @@ fn validate_inline_urls_single_layer(
     text: &str,
     field: &str,
     depth: usize,
+    strict_replay: bool,
 ) -> Result<(), ConnectError> {
     let lower = text.to_ascii_lowercase();
     for disallowed in [
@@ -1691,7 +2092,7 @@ fn validate_inline_urls_single_layer(
         if candidate.ends_with(['.', ',', ';']) {
             candidate = &candidate[..candidate.len() - 1];
         }
-        validate_public_url_at_depth(candidate, field, depth)?;
+        validate_public_url_at_depth(candidate, field, depth, strict_replay)?;
     }
     Ok(())
 }
@@ -1767,20 +2168,30 @@ fn percent_decode_once(input: &str, decode_plus: bool) -> (String, bool, bool) {
     (String::from_utf8_lossy(&out).into_owned(), changed, saw_nul)
 }
 
-fn bounded_percent_decode_layers(input: &str, decode_plus: bool) -> (Vec<String>, bool) {
+fn bounded_percent_decode_layers(input: &str, decode_plus: bool) -> (Vec<String>, bool, bool) {
     let mut layers = Vec::with_capacity(MAX_PERCENT_DECODE_LAYERS + 1);
     layers.push(input.to_owned());
     let mut saw_nul = false;
+    let mut reached_limit = true;
     for _ in 0..MAX_PERCENT_DECODE_LAYERS {
         let prev = layers.last().expect("layers non-empty");
         let (next, changed, nul) = percent_decode_once(prev, decode_plus);
         saw_nul |= nul;
         if !changed || next == *prev {
+            reached_limit = false;
             break;
         }
         layers.push(next);
     }
-    (layers, saw_nul)
+    let truncated = if reached_limit {
+        let last = layers.last().expect("layers non-empty");
+        let (probe, changed, nul) = percent_decode_once(last, decode_plus);
+        saw_nul |= nul;
+        changed && probe != *last
+    } else {
+        false
+    };
+    (layers, saw_nul, truncated)
 }
 
 fn contains_embedded_local_path_in_prose(text: &str) -> bool {
@@ -2331,6 +2742,73 @@ mod privacy_tests {
             assert!(
                 validate_ext(bad_ext.as_object().unwrap()).is_err(),
                 "expected validate_ext to reject malicious key in {bad_ext}"
+            );
+        }
+    }
+
+    #[test]
+    fn replay_public_validators_reject_case_separator_encoded_and_nested_secret_variants() {
+        for bad_url in [
+            "https://cdn.example.org/video.mp4?accessToken=SYNTHETIC_SECRET_1",
+            "https://cdn.example.org/video.mp4?Access_Token=SYNTHETIC_SECRET_2",
+            "https://cdn.example.org/video.mp4?access-token=SYNTHETIC_SECRET_3",
+            "https://cdn.example.org/video.mp4?access.token=SYNTHETIC_SECRET_4",
+            "https://cdn.example.org/video.mp4?ACCESS_TOKEN=SYNTHETIC_SECRET_5",
+            "https://cdn.example.org/video.mp4?auth[accessToken]=SYNTHETIC_SECRET_6",
+            "https://cdn.example.org/video.mp4?access%5Ftoken=SYNTHETIC_SECRET_7",
+            "https://cdn.example.org/video.mp4?%61ccess%54oken=SYNTHETIC_SECRET_8",
+            "https://cdn.example.org/video.mp4?a=1;accessToken=SYNTHETIC_SECRET_9",
+            "https://cdn.example.org/video.mp4?next=%2Fwatch%3FaccessToken%3DSYNTHETIC_SECRET_10",
+            "https://cdn.example.org/video.mp4?u=https%3A%2F%2Fcdn.example.org%2Fv%3Faccess-token%3DSYNTHETIC_SECRET_11",
+            "https://cdn.example.org/video.mp4?u=%2F%2Fcdn.example.org%2Fv%3FapiKey%3DSYNTHETIC_SECRET_12",
+            "https://cdn.example.org/video.mp4?meta=%7B%22accessToken%22%3A%22SYNTHETIC_SECRET_13%22%7D",
+            "https://cdn.example.org/proxy/video.mp4%3FaccessToken%3DSYNTHETIC_SECRET_14",
+            "https://cdn.example.org/~accessToken=SYNTHETIC_SECRET_15/video.mp4",
+            "https://cdn.example.org/video.mp4;access-token=SYNTHETIC_SECRET_16",
+            "https://cdn.example.org/video.mp4?x_amz_signature=deadbeef",
+            "https://cdn.example.org/video.mp4?playbackToken=SYNTHETIC_SECRET_17",
+            "https://cdn.example.org/video.mp4?next=options%3DaccessToken%253DSYNTHETIC_SECRET_18",
+            "https://cdn.example.org/video.mp4?a=b%3Dc%253Dd%25253De%2525253Df%252525253D1",
+            "https://cdn.example.org/video.mp4?q=%25252525253Ddeeply_encoded_fail_closed",
+            "https://cdn.example.org/video.mp4#fragment-disallowed-in-replay",
+        ] {
+            assert!(
+                validate_replay_public_url(bad_url, "replay url").is_err(),
+                "expected validate_replay_public_url to reject {bad_url:?}"
+            );
+        }
+
+        for safe_url in [
+            "https://example.org/gallery/123456/abcdef0123/?p=2",
+            "https://example.org/watch?v=dQw4w9WgXcQ&lang=en",
+            "https://example.org/media/clip.mp4",
+            "http://127.0.0.1:8080/sample.bin",
+        ] {
+            validate_replay_public_url(safe_url, "replay url")
+                .unwrap_or_else(|e| panic!("expected safe replay url {safe_url:?} to pass: {e}"));
+        }
+
+        for safe_text in [
+            "[Circle (Author)] Super Gallery Vol. 4 [English]",
+            "Secret: Behind the Scenes",
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)",
+            "text/html,application/xhtml+xml;q=0.9,*/*;q=0.8",
+            "#ordinal=1",
+        ] {
+            validate_replay_public_text(safe_text, "replay text")
+                .unwrap_or_else(|e| panic!("expected safe replay text {safe_text:?} to pass: {e}"));
+        }
+
+        for bad_text in [
+            "see accessToken=SYNTHETIC_SECRET",
+            "https://cdn.example.org/v.mp4?accessToken=SYNTHETIC_SECRET",
+            "{\"accessToken\":\"SYNTHETIC_SECRET\"}",
+            "Bearer supersecrettoken12345",
+            "deeply %25252525253Dencoded",
+        ] {
+            assert!(
+                validate_replay_public_text(bad_text, "replay text").is_err(),
+                "expected validate_replay_public_text to reject {bad_text:?}"
             );
         }
     }

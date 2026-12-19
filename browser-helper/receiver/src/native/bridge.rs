@@ -401,6 +401,10 @@ pub struct BridgeJobStatus {
     pub can_pause: bool,
     #[serde(default)]
     pub can_resume: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaced_by_command_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub replaces_command_id: Option<String>,
     /// Optional local `date-type` filesystem path for completed local items.
     #[serde(default)]
     pub local_date_type_path: Option<String>,

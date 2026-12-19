@@ -677,6 +677,8 @@ message Job {
   bool can_pause = 25;
   bool can_resume = 26;
   bool can_retry = 27;
+  optional string replaced_by_command_id = 28;
+  optional string replaces_command_id = 29;
 }
 // Latest observation of one admitted file execution. No durable progress history.
 enum TaskState {
@@ -991,9 +993,11 @@ message RetryJobRequest {
   string command_id = 1;
   RouteChoice route = 2; // Optional route override; defaults to the saved route.
   bool return_on_admission = 3; // Acknowledge ownership so a caller can subscribe immediately.
+  optional string workspace_id = 4; // Restrict retry to the owning Library workspace.
 }
 message RepairProjectionsRequest {
   optional string command_id = 1; // Omit to repair all non-incremental jobs with pending projections.
+  optional string workspace_id = 2; // Restrict repair scanning and execution to one Library workspace.
 }
 message RepairProjectionsResponse {
   uint64 jobs_scanned = 1;

@@ -344,13 +344,14 @@ pub(crate) async fn record_projection_error(
 #[derive(Debug)]
 pub(super) enum ProjectionFailure {
     InvalidEnvelope(Error),
+    BodyConflict(Error),
     Retry(Error),
 }
 
 impl ProjectionFailure {
     pub(super) fn into_error(self) -> Error {
         match self {
-            Self::InvalidEnvelope(error) | Self::Retry(error) => error,
+            Self::InvalidEnvelope(error) | Self::BodyConflict(error) | Self::Retry(error) => error,
         }
     }
 }
@@ -1904,8 +1905,9 @@ impl Management {
                     }
                     return Ok(CheckOutcome::Pending);
                 }
-                let (error, invalid_envelope) = match projection {
-                    ProjectionFailure::InvalidEnvelope(error) => (error, true),
+                let (error, block_retries) = match projection {
+                    ProjectionFailure::InvalidEnvelope(error)
+                    | ProjectionFailure::BodyConflict(error) => (error, true),
                     ProjectionFailure::Retry(error) => (error, false),
                 };
                 if error.is_fenced() {
@@ -1917,7 +1919,7 @@ impl Management {
                 let projection_code = error.code();
                 let code = failure.unwrap_or(projection_code).grpc_code() as i32;
                 let status_changed = run.state != "projecting" || run.error != Some(code);
-                let mut blocked = invalid_envelope.then(|| BlockedCommand {
+                let mut blocked = block_retries.then(|| BlockedCommand {
                     command_id: run.command_id.clone(),
                     pending_status: None,
                 });

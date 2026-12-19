@@ -3253,3 +3253,214 @@ test("unified popup auto-rescans when tab_observations_updated upgrades fallback
   await new Promise((r) => setImmediate(r));
   assert.equal(sniffReads, 2);
 });
+
+test("upgraded capture retry tracks replacement command live and across popup reopen without keeping failed card or retry button", async () => {
+  const { doc, elements } = await createDomFromPopupHtml();
+  const cmdA = "019a0000-0000-7000-8000-00000000000a";
+  const cmdB = "019a0000-0000-7000-8000-00000000000b";
+  const nodeId = "nas-remote-1";
+  const persistedReplacements = {};
+  const recordedMessages = [];
+
+  const captureBatches = [{
+    id: "batch-1",
+    target_node_id: nodeId,
+    clicked_at_ms: 1_700_000_000_000,
+    entries: [{
+      request_id: "req-1",
+      capture_key: "key-1",
+      submitting: false,
+      commands: [{ command_id: cmdA, admission: "admitted", ordinals: [1] }]
+    }]
+  }];
+
+  const jobAFailed = {
+    command_id: cmdA,
+    node_id: nodeId,
+    provider: "trove.browser",
+    title: "Capture Target A",
+    state: "failed",
+    phase: "failed",
+    bytes_done: 0,
+    items_done: 0,
+    items_total: 1,
+    can_retry: true,
+    can_cancel: false,
+    updated_at_ms: 100
+  };
+  const jobASuperseded = {
+    ...jobAFailed,
+    can_retry: false,
+    replaced_by_command_id: cmdB,
+    updated_at_ms: 200
+  };
+  const jobBRunning = {
+    command_id: cmdB,
+    node_id: nodeId,
+    provider: "trove.browser",
+    title: "Capture Target A",
+    state: "running",
+    phase: "transfer",
+    percent: 40,
+    bytes_done: 400,
+    bytes_total: 1000,
+    items_done: 0,
+    items_total: 1,
+    can_retry: false,
+    can_cancel: true,
+    replaces_command_id: cmdA,
+    updated_at_ms: 200
+  };
+  const jobBCompleted = {
+    ...jobBRunning,
+    state: "completed",
+    phase: "done",
+    percent: 100,
+    bytes_done: 1000,
+    items_done: 1,
+    can_retry: false,
+    can_cancel: false,
+    updated_at_ms: 300
+  };
+
+  let currentJobs = [jobAFailed];
+  let liveTasks;
+  const makeState = () => ({
+    host_connected: true,
+    nodes: [{ node_id: nodeId, label: "Home NAS", online: true }],
+    jobs: currentJobs,
+    job_replacements: { ...persistedReplacements }
+  });
+
+  const makeApi = (jobsById) => ({
+    runtime: {
+      async sendMessage(message) {
+        recordedMessages.push(message);
+        if (message.type === "record_job_replacement") {
+          persistedReplacements[`${message.node_id}/${message.old_command_id}`] = message.new_command_id;
+          return { ok: true };
+        }
+        if (message.type === "bridge_rpc" && message.action?.kind === "job_action" && message.action.job_action === "retry") {
+          assert.equal(message.action.command_id, cmdA);
+          currentJobs = [jobBRunning, jobASuperseded];
+          return { result: { type: "job_updated", job: jobBRunning } };
+        }
+        if (message.type === "bridge_rpc" && message.action?.kind === "get_job") {
+          const found = jobsById[message.action.command_id];
+          return found ? { result: { type: "job_updated", job: found } } : { result: { type: "error", code: "not_found" } };
+        }
+        return {};
+      }
+    }
+  });
+
+  liveTasks = createImportTasks({
+    doc,
+    api: makeApi({ [cmdA]: jobAFailed, [cmdB]: jobBRunning }),
+    formatBytes,
+    async refreshBridgeState() {
+      liveTasks.update({ connected: true, state: makeState(), captures: captureBatches, relays: [] });
+    }
+  });
+  liveTasks.update({ connected: true, state: makeState(), captures: captureBatches, relays: [] });
+
+  const list = elements.get("tasks-list");
+  assert.equal(list.children.length, 1);
+  let retryBtns = list.findAll((el) => el.tagName === "BUTTON" && el.textContent === "重试");
+  assert.equal(retryBtns.length, 1, "failed capture initially offers Retry");
+
+  // Click Retry -> upgraded retry returns replacement command B and tracks it on the original card.
+  await retryBtns[0].emit("click");
+  assert.equal(persistedReplacements[`${nodeId}/${cmdA}`], cmdB);
+  assert.equal(list.children.length, 1, "original capture card is preserved without duplication");
+  assert.equal(list.findAll((el) => el.className === "status-badge")[0].textContent, "传输中");
+  assert.equal(list.findAll((el) => el.tagName === "BUTTON" && el.textContent === "重试").length, 0);
+
+  // Replacement B completes -> live popup shows completed with zero Retry buttons.
+  currentJobs = [jobBCompleted, jobASuperseded];
+  liveTasks.update({ connected: true, state: makeState(), captures: captureBatches, relays: [] });
+  assert.equal(list.findAll((el) => el.className === "status-badge")[0].textContent, "已完成");
+  assert.equal(list.findAll((el) => el.tagName === "BUTTON" && el.textContent === "重试").length, 0);
+  liveTasks.close();
+
+  // Reopen popup #1 (warm session storage): shows B completed, zero Retry buttons.
+  const reopenedWarm = await createDomFromPopupHtml();
+  const warmTasks = createImportTasks({
+    doc: reopenedWarm.doc,
+    api: makeApi({ [cmdA]: jobASuperseded, [cmdB]: jobBCompleted }),
+    formatBytes,
+    async refreshBridgeState() {}
+  });
+  warmTasks.update({ connected: true, state: makeState(), captures: captureBatches, relays: [] });
+  const warmList = reopenedWarm.elements.get("tasks-list");
+  assert.equal(warmList.children.length, 1);
+  assert.equal(warmList.findAll((el) => el.className === "status-badge")[0].textContent, "已完成");
+  assert.equal(warmList.findAll((el) => el.tagName === "BUTTON" && el.textContent === "重试").length, 0);
+  warmTasks.close();
+
+  // Reopen popup #2 (cold reopen: empty job_replacements and empty snapshot) ->
+  // get_job(A) discovers replaced_by_command_id = B, follows get_job(B), shows completed with zero Retry buttons!
+  const reopenedCold = await createDomFromPopupHtml();
+  const coldTasks = createImportTasks({
+    doc: reopenedCold.doc,
+    api: makeApi({ [cmdA]: jobASuperseded, [cmdB]: jobBCompleted }),
+    formatBytes,
+    async refreshBridgeState() {}
+  });
+  coldTasks.update({
+    connected: true,
+    state: {
+      host_connected: true,
+      nodes: [{ node_id: nodeId, label: "Home NAS", online: true }],
+      jobs: [],
+      job_replacements: {}
+    },
+    captures: captureBatches,
+    relays: []
+  });
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  await new Promise((r) => setImmediate(r));
+  const coldList = reopenedCold.elements.get("tasks-list");
+  assert.equal(coldList.children.length, 1);
+  assert.equal(coldList.findAll((el) => el.className === "status-badge")[0].textContent, "已完成");
+  assert.equal(coldList.findAll((el) => el.tagName === "BUTTON" && el.textContent === "重试").length, 0);
+  coldTasks.close();
+
+  // Reconcile compensated/cancelled unstarted replacement: if B is withdrawn/cancelled
+  // with replaces_command_id cleared and A becomes retryable again without replaced_by_command_id,
+  // cached A -> B mapping MUST be pruned so A shows retryable rather than cancelled B!
+  const reopenedCompensated = await createDomFromPopupHtml();
+  const jobBCancelled = {
+    node_id: nodeId,
+    command_id: cmdB,
+    provider_id: "trove.browser",
+    state: "cancelled",
+    can_retry: false,
+    targets: 0,
+    published_files: 0,
+    bytes_done_total: 0
+  };
+  const compTasks = createImportTasks({
+    doc: reopenedCompensated.doc,
+    api: makeApi({ [cmdA]: jobAFailed, [cmdB]: jobBCancelled }),
+    formatBytes,
+    async refreshBridgeState() {}
+  });
+  compTasks.update({
+    connected: true,
+    state: {
+      host_connected: true,
+      nodes: [{ node_id: nodeId, label: "Home NAS", online: true }],
+      jobs: [jobBCancelled, jobAFailed],
+      job_replacements: { [`${nodeId}/${cmdA}`]: cmdB }
+    },
+    captures: captureBatches,
+    relays: []
+  });
+  const compList = reopenedCompensated.elements.get("tasks-list");
+  assert.equal(compList.children.length, 1);
+  assert.equal(compList.findAll((el) => el.className === "status-badge")[0].textContent, "失败");
+  assert.equal(compList.findAll((el) => el.tagName === "BUTTON" && el.textContent === "重试").length, 1);
+  compTasks.close();
+});

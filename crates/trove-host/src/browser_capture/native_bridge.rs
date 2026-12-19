@@ -454,8 +454,11 @@ impl BridgeRuntime {
             let local_jobs = live_jobs::snapshot_jobs(|mut page| {
                 let local_ws = local_ws.clone();
                 async move {
-                    page.workspace_id = Some(local_ws);
-                    self.management.jobs(page).await.ok()
+                    page.workspace_id = Some(local_ws.clone());
+                    self.management
+                        .jobs_in_workspace(page, Some(&local_ws))
+                        .await
+                        .ok()
                 }
             })
             .await;
@@ -1092,33 +1095,34 @@ impl BridgeRuntime {
                     block_reason: None,
                 };
             };
-            let workspace = Some(workspace);
+            let workspace_opt = Some(workspace);
             let outcome: std::result::Result<Job, BridgeErrorCode> = match action {
                 BridgeJobAction::Cancel => self
                     .management
-                    .cancel_in_workspace(command_id, workspace)
+                    .cancel_in_workspace(command_id, workspace_opt)
                     .await
                     .map_err(map_management_failure),
                 BridgeJobAction::Pause => self
                     .management
-                    .pause_in_workspace(command_id, workspace)
+                    .pause_in_workspace(command_id, workspace_opt)
                     .await
                     .map_err(map_management_error),
                 BridgeJobAction::Resume => self
                     .management
-                    .resume_in_workspace(command_id, workspace)
+                    .resume_in_workspace(command_id, workspace_opt)
                     .await
                     .map_err(map_management_error),
                 BridgeJobAction::Retry => {
                     let req = api::RetryJobRequest {
                         command_id: command_id.to_owned(),
                         return_on_admission: true,
+                        workspace_id: Some(workspace.to_owned()),
                         ..Default::default()
                     };
                     match self.management.retry_job(req).await {
                         Ok((target_command_id, _)) => self
                             .management
-                            .job(&target_command_id)
+                            .job_in_workspace(&target_command_id, workspace_opt)
                             .await
                             .map_err(map_management_error),
                         Err(err) => Err(map_management_error(err)),
@@ -1160,6 +1164,7 @@ impl BridgeRuntime {
                     let req = api::RetryJobRequest {
                         command_id: command_id.to_owned(),
                         return_on_admission: true,
+                        workspace_id: Some(remote_ws.to_owned()),
                         ..Default::default()
                     };
                     tokio::time::timeout(RPC_TIMEOUT, remote.rpc.retry_job(req)).await

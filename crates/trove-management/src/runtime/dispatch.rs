@@ -62,7 +62,11 @@ pub(super) async fn run(
                 match command {
                     Command::Submit(input, reply, _work) => {
                         let result = async {
-                            let (binding, record) = manager.store.bind_job(input).await?;
+                            let frozen_view = resolve_submit_frozen_view(&manager, &input).await;
+                            let (binding, record) = manager
+                                .store
+                                .bind_job_with_frozen_view(input, frozen_view)
+                                .await?;
                             if binding.start_on_submit {
                                 dispatch(&manager, &binding, Some(&record), &mut pending, None, None).await?;
                             }
@@ -206,40 +210,125 @@ async fn dispatch(
     if manager.store.has_catalog()
         && (snapshot.state.is_terminal() || snapshot.state == JobState::Paused)
     {
-        let needs_projection = match known_pending_projections {
-            Some(known) => known,
-            None => {
-                snapshot.published_files > 0
-                    || !manager
-                        .ingest
-                        .jobs()
-                        .pending_projections(&binding.request.key, "", 1)
-                        .await?
-                        .is_empty()
-            }
-        };
-        if needs_projection {
-            let library = manager.store.library(&binding.request.space.workspace_id)?;
-            manager
-                .publication_consumer_checked(binding)
+        let has_pending = match known_pending_projections {
+            Some(false) => false,
+            _ => !manager
+                .ingest
+                .jobs()
+                .pending_projections(&binding.request.key, "", 1)
                 .await?
-                .drain_with_retry(
-                    &library,
-                    manager.ingest.jobs(),
-                    &binding.request,
-                    &manager.stop,
-                )
-                .await
-                .map_err(ProjectionFailure::into_error)?;
-            did_work = true;
+                .is_empty(),
+        };
+        if has_pending {
+            let repair_lock = manager.projection_repair_lock(id);
+            let _repair_guard = repair_lock.lock().await;
+            let library = manager.store.library(&binding.request.space.workspace_id)?;
+            match manager.publication_consumer_checked(binding).await {
+                Ok(mut publications) => {
+                    if let Err(failure) = publications
+                        .drain_with_retry(
+                            &library,
+                            manager.ingest.jobs(),
+                            &binding.request,
+                            &manager.stop,
+                        )
+                        .await
+                        && !matches!(failure, ProjectionFailure::BodyConflict(_))
+                    {
+                        return Err(failure.into_error());
+                    }
+                    did_work = true;
+                }
+                Err(Error::NotFound) => {
+                    tracing::warn!(
+                        target: "trove::management",
+                        job_id = %id,
+                        provider_id = %binding.request.plugin_id,
+                        artifact = %binding.request.artifact,
+                        "leaving legacy unprojected targets pending during recovery because binding view is not frozen and pinned plugin artifact is unavailable"
+                    );
+                    let _ = manager
+                        .store
+                        .set_job_diagnostic(id, Some("projection_view_unverified"))
+                        .await;
+                }
+                Err(error) => return Err(error),
+            }
         }
     }
-    let Some(start) = &binding.recovery_start else {
-        return Ok(did_work);
-    };
-    if snapshot.paused_by_user {
+    if snapshot.paused_by_user || binding.replaced_by_command_id.is_some() {
         return Ok(did_work);
     }
+    if let Some(original) = binding.replaces_command_id.as_deref()
+        && manager
+            .admission
+            .lock()
+            .expect("management admission")
+            .retry_in_flight
+            .contains(original)
+    {
+        return Ok(did_work);
+    }
+    let replay_capture = if binding.recovery_start.is_none()
+        && snapshot.state == JobState::Pending
+        && snapshot.attempt == 0
+    {
+        binding.capture_replay.as_ref()
+    } else {
+        None
+    };
+    let Some(start) = &binding.recovery_start else {
+        let Some(spec) = replay_capture else {
+            return Ok(did_work);
+        };
+        if restored {
+            if !manager.binding_resident(binding).await {
+                return Ok(did_work);
+            }
+        } else if manager.ensure_binding_generation(binding).await.is_err() {
+            return Ok(did_work);
+        }
+        let (captured, resolved_route) = super::capture::Input::from_replay_spec(spec, None)?;
+        let start = Start {
+            command_id: id.to_owned(),
+            anonymous: true,
+            route: Some(resolved_route.to_route_choice()).into(),
+            return_on_admission: false,
+            ..Default::default()
+        };
+        return match manager
+            .start_file_with_capture(
+                start,
+                Some(captured),
+                Some(spec.clone()),
+                None,
+                Some(binding.clone()),
+                Some(execution::DispatchedJob {
+                    previous,
+                    scratch: None,
+                }),
+            )
+            .await
+        {
+            Ok(_) => Ok(true),
+            Err(e) if matches!(e, Error::Capacity) || storage_exhausted(&e) => {
+                pending.insert(id.to_owned(), manager.continue_work()?);
+                Ok(did_work)
+            }
+            Err(Error::Conflict)
+                if manager
+                    .admission
+                    .lock()
+                    .expect("management admission")
+                    .executions
+                    .get(id)
+                    .is_some_and(|e| e.done.completed().is_none()) =>
+            {
+                Ok(did_work)
+            }
+            Err(error) => Err(error),
+        };
+    };
     let download = matches!(snapshot.state, JobState::Pending | JobState::Paused)
         || (snapshot.state == JobState::Running && has_adopted_claim);
     let tail = snapshot.state == JobState::Completed
@@ -323,6 +412,46 @@ async fn dispatch(
         }
         Err(error) => Err(error),
     }
+}
+
+async fn resolve_submit_frozen_view(
+    manager: &Management,
+    submit: &Submit,
+) -> Option<(String, Option<ProviderViewSpec>)> {
+    let record = manager
+        .store
+        .get(Key {
+            kind: "source".into(),
+            id: submit.source_id.clone(),
+            ..Default::default()
+        })
+        .await
+        .ok()?;
+    let record::Value::Source(source) = record.value? else {
+        return None;
+    };
+    if source.provider == "weft.local-import" {
+        let artifact = if !submit.artifact.is_empty() {
+            submit.artifact.clone()
+        } else {
+            let plugins = manager.plugins.lock().await;
+            plugins
+                .current
+                .get(&source.provider)
+                .map(|r| r.handle.manifest().artifact.clone())?
+        };
+        return Some((artifact, None));
+    }
+    let plugins = manager.plugins.lock().await;
+    let registered = if !submit.artifact.is_empty() {
+        plugins.version(&source.provider, &submit.artifact)?
+    } else {
+        plugins.current.get(&source.provider)?
+    };
+    Some((
+        registered.handle.manifest().artifact.clone(),
+        registered.metadata.view.clone(),
+    ))
 }
 
 #[cfg(test)]

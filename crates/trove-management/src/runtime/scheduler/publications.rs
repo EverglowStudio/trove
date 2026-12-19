@@ -3,7 +3,10 @@ use crate::{
     Error, JobProgressStream,
     external::DelegatedPublicationOwner,
     recently_deleted::ownership::LogicalFileOwner,
-    store::records::{QuarantinedTarget, SubscriptionProjectionQuarantine},
+    store::records::{
+        QuarantinedTarget, SubscriptionProjectionQuarantine, TargetProjectionBodyState,
+        WorkBodyConflictFence,
+    },
 };
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -101,6 +104,12 @@ pub(in crate::runtime) struct Publications {
     initialized: bool,
     // An immutable invalid envelope cannot prevent later, valid siblings being projected.
     invalid: BTreeMap<String, Error>,
+    // Targets whose Work body/summary was concurrently edited by the user are durably
+    // marked conflicted and never auto-overwritten, quarantined, or retried.
+    body_conflicts: BTreeMap<String, Error>,
+    // Exact count of targets transitioned from `projected = false` to `projected = true`
+    // by this `Publications` consumer while holding the projection lock.
+    confirmed_projected: u64,
 }
 
 impl Publications {
@@ -129,7 +138,13 @@ impl Publications {
             local_root_scope: None,
             initialized: false,
             invalid: BTreeMap::new(),
+            body_conflicts: BTreeMap::new(),
+            confirmed_projected: 0,
         }
+    }
+
+    pub(in crate::runtime) fn confirmed_projected(&self) -> u64 {
+        self.confirmed_projected
     }
 
     pub(in crate::runtime) fn with_projection_lock(
@@ -267,21 +282,54 @@ impl Publications {
                 };
                 for target in chunk {
                     after = target.key.clone();
-                    if self.invalid.contains_key(&after) {
+                    if self.invalid.contains_key(&after) || self.body_conflicts.contains_key(&after)
+                    {
+                        continue;
+                    }
+                    // Re-verify inside the workspace projection lock so concurrent
+                    // repair/observe loops never double-project or double-count a target
+                    // that another consumer already confirmed.
+                    let fresh = match jobs.target(key, &after).await {
+                        Ok(fresh) => fresh,
+                        Err(weft_ingest::jobs::JobError::NotFound) => continue,
+                        Err(error) => {
+                            retry.get_or_insert_with(|| error.into());
+                            continue;
+                        }
+                    };
+                    if fresh.projected {
                         continue;
                     }
                     tracing::trace!(target:"trove_management::runtime::scheduler",job_id=%key.command_id,target_key=%after,"checking pending publication");
                     if Box::pin(self.project_target_to_catalog(
-                        library, &catalog, jobs, request, target, &mut retry,
+                        library, &catalog, jobs, request, &fresh, &mut retry,
                     ))
                     .await?
-                        && let Err(error) = jobs.mark_projected(key, &after).await
                     {
-                        let mapped: Error = error.into();
-                        if mapped.is_fenced() {
-                            return Err(ProjectionFailure::Retry(Error::Fenced));
+                        match jobs.mark_projected(key, &after).await {
+                            Ok(()) => {
+                                self.confirmed_projected += 1;
+                                if let Err(error) = self
+                                    .management
+                                    .clear_target_projection_body_state(
+                                        &request.space.workspace_id,
+                                        &request.key.command_id,
+                                        &after,
+                                    )
+                                    .await
+                                    && error.is_fenced()
+                                {
+                                    return Err(ProjectionFailure::Retry(Error::Fenced));
+                                }
+                            }
+                            Err(error) => {
+                                let mapped: Error = error.into();
+                                if mapped.is_fenced() {
+                                    return Err(ProjectionFailure::Retry(Error::Fenced));
+                                }
+                                retry.get_or_insert(mapped);
+                            }
                         }
-                        retry.get_or_insert(mapped);
                     }
                 }
             }
@@ -291,6 +339,9 @@ impl Publications {
         }
         if let Some(error) = retry {
             return Err(ProjectionFailure::Retry(error));
+        }
+        if let Some(error) = self.body_conflicts.values().next() {
+            return Err(ProjectionFailure::BodyConflict(error.clone()));
         }
         if let Some(error) = self.invalid.values().next() {
             return Err(ProjectionFailure::InvalidEnvelope(error.clone()));
@@ -314,6 +365,10 @@ impl Publications {
             ) && self.management.verify_sidecar_writable().await.is_err())
         {
             return Err(ProjectionFailure::Retry(Error::Fenced));
+        }
+        if is_body_conflict_error(&error) {
+            self.body_conflicts.insert(target.key.clone(), error);
+            return Ok(false);
         }
         let terminal = force_terminal || is_terminal_projection_error(&error);
         if request.incremental.is_some() && terminal {
@@ -371,6 +426,36 @@ impl Publications {
         target: &TargetSnapshot,
         retry: &mut Option<Error>,
     ) -> std::result::Result<bool, ProjectionFailure> {
+        // Always check persisted body-conflict state BEFORE any acknowledgement
+        // shortcut (including superseded receipts) so an unresolved body conflict
+        // can never be silently marked projected or cleared after restart.
+        let mut preloaded_body_state = match self
+            .management
+            .target_projection_body_state(
+                &request.space.workspace_id,
+                &request.key.command_id,
+                &target.key,
+            )
+            .await
+        {
+            Ok(existing) => existing,
+            Err(error) => {
+                retry.get_or_insert(error);
+                return Ok(false);
+            }
+        };
+        if preloaded_body_state
+            .as_ref()
+            .is_some_and(|state| state.conflicted)
+        {
+            self.body_conflicts.insert(
+                target.key.clone(),
+                super::super::subscriptions::catalog_error(connectrpc::ConnectError::aborted(
+                    "publication work body was concurrently modified",
+                )),
+            );
+            return Ok(false);
+        }
         let receipt = target.publication.as_ref();
         if let Some(receipt) = receipt
             && is_superseded_receipt(jobs, receipt).await?
@@ -416,30 +501,154 @@ impl Publications {
                             .await;
                     }
                 };
+            let scoped_work_key = if public.replaces_body_text() {
+                match public
+                    .work_external_id_scoped(effective_provider, &effective_scope)
+                    .and_then(|id| id.key())
+                {
+                    Ok(key) => Some(key),
+                    Err(error) => {
+                        return self
+                            .handle_target_failure(
+                                request,
+                                target,
+                                super::super::subscriptions::catalog_error(error),
+                                retry,
+                                true,
+                            )
+                            .await;
+                    }
+                }
+            } else {
+                None
+            };
+            if let Some(work_key) = scoped_work_key.as_deref() {
+                match self
+                    .management
+                    .work_body_conflict_fence(&request.space.workspace_id, work_key)
+                    .await
+                {
+                    Ok(Some(_)) => {
+                        self.body_conflicts.insert(
+                            target.key.clone(),
+                            super::super::subscriptions::catalog_error(
+                                connectrpc::ConnectError::aborted(
+                                    "publication work body was concurrently modified",
+                                ),
+                            ),
+                        );
+                        return Ok(false);
+                    }
+                    Ok(None) => {}
+                    Err(error) => {
+                        retry.get_or_insert(error);
+                        return Ok(false);
+                    }
+                }
+            }
+            let mut baseline = if public.replaces_body_text() {
+                preloaded_body_state.take().map(|state| state.baseline)
+            } else {
+                None
+            };
+            if public.replaces_body_text() && baseline.is_none() {
+                match self
+                    .management
+                    .capture_target_body_baseline(
+                        library,
+                        effective_provider,
+                        effective_scope.as_str(),
+                        &public,
+                        request.incremental.is_some(),
+                    )
+                    .await
+                {
+                    Ok(captured) => {
+                        let initial_state = TargetProjectionBodyState {
+                            version: 1,
+                            workspace_id: request.space.workspace_id.clone(),
+                            command_id: request.key.command_id.clone(),
+                            target_key: target.key.clone(),
+                            baseline: captured.clone(),
+                            conflicted: false,
+                        };
+                        if let Err(save_err) = self
+                            .management
+                            .save_target_projection_body_state(&initial_state)
+                            .await
+                        {
+                            retry.get_or_insert(save_err);
+                            return Ok(false);
+                        }
+                        baseline = Some(captured);
+                    }
+                    Err(error) => {
+                        return self
+                            .handle_target_failure(request, target, error, retry, false)
+                            .await;
+                    }
+                }
+            }
             let result = if request.incremental.is_some() {
-                Box::pin(self.management.project_subscribed_work(
+                Box::pin(self.management.project_subscribed_work_with_baseline(
                     &self.platform,
                     library,
                     effective_provider,
                     self.view.as_ref(),
                     effective_scope.as_str(),
                     &public,
+                    &mut baseline,
                 ))
                 .await
                 .map(|_| ())
             } else {
-                Box::pin(catalog.project_work_metadata(
+                Box::pin(catalog.project_work_metadata_with_baseline(
                     effective_provider,
                     self.view.as_ref(),
                     effective_scope.as_str(),
                     &public,
+                    &mut baseline,
                 ))
                 .await
                 .map(|_| ())
                 .map_err(super::super::subscriptions::catalog_error)
             };
             if let Err(error) = result {
-                let superseded = if let Some(receipt) = receipt {
+                let is_conflict = is_body_conflict_error(&error);
+                if let Some(observed) = baseline {
+                    let state = TargetProjectionBodyState {
+                        version: 1,
+                        workspace_id: request.space.workspace_id.clone(),
+                        command_id: request.key.command_id.clone(),
+                        target_key: target.key.clone(),
+                        baseline: observed,
+                        conflicted: is_conflict,
+                    };
+                    if let Err(save_err) = self
+                        .management
+                        .save_target_projection_body_state(&state)
+                        .await
+                    {
+                        retry.get_or_insert(save_err);
+                        return Ok(false);
+                    }
+                }
+                if is_conflict && let Some(work_key) = scoped_work_key {
+                    let fence = WorkBodyConflictFence {
+                        version: 1,
+                        workspace_id: request.space.workspace_id.clone(),
+                        work_key,
+                        command_id: request.key.command_id.clone(),
+                        target_key: target.key.clone(),
+                    };
+                    if let Err(save_err) =
+                        self.management.save_work_body_conflict_fence(&fence).await
+                    {
+                        retry.get_or_insert(save_err);
+                        return Ok(false);
+                    }
+                }
+                let superseded = if !is_conflict && let Some(receipt) = receipt {
                     error.code() == connectrpc::ErrorCode::Aborted
                         && is_superseded_receipt(jobs, receipt).await?
                 } else {
@@ -575,30 +784,156 @@ impl Publications {
             view: self.view.as_ref(),
             account_scope: effective_scope.as_str(),
         };
+        let scoped_work_key = if public.replaces_body_text() {
+            match public
+                .work_external_id_scoped(effective_provider, &effective_scope)
+                .and_then(|id| id.key())
+            {
+                Ok(key) => Some(key),
+                Err(error) => {
+                    return self
+                        .handle_target_failure(
+                            request,
+                            target,
+                            super::super::subscriptions::catalog_error(error),
+                            retry,
+                            true,
+                        )
+                        .await;
+                }
+            }
+        } else {
+            None
+        };
+        if let Some(work_key) = scoped_work_key.as_deref() {
+            match self
+                .management
+                .work_body_conflict_fence(&request.space.workspace_id, work_key)
+                .await
+            {
+                Ok(Some(_)) => {
+                    self.body_conflicts.insert(
+                        target.key.clone(),
+                        super::super::subscriptions::catalog_error(
+                            connectrpc::ConnectError::aborted(
+                                "publication work body was concurrently modified",
+                            ),
+                        ),
+                    );
+                    return Ok(false);
+                }
+                Ok(None) => {}
+                Err(error) => {
+                    retry.get_or_insert(error);
+                    return Ok(false);
+                }
+            }
+        }
+        let mut baseline = if public.replaces_body_text() {
+            preloaded_body_state.take().map(|state| state.baseline)
+        } else {
+            None
+        };
+        if public.replaces_body_text() && baseline.is_none() {
+            match self
+                .management
+                .capture_target_body_baseline(
+                    library,
+                    effective_provider,
+                    effective_scope.as_str(),
+                    &public,
+                    request.incremental.is_some(),
+                )
+                .await
+            {
+                Ok(captured) => {
+                    let initial_state = TargetProjectionBodyState {
+                        version: 1,
+                        workspace_id: request.space.workspace_id.clone(),
+                        command_id: request.key.command_id.clone(),
+                        target_key: target.key.clone(),
+                        baseline: captured.clone(),
+                        conflicted: false,
+                    };
+                    if let Err(save_err) = self
+                        .management
+                        .save_target_projection_body_state(&initial_state)
+                        .await
+                    {
+                        retry.get_or_insert(save_err);
+                        return Ok(false);
+                    }
+                    baseline = Some(captured);
+                }
+                Err(error) => {
+                    return self
+                        .handle_target_failure(request, target, error, retry, false)
+                        .await;
+                }
+            }
+        }
         let result = if request.incremental.is_some() {
-            Box::pin(self.management.project_subscribed_member_cached(
-                &self.platform,
-                library,
-                effective_provider,
-                published,
-                &public,
-                &variant_key,
-                None,
-                &mut self.work_cache,
-            ))
+            Box::pin(
+                self.management
+                    .project_subscribed_member_cached_with_baseline(
+                        &self.platform,
+                        library,
+                        effective_provider,
+                        published,
+                        &public,
+                        &variant_key,
+                        None,
+                        &mut self.work_cache,
+                        &mut baseline,
+                    ),
+            )
             .await
         } else {
-            Box::pin(catalog.project_metadata_cached(
+            Box::pin(catalog.project_metadata_cached_with_baseline(
                 effective_provider,
                 published,
                 &public,
                 &mut self.work_cache,
+                &mut baseline,
             ))
             .await
             .map_err(super::super::subscriptions::catalog_error)
         };
         if let Err(error) = result {
-            let superseded = error.code() == connectrpc::ErrorCode::Aborted
+            let is_conflict = is_body_conflict_error(&error);
+            if let Some(observed) = baseline {
+                let state = TargetProjectionBodyState {
+                    version: 1,
+                    workspace_id: request.space.workspace_id.clone(),
+                    command_id: request.key.command_id.clone(),
+                    target_key: target.key.clone(),
+                    baseline: observed,
+                    conflicted: is_conflict,
+                };
+                if let Err(save_err) = self
+                    .management
+                    .save_target_projection_body_state(&state)
+                    .await
+                {
+                    retry.get_or_insert(save_err);
+                    return Ok(false);
+                }
+            }
+            if is_conflict && let Some(work_key) = scoped_work_key {
+                let fence = WorkBodyConflictFence {
+                    version: 1,
+                    workspace_id: request.space.workspace_id.clone(),
+                    work_key,
+                    command_id: request.key.command_id.clone(),
+                    target_key: target.key.clone(),
+                };
+                if let Err(save_err) = self.management.save_work_body_conflict_fence(&fence).await {
+                    retry.get_or_insert(save_err);
+                    return Ok(false);
+                }
+            }
+            let superseded = !is_conflict
+                && error.code() == connectrpc::ErrorCode::Aborted
                 && is_superseded_receipt(jobs, receipt).await?;
             if !superseded {
                 return self
@@ -3486,6 +3821,1876 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(body_snapshot.text.as_deref(), Some(long_body.as_str()));
+
+        drop((library, jobs, store));
+        files.close().await.unwrap();
+        owner.close().await.unwrap();
+        Arc::try_unwrap(platform)
+            .ok()
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn retained_work_with_existing_long_body_over_2kib_projects_second_member() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite:{}",
+            dir.path().join("retained-existing-long-body.db").display()
+        );
+        let owner = Owner::open(&url).await.unwrap();
+        let platform = Arc::new(weft_storage::Store::open(&url).await.unwrap());
+        let mut store = crate::ManagementStore::open(&platform).await.unwrap();
+        store.attach_owner(&owner);
+        let files = ManagedFiles::new(FileStore::open(dir.path().join("cas")).unwrap());
+        let jobs = JobStore::new(&platform);
+        let workspace = "retained-existing-long-body-ws";
+        let library = Library::local(owner.clone(), workspace);
+        let space = library.space();
+        let scope = TrashScope::library_owner(workspace).unwrap();
+        library.catalog().initialize().await.unwrap();
+
+        let sub_scope = format!("sub-existing-body-{}", id());
+        let publish_page = |target_id: &str, name: &str, bytes: &[u8], meta: Vec<u8>| {
+            let path = dir.path().join(format!("{}-{name}", id()));
+            std::fs::write(&path, bytes).unwrap();
+            let platform = platform.clone();
+            let jobs = &jobs;
+            let files = &files;
+            let space = space.clone();
+            let sub_scope = sub_scope.clone();
+            let target_id = target_id.to_owned();
+            let name = name.to_owned();
+            async move {
+                let man = files.import_file(&path).await.unwrap();
+                let item_file = ItemFile {
+                    hash: man.hash,
+                    size: man.size,
+                    media_type: "video/mp4".into(),
+                };
+                let req = SubmitJob {
+                    key: JobKey {
+                        namespace: "trove".into(),
+                        command_id: id(),
+                    },
+                    publication_scope: sub_scope,
+                    target_node: platform.identity().await.unwrap(),
+                    plugin_id: "trove.alpha".into(),
+                    artifact: "v1".into(),
+                    space,
+                    parent_item_id: None,
+                    source: "root".into(),
+                    incremental: Some(IncrementalDiscovery::Initial),
+                    expected_root: None,
+                    name: "sub".into(),
+                    max_file_bytes: 1024 * 1024,
+                };
+                jobs.submit(req.clone()).await.unwrap();
+                let claim = jobs
+                    .claim(&req.key, &req.target_node, "w", 60_000)
+                    .await
+                    .unwrap()
+                    .with_target_exclusion(SUBSCRIBED_MEMBER_EXCLUSION);
+                let root = jobs
+                    .record_root(
+                        &claim,
+                        SourceTarget {
+                            id: "root".into(),
+                            name: "sub".into(),
+                            version: "v1".into(),
+                            size: None,
+                            directory: true,
+                            public_metadata: Vec::new(),
+                        },
+                    )
+                    .await
+                    .unwrap();
+                jobs.pin_publication(&claim, &root.key).await.unwrap();
+                jobs.prepare(&claim, &root.key, None).await.unwrap();
+                publish_job_target(&platform, &claim, &root.key)
+                    .await
+                    .unwrap();
+                let target = &jobs
+                    .record_page(
+                        &claim,
+                        &root.key,
+                        &[],
+                        DiscoveryPage {
+                            targets: &[SourceTarget {
+                                id: target_id,
+                                name,
+                                version: "v1".into(),
+                                size: Some(item_file.size),
+                                directory: false,
+                                public_metadata: meta,
+                            }],
+                            ..Default::default()
+                        },
+                    )
+                    .await
+                    .unwrap()[0];
+                let stage = format!("{}.part", id());
+                jobs.pin_publication(&claim, &target.key).await.unwrap();
+                jobs.start_staging(&claim, &target.key, &stage)
+                    .await
+                    .unwrap();
+                jobs.progress(&claim, &target.key, &stage, item_file.size)
+                    .await
+                    .unwrap();
+                jobs.prepare(&claim, &target.key, Some(item_file.clone()))
+                    .await
+                    .unwrap();
+                jobs.sealed(&claim, &target.key, &item_file.hash, item_file.size)
+                    .await
+                    .unwrap();
+                let receipt = publish_job_target(&platform, &claim, &target.key)
+                    .await
+                    .unwrap();
+                jobs.complete(&claim).await.unwrap();
+                (req, item_file, receipt.object.item_id)
+            }
+        };
+
+        // 1. Seed Work W with Page 1 carrying a >2 KiB long body, then delete Page 1 so W is hidden.
+        let page1_body = format!(
+            "Page 1 intro.\n{}\nPage 1 sentinel.",
+            "Original long body paragraph exceeding two kilobytes. ".repeat(64)
+        );
+        assert!(page1_body.len() > 2048);
+        let page1_meta = serde_json::to_vec(&serde_json::json!({
+            "work": {
+                "external_id": { "namespace": "trove.alpha", "value": "post:existing-long-body" },
+                "title": "Existing Long Body Work",
+                "body": page1_body,
+                "body_format": "markdown"
+            },
+            "media": {
+                "external_id": { "namespace": "trove.alpha", "value": "media:page1" },
+                "name": "page1.mp4",
+                "kind": "video",
+                "mime": "video/mp4"
+            }
+        }))
+        .unwrap();
+        let (req1, file1, file1_id) =
+            publish_page("page-1", "page1.mp4", b"page1-bytes", page1_meta).await;
+        Publications::new(&store, &platform, None)
+            .drain(&library, &jobs, &req1)
+            .await
+            .unwrap();
+
+        let work_id = library
+            .catalog()
+            .lookup(
+                Some(WORK_TYPE.into()),
+                ExternalId {
+                    namespace: "trove.alpha".into(),
+                    value: "post:existing-long-body".into(),
+                },
+                String::new(),
+                2,
+            )
+            .await
+            .unwrap()
+            .entries[0]
+            .item
+            .id
+            .clone();
+        let page1_art_id = library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Children {
+                        parent: work_id.clone(),
+                        relation: WORK_ARTIFACT_RELATION.into(),
+                    },
+                    predicate: Default::default(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                4,
+            )
+            .await
+            .unwrap()
+            .entries[0]
+            .item
+            .id
+            .clone();
+        let page1_binding = library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Children {
+                        parent: page1_art_id.clone(),
+                        relation: ARTIFACT_FILE_RELATION.into(),
+                    },
+                    predicate: Default::default(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                4,
+            )
+            .await
+            .unwrap()
+            .entries[0]
+            .edge
+            .as_ref()
+            .unwrap()
+            .id
+            .clone();
+
+        store
+            .delete_member(
+                &platform,
+                &scope,
+                TrashMemberRequest {
+                    workspace_id: workspace.into(),
+                    command_id: id(),
+                    member: Some(TrashMember {
+                        work_id: work_id.clone(),
+                        artifact_id: page1_art_id.clone(),
+                        binding_id: page1_binding,
+                        file_id: file1_id,
+                        file: Some(PublicationFile {
+                            hash: file1.hash,
+                            size: file1.size,
+                            media_type: file1.media_type,
+                            ..Default::default()
+                        })
+                        .into(),
+                        ..Default::default()
+                    })
+                    .into(),
+                    origin: Some(TrashOrigin {
+                        view_version: 1,
+                        name: "page1.mp4".into(),
+                        parent_json: serde_json::to_vec(&DirectoryKey {
+                            library: space.clone(),
+                            view: DATE_TYPE_VIEW.into(),
+                            node: "fixture".into(),
+                            groups: Vec::new(),
+                        })
+                        .unwrap(),
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                },
+                || Ok(1_796_227_200_000_i64),
+            )
+            .await
+            .unwrap();
+        assert!(!library.get(work_id.clone()).await.unwrap().summary.alive);
+
+        // 2. Project Page 2 carrying a new >2 KiB long body onto hidden Work W (P1-6).
+        let page2_body = format!(
+            "Page 2 updated intro.\n{}\nPage 2 sentinel.",
+            "Second member long body paragraph exceeding two kilobytes. ".repeat(64)
+        );
+        assert!(page2_body.len() > 2048);
+        let page2_meta = serde_json::to_vec(&serde_json::json!({
+            "work": {
+                "external_id": { "namespace": "trove.alpha", "value": "post:existing-long-body" },
+                "title": "Existing Long Body Work",
+                "body": page2_body,
+                "body_format": "markdown"
+            },
+            "media": {
+                "external_id": { "namespace": "trove.alpha", "value": "media:page2" },
+                "name": "page2.mp4",
+                "kind": "video",
+                "mime": "video/mp4"
+            }
+        }))
+        .unwrap();
+        let (req2, _, _) = publish_page("page-2", "page2.mp4", b"page2-bytes", page2_meta).await;
+        Publications::new(&store, &platform, None)
+            .drain(&library, &jobs, &req2)
+            .await
+            .unwrap();
+
+        // Work ID preserved, Work visible, Page 1 still hidden, Page 2 visible,
+        // ZERO quarantines, exactly ONE HAS_BODY_RELATION edge, full text matches Page 2.
+        assert!(library.get(work_id.clone()).await.unwrap().summary.alive);
+        assert!(!library.get(page1_art_id).await.unwrap().summary.alive);
+        let visible_arts = library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Children {
+                        parent: work_id.clone(),
+                        relation: WORK_ARTIFACT_RELATION.into(),
+                    },
+                    predicate: Default::default(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                4,
+            )
+            .await
+            .unwrap();
+        assert_eq!(visible_arts.entries.len(), 1);
+        assert!(
+            store
+                .list_projection_quarantines_for_command(
+                    workspace,
+                    "trove.alpha",
+                    &req2.key.command_id,
+                )
+                .await
+                .unwrap()
+                .is_empty(),
+            "second member must not be quarantined"
+        );
+        let bodies = library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Children {
+                        parent: work_id.clone(),
+                        relation: HAS_BODY_RELATION.into(),
+                    },
+                    predicate: Default::default(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                4,
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            bodies.entries.len(),
+            1,
+            "work must have exactly one has_body relation"
+        );
+        let body_snapshot = platform
+            .item_body_get(&ItemBodyKey {
+                space: space.clone(),
+                item_id: bodies.entries[0].item.id.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(body_snapshot.text.as_deref(), Some(page2_body.as_str()));
+
+        drop((library, jobs, store));
+        files.close().await.unwrap();
+        owner.close().await.unwrap();
+        Arc::try_unwrap(platform)
+            .ok()
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn publish_test_file_target(
+        dir: &std::path::Path,
+        platform: &Arc<weft_storage::Store>,
+        jobs: &JobStore,
+        files: &ManagedFiles,
+        space: &weft_storage::items::ItemSpaceKey,
+        sub_scope: &str,
+        target_id: &str,
+        name: &str,
+        bytes: &[u8],
+        meta: Vec<u8>,
+        incremental: bool,
+    ) -> (SubmitJob, String, ItemFile, String) {
+        let path = dir.join(format!("{}-{name}", id()));
+        std::fs::write(&path, bytes).unwrap();
+        let man = files.import_file(&path).await.unwrap();
+        let item_file = ItemFile {
+            hash: man.hash,
+            size: man.size,
+            media_type: "video/mp4".into(),
+        };
+        let req = SubmitJob {
+            key: JobKey {
+                namespace: "trove".into(),
+                command_id: id(),
+            },
+            publication_scope: sub_scope.to_owned(),
+            target_node: platform.identity().await.unwrap(),
+            plugin_id: "trove.alpha".into(),
+            artifact: "v1".into(),
+            space: space.clone(),
+            parent_item_id: None,
+            source: "root".into(),
+            incremental: incremental.then_some(IncrementalDiscovery::Initial),
+            expected_root: None,
+            name: "sub".into(),
+            max_file_bytes: 1024 * 1024,
+        };
+        jobs.submit(req.clone()).await.unwrap();
+        let mut claim = jobs
+            .claim(&req.key, &req.target_node, "w", 60_000)
+            .await
+            .unwrap();
+        if incremental {
+            claim = claim.with_target_exclusion(SUBSCRIBED_MEMBER_EXCLUSION);
+        }
+        let root = jobs
+            .record_root(
+                &claim,
+                SourceTarget {
+                    id: "root".into(),
+                    name: "sub".into(),
+                    version: "v1".into(),
+                    size: None,
+                    directory: true,
+                    public_metadata: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        jobs.pin_publication(&claim, &root.key).await.unwrap();
+        jobs.prepare(&claim, &root.key, None).await.unwrap();
+        publish_job_target(platform, &claim, &root.key)
+            .await
+            .unwrap();
+        let target = &jobs
+            .record_page(
+                &claim,
+                &root.key,
+                &[],
+                DiscoveryPage {
+                    targets: &[SourceTarget {
+                        id: target_id.to_owned(),
+                        name: name.to_owned(),
+                        version: "v1".into(),
+                        size: Some(item_file.size),
+                        directory: false,
+                        public_metadata: meta,
+                    }],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()[0];
+        let stage = format!("{}.part", id());
+        jobs.pin_publication(&claim, &target.key).await.unwrap();
+        jobs.start_staging(&claim, &target.key, &stage)
+            .await
+            .unwrap();
+        jobs.progress(&claim, &target.key, &stage, item_file.size)
+            .await
+            .unwrap();
+        jobs.prepare(&claim, &target.key, Some(item_file.clone()))
+            .await
+            .unwrap();
+        jobs.sealed(&claim, &target.key, &item_file.hash, item_file.size)
+            .await
+            .unwrap();
+        let receipt = publish_job_target(platform, &claim, &target.key)
+            .await
+            .unwrap();
+        jobs.complete(&claim).await.unwrap();
+        (req, target.key.clone(), item_file, receipt.object.item_id)
+    }
+
+    #[tokio::test]
+    async fn p0_2_unlocked_user_body_edit_after_graph_commit_never_overwritten_across_retries_and_reopen()
+     {
+        use trove_core::library::catalog::projection::{WorkBodyPatch, WorkMetadataPatch};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("body-conflict-race.db");
+        let url = format!("sqlite:{}", db_path.display());
+        let cas_path = dir.path().join("cas");
+        let owner = Owner::open(&url).await.unwrap();
+        let platform = Arc::new(weft_storage::Store::open(&url).await.unwrap());
+        let mut store = crate::ManagementStore::open(&platform).await.unwrap();
+        store.attach_owner(&owner);
+        let files = ManagedFiles::new(FileStore::open(&cas_path).unwrap());
+        let jobs = JobStore::new(&platform);
+        let workspace = "body-conflict-race-ws";
+        let library = Library::local(owner.clone(), workspace);
+        let space = library.space();
+        let scope = TrashScope::library_owner(workspace).unwrap();
+        library.catalog().initialize().await.unwrap();
+        let sub_scope = format!("sub-race-scope-{}", id());
+
+        // Exact P0-2 counterexample: seed Work W with Page 1 (short summary), delete Page 1
+        // so W is hidden, then project Page 2 (>2 KiB body) and inject an UNLOCKED user
+        // `patch_work_metadata` (long body + summary) RIGHT AFTER retained graph commit and
+        // BEFORE `finalize_publication_body`.
+        let page1_meta = serde_json::to_vec(&serde_json::json!({
+            "work": {
+                "external_id": { "namespace": "trove.alpha", "value": "post:race-body" },
+                "title": "Race Body Work",
+                "summary": "initial short summary"
+            },
+            "media": {
+                "external_id": { "namespace": "trove.alpha", "value": "media:p1" },
+                "name": "p1.mp4",
+                "kind": "video",
+                "mime": "video/mp4"
+            }
+        }))
+        .unwrap();
+        let (req1, _, file1, file1_id) = publish_test_file_target(
+            dir.path(),
+            &platform,
+            &jobs,
+            &files,
+            &space,
+            &sub_scope,
+            "p1",
+            "p1.mp4",
+            b"p1",
+            page1_meta,
+            true,
+        )
+        .await;
+        Publications::new(&store, &platform, None)
+            .drain(&library, &jobs, &req1)
+            .await
+            .unwrap();
+
+        let work_id = library
+            .catalog()
+            .lookup(
+                Some(WORK_TYPE.into()),
+                ExternalId {
+                    namespace: "trove.alpha".into(),
+                    value: "post:race-body".into(),
+                },
+                String::new(),
+                2,
+            )
+            .await
+            .unwrap()
+            .entries[0]
+            .item
+            .id
+            .clone();
+        let page1_art_id = library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Children {
+                        parent: work_id.clone(),
+                        relation: WORK_ARTIFACT_RELATION.into(),
+                    },
+                    predicate: Default::default(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                4,
+            )
+            .await
+            .unwrap()
+            .entries[0]
+            .item
+            .id
+            .clone();
+        let page1_binding = library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Children {
+                        parent: page1_art_id.clone(),
+                        relation: ARTIFACT_FILE_RELATION.into(),
+                    },
+                    predicate: Default::default(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                4,
+            )
+            .await
+            .unwrap()
+            .entries[0]
+            .edge
+            .as_ref()
+            .unwrap()
+            .id
+            .clone();
+        store
+            .delete_member(
+                &platform,
+                &scope,
+                TrashMemberRequest {
+                    workspace_id: workspace.into(),
+                    command_id: id(),
+                    member: Some(TrashMember {
+                        work_id: work_id.clone(),
+                        artifact_id: page1_art_id,
+                        binding_id: page1_binding,
+                        file_id: file1_id,
+                        file: Some(PublicationFile {
+                            hash: file1.hash,
+                            size: file1.size,
+                            media_type: file1.media_type,
+                            ..Default::default()
+                        })
+                        .into(),
+                        ..Default::default()
+                    })
+                    .into(),
+                    origin: Some(TrashOrigin {
+                        view_version: 1,
+                        name: "p1.mp4".into(),
+                        parent_json: serde_json::to_vec(&DirectoryKey {
+                            library: space.clone(),
+                            view: DATE_TYPE_VIEW.into(),
+                            node: "fixture".into(),
+                            groups: Vec::new(),
+                        })
+                        .unwrap(),
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                },
+                || Ok(1_796_227_200_000_i64),
+            )
+            .await
+            .unwrap();
+        assert!(!library.get(work_id.clone()).await.unwrap().summary.alive);
+
+        let provider_body = format!(
+            "PROVIDER_BODY_START\n{}\nPROVIDER_BODY_END",
+            "Provider long body text that must NOT overwrite user edits. ".repeat(64)
+        );
+        let user_summary = "USER_CUSTOM_SUMMARY_UNLOCKED";
+        let user_body = format!(
+            "USER_BODY_START\n{}\nUSER_BODY_END",
+            "User edited unlocked long body saved between graph commit and body finalize. "
+                .repeat(64)
+        );
+        assert!(provider_body.len() > 2048 && user_body.len() > 2048);
+
+        let page2_meta = serde_json::to_vec(&serde_json::json!({
+            "work": {
+                "external_id": { "namespace": "trove.alpha", "value": "post:race-body" },
+                "title": "Race Body Work",
+                "body": provider_body,
+                "body_format": "markdown"
+            },
+            "media": {
+                "external_id": { "namespace": "trove.alpha", "value": "media:p2" },
+                "name": "p2.mp4",
+                "kind": "video",
+                "mime": "video/mp4"
+            }
+        }))
+        .unwrap();
+        let (req2, p2_target_key, file2, file2_id) = publish_test_file_target(
+            dir.path(),
+            &platform,
+            &jobs,
+            &files,
+            &space,
+            &sub_scope,
+            "p2",
+            "p2.mp4",
+            b"p2",
+            page2_meta.clone(),
+            true,
+        )
+        .await;
+        let parsed_p2 = PublicationMetadata::parse(&page2_meta).unwrap();
+        let mut baseline = Some(
+            store
+                .capture_target_body_baseline(&library, "trove.alpha", None, &parsed_p2, true)
+                .await
+                .unwrap(),
+        );
+        let mut work_cache = None;
+        let injected = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let injected_hook = injected.clone();
+        let store_hook = store.clone();
+        let work_id_hook = work_id.clone();
+        let user_body_hook = user_body.clone();
+        let err = Box::pin(store.project_subscribed_member_with_hook(
+            &platform,
+            &library,
+            "trove.alpha",
+            PublishedFile {
+                item_id: &file2_id,
+                file: Some(&file2),
+                first_published_at_ms: None,
+                reimported_at_ms: None,
+                view: None,
+                account_scope: None,
+            },
+            &parsed_p2,
+            DEFAULT_VARIANT_KEY,
+            None,
+            &mut work_cache,
+            &mut baseline,
+            move || {
+                let injected = injected_hook.clone();
+                let lib = store_hook.library(workspace).unwrap();
+                let wid = work_id_hook.clone();
+                let body = user_body_hook.clone();
+                async move {
+                    if !injected.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        lib.catalog()
+                            .patch_work_metadata(
+                                &wid,
+                                &WorkMetadataPatch {
+                                    summary: Some(user_summary.into()),
+                                    body: WorkBodyPatch::Set { text: body.clone() },
+                                    ..Default::default()
+                                },
+                                None,
+                                None,
+                            )
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            lib.catalog()
+                                .read_work_body_text(&wid)
+                                .await
+                                .unwrap()
+                                .as_deref(),
+                            Some(body.as_str())
+                        );
+                    }
+                }
+            },
+        ))
+        .await
+        .unwrap_err();
+        assert!(
+            is_body_conflict_error(&err),
+            "expected body conflict, got: {err}"
+        );
+        assert_eq!(
+            library
+                .catalog()
+                .read_work_body_text(&work_id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(user_body.as_str())
+        );
+        assert_eq!(
+            library.get(work_id.clone()).await.unwrap().properties[SUMMARY_PROPERTY].as_str(),
+            Some(user_summary)
+        );
+
+        // Persist the captured baseline (simulating durable baseline saved before graph commit)
+        // and verify subsequent `Publications::drain_with_retry` AND full DB reopen NEVER
+        // overwrite user's body/summary and NEVER falsely mark the target projected!
+        store
+            .save_target_projection_body_state(&TargetProjectionBodyState {
+                version: 1,
+                workspace_id: workspace.into(),
+                command_id: req2.key.command_id.clone(),
+                target_key: p2_target_key.clone(),
+                baseline: baseline.clone().unwrap(),
+                conflicted: false,
+            })
+            .await
+            .unwrap();
+        let stop = CancellationToken::new();
+        let drain_err = Box::pin(
+            Publications::new(&store, &platform, None)
+                .drain_with_retry(&library, &jobs, &req2, &stop),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(drain_err, ProjectionFailure::BodyConflict(_)));
+        assert!(
+            !jobs
+                .target(&req2.key, &p2_target_key)
+                .await
+                .unwrap()
+                .projected,
+            "conflicted target must NOT be marked projected"
+        );
+        assert_eq!(
+            library
+                .catalog()
+                .read_work_body_text(&work_id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(user_body.as_str())
+        );
+        assert_eq!(
+            library.get(work_id.clone()).await.unwrap().properties[SUMMARY_PROPERTY].as_str(),
+            Some(user_summary)
+        );
+        let saved_state = store
+            .target_projection_body_state(workspace, &req2.key.command_id, &p2_target_key)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            saved_state.conflicted,
+            "conflict state must be durably persisted"
+        );
+
+        // Close and reopen DB + ManagementStore from scratch -> retrying still preserves user
+        // body & summary and never falsely confirms the target!
+        drop((library, jobs, store));
+        files.close().await.unwrap();
+        owner.close().await.unwrap();
+        Arc::try_unwrap(platform)
+            .ok()
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+
+        let owner2 = Owner::open(&url).await.unwrap();
+        let platform2 = Arc::new(weft_storage::Store::open(&url).await.unwrap());
+        let mut store2 = crate::ManagementStore::open(&platform2).await.unwrap();
+        store2.attach_owner(&owner2);
+        let jobs2 = JobStore::new(&platform2);
+        let library2 = Library::local(owner2.clone(), workspace);
+        let reopen_err = Box::pin(
+            Publications::new(&store2, &platform2, None)
+                .drain_with_retry(&library2, &jobs2, &req2, &stop),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(reopen_err, ProjectionFailure::BodyConflict(_)));
+        assert_eq!(
+            library2
+                .catalog()
+                .read_work_body_text(&work_id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(user_body.as_str())
+        );
+        assert_eq!(
+            library2.get(work_id).await.unwrap().properties[SUMMARY_PROPERTY].as_str(),
+            Some(user_summary)
+        );
+        drop((library2, jobs2, store2));
+        owner2.close().await.unwrap();
+        Arc::try_unwrap(platform2)
+            .ok()
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn p0_2_unrelated_graph_commit_between_graph_commit_and_body_finalize_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", dir.path().join("unrelated-graph.db").display());
+        let owner = Owner::open(&url).await.unwrap();
+        let platform = Arc::new(weft_storage::Store::open(&url).await.unwrap());
+        let mut store = crate::ManagementStore::open(&platform).await.unwrap();
+        store.attach_owner(&owner);
+        let files = ManagedFiles::new(FileStore::open(dir.path().join("cas")).unwrap());
+        let jobs = JobStore::new(&platform);
+        let workspace = "unrelated-graph-ws";
+        let library = Library::local(owner.clone(), workspace);
+        let space = library.space();
+        let scope = TrashScope::library_owner(workspace).unwrap();
+        library.catalog().initialize().await.unwrap();
+        let sub_scope = format!("sub-unrelated-scope-{}", id());
+        let stop = CancellationToken::new();
+        let provider_body = format!(
+            "PROVIDER_BODY_START\n{}\nPROVIDER_BODY_END",
+            "Provider long body text. ".repeat(100)
+        );
+
+        // Unrelated graph change between graph commit and body finalize MUST succeed!
+        let unrelated_work_meta = serde_json::to_vec(&serde_json::json!({
+            "work": {
+                "external_id": { "namespace": "trove.alpha", "value": "post:unrelated-ok" },
+                "title": "Unrelated OK Work",
+                "body": provider_body,
+                "body_format": "markdown"
+            },
+            "media": {
+                "external_id": { "namespace": "trove.alpha", "value": "media:u1" },
+                "name": "u1.mp4",
+                "kind": "video",
+                "mime": "video/mp4"
+            }
+        }))
+        .unwrap();
+        let (req_ok, ok_key, _, _) = publish_test_file_target(
+            dir.path(),
+            &platform,
+            &jobs,
+            &files,
+            &space,
+            &sub_scope,
+            "u1",
+            "u1.mp4",
+            b"u1",
+            unrelated_work_meta,
+            false,
+        )
+        .await;
+        Box::pin(
+            Publications::new(&store, &platform, None)
+                .drain_with_retry(&library, &jobs, &req_ok, &stop),
+        )
+        .await
+        .unwrap();
+        assert!(jobs.target(&req_ok.key, &ok_key).await.unwrap().projected);
+        let unrelated_work_id = library
+            .catalog()
+            .lookup(
+                Some(WORK_TYPE.into()),
+                ExternalId {
+                    namespace: "trove.alpha".into(),
+                    value: "post:unrelated-ok".into(),
+                },
+                String::new(),
+                4,
+            )
+            .await
+            .unwrap()
+            .entries[0]
+            .item
+            .id
+            .clone();
+        // Inject an unrelated graph commit (creating a tag item) between graph commit and body
+        // finalize on a retained work -> must NOT false-conflict and MUST succeed!
+        let unrelated_p1_art = library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Children {
+                        parent: unrelated_work_id.clone(),
+                        relation: WORK_ARTIFACT_RELATION.into(),
+                    },
+                    predicate: Default::default(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                4,
+            )
+            .await
+            .unwrap()
+            .entries[0]
+            .item
+            .id
+            .clone();
+        let unrelated_p1_edge = library
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Children {
+                        parent: unrelated_p1_art.clone(),
+                        relation: ARTIFACT_FILE_RELATION.into(),
+                    },
+                    predicate: Default::default(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                4,
+            )
+            .await
+            .unwrap();
+        let unrelated_p1_file_id = unrelated_p1_edge.entries[0].item.id.clone();
+        let unrelated_p1_binding = unrelated_p1_edge.entries[0]
+            .edge
+            .as_ref()
+            .unwrap()
+            .id
+            .clone();
+        let unrelated_p1_file = library
+            .get(unrelated_p1_file_id.clone())
+            .await
+            .unwrap()
+            .summary
+            .file
+            .unwrap();
+        store
+            .delete_member(
+                &platform,
+                &scope,
+                TrashMemberRequest {
+                    workspace_id: workspace.into(),
+                    command_id: id(),
+                    member: Some(TrashMember {
+                        work_id: unrelated_work_id.clone(),
+                        artifact_id: unrelated_p1_art,
+                        binding_id: unrelated_p1_binding,
+                        file_id: unrelated_p1_file_id,
+                        file: Some(PublicationFile {
+                            hash: unrelated_p1_file.hash,
+                            size: unrelated_p1_file.size,
+                            media_type: unrelated_p1_file.media_type,
+                            ..Default::default()
+                        })
+                        .into(),
+                        ..Default::default()
+                    })
+                    .into(),
+                    origin: Some(TrashOrigin {
+                        view_version: 1,
+                        name: "u1.mp4".into(),
+                        parent_json: serde_json::to_vec(&DirectoryKey {
+                            library: space.clone(),
+                            view: DATE_TYPE_VIEW.into(),
+                            node: "fixture".into(),
+                            groups: Vec::new(),
+                        })
+                        .unwrap(),
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                },
+                || Ok(1_796_227_200_000_i64),
+            )
+            .await
+            .unwrap();
+        let unrelated_p2_meta = serde_json::to_vec(&serde_json::json!({
+            "work": {
+                "external_id": { "namespace": "trove.alpha", "value": "post:unrelated-ok" },
+                "title": "Unrelated OK Work",
+                "body": format!("{provider_body}\nSECOND_PROVIDER_EDIT"),
+                "body_format": "markdown"
+            },
+            "media": {
+                "external_id": { "namespace": "trove.alpha", "value": "media:u2" },
+                "name": "u2.mp4",
+                "kind": "video",
+                "mime": "video/mp4"
+            }
+        }))
+        .unwrap();
+        let (_, _, file_u2, file_u2_id) = publish_test_file_target(
+            dir.path(),
+            &platform,
+            &jobs,
+            &files,
+            &space,
+            &sub_scope,
+            "u2",
+            "u2.mp4",
+            b"u2",
+            unrelated_p2_meta.clone(),
+            true,
+        )
+        .await;
+        let parsed_u2 = PublicationMetadata::parse(&unrelated_p2_meta).unwrap();
+        let mut baseline_u2 = Some(
+            store
+                .capture_target_body_baseline(&library, "trove.alpha", None, &parsed_u2, true)
+                .await
+                .unwrap(),
+        );
+        let mut cache_u2 = None;
+        let injected_unrelated = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let injected_unrelated_hook = injected_unrelated.clone();
+        let store_u2_hook = store.clone();
+        Box::pin(store.project_subscribed_member_with_hook(
+            &platform,
+            &library,
+            "trove.alpha",
+            PublishedFile {
+                item_id: &file_u2_id,
+                file: Some(&file_u2),
+                first_published_at_ms: None,
+                reimported_at_ms: None,
+                view: None,
+                account_scope: None,
+            },
+            &parsed_u2,
+            DEFAULT_VARIANT_KEY,
+            None,
+            &mut cache_u2,
+            &mut baseline_u2,
+            move || {
+                let injected = injected_unrelated_hook.clone();
+                let lib = store_u2_hook.library(workspace).unwrap();
+                async move {
+                    if !injected.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        lib.catalog()
+                            .create(
+                                format!("unrelated-commit-{}", id()),
+                                trove_core::library::catalog::Record {
+                                    type_id: trove_core::library::catalog::TAG_TYPE.into(),
+                                    title: "Unrelated Tag".into(),
+                                    external_id: None,
+                                    properties: Default::default(),
+                                },
+                            )
+                            .await
+                            .unwrap();
+                    }
+                }
+            },
+        ))
+        .await
+        .expect("unrelated graph commit between graph commit and body finalize must succeed");
+        assert!(
+            library
+                .catalog()
+                .read_work_body_text(&unrelated_work_id)
+                .await
+                .unwrap()
+                .as_deref()
+                .is_some_and(|t| t.contains("SECOND_PROVIDER_EDIT")),
+            "unrelated graph commit must not block provider body update"
+        );
+
+        drop((library, jobs, store));
+        files.close().await.unwrap();
+        owner.close().await.unwrap();
+        Arc::try_unwrap(platform)
+            .ok()
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn p0_2_same_batch_earlier_transient_error_never_masks_body_conflict_or_blocks_healthy_sibling()
+     {
+        use trove_core::library::catalog::projection::{WorkBodyPatch, WorkMetadataPatch};
+
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!("sqlite:{}", dir.path().join("batch-masking.db").display());
+        let owner = Owner::open(&url).await.unwrap();
+        let platform = Arc::new(weft_storage::Store::open(&url).await.unwrap());
+        let mut store = crate::ManagementStore::open(&platform).await.unwrap();
+        store.attach_owner(&owner);
+        let files = ManagedFiles::new(FileStore::open(dir.path().join("cas")).unwrap());
+        let jobs = JobStore::new(&platform);
+        let workspace = "batch-masking-ws";
+        let library = Library::local(owner.clone(), workspace);
+        let space = library.space();
+        library.catalog().initialize().await.unwrap();
+        let stop = CancellationToken::new();
+        let provider_body = format!(
+            "PROVIDER_BODY_START\n{}\nPROVIDER_BODY_END",
+            "Provider long body text that must NOT overwrite user edits. ".repeat(64)
+        );
+        let user_body = format!(
+            "USER_BODY_START\n{}\nUSER_BODY_END",
+            "User edited unlocked long body saved concurrently. ".repeat(64)
+        );
+
+        // Same-batch masking check: one batch with a transient-failing earlier target
+        // (temporarily tombstoned File item -> retryable `InvalidArgument`), a conflicting
+        // zero-media target, AND an unrelated healthy file target!
+        // - Healthy sibling MUST be projected.
+        // - Conflicting target MUST be durably marked `conflicted = true` on pass 1 and
+        //   NEVER overwritten on subsequent retries even though the earlier target failed
+        //   transiently first!
+        let zm_work_meta = serde_json::to_vec(&serde_json::json!({
+            "work": {
+                "external_id": { "namespace": "trove.alpha", "value": "post:zm-conflict" },
+                "title": "Zero Media Work",
+                "body": provider_body,
+                "body_format": "markdown"
+            }
+        }))
+        .unwrap();
+        let zm_parsed = PublicationMetadata::parse(&zm_work_meta).unwrap();
+        let zm_work_id = Box::pin(library.catalog().project_work_metadata(
+            "trove.alpha",
+            None,
+            None,
+            &zm_parsed,
+        ))
+        .await
+        .unwrap();
+        let zm_baseline = store
+            .capture_target_body_baseline(&library, "trove.alpha", None, &zm_parsed, false)
+            .await
+            .unwrap();
+        library
+            .catalog()
+            .patch_work_metadata(
+                &zm_work_id,
+                &WorkMetadataPatch {
+                    summary: Some("ZM_USER_SUMMARY".into()),
+                    body: WorkBodyPatch::Set {
+                        text: user_body.clone(),
+                    },
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        let batch_req = SubmitJob {
+            key: JobKey {
+                namespace: "trove".into(),
+                command_id: id(),
+            },
+            publication_scope: format!("batch-scope-{}", id()),
+            target_node: platform.identity().await.unwrap(),
+            plugin_id: "trove.alpha".into(),
+            artifact: "v1".into(),
+            space: space.clone(),
+            parent_item_id: None,
+            source: "root".into(),
+            incremental: None,
+            expected_root: None,
+            name: "batch".into(),
+            max_file_bytes: 1024 * 1024,
+        };
+        jobs.submit(batch_req.clone()).await.unwrap();
+        let claim = jobs
+            .claim(&batch_req.key, &batch_req.target_node, "w", 60_000)
+            .await
+            .unwrap();
+        let root = jobs
+            .record_root(
+                &claim,
+                SourceTarget {
+                    id: "root".into(),
+                    name: "batch".into(),
+                    version: "v1".into(),
+                    size: None,
+                    directory: true,
+                    public_metadata: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        jobs.pin_publication(&claim, &root.key).await.unwrap();
+        jobs.prepare(&claim, &root.key, None).await.unwrap();
+        publish_job_target(&platform, &claim, &root.key)
+            .await
+            .unwrap();
+        let sibling_path = dir.path().join("healthy-sibling.mp4");
+        std::fs::write(&sibling_path, b"healthy-bytes").unwrap();
+        let sibling_man = files.import_file(&sibling_path).await.unwrap();
+        let sibling_file = ItemFile {
+            hash: sibling_man.hash,
+            size: sibling_man.size,
+            media_type: "video/mp4".into(),
+        };
+        let transient_path = dir.path().join("transient-first.mp4");
+        std::fs::write(&transient_path, b"transient-bytes").unwrap();
+        let transient_man = files.import_file(&transient_path).await.unwrap();
+        let transient_file = ItemFile {
+            hash: transient_man.hash,
+            size: transient_man.size,
+            media_type: "video/mp4".into(),
+        };
+        let transient_meta = serde_json::to_vec(&serde_json::json!({
+            "work": {
+                "external_id": { "namespace": "trove.alpha", "value": "post:transient-first" },
+                "title": "Transient First"
+            },
+            "media": {
+                "external_id": { "namespace": "trove.alpha", "value": "media:transient-1" },
+                "name": "transient.mp4",
+                "kind": "video",
+                "mime": "video/mp4"
+            }
+        }))
+        .unwrap();
+        let sibling_meta = serde_json::to_vec(&serde_json::json!({
+            "work": {
+                "external_id": { "namespace": "trove.alpha", "value": "post:healthy-sibling" },
+                "title": "Healthy Sibling"
+            },
+            "media": {
+                "external_id": { "namespace": "trove.alpha", "value": "media:healthy-1" },
+                "name": "healthy.mp4",
+                "kind": "video",
+                "mime": "video/mp4"
+            }
+        }))
+        .unwrap();
+        let page = jobs
+            .record_page(
+                &claim,
+                &root.key,
+                &[],
+                DiscoveryPage {
+                    targets: &[
+                        SourceTarget {
+                            id: "00-transient-target".into(),
+                            name: "transient.mp4".into(),
+                            version: "v1".into(),
+                            size: Some(transient_file.size),
+                            directory: false,
+                            public_metadata: transient_meta,
+                        },
+                        SourceTarget {
+                            id: "01-zm-target".into(),
+                            name: "zm.json".into(),
+                            version: "v1".into(),
+                            size: None,
+                            directory: true,
+                            public_metadata: zm_work_meta,
+                        },
+                        SourceTarget {
+                            id: "02-healthy-target".into(),
+                            name: "healthy.mp4".into(),
+                            version: "v1".into(),
+                            size: Some(sibling_file.size),
+                            directory: false,
+                            public_metadata: sibling_meta,
+                        },
+                    ],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let transient_key = page[0].key.clone();
+        let zm_key = page[1].key.clone();
+        let sibling_key = page[2].key.clone();
+        let stg_t = format!("{}.part", id());
+        jobs.pin_publication(&claim, &transient_key).await.unwrap();
+        jobs.start_staging(&claim, &transient_key, &stg_t)
+            .await
+            .unwrap();
+        jobs.progress(&claim, &transient_key, &stg_t, transient_file.size)
+            .await
+            .unwrap();
+        jobs.prepare(&claim, &transient_key, Some(transient_file.clone()))
+            .await
+            .unwrap();
+        jobs.sealed(
+            &claim,
+            &transient_key,
+            &transient_file.hash,
+            transient_file.size,
+        )
+        .await
+        .unwrap();
+        let transient_receipt = publish_job_target(&platform, &claim, &transient_key)
+            .await
+            .unwrap();
+        // Temporarily tombstone the first target's File item so it produces a retryable
+        // transient error BEFORE the conflicting zero-media target in the same batch.
+        library
+            .apply(
+                format!("tombstone-{}", id()),
+                None,
+                vec![ItemMutation::Delete {
+                    item: trove_core::library::ItemRef::Id(
+                        transient_receipt.object.item_id.clone(),
+                    ),
+                }],
+            )
+            .await
+            .unwrap();
+        jobs.pin_publication(&claim, &zm_key).await.unwrap();
+        jobs.prepare(&claim, &zm_key, None).await.unwrap();
+        publish_job_target(&platform, &claim, &zm_key)
+            .await
+            .unwrap();
+        jobs.record_page(&claim, &zm_key, &[], DiscoveryPage::default())
+            .await
+            .unwrap();
+        let stg = format!("{}.part", id());
+        jobs.pin_publication(&claim, &sibling_key).await.unwrap();
+        jobs.start_staging(&claim, &sibling_key, &stg)
+            .await
+            .unwrap();
+        jobs.progress(&claim, &sibling_key, &stg, sibling_file.size)
+            .await
+            .unwrap();
+        jobs.prepare(&claim, &sibling_key, Some(sibling_file.clone()))
+            .await
+            .unwrap();
+        jobs.sealed(&claim, &sibling_key, &sibling_file.hash, sibling_file.size)
+            .await
+            .unwrap();
+        publish_job_target(&platform, &claim, &sibling_key)
+            .await
+            .unwrap();
+        jobs.complete(&claim).await.unwrap();
+        store
+            .save_target_projection_body_state(&TargetProjectionBodyState {
+                version: 1,
+                workspace_id: workspace.into(),
+                command_id: batch_req.key.command_id.clone(),
+                target_key: zm_key.clone(),
+                baseline: zm_baseline,
+                conflicted: false,
+            })
+            .await
+            .unwrap();
+
+        // Drain retries the transient failure (without touching or overwriting `zm_key`),
+        // projects the healthy sibling, and durably marks `zm_key` conflicted!
+        let _ = Box::pin(
+            Publications::new(&store, &platform, None)
+                .drain_with_retry(&library, &jobs, &batch_req, &stop),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            jobs.target(&batch_req.key, &sibling_key)
+                .await
+                .unwrap()
+                .projected,
+            "unrelated healthy sibling must succeed even when earlier transient and body conflict occur"
+        );
+        assert!(
+            !jobs
+                .target(&batch_req.key, &zm_key)
+                .await
+                .unwrap()
+                .projected,
+            "conflicting zero-media target must stay unprojected"
+        );
+        assert!(
+            store
+                .target_projection_body_state(workspace, &batch_req.key.command_id, &zm_key)
+                .await
+                .unwrap()
+                .unwrap()
+                .conflicted,
+            "body conflict in same batch as earlier transient error must NOT be masked"
+        );
+        assert_eq!(
+            library
+                .catalog()
+                .read_work_body_text(&zm_work_id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(user_body.as_str())
+        );
+
+        // Close and reopen DB + ManagementStore -> zero-media user body STILL preserved!
+        drop((library, jobs, store));
+        files.close().await.unwrap();
+        owner.close().await.unwrap();
+        Arc::try_unwrap(platform)
+            .ok()
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+
+        let owner2 = Owner::open(&url).await.unwrap();
+        let platform2 = Arc::new(weft_storage::Store::open(&url).await.unwrap());
+        let mut store2 = crate::ManagementStore::open(&platform2).await.unwrap();
+        store2.attach_owner(&owner2);
+        let jobs2 = JobStore::new(&platform2);
+        let library2 = Library::local(owner2.clone(), workspace);
+        let _ = Box::pin(
+            Publications::new(&store2, &platform2, None)
+                .drain_with_retry(&library2, &jobs2, &batch_req, &stop),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            library2
+                .catalog()
+                .read_work_body_text(&zm_work_id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(user_body.as_str())
+        );
+
+        drop((library2, jobs2, store2));
+        owner2.close().await.unwrap();
+        Arc::try_unwrap(platform2)
+            .ok()
+            .unwrap()
+            .close()
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn p0_2_sibling_target_fence_offline_integrity_and_superseded_receipt_guards() {
+        use trove_core::library::catalog::projection::{WorkBodyPatch, WorkMetadataPatch};
+
+        let dir = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite:{}",
+            dir.path().join("fence-offline-superseded.db").display()
+        );
+        let owner = Owner::open(&url).await.unwrap();
+        let platform = Arc::new(weft_storage::Store::open(&url).await.unwrap());
+        let mut store = crate::ManagementStore::open(&platform).await.unwrap();
+        store.attach_owner(&owner);
+        let files = ManagedFiles::new(FileStore::open(dir.path().join("cas")).unwrap());
+        let jobs = JobStore::new(&platform);
+        let workspace = "fence-offline-ws";
+        let library = Library::local(owner.clone(), workspace);
+        let space = library.space();
+        library.catalog().initialize().await.unwrap();
+        let stop = CancellationToken::new();
+
+        let provider_body = format!(
+            "PROVIDER_BODY_START\n{}\nPROVIDER_BODY_END",
+            "Provider long body text that must NOT overwrite user edits. ".repeat(64)
+        );
+        let user_summary = "USER_FENCED_SUMMARY";
+        let user_body = format!(
+            "USER_FENCED_BODY_START\n{}\nUSER_FENCED_BODY_END",
+            "User edited unlocked body protected against sibling overwrite. ".repeat(64)
+        );
+
+        let p1_meta = serde_json::to_vec(&serde_json::json!({
+            "work": {
+                "external_id": { "namespace": "trove.alpha", "value": "post:shared-fenced" },
+                "title": "Shared Fenced Work",
+                "body": provider_body,
+                "body_format": "markdown"
+            },
+            "media": {
+                "external_id": { "namespace": "trove.alpha", "value": "media:shared-p1" },
+                "name": "p1.mp4",
+                "kind": "video",
+                "mime": "video/mp4"
+            }
+        }))
+        .unwrap();
+        let p2_meta = serde_json::to_vec(&serde_json::json!({
+            "work": {
+                "external_id": { "namespace": "trove.alpha", "value": "post:shared-fenced" },
+                "title": "Shared Fenced Work",
+                "body": provider_body,
+                "body_format": "markdown"
+            },
+            "media": {
+                "external_id": { "namespace": "trove.alpha", "value": "media:shared-p2" },
+                "name": "p2.mp4",
+                "kind": "video",
+                "mime": "video/mp4"
+            }
+        }))
+        .unwrap();
+        let unrelated_meta = serde_json::to_vec(&serde_json::json!({
+            "work": {
+                "external_id": { "namespace": "trove.alpha", "value": "post:other-healthy" },
+                "title": "Other Healthy Work",
+                "body": provider_body,
+                "body_format": "markdown"
+            },
+            "media": {
+                "external_id": { "namespace": "trove.alpha", "value": "media:other-1" },
+                "name": "other.mp4",
+                "kind": "video",
+                "mime": "video/mp4"
+            }
+        }))
+        .unwrap();
+
+        // Seed Work W initially, capture pre-edit baseline for p1, then apply user edit.
+        let seed_work_meta = serde_json::to_vec(&serde_json::json!({
+            "work": {
+                "external_id": { "namespace": "trove.alpha", "value": "post:shared-fenced" },
+                "title": "Shared Fenced Work",
+                "body": provider_body,
+                "body_format": "markdown"
+            }
+        }))
+        .unwrap();
+        let seed_parsed = PublicationMetadata::parse(&seed_work_meta).unwrap();
+        let p1_parsed = PublicationMetadata::parse(&p1_meta).unwrap();
+        let work_id = Box::pin(library.catalog().project_work_metadata(
+            "trove.alpha",
+            None,
+            None,
+            &seed_parsed,
+        ))
+        .await
+        .unwrap();
+        let baseline_p1 = store
+            .capture_target_body_baseline(&library, "trove.alpha", None, &p1_parsed, false)
+            .await
+            .unwrap();
+        library
+            .catalog()
+            .patch_work_metadata(
+                &work_id,
+                &WorkMetadataPatch {
+                    summary: Some(user_summary.into()),
+                    body: WorkBodyPatch::Set {
+                        text: user_body.clone(),
+                    },
+                    ..Default::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Build ONE command with 3 targets: p1 (shared W, conflicts), p2 (shared W, sibling),
+        // and unrelated (Work W2, must still succeed!).
+        let req = SubmitJob {
+            key: JobKey {
+                namespace: "trove".into(),
+                command_id: id(),
+            },
+            publication_scope: format!("fence-scope-{}", id()),
+            target_node: platform.identity().await.unwrap(),
+            plugin_id: "trove.alpha".into(),
+            artifact: "v1".into(),
+            space: space.clone(),
+            parent_item_id: None,
+            source: "root".into(),
+            incremental: None,
+            expected_root: None,
+            name: "fence-batch".into(),
+            max_file_bytes: 1024 * 1024,
+        };
+        jobs.submit(req.clone()).await.unwrap();
+        let claim = jobs
+            .claim(&req.key, &req.target_node, "w", 60_000)
+            .await
+            .unwrap();
+        let root = jobs
+            .record_root(
+                &claim,
+                SourceTarget {
+                    id: "root".into(),
+                    name: "fence-batch".into(),
+                    version: "v1".into(),
+                    size: None,
+                    directory: true,
+                    public_metadata: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        jobs.pin_publication(&claim, &root.key).await.unwrap();
+        jobs.prepare(&claim, &root.key, None).await.unwrap();
+        publish_job_target(&platform, &claim, &root.key)
+            .await
+            .unwrap();
+
+        let mut item_files = Vec::new();
+        for (name, bytes) in [
+            ("p1.mp4", b"fenced-p1".as_slice()),
+            ("p2.mp4", b"fenced-p2".as_slice()),
+            ("other.mp4", b"other-healthy".as_slice()),
+        ] {
+            let path = dir.path().join(name);
+            std::fs::write(&path, bytes).unwrap();
+            let man = files.import_file(&path).await.unwrap();
+            item_files.push(ItemFile {
+                hash: man.hash,
+                size: man.size,
+                media_type: "video/mp4".into(),
+            });
+        }
+        let page = jobs
+            .record_page(
+                &claim,
+                &root.key,
+                &[],
+                DiscoveryPage {
+                    targets: &[
+                        SourceTarget {
+                            id: "01-p1".into(),
+                            name: "p1.mp4".into(),
+                            version: "v1".into(),
+                            size: Some(item_files[0].size),
+                            directory: false,
+                            public_metadata: p1_meta,
+                        },
+                        SourceTarget {
+                            id: "02-p2".into(),
+                            name: "p2.mp4".into(),
+                            version: "v1".into(),
+                            size: Some(item_files[1].size),
+                            directory: false,
+                            public_metadata: p2_meta,
+                        },
+                        SourceTarget {
+                            id: "03-other".into(),
+                            name: "other.mp4".into(),
+                            version: "v1".into(),
+                            size: Some(item_files[2].size),
+                            directory: false,
+                            public_metadata: unrelated_meta,
+                        },
+                    ],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        let (k1, k2, k3) = (
+            page[0].key.clone(),
+            page[1].key.clone(),
+            page[2].key.clone(),
+        );
+        for (tkey, file) in [
+            (&k1, &item_files[0]),
+            (&k2, &item_files[1]),
+            (&k3, &item_files[2]),
+        ] {
+            let stg = format!("{}.part", id());
+            jobs.pin_publication(&claim, tkey).await.unwrap();
+            jobs.start_staging(&claim, tkey, &stg).await.unwrap();
+            jobs.progress(&claim, tkey, &stg, file.size).await.unwrap();
+            jobs.prepare(&claim, tkey, Some(file.clone()))
+                .await
+                .unwrap();
+            jobs.sealed(&claim, tkey, &file.hash, file.size)
+                .await
+                .unwrap();
+            publish_job_target(&platform, &claim, tkey).await.unwrap();
+        }
+        jobs.complete(&claim).await.unwrap();
+        // Pre-seed p1's pre-edit baseline (as captured before the concurrent user edit).
+        store
+            .save_target_projection_body_state(&TargetProjectionBodyState {
+                version: 1,
+                workspace_id: workspace.into(),
+                command_id: req.key.command_id.clone(),
+                target_key: k1.clone(),
+                baseline: baseline_p1,
+                conflicted: false,
+            })
+            .await
+            .unwrap();
+
+        let err = Box::pin(
+            Publications::new(&store, &platform, None)
+                .drain_with_retry(&library, &jobs, &req, &stop),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, ProjectionFailure::BodyConflict(_)));
+        // Sibling p2 MUST be fenced by p1's WorkBodyConflictFence; user's edit MUST remain intact!
+        assert!(!jobs.target(&req.key, &k1).await.unwrap().projected);
+        assert!(!jobs.target(&req.key, &k2).await.unwrap().projected);
+        assert!(
+            jobs.target(&req.key, &k3).await.unwrap().projected,
+            "unrelated Work W2 must still project while W is fenced"
+        );
+        assert_eq!(
+            library
+                .catalog()
+                .read_work_body_text(&work_id)
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(user_body.as_str())
+        );
+        assert_eq!(
+            library.get(work_id.clone()).await.unwrap().properties[SUMMARY_PROPERTY].as_str(),
+            Some(user_summary)
+        );
+
+        // Finding #6: offline integrity & recoverability checks MUST accept unresolved
+        // `TargetProjectionBodyState` and `WorkBodyConflictFence` rows!
+        crate::ManagementStore::check_offline(platform.connection())
+            .await
+            .expect("check_offline must validate body state & fence records");
+        crate::ManagementStore::check_recoverable(platform.connection())
+            .await
+            .expect("check_recoverable must validate body state & fence records");
+
+        // Finding #7: even if a later publication supersedes p1's receipt on the same scope,
+        // a fresh consumer MUST NOT acknowledge p1 as projected or wipe its conflict!
+        let p1_path2 = dir.path().join("p1-newer.mp4");
+        std::fs::write(&p1_path2, b"fenced-p1-newer").unwrap();
+        let p1_man2 = files.import_file(&p1_path2).await.unwrap();
+        let p1_file2 = ItemFile {
+            hash: p1_man2.hash,
+            size: p1_man2.size,
+            media_type: "video/mp4".into(),
+        };
+        let supersede_req = SubmitJob {
+            key: JobKey {
+                namespace: "trove".into(),
+                command_id: id(),
+            },
+            publication_scope: req.publication_scope.clone(),
+            target_node: req.target_node.clone(),
+            plugin_id: "trove.alpha".into(),
+            artifact: "v1".into(),
+            space: space.clone(),
+            parent_item_id: None,
+            source: "root".into(),
+            incremental: None,
+            expected_root: None,
+            name: "fence-batch".into(),
+            max_file_bytes: 1024 * 1024,
+        };
+        jobs.submit(supersede_req.clone()).await.unwrap();
+        let sup_claim = jobs
+            .claim(&supersede_req.key, &supersede_req.target_node, "w", 60_000)
+            .await
+            .unwrap();
+        let sup_root = jobs
+            .record_root(
+                &sup_claim,
+                SourceTarget {
+                    id: "root".into(),
+                    name: "fence-batch".into(),
+                    version: "v2".into(),
+                    size: None,
+                    directory: true,
+                    public_metadata: Vec::new(),
+                },
+            )
+            .await
+            .unwrap();
+        jobs.pin_publication(&sup_claim, &sup_root.key)
+            .await
+            .unwrap();
+        jobs.prepare(&sup_claim, &sup_root.key, None).await.unwrap();
+        publish_job_target(&platform, &sup_claim, &sup_root.key)
+            .await
+            .unwrap();
+        let sup_p1 = &jobs
+            .record_page(
+                &sup_claim,
+                &sup_root.key,
+                &[],
+                DiscoveryPage {
+                    targets: &[SourceTarget {
+                        id: "01-p1".into(),
+                        name: "p1.mp4".into(),
+                        version: "v2".into(),
+                        size: Some(p1_file2.size),
+                        directory: false,
+                        public_metadata: Vec::new(),
+                    }],
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap()[0];
+        let sup_stg = format!("{}.part", id());
+        jobs.pin_publication(&sup_claim, &sup_p1.key).await.unwrap();
+        jobs.start_staging(&sup_claim, &sup_p1.key, &sup_stg)
+            .await
+            .unwrap();
+        jobs.progress(&sup_claim, &sup_p1.key, &sup_stg, p1_file2.size)
+            .await
+            .unwrap();
+        jobs.prepare(&sup_claim, &sup_p1.key, Some(p1_file2.clone()))
+            .await
+            .unwrap();
+        jobs.sealed(&sup_claim, &sup_p1.key, &p1_file2.hash, p1_file2.size)
+            .await
+            .unwrap();
+        publish_job_target(&platform, &sup_claim, &sup_p1.key)
+            .await
+            .unwrap();
+        jobs.complete(&sup_claim).await.unwrap();
+
+        let sup_err = Box::pin(
+            Publications::new(&store, &platform, None)
+                .drain_with_retry(&library, &jobs, &req, &stop),
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(sup_err, ProjectionFailure::BodyConflict(_)));
+        assert!(
+            !jobs.target(&req.key, &k1).await.unwrap().projected,
+            "superseded receipt must NEVER acknowledge a durably conflicted target"
+        );
+        assert!(
+            store
+                .target_projection_body_state(workspace, &req.key.command_id, &k1)
+                .await
+                .unwrap()
+                .is_some_and(|s| s.conflicted),
+            "superseded receipt must NEVER clear durable body conflict state"
+        );
 
         drop((library, jobs, store));
         files.close().await.unwrap();

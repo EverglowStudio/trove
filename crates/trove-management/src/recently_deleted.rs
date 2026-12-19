@@ -70,6 +70,10 @@ impl TrashScope {
         &self.workspace
     }
 
+    pub(crate) fn workspace(&self) -> &str {
+        &self.workspace
+    }
+
     pub(crate) fn require(&self, workspace: &str) -> Result<()> {
         if self.workspace != workspace {
             return Err(Error::NotFound);

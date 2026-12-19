@@ -464,6 +464,8 @@ async fn native_bridge_publishes_multi_node_state_persists_separate_targets_and_
             can_cancel: true,
             can_pause: true,
             can_resume: false,
+            replaced_by_command_id: None,
+            replaces_command_id: None,
             local_date_type_path: None,
             updated_at_ms: wire::now().unwrap(),
             ..Default::default()
@@ -645,6 +647,8 @@ async fn native_bridge_publishes_multi_node_state_persists_separate_targets_and_
                                 error_code: None,
                                 can_retry: true,
                                 can_cancel: false,
+                                replaced_by_command_id: None,
+                                replaces_command_id: None,
                                 local_date_type_path: None,
                                 updated_at_ms: wire::now().unwrap(),
                                 ..Default::default()
@@ -870,6 +874,8 @@ async fn bridge_rejects_competing_controller_unknown_nodes_unverified_locate_and
                 error_code: None,
                 can_retry: false,
                 can_cancel: false,
+                replaced_by_command_id: None,
+                replaces_command_id: None,
                 local_date_type_path: Some(verified_file.to_string_lossy().into_owned()),
                 updated_at_ms: wire::now().unwrap(),
                 ..Default::default()
@@ -891,6 +897,8 @@ async fn bridge_rejects_competing_controller_unknown_nodes_unverified_locate_and
                 error_code: None,
                 can_retry: false,
                 can_cancel: false,
+                replaced_by_command_id: None,
+                replaces_command_id: None,
                 local_date_type_path: Some(unverified_file.to_string_lossy().into_owned()),
                 updated_at_ms: wire::now().unwrap(),
                 ..Default::default()

@@ -50,32 +50,29 @@ struct Input {
 }
 
 impl Management {
-    pub(super) async fn resolve_plugin_view(
+    /// Resolve the exact pinned `(plugin_id, artifact)`'s `ProviderViewSpec`.
+    /// Returns `Some(view)` only when the exact pinned artifact is registered
+    /// (or for `weft.local-import`, which explicitly has no provider view),
+    /// never falling back to a different `current` plugin version.
+    pub(super) async fn resolve_plugin_view_exact(
         &self,
         plugin_id: &str,
         artifact: &str,
-    ) -> Option<ProviderViewSpec> {
+    ) -> Option<Option<ProviderViewSpec>> {
+        if plugin_id == "weft.local-import" {
+            return Some(None);
+        }
         let plugins = self.plugins.lock().await;
         plugins
             .version(plugin_id, artifact)
-            .and_then(|registered| registered.metadata.view.clone())
+            .map(|registered| registered.metadata.view.clone())
     }
 
-    pub(super) async fn publication_consumer(&self, binding: &Binding) -> Publications {
-        let view = if binding.view_frozen || binding.view.is_some() {
-            binding.view.clone()
-        } else {
-            self.resolve_plugin_view(&binding.request.plugin_id, &binding.request.artifact)
-                .await
-        };
-        Publications::new(&self.store, &self.platform, view)
-            .with_projection_lock(self.projection_lock(&binding.request.space.workspace_id))
-    }
-
-    /// Strict consumer for offline/post-hoc projection repair: requires either
-    /// a frozen view on the binding, `weft.local-import`, or a live registered
-    /// plugin for `binding.request.plugin_id` so repair never silently applies
-    /// unverifiable fallback authorship/display-provider defaults.
+    /// Strict consumer for catalog projection and offline repair: requires either
+    /// a frozen view on the binding (including an explicitly frozen `None`),
+    /// `weft.local-import`, or the EXACT pinned `(plugin_id, artifact)` still
+    /// registered. Never falls back to a newer `current` plugin version whose
+    /// source provider or default author role could differ.
     pub(super) async fn publication_consumer_checked(
         &self,
         binding: &Binding,
@@ -89,7 +86,6 @@ impl Management {
             let plugins = self.plugins.lock().await;
             let registered = plugins
                 .version(&binding.request.plugin_id, &binding.request.artifact)
-                .or_else(|| plugins.current.get(&binding.request.plugin_id))
                 .ok_or(Error::NotFound)?;
             registered.metadata.view.clone()
         };
@@ -198,6 +194,9 @@ impl Management {
         let terminal_receipt = previous.as_ref().is_some_and(|(job, _)| {
             matches!(job.state(), JobState::Completed | JobState::Cancelled)
         });
+        if !terminal_receipt && binding.replaced_by_command_id.is_some() {
+            return Err(Error::Conflict);
+        }
         let published = processor.is_some() && terminal_receipt;
         // Only a new explicit Run may recover a previously cancelled Original.
         // Counts admit proof verification; they never stand in for that proof.
@@ -217,7 +216,34 @@ impl Management {
             self.ensure_binding_generation(&binding).await?;
         }
         let publications = if binding.request.incremental.is_none() && self.store.has_catalog() {
-            Some(self.publication_consumer(&binding).await)
+            if terminal_receipt {
+                let has_pending = !self
+                    .ingest
+                    .jobs()
+                    .pending_projections(&binding.request.key, "", 1)
+                    .await?
+                    .is_empty();
+                if has_pending {
+                    match self.publication_consumer_checked(&binding).await {
+                        Ok(publications) => Some(publications),
+                        Err(Error::NotFound) => {
+                            let _ = self
+                                .store
+                                .set_job_diagnostic(
+                                    &binding.request.key.command_id,
+                                    Some("projection_view_unverified"),
+                                )
+                                .await;
+                            return Err(Error::NotFound);
+                        }
+                        Err(error) => return Err(error),
+                    }
+                } else {
+                    None
+                }
+            } else {
+                Some(self.publication_consumer_checked(&binding).await?)
+            }
         } else {
             None
         };
@@ -264,18 +290,21 @@ impl Management {
         } else {
             None
         };
-        let frozen_view =
-            if explicit_start && !binding.view_frozen && binding.request.incremental.is_none() {
-                Some(
-                    self.resolve_plugin_view(&binding.request.plugin_id, &binding.request.artifact)
-                        .await,
-                )
-            } else {
-                None
-            };
+        let frozen_view = if !binding.view_frozen && binding.request.incremental.is_none() {
+            self.resolve_plugin_view_exact(&binding.request.plugin_id, &binding.request.artifact)
+                .await
+        } else {
+            None
+        };
         let is_replay_retry = captured.as_ref().is_some_and(|c| c.replay_retry);
         let repair_queue = self.projection_repair_queue.clone();
         let repair_wake = self.projection_repair_wake.clone();
+        #[cfg(test)]
+        let before_remember_hook = self
+            .start_before_remember_hook
+            .lock()
+            .expect("start_before_remember_hook")
+            .clone();
         // Perform disk I/O outside the admission lock. An existing execution or
         // terminal receipt takes precedence over a new transfer reservation.
         let download = if terminal_receipt {
@@ -379,6 +408,10 @@ impl Management {
                                     None => (None, None),
                                 };
                                 if explicit_start {
+                                    #[cfg(test)]
+                                    if let Some(hook) = before_remember_hook {
+                                        hook().await;
+                                    }
                                     let result = store
                                         .remember_start(
                                             &request,
@@ -390,6 +423,10 @@ impl Management {
                                         .await;
                                     let _ = saved.send(result.clone());
                                     result?;
+                                } else if let Some(view) = frozen_view {
+                                    store
+                                        .freeze_binding_view(&binding.request.key.command_id, view)
+                                        .await?;
                                 }
                                 let placement = binding.placement.clone();
                                 let processing_cancel = control.cancel.clone();
@@ -442,6 +479,19 @@ impl Management {
                                     if matches!(&result, Ok(LocalRunOutcome::HandedOff)) {
                                         result?
                                     } else {
+                                        if let Err(ref err) = result
+                                            && !err.is_fenced()
+                                            && let Some(original_id) =
+                                                binding.replaces_command_id.as_deref()
+                                        {
+                                            compensate_pre_claim_replacement(
+                                                &processing_store,
+                                                &ingestion,
+                                                original_id,
+                                                &binding,
+                                            )
+                                            .await;
+                                        }
                                         if submission.incremental.is_none()
                                             && !matches!(&result, Err(error) if error.is_fenced())
                                         {
@@ -477,6 +527,19 @@ impl Management {
                                     }
                                 } else {
                                     let result = running.await;
+                                    if let Err(ref err) = result
+                                        && !err.is_fenced()
+                                        && let Some(original_id) =
+                                            binding.replaces_command_id.as_deref()
+                                    {
+                                        compensate_pre_claim_replacement(
+                                            &processing_store,
+                                            &ingestion,
+                                            original_id,
+                                            &binding,
+                                        )
+                                        .await;
+                                    }
                                     if !matches!(&result, Ok(LocalRunOutcome::HandedOff))
                                         && !matches!(&result, Err(error) if error.is_fenced())
                                         && submission.incremental.is_none()
@@ -1188,6 +1251,39 @@ pub(super) async fn pause_receipt(
 }
 pub(super) async fn withdraw(ingest: &IngestRuntime, binding: &Binding) -> Result<JobRecord> {
     Ok(ingest.cancel_and_wait(&binding.request.key).await?)
+}
+
+/// Withdraw a still-unstarted (`Pending, attempt == 0`) replacement job to
+/// confirmed `Cancelled(attempt == 0)` and atomically unlink BOTH directions
+/// of the replacement relation. Fails closed if withdrawal or status query fails.
+pub(super) async fn compensate_pre_claim_replacement(
+    store: &ManagementStore,
+    ingest: &IngestRuntime,
+    original_command_id: &str,
+    replacement: &Binding,
+) {
+    let still_unstarted = matches!(
+        ingest.jobs().query(&replacement.request.key).await,
+        Ok(JobRecord::Full(snapshot))
+            if snapshot.state == JobState::Pending && snapshot.attempt == 0
+    );
+    if !still_unstarted {
+        return;
+    }
+    let Ok(record) = withdraw(ingest, replacement).await else {
+        return;
+    };
+    let confirmed_cancelled_unstarted = matches!(
+        record,
+        JobRecord::Full(ref snapshot)
+            if snapshot.state == JobState::Cancelled && snapshot.attempt == 0
+    );
+    if !confirmed_cancelled_unstarted {
+        return;
+    }
+    let _ = store
+        .clear_replacement_if_unstarted(original_command_id, &replacement.request.key.command_id)
+        .await;
 }
 pub(super) async fn normalize(
     ingest: &IngestRuntime,
