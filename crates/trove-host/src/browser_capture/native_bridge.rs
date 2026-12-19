@@ -691,6 +691,21 @@ impl BridgeRuntime {
                 node_id,
                 command_id,
             } => Box::pin(self.get_job(&node_id, &command_id)).await,
+            BridgeAction::LoadJobTargets {
+                node_id,
+                command_id,
+                cursor,
+                limit,
+            } => {
+                Box::pin(self.load_job_targets(
+                    &request.request_id,
+                    &node_id,
+                    &command_id,
+                    cursor.as_deref(),
+                    limit,
+                ))
+                .await
+            }
             BridgeAction::SubmitCapture {
                 command_ids,
                 target_node_id,

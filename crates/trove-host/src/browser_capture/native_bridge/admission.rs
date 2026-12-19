@@ -292,12 +292,6 @@ impl BridgeRuntime {
         };
         cmd.start_ms = Some(elapsed(timer));
         let execution = started?;
-        let target_node_id = match target {
-            ExternalTarget::Local => self.local_node_id.as_str(),
-            ExternalTarget::Remote(remote) => remote.node_id.as_str(),
-        };
-        self.observations
-            .mark_capture_command(target_node_id, &cmd.command_id);
         cmd.admission = CaptureAdmission::Admitted;
         Ok(execution)
     }

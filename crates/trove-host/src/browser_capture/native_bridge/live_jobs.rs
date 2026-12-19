@@ -74,8 +74,6 @@ where
 #[derive(Default)]
 struct JobObservationsState {
     statuses: HashMap<(String, String), BridgeJobStatus>,
-    capture_commands: HashSet<(String, String)>,
-    capture_sources: HashMap<(String, String), bool>,
 }
 
 #[derive(Default)]
@@ -112,41 +110,6 @@ impl JobObservations {
         state.statuses.insert(key, current.clone());
         current
     }
-
-    pub(super) fn mark_capture_command(&self, node: &str, command_id: &str) {
-        let mut state = self.0.lock().expect("bridge job observations");
-        if state.capture_commands.len() >= native::MAX_BRIDGE_JOBS * 8 {
-            state.capture_commands.clear();
-        }
-        state
-            .capture_commands
-            .insert((node.to_owned(), command_id.to_owned()));
-    }
-
-    pub(super) fn is_capture_command(&self, node: &str, command_id: &str) -> bool {
-        let state = self.0.lock().expect("bridge job observations");
-        state
-            .capture_commands
-            .contains(&(node.to_owned(), command_id.to_owned()))
-    }
-
-    fn cached_capture_source(&self, node: &str, source_id: &str) -> Option<bool> {
-        let state = self.0.lock().expect("bridge job observations");
-        state
-            .capture_sources
-            .get(&(node.to_owned(), source_id.to_owned()))
-            .copied()
-    }
-
-    fn cache_capture_source(&self, node: &str, source_id: &str, is_capture: bool) {
-        let mut state = self.0.lock().expect("bridge job observations");
-        if state.capture_sources.len() >= native::MAX_BRIDGE_JOBS * 8 {
-            state.capture_sources.clear();
-        }
-        state
-            .capture_sources
-            .insert((node.to_owned(), source_id.to_owned()), is_capture);
-    }
 }
 
 pub(super) struct ProjectedJobEntry {
@@ -167,17 +130,7 @@ impl ProjectedJobEntry {
         let mut status = self.status.clone();
         status.targets.truncate(keep);
         status.has_more_targets = true;
-        status.next_target_cursor = self
-            .durable_cursors
-            .get(keep)
-            .cloned()
-            .flatten()
-            .or_else(|| {
-                status
-                    .targets
-                    .last()
-                    .and_then(|t| sanitize_text(&t.target_key, 512))
-            });
+        status.next_target_cursor = self.durable_cursors.get(keep).cloned().flatten();
         status
     }
 }
@@ -335,52 +288,6 @@ impl BridgeRuntime {
         fit_single_job_to_budget(entry, native::MAX_CONTROL_BYTES.saturating_sub(1024))
     }
 
-    async fn is_browser_capture_job(&self, node: &str, job: &Job) -> bool {
-        if job.provider_id == "trove.browser" {
-            return true;
-        }
-        if self.observations.is_capture_command(node, &job.command_id) {
-            return true;
-        }
-        if !matches!(job.state.as_str(), "pending" | "running" | "paused")
-            || job.source_id.is_empty()
-        {
-            return false;
-        }
-        if let Some(cached) = self.observations.cached_capture_source(node, &job.source_id) {
-            return cached;
-        }
-        let key = api::Key {
-            kind: "source".into(),
-            id: job.source_id.clone(),
-            ..Default::default()
-        };
-        let record = if node == self.local_node_id {
-            let Some(_) = self.local_workspace_id() else {
-                return false;
-            };
-            self.management.store.get(key).await.ok()
-        } else if let Some(remote) = self.remotes.iter().find(|r| r.node_id == node) {
-            let Some(_) = Self::remote_workspace_id(remote) else {
-                return false;
-            };
-            tokio::time::timeout(Duration::from_millis(800), remote.rpc.get(key))
-                .await
-                .ok()
-                .and_then(|res| res.ok())
-                .map(|res| res.into_owned())
-        } else {
-            None
-        };
-        let Some(record::Value::Source(source)) = record.and_then(|rec| rec.value) else {
-            return false;
-        };
-        let is_capture = source.label == "Browser capture";
-        self.observations
-            .cache_capture_source(node, &job.source_id, is_capture);
-        is_capture
-    }
-
     async fn observe_job_entry(
         &self,
         node: &str,
@@ -461,10 +368,8 @@ impl BridgeRuntime {
             .ok()
             .flatten()
         };
-        let capture_fut = self.is_browser_capture_job(node, job);
-        let (progress, targets, is_capture) = tokio::join!(progress_fut, targets_fut, capture_fut);
-        let mut entry =
-            project_job_entry(node, job, progress.as_ref(), targets.as_ref(), is_capture);
+        let (progress, targets) = tokio::join!(progress_fut, targets_fut);
+        let mut entry = project_job_entry(node, job, progress.as_ref(), targets.as_ref());
         entry.status = self
             .observations
             .observe(entry.status, unix_ms().unwrap_or(0));
@@ -570,6 +475,206 @@ impl BridgeRuntime {
             }
             _ => BridgeResult::Error {
                 code: BridgeErrorCode::NotFound,
+                block_reason: None,
+            },
+        }
+    }
+
+    pub(super) async fn load_job_targets(
+        &self,
+        request_id: &str,
+        node: &str,
+        command_id: &str,
+        cursor: Option<&str>,
+        limit: Option<u32>,
+    ) -> BridgeResult {
+        if let Some(c) = cursor
+            && native::validate_target_key(c).is_err()
+        {
+            return BridgeResult::Error {
+                code: BridgeErrorCode::InvalidRequest,
+                block_reason: None,
+            };
+        }
+        let page_limit = match limit {
+            None => native::DEFAULT_BRIDGE_JOB_TARGETS_LIMIT,
+            Some(n) if (1..=MAX_BRIDGE_JOB_TARGETS as u32).contains(&n) => n,
+            Some(_) => {
+                return BridgeResult::Error {
+                    code: BridgeErrorCode::InvalidRequest,
+                    block_reason: None,
+                };
+            }
+        };
+        let after_target_key = cursor.unwrap_or_default().to_owned();
+
+        let (targets_resp, job_opt, progress_opt) = if node == self.local_node_id {
+            let Some(workspace) = self.local_workspace_id() else {
+                return BridgeResult::Error {
+                    code: BridgeErrorCode::InvalidRequest,
+                    block_reason: None,
+                };
+            };
+            let targets_req = ListJobTargetsRequest {
+                command_id: command_id.to_owned(),
+                after_target_key,
+                limit: page_limit,
+                filter: JobTargetFilter::All.into(),
+                workspace_id: Some(workspace.to_owned()),
+                ..Default::default()
+            };
+            let (targets_res, job_res, progress_res) = tokio::join!(
+                self.management.job_targets(targets_req),
+                self.management
+                    .job_in_workspace(command_id, Some(workspace)),
+                self.management
+                    .progress_in_workspace(command_id, Some(workspace)),
+            );
+            let targets = match targets_res {
+                Ok(resp) => resp,
+                Err(error) => {
+                    return BridgeResult::Error {
+                        code: map_management_error(error),
+                        block_reason: None,
+                    };
+                }
+            };
+            (targets, job_res.ok(), progress_res.ok())
+        } else if let Some(remote) = self.remotes.iter().find(|r| r.node_id == node) {
+            let Some(workspace) = Self::remote_workspace_id(remote) else {
+                return BridgeResult::Error {
+                    code: BridgeErrorCode::InvalidRequest,
+                    block_reason: None,
+                };
+            };
+            let targets_req = ListJobTargetsRequest {
+                command_id: command_id.to_owned(),
+                after_target_key,
+                limit: page_limit,
+                filter: JobTargetFilter::All.into(),
+                workspace_id: Some(workspace.to_owned()),
+                ..Default::default()
+            };
+            let job_key = JobKey {
+                command_id: command_id.to_owned(),
+                workspace_id: Some(workspace.to_owned()),
+                ..Default::default()
+            };
+            let (targets_res, job_res, progress_res) = tokio::join!(
+                tokio::time::timeout(RPC_TIMEOUT, remote.rpc.list_job_targets(targets_req)),
+                tokio::time::timeout(
+                    Duration::from_millis(1200),
+                    remote.rpc.get_job(job_key.clone()),
+                ),
+                tokio::time::timeout(
+                    Duration::from_millis(1200),
+                    remote.rpc.get_job_progress(job_key),
+                ),
+            );
+            let targets = match targets_res {
+                Ok(Ok(resp)) => resp.into_owned(),
+                Ok(Err(error)) => {
+                    return BridgeResult::Error {
+                        code: map_connect_error(error),
+                        block_reason: None,
+                    };
+                }
+                Err(_) => {
+                    return BridgeResult::Error {
+                        code: BridgeErrorCode::NodeOffline,
+                        block_reason: None,
+                    };
+                }
+            };
+            let job_opt = job_res
+                .ok()
+                .and_then(std::result::Result::ok)
+                .map(|r| r.into_owned());
+            let progress_opt = progress_res
+                .ok()
+                .and_then(std::result::Result::ok)
+                .map(|r| r.into_owned());
+            (targets, job_opt, progress_opt)
+        } else {
+            return BridgeResult::Error {
+                code: BridgeErrorCode::NotFound,
+                block_reason: None,
+            };
+        };
+
+        let job_state = job_opt
+            .as_ref()
+            .map(|job| match job.state.as_str() {
+                "pending" => BridgeJobState::Pending,
+                "running" => BridgeJobState::Running,
+                "completed" => BridgeJobState::Completed,
+                "cancelled" => BridgeJobState::Cancelled,
+                "paused" => BridgeJobState::Paused,
+                "failed" => BridgeJobState::Failed,
+                _ => BridgeJobState::Unknown,
+            })
+            .unwrap_or(BridgeJobState::Unknown);
+        let active_job = matches!(job_state, BridgeJobState::Pending | BridgeJobState::Running);
+        let live = progress_opt.as_ref().filter(|p| {
+            active_job
+                && p.command_id == command_id
+                && p.execution_node_id == node
+                && !p.restored
+                && p.state != api::TaskState::Unobserved
+                && !matches!(
+                    (p.attempt, job_opt.as_ref().and_then(|j| j.attempt)),
+                    (Some(a), Some(b)) if a != b
+                )
+        });
+        let observation_id = live
+            .and_then(|p| p.observation_id.as_deref())
+            .and_then(|s| sanitize_text(s, 128));
+        let active_by_key: HashMap<&str, &ActiveTargetProgress> = live
+            .map(|p| {
+                p.active_targets
+                    .iter()
+                    .map(|slot| (slot.target_key.as_str(), slot))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        let mut projected = Vec::with_capacity(targets_resp.targets.len());
+        for target in &targets_resp.targets {
+            let active_slot = active_by_key.get(target.target_key.as_str()).copied();
+            let Some(item) = project_target_from_durable(
+                target,
+                active_slot,
+                job_state,
+                observation_id.as_deref(),
+            ) else {
+                return BridgeResult::Error {
+                    code: BridgeErrorCode::Failed,
+                    block_reason: None,
+                };
+            };
+            projected.push(item);
+        }
+
+        let original_has_more = !targets_resp.next_target_key.is_empty();
+        let original_next_cursor = original_has_more.then(|| targets_resp.next_target_key.clone());
+
+        match native::fit_job_targets_page_to_budget(
+            request_id,
+            node.to_owned(),
+            command_id.to_owned(),
+            cursor,
+            projected,
+            original_has_more,
+            original_next_cursor,
+            native::MAX_JOB_TARGETS_PAGE_BYTES,
+        ) {
+            Ok(frame) => frame.result,
+            Err(native::Error::InvalidRequest) => BridgeResult::Error {
+                code: BridgeErrorCode::InvalidRequest,
+                block_reason: None,
+            },
+            Err(_) => BridgeResult::Error {
+                code: BridgeErrorCode::Failed,
                 block_reason: None,
             },
         }
@@ -1040,29 +1145,7 @@ pub(super) fn project_job_with_targets(
     progress: Option<&JobProgress>,
     targets_response: Option<&ListJobTargetsResponse>,
 ) -> BridgeJobStatus {
-    project_job_entry(
-        node_id,
-        job,
-        progress,
-        targets_response,
-        job.provider_id == "trove.browser",
-    )
-    .status
-}
-
-#[cfg(test)]
-pub(super) fn project_job_with_capture_flag(
-    node_id: &str,
-    job: &Job,
-    progress: Option<&JobProgress>,
-    targets_response: Option<&ListJobTargetsResponse>,
-    is_browser_capture: bool,
-) -> BridgeJobStatus {
-    project_job_entry(node_id, job, progress, targets_response, is_browser_capture).status
-}
-
-fn job_supports_pause_resume(job: &Job, is_browser_capture: bool) -> bool {
-    !is_browser_capture && job.provider_id != "trove.browser"
+    project_job_entry(node_id, job, progress, targets_response).status
 }
 
 pub(super) fn project_job_entry(
@@ -1070,7 +1153,6 @@ pub(super) fn project_job_entry(
     job: &Job,
     progress: Option<&JobProgress>,
     targets_response: Option<&ListJobTargetsResponse>,
-    is_browser_capture: bool,
 ) -> ProjectedJobEntry {
     let state = match job.state.as_str() {
         "pending" => BridgeJobState::Pending,
@@ -1253,23 +1335,13 @@ pub(super) fn project_job_entry(
     }
 
     let next_target_cursor = if durable_truncated {
-        last_durable_cursor.clone().or_else(|| {
-            targets
-                .last()
-                .and_then(|t| sanitize_text(&t.target_key, 512))
-        })
-    } else {
+        last_durable_cursor.clone()
+    } else if has_more_targets {
         targets_response
             .and_then(|resp| sanitize_text(&resp.next_target_key, 512))
-            .or_else(|| {
-                has_more_targets
-                    .then(|| {
-                        targets
-                            .last()
-                            .and_then(|t| sanitize_text(&t.target_key, 512))
-                    })
-                    .flatten()
-            })
+            .or_else(|| last_durable_cursor.clone())
+    } else {
+        None
     };
 
     let targets_known = live.map(|p| p.targets_known).or_else(|| {
@@ -1279,7 +1351,6 @@ pub(super) fn project_job_entry(
     let targets_done = live
         .map(|p| p.targets_done)
         .or_else(|| (job.published_files > 0 || done).then_some(job.published_files));
-    let resumable = job_supports_pause_resume(job, is_browser_capture);
 
     let status = BridgeJobStatus {
         command_id: job.command_id.clone(),
@@ -1314,8 +1385,8 @@ pub(super) fn project_job_entry(
             state,
             BridgeJobState::Pending | BridgeJobState::Running | BridgeJobState::Paused
         ),
-        can_pause: resumable && active,
-        can_resume: resumable && state == BridgeJobState::Paused,
+        can_pause: active && job.can_pause,
+        can_resume: state == BridgeJobState::Paused && job.can_resume,
         local_date_type_path: None,
         updated_at_ms: 0,
         progress: BridgeProgress {
@@ -1691,6 +1762,8 @@ mod tests {
             bytes_done_total: 100 * MIB,
             bytes_retried: 4 * MIB,
             workspace_id: "ws-d01".into(),
+            can_pause: true,
+            can_resume: false,
             ..Default::default()
         };
         let progress = JobProgress {
@@ -1968,6 +2041,8 @@ mod tests {
         let paused_job = Job {
             state: "paused".into(),
             paused_by_user: true,
+            can_pause: false,
+            can_resume: true,
             ..job
         };
         let paused = project_job("nas-remote-1", &paused_job, None);
@@ -2031,14 +2106,14 @@ mod tests {
             ..Default::default()
         };
 
-        let entry1 = project_job_entry("node-a", &job1, None, Some(&big_targets), false);
+        let entry1 = project_job_entry("node-a", &job1, None, Some(&big_targets));
         // Confirm the untrimmed 64-target job genuinely exceeds MAX_CONTROL_BYTES on its own.
         assert!(
             serialized_len(&entry1.status) > native::MAX_CONTROL_BYTES,
             "test fixture must exceed 32 KiB untrimmed (got {} bytes)",
             serialized_len(&entry1.status)
         );
-        let entry2 = project_job_entry("node-a", &job2, None, None, false);
+        let entry2 = project_job_entry("node-a", &job2, None, None);
 
         let frame_limit = native::MAX_CONTROL_BYTES.saturating_sub(1024);
         let base_snapshot = BridgeStateSnapshot {
@@ -2094,58 +2169,45 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn browser_capture_jobs_never_advertise_pause_or_resume_while_resumable_jobs_do() {
-        // 1. Pure projection: `trove.browser` jobs in Running, Pending, Paused NEVER advertise pause/resume.
-        for state in ["pending", "running", "paused"] {
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn authoritative_can_pause_and_can_resume_contrasts_uuid_capture_and_subscription_jobs() {
+        // 1. Pure projection strictly consumes server-authoritative `Job.can_pause` and
+        //    `Job.can_resume` regardless of provider_id or source_id naming.
+        for (state, server_pause, server_resume, expect_pause, expect_resume) in [
+            ("pending", false, false, false, false),
+            ("running", false, false, false, false),
+            ("running", true, false, true, false),
+            ("paused", false, true, false, true),
+            ("paused", false, false, false, false),
+            ("completed", true, true, false, false),
+            ("failed", true, true, false, false),
+            ("cancelled", true, true, false, false),
+        ] {
             let job = Job {
                 command_id: uuid::Uuid::now_v7().to_string(),
-                source_id: "src-browser".into(),
-                provider_id: "trove.browser".into(),
-                workspace_id: "ws-local".into(),
-                state: state.into(),
-                paused_by_user: state == "paused",
-                ..Default::default()
-            };
-            let projected = project_job("node-local", &job, None);
-            assert!(
-                !projected.can_pause && !projected.can_resume,
-                "trove.browser job in state `{state}` must not advertise pause/resume"
-            );
-            assert!(projected.can_cancel);
-        }
-
-        // 2. Pure projection: site-provider browser capture job (`is_browser_capture = true`) NEVER advertises pause/resume.
-        for state in ["pending", "running", "paused"] {
-            let job = Job {
-                command_id: uuid::Uuid::now_v7().to_string(),
-                source_id: "src-site-capture".into(),
+                source_id: uuid::Uuid::now_v7().to_string(),
                 provider_id: "trove.site-alpha".into(),
                 workspace_id: "ws-local".into(),
                 state: state.into(),
                 paused_by_user: state == "paused",
+                can_pause: server_pause,
+                can_resume: server_resume,
                 ..Default::default()
             };
-            let capture_projected =
-                project_job_with_capture_flag("node-local", &job, None, None, true);
-            assert!(
-                !capture_projected.can_pause && !capture_projected.can_resume,
-                "site browser-capture job in state `{state}` must not advertise pause/resume"
-            );
-
-            // While a resumable subscription/file job with the SAME provider DOES advertise accurately!
-            let resumable_projected =
-                project_job_with_capture_flag("node-local", &job, None, None, false);
+            let projected = project_job("node-local", &job, None);
             assert_eq!(
-                resumable_projected.can_pause,
-                matches!(state, "pending" | "running")
+                projected.can_pause, expect_pause,
+                "state={state} server_pause={server_pause}"
             );
-            assert_eq!(resumable_projected.can_resume, state == "paused");
+            assert_eq!(
+                projected.can_resume, expect_resume,
+                "state={state} server_resume={server_resume}"
+            );
         }
 
-        // 3. End-to-end via `BridgeRuntime::observe_job_bounded` against a real `TroveHost`:
-        //    a site-provider job backed by a `"Browser capture"` source suppresses pause/resume,
-        //    while a normal subscription/file source advertises pause/resume accurately.
+        // 2. End-to-end via real `TroveHost` + `BridgeRuntime`:
+        //    - UUID-source one-shot browser capture job -> can_pause = false, can_resume = false
+        //    - Restartable subscription job -> can_pause = true (active), then can_resume = true (paused)
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let host = TroveHost::initialize(crate::Config {
             files: weft_file_host::Config {
@@ -2162,6 +2224,14 @@ mod tests {
         })
         .await
         .unwrap();
+        host.management()
+            .enable_route(api::RouteEnable {
+                node_id: "direct".into(),
+                enabled: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap();
         let node_id = host.files().owner().identity().to_owned();
         let runtime = BridgeRuntime {
             observations: Default::default(),
@@ -2180,77 +2250,852 @@ mod tests {
             remotes: Vec::new(),
         };
 
+        // 2a. UUID-source one-shot browser capture (no recovery start, arbitrary non-browser provider).
         let capture_source = runtime
-            .ensure_local_source("trove.site-alpha", "media:capture-1", "captured")
+            .ensure_local_source("trove.site-alpha", "media:capture-uuid-1", "captured")
             .await
             .unwrap();
-        let resumable_source_id = uuid::Uuid::now_v7().to_string();
+        assert!(
+            uuid::Uuid::parse_str(&capture_source.id).is_ok(),
+            "one-shot capture source ID must be a UUID"
+        );
+        let capture_cmd = uuid::Uuid::now_v7().to_string();
         host.management()
-            .store
-            .mutate(Mutation {
-                command_id: uuid::Uuid::now_v7().to_string(),
-                record: Some(Record {
-                    value: Some(record::Value::Source(Box::new(Source {
-                        id: resumable_source_id.clone(),
-                        workspace_id: "ws-local".into(),
-                        provider: "trove.site-alpha".into(),
-                        remote_id: "creator:42".into(),
-                        label: "Subscription".into(),
-                        entry_name: "creator-42".into(),
-                        enabled: true,
-                        execution_node_id: node_id.clone(),
-                        ..Default::default()
-                    }))),
-                    ..Default::default()
-                })
-                .into(),
+            .submit(Submit {
+                command_id: capture_cmd.clone(),
+                source_id: capture_source.id.clone(),
+                artifact: "v1".into(),
+                max_file_bytes: 1024 * 1024,
+                start: Some(false),
                 ..Default::default()
             })
             .await
             .unwrap();
 
-        let capture_job = Job {
-            command_id: uuid::Uuid::now_v7().to_string(),
-            source_id: capture_source.id,
-            provider_id: "trove.site-alpha".into(),
-            workspace_id: "ws-local".into(),
-            state: "running".into(),
-            ..Default::default()
-        };
-        let capture_status = runtime.observe_job_bounded(&node_id, &capture_job, false).await;
-        assert!(!capture_status.can_pause);
-        assert!(!capture_status.can_resume);
+        // 2b. Register a minimal in-process plugin for `"trove.site-alpha"` so the real
+        //     scheduler admits a genuine restartable subscription job.
+        let sub_plugin_stop = CancellationToken::new();
+        let sub_sock = dir.path().join("sub-plugin.sock");
+        let sub_listener = tokio::net::UnixListener::bind(&sub_sock).unwrap();
+        struct SubFixturePlugin;
+        impl weft_plugin_sdk::Plugin for SubFixturePlugin {
+            fn manifest(&self) -> weft_plugin_sdk::Manifest {
+                weft_plugin_sdk::Manifest {
+                    plugin_id: "trove.site-alpha".into(),
+                    artifact: "v1".into(),
+                    protocol_version: weft_plugin_sdk::PROTOCOL_VERSION,
+                    capabilities: vec!["discover".into(), "read".into()],
+                    ..Default::default()
+                }
+            }
+            async fn discover_stream(
+                &self,
+                call: weft_plugin_sdk::Call,
+                req: weft_plugin_sdk::DiscoverRequest,
+            ) -> std::result::Result<weft_plugin_sdk::DiscoveryStream, weft_core::ConnectError>
+            {
+                let frame = weft_plugin_sdk::DiscoveryFrame {
+                    invocation: Some(call.invocation).into(),
+                    sequence: 1,
+                    r#final: true,
+                    entry: Some(weft_plugin_sdk::Target {
+                        id: req.target,
+                        display_name: "sub-item.bin".into(),
+                        version: "v1".into(),
+                        directory: false,
+                        size: Some(4),
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                };
+                Ok(Box::pin(futures::stream::iter([Ok(frame)])))
+            }
+            async fn read(
+                &self,
+                call: weft_plugin_sdk::Call,
+                _req: weft_plugin_sdk::ReadRequest,
+            ) -> std::result::Result<weft_plugin_sdk::PluginStream, weft_core::ConnectError>
+            {
+                let frame = weft_plugin_sdk::ReadFrame {
+                    invocation: Some(call.invocation).into(),
+                    sequence: 1,
+                    offset: 0,
+                    data: b"test".to_vec(),
+                    complete: true,
+                    ..Default::default()
+                };
+                Ok(Box::pin(futures::stream::iter([Ok(frame)])))
+            }
+        }
+        let sub_server = weft_plugin_sdk::Server::new(SubFixturePlugin).unwrap();
+        let sub_plugin_task =
+            tokio::spawn(sub_server.serve(sub_listener, sub_plugin_stop.clone()));
+        host.management()
+            .register(
+                weft_plugin_host::Registration {
+                    plugin_id: "trove.site-alpha".into(),
+                    artifact: "v1".into(),
+                    endpoint: weft_plugin_host::Endpoint::DevelopmentSocket(sub_sock),
+                    startup_timeout: Duration::from_secs(5),
+                    shutdown_timeout: Duration::from_secs(2),
+                },
+                None,
+            )
+            .await
+            .unwrap();
 
-        let sub_running = Job {
-            command_id: uuid::Uuid::now_v7().to_string(),
-            source_id: resumable_source_id.clone(),
-            provider_id: "trove.site-alpha".into(),
-            workspace_id: "ws-local".into(),
-            state: "running".into(),
-            ..Default::default()
+        let lib = trove_core::library::Library::local(host.files().owner(), "ws-local");
+        lib.catalog().initialize().await.unwrap();
+        let draft = trove_core::library::catalog::SubscriptionDraft {
+            kind: trove_core::library::catalog::SubscriptionKind::PublicIdentity,
+            title: "Restartable Creator".into(),
+            source_provider: "trove.site-alpha".into(),
+            external_id: trove_core::library::catalog::ExternalId {
+                namespace: "site-alpha".into(),
+                value: format!("creator-{}", uuid::Uuid::now_v7()),
+            },
+            config: trove_core::library::catalog::SubscriptionConfig {
+                enabled: true,
+                interval_secs: 3600,
+                execution_node_id: "delegated-worker-node".into(),
+                parent_item_id: None,
+                account_ref: None,
+                route_policy: trove_core::library::catalog::SubscriptionRoute::Direct,
+                filters: Default::default(),
+                initial_window: None,
+            },
         };
-        let sub_running_status = runtime
-            .observe_job_bounded(&node_id, &sub_running, false)
+        host.management()
+            .ensure_subscription(api::EnsureSubscriptionRequest {
+                workspace_id: "ws-local".into(),
+                command_id: uuid::Uuid::now_v7().to_string(),
+                draft_json: serde_json::to_vec(&draft).unwrap(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        host.management().start_scheduler("ws-local");
+        let sub_cmd = tokio::time::timeout(Duration::from_secs(10), async {
+            let mut poll = tokio::time::interval(Duration::from_millis(25));
+            loop {
+                poll.tick().await;
+                if let Some(found) = host
+                    .management()
+                    .store
+                    .pull_subscription_assignments("delegated-worker-node", "", 1)
+                    .await
+                    .unwrap()
+                    .pop()
+                {
+                    break found.request.key.command_id;
+                }
+            }
+        })
+        .await
+        .expect("scheduler must create a pending subscription job");
+
+        // Verify via BridgeRuntime::collect_snapshot().
+        let snapshot = runtime.collect_snapshot().await;
+        let snap_capture = snapshot
+            .jobs
+            .iter()
+            .find(|j| j.command_id == capture_cmd)
+            .expect("one-shot capture job in snapshot");
+        assert!(
+            !snap_capture.can_pause && !snap_capture.can_resume,
+            "UUID-source one-shot capture must have can_pause=false, can_resume=false"
+        );
+        let snap_sub = snapshot
+            .jobs
+            .iter()
+            .find(|j| j.command_id == sub_cmd)
+            .expect("subscription job in snapshot");
+        assert!(
+            snap_sub.can_pause && !snap_sub.can_resume,
+            "active restartable subscription must have can_pause=true, can_resume=false"
+        );
+
+        // Verify via BridgeRuntime::get_job() as well.
+        let BridgeResult::JobUpdated { job: got_capture } =
+            runtime.get_job(&node_id, &capture_cmd).await
+        else {
+            panic!("expected JobUpdated for capture job");
+        };
+        assert!(!got_capture.can_pause && !got_capture.can_resume);
+
+        let BridgeResult::JobUpdated { job: got_sub } = runtime.get_job(&node_id, &sub_cmd).await
+        else {
+            panic!("expected JobUpdated for subscription job");
+        };
+        assert!(got_sub.can_pause && !got_sub.can_resume);
+
+        // Pausing the restartable subscription transitions to can_pause=false, can_resume=true.
+        let BridgeResult::JobUpdated { job: paused_sub } = runtime
+            .handle_job_action(&node_id, &sub_cmd, BridgeJobAction::Pause)
+            .await
+        else {
+            panic!("expected JobUpdated when pausing subscription job");
+        };
+        assert_eq!(paused_sub.state, BridgeJobState::Paused);
+        assert!(!paused_sub.can_pause && paused_sub.can_resume);
+
+        // Attempting to pause the UUID one-shot capture fails closed without stranding it paused.
+        let pause_capture = runtime
+            .handle_job_action(&node_id, &capture_cmd, BridgeJobAction::Pause)
             .await;
-        assert!(sub_running_status.can_pause);
-        assert!(!sub_running_status.can_resume);
+        assert!(matches!(pause_capture, BridgeResult::Error { .. }));
 
-        let sub_paused = Job {
-            command_id: uuid::Uuid::now_v7().to_string(),
-            source_id: resumable_source_id,
-            provider_id: "trove.site-alpha".into(),
-            workspace_id: "ws-local".into(),
-            state: "paused".into(),
-            paused_by_user: true,
-            ..Default::default()
-        };
-        let sub_paused_status = runtime
-            .observe_job_bounded(&node_id, &sub_paused, false)
-            .await;
-        assert!(!sub_paused_status.can_pause);
-        assert!(sub_paused_status.can_resume);
-
+        sub_plugin_stop.cancel();
+        let _ = sub_plugin_task.await;
         host.close().await.unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn load_job_targets_paginates_two_256_target_jobs_across_budget_truncation_remote_and_reconnect()
+    {
+        use tokio::net::UnixListener;
+        use tokio::sync::Notify;
+        use trove_management::api::ManagementServiceExt;
+        use weft_core::ConnectError;
+        use weft_plugin_host::{Endpoint, Registration};
+        use weft_plugin_sdk::{
+            Call, DiscoverRequest, DiscoveryFrame, DiscoveryStream, Manifest, Plugin, PluginStream,
+            ReadFrame, ReadRequest, Server as SdkServer, Target,
+        };
+
+        const FILES_PER_JOB: usize = 255; // 1 root directory + 255 files = 256 durable targets.
+        const EXPECTED_TARGETS: usize = FILES_PER_JOB + 1;
+
+        struct Paged256Plugin {
+            prefix: String,
+            read_entered: Arc<Notify>,
+            release_reads: Arc<Notify>,
+        }
+
+        impl Plugin for Paged256Plugin {
+            fn manifest(&self) -> Manifest {
+                Manifest {
+                    plugin_id: "trove.paged-fixture".into(),
+                    artifact: "v1".into(),
+                    protocol_version: weft_plugin_sdk::PROTOCOL_VERSION,
+                    capabilities: vec!["discover".into(), "read".into()],
+                    ..Default::default()
+                }
+            }
+
+            async fn discover_stream(
+                &self,
+                call: Call,
+                request: DiscoverRequest,
+            ) -> std::result::Result<DiscoveryStream, ConnectError> {
+                if request.target == "dir-256" {
+                    let entry = Target {
+                        id: "dir-256".into(),
+                        display_name: format!("{}-root-dir", self.prefix),
+                        version: "v1".into(),
+                        directory: true,
+                        ..Default::default()
+                    };
+                    if request.describe_only {
+                        let frame = DiscoveryFrame {
+                            invocation: Some(call.invocation).into(),
+                            sequence: 1,
+                            entry: Some(entry).into(),
+                            r#final: true,
+                            ..Default::default()
+                        };
+                        return Ok(Box::pin(futures::stream::iter([Ok(frame)])));
+                    }
+                    let long_pad = "p".repeat(190);
+                    let children: Vec<Target> = (0..FILES_PER_JOB)
+                        .map(|idx| Target {
+                            id: format!("file-{idx:03}"),
+                            display_name: format!("{}-{long_pad}-{idx:03}.mp4", self.prefix),
+                            version: "v1".into(),
+                            directory: false,
+                            size: Some(4096),
+                            ..Default::default()
+                        })
+                        .collect();
+                    // Emit in pages of 64 children so weft_ingest records all 256 targets durably.
+                    let chunks: Vec<Vec<Target>> =
+                        children.chunks(64).map(|chunk| chunk.to_vec()).collect();
+                    let total_pages = chunks.len();
+                    let frames: Vec<std::result::Result<DiscoveryFrame, ConnectError>> = chunks
+                        .into_iter()
+                        .enumerate()
+                        .map(|(page_idx, page_targets)| {
+                            let is_final = page_idx + 1 == total_pages;
+                            Ok(DiscoveryFrame {
+                                invocation: Some(call.invocation.clone()).into(),
+                                sequence: (page_idx + 1) as u64,
+                                entry: Some(entry.clone()).into(),
+                                targets: page_targets,
+                                cursor: if is_final {
+                                    Vec::new()
+                                } else {
+                                    format!("page-{}", page_idx + 1).into_bytes()
+                                },
+                                r#final: is_final,
+                                ..Default::default()
+                            })
+                        })
+                        .collect();
+                    return Ok(Box::pin(futures::stream::iter(frames)));
+                }
+                let long_pad = "p".repeat(190);
+                let idx_suffix = request.target.strip_prefix("file-").unwrap_or("000");
+                let display_name = format!("{}-{long_pad}-{idx_suffix}.mp4", self.prefix);
+                let frame = DiscoveryFrame {
+                    invocation: Some(call.invocation).into(),
+                    sequence: 1,
+                    entry: Some(Target {
+                        id: request.target,
+                        display_name,
+                        version: "v1".into(),
+                        directory: false,
+                        size: Some(4096),
+                        ..Default::default()
+                    })
+                    .into(),
+                    r#final: true,
+                    ..Default::default()
+                };
+                Ok(Box::pin(futures::stream::iter([Ok(frame)])))
+            }
+
+            async fn read(
+                &self,
+                call: Call,
+                _request: ReadRequest,
+            ) -> std::result::Result<PluginStream, ConnectError> {
+                let entered = self.read_entered.clone();
+                let release = self.release_reads.clone();
+                let cancelled = call.cancelled.clone();
+                Ok(Box::pin(async_stream::try_stream! {
+                    // Yield one chunk so live active progress is observable, then block until cancelled or released.
+                    yield ReadFrame {
+                        invocation: Some(call.invocation.clone()).into(),
+                        sequence: 1,
+                        offset: 0,
+                        data: vec![0xAB; 1024],
+                        ..Default::default()
+                    };
+                    entered.notify_waiters();
+                    tokio::select! {
+                        _ = cancelled.cancelled() => {
+                            return;
+                        }
+                        _ = release.notified() => {}
+                    }
+                    yield ReadFrame {
+                        invocation: Some(call.invocation.clone()).into(),
+                        sequence: 2,
+                        offset: 1024,
+                        data: vec![0xCD; 3072],
+                        ..Default::default()
+                    };
+                    yield ReadFrame {
+                        invocation: Some(call.invocation).into(),
+                        sequence: 3,
+                        offset: 4096,
+                        complete: true,
+                        ..Default::default()
+                    };
+                }))
+            }
+        }
+
+        let dir = tempfile::Builder::new()
+            .prefix("lt256-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let make_host = |name: &str| {
+            let root = dir.path().join(name);
+            async move {
+                let host = TroveHost::initialize(crate::Config {
+                    files: weft_file_host::Config {
+                        data_root: root,
+                        log_filter: "warn".into(),
+                        ingest: weft_ingest::Config {
+                            provider_capacity: Default::default(),
+                            lease_ms: 30_000,
+                            call_timeout: Duration::from_secs(30),
+                            max_staging_bytes: 16 * 1024 * 1024,
+                        },
+                    },
+                    routes: None,
+                })
+                .await
+                .unwrap();
+                host.management()
+                    .enable_route(api::RouteEnable {
+                        node_id: "direct".into(),
+                        enabled: true,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                host
+            }
+        };
+
+        let local_host = make_host("local").await;
+        let remote_host = make_host("remote").await;
+        let plugin_stop = CancellationToken::new();
+
+        let attach = |host: &Arc<TroveHost>, sock_name: &str, prefix: &str| {
+            let sock = dir.path().join(sock_name);
+            let read_entered = Arc::new(Notify::new());
+            let release_reads = Arc::new(Notify::new());
+            let listener = UnixListener::bind(&sock).unwrap();
+            let server = SdkServer::new(Paged256Plugin {
+                prefix: prefix.to_owned(),
+                read_entered: read_entered.clone(),
+                release_reads: release_reads.clone(),
+            })
+            .unwrap();
+            let task = tokio::spawn(server.serve(listener, plugin_stop.clone()));
+            let host = host.clone();
+            async move {
+                host.management()
+                    .register(
+                        Registration {
+                            plugin_id: "trove.paged-fixture".into(),
+                            artifact: "v1".into(),
+                            endpoint: Endpoint::DevelopmentSocket(sock),
+                            startup_timeout: Duration::from_secs(5),
+                            shutdown_timeout: Duration::from_secs(2),
+                        },
+                        None,
+                    )
+                    .await
+                    .unwrap();
+                (read_entered, release_reads, task)
+            }
+        };
+
+        let (local_read_entered, local_release, local_plugin_task) =
+            attach(&local_host, "local.sock", "dense-local").await;
+        let (remote_read_entered, remote_release, remote_plugin_task) =
+            attach(&remote_host, "remote.sock", "dense-remote").await;
+
+        // Start Job 1 (256 targets) on local_host and Job 2 (256 targets) on remote_host.
+        let start_256_job = |host: Arc<TroveHost>, workspace: &'static str, entered: Arc<Notify>| async move {
+            let node_id = host.files().owner().identity().to_owned();
+            let source_id = uuid::Uuid::now_v7().to_string();
+            host.management()
+                .store
+                .mutate(Mutation {
+                    command_id: uuid::Uuid::now_v7().to_string(),
+                    expected_revision: 0,
+                    record: Some(Record {
+                        revision: 0,
+                        value: Some(record::Value::Source(Box::new(Source {
+                            id: source_id.clone(),
+                            workspace_id: workspace.into(),
+                            provider: "trove.paged-fixture".into(),
+                            remote_id: "dir-256".into(),
+                            label: "Paged 256".into(),
+                            entry_name: "dir-256".into(),
+                            enabled: true,
+                            execution_node_id: node_id,
+                            ..Default::default()
+                        }))),
+                        ..Default::default()
+                    })
+                    .into(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let cmd = uuid::Uuid::now_v7().to_string();
+            host.management()
+                .submit(Submit {
+                    command_id: cmd.clone(),
+                    source_id,
+                    artifact: "v1".into(),
+                    max_file_bytes: 1024 * 1024,
+                    start: Some(false),
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            let entered_notified = entered.notified();
+            let _exec = host
+                .management()
+                .start(Start {
+                    command_id: cmd.clone(),
+                    anonymous: true,
+                    route: Some(RouteChoice {
+                        selection: Some(route_choice::Selection::Direct(true)),
+                        ..Default::default()
+                    })
+                    .into(),
+                    return_on_admission: true,
+                    ..Default::default()
+                })
+                .await
+                .unwrap();
+            tokio::time::timeout(Duration::from_secs(10), entered_notified)
+                .await
+                .expect("job must complete 256-target discovery and enter gated read");
+            cmd
+        };
+
+        let job1_cmd =
+            start_256_job(local_host.clone(), "ws-local", local_read_entered.clone()).await;
+        let job2_cmd =
+            start_256_job(remote_host.clone(), "ws-remote", remote_read_entered.clone()).await;
+
+        let local_node_id = local_host.files().owner().identity().to_owned();
+        let remote_node_id = remote_host.files().owner().identity().to_owned();
+
+        // Helper to mount remote_host over authenticated TLS and assemble a BridgeRuntime.
+        let mount_remote_and_runtime = |remote_host: &Arc<TroveHost>,
+                                        local_host: &Arc<TroveHost>,
+                                        local_node_id: &str,
+                                        remote_node_id: &str| {
+            let remote_host = remote_host.clone();
+            let local_host = local_host.clone();
+            let local_node_id = local_node_id.to_owned();
+            let remote_node_id = remote_node_id.to_owned();
+            async move {
+                let rcgen::CertifiedKey { cert, signing_key } =
+                    rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+                let cert_pem = cert.pem();
+                let bearer = "native-bridge-load-targets-token-0123456789abcdef";
+                let lan_cfg = weft_core::lan::LanConfig::from_pem(
+                    cert_pem.as_bytes(),
+                    signing_key.serialize_pem().as_bytes(),
+                    bearer,
+                )
+                .unwrap();
+                let router = crate::platform_router_for_workspace(
+                    remote_host.files().owner(),
+                    "ws-remote",
+                    Arc::new(|_| Ok(())),
+                );
+                let router = Arc::new(
+                    trove_management::rpc::Rpc::new(
+                        remote_host.management(),
+                        Arc::new(|_| Ok(())),
+                    )
+                    .with_workspace_scope("ws-remote"),
+                )
+                .register(router);
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                let remote_url = format!("https://{}", listener.local_addr().unwrap());
+                let remote_stop = weft_core::CancellationToken::new();
+                let remote_server = tokio::spawn(weft_core::lan::serve_lan_service(
+                    listener,
+                    weft_core::rpc::configured_service(router),
+                    remote_stop.clone(),
+                    lan_cfg,
+                ));
+                let remote_client =
+                    weft_core::client::Client::peer(&remote_url, &cert_pem, bearer).unwrap();
+                let (transport, cfg) = remote_client.connection().unwrap();
+                let rpc = api::ManagementServiceClient::new(transport, cfg);
+                let runtime = BridgeRuntime {
+                    observations: Default::default(),
+                    local_node_id,
+                    local_label: "Local".into(),
+                    local_destination: Destination {
+                        workspace_id: "ws-local".into(),
+                        parent_item_id: None,
+                        max_file_bytes: 1024 * 1024,
+                        route: RouteChoice {
+                            selection: Some(route_choice::Selection::Direct(true)),
+                            ..Default::default()
+                        },
+                    },
+                    management: local_host.management(),
+                    remotes: vec![RemoteBridgePeer {
+                        node_id: remote_node_id,
+                        label: "Remote".into(),
+                        workspace_id: "ws-remote".into(),
+                        parent_item_id: None,
+                        max_file_bytes: 1024 * 1024,
+                        has_scheduler: true,
+                        default_route_mode: None,
+                        rpc,
+                    }],
+                };
+                (runtime, remote_client, remote_stop, remote_server)
+            }
+        };
+
+        let (runtime, remote_client, remote_stop, remote_server) =
+            mount_remote_and_runtime(&remote_host, &local_host, &local_node_id, &remote_node_id)
+                .await;
+        let (updates_tx, _updates_rx) = watch::channel(BridgeStateSnapshot::default());
+        let req_stop = CancellationToken::new();
+
+        async fn traverse_pages(
+            runtime: &BridgeRuntime,
+            updates_tx: &watch::Sender<BridgeStateSnapshot>,
+            req_stop: &CancellationToken,
+            node_id: &str,
+            command_id: &str,
+            start_cursor: Option<String>,
+            limit: Option<u32>,
+        ) -> (Vec<String>, Vec<usize>, Vec<Option<String>>, bool) {
+            let mut cursor = start_cursor;
+            let mut collected_keys: Vec<String> = Vec::new();
+            let mut page_sizes: Vec<usize> = Vec::new();
+            let mut cursors_seen: Vec<Option<String>> = Vec::new();
+            let mut saw_live_running = false;
+            loop {
+                let request_id = uuid::Uuid::now_v7().to_string();
+                let req = native::BridgeRequestFrame {
+                    version: 1,
+                    kind: native::BridgeRequestKind::BridgeRequest,
+                    request_id: request_id.clone(),
+                    action: native::BridgeAction::LoadJobTargets {
+                        node_id: node_id.to_owned(),
+                        command_id: command_id.to_owned(),
+                        cursor: cursor.clone(),
+                        limit,
+                    },
+                };
+                req.validate(unix_ms().unwrap_or(0))
+                    .expect("LoadJobTargets request must pass wire validation");
+                let resp = runtime.handle_request(req, updates_tx, req_stop).await;
+                resp.validate()
+                    .expect("JobTargetsPage response must pass wire validation");
+                let encoded_len = serde_json::to_vec(&resp).unwrap().len();
+                assert!(
+                    encoded_len <= native::MAX_JOB_TARGETS_PAGE_BYTES,
+                    "response frame exceeded 32 KiB budget: {encoded_len} bytes"
+                );
+                let BridgeResult::JobTargetsPage {
+                    node_id: resp_node,
+                    command_id: resp_cmd,
+                    targets,
+                    has_more_targets,
+                    next_target_cursor,
+                } = resp.result
+                else {
+                    panic!("expected JobTargetsPage, got {:?}", resp.result);
+                };
+                assert_eq!(resp_node, node_id);
+                assert_eq!(resp_cmd, command_id);
+                if let Some(prev_cursor) = cursor.as_deref()
+                    && let Some(first) = targets.first()
+                {
+                    assert!(
+                        first.target_key.as_str() > prev_cursor,
+                        "cursor must strictly advance across page boundary"
+                    );
+                }
+                for target in &targets {
+                    if let Some(prev) = collected_keys.last() {
+                        assert!(
+                            target.target_key.as_str() > prev.as_str(),
+                            "target keys must be strictly increasing with zero skips/duplicates"
+                        );
+                    }
+                    if target.status == BridgeJobState::Running && target.completed >= 1024 {
+                        saw_live_running = true;
+                    }
+                    collected_keys.push(target.target_key.clone());
+                }
+                page_sizes.push(targets.len());
+                cursors_seen.push(next_target_cursor.clone());
+                if !has_more_targets {
+                    assert_eq!(next_target_cursor, None);
+                    break;
+                }
+                let next = next_target_cursor.expect("has_more_targets requires cursor");
+                assert_eq!(
+                    Some(next.as_str()),
+                    targets.last().map(|t| t.target_key.as_str())
+                );
+                cursor = Some(next);
+            }
+            (collected_keys, page_sizes, cursors_seen, saw_live_running)
+        }
+
+        // 1. Traverse ALL 256 targets of Job 1 (local) with dense limit=64 -> MUST trigger 32 KiB truncation!
+        let (job1_keys, job1_sizes, job1_cursors, job1_live) = traverse_pages(
+            &runtime,
+            &updates_tx,
+            &req_stop,
+            &local_node_id,
+            &job1_cmd,
+            None,
+            Some(64),
+        )
+        .await;
+        assert_eq!(job1_keys.len(), EXPECTED_TARGETS);
+        assert_eq!(
+            job1_keys.iter().collect::<HashSet<_>>().len(),
+            EXPECTED_TARGETS,
+            "every target in Job 1 must appear exactly once"
+        );
+        assert!(
+            job1_sizes.iter().any(|&sz| sz > 0 && sz < 64) && job1_sizes.len() > 4,
+            "dense 200-char targets with limit=64 must trigger 32 KiB budget shrinking, got page sizes {job1_sizes:?}"
+        );
+        assert!(
+            job1_live,
+            "live active target bytes/stage must be preserved during LoadJobTargets pagination"
+        );
+
+        // 2. Traverse ALL 256 targets of Job 2 (remote over TLS) with dense limit=64 -> exact 256 targets!
+        let (job2_keys, job2_sizes, job2_cursors, job2_live) = traverse_pages(
+            &runtime,
+            &updates_tx,
+            &req_stop,
+            &remote_node_id,
+            &job2_cmd,
+            None,
+            Some(64),
+        )
+        .await;
+        assert_eq!(job2_keys.len(), EXPECTED_TARGETS);
+        assert_eq!(
+            job2_keys.iter().collect::<HashSet<_>>().len(),
+            EXPECTED_TARGETS,
+            "every target in Job 2 must appear exactly once"
+        );
+        assert!(
+            job2_sizes.iter().any(|&sz| sz > 0 && sz < 64) && job2_sizes.len() > 4,
+            "remote dense targets with limit=64 must trigger 32 KiB budget shrinking, got page sizes {job2_sizes:?}"
+        );
+        assert!(
+            job2_live,
+            "remote live active target bytes/stage must be preserved during LoadJobTargets pagination"
+        );
+
+        // 3. Verify fail-closed structured errors for invalid cursor / invalid limit / unknown node / unknown job.
+        for (node, cmd, cursor, limit, expected_code) in [
+            (
+                local_node_id.as_str(),
+                job1_cmd.as_str(),
+                Some("not-a-64-hex-cursor"),
+                Some(32),
+                BridgeErrorCode::InvalidRequest,
+            ),
+            (
+                local_node_id.as_str(),
+                job1_cmd.as_str(),
+                Some("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"),
+                Some(32),
+                BridgeErrorCode::InvalidRequest,
+            ),
+            (
+                local_node_id.as_str(),
+                job1_cmd.as_str(),
+                None,
+                Some(0),
+                BridgeErrorCode::InvalidRequest,
+            ),
+            (
+                local_node_id.as_str(),
+                job1_cmd.as_str(),
+                None,
+                Some(65),
+                BridgeErrorCode::InvalidRequest,
+            ),
+            (
+                "unknown-node-id",
+                job1_cmd.as_str(),
+                None,
+                Some(32),
+                BridgeErrorCode::NotFound,
+            ),
+            (
+                local_node_id.as_str(),
+                "01950000-0000-7000-8000-000000000099",
+                None,
+                Some(32),
+                BridgeErrorCode::NotFound,
+            ),
+        ] {
+            let err_res = runtime
+                .load_job_targets(
+                    &uuid::Uuid::now_v7().to_string(),
+                    node,
+                    cmd,
+                    cursor,
+                    limit,
+                )
+                .await;
+            assert!(
+                matches!(err_res, BridgeResult::Error { code, .. } if code == expected_code),
+                "expected {expected_code:?}, got {err_res:?}"
+            );
+        }
+
+        // 4. Disconnect & reconnect: tear down remote TLS + BridgeRuntime, reconnect fresh,
+        //    resume from saved mid-way cursor AND re-traverse from scratch cleanly!
+        let job2_mid_cursor = job2_cursors[1].clone().expect("mid-way cursor");
+        let job2_mid_offset = job2_sizes[0] + job2_sizes[1];
+        drop(runtime);
+        remote_client.close().await;
+        remote_stop.cancel();
+        let _ = remote_server.await;
+
+        let (reconnected_runtime, remote_client2, remote_stop2, remote_server2) =
+            mount_remote_and_runtime(&remote_host, &local_host, &local_node_id, &remote_node_id)
+                .await;
+
+        // Resume Job 2 from saved cursor after reconnect -> exact tail with zero skips/duplicates!
+        let (resumed_tail, _, _, _) = traverse_pages(
+            &reconnected_runtime,
+            &updates_tx,
+            &req_stop,
+            &remote_node_id,
+            &job2_cmd,
+            Some(job2_mid_cursor),
+            None, // default limit (32)
+        )
+        .await;
+        assert_eq!(resumed_tail, job2_keys[job2_mid_offset..]);
+
+        // Fresh traversal of Job 1 from cursor=None after reconnect -> exact full 256 targets!
+        let job1_mid_cursor = job1_cursors[0].clone().expect("job1 first page cursor");
+        let (job1_tail, _, _, _) = traverse_pages(
+            &reconnected_runtime,
+            &updates_tx,
+            &req_stop,
+            &local_node_id,
+            &job1_cmd,
+            Some(job1_mid_cursor),
+            None,
+        )
+        .await;
+        assert_eq!(job1_tail, job1_keys[job1_sizes[0]..]);
+
+        let (job2_fresh, _, _, _) = traverse_pages(
+            &reconnected_runtime,
+            &updates_tx,
+            &req_stop,
+            &remote_node_id,
+            &job2_cmd,
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(job2_fresh, job2_keys);
+
+        // Clean shutdown: cancel jobs cleanly (unblocking gated reads via call.cancelled) before closing hosts.
+        let _ = local_host.management().cancel(&job1_cmd).await;
+        let _ = remote_host.management().cancel(&job2_cmd).await;
+        local_release.notify_waiters();
+        remote_release.notify_waiters();
+        drop(reconnected_runtime);
+        remote_client2.close().await;
+        remote_stop2.cancel();
+        let _ = remote_server2.await;
+        plugin_stop.cancel();
+        let _ = local_plugin_task.await;
+        let _ = remote_plugin_task.await;
+        remote_host.close().await.unwrap();
+        local_host.close().await.unwrap();
     }
 
     #[test]
