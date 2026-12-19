@@ -809,12 +809,29 @@ pub async fn run() {
         namespace: "trove".into(),
         command_id: cmd_s1.clone(),
     };
-    let s1_job = JobStore::new(&pg_store)
-        .query(&s1_job_key)
-        .await
-        .expect("query S1 PG job")
-        .into_full()
-        .expect("full S1 job snapshot");
+    // Wait deterministically for `weft-ingest` to commit `JobState::Completed`
+    // immediately after `ack_published` releases the detached transfer worker.
+    let s1_job = tokio::time::timeout(WAIT, async {
+        loop {
+            let job = JobStore::new(&pg_store)
+                .query(&s1_job_key)
+                .await
+                .expect("query S1 PG job")
+                .into_full()
+                .expect("full S1 job snapshot");
+            if job.state == JobState::Completed {
+                return job;
+            }
+            assert_eq!(
+                job.state,
+                JobState::Running,
+                "unexpected S1 terminal state before completion: {job:?}"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("S1 PG job must commit Completed after worker ack_published");
     assert_eq!(s1_job.state, JobState::Completed);
     assert_eq!(s1_job.attempt, 1);
     assert_eq!(s1_job.published_files, 1);
