@@ -951,7 +951,8 @@ impl Plugin for RollingProvider {
                 .append(true)
                 .open(read_log)
         {
-            let _ = writeln!(f, "{target_id}");
+            let line = format!("{target_id}\n");
+            let _ = f.write_all(line.as_bytes());
             let _ = f.flush();
         }
 
@@ -1306,7 +1307,8 @@ impl trove_integration_sdk::Integration for RollingProvider {
                 .append(true)
                 .open(log_path)
         {
-            let _ = writeln!(f, "{}", request.dispatch.fence_id);
+            let line = format!("{}\n", request.dispatch.fence_id);
+            let _ = f.write_all(line.as_bytes());
             let _ = f.flush();
         }
         let _ =

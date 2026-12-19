@@ -137,7 +137,7 @@ pub async fn run_proxy_engine_process() {
                     .append(true)
                     .open(&cleanup_log)
                 {
-                    let _ = writeln!(f, "sigterm");
+                    let _ = f.write_all(b"sigterm\n");
                     let _ = f.flush();
                 }
                 break;
