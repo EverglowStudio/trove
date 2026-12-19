@@ -47,11 +47,12 @@ use trove_ui::{
     action_center::*,
     connection::*,
     driver::{
-        LiveActionCenter, LiveConnectionSession, LiveInspectorSession, LiveViewEditorSession,
-        LiveViewSession, check_commit_settled, classify_reconcile_connect_error,
+        CANONICAL_BUILTIN_SIMILAR_SEED, LiveActionCenter, LiveConnectionSession,
+        LiveInspectorSession, LiveViewEditorSession, LiveViewSession, SyncWatermarkSnapshot,
+        builtin_view_external_id, check_commit_settled, classify_reconcile_connect_error,
         execute_view_editor_work, execute_view_work, fulfill_media_stage_boundary_request,
         propagate_rerandomize_to_sibling_views, propagate_work_rating_to_views,
-        query_view_page_prefer_store, read_consistent_view_record,
+        query_library_sync_watermark, query_view_page_prefer_store, read_consistent_view_record,
         resolve_media_sequence_for_source, resolve_view_reference,
     },
     error::{MediaItemKind, UiErrorCode},
@@ -3505,8 +3506,11 @@ async fn live_authoritative_rating_refilter_resort_unrated_and_rated_open_simult
 #[tokio::test]
 async fn live_offline_sync_watermark_reconcile_unknown_and_save_as_retry_idempotency() {
     let dir = tempfile::tempdir().unwrap();
-    let (_owner_local, local_lib) = open_local_library(&dir, "live-sync-local").await;
+    let (owner_local, local_lib) = open_local_library(&dir, "live-sync-local").await;
     let (_owner_unsynced, unsynced_remote_lib) = open_local_library(&dir, "live-sync-remote").await;
+    let same_name_dir = tempfile::tempdir().unwrap();
+    let (_owner_diff_epoch, diff_epoch_remote_lib) =
+        open_local_library(&same_name_dir, "live-sync-local").await;
 
     let (w1, _, _) = seed_work_with_artifacts(
         &local_lib,
@@ -3573,20 +3577,115 @@ async fn live_offline_sync_watermark_reconcile_unknown_and_save_as_retry_idempot
         SyncCommitState::PendingSync { .. }
     ));
 
-    // Against an unsynced remote peer -> `settled == false`!
+    // Against an unsynced remote peer (different workspace) -> `settled == false` & empty confirm!
     let check_unsynced = conn
         .check_commit_settled("cmd-offline-rate", Some(&unsynced_remote_lib))
         .await
         .unwrap();
     assert!(!check_unsynced.settled);
     assert!(
-        conn.poll_remote_watermarks(&unsynced_remote_lib)
+        conn.poll_remote_watermarks("node-nas-remote", &unsynced_remote_lib)
             .await
             .unwrap()
             .is_empty()
     );
 
-    // Against a peer whose applied_version dominates local_version -> `settled == true` & promotes to RemoteConfirmed!
+    // Same workspace name but DIFFERENT epoch -> MUST NOT confirm!
+    assert!(
+        conn.poll_remote_watermarks("node-nas-remote", &diff_epoch_remote_lib)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Negative: local library MUST NEVER self-confirm remote sync (even if caller passes another node_id)!
+    let self_err = conn
+        .poll_remote_watermarks("node-nas-remote", &local_lib)
+        .await
+        .expect_err("local library must NEVER self-confirm remote sync");
+    assert_eq!(self_err.code, UiErrorCode::FailedPrecondition);
+    let same_node_err = conn
+        .poll_remote_watermarks("node-local", &unsynced_remote_lib)
+        .await
+        .expect_err("same node_id must NEVER self-confirm remote sync");
+    assert_eq!(same_node_err.code, UiErrorCode::FailedPrecondition);
+
+    let local_wm = query_library_sync_watermark("node-local", &local_lib)
+        .await
+        .unwrap();
+    let self_wm_err = conn
+        .confirm_from_remote_watermark(&local_wm)
+        .await
+        .expect_err("same node_id SyncWatermarkSnapshot must be rejected");
+    assert_eq!(self_wm_err.code, UiErrorCode::FailedPrecondition);
+
+    // Wrong epoch with dominating version -> MUST NOT confirm!
+    let wrong_epoch_wm = SyncWatermarkSnapshot {
+        node_id: "node-nas-remote".into(),
+        workspace_id: local_wm.workspace_id.clone(),
+        epoch: "different-epoch".into(),
+        change_head: local_wm.change_head,
+        applied_version: local_wm.applied_version.clone(),
+    };
+    assert!(
+        conn.confirm_from_remote_watermark(&wrong_epoch_wm)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Genuine distinct remote peer watermark while `ConnectionSession` is `Unauthorized` ->
+    // reducer rejects it even when the commit IS tracked, so `confirm_from_remote_watermark`
+    // MUST truthfully return empty!
+    let remote_wm = SyncWatermarkSnapshot {
+        node_id: "node-nas-remote".into(),
+        workspace_id: local_wm.workspace_id.clone(),
+        epoch: local_wm.epoch.clone(),
+        change_head: local_wm.change_head,
+        applied_version: local_wm.applied_version.clone(),
+    };
+    let unauth_conn = LiveConnectionSession::start(
+        "node-local",
+        "live-sync-local",
+        Capabilities {
+            local_library: true,
+            search_ready: true,
+            ..Capabilities::none()
+        },
+        local_lib.clone(),
+    )
+    .unwrap();
+    let mut unauth_u = unauth_conn.updates();
+    unauth_conn
+        .dispatch(ConnectionIntent::RevokeAuthorization {
+            reason: "token expired".into(),
+        })
+        .await
+        .unwrap();
+    let _ = wait_until(&mut unauth_u, |v| v.phase == ConnectionPhase::Unauthorized).await;
+    assert!(unauth_conn.record_action_receipt(&receipt, true).await.unwrap());
+    let _ = wait_until(&mut unauth_u, |v| {
+        v.sync_commits.contains_key("cmd-offline-rate")
+    })
+    .await;
+    assert!(
+        unauth_conn
+            .confirm_from_remote_watermark(&remote_wm)
+            .await
+            .unwrap()
+            .is_empty(),
+        "poll/confirm MUST ONLY return commits actually transitioned by ConnectionSession reducer"
+    );
+    assert!(matches!(
+        unauth_conn.snapshot().unwrap().view.sync_commits["cmd-offline-rate"].state,
+        SyncCommitState::PendingSync { .. }
+    ));
+    unauth_conn.close().await.unwrap();
+
+    // Authorized session polling a genuinely separate synced SQLite peer DB
+    // (`node-nas-remote`, distinct `Owner` & `Library`, same `(workspace_id, epoch)`, synced version)!
+    conn.dispatch(ConnectionIntent::Connect).await.unwrap();
+    let _ = wait_until(&mut conn_u, |v| v.phase == ConnectionPhase::Connected).await;
     let check_settled = check_commit_settled(
         &local_lib,
         "cmd-offline-rate",
@@ -3595,7 +3694,28 @@ async fn live_offline_sync_watermark_reconcile_unknown_and_save_as_retry_idempot
     .await
     .unwrap();
     assert!(check_settled.settled);
-    let confirmed = conn.poll_remote_watermarks(&local_lib).await.unwrap();
+
+    let replica_dir = tempfile::tempdir().unwrap();
+    let src_db = dir.path().join("live-sync-local.db");
+    let dst_db = replica_dir.path().join("remote-synced.db");
+    let _ = &owner_local;
+    std::fs::copy(&src_db, &dst_db).unwrap();
+    for suffix in ["-wal", "-shm"] {
+        let src_side = dir.path().join(format!("live-sync-local.db{suffix}"));
+        if src_side.exists() {
+            let _ = std::fs::copy(
+                &src_side,
+                replica_dir.path().join(format!("remote-synced.db{suffix}")),
+            );
+        }
+    }
+    let remote_url = format!("sqlite:{}", dst_db.display());
+    let _remote_owner = Owner::open(&remote_url).await.unwrap();
+    let synced_remote_lib = Arc::new(Library::local(_remote_owner.clone(), "live-sync-local"));
+    let confirmed = conn
+        .poll_remote_watermarks("node-nas-remote", &synced_remote_lib)
+        .await
+        .unwrap();
     assert_eq!(confirmed, vec!["cmd-offline-rate".to_owned()]);
     let synced_snap = wait_until(&mut conn_u, |v| {
         matches!(
@@ -3604,7 +3724,12 @@ async fn live_offline_sync_watermark_reconcile_unknown_and_save_as_retry_idempot
         )
     })
     .await;
-    assert!(synced_snap.remote_confirmed_watermark.is_some());
+    assert!(
+        synced_snap
+            .remote_confirmed_watermark
+            .as_deref()
+            .is_some_and(|w| w.starts_with("node-nas-remote:"))
+    );
 
     // 2. Transient reconciliation errors classify as `ReconcileOutcome::Unknown` (NOT Failed)!
     assert!(matches!(
@@ -3782,4 +3907,460 @@ async fn live_batch_view_highlights_newly_added_member_on_existing_work_and_surf
     );
 
     session.close().await.unwrap();
+}
+
+// ============================================================================
+// 20. Review Regression Tests: Built-In Identity, Stable Seed, Mount Strip,
+//     Read-Only Reject, Page-9 Anchor Resolution, and Missing/Deleted Anchors
+// ============================================================================
+
+#[tokio::test]
+async fn live_builtin_similar_identity_stable_seed_mount_strip_and_readonly_reject() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_owner, library) = open_local_library(&dir, "live-builtin-hardening").await;
+
+    // Seed 4 similar clusters so random ordering is observable.
+    for i in 1..=4u32 {
+        let f1 = seed_sim_file(&library, &format!("bh-{i}-a.mp4"), 900 * MIB, 95).await;
+        let f2 = seed_sim_file(&library, &format!("bh-{i}-b.mp4"), 700 * MIB, 80).await;
+        let mut muts = vec![ItemMutation::Create {
+            temp_id: "c".into(),
+            kind: ItemContentKind::Metadata,
+            types: vec![SIMILARITY_CLUSTER_TYPE.into()],
+            title: format!("bh-cluster-{i}"),
+            properties: [
+                (SIM_TIER.into(), SIM_TIER_EXACT.into()),
+                (SIM_SAVINGS_BAND.into(), SIM_SAVINGS_500MB_2GB.into()),
+                (SIM_MEMBER_COUNT.into(), 2i64.into()),
+                (
+                    SIM_RECLAIMABLE_BYTES.into(),
+                    i64::try_from(700 * MIB).unwrap().into(),
+                ),
+                (SIM_CLUSTER_KEY.into(), format!("bh-cluster-{i}").into()),
+                (SIM_CLUSTER_NUM.into(), i64::from(i).into()),
+                (SIM_ALGO_VERSION.into(), 3i64.into()),
+                (SIM_MEDIA_KIND.into(), "video".into()),
+            ]
+            .into(),
+            file: None,
+        }];
+        for (idx, fid) in [&f1, &f2].iter().enumerate() {
+            muts.push(ItemMutation::Link {
+                temp_id: format!("m{idx}"),
+                parent: ItemRef::Temp("c".into()),
+                child: ItemRef::Id((*fid).clone()),
+                relation: SIMILARITY_MEMBER_RELATION.into(),
+                types: Vec::new(),
+                name: String::new(),
+                properties: [
+                    (SIM_RANK.into(), (idx as i64 + 1).into()),
+                    (SIM_SORT_ORDINAL.into(), (idx as i64 + 1).into()),
+                    (SIM_CLARITY_SCORE.into(), (95 - idx as i64 * 10).into()),
+                    (SIM_CLARITY_GRADE.into(), "high".into()),
+                    (SIM_EFFECTIVE_RESOLUTION.into(), (1920 * 1080).into()),
+                ]
+                .into(),
+                order: ItemOrderTarget::End,
+            });
+        }
+        library.apply(new_id(), None, muts).await.unwrap();
+    }
+
+    // 1. Create a user-saved Similar view literally named `"similar"` with custom seed!
+    let mut user_sim = preset_spec("similar");
+    user_sim.name = "similar".into();
+    for o in &mut user_sim.query.orders {
+        if let OrderKind::Random { seed } = &mut o.kind {
+            *seed = "user-custom-seed-do-not-touch".into();
+        }
+    }
+    let user_created = library
+        .view_store()
+        .create(new_id(), None, user_sim, true)
+        .await
+        .unwrap();
+    let user_view_id = user_created.created_items[CREATED_VIEW].clone();
+
+    // 2. Resolving built-in `"similar"` MUST NOT hijack the user's saved view AND MUST return
+    //    the fixed deterministic `CANONICAL_BUILTIN_SIMILAR_SEED` across repeated reopens!
+    let r1 = resolve_view_reference(&library, "similar").await.unwrap();
+    let r2 = resolve_view_reference(&library, "similar").await.unwrap();
+    assert_eq!(r1.persisted_item_id, None, "user-saved similar view must NOT hijack built-in alias");
+    assert_eq!(r1.spec, r2.spec, "unpersisted built-in similar must be deterministic across reopens");
+    let seed1 = r1
+        .spec
+        .query
+        .orders
+        .iter()
+        .find_map(|o| match &o.kind {
+            OrderKind::Random { seed } => Some(seed.as_str()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(seed1, CANONICAL_BUILTIN_SIMILAR_SEED);
+
+    let p1 = query_view_page_prefer_store(&library, &r1.spec, ViewQueryRequest::default(), &[])
+        .await
+        .unwrap();
+    let p2 = query_view_page_prefer_store(&library, &r2.spec, ViewQueryRequest::default(), &[])
+        .await
+        .unwrap();
+    let ids1: Vec<&str> = p1.rows.iter().map(|r| r.row_id.as_str()).collect();
+    let ids2: Vec<&str> = p2.rows.iter().map(|r| r.row_id.as_str()).collect();
+    assert_eq!(ids1, ids2, "reopening built-in similar without re-randomize must keep exact order");
+
+    // 3. Re-randomizing built-in `"similar"` with a malicious caller-supplied `mount` (publish: true)
+    //    MUST strip the mount, NEVER publish a mount, NEVER modify the user's saved view, and tag
+    //    the newly created built-in record with its canonical built-in external_id!
+    let mut caller_spec_with_mount = r1.spec.clone();
+    let native_def = presets::native_with_providers(&[]);
+    let native_query = presets::registry()
+        .unwrap()
+        .compile(&native_def.query)
+        .unwrap();
+    caller_spec_with_mount.mount = Some(trove_core::library::views::ViewMountSpec {
+        definition: native_def,
+        matching: native_query,
+        subroot: Vec::new(),
+        publish: true,
+    });
+    let random_idx = r1
+        .spec
+        .query
+        .orders
+        .iter()
+        .position(|o| matches!(o.kind, OrderKind::Random { .. }))
+        .unwrap();
+    let reply = execute_view_work(
+        &library,
+        ViewWork::ReRandomizeView {
+            session_id: "s-evil".into(),
+            view_id: "similar".into(),
+            generation: 1,
+            command_id: new_id(),
+            spec: Box::new(caller_spec_with_mount),
+            order_index: random_idx,
+            new_seed: "builtin-persisted-seed-42".into(),
+            scope: ItemQueryScope::All,
+            limit: 64,
+            display_fields: Vec::new(),
+        },
+    )
+    .await;
+    let builtin_item_id = match reply {
+        ViewReply::ReRandomized {
+            persisted_view_id,
+            updated_spec,
+            refresh_error,
+            ..
+        } => {
+            assert!(refresh_error.is_none());
+            assert!(
+                updated_spec.mount.is_none(),
+                "caller-supplied mount spec MUST NEVER be persisted or published via re-randomize"
+            );
+            persisted_view_id.expect("built-in similar must persist its own item_id")
+        }
+        other => panic!("expected ReRandomized, got {other:?}"),
+    };
+    assert_ne!(
+        builtin_item_id, user_view_id,
+        "built-in re-randomize must NOT mutate unrelated user-saved similar view"
+    );
+
+    // Verify stored built-in record has mount == None and canonical external_id tag.
+    let stored_builtin = library.view_store().get(builtin_item_id.clone()).await.unwrap();
+    assert!(stored_builtin.spec.mount.is_none());
+    let raw_item = library.get(builtin_item_id.clone()).await.unwrap();
+    assert_eq!(
+        raw_item
+            .properties
+            .get(catalog::EXTERNAL_ID_PROPERTY)
+            .and_then(|v| v.as_str()),
+        Some(builtin_view_external_id(BuiltinViewAlias::Similar).as_str())
+    );
+
+    // Verify user-saved view was completely untouched!
+    let stored_user = library.view_store().get(user_view_id).await.unwrap();
+    let user_seed = stored_user
+        .spec
+        .query
+        .orders
+        .iter()
+        .find_map(|o| match &o.kind {
+            OrderKind::Random { seed } => Some(seed.as_str()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(user_seed, "user-custom-seed-do-not-touch");
+
+    // Re-resolving `"similar"` now resolves the canonical persisted built-in record with `"builtin-persisted-seed-42"`!
+    let r3 = resolve_view_reference(&library, "similar").await.unwrap();
+    assert_eq!(r3.persisted_item_id.as_deref(), Some(builtin_item_id.as_str()));
+
+    // 4. Nonexistent UUID MUST fail with NotFound (NEVER creating a new view)!
+    let missing_uuid = new_id();
+    let missing_reply = execute_view_work(
+        &library,
+        ViewWork::ReRandomizeView {
+            session_id: "s-missing".into(),
+            view_id: missing_uuid,
+            generation: 1,
+            command_id: new_id(),
+            spec: Box::new(r3.spec.clone()),
+            order_index: random_idx,
+            new_seed: "should-not-create".into(),
+            scope: ItemQueryScope::All,
+            limit: 64,
+            display_fields: Vec::new(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        missing_reply,
+        ViewReply::ReRandomizeFailed { error, .. } if error.code == UiErrorCode::NotFound
+    ));
+
+    // 5. LiveViewSession in read-only mode rejects view.rerandomize without modifying persisted seed!
+    let sess = LiveViewSession::start_by_ref("s-ro-live", "similar", library.clone())
+        .await
+        .unwrap();
+    sess.set_read_only_ceiling(true).await.unwrap();
+    sess.dispatch(ViewIntent::RunAction {
+        action_key: "view.rerandomize".into(),
+        row_id: None,
+        command_id: "cmd-ro-live".into(),
+        payload: json!({ "new_seed": "must-never-persist" }),
+    })
+    .await
+    .unwrap();
+    let ro_snap = sess.snapshot().unwrap().view;
+    assert!(ro_snap.read_only_ceiling);
+    assert!(!ro_snap.capabilities.can_rerandomize);
+    assert!(ro_snap.pending_actions.is_empty());
+    let still_stored = library.view_store().get(builtin_item_id).await.unwrap();
+    let still_seed = still_stored
+        .spec
+        .query
+        .orders
+        .iter()
+        .find_map(|o| match &o.kind {
+            OrderKind::Random { seed } => Some(seed.as_str()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(still_seed, "builtin-persisted-seed-42");
+    sess.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_media_sequence_resolves_page_9_anchor_and_rejects_missing_deleted_anchor() {
+    let dir = tempfile::tempdir().unwrap();
+    let (owner, library) = open_local_library(&dir, "live-seq-page9").await;
+
+    // Seed 10 Works + 10 Files in a directory mount so with `page_limit = 1`, item #9 sits on
+    // PAGE 9 (strictly beyond the old 8-page cap)!
+    let mut work_ids = Vec::new();
+    let mut file_ids = Vec::new();
+    let providers = vec![ProviderViewSpec {
+        id: "stash".into(),
+        label: "Stash %2F".into(),
+        short_code: None,
+        layout: NativeViewLayout::SourceTree,
+        creator_role: None,
+        group_as_work_in_date_type: false,
+        date_keep_videos_flat: false,
+        date_source_label: None,
+        date_creator_split_at: None,
+    }];
+    for i in 1..=10u32 {
+        let title = format!("PageNine Item {i:02}");
+        let fname = format!("p9-{i:02}.jpg");
+        let rel_path = format!("data/{fname}");
+        let (wid, _, fid) = seed_located_work_file(
+            &library,
+            &title,
+            "stash",
+            DAY_TODAY_MS + i64::from(i) * 1_000,
+            Some(100 - i64::from(i) * 5),
+            &fname,
+            Some(("data", &rel_path)),
+        )
+        .await;
+        work_ids.push(wid);
+        file_ids.push(fid);
+    }
+
+    let native_def = presets::native_with_providers(&providers);
+    let native_query = presets::registry()
+        .unwrap()
+        .compile(&native_def.query)
+        .unwrap();
+    let native_spec = ViewSpec::for_mount("native", native_def, native_query, Vec::new(), false);
+    library
+        .view_store()
+        .create(new_id(), None, native_spec, true)
+        .await
+        .unwrap();
+
+    warm_search_until_ready(&owner, library.space(), None)
+        .await
+        .unwrap();
+
+    let target_work = &work_ids[8]; // 9th item -> strictly on page 9 when page_limit = 1!
+    let target_file = &file_ids[8];
+
+    // 1. View source with page_limit = 1 resolves page-9 anchor cleanly!
+    let mut rated_spec = preset_spec("rated");
+    rated_spec.query.orders = vec![ScopedOrder::field(
+        std::iter::empty::<&str>(),
+        "work.rating100",
+        OrderDirection::Desc,
+    )];
+    let view_res = resolve_media_sequence_for_source(
+        &library,
+        "s-p9-view",
+        1,
+        MediaSequenceSource::View {
+            view_id: "rated".into(),
+            spec: Box::new(rated_spec.clone()),
+            scope: ItemQueryScope::All,
+            read_version: None,
+            batch_member_ids: Vec::new(),
+        },
+        Some(target_work),
+        None,
+        None,
+        1,
+    )
+    .await
+    .expect("View source must resolve page-9 anchor cleanly");
+    assert_eq!(
+        view_res
+            .window
+            .sequence
+            .get(view_res.group_index, view_res.member_index)
+            .unwrap()
+            .file_id,
+        *target_file
+    );
+
+    // 2. Search source with page_limit = 1 resolves page-9 anchor (NO 8-page cap)!
+    let search_res = resolve_media_sequence_for_source(
+        &library,
+        "s-p9-search",
+        2,
+        MediaSequenceSource::Search {
+            query_text: "PageNine Item".into(),
+            scope: ItemQueryScope::All,
+        },
+        Some(target_work),
+        None,
+        None,
+        1,
+    )
+    .await
+    .expect("Search source must resolve page-9 anchor beyond old 8-page cap");
+    assert_eq!(
+        search_res
+            .window
+            .sequence
+            .get(search_res.group_index, search_res.member_index)
+            .unwrap()
+            .file_id,
+        *target_file
+    );
+
+    // 3. Directory source (`stash`) with page_limit = 1 resolves page-9 anchor (NO 8-page cap)!
+    let stash_resolved = resolve_view_reference(&library, "stash").await.unwrap();
+    let dir_res = resolve_media_sequence_for_source(
+        &library,
+        "s-p9-dir",
+        3,
+        MediaSequenceSource::View {
+            view_id: stash_resolved.view_id.clone(),
+            spec: Box::new(stash_resolved.spec.clone()),
+            scope: ItemQueryScope::All,
+            read_version: None,
+            batch_member_ids: Vec::new(),
+        },
+        None,
+        None,
+        Some(target_file),
+        1,
+    )
+    .await
+    .expect("Directory source must resolve page-9 anchor beyond old 8-page cap");
+    assert_eq!(
+        dir_res
+            .window
+            .sequence
+            .get(dir_res.group_index, dir_res.member_index)
+            .unwrap()
+            .file_id,
+        *target_file
+    );
+
+    // 4. Missing / deleted anchor MUST return NotFound / VersionChanged and NEVER fall back to item 0!
+    let missing_id = new_id();
+    let err_view = resolve_media_sequence_for_source(
+        &library,
+        "s-miss-view",
+        4,
+        MediaSequenceSource::View {
+            view_id: "rated".into(),
+            spec: Box::new(rated_spec),
+            scope: ItemQueryScope::All,
+            read_version: None,
+            batch_member_ids: Vec::new(),
+        },
+        Some(&missing_id),
+        None,
+        None,
+        2,
+    )
+    .await
+    .expect_err("missing View anchor must NOT fall back to item 0");
+    assert!(
+        matches!(err_view.code, UiErrorCode::NotFound | UiErrorCode::VersionChanged),
+        "expected NotFound or VersionChanged, got {:?}",
+        err_view.code
+    );
+
+    let err_search = resolve_media_sequence_for_source(
+        &library,
+        "s-miss-search",
+        5,
+        MediaSequenceSource::Search {
+            query_text: "PageNine Item".into(),
+            scope: ItemQueryScope::All,
+        },
+        Some(&missing_id),
+        None,
+        None,
+        2,
+    )
+    .await
+    .expect_err("missing Search anchor must NOT fall back to item 0");
+    assert_eq!(err_search.code, UiErrorCode::NotFound);
+
+    let err_dir = resolve_media_sequence_for_source(
+        &library,
+        "s-miss-dir",
+        6,
+        MediaSequenceSource::View {
+            view_id: stash_resolved.view_id,
+            spec: Box::new(stash_resolved.spec),
+            scope: ItemQueryScope::All,
+            read_version: None,
+            batch_member_ids: Vec::new(),
+        },
+        None,
+        None,
+        Some(&missing_id),
+        2,
+    )
+    .await
+    .expect_err("missing Directory anchor must NOT fall back to item 0");
+    assert_eq!(err_dir.code, UiErrorCode::NotFound);
 }

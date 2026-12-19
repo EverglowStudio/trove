@@ -350,6 +350,10 @@ pub struct JobTargetRowState {
     pub projected: bool,
     pub excluded: bool,
     pub observation_stale: bool,
+    /// True after a target leaves the live `active_targets` slice while awaiting durable
+    /// `ListJobTargets` confirmation (never fabricated as succeeded/100% before durable proof).
+    #[serde(default)]
+    pub awaiting_durable_reconcile: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_label: Option<String>,
     pub stage_meters: Vec<StageMeterView>,
@@ -1102,8 +1106,10 @@ pub struct ActivitySession {
     job_observation_guards: BTreeMap<String, ObservationGuard>,
     target_observation_guards: BTreeMap<(String, String), ObservationGuard>,
     /// Tracks target keys currently present in the latest live `active_targets` slice per job
-    /// so completing targets that leave the active set are reconciled into terminal state (D02).
+    /// so targets leaving the active set are reconciled against durable `ListJobTargets` (D02).
     active_target_keys: BTreeMap<String, BTreeSet<String>>,
+    /// Departed target keys per job still awaiting durable confirmation (may live on later pages).
+    pending_departed_targets: BTreeMap<String, BTreeSet<String>>,
     /// Jobs whose target rows had live departures and should reconcile durable target counts.
     dirty_targets_jobs: BTreeSet<String>,
     /// Per-job replaceable slot for target reconciliation queries.
@@ -1133,6 +1139,7 @@ impl ActivitySession {
             job_observation_guards: BTreeMap::new(),
             target_observation_guards: BTreeMap::new(),
             active_target_keys: BTreeMap::new(),
+            pending_departed_targets: BTreeMap::new(),
             dirty_targets_jobs: BTreeSet::new(),
             target_reconcile_slots: BTreeMap::new(),
             focused_run_command_id: None,
@@ -1204,6 +1211,8 @@ impl ActivitySession {
             let durable_supersedes_progress = !has_live_obs
                 || incoming_terminal
                 || newer_attempt
+                || (prev_progress.state == ObservedJobState::Paused
+                    && incoming.progress.state.is_active())
                 || (incoming.progress.state == ObservedJobState::Paused
                     && (prev_progress.observation_stale
                         || prev_progress.state == ObservedJobState::Paused));
@@ -1244,13 +1253,20 @@ impl ActivitySession {
         }
     }
 
-    fn merge_target(&mut self, run_command_id: &str, target: JobTargetRowState) {
+    fn merge_target(&mut self, run_command_id: &str, mut target: JobTargetRowState) {
         let guard = self
             .target_observation_guards
             .entry((run_command_id.to_owned(), target.target_key.clone()))
             .or_default();
         if !guard.accept(&target.watermark) {
             return;
+        }
+        target.awaiting_durable_reconcile = false;
+        if let Some(pending) = self.pending_departed_targets.get_mut(run_command_id) {
+            pending.remove(&target.target_key);
+            if pending.is_empty() {
+                self.pending_departed_targets.remove(run_command_id);
+            }
         }
         if let Some(job) = self.jobs.get_mut(run_command_id) {
             job.targets.insert(target.target_key.clone(), target);
@@ -1261,6 +1277,13 @@ impl ActivitySession {
     /// to reject terminal durable counts, while preserving live metering on targets that
     /// are STILL actively streaming (D02).
     fn merge_durable_target(&mut self, run_command_id: &str, mut target: JobTargetRowState) {
+        target.awaiting_durable_reconcile = false;
+        if let Some(pending) = self.pending_departed_targets.get_mut(run_command_id) {
+            pending.remove(&target.target_key);
+            if pending.is_empty() {
+                self.pending_departed_targets.remove(run_command_id);
+            }
+        }
         let terminal = is_target_terminal(&target);
         let currently_active = self
             .active_target_keys
@@ -1297,12 +1320,13 @@ impl ActivitySession {
     fn dispatch_target_reconcile(
         &mut self,
         run_command_id: &str,
+        after_target_key: String,
         cx: &mut Context<ActivityWork, ActivityFact>,
     ) {
         let work = ActivityWork::ListJobTargets {
             workspace_id: self.workspace_id.clone(),
             run_command_id: run_command_id.to_owned(),
-            after_target_key: String::new(),
+            after_target_key,
             limit: 64,
         };
         if let Some(old_slot) = self.target_reconcile_slots.remove(run_command_id) {
@@ -1320,10 +1344,12 @@ impl ActivitySession {
         {
             job.progress.mark_stale_disconnected();
             for target in job.targets.values_mut() {
-                target.observation_stale = true;
-                target.eta_seconds = None;
-                target.rate_per_sec = None;
-                target.waiting_reason = WaitingReason::Disconnected;
+                if !is_target_terminal(target) {
+                    target.observation_stale = true;
+                    target.eta_seconds = None;
+                    target.rate_per_sec = None;
+                    target.waiting_reason = WaitingReason::Disconnected;
+                }
             }
             cx.fact(ActivityFact::ObservationMarkedStale { key: key.clone() });
         }
@@ -1626,34 +1652,33 @@ impl Feature for ActivitySession {
                     }
 
                     if !departed_keys.is_empty() {
+                        let mut unresolved_departed = Vec::new();
                         if let Some(job) = self.jobs.get_mut(&key.run_command_id) {
                             for dep_key in &departed_keys {
                                 if let Some(target) = job.targets.get_mut(dep_key) {
+                                    // Clear stale live speed/ETA immediately, NEVER fabricating
+                                    // `sealed = true` or `100%` / `"done"` before durable proof!
                                     clear_target_live_rates(target);
                                     if !is_target_terminal(target) {
-                                        target.sealed = true;
-                                        target.phase = if is_terminal
-                                            && job.progress.state == ObservedJobState::Failed
-                                        {
-                                            "failed".into()
-                                        } else if is_terminal
-                                            && job.progress.state == ObservedJobState::Cancelled
-                                        {
-                                            "cancelled".into()
-                                        } else {
-                                            "done".into()
-                                        };
-                                        if let Some(tot) = target.total {
-                                            target.completed = target.completed.max(tot);
-                                            target.percent = Some(100.0);
-                                        }
+                                        target.awaiting_durable_reconcile = true;
+                                        unresolved_departed.push(dep_key.clone());
                                     }
                                 }
                             }
                         }
+                        if !unresolved_departed.is_empty() {
+                            self.pending_departed_targets
+                                .entry(key.run_command_id.clone())
+                                .or_default()
+                                .extend(unresolved_departed);
+                        }
                         self.dirty_targets_jobs.insert(key.run_command_id.clone());
                         if job_expanded {
-                            self.dispatch_target_reconcile(&key.run_command_id, cx);
+                            self.dispatch_target_reconcile(
+                                &key.run_command_id,
+                                String::new(),
+                                cx,
+                            );
                         }
                     }
 
@@ -1752,7 +1777,12 @@ impl Feature for ActivitySession {
                     run_command_id,
                     expanded,
                 } => {
-                    let was_dirty = *expanded && self.dirty_targets_jobs.remove(run_command_id);
+                    let was_dirty = *expanded
+                        && (self.dirty_targets_jobs.contains(run_command_id)
+                            || self
+                                .pending_departed_targets
+                                .get(run_command_id)
+                                .is_some_and(|s| !s.is_empty()));
                     let should_load = if let Some(job) = self.jobs.get_mut(run_command_id) {
                         job.expanded = *expanded;
                         *expanded && (job.targets.is_empty() || was_dirty)
@@ -1760,7 +1790,7 @@ impl Feature for ActivitySession {
                         false
                     };
                     if should_load {
-                        self.dispatch_target_reconcile(run_command_id, cx);
+                        self.dispatch_target_reconcile(run_command_id, String::new(), cx);
                     }
                 }
                 ActivityIntent::FocusOrLoadJob { run_command_id } => {
@@ -1966,36 +1996,69 @@ impl Feature for ActivitySession {
                     if self.target_reconcile_slots.get(run_command_id) == Some(id) {
                         self.target_reconcile_slots.remove(run_command_id);
                     }
-                    self.dirty_targets_jobs.remove(run_command_id);
                     if let Some(job) = self.jobs.get_mut(run_command_id)
                         && !*append
                     {
                         let active_keys = self.active_target_keys.get(run_command_id);
                         let incoming_keys: BTreeSet<&str> =
                             targets.iter().map(|t| t.target_key.as_str()).collect();
-                        // Preserve currently streaming live targets AND already-reconciled terminal
-                        // targets from earlier paginated windows while replacing stale page-1 rows.
+                        // Preserve currently streaming live targets, already-reconciled terminal
+                        // targets from earlier windows, and departed targets still awaiting
+                        // durable confirmation on subsequent pages.
                         job.targets.retain(|key, existing| {
                             active_keys.is_some_and(|set| set.contains(key))
-                                || (is_target_terminal(existing)
+                                || ((is_target_terminal(existing)
+                                    || existing.awaiting_durable_reconcile)
                                     && !incoming_keys.contains(key.as_str()))
                         });
                     }
                     for target in targets {
                         self.merge_durable_target(run_command_id, target.clone());
                     }
-                    if let Some(job) = self.jobs.get_mut(run_command_id) {
-                        job.next_target_cursor = next_target_key.clone();
-                        job.has_more_targets =
-                            next_target_key.as_ref().is_some_and(|c| !c.is_empty());
+                    let next_cursor = next_target_key
+                        .as_ref()
+                        .filter(|c| !c.is_empty())
+                        .cloned();
+                    let expanded = if let Some(job) = self.jobs.get_mut(run_command_id) {
+                        job.next_target_cursor = next_cursor.clone();
+                        job.has_more_targets = next_cursor.is_some();
+                        job.expanded
+                    } else {
+                        false
+                    };
+
+                    let has_unresolved_departed = self
+                        .pending_departed_targets
+                        .get(run_command_id)
+                        .is_some_and(|pending| !pending.is_empty());
+                    if has_unresolved_departed {
+                        if let Some(cursor) = next_cursor
+                            && expanded
+                        {
+                            self.dispatch_target_reconcile(run_command_id, cursor, cx);
+                        } else if next_target_key.as_ref().is_none_or(|c| c.is_empty()) {
+                            // Exhausted all durable pages; clear pending flags on any unfound entries.
+                            if let Some(remaining) =
+                                self.pending_departed_targets.remove(run_command_id)
+                                && let Some(job) = self.jobs.get_mut(run_command_id)
+                            {
+                                for k in remaining {
+                                    if let Some(target) = job.targets.get_mut(&k) {
+                                        target.awaiting_durable_reconcile = false;
+                                    }
+                                }
+                            }
+                            self.dirty_targets_jobs.remove(run_command_id);
+                        }
+                    } else {
+                        self.dirty_targets_jobs.remove(run_command_id);
                     }
                 }
                 ActivityReply::JobControlApplied { job } => {
                     let run_id = job.run_command_id.clone();
-                    let resumed_active = matches!(
-                        job.progress.state,
-                        ObservedJobState::Running | ObservedJobState::Draining
-                    );
+                    // Re-attach live observation for ANY active resumed state (`Pending` / `Queued`
+                    // / `Running` / `Draining`), since newly admitted resumes return `Pending`!
+                    let resumed_active = job.progress.state.is_active();
                     self.merge_job((**job).clone());
                     if resumed_active {
                         let keys_to_rewatch: Vec<JobObservationKey> = self

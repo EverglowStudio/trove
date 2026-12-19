@@ -2618,6 +2618,10 @@ fn management_subscription_ops_groups_run_now_and_paid_sync() {
                 subscription_id: "sub-1".into(),
                 revision: 1,
                 draft: good_draft,
+                draft_dirty: false,
+                draft_base_revision: None,
+                draft_conflict: false,
+                server_revision: Some(1),
                 next_check_at_ms: Some(1_000_000),
                 next_run_at_ms: Some(1_000_000),
                 blocked_reason: None,
@@ -4606,6 +4610,10 @@ fn subscriptions_run_now_failure_refresh_persistence_and_mismatched_receipt() {
         subscription_id: "sub-rn".into(),
         revision: 5,
         draft: sample_subscription_draft("provider-a", acct, "creator-rn"),
+        draft_dirty: false,
+        draft_base_revision: None,
+        draft_conflict: false,
+        server_revision: Some(5),
         next_check_at_ms: None,
         next_run_at_ms: None,
         blocked_reason: None,
@@ -5937,6 +5945,10 @@ fn management_ops_exposes_authoritative_eligibility_and_batch_counts() {
                 subscription_id: "sub-elig".into(),
                 revision: 2,
                 draft: sample_subscription_draft("provider-a", acct, "creator-1"),
+                draft_dirty: false,
+                draft_base_revision: None,
+                draft_conflict: false,
+                server_revision: Some(2),
                 next_check_at_ms: None,
                 next_run_at_ms: None,
                 blocked_reason: None,
@@ -6006,6 +6018,7 @@ fn management_ops_exposes_authoritative_eligibility_and_batch_counts() {
     // Settled SyncLiveProgress clears active RunNow & cancel controls!
     let settled = sub_store.send(SubscriptionOpsIntent::SyncLiveProgress {
         subscription_id: "sub-elig".into(),
+        run_command_id: Some("run-777".into()),
         progress: None,
         settled: true,
     });
@@ -6877,6 +6890,7 @@ fn activity_live_observed_run_cancel_target_departure_reconcile_and_heartbeat_st
         projected: sealed,
         excluded: false,
         observation_stale: false,
+        awaiting_durable_reconcile: false,
         failure_label: None,
         stage_meters: Vec::new(),
     };
@@ -6969,9 +6983,13 @@ fn activity_live_observed_run_cancel_target_departure_reconcile_and_heartbeat_st
         .find(|j| j.run_command_id == "job-obs-cancel")
         .unwrap();
     let target_a = &job_after_a.targets["target-A"];
-    assert!(target_a.sealed);
-    assert_eq!(target_a.rate_per_sec, None, "stale speed on completed target A must be cleared");
-    assert_eq!(target_a.eta_seconds, None, "stale ETA on completed target A must be cleared");
+    assert!(
+        !target_a.sealed,
+        "departed target A must NOT be fabricated as sealed/done before durable confirmation"
+    );
+    assert!(target_a.awaiting_durable_reconcile);
+    assert_eq!(target_a.rate_per_sec, None, "stale speed on departed target A must be cleared");
+    assert_eq!(target_a.eta_seconds, None, "stale ETA on departed target A must be cleared");
 
     // Durable ListJobTargets reconcile was triggered! Feed durable page 1 (with watermark gen=0)
     // and page 2 (`append: true`) -> terminal target A MUST be accepted and survive pagination
@@ -7163,6 +7181,10 @@ fn subscriptions_settlement_refreshes_final_stats_in_place_and_surfaces_next_run
                 subscription_id: "sub-settle".into(),
                 revision: 4,
                 draft: original_draft.clone(),
+                draft_dirty: false,
+                draft_base_revision: None,
+                draft_conflict: false,
+                server_revision: Some(4),
                 next_check_at_ms: Some(5_000_000),
                 next_run_at_ms: Some(5_000_000),
                 blocked_reason: None,
@@ -7199,6 +7221,7 @@ fn subscriptions_settlement_refreshes_final_stats_in_place_and_surfaces_next_run
     // and immediately triggers targeted `RefreshSubscriptionStats`!
     let settled = store.send(SubscriptionOpsIntent::SyncLiveProgress {
         subscription_id: "sub-settle".into(),
+        run_command_id: Some("run-next".into()),
         progress: None,
         settled: true,
     });
@@ -7244,6 +7267,7 @@ fn subscriptions_settlement_refreshes_final_stats_in_place_and_surfaces_next_run
         SubscriptionOpsReply::SubscriptionStatsRefreshed {
             subscription_id: "sub-settle".into(),
             revision: Some(5),
+            draft: None,
             next_check_at_ms: Some(9_999_000),
             blocked_reason: None,
             last_settled_run: Some(final_run.clone()),
@@ -7336,4 +7360,855 @@ fn batch_works_view_spec_chunks_large_work_id_lists_validly() {
     assert_eq!(spec.source, ViewSource::Works);
     assert!(spec.validate().is_ok());
     assert!(matches!(spec.query.predicate, Some(AppPredicate::Any(_))));
+}
+
+// ============================================================================
+// 23. Review Regression Tests (P0/P1 Hardening)
+// ============================================================================
+
+#[test]
+fn view_session_rerandomize_enforces_read_only_write_auth_non_replaceable_commands_and_refresh_error_separation() {
+    let mut store = Store::new(ViewSession::new("s-rr-auth", "similar", preset_spec("similar")));
+
+    // 1. Read-only ceiling MUST reject view.rerandomize before emitting any ViewWork!
+    let ro = store.send(ViewIntent::SetReadOnlyCeiling { read_only: true });
+    assert!(!ro.view.capabilities.can_rerandomize);
+    assert!(!ro.view.capabilities.can_edit_view);
+    assert!(!ro.view.capabilities.can_rate);
+
+    let denied_ro = store.send(ViewIntent::RunAction {
+        action_key: "view.rerandomize".into(),
+        row_id: None,
+        command_id: "cmd-ro-blocked".into(),
+        payload: serde_json::json!({ "new_seed": "seed-blocked-ro" }),
+    });
+    assert!(denied_ro.step.effects.is_empty());
+    assert!(denied_ro.view.pending_actions.is_empty());
+    assert!(denied_ro.step.facts.iter().any(|f| matches!(
+        f,
+        ViewFact::ActionFailed { command_id, error, .. }
+            if command_id == "cmd-ro-blocked" && error.code == UiErrorCode::PermissionDenied
+    )));
+
+    // 2. Missing write authorization MUST also reject view.rerandomize!
+    let _ = store.send(ViewIntent::SetReadOnlyCeiling { read_only: false });
+    let no_write = store.send(ViewIntent::SetWriteAuthorization {
+        can_write_views: false,
+    });
+    assert!(!no_write.view.capabilities.can_rerandomize);
+    let denied_write = store.send(ViewIntent::RunAction {
+        action_key: "view.rerandomize".into(),
+        row_id: None,
+        command_id: "cmd-no-write".into(),
+        payload: serde_json::json!({ "new_seed": "seed-blocked-write" }),
+    });
+    assert!(denied_write.step.effects.is_empty());
+    assert!(denied_write.view.pending_actions.is_empty());
+    assert!(denied_write.step.facts.iter().any(|f| matches!(
+        f,
+        ViewFact::ActionFailed { command_id, error, .. }
+            if command_id == "cmd-no-write" && error.code == UiErrorCode::PermissionDenied
+    )));
+
+    // 3. Re-enable write auth & dispatch TWO rapid re-randomize commands ->
+    //    BOTH run as non-replaceable tasks (neither cancels the first!) and neither strands in pending_actions!
+    let _ = store.send(ViewIntent::SetWriteAuthorization {
+        can_write_views: true,
+    });
+    let r1 = store.send(ViewIntent::RunAction {
+        action_key: "view.rerandomize".into(),
+        row_id: None,
+        command_id: "cmd-rr-1".into(),
+        payload: serde_json::json!({ "new_seed": "seed-111" }),
+    });
+    let tid1 = match &r1.step.effects[0] {
+        Effect::Run {
+            id,
+            work: ViewWork::ReRandomizeView { command_id, .. },
+        } if command_id == "cmd-rr-1" => *id,
+        other => panic!("expected ReRandomizeView cmd-rr-1, got {other:?}"),
+    };
+    let r2 = store.send(ViewIntent::RunAction {
+        action_key: "view.rerandomize".into(),
+        row_id: None,
+        command_id: "cmd-rr-2".into(),
+        payload: serde_json::json!({ "new_seed": "seed-222" }),
+    });
+    assert!(
+        !r2.step
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::Cancel { id } if *id == tid1)),
+        "second re-randomize click MUST NOT cancel first durable write task"
+    );
+    let tid2 = r2
+        .step
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Run {
+                id,
+                work: ViewWork::ReRandomizeView { command_id, .. },
+            } if command_id == "cmd-rr-2" => Some(*id),
+            _ => None,
+        })
+        .expect("second ReRandomizeView must be dispatched");
+    assert_eq!(r2.view.pending_actions, vec!["cmd-rr-1", "cmd-rr-2"]);
+
+    // Advance view generation via layout/query change BEFORE replies arrive ->
+    // durable receipts MUST NOT be dropped!
+    let _ = store.send(ViewIntent::EnterSearch);
+    let _ = store.send(ViewIntent::ExitSearch);
+
+    // 4. First commit succeeds, second commit succeeds with a post-persist refresh_error:
+    //    BOTH clear pending_actions, BOTH emit ViewReRandomized, and refresh_error emits RefreshFailed
+    //    (NEVER ActionFailed)!
+    let mut spec1 = preset_spec("similar");
+    for o in &mut spec1.query.orders {
+        if let OrderKind::Random { seed } = &mut o.kind {
+            *seed = "seed-111".into();
+        }
+    }
+    let mut spec2 = preset_spec("similar");
+    for o in &mut spec2.query.orders {
+        if let OrderKind::Random { seed } = &mut o.kind {
+            *seed = "seed-222".into();
+        }
+    }
+
+    let done1 = store.receive(
+        tid1,
+        ViewReply::ReRandomized {
+            generation: 1, // strictly stale generation!
+            command_id: "cmd-rr-1".into(),
+            persisted_view_id: Some("01950000-0000-7000-8000-0000000000aa".into()),
+            updated_spec: Box::new(spec1),
+            rerandomized_scope: vec!["similarity".into(), "savingsBand".into()],
+            new_seed: "seed-111".into(),
+            new_version: ver(10),
+            read_version: Some(read_ver(10)),
+            page: Some(ResidentPage {
+                sections: Vec::new(),
+                rows: Vec::new(),
+                next_cursor: None,
+                prev_cursor: None,
+                has_more: false,
+                has_previous: false,
+            }),
+            total_rows: Some(0),
+            refresh_error: None,
+        },
+    );
+    assert_eq!(done1.view.pending_actions, vec!["cmd-rr-2"]);
+    assert_eq!(done1.view.definition_version, Some(ver(10)));
+    assert!(done1.step.facts.iter().any(|f| matches!(
+        f,
+        ViewFact::ViewReRandomized { command_id, new_seed, .. }
+            if command_id == "cmd-rr-1" && new_seed == "seed-111"
+    )));
+
+    let done2 = store.receive(
+        tid2,
+        ViewReply::ReRandomized {
+            generation: 2, // strictly stale generation!
+            command_id: "cmd-rr-2".into(),
+            persisted_view_id: Some("01950000-0000-7000-8000-0000000000aa".into()),
+            updated_spec: Box::new(spec2),
+            rerandomized_scope: vec!["similarity".into(), "savingsBand".into()],
+            new_seed: "seed-222".into(),
+            new_version: ver(11),
+            read_version: None,
+            page: None,
+            total_rows: None,
+            refresh_error: Some(UiError::new(
+                UiErrorCode::Unavailable,
+                "follow-up query temporarily unavailable",
+            )),
+        },
+    );
+    assert!(done2.view.pending_actions.is_empty());
+    assert_eq!(done2.view.definition_version, Some(ver(11)));
+    assert!(done2.view.last_refresh_error.is_some());
+    assert!(done2.step.facts.iter().any(|f| matches!(
+        f,
+        ViewFact::ViewReRandomized { command_id, new_seed, new_version, .. }
+            if command_id == "cmd-rr-2" && new_seed == "seed-222" && *new_version == ver(11)
+    )));
+    assert!(done2.step.facts.iter().any(|f| matches!(
+        f,
+        ViewFact::RefreshFailed { command_id, error, .. }
+            if command_id.as_deref() == Some("cmd-rr-2") && error.code == UiErrorCode::Unavailable
+    )));
+    assert!(
+        !done2
+            .step
+            .facts
+            .iter()
+            .any(|f| matches!(f, ViewFact::ActionFailed { .. })),
+        "post-persist refresh failure MUST NOT falsely report the durable write as failed"
+    );
+}
+
+#[test]
+fn subscriptions_dirty_draft_pins_base_revision_flags_conflict_and_preserves_occ_on_settlement_refresh() {
+    let mut store = Store::new(SubscriptionOps::new("node-1", "ws-1"));
+    let acct = "01950000-0000-7000-8000-0000000000f1";
+
+    let lg = store.send(SubscriptionOpsIntent::LoadProviderGroups);
+    let lg_tid = match &lg.step.effects[0] {
+        Effect::Run { id, .. } => *id,
+        _ => panic!("expected ListProviderGroups"),
+    };
+    let _ = store.receive(
+        lg_tid,
+        SubscriptionOpsReply::ProviderGroupsLoaded {
+            node_id: Some("node-1".into()),
+            groups: vec![sample_provider_group("provider-a", vec![(acct, true)])],
+        },
+    );
+
+    let base_draft = sample_subscription_draft("provider-a", acct, "creator-occ");
+    let gp = store.send(SubscriptionOpsIntent::LoadGroupPage {
+        provider_id: "provider-a".into(),
+        reset: true,
+    });
+    let gp_tid = match &gp.step.effects[0] {
+        Effect::Run { id, .. } => *id,
+        _ => panic!("expected ListGroupSubscriptions"),
+    };
+    let _ = store.receive(
+        gp_tid,
+        SubscriptionOpsReply::GroupPageLoaded {
+            provider_id: "provider-a".into(),
+            entries: vec![SubscriptionRowState {
+                subscription_id: "sub-occ".into(),
+                revision: 4,
+                draft: base_draft.clone(),
+                draft_dirty: false,
+                draft_base_revision: None,
+                draft_conflict: false,
+                server_revision: Some(4),
+                next_check_at_ms: Some(1_000_000),
+                next_run_at_ms: Some(1_000_000),
+                blocked_reason: None,
+                effective_route: EffectiveRouteDisplay {
+                    source: EffectiveRouteSource::SubscriptionConfig,
+                    choice: Some(RouteChoiceValue::Direct),
+                    ready: true,
+                    unavailable_reason: None,
+                },
+                active_run_command_id: Some("run-occ-1".into()),
+                active_route_choice: Some(RouteChoiceValue::Direct),
+                live_progress: None,
+                run_now: None,
+                can_withdraw_pending: false,
+                can_cancel_active_job: true,
+                observation_key: None,
+                last_settled_run: None,
+                settled_quarantine_count: 0,
+                run_history: Vec::new(),
+            }],
+            next_cursor: None,
+            append: false,
+        },
+    );
+
+    // User edits config locally at base revision 4 (marks draft dirty).
+    let mut edited_draft = base_draft.clone();
+    edited_draft.config.interval_secs = 7200;
+    let edited = store.send(SubscriptionOpsIntent::EditSubscriptionDraft {
+        subscription_id: "sub-occ".into(),
+        draft: Box::new(edited_draft.clone()),
+    });
+    let row_dirty = &edited.view.groups[0].entries[0];
+    assert!(row_dirty.draft_dirty);
+    assert_eq!(row_dirty.revision, 4);
+    assert_eq!(row_dirty.draft_base_revision, Some(4));
+    assert!(!row_dirty.draft_conflict);
+
+    // Meanwhile another client saves revision 5 AND run settles -> settlement refresh arrives!
+    let settled = store.send(SubscriptionOpsIntent::SyncLiveProgress {
+        subscription_id: "sub-occ".into(),
+        run_command_id: Some("run-occ-1".into()),
+        progress: None,
+        settled: true,
+    });
+    let refresh_tid = settled
+        .step
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Run {
+                id,
+                work: SubscriptionOpsWork::RefreshSubscriptionStats { .. },
+            } => Some(*id),
+            _ => None,
+        })
+        .expect("settlement must trigger RefreshSubscriptionStats");
+    let mut other_client_draft = base_draft;
+    other_client_draft.config.interval_secs = 1800;
+    let after_refresh = store.receive(
+        refresh_tid,
+        SubscriptionOpsReply::SubscriptionStatsRefreshed {
+            subscription_id: "sub-occ".into(),
+            revision: Some(5),
+            draft: Some(Box::new(other_client_draft)),
+            next_check_at_ms: Some(9_000_000),
+            blocked_reason: None,
+            last_settled_run: Some(SettledRunSummary {
+                command_id: "run-occ-1".into(),
+                started_at_ms: 100,
+                finished_at_ms: Some(200),
+                state: "completed".into(),
+                published: 4,
+                failed: 0,
+                skipped: 0,
+                projection_quarantined: 0,
+                diagnostic_label: None,
+            }),
+            settled_quarantine_count: 0,
+            run_history: Vec::new(),
+        },
+    );
+    let row_after = &after_refresh.view.groups[0].entries[0];
+    assert_eq!(
+        row_after.revision, 4,
+        "settlement refresh MUST NOT advance row.revision while draft is dirty"
+    );
+    assert_eq!(row_after.draft_base_revision, Some(4));
+    assert_eq!(row_after.server_revision, Some(5));
+    assert!(
+        row_after.draft_conflict,
+        "server revision change during dirty edit MUST flag draft_conflict"
+    );
+    assert_eq!(
+        row_after.draft.config.interval_secs, 7200,
+        "dirty local draft MUST remain preserved"
+    );
+    assert_eq!(row_after.last_settled_run.as_ref().unwrap().published, 4);
+
+    // Submitting UpdateSubscription MUST send the dirty draft's original expected_revision (4),
+    // even if a caller passes a bumped revision (5)!
+    let submit = store.send(SubscriptionOpsIntent::UpdateSubscription {
+        command_id: "cmd-save-occ".into(),
+        provider_id: "provider-a".into(),
+        subscription_id: "sub-occ".into(),
+        expected_revision: 5,
+        config: Box::new(edited_draft.config.clone()),
+    });
+    match &submit.step.effects[0] {
+        Effect::Run {
+            work:
+                SubscriptionOpsWork::UpdateSubscription {
+                    expected_revision, ..
+                },
+            ..
+        } => {
+            assert_eq!(
+                *expected_revision, 4,
+                "dirty draft submission MUST send original base_revision=4 for OCC conflict detection"
+            );
+        }
+        other => panic!("expected UpdateSubscription work, got {other:?}"),
+    }
+}
+
+#[test]
+fn media_stage_delayed_boundary_response_ignored_after_backward_navigation() {
+    let mut stage = Store::new(MediaStageSession::new("pane-delay-boundary"));
+    let mk = |id: &str| MediaOpenTarget {
+        session_id: "s-bd".into(),
+        query_generation: 1,
+        row_id: id.into(),
+        title: id.into(),
+        work_id: Some(id.into()),
+        artifact_id: Some(format!("a-{id}")),
+        binding_id: Some(format!("b-{id}")),
+        file_id: format!("f-{id}"),
+        expected_hash: format!("h-{id}"),
+        expected_size: 100,
+        alias_occurrence: None,
+        media_kind: MediaItemKind::Image,
+    };
+
+    let page1 = MediaSequenceWindow {
+        sequence: MediaSequence::Works {
+            groups: vec![
+                WorkMediaGroup {
+                    work_id: "w-1".into(),
+                    title: "W1".into(),
+                    rating100: None,
+                    members: vec![mk("w-1")],
+                },
+                WorkMediaGroup {
+                    work_id: "w-2".into(),
+                    title: "W2".into(),
+                    rating100: None,
+                    members: vec![mk("w-2")],
+                },
+            ],
+        },
+        source: Some(Box::new(MediaSequenceSource::Search {
+            query_text: "test".into(),
+            scope: trove_core::library::ItemQueryScope::All,
+        })),
+        prev_cursor: None,
+        next_cursor: Some("cursor-page-2".into()),
+        has_prev_page: false,
+        has_next_page: true,
+    };
+
+    // Open anchored on w-2 (last item of page 1).
+    let _ = stage.send(MediaStageIntent::OpenPagedSequence {
+        window: Box::new(page1),
+        group_index: 1,
+        member_index: 0,
+    });
+    assert_eq!(stage.state().current_target().unwrap().file_id, "f-w-2");
+
+    // Step forward at boundary -> requests page 2 (`request_id`).
+    let req = stage.send(MediaStageIntent::NavigateNextItem);
+    let req_id = req
+        .step
+        .facts
+        .iter()
+        .find_map(|f| match f {
+            MediaStageFact::SequenceBoundaryRequested {
+                request_id,
+                direction: SequenceContinuationDirection::Next,
+                ..
+            } => Some(*request_id),
+            _ => None,
+        })
+        .expect("must emit Next boundary request");
+
+    // Before page 2 arrives, user navigates BACKWARD to w-1!
+    let back = stage.send(MediaStageIntent::NavigatePrevItem);
+    assert_eq!(back.view.current_target.as_ref().unwrap().file_id, "f-w-1");
+    let gen_after_back = stage.state().media_generation();
+
+    // Delayed Next boundary response arrives -> MUST be completely ignored!
+    let delayed = stage.send(MediaStageIntent::ApplySequenceBoundary {
+        request_id: req_id,
+        direction: SequenceContinuationDirection::Next,
+        page: MediaSequence::Works {
+            groups: vec![WorkMediaGroup {
+                work_id: "w-3".into(),
+                title: "W3".into(),
+                rating100: None,
+                members: vec![mk("w-3")],
+            }],
+        },
+        prev_cursor: None,
+        next_cursor: None,
+        has_more_in_direction: false,
+    });
+    assert!(delayed.step.facts.is_empty());
+    assert_eq!(stage.state().media_generation(), gen_after_back);
+    assert_eq!(
+        stage.state().current_target().unwrap().file_id,
+        "f-w-1",
+        "delayed next-page boundary MUST NOT undo newer backward navigation"
+    );
+
+    // Delayed boundary failure for the invalidated request MUST also be ignored!
+    let delayed_fail = stage.send(MediaStageIntent::SequenceBoundaryFailed {
+        request_id: req_id,
+        direction: SequenceContinuationDirection::Next,
+        error: UiError::new(UiErrorCode::Unavailable, "late timeout"),
+    });
+    assert!(delayed_fail.step.facts.is_empty());
+}
+
+#[test]
+fn activity_departed_targets_never_fabricated_reconcile_failed_and_offpage_targets() {
+    let mut store = Store::new(ActivitySession::new("node-1", "ws-1"));
+    let key = JobObservationKey {
+        node_id: "node-1".into(),
+        workspace_id: "ws-1".into(),
+        namespace: CANONICAL_OBSERVATION_NAMESPACE.into(),
+        run_command_id: "job-dep".into(),
+    };
+    let _ = store.dispatch_at(
+        1000,
+        Input::Send(ActivityIntent::AcquireObservation {
+            key: key.clone(),
+            observer_id: "panel".into(),
+        }),
+    );
+
+    let mk_target = |k: &str, seq: u64, done: u64, rate: Option<f64>, phase: &str, fail: Option<&str>| {
+        JobTargetRowState {
+            target_key: k.into(),
+            name: format!("File {k}"),
+            media_kind: "image".into(),
+            directory: false,
+            watermark: ObservationWatermark {
+                attempt: 1,
+                generation: 1,
+                sequence: seq,
+                stage_instance: 1,
+                observation_id: "obs-dep".into(),
+            },
+            phase: phase.into(),
+            unit: "bytes".into(),
+            completed: done,
+            total: Some(1000),
+            total_kind: TotalKind::Exact,
+            percent: Some((done as f64 / 1000.0) * 100.0),
+            rate_per_sec: rate,
+            eta_seconds: rate.map(|_| 4),
+            eta_basis: "ewma".into(),
+            waiting_reason: WaitingReason::None,
+            bytes_retried: 0,
+            sealed: false,
+            projected: false,
+            excluded: false,
+            observation_stale: false,
+            awaiting_durable_reconcile: false,
+            failure_label: fail.map(str::to_owned),
+            stage_meters: Vec::new(),
+        }
+    };
+
+    let _ = store.dispatch_at(
+        1000,
+        Input::Send(ActivityIntent::ReceiveProgressFrame {
+            key: key.clone(),
+            progress: Box::new(JobProgressView {
+                watermark: ObservationWatermark {
+                    attempt: 1,
+                    generation: 1,
+                    sequence: 1,
+                    stage_instance: 1,
+                    observation_id: "obs-dep".into(),
+                },
+                observation_status: ObservationLifecycleStatus::Live,
+                state: ObservedJobState::Running,
+                phase: "download".into(),
+                completed: 600,
+                total: Some(3000),
+                total_kind: TotalKind::Exact,
+                last_sample_at_ms: 1000,
+                ..JobProgressView::default()
+            }),
+            active_targets: vec![
+                mk_target("t-failed", 1, 200, Some(50.0), "download", None),
+                mk_target("t-offpage", 1, 350, Some(75.0), "download", None),
+                mk_target("t-active", 1, 50, Some(90.0), "download", None),
+            ],
+        }),
+    );
+    let _ = store.dispatch_at(
+        1050,
+        Input::Send(ActivityIntent::SetJobExpanded {
+            run_command_id: "job-dep".into(),
+            expanded: true,
+        }),
+    );
+
+    // Next frame: BOTH `t-failed` and `t-offpage` depart `active_targets` while `t-active` continues!
+    let departed = store.dispatch_at(
+        1500,
+        Input::Send(ActivityIntent::ReceiveProgressFrame {
+            key: key.clone(),
+            progress: Box::new(JobProgressView {
+                watermark: ObservationWatermark {
+                    attempt: 1,
+                    generation: 1,
+                    sequence: 2,
+                    stage_instance: 1,
+                    observation_id: "obs-dep".into(),
+                },
+                observation_status: ObservationLifecycleStatus::Live,
+                state: ObservedJobState::Running,
+                phase: "download".into(),
+                completed: 800,
+                total: Some(3000),
+                total_kind: TotalKind::Exact,
+                last_sample_at_ms: 1500,
+                ..JobProgressView::default()
+            }),
+            active_targets: vec![mk_target("t-active", 2, 250, Some(100.0), "download", None)],
+        }),
+    );
+    let j0 = &departed.view.jobs[0];
+    for dep_k in ["t-failed", "t-offpage"] {
+        let t = &j0.targets[dep_k];
+        assert!(!t.sealed, "departed target {dep_k} must NOT be fabricated as sealed");
+        assert_ne!(t.phase, "done", "departed target {dep_k} must NOT be fabricated as done");
+        assert_ne!(t.percent, Some(100.0), "departed target {dep_k} must NOT be fabricated as 100%");
+        assert!(t.awaiting_durable_reconcile);
+        assert_eq!(t.rate_per_sec, None);
+        assert_eq!(t.eta_seconds, None);
+    }
+
+    let page1_tid = departed
+        .step
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Run {
+                id,
+                work: ActivityWork::ListJobTargets { after_target_key, .. },
+            } if after_target_key.is_empty() => Some(*id),
+            _ => None,
+        })
+        .expect("must trigger durable ListJobTargets page 1");
+
+    // Durable page 1 contains `t-failed` (REAL status = failed!) + `t-active`, while `t-offpage`
+    // lives on page 2 (`next_target_key = Some("cursor-p2")`)!
+    let mut durable_failed = mk_target("t-failed", 0, 200, None, "failed", Some("HTTP 403"));
+    durable_failed.watermark = ObservationWatermark::default();
+    let mut durable_active = mk_target("t-active", 0, 100, None, "download", None);
+    durable_active.watermark = ObservationWatermark::default();
+    let after_p1 = store.receive(
+        page1_tid,
+        ActivityReply::TargetsLoaded {
+            run_command_id: "job-dep".into(),
+            targets: vec![durable_failed, durable_active],
+            next_target_key: Some("cursor-p2".into()),
+            append: false,
+        },
+    );
+    let j_p1 = &after_p1.view.jobs[0];
+    assert_eq!(j_p1.targets["t-failed"].phase, "failed");
+    assert_eq!(j_p1.targets["t-failed"].failure_label.as_deref(), Some("HTTP 403"));
+    assert_eq!(j_p1.targets["t-failed"].completed, 200);
+    assert!(!j_p1.targets["t-failed"].awaiting_durable_reconcile);
+    assert!(
+        j_p1.targets.contains_key("t-offpage") && j_p1.targets["t-offpage"].awaiting_durable_reconcile,
+        "off-page departed target must remain tracked until page 2 arrives"
+    );
+
+    // Must AUTOMATICALLY dispatch page 2 to resolve `t-offpage`!
+    let page2_tid = after_p1
+        .step
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Run {
+                id,
+                work: ActivityWork::ListJobTargets { after_target_key, .. },
+            } if after_target_key == "cursor-p2" => Some(*id),
+            _ => None,
+        })
+        .expect("unresolved off-page departed target MUST automatically trigger page 2 reconcile");
+    let mut durable_offpage = mk_target("t-offpage", 0, 350, None, "cancelled", None);
+    durable_offpage.watermark = ObservationWatermark::default();
+    let after_p2 = store.receive(
+        page2_tid,
+        ActivityReply::TargetsLoaded {
+            run_command_id: "job-dep".into(),
+            targets: vec![durable_offpage],
+            next_target_key: None,
+            append: true,
+        },
+    );
+    let j_p2 = &after_p2.view.jobs[0];
+    assert_eq!(j_p2.targets["t-offpage"].phase, "cancelled");
+    assert_eq!(j_p2.targets["t-offpage"].completed, 350);
+    assert!(!j_p2.targets["t-offpage"].awaiting_durable_reconcile);
+    assert_eq!(j_p2.targets["t-active"].rate_per_sec, Some(100.0));
+}
+
+#[test]
+fn activity_queued_pending_resume_reattaches_live_observation() {
+    let mut store = Store::new(ActivitySession::new("node-1", "ws-1"));
+    let key = JobObservationKey {
+        node_id: "node-1".into(),
+        workspace_id: "ws-1".into(),
+        namespace: CANONICAL_OBSERVATION_NAMESPACE.into(),
+        run_command_id: "job-resume-pending".into(),
+    };
+
+    let _ = store.dispatch_at(
+        1000,
+        Input::Send(ActivityIntent::AcquireObservation {
+            key: key.clone(),
+            observer_id: "panel".into(),
+        }),
+    );
+    // Job pauses and its watch stream ends with InactiveUnobserved.
+    let _ = store.dispatch_at(
+        1100,
+        Input::Send(ActivityIntent::ReceiveProgressFrame {
+            key: key.clone(),
+            progress: Box::new(JobProgressView {
+                watermark: ObservationWatermark {
+                    attempt: 1,
+                    generation: 1,
+                    sequence: 1,
+                    stage_instance: 1,
+                    observation_id: "obs-p".into(),
+                },
+                observation_status: ObservationLifecycleStatus::InactiveUnobserved,
+                state: ObservedJobState::Paused,
+                phase: "paused".into(),
+                last_sample_at_ms: 1100,
+                ..JobProgressView::default()
+            }),
+            active_targets: Vec::new(),
+        }),
+    );
+    let _ = store.dispatch_at(
+        1150,
+        Input::Send(ActivityIntent::StreamCompleted {
+            key: key.clone(),
+            status: ObservationLifecycleStatus::InactiveUnobserved,
+        }),
+    );
+
+    // ResumeJob returns durable `Pending` (scheduler-queued resume) -> MUST re-attach live watch!
+    let resume = store.send(ActivityIntent::ResumeJob {
+        run_command_id: "job-resume-pending".into(),
+    });
+    let resume_tid = match &resume.step.effects[0] {
+        Effect::Run {
+            id,
+            work: ActivityWork::ResumeJob { .. },
+        } => *id,
+        other => panic!("expected ResumeJob work, got {other:?}"),
+    };
+    let resumed = store.receive(
+        resume_tid,
+        ActivityReply::JobControlApplied {
+            job: Box::new(JobRowState {
+                run_command_id: "job-resume-pending".into(),
+                node_id: "node-1".into(),
+                workspace_id: "ws-1".into(),
+                provider_id: "provider-a".into(),
+                namespace: CANONICAL_OBSERVATION_NAMESPACE.into(),
+                name: "Queued Resume".into(),
+                durable_revision: Some(5),
+                progress: JobProgressView {
+                    state: ObservedJobState::Pending,
+                    phase: "queued".into(),
+                    ..JobProgressView::default()
+                },
+                expanded: false,
+                targets: BTreeMap::new(),
+                next_target_cursor: None,
+                has_more_targets: false,
+                supports_pause: true,
+                supports_resume: false,
+                supports_cancel: true,
+                supports_retry: false,
+                error_id: None,
+            }),
+        },
+    );
+    assert_eq!(resumed.view.jobs[0].progress.state, ObservedJobState::Pending);
+    assert!(
+        resumed.step.effects.iter().any(|e| matches!(
+            e,
+            Effect::Run {
+                work: ActivityWork::StartWatchJobProgress { key: k },
+                ..
+            } if *k == key
+        )),
+        "queued Pending resume MUST restart live observation stream"
+    );
+}
+
+#[test]
+fn subscriptions_late_settlement_for_older_run_does_not_clear_newer_run_progress() {
+    let mut store = Store::new(SubscriptionOps::new("node-1", "ws-1"));
+    let acct = "01950000-0000-7000-8000-0000000000f1";
+
+    let lg = store.send(SubscriptionOpsIntent::LoadProviderGroups);
+    let lg_tid = match &lg.step.effects[0] {
+        Effect::Run { id, .. } => *id,
+        _ => panic!("expected ListProviderGroups"),
+    };
+    let _ = store.receive(
+        lg_tid,
+        SubscriptionOpsReply::ProviderGroupsLoaded {
+            node_id: Some("node-1".into()),
+            groups: vec![sample_provider_group("provider-a", vec![(acct, true)])],
+        },
+    );
+    let gp = store.send(SubscriptionOpsIntent::LoadGroupPage {
+        provider_id: "provider-a".into(),
+        reset: true,
+    });
+    let gp_tid = match &gp.step.effects[0] {
+        Effect::Run { id, .. } => *id,
+        _ => panic!("expected ListGroupSubscriptions"),
+    };
+    let _ = store.receive(
+        gp_tid,
+        SubscriptionOpsReply::GroupPageLoaded {
+            provider_id: "provider-a".into(),
+            entries: vec![SubscriptionRowState {
+                subscription_id: "sub-late".into(),
+                revision: 2,
+                draft: sample_subscription_draft("provider-a", acct, "creator-late"),
+                draft_dirty: false,
+                draft_base_revision: None,
+                draft_conflict: false,
+                server_revision: Some(2),
+                next_check_at_ms: None,
+                next_run_at_ms: None,
+                blocked_reason: None,
+                effective_route: EffectiveRouteDisplay {
+                    source: EffectiveRouteSource::SubscriptionConfig,
+                    choice: Some(RouteChoiceValue::Direct),
+                    ready: true,
+                    unavailable_reason: None,
+                },
+                active_run_command_id: Some("run-2".into()),
+                active_route_choice: Some(RouteChoiceValue::Direct),
+                live_progress: Some(SubscriptionLiveProgress {
+                    run_command_id: "run-2".into(),
+                    phase: "download".into(),
+                    percent: Some(55),
+                    rate_per_sec: Some(200.0),
+                    eta_seconds: Some(12),
+                    stale: false,
+                }),
+                run_now: None,
+                can_withdraw_pending: false,
+                can_cancel_active_job: true,
+                observation_key: None,
+                last_settled_run: None,
+                settled_quarantine_count: 0,
+                run_history: Vec::new(),
+            }],
+            next_cursor: None,
+            append: false,
+        },
+    );
+
+    // Late terminal notification for superseded `run-1` MUST NOT clear `run-2`!
+    let late_old = store.send(SubscriptionOpsIntent::SyncLiveProgress {
+        subscription_id: "sub-late".into(),
+        run_command_id: Some("run-1".into()),
+        progress: None,
+        settled: true,
+    });
+    assert!(late_old.step.effects.is_empty());
+    let row = &late_old.view.groups[0].entries[0];
+    assert_eq!(row.active_run_command_id.as_deref(), Some("run-2"));
+    assert_eq!(row.live_progress.as_ref().and_then(|p| p.percent), Some(55));
+    assert!(row.can_cancel_active_job);
+
+    // Matching settlement for `run-2` clears cleanly and triggers RefreshSubscriptionStats!
+    let settle_new = store.send(SubscriptionOpsIntent::SyncLiveProgress {
+        subscription_id: "sub-late".into(),
+        run_command_id: Some("run-2".into()),
+        progress: None,
+        settled: true,
+    });
+    let row_done = &settle_new.view.groups[0].entries[0];
+    assert_eq!(row_done.active_run_command_id, None);
+    assert!(row_done.live_progress.is_none());
+    assert!(!row_done.can_cancel_active_job);
+    assert!(settle_new.step.effects.iter().any(|e| matches!(
+        e,
+        Effect::Run {
+            work: SubscriptionOpsWork::RefreshSubscriptionStats { subscription_id, .. },
+            ..
+        } if subscription_id == "sub-late"
+    )));
 }

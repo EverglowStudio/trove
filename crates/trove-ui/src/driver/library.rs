@@ -41,10 +41,11 @@ use std::{
     sync::{Arc, Mutex},
 };
 use trove_core::library::{
-    ItemContentKind, ItemFile, ItemPredicate, ItemQueryScope, ItemReadVersion,
-    ItemRelationDirection, ItemVersion, Library,
+    ItemContentKind, ItemFile, ItemFilter, ItemMutation, ItemPredicate, ItemPropertyFilter,
+    ItemPropertyOperator, ItemQuery, ItemQueryScope, ItemReadVersion, ItemRef,
+    ItemRelationDirection, ItemScalar, ItemVersion, Library,
     catalog::{
-        ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, AUTHORED_RELATION, FILE_TYPE,
+        ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, AUTHORED_RELATION, EXTERNAL_ID_PROPERTY, FILE_TYPE,
         IN_COLLECTION_RELATION, TAG_TYPE, WORK_ARTIFACT_RELATION, WORK_TAG_RELATION, WORK_TYPE,
         facts::{
             LOCKED_FIELDS_PROPERTY, MEDIA_KIND, MEDIA_ROLE, RATING100, SOURCE_PROVIDER,
@@ -58,10 +59,10 @@ use trove_core::library::{
     },
     views::{
         ActionScope, AggregatedWork, AggregatedWorkMember, FieldFormat, FieldRegistry,
-        MountDiffPreview, OrderKind, ResolvedSimilarClusterMembers, ResolvedWorkMembers,
-        SimilarMemberRow, ViewAnchor, ViewEntry, ViewLookupRequest, ViewPage, ViewPageRequest,
-        ViewQueryPage, ViewQueryRequest, ViewRecord, ViewRowPayload, ViewSectionHeader,
-        ViewSource, ViewSpec, ViewTarget, generate_random_seed, order_work_artifacts,
+        MountDiffPreview, MountPresetKind, OrderKind, ResolvedSimilarClusterMembers,
+        ResolvedWorkMembers, SimilarMemberRow, VIEW_TYPE, ViewAnchor, ViewEntry,
+        ViewLookupRequest, ViewPage, ViewPageRequest, ViewQueryPage, ViewQueryRequest, ViewRecord,
+        ViewRowPayload, ViewSectionHeader, ViewSource, ViewSpec, ViewTarget, order_work_artifacts,
         presets::{AppBuiltinMountRefs, app_builtin_views_with_refs},
         resolve_similar_cluster_members_at_version, resolve_work_members_at_version,
         select_primary_work_member,
@@ -195,7 +196,72 @@ pub async fn list_persisted_views(library: &Library) -> Result<Vec<ViewRecord>, 
     Ok(records)
 }
 
-fn match_persisted_alias(
+/// Fixed canonical initial random seed for the built-in `similar` view prior to any explicit
+/// user re-randomize, guaranteeing deterministic order across reopenings (G02/E05).
+pub const CANONICAL_BUILTIN_SIMILAR_SEED: &str = "trove-builtin-similar-v1";
+
+/// Canonical `trove:external_id` property value tagging a persisted `trove:view` Item as the
+/// authoritative built-in definition for `alias` (uses the `trove:*` namespace so catalog search
+/// excludes it automatically and user-saved copies can NEVER hijack built-in identity).
+pub fn builtin_view_external_id(alias: BuiltinViewAlias) -> String {
+    format!("[\"trove:builtin_view\",\"{}\"]", alias.canonical_id())
+}
+
+fn alias_source_compatible(alias: BuiltinViewAlias, spec: &ViewSpec) -> bool {
+    match alias {
+        BuiltinViewAlias::Native | BuiltinViewAlias::ImportedFile | BuiltinViewAlias::Stash => {
+            matches!(spec.source, ViewSource::Directory { .. }) || spec.mount.is_some()
+        }
+        BuiltinViewAlias::Similar => matches!(spec.source, ViewSource::Similar),
+        BuiltinViewAlias::Rated | BuiltinViewAlias::RecentImports => {
+            matches!(spec.source, ViewSource::Works)
+        }
+        BuiltinViewAlias::Subscriptions => matches!(spec.source, ViewSource::Subscriptions),
+    }
+}
+
+/// Persist a new canonical built-in `trove:view` record and tag it with its authoritative
+/// `EXTERNAL_ID_PROPERTY` built-in marker.
+pub async fn persist_builtin_view(
+    library: &Library,
+    command_id: String,
+    alias: BuiltinViewAlias,
+    spec: ViewSpec,
+    enabled: bool,
+) -> Result<(String, ItemVersion), UiError> {
+    let created = library
+        .view_store()
+        .create(command_id.clone(), None, spec, enabled)
+        .await
+        .map_err(UiError::from)?;
+    let item_id = created
+        .created_items
+        .get(trove_core::library::views::CREATED_VIEW)
+        .cloned()
+        .ok_or_else(|| {
+            UiError::new(
+                UiErrorCode::Internal,
+                "ViewStore::create did not return created view item_id",
+            )
+        })?;
+    let tagged = library
+        .apply(
+            format!("{command_id}:builtin_tag"),
+            None,
+            vec![ItemMutation::SetProperty {
+                item: ItemRef::Id(item_id.clone()),
+                key: EXTERNAL_ID_PROPERTY.into(),
+                value: Some(builtin_view_external_id(alias).into()),
+            }],
+        )
+        .await
+        .map_err(UiError::from)?;
+    Ok((item_id, tagged.state.applied_version))
+}
+
+/// Match strictly canonical built-in directory mount presets (`MountPresetKind::Native`)
+/// without EVER matching arbitrary user-saved views by name or source kind.
+fn match_canonical_builtin_mount(
     records: &[ViewRecord],
     alias: BuiltinViewAlias,
 ) -> Option<&ViewRecord> {
@@ -203,95 +269,103 @@ fn match_persisted_alias(
     if candidates.is_empty() {
         candidates = records.iter().collect();
     }
-    let name_matches = |r: &ViewRecord| -> bool {
-        let name = r.spec.name.trim().to_ascii_lowercase();
-        match alias {
-            BuiltinViewAlias::Native => name == "native",
-            BuiltinViewAlias::ImportedFile => matches!(name.as_str(), "imported-file" | "imported_file"),
-            BuiltinViewAlias::Stash => name == "stash",
-            BuiltinViewAlias::Similar => name == "similar",
-            BuiltinViewAlias::Rated => name == "rated",
-            BuiltinViewAlias::RecentImports => {
-                matches!(name.as_str(), "recent imports" | "recent_imports" | "recent-imports")
-            }
-            BuiltinViewAlias::Subscriptions => name == "subscriptions",
-        }
-    };
-
-    // 1. Exact name match with compatible source kind.
-    if let Some(found) = candidates.iter().copied().find(|r| {
-        name_matches(r)
-            && match alias {
-                BuiltinViewAlias::Native
-                | BuiltinViewAlias::ImportedFile
-                | BuiltinViewAlias::Stash => {
-                    matches!(r.spec.source, ViewSource::Directory { .. }) || r.spec.mount.is_some()
-                }
-                BuiltinViewAlias::Similar => matches!(r.spec.source, ViewSource::Similar),
-                BuiltinViewAlias::Rated | BuiltinViewAlias::RecentImports => {
-                    matches!(r.spec.source, ViewSource::Works)
-                }
-                BuiltinViewAlias::Subscriptions => {
-                    matches!(r.spec.source, ViewSource::Subscriptions)
-                }
-            }
-    }) {
-        return Some(found);
-    }
-
-    // 2. Structural match for directory subroots / mount identities.
     match alias {
         BuiltinViewAlias::Native => candidates.iter().copied().find(|r| {
-            r.spec.mount.as_ref().is_some_and(|m| {
-                m.definition.identity.id.eq_ignore_ascii_case("native") && m.subroot.is_empty()
-            })
+            r.preset_kind() == Some(MountPresetKind::Native)
+                && r.spec.mount.as_ref().is_some_and(|m| m.subroot.is_empty())
         }),
         BuiltinViewAlias::ImportedFile => candidates.iter().copied().find(|r| {
-            r.spec.mount.as_ref().is_some_and(|m| {
-                m.subroot
-                    .last()
-                    .is_some_and(|last| last == "imported-files")
-            }) || matches!(
-                &r.spec.source,
-                ViewSource::Directory { subroot, .. }
-                    if subroot.last().is_some_and(|last| last == "imported-files")
-            )
+            r.preset_kind() == Some(MountPresetKind::Native)
+                && r.spec.mount.as_ref().is_some_and(|m| {
+                    m.subroot.as_slice() == ["imported-files"]
+                        || m.subroot.as_slice() == ["local", "imported-files"]
+                })
         }),
         BuiltinViewAlias::Stash => {
             let expected = BuiltinViewAlias::Stash.default_subroot();
             candidates.iter().copied().find(|r| {
-                r.spec
-                    .mount
-                    .as_ref()
-                    .is_some_and(|m| m.subroot == expected)
-                    || matches!(
-                        &r.spec.source,
-                        ViewSource::Directory { subroot, .. } if *subroot == expected
-                    )
+                r.preset_kind() == Some(MountPresetKind::Native)
+                    && r.spec.mount.as_ref().is_some_and(|m| m.subroot == expected)
             })
         }
-        BuiltinViewAlias::Similar => candidates
-            .iter()
-            .copied()
-            .find(|r| matches!(r.spec.source, ViewSource::Similar)),
-        _ => None,
+        // Non-mount built-in views (`similar`, `rated`, `recent_imports`, `subscriptions`)
+        // MUST ONLY match via explicit canonical built-in external_id — NEVER by user-saved name/source!
+        BuiltinViewAlias::Similar
+        | BuiltinViewAlias::Rated
+        | BuiltinViewAlias::RecentImports
+        | BuiltinViewAlias::Subscriptions => None,
     }
 }
 
-fn build_builtin_mount_refs(records: &[ViewRecord]) -> AppBuiltinMountRefs {
-    let native_id = match_persisted_alias(records, BuiltinViewAlias::Native)
-        .map(|r| r.item_id.clone());
-    let imported_id = match_persisted_alias(records, BuiltinViewAlias::ImportedFile)
-        .map(|r| r.item_id.clone())
-        .or_else(|| native_id.clone());
-    let stash_id = match_persisted_alias(records, BuiltinViewAlias::Stash)
-        .map(|r| r.item_id.clone())
-        .or_else(|| native_id.clone());
-    AppBuiltinMountRefs {
+async fn find_tagged_builtin_view(
+    library: &Library,
+    alias: BuiltinViewAlias,
+) -> Result<Option<ViewRecord>, ConnectError> {
+    let page = library
+        .query(
+            ItemQuery {
+                scope: ItemQueryScope::All,
+                predicate: ItemFilter {
+                    types: vec![VIEW_TYPE.into()],
+                    properties: vec![ItemPropertyFilter {
+                        path: vec![EXTERNAL_ID_PROPERTY.into()],
+                        operator: ItemPropertyOperator::Eq,
+                        value: ItemScalar::String(builtin_view_external_id(alias)),
+                    }],
+                }
+                .into(),
+                order: Vec::new(),
+            },
+            String::new(),
+            16,
+        )
+        .await?;
+    let mut fallback_disabled = None;
+    for entry in page.entries {
+        if !entry.item.alive {
+            continue;
+        }
+        let record = library.view_store().get(entry.item.id).await?;
+        if !alias_source_compatible(alias, &record.spec) {
+            continue;
+        }
+        if record.enabled {
+            return Ok(Some(record));
+        }
+        if fallback_disabled.is_none() {
+            fallback_disabled = Some(record);
+        }
+    }
+    Ok(fallback_disabled)
+}
+
+async fn build_builtin_mount_refs(
+    library: &Library,
+    records: &[ViewRecord],
+) -> Result<AppBuiltinMountRefs, ConnectError> {
+    let native_id = match find_tagged_builtin_view(library, BuiltinViewAlias::Native).await? {
+        Some(r) => Some(r.item_id),
+        None => match_canonical_builtin_mount(records, BuiltinViewAlias::Native)
+            .map(|r| r.item_id.clone()),
+    };
+    let imported_id =
+        match find_tagged_builtin_view(library, BuiltinViewAlias::ImportedFile).await? {
+            Some(r) => Some(r.item_id),
+            None => match_canonical_builtin_mount(records, BuiltinViewAlias::ImportedFile)
+                .map(|r| r.item_id.clone())
+                .or_else(|| native_id.clone()),
+        };
+    let stash_id = match find_tagged_builtin_view(library, BuiltinViewAlias::Stash).await? {
+        Some(r) => Some(r.item_id),
+        None => match_canonical_builtin_mount(records, BuiltinViewAlias::Stash)
+            .map(|r| r.item_id.clone())
+            .or_else(|| native_id.clone()),
+    };
+    Ok(AppBuiltinMountRefs {
         native_view_id: native_id,
         imported_file_view_id: imported_id,
         stash_view_id: stash_id,
-    }
+    })
 }
 
 /// Resolved result of opening a view by explicit UUID or built-in sidebar alias.
@@ -301,7 +375,7 @@ pub struct ResolvedViewReference {
     /// Effective view ID passed to `ViewSession` (persisted UUID when backed by a saved
     /// `trove:view` record, otherwise canonical built-in alias).
     pub view_id: String,
-    /// Persisted `trove:view` UUID if a matching record exists in `ViewStore`.
+    /// Persisted `trove:view` UUID if a matching canonical built-in or explicit UUID record exists.
     pub persisted_item_id: Option<String>,
     pub spec: ViewSpec,
 }
@@ -309,7 +383,7 @@ pub struct ResolvedViewReference {
 /// Resolve a view reference (`UUID` or built-in sidebar alias such as `"native"`,
 /// `"imported-file"`, `"stash"`, `"rated"`, `"recent_imports"`, `"similar"`, `"subscriptions"`)
 /// without EVER passing a non-UUID alias string to `get_item` (`weft-storage` returns
-/// `InvalidArgument` on non-UUID item keys).
+/// `InvalidArgument` on non-UUID item keys) and without letting user-saved copies hijack built-in aliases.
 pub async fn resolve_view_reference(
     library: &Library,
     raw_ref: &str,
@@ -330,8 +404,19 @@ pub async fn resolve_view_reference(
             })
         }
         ViewReference::BuiltinAlias { alias } => {
+            if let Some(record) = find_tagged_builtin_view(library, alias)
+                .await
+                .map_err(UiError::from)?
+            {
+                return Ok(ResolvedViewReference {
+                    reference,
+                    view_id: record.item_id.clone(),
+                    persisted_item_id: Some(record.item_id),
+                    spec: record.spec,
+                });
+            }
             let persisted = list_persisted_views(library).await.map_err(UiError::from)?;
-            if let Some(record) = match_persisted_alias(&persisted, alias) {
+            if let Some(record) = match_canonical_builtin_mount(&persisted, alias) {
                 return Ok(ResolvedViewReference {
                     reference,
                     view_id: record.item_id.clone(),
@@ -339,8 +424,13 @@ pub async fn resolve_view_reference(
                     spec: record.spec.clone(),
                 });
             }
-            let refs = build_builtin_mount_refs(&persisted);
-            let presets = app_builtin_views_with_refs(&refs, generate_random_seed());
+            let refs = build_builtin_mount_refs(library, &persisted)
+                .await
+                .map_err(UiError::from)?;
+            // Use the fixed canonical seed for unpersisted built-in `similar` so reopening
+            // before an explicit re-randomize ALWAYS preserves exact deterministic order!
+            let presets =
+                app_builtin_views_with_refs(&refs, CANONICAL_BUILTIN_SIMILAR_SEED.to_owned());
             let preset = presets
                 .into_iter()
                 .find(|p| p.id == alias.preset_id())
@@ -1147,32 +1237,63 @@ async fn search_hits_to_work_groups(
     groups
 }
 
+const MAX_SEQUENCE_DISCOVERY_PAGES: usize = 10_000;
+
+/// Locate an explicit anchor (`anchor_row_id` / `anchor_file_id` / `anchor_member_index`) inside
+/// `sequence`. When ANY explicit anchor constraint is provided, NEVER silently falls back to
+/// item 0 if the requested item is missing, deleted, or out of bounds!
 fn locate_anchor_in_sequence(
     sequence: &MediaSequence,
     anchor_row_id: Option<&str>,
     anchor_member_index: Option<usize>,
     anchor_file_id: Option<&str>,
     batch_member_ids: &[String],
-) -> Option<(usize, usize)> {
+) -> Result<(usize, usize), UiError> {
+    let explicit_anchor =
+        anchor_row_id.is_some() || anchor_file_id.is_some() || anchor_member_index.is_some();
     let batch_set: BTreeSet<&str> = batch_member_ids.iter().map(String::as_str).collect();
     match sequence {
-        MediaSequence::Empty => None,
+        MediaSequence::Empty => Err(UiError::not_found(
+            "media sequence contains no playable items",
+        )),
         MediaSequence::Works { groups } => {
-            if let Some(row_or_work) = anchor_row_id
-                && let Some(g_idx) = groups.iter().position(|g| {
-                    g.work_id == row_or_work
-                        || g.members.iter().any(|m| m.row_id == row_or_work)
-                })
-            {
+            if let Some(row_or_work) = anchor_row_id {
+                let Some(g_idx) = groups.iter().position(|g| {
+                    g.work_id == row_or_work || g.members.iter().any(|m| m.row_id == row_or_work)
+                }) else {
+                    return Err(UiError::not_found(format!(
+                        "requested anchor `{row_or_work}` is no longer present in media sequence"
+                    )));
+                };
                 let members = &groups[g_idx].members;
-                let m_idx = if let Some(explicit) = anchor_member_index
-                    && explicit < members.len()
-                {
+                if members.is_empty() {
+                    return Err(UiError::not_found(format!(
+                        "requested anchor `{row_or_work}` has no visible playable members"
+                    )));
+                }
+                let m_idx = if let Some(explicit) = anchor_member_index {
+                    if explicit >= members.len() {
+                        return Err(UiError::not_found(format!(
+                            "requested member index {explicit} is out of bounds for `{row_or_work}`"
+                        )));
+                    }
+                    if let Some(fid) = anchor_file_id
+                        && members[explicit].file_id != fid
+                    {
+                        return Err(UiError::version_changed(format!(
+                            "requested file `{fid}` no longer matches member index {explicit} of `{row_or_work}`"
+                        )));
+                    }
                     explicit
-                } else if let Some(fid) = anchor_file_id
-                    && let Some(pos) = members.iter().position(|m| m.file_id == fid)
-                {
-                    pos
+                } else if let Some(fid) = anchor_file_id {
+                    members
+                        .iter()
+                        .position(|m| m.file_id == fid)
+                        .ok_or_else(|| {
+                            UiError::not_found(format!(
+                                "requested anchor file `{fid}` is no longer present on `{row_or_work}`"
+                            ))
+                        })?
                 } else if !batch_set.is_empty()
                     && let Some(pos) = members.iter().position(|m| {
                         batch_set.contains(m.file_id.as_str())
@@ -1185,19 +1306,38 @@ fn locate_anchor_in_sequence(
                 } else {
                     0
                 };
-                return Some((g_idx, m_idx));
+                return Ok((g_idx, m_idx));
             }
             if let Some(fid) = anchor_file_id {
                 for (g_idx, group) in groups.iter().enumerate() {
                     if let Some(m_idx) = group.members.iter().position(|m| m.file_id == fid) {
-                        return Some((g_idx, m_idx));
+                        return Ok((g_idx, m_idx));
                     }
                 }
+                return Err(UiError::not_found(format!(
+                    "requested anchor file `{fid}` is not present in media sequence"
+                )));
+            }
+            if let Some(explicit) = anchor_member_index {
+                let first_group = groups
+                    .iter()
+                    .position(|g| !g.members.is_empty())
+                    .ok_or_else(|| UiError::not_found("media sequence has no playable members"))?;
+                if explicit < groups[first_group].members.len() {
+                    return Ok((first_group, explicit));
+                }
+                return Err(UiError::not_found(format!(
+                    "requested member index {explicit} is out of bounds"
+                )));
+            }
+            if explicit_anchor {
+                return Err(UiError::not_found("requested media anchor was not found"));
             }
             groups
                 .iter()
                 .position(|g| !g.members.is_empty())
                 .map(|g| (g, 0))
+                .ok_or_else(|| UiError::not_found("media sequence contains no playable works"))
         }
         MediaSequence::SimilarClusters { clusters } => {
             if let Some(row_id) = anchor_row_id {
@@ -1207,9 +1347,19 @@ fn locate_anchor_in_sequence(
                         .iter()
                         .position(|m| m.target.row_id == row_id)
                     {
-                        return Some((c_idx, m_idx));
+                        if let Some(fid) = anchor_file_id
+                            && cluster.members[m_idx].target.file_id != fid
+                        {
+                            return Err(UiError::version_changed(format!(
+                                "requested file `{fid}` does not match similar row `{row_id}`"
+                            )));
+                        }
+                        return Ok((c_idx, m_idx));
                     }
                 }
+                return Err(UiError::not_found(format!(
+                    "requested similar anchor `{row_id}` is no longer present"
+                )));
             }
             if let Some(fid) = anchor_file_id {
                 for (c_idx, cluster) in clusters.iter().enumerate() {
@@ -1218,41 +1368,74 @@ fn locate_anchor_in_sequence(
                         .iter()
                         .position(|m| m.target.file_id == fid)
                     {
-                        return Some((c_idx, m_idx));
+                        return Ok((c_idx, m_idx));
                     }
                 }
+                return Err(UiError::not_found(format!(
+                    "requested similar anchor file `{fid}` is no longer present"
+                )));
             }
-            if let Some(explicit) = anchor_member_index
-                && let Some(first) = clusters.first()
-                && explicit < first.members.len()
-            {
-                return Some((0, explicit));
+            if let Some(explicit) = anchor_member_index {
+                let Some(first) = clusters.first() else {
+                    return Err(UiError::not_found("similar cluster sequence is empty"));
+                };
+                if explicit < first.members.len() {
+                    return Ok((0, explicit));
+                }
+                return Err(UiError::not_found(format!(
+                    "requested similar member index {explicit} is out of bounds"
+                )));
             }
             clusters
                 .iter()
                 .position(|c| !c.members.is_empty())
                 .map(|c| (c, 0))
+                .ok_or_else(|| UiError::not_found("similar cluster contains no visible members"))
         }
         MediaSequence::Flat { items } => {
             if items.is_empty() {
-                return None;
+                return Err(UiError::not_found(
+                    "media sequence contains no playable items",
+                ));
             }
-            if let Some(row_id) = anchor_row_id
-                && let Some(idx) = items.iter().position(|m| m.row_id == row_id)
-            {
-                return Some((0, idx));
+            if let Some(row_id) = anchor_row_id {
+                let idx = items
+                    .iter()
+                    .position(|m| m.row_id == row_id)
+                    .ok_or_else(|| {
+                        UiError::not_found(format!(
+                            "requested anchor `{row_id}` is no longer present"
+                        ))
+                    })?;
+                if let Some(fid) = anchor_file_id
+                    && items[idx].file_id != fid
+                {
+                    return Err(UiError::version_changed(format!(
+                        "requested file `{fid}` no longer matches anchor `{row_id}`"
+                    )));
+                }
+                return Ok((0, idx));
             }
-            if let Some(fid) = anchor_file_id
-                && let Some(idx) = items.iter().position(|m| m.file_id == fid)
-            {
-                return Some((0, idx));
+            if let Some(fid) = anchor_file_id {
+                let idx = items
+                    .iter()
+                    .position(|m| m.file_id == fid)
+                    .ok_or_else(|| {
+                        UiError::not_found(format!(
+                            "requested anchor file `{fid}` is no longer present"
+                        ))
+                    })?;
+                return Ok((0, idx));
             }
-            if let Some(explicit) = anchor_member_index
-                && explicit < items.len()
-            {
-                return Some((0, explicit));
+            if let Some(explicit) = anchor_member_index {
+                if explicit < items.len() {
+                    return Ok((0, explicit));
+                }
+                return Err(UiError::not_found(format!(
+                    "requested member index {explicit} is out of bounds"
+                )));
             }
-            Some((0, 0))
+            Ok((0, 0))
         }
     }
 }
@@ -1303,50 +1486,86 @@ pub async fn resolve_media_sequence_for_source(
                 ))
                 .await;
             }
-            let req = ViewQueryRequest {
-                scope: scope.clone(),
-                cursor: None,
-                anchor: anchor_row_id.map(|id| ViewAnchor {
-                    row_id: id.to_owned(),
-                    last_known_keys: None,
-                }),
-                expected_read_version: read_version,
-                limit,
-            };
-            let page = query_view_page_prefer_store(library, &spec, req, &[])
-                .await
-                .map_err(map_media_connect_error)?;
-            let sequence = build_media_sequence_from_page(session_id, query_generation, &page);
-            let Some((group_index, member_index)) = locate_anchor_in_sequence(
-                &sequence,
-                anchor_row_id,
-                anchor_member_index,
-                anchor_file_id,
-                &batch_member_ids,
-            ) else {
-                return Err(UiError::not_found(
-                    "view page contains no playable media members",
-                ));
-            };
-            let pinned_source = MediaSequenceSource::View {
-                view_id,
-                spec,
-                scope,
-                read_version: Some(page.read_version),
-                batch_member_ids,
-            };
-            Ok(ResolvedMediaSequenceAnchor {
-                window: MediaSequenceWindow {
-                    sequence,
-                    source: Some(Box::new(pinned_source)),
-                    prev_cursor: page.prev_cursor,
-                    next_cursor: page.next_cursor,
-                    has_prev_page: page.has_previous,
-                    has_next_page: page.has_more,
-                },
-                group_index,
-                member_index,
-            })
+            let mut cursor: Option<String> = None;
+            let mut pinned_read_version = read_version;
+            let mut pages_scanned = 0usize;
+            loop {
+                let req = ViewQueryRequest {
+                    scope: scope.clone(),
+                    cursor: cursor.clone(),
+                    anchor: if pages_scanned == 0 {
+                        anchor_row_id.map(|id| ViewAnchor {
+                            row_id: id.to_owned(),
+                            last_known_keys: None,
+                        })
+                    } else {
+                        None
+                    },
+                    expected_read_version: pinned_read_version.clone(),
+                    limit,
+                };
+                let page = query_view_page_prefer_store(library, &spec, req, &[])
+                    .await
+                    .map_err(map_media_connect_error)?;
+                if pinned_read_version.is_none() {
+                    pinned_read_version = Some(page.read_version.clone());
+                }
+                let sequence = build_media_sequence_from_page(session_id, query_generation, &page);
+                match locate_anchor_in_sequence(
+                    &sequence,
+                    anchor_row_id,
+                    anchor_member_index,
+                    anchor_file_id,
+                    &batch_member_ids,
+                ) {
+                    Ok((group_index, member_index)) => {
+                        let pinned_source = MediaSequenceSource::View {
+                            view_id,
+                            spec,
+                            scope,
+                            read_version: Some(page.read_version),
+                            batch_member_ids,
+                        };
+                        return Ok(ResolvedMediaSequenceAnchor {
+                            window: MediaSequenceWindow {
+                                sequence,
+                                source: Some(Box::new(pinned_source)),
+                                prev_cursor: page.prev_cursor,
+                                next_cursor: page.next_cursor,
+                                has_prev_page: page.has_previous,
+                                has_next_page: page.has_more,
+                            },
+                            group_index,
+                            member_index,
+                        });
+                    }
+                    Err(err) => {
+                        // When `anchor_row_id` was supplied, store-side anchor relocation already
+                        // jumped straight to the target page; if absent, the item was deleted/revoked!
+                        if anchor_row_id.is_some() {
+                            return Err(if page.anchor_exact == Some(false) {
+                                UiError::version_changed(
+                                    "requested anchor row is no longer present in view; reload view",
+                                )
+                            } else {
+                                err
+                            });
+                        }
+                        // When only `anchor_file_id` was supplied, scan forward until found or exhausted.
+                        pages_scanned += 1;
+                        let Some(next) = page.next_cursor.filter(|c| !c.is_empty()) else {
+                            return Err(err);
+                        };
+                        if !page.has_more
+                            || cursor.as_deref() == Some(next.as_str())
+                            || pages_scanned >= MAX_SEQUENCE_DISCOVERY_PAGES
+                        {
+                            return Err(err);
+                        }
+                        cursor = Some(next);
+                    }
+                }
+            }
         }
         MediaSequenceSource::Batch {
             context,
@@ -1354,56 +1573,90 @@ pub async fn resolve_media_sequence_for_source(
             scope,
             read_version,
         } => {
-            let req = ViewQueryRequest {
-                scope: scope.clone(),
-                cursor: None,
-                anchor: anchor_row_id.map(|id| ViewAnchor {
-                    row_id: id.to_owned(),
-                    last_known_keys: None,
-                }),
-                expected_read_version: read_version,
-                limit,
-            };
-            let page = query_view_page_prefer_store(library, &spec, req, &[])
-                .await
-                .map_err(map_media_connect_error)?;
-            let sequence = build_media_sequence_from_page(session_id, query_generation, &page);
-            let Some((group_index, member_index)) = locate_anchor_in_sequence(
-                &sequence,
-                anchor_row_id,
-                anchor_member_index,
-                anchor_file_id,
-                &context.batch_member_ids,
-            ) else {
-                return Err(UiError::not_found(
-                    "batch view contains no playable media members",
-                ));
-            };
-            let pinned_source = MediaSequenceSource::Batch {
-                context,
-                spec,
-                scope,
-                read_version: Some(page.read_version),
-            };
-            Ok(ResolvedMediaSequenceAnchor {
-                window: MediaSequenceWindow {
-                    sequence,
-                    source: Some(Box::new(pinned_source)),
-                    prev_cursor: page.prev_cursor,
-                    next_cursor: page.next_cursor,
-                    has_prev_page: page.has_previous,
-                    has_next_page: page.has_more,
-                },
-                group_index,
-                member_index,
-            })
+            let mut cursor: Option<String> = None;
+            let mut pinned_read_version = read_version;
+            let mut pages_scanned = 0usize;
+            loop {
+                let req = ViewQueryRequest {
+                    scope: scope.clone(),
+                    cursor: cursor.clone(),
+                    anchor: if pages_scanned == 0 {
+                        anchor_row_id.map(|id| ViewAnchor {
+                            row_id: id.to_owned(),
+                            last_known_keys: None,
+                        })
+                    } else {
+                        None
+                    },
+                    expected_read_version: pinned_read_version.clone(),
+                    limit,
+                };
+                let page = query_view_page_prefer_store(library, &spec, req, &[])
+                    .await
+                    .map_err(map_media_connect_error)?;
+                if pinned_read_version.is_none() {
+                    pinned_read_version = Some(page.read_version.clone());
+                }
+                let sequence = build_media_sequence_from_page(session_id, query_generation, &page);
+                match locate_anchor_in_sequence(
+                    &sequence,
+                    anchor_row_id,
+                    anchor_member_index,
+                    anchor_file_id,
+                    &context.batch_member_ids,
+                ) {
+                    Ok((group_index, member_index)) => {
+                        let pinned_source = MediaSequenceSource::Batch {
+                            context,
+                            spec,
+                            scope,
+                            read_version: Some(page.read_version),
+                        };
+                        return Ok(ResolvedMediaSequenceAnchor {
+                            window: MediaSequenceWindow {
+                                sequence,
+                                source: Some(Box::new(pinned_source)),
+                                prev_cursor: page.prev_cursor,
+                                next_cursor: page.next_cursor,
+                                has_prev_page: page.has_previous,
+                                has_next_page: page.has_more,
+                            },
+                            group_index,
+                            member_index,
+                        });
+                    }
+                    Err(err) => {
+                        if anchor_row_id.is_some() {
+                            return Err(if page.anchor_exact == Some(false) {
+                                UiError::version_changed(
+                                    "requested batch anchor row is no longer present; reload batch",
+                                )
+                            } else {
+                                err
+                            });
+                        }
+                        pages_scanned += 1;
+                        let Some(next) = page.next_cursor.filter(|c| !c.is_empty()) else {
+                            return Err(err);
+                        };
+                        if !page.has_more
+                            || cursor.as_deref() == Some(next.as_str())
+                            || pages_scanned >= MAX_SEQUENCE_DISCOVERY_PAGES
+                        {
+                            return Err(err);
+                        }
+                        cursor = Some(next);
+                    }
+                }
+            }
         }
         MediaSequenceSource::Search { query_text, scope } => {
             let mut after = String::new();
             let mut all_groups = Vec::new();
             let mut next_cursor = None;
             let mut has_next_page = false;
-            for _ in 0..8 {
+            let need_anchor = anchor_row_id.is_some() || anchor_file_id.is_some();
+            for _ in 0..MAX_SEQUENCE_DISCOVERY_PAGES {
                 let page = library
                     .catalog()
                     .search(SearchRequest {
@@ -1425,40 +1678,43 @@ pub async fn resolve_media_sequence_for_source(
                 .await;
                 all_groups.extend(page_groups);
                 next_cursor = page.next.clone();
-                has_next_page = page.next.is_some();
+                has_next_page = page.next.as_ref().is_some_and(|c| !c.is_empty());
                 let candidate = MediaSequence::Works {
                     groups: all_groups.clone(),
                 };
-                let found_exact = anchor_row_id.is_none_or(|rid| {
-                    matches!(&candidate, MediaSequence::Works { groups } if groups.iter().any(|g| {
-                        g.work_id == rid || g.members.iter().any(|m| m.row_id == rid)
-                    }))
-                }) && anchor_file_id.is_none_or(|fid| {
-                    matches!(&candidate, MediaSequence::Works { groups } if groups.iter().any(|g| {
-                        g.members.iter().any(|m| m.file_id == fid)
-                    }))
-                });
+                let found_exact = if need_anchor {
+                    locate_anchor_in_sequence(
+                        &candidate,
+                        anchor_row_id,
+                        anchor_member_index,
+                        anchor_file_id,
+                        &[],
+                    )
+                    .is_ok()
+                } else {
+                    !all_groups.is_empty()
+                };
                 if found_exact || !has_next_page {
                     break;
                 }
-                after = next_cursor.clone().unwrap_or_default();
+                let next_after = next_cursor.clone().unwrap_or_default();
+                if next_after.is_empty() || next_after == after {
+                    break;
+                }
+                after = next_after;
             }
             let sequence = if all_groups.is_empty() {
                 MediaSequence::Empty
             } else {
                 MediaSequence::Works { groups: all_groups }
             };
-            let Some((group_index, member_index)) = locate_anchor_in_sequence(
+            let (group_index, member_index) = locate_anchor_in_sequence(
                 &sequence,
                 anchor_row_id,
                 anchor_member_index,
                 anchor_file_id,
                 &[],
-            ) else {
-                return Err(UiError::not_found(
-                    "search results contain no playable media members",
-                ));
-            };
+            )?;
             Ok(ResolvedMediaSequenceAnchor {
                 window: MediaSequenceWindow {
                     sequence,
@@ -1482,7 +1738,8 @@ pub async fn resolve_media_sequence_for_source(
             let mut items = Vec::new();
             let mut next_cursor = None;
             let mut has_next_page = false;
-            for _ in 0..8 {
+            let need_anchor = anchor_row_id.is_some() || anchor_file_id.is_some();
+            for _ in 0..MAX_SEQUENCE_DISCOVERY_PAGES {
                 let page = library
                     .view_store()
                     .page_mount(
@@ -1502,14 +1759,27 @@ pub async fn resolve_media_sequence_for_source(
                     query_generation,
                     &page,
                 ));
-                has_next_page = page.has_more;
-                next_cursor = page.has_more.then_some(page.through.clone());
-                let found_exact = anchor_row_id.is_none_or(|rid| {
-                    items.iter().any(|i| i.row_id == rid)
-                }) && anchor_file_id.is_none_or(|fid| {
-                    items.iter().any(|i| i.file_id == fid)
-                });
+                has_next_page = page.has_more && !page.through.is_empty();
+                next_cursor = has_next_page.then_some(page.through.clone());
+                let found_exact = if need_anchor {
+                    let candidate = MediaSequence::Flat {
+                        items: items.clone(),
+                    };
+                    locate_anchor_in_sequence(
+                        &candidate,
+                        anchor_row_id,
+                        anchor_member_index,
+                        anchor_file_id,
+                        &[],
+                    )
+                    .is_ok()
+                } else {
+                    !items.is_empty()
+                };
                 if found_exact || !has_next_page {
+                    break;
+                }
+                if page.through == after {
                     break;
                 }
                 after = page.through;
@@ -1519,17 +1789,13 @@ pub async fn resolve_media_sequence_for_source(
             } else {
                 MediaSequence::Flat { items }
             };
-            let Some((group_index, member_index)) = locate_anchor_in_sequence(
+            let (group_index, member_index) = locate_anchor_in_sequence(
                 &sequence,
                 anchor_row_id,
                 anchor_member_index,
                 anchor_file_id,
                 &[],
-            ) else {
-                return Err(UiError::not_found(
-                    "directory contains no playable media files",
-                ));
-            };
+            )?;
             Ok(ResolvedMediaSequenceAnchor {
                 window: MediaSequenceWindow {
                     sequence,
@@ -1581,17 +1847,13 @@ pub async fn resolve_media_sequence_for_source(
                     }],
                 }
             };
-            let Some((group_index, member_index)) = locate_anchor_in_sequence(
+            let (group_index, member_index) = locate_anchor_in_sequence(
                 &sequence,
                 anchor_row_id,
                 anchor_member_index,
                 anchor_file_id,
                 &[],
-            ) else {
-                return Err(UiError::not_found(
-                    "similar cluster contains no visible media members",
-                ));
-            };
+            )?;
             Ok(ResolvedMediaSequenceAnchor {
                 window: MediaSequenceWindow {
                     sequence,
@@ -2313,20 +2575,29 @@ async fn open_directory_mount_context(
         (explicit_ref.to_owned(), source_subroot)
     } else if let Some(alias) = alias_hint {
         let persisted = list_persisted_views(library).await?;
-        let target_record = match_persisted_alias(&persisted, alias)
-            .or_else(|| match_persisted_alias(&persisted, BuiltinViewAlias::Native))
-            .ok_or_else(|| {
-                ConnectError::not_found(format!(
-                    "no persisted directory mount found for built-in alias `{}`",
-                    alias.canonical_id()
-                ))
-            })?;
+        let target_record = if let Some(tagged) = find_tagged_builtin_view(library, alias).await? {
+            Some(tagged)
+        } else if let Some(canonical) = match_canonical_builtin_mount(&persisted, alias) {
+            Some(canonical.clone())
+        } else if let Some(native_tagged) =
+            find_tagged_builtin_view(library, BuiltinViewAlias::Native).await?
+        {
+            Some(native_tagged)
+        } else {
+            match_canonical_builtin_mount(&persisted, BuiltinViewAlias::Native).cloned()
+        }
+        .ok_or_else(|| {
+            ConnectError::not_found(format!(
+                "no persisted directory mount found for built-in alias `{}`",
+                alias.canonical_id()
+            ))
+        })?;
         let subroot = if source_subroot.is_empty() {
             alias.default_subroot()
         } else {
             source_subroot
         };
-        (target_record.item_id.clone(), subroot)
+        (target_record.item_id, subroot)
     } else {
         return Err(ConnectError::not_found(format!(
             "directory view reference `{view_id}` could not be resolved to a persisted mount UUID"
@@ -2767,7 +3038,7 @@ pub async fn execute_view_work(library: &Library, work: ViewWork) -> ViewReply {
             view_id,
             generation,
             command_id,
-            spec,
+            spec: _caller_spec,
             order_index,
             new_seed,
             scope,
@@ -2775,18 +3046,65 @@ pub async fn execute_view_work(library: &Library, work: ViewWork) -> ViewReply {
             display_fields,
             ..
         } => {
-            // Resolve target persisted view item (UUID or built-in alias such as `similar`).
-            let target_item_id = if ViewReference::is_valid_uuid(&view_id) {
-                Some(view_id.clone())
-            } else {
-                match resolve_view_reference(library, &view_id).await {
-                    Ok(resolved) => resolved.persisted_item_id,
-                    Err(_) => None,
+            let parsed_ref = match ViewReference::parse(&view_id) {
+                Ok(r) => r,
+                Err(error) => {
+                    return ViewReply::ReRandomizeFailed {
+                        generation,
+                        command_id,
+                        error,
+                    };
                 }
             };
 
-            let (persisted_view_id, updated_spec, rerandomized_scope, new_version) =
-                if let Some(existing_id) = target_item_id {
+            // Strictly resolve existing record vs verified-absent built-in preset.
+            // NEVER swallow PermissionDenied/Unavailable errors as absent, and NEVER persist
+            // or enable any caller-supplied `mount` spec via re-randomize!
+            enum ReRandomizeTarget {
+                ExistingItem(String),
+                MissingBuiltin {
+                    alias: BuiltinViewAlias,
+                    canonical_spec: Box<ViewSpec>,
+                },
+            }
+
+            let target = match parsed_ref {
+                ViewReference::PersistedItem { item_id } => {
+                    ReRandomizeTarget::ExistingItem(item_id)
+                }
+                ViewReference::BuiltinAlias { alias } => {
+                    match resolve_view_reference(library, alias.canonical_id()).await {
+                        Ok(resolved) => match resolved.persisted_item_id {
+                            Some(existing_id) => ReRandomizeTarget::ExistingItem(existing_id),
+                            None => ReRandomizeTarget::MissingBuiltin {
+                                alias,
+                                canonical_spec: Box::new(resolved.spec),
+                            },
+                        },
+                        Err(error) => {
+                            return ViewReply::ReRandomizeFailed {
+                                generation,
+                                command_id,
+                                error,
+                            };
+                        }
+                    }
+                }
+                ViewReference::Batch { run_command_id } => {
+                    return ViewReply::ReRandomizeFailed {
+                        generation,
+                        command_id,
+                        error: UiError::failed_precondition(format!(
+                            "ephemeral batch view `batch:{run_command_id}` cannot persist re-randomization"
+                        )),
+                    };
+                }
+            };
+
+            let (persisted_view_id, updated_spec, rerandomized_scope, new_version) = match target {
+                ReRandomizeTarget::ExistingItem(existing_id) => {
+                    // Mutate ONLY `query.orders[order_index]` on the persisted record; leave
+                    // `mount`, `actions`, `presentation`, etc. untouched!
                     let (mut record, expected_version) =
                         match read_consistent_view_record(library, &existing_id).await {
                             Ok(pair) => pair,
@@ -2856,11 +3174,16 @@ pub async fn execute_view_work(library: &Library, work: ViewWork) -> ViewReply {
                             };
                         }
                     }
-                } else {
-                    // Built-in view not yet persisted (e.g. first re-randomize on `similar`):
-                    // durably create its `trove:view` record with the new seed so it survives restart.
-                    let mut updated_spec = *spec;
-                    let Some(rule) = updated_spec.query.orders.get_mut(order_index) else {
+                }
+                ReRandomizeTarget::MissingBuiltin {
+                    alias,
+                    canonical_spec,
+                } => {
+                    // Explicitly strip any mount spec when persisting a missing built-in preset
+                    // through re-randomize (mount publication requires explicit editor policy!).
+                    let mut canonical_spec = *canonical_spec;
+                    canonical_spec.mount = None;
+                    let Some(rule) = canonical_spec.query.orders.get_mut(order_index) else {
                         return ViewReply::ReRandomizeFailed {
                             generation,
                             command_id,
@@ -2882,40 +3205,38 @@ pub async fn execute_view_work(library: &Library, work: ViewWork) -> ViewReply {
                     rule.kind = OrderKind::Random {
                         seed: new_seed.clone(),
                     };
-                    if let Err(err) = updated_spec.validate() {
+                    if let Err(err) = canonical_spec.validate() {
                         return ViewReply::ReRandomizeFailed {
                             generation,
                             command_id,
                             error: UiError::from(err),
                         };
                     }
-                    match library
-                        .view_store()
-                        .create(command_id.clone(), None, updated_spec.clone(), true)
-                        .await
+                    match persist_builtin_view(
+                        library,
+                        command_id.clone(),
+                        alias,
+                        canonical_spec.clone(),
+                        true,
+                    )
+                    .await
                     {
-                        Ok(res) => {
-                            let created_id = res
-                                .created_items
-                                .get(trove_core::library::views::CREATED_VIEW)
-                                .cloned();
-                            (
-                                created_id,
-                                updated_spec,
-                                rule_scope,
-                                res.state.applied_version,
-                            )
+                        Ok((created_id, version)) => {
+                            (Some(created_id), canonical_spec, rule_scope, version)
                         }
-                        Err(err) => {
+                        Err(error) => {
                             return ViewReply::ReRandomizeFailed {
                                 generation,
                                 command_id,
-                                error: UiError::from(err),
+                                error,
                             };
                         }
                     }
-                };
+                }
+            };
 
+            // Persistence SUCCEEDED above! Separate post-persist query refresh errors from durable
+            // write failure so callers ALWAYS receive the committed seed & version cleanly.
             let requested_fields = collect_requested_display_fields(&updated_spec, &display_fields);
             let req = ViewQueryRequest {
                 scope,
@@ -2940,15 +3261,24 @@ pub async fn execute_view_work(library: &Library, work: ViewWork) -> ViewReply {
                         rerandomized_scope,
                         new_seed,
                         new_version,
-                        read_version: page.read_version,
-                        page: resident,
-                        total_rows: page.total_rows,
+                        read_version: Some(page.read_version),
+                        page: Some(resident),
+                        total_rows: Some(page.total_rows),
+                        refresh_error: None,
                     }
                 }
-                Err(err) => ViewReply::ReRandomizeFailed {
+                Err(err) => ViewReply::ReRandomized {
                     generation,
                     command_id,
-                    error: map_media_connect_error(err),
+                    persisted_view_id,
+                    updated_spec: Box::new(updated_spec),
+                    rerandomized_scope,
+                    new_seed,
+                    new_version,
+                    read_version: None,
+                    page: None,
+                    total_rows: None,
+                    refresh_error: Some(map_media_connect_error(err)),
                 },
             }
         }
@@ -3189,6 +3519,20 @@ impl LiveViewSession {
         let view_id = format!("batch:{}", batch_context.run_command_id);
         let initial = ViewSession::new(session_id, view_id, spec).with_batch_context(batch_context);
         Self::start_session(initial, library)
+    }
+
+    /// Enforce or lift a read-only ceiling on this live view session.
+    pub async fn set_read_only_ceiling(&self, read_only: bool) -> Result<(), ActorError> {
+        self.engine
+            .dispatch(ViewIntent::SetReadOnlyCeiling { read_only })
+            .await
+    }
+
+    /// Update whether this live view session holds view-definition write authorization.
+    pub async fn set_write_authorization(&self, can_write_views: bool) -> Result<(), ActorError> {
+        self.engine
+            .dispatch(ViewIntent::SetWriteAuthorization { can_write_views })
+            .await
     }
 
     /// Start watching `Library::watch()` to forward `ExternalChangeObserved` into the session.
@@ -4328,6 +4672,7 @@ impl LiveViewEditorSession {
 /// Authoritative library sync watermark snapshot read from `Library::state()`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SyncWatermarkSnapshot {
+    pub node_id: String,
     pub workspace_id: String,
     pub epoch: String,
     pub change_head: u64,
@@ -4335,11 +4680,11 @@ pub struct SyncWatermarkSnapshot {
 }
 
 impl SyncWatermarkSnapshot {
-    /// Deterministic non-empty watermark token binding `(epoch, change_head, applied_version)`.
+    /// Deterministic non-empty watermark token binding `(node_id, epoch, change_head, applied_version)`.
     pub fn watermark_token(&self) -> String {
         let digest = crate::view_editor::canonical_item_version_digest(Some(&self.applied_version))
             .unwrap_or_else(|| "empty".into());
-        format!("{}:{}:{}", self.epoch, self.change_head, digest)
+        format!("{}:{}:{}:{}", self.node_id, self.epoch, self.change_head, digest)
     }
 }
 
@@ -4368,12 +4713,21 @@ pub fn item_version_dominates(watermark: &ItemVersion, target: &ItemVersion) -> 
     })
 }
 
-/// Query the live CRDT sync watermark (`applied_version`, `epoch`, `change_head`) of `library`.
+/// Query the live CRDT sync watermark (`node_id`, `workspace_id`, `epoch`, `change_head`,
+/// `applied_version`) of `library`.
 pub async fn query_library_sync_watermark(
+    node_id: impl Into<String>,
     library: &Library,
 ) -> Result<SyncWatermarkSnapshot, UiError> {
+    let node_id = node_id.into();
+    if node_id.trim().is_empty() {
+        return Err(UiError::invalid_argument(
+            "node_id must be non-empty when querying sync watermark",
+        ));
+    }
     let state = library.state().await.map_err(UiError::from)?;
     Ok(SyncWatermarkSnapshot {
+        node_id,
         workspace_id: state.key.workspace_id,
         epoch: state.epoch,
         change_head: state.change_head,
@@ -4398,22 +4752,40 @@ pub async fn check_commit_settled(
     })
 }
 
-/// Build `ConnectionIntent::ConfirmRemoteWatermark` when one or more unconfirmed local commits
-/// in `snapshot` are causally dominated by `remote_library`'s live `applied_version`.
-pub async fn query_remote_watermark_confirmation(
-    remote_library: &Library,
+/// Validate a remote peer's `SyncWatermarkSnapshot` against `local_watermark` and `snapshot`:
+/// - Rejects self-confirmation (`remote.node_id` empty or equal to `local.node_id` / `snapshot.node_id`)
+/// - Requires exact `(workspace_id, epoch)` match before promoting any commit to `RemoteConfirmed`
+/// - Excludes commits already `RemoteConfirmed` or in `Conflict`.
+pub fn confirm_remote_watermark_snapshot(
+    local_watermark: &SyncWatermarkSnapshot,
+    remote_watermark: &SyncWatermarkSnapshot,
     snapshot: &ConnectionSnapshot,
 ) -> Result<Option<ConnectionIntent>, UiError> {
-    let watermark = query_library_sync_watermark(remote_library).await?;
+    let remote_node = remote_watermark.node_id.trim();
+    if remote_node.is_empty()
+        || remote_node == local_watermark.node_id.trim()
+        || remote_node == snapshot.node_id.trim()
+    {
+        return Err(UiError::failed_precondition(
+            "remote sync confirmation requires a distinct remote peer node identity",
+        ));
+    }
+    if remote_watermark.workspace_id != local_watermark.workspace_id
+        || remote_watermark.workspace_id != snapshot.workspace_id
+        || remote_watermark.epoch != local_watermark.epoch
+    {
+        return Ok(None);
+    }
     let mut confirmed_ids = Vec::new();
     for (commit_id, record) in &snapshot.sync_commits {
         if matches!(
             record.state,
             crate::connection::SyncCommitState::RemoteConfirmed { .. }
+                | crate::connection::SyncCommitState::Conflict { .. }
         ) {
             continue;
         }
-        if item_version_dominates(&watermark.applied_version, record.state.local_version()) {
+        if item_version_dominates(&remote_watermark.applied_version, record.state.local_version()) {
             confirmed_ids.push(commit_id.clone());
         }
     }
@@ -4422,8 +4794,40 @@ pub async fn query_remote_watermark_confirmation(
     }
     Ok(Some(ConnectionIntent::ConfirmRemoteWatermark {
         commit_ids: confirmed_ids,
-        watermark: watermark.watermark_token(),
+        watermark: remote_watermark.watermark_token(),
     }))
+}
+
+/// Build `ConnectionIntent::ConfirmRemoteWatermark` when one or more unconfirmed local commits
+/// in `snapshot` are causally dominated by a DISTINCT `remote_library`'s live `applied_version`
+/// for the exact same `(workspace_id, epoch)`.
+///
+/// Rejects self-confirmation if `remote_library` points to the same `Library` instance or carries
+/// the same `node_id` as the local session!
+pub async fn query_remote_watermark_confirmation(
+    local_library: &Library,
+    local_node_id: &str,
+    remote_library: &Library,
+    remote_node_id: &str,
+    snapshot: &ConnectionSnapshot,
+) -> Result<Option<ConnectionIntent>, UiError> {
+    if std::ptr::eq(local_library, remote_library) {
+        return Err(UiError::failed_precondition(
+            "local library cannot self-confirm remote sync watermarks",
+        ));
+    }
+    let remote_node = remote_node_id.trim();
+    if remote_node.is_empty()
+        || remote_node == local_node_id.trim()
+        || remote_node == snapshot.node_id.trim()
+    {
+        return Err(UiError::failed_precondition(
+            "remote sync confirmation requires a distinct remote peer node identity",
+        ));
+    }
+    let local_wm = query_library_sync_watermark(local_node_id, local_library).await?;
+    let remote_wm = query_library_sync_watermark(remote_node, remote_library).await?;
+    confirm_remote_watermark_snapshot(&local_wm, &remote_wm, snapshot)
 }
 
 /// Convert a committed `ActionCenter` rating receipt into `ConnectionIntent::RecordLocalWrite`
@@ -4556,6 +4960,7 @@ pub async fn execute_connection_work(
 /// Live `Engine`-backed `ConnectionSession` bound to a `Library` with real CRDT watermark tracking.
 pub struct LiveConnectionSession {
     engine: Engine<ConnectionSession>,
+    node_id: String,
     library: Arc<Library>,
     tracked_versions: Arc<Mutex<BTreeMap<String, ItemVersion>>>,
 }
@@ -4574,10 +4979,11 @@ impl LiveConnectionSession {
         let driver_lib = library.clone();
         let driver_tracked = tracked_versions.clone();
         let initial = ConnectionSession::new(bound_node.clone(), bound_workspace.clone());
+        let engine_node = bound_node.clone();
         let engine = Engine::start(initial, move |work| {
             let lib = driver_lib.clone();
             let tracked = driver_tracked.clone();
-            let node = bound_node.clone();
+            let node = engine_node.clone();
             let ws = bound_workspace.clone();
             async move {
                 let commits: BTreeMap<String, SyncCommitRecord> = tracked
@@ -4605,6 +5011,7 @@ impl LiveConnectionSession {
         })?;
         Ok(Self {
             engine,
+            node_id: bound_node,
             library,
             tracked_versions,
         })
@@ -4677,27 +5084,90 @@ impl LiveConnectionSession {
         check_commit_settled(lib, commit_id, local_version.as_ref()).await
     }
 
-    /// Poll `remote_library`'s live CRDT watermark and confirm every dominated commit on this
-    /// `ConnectionSession`, returning the confirmed `commit_id`s.
-    pub async fn poll_remote_watermarks(
+    /// Confirm commits against a distinct remote peer's `SyncWatermarkSnapshot` (matching
+    /// `(workspace_id, epoch)` and carrying a distinct `node_id`), returning ONLY the commit IDs
+    /// that `ConnectionSession` actually transitioned to `RemoteConfirmed`.
+    pub async fn confirm_from_remote_watermark(
         &self,
-        remote_library: &Library,
+        remote_watermark: &SyncWatermarkSnapshot,
     ) -> Result<Vec<String>, UiError> {
-        let Some(snap) = self.snapshot() else {
+        let Some(before_snap) = self.snapshot() else {
             return Ok(Vec::new());
         };
-        let Some(intent) = query_remote_watermark_confirmation(remote_library, &snap.view).await?
+        let local_wm = query_library_sync_watermark(&self.node_id, &self.library).await?;
+        let Some(intent) =
+            confirm_remote_watermark_snapshot(&local_wm, remote_watermark, &before_snap.view)?
         else {
             return Ok(Vec::new());
         };
-        let confirmed = match &intent {
+        self.apply_remote_confirmation_intent(&before_snap.view, intent)
+            .await
+    }
+
+    /// Poll a DISTINCT `remote_library`'s live CRDT watermark (`remote_node_id != self.node_id`,
+    /// distinct library endpoint, matching `(workspace_id, epoch)`) and return ONLY the commit IDs
+    /// that `ConnectionSession` actually transitioned to `RemoteConfirmed`.
+    pub async fn poll_remote_watermarks(
+        &self,
+        remote_node_id: &str,
+        remote_library: &Library,
+    ) -> Result<Vec<String>, UiError> {
+        let Some(before_snap) = self.snapshot() else {
+            return Ok(Vec::new());
+        };
+        let Some(intent) = query_remote_watermark_confirmation(
+            &self.library,
+            &self.node_id,
+            remote_library,
+            remote_node_id,
+            &before_snap.view,
+        )
+        .await?
+        else {
+            return Ok(Vec::new());
+        };
+        self.apply_remote_confirmation_intent(&before_snap.view, intent)
+            .await
+    }
+
+    async fn apply_remote_confirmation_intent(
+        &self,
+        before: &ConnectionSnapshot,
+        intent: ConnectionIntent,
+    ) -> Result<Vec<String>, UiError> {
+        let candidate_ids = match &intent {
             ConnectionIntent::ConfirmRemoteWatermark { commit_ids, .. } => commit_ids.clone(),
             _ => Vec::new(),
         };
+        let already_confirmed: BTreeSet<&str> = before
+            .sync_commits
+            .iter()
+            .filter_map(|(id, rec)| {
+                matches!(
+                    rec.state,
+                    crate::connection::SyncCommitState::RemoteConfirmed { .. }
+                )
+                .then_some(id.as_str())
+            })
+            .collect();
         self.dispatch(intent)
             .await
             .map_err(|err| UiError::new(UiErrorCode::Internal, err.to_string()))?;
-        Ok(confirmed)
+        let Some(after) = self.snapshot() else {
+            return Ok(Vec::new());
+        };
+        Ok(candidate_ids
+            .into_iter()
+            .filter(|id| {
+                !already_confirmed.contains(id.as_str())
+                    && after.view.sync_commits.get(id).is_some_and(|rec| {
+                        matches!(
+                            rec.state,
+                            crate::connection::SyncCommitState::RemoteConfirmed { .. }
+                        )
+                    })
+            })
+            .collect())
     }
 
     pub fn snapshot(&self) -> Option<Published<ConnectionSnapshot>> {

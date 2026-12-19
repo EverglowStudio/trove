@@ -142,8 +142,20 @@ impl RunNowState {
 pub struct SubscriptionRowState {
     pub subscription_id: String,
     pub revision: u64,
-    /// Plane 1: Persisted config (`SubscriptionDraft`).
+    /// Plane 1: Persisted config (`SubscriptionDraft`), or local unsaved edits while `draft_dirty`.
     pub draft: SubscriptionDraft,
+    /// True when local unsaved config edits are active on `draft` (OCC protection against refresh).
+    #[serde(default)]
+    pub draft_dirty: bool,
+    /// Original server revision from which a dirty `draft` was forked for OCC.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub draft_base_revision: Option<u64>,
+    /// True when a newer server revision was observed while `draft_dirty` is true.
+    #[serde(default)]
+    pub draft_conflict: bool,
+    /// Latest server revision observed on refreshes (may exceed `draft_base_revision` while dirty).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_revision: Option<u64>,
     /// Plane 2: Server schedule & next-run effective route.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_check_at_ms: Option<i64>,
@@ -418,6 +430,16 @@ pub enum SubscriptionOpsIntent {
         provider_id: String,
         draft: Box<SubscriptionDraft>,
     },
+    /// Record local unsaved configuration edits against the row's current base revision.
+    /// Prevents settlement or page refreshes from advancing `revision` and defeating OCC!
+    EditSubscriptionDraft {
+        subscription_id: String,
+        draft: Box<SubscriptionDraft>,
+    },
+    /// Discard local unsaved configuration edits and restore the latest clean server draft/revision.
+    DiscardSubscriptionDraft {
+        subscription_id: String,
+    },
     UpdateSubscription {
         command_id: String,
         provider_id: String,
@@ -451,9 +473,13 @@ pub enum SubscriptionOpsIntent {
     },
     ReconcileRunNow,
     /// Mirror live progress from shared `ActivitySession` without modifying config or settled history (F04).
-    /// When `settled == true`, clears transient active RunNow & cancel controls cleanly (Wave 3B P1 #14).
+    /// When `settled == true`, clears transient active RunNow & cancel controls ONLY when
+    /// `run_command_id` matches the subscription's current active run (ignoring late settlements
+    /// for older superseded runs).
     SyncLiveProgress {
         subscription_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_command_id: Option<String>,
         progress: Option<SubscriptionLiveProgress>,
         #[serde(default)]
         settled: bool,
@@ -607,6 +633,8 @@ pub enum SubscriptionOpsReply {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         revision: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        draft: Option<Box<SubscriptionDraft>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         next_check_at_ms: Option<i64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         blocked_reason: Option<String>,
@@ -687,6 +715,15 @@ impl TrackedRunNow {
     }
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct DirtySubscriptionDraft {
+    base_revision: u64,
+    clean_draft: SubscriptionDraft,
+    edited_draft: SubscriptionDraft,
+    server_revision: u64,
+    draft_conflict: bool,
+}
+
 /// Portable `rust-state` feature owning provider-grouped subscription management & paid-sync state.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SubscriptionOps {
@@ -705,6 +742,9 @@ pub struct SubscriptionOps {
     settlement_refresh_slots: BTreeMap<String, TaskId>,
     /// Dedicated per-subscription RunNow tracking independent of paginated rows (P1-20).
     run_now_tracker: BTreeMap<String, TrackedRunNow>,
+    /// Local unsaved config drafts pinned to their original `base_revision` so settlement/page
+    /// refreshes NEVER defeat OCC.
+    dirty_drafts: BTreeMap<String, DirtySubscriptionDraft>,
     last_clock_ms: u64,
     loading_groups: bool,
     last_error: Option<UiError>,
@@ -725,6 +765,7 @@ impl SubscriptionOps {
             paid_sync_apply_tasks: BTreeMap::new(),
             settlement_refresh_slots: BTreeMap::new(),
             run_now_tracker: BTreeMap::new(),
+            dirty_drafts: BTreeMap::new(),
             last_clock_ms: 0,
             loading_groups: false,
             last_error: None,
@@ -759,6 +800,16 @@ impl SubscriptionOps {
             row.next_run_at_ms = row.next_check_at_ms;
         } else if row.next_check_at_ms.is_none() && row.next_run_at_ms.is_some() {
             row.next_check_at_ms = row.next_run_at_ms;
+        }
+        if let Some(dirty) = self.dirty_drafts.get(&row.subscription_id) {
+            row.draft = dirty.edited_draft.clone();
+            row.revision = dirty.base_revision;
+            row.draft_dirty = true;
+            row.draft_base_revision = Some(dirty.base_revision);
+            row.draft_conflict = dirty.draft_conflict;
+            row.server_revision = Some(dirty.server_revision);
+        } else if row.server_revision.is_none() {
+            row.server_revision = Some(row.revision);
         }
         if let Some(tracked) = self.run_now_tracker.get(&row.subscription_id) {
             row.run_now = Some(tracked.state.clone());
@@ -946,6 +997,65 @@ impl Feature for SubscriptionOps {
                         draft: draft.clone(),
                     });
                 }
+                SubscriptionOpsIntent::EditSubscriptionDraft {
+                    subscription_id,
+                    draft,
+                } => {
+                    if let Some(dirty) = self.dirty_drafts.get_mut(subscription_id) {
+                        dirty.edited_draft = (**draft).clone();
+                        let base_rev = dirty.base_revision;
+                        let server_rev = dirty.server_revision;
+                        let conflict = dirty.draft_conflict;
+                        if let Some(row) = self.find_row_mut(subscription_id) {
+                            row.draft = (**draft).clone();
+                            row.revision = base_rev;
+                            row.draft_dirty = true;
+                            row.draft_base_revision = Some(base_rev);
+                            row.draft_conflict = conflict;
+                            row.server_revision = Some(server_rev);
+                        }
+                    } else if let Some(row) = self.find_row_mut(subscription_id) {
+                        let base_rev = row.draft_base_revision.unwrap_or(row.revision);
+                        let server_rev = row.server_revision.unwrap_or(row.revision).max(base_rev);
+                        let conflict = row.draft_conflict || server_rev > base_rev;
+                        let clean_draft = row.draft.clone();
+                        row.draft = (**draft).clone();
+                        row.revision = base_rev;
+                        row.draft_dirty = true;
+                        row.draft_base_revision = Some(base_rev);
+                        row.draft_conflict = conflict;
+                        row.server_revision = Some(server_rev);
+                        self.dirty_drafts.insert(
+                            subscription_id.clone(),
+                            DirtySubscriptionDraft {
+                                base_revision: base_rev,
+                                clean_draft,
+                                edited_draft: (**draft).clone(),
+                                server_revision: server_rev,
+                                draft_conflict: conflict,
+                            },
+                        );
+                    }
+                }
+                SubscriptionOpsIntent::DiscardSubscriptionDraft { subscription_id } => {
+                    if let Some(dirty) = self.dirty_drafts.remove(subscription_id) {
+                        if let Some(row) = self.find_row_mut(subscription_id) {
+                            row.draft = dirty.clean_draft;
+                            row.revision = dirty.server_revision;
+                            row.draft_dirty = false;
+                            row.draft_base_revision = None;
+                            row.draft_conflict = false;
+                            row.server_revision = Some(dirty.server_revision);
+                        }
+                    } else if let Some(row) = self.find_row_mut(subscription_id) {
+                        if let Some(srv) = row.server_revision {
+                            row.revision = srv;
+                        }
+                        row.draft_dirty = false;
+                        row.draft_base_revision = None;
+                        row.draft_conflict = false;
+                    }
+                }
                 SubscriptionOpsIntent::UpdateSubscription {
                     command_id,
                     provider_id,
@@ -959,11 +1069,19 @@ impl Feature for SubscriptionOps {
                         cx.fact(SubscriptionOpsFact::ValidationRejected { reason: msg });
                         return;
                     };
+                    let mut pinned_base_revision = self
+                        .dirty_drafts
+                        .get(subscription_id)
+                        .map(|d| d.base_revision);
                     if let Some(row) = group
                         .entries
                         .iter()
                         .find(|r| r.subscription_id == *subscription_id)
                     {
+                        if pinned_base_revision.is_none() && row.draft_dirty {
+                            pinned_base_revision =
+                                Some(row.draft_base_revision.unwrap_or(row.revision));
+                        }
                         let mut candidate = row.draft.clone();
                         candidate.config = (**config).clone();
                         if let Err(err) = validate_subscription_draft(group, &candidate) {
@@ -981,12 +1099,16 @@ impl Feature for SubscriptionOps {
                         });
                         return;
                     }
+                    // When editing a dirty draft, ALWAYS submit the draft's original
+                    // `base_revision` so server OCC catches concurrent config edits!
+                    let effective_expected_revision =
+                        pinned_base_revision.unwrap_or(*expected_revision);
                     self.last_error = None;
                     cx.run(SubscriptionOpsWork::UpdateSubscription {
                         command_id: command_id.clone(),
                         workspace_id: self.workspace_id.clone(),
                         subscription_id: subscription_id.clone(),
-                        expected_revision: *expected_revision,
+                        expected_revision: effective_expected_revision,
                         config: config.clone(),
                     });
                 }
@@ -1144,17 +1266,53 @@ impl Feature for SubscriptionOps {
                 }
                 SubscriptionOpsIntent::SyncLiveProgress {
                     subscription_id,
+                    run_command_id,
                     progress,
                     settled,
                 } => {
                     // Updates ONLY transient live progress on the matching row —
                     // NEVER writes back into `draft` and NEVER erases `last_settled_run` (F04)!
-                    // On run settlement, trigger a targeted Plane 2/4 final-stats refresh while
-                    // clearing transient live active values so prior stats remain until final
-                    // settled counts arrive and update in place without overwriting config!
+                    // On run settlement, ONLY clear Plane 3 active values when `run_command_id`
+                    // matches the subscription's CURRENT active run (ignoring late terminal events
+                    // for superseded older runs!).
+                    let incoming_run_id = run_command_id
+                        .as_deref()
+                        .or_else(|| progress.as_ref().map(|p| p.run_command_id.as_str()));
                     if *settled {
+                        let current_active_run = self
+                            .groups
+                            .values()
+                            .flat_map(|g| g.entries.iter())
+                            .find(|r| r.subscription_id == *subscription_id)
+                            .and_then(|r| {
+                                r.active_run_command_id
+                                    .as_deref()
+                                    .or_else(|| {
+                                        r.live_progress
+                                            .as_ref()
+                                            .map(|p| p.run_command_id.as_str())
+                                    })
+                                    .or_else(|| {
+                                        r.run_now
+                                            .as_ref()
+                                            .and_then(RunNowState::run_command_id)
+                                    })
+                            })
+                            .or_else(|| {
+                                self.run_now_tracker
+                                    .get(subscription_id)
+                                    .and_then(|t| t.state.run_command_id())
+                            });
+                        if let (Some(settled_id), Some(active_id)) =
+                            (incoming_run_id, current_active_run)
+                            && settled_id != active_id
+                        {
+                            // Late settlement for a superseded older run — NEVER erase newer run!
+                            return;
+                        }
                         if let Some(tracked) = self.run_now_tracker.get(subscription_id)
-                            && tracked.state.run_command_id().is_some()
+                            && let Some(tracked_run) = tracked.state.run_command_id()
+                            && incoming_run_id.is_none_or(|sid| sid == tracked_run)
                         {
                             self.run_now_tracker.remove(subscription_id);
                         }
@@ -1164,11 +1322,11 @@ impl Feature for SubscriptionOps {
                             row.live_progress = None;
                             row.active_run_command_id = None;
                             row.active_route_choice = None;
-                            if row
-                                .run_now
-                                .as_ref()
-                                .is_some_and(|st| st.run_command_id().is_some())
-                            {
+                            if row.run_now.as_ref().is_some_and(|st| {
+                                st.run_command_id().is_some_and(|rid| {
+                                    incoming_run_id.is_none_or(|sid| sid == rid)
+                                })
+                            }) {
                                 row.run_now = None;
                             }
                         }
@@ -1190,8 +1348,14 @@ impl Feature for SubscriptionOps {
                     } else if let Some(row) = self.find_row_mut(subscription_id) {
                         if let Some(live) = progress {
                             row.active_run_command_id = Some(live.run_command_id.clone());
+                            row.live_progress = Some(live.clone());
+                        } else if incoming_run_id.is_none_or(|rid| {
+                            row.active_run_command_id
+                                .as_deref()
+                                .is_none_or(|active| active == rid)
+                        }) {
+                            row.live_progress = None;
                         }
-                        row.live_progress = progress.clone();
                     }
                 }
                 SubscriptionOpsIntent::RequestPaidSyncPreview {
@@ -1399,6 +1563,22 @@ impl Feature for SubscriptionOps {
                                 .collect();
                         }
                         for row in &mut group.entries {
+                            let incoming_rev = row.revision;
+                            let incoming_draft = row.draft.clone();
+                            row.server_revision = Some(incoming_rev);
+                            if let Some(dirty) = self.dirty_drafts.get_mut(&row.subscription_id) {
+                                dirty.clean_draft = incoming_draft;
+                                dirty.server_revision = dirty.server_revision.max(incoming_rev);
+                                if incoming_rev > dirty.base_revision {
+                                    dirty.draft_conflict = true;
+                                }
+                                row.draft = dirty.edited_draft.clone();
+                                row.revision = dirty.base_revision;
+                                row.draft_dirty = true;
+                                row.draft_base_revision = Some(dirty.base_revision);
+                                row.draft_conflict = dirty.draft_conflict;
+                                row.server_revision = Some(dirty.server_revision);
+                            }
                             if let Some(tracked) = self.run_now_tracker.get(&row.subscription_id) {
                                 row.run_now = Some(tracked.state.clone());
                             }
@@ -1408,6 +1588,7 @@ impl Feature for SubscriptionOps {
                     }
                 }
                 SubscriptionOpsReply::SubscriptionUpserted { entry } => {
+                    self.dirty_drafts.remove(&entry.subscription_id);
                     let provider_id = entry.draft.source_provider.clone();
                     let tracked_state = self
                         .run_now_tracker
@@ -1602,6 +1783,7 @@ impl Feature for SubscriptionOps {
                 SubscriptionOpsReply::SubscriptionStatsRefreshed {
                     subscription_id,
                     revision,
+                    draft,
                     next_check_at_ms,
                     blocked_reason,
                     last_settled_run,
@@ -1611,11 +1793,52 @@ impl Feature for SubscriptionOps {
                     if self.settlement_refresh_slots.get(subscription_id) == Some(id) {
                         self.settlement_refresh_slots.remove(subscription_id);
                     }
-                    if let Some(row) = self.find_row_mut(subscription_id) {
-                        // Update Plane 2 & Plane 4 stats in place — NEVER overwrite Plane 1 `draft` config!
-                        if let Some(rev) = revision {
-                            row.revision = row.revision.max(*rev);
+                    let dirty_entry = self.dirty_drafts.get_mut(subscription_id);
+                    let tracked_dirty_state = if let Some(dirty) = dirty_entry {
+                        if let Some(fresh_draft) = draft {
+                            dirty.clean_draft = (**fresh_draft).clone();
                         }
+                        if let Some(rev) = revision {
+                            dirty.server_revision = dirty.server_revision.max(*rev);
+                            if *rev > dirty.base_revision {
+                                dirty.draft_conflict = true;
+                            }
+                        }
+                        Some((dirty.base_revision, dirty.server_revision, dirty.draft_conflict))
+                    } else {
+                        None
+                    };
+                    if let Some(row) = self.find_row_mut(subscription_id) {
+                        if let Some((base_rev, srv_rev, conflict)) = tracked_dirty_state {
+                            // Dirty draft active: NEVER advance `row.revision` or overwrite
+                            // local unsaved `draft` — pin to `base_revision` and flag conflict!
+                            row.revision = base_rev;
+                            row.draft_dirty = true;
+                            row.draft_base_revision = Some(base_rev);
+                            row.server_revision = Some(srv_rev);
+                            row.draft_conflict = conflict;
+                        } else if row.draft_dirty {
+                            let base_rev = row.draft_base_revision.unwrap_or(row.revision);
+                            row.revision = base_rev;
+                            row.draft_base_revision = Some(base_rev);
+                            if let Some(rev) = revision {
+                                let srv_rev = row.server_revision.unwrap_or(base_rev).max(*rev);
+                                row.server_revision = Some(srv_rev);
+                                if *rev > base_rev {
+                                    row.draft_conflict = true;
+                                }
+                            }
+                        } else {
+                            // Row is clean: safe to advance revision (and sync fresh config if supplied).
+                            if let Some(fresh_draft) = draft {
+                                row.draft = (**fresh_draft).clone();
+                            }
+                            if let Some(rev) = revision {
+                                row.revision = row.revision.max(*rev);
+                                row.server_revision = Some(row.revision);
+                            }
+                        }
+                        // Update Plane 2 & Plane 4 stats in place!
                         row.next_check_at_ms = *next_check_at_ms;
                         row.next_run_at_ms = *next_check_at_ms;
                         row.blocked_reason = blocked_reason.clone();

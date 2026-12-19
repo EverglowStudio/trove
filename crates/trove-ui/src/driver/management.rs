@@ -933,6 +933,10 @@ fn wire_subscription_entry_to_row(entry: SubscriptionEntry) -> Result<Subscripti
         subscription_id,
         revision: entry.revision,
         draft,
+        draft_dirty: false,
+        draft_base_revision: None,
+        draft_conflict: false,
+        server_revision: Some(entry.revision),
         next_check_at_ms,
         next_run_at_ms: next_check_at_ms,
         blocked_reason,
@@ -1352,6 +1356,7 @@ fn wire_job_progress_to_view(
                 projected: false,
                 excluded: false,
                 observation_stale: t.observation_stale,
+                awaiting_durable_reconcile: false,
                 failure_label: None,
                 stage_meters: t.stage_meters.into_iter().map(wire_stage_meter).collect(),
             }
@@ -1389,6 +1394,7 @@ fn wire_job_target_to_row(t: JobTarget) -> JobTargetRowState {
         projected: t.projected,
         excluded: t.excluded,
         observation_stale: t.observation_stale,
+        awaiting_durable_reconcile: false,
         failure_label: t
             .failure
             .as_option()
@@ -1927,21 +1933,29 @@ pub async fn execute_subscription_work<B: ManagementBackend>(
                 .iter()
                 .find(|r| r.finished_at_ms.is_some())
                 .cloned();
-            let (revision, next_check_at_ms, blocked_reason, last_settled_run, settled_quarantine_count) =
-                match matched_row {
-                    Some(row) => (
-                        Some(row.revision),
-                        row.next_check_at_ms,
-                        row.blocked_reason,
-                        row.last_settled_run.or(fallback_settled),
-                        row.settled_quarantine_count,
-                    ),
-                    None => (None, None, None, fallback_settled, 0),
-                };
+            let (
+                revision,
+                draft,
+                next_check_at_ms,
+                blocked_reason,
+                last_settled_run,
+                settled_quarantine_count,
+            ) = match matched_row {
+                Some(row) => (
+                    Some(row.revision),
+                    Some(Box::new(row.draft)),
+                    row.next_check_at_ms,
+                    row.blocked_reason,
+                    row.last_settled_run.or(fallback_settled),
+                    row.settled_quarantine_count,
+                ),
+                None => (None, None, None, None, fallback_settled, 0),
+            };
 
             SubscriptionOpsReply::SubscriptionStatsRefreshed {
                 subscription_id,
                 revision,
+                draft,
                 next_check_at_ms,
                 blocked_reason,
                 last_settled_run,
@@ -2720,8 +2734,9 @@ impl<B: ManagementBackend> ManagementOpsDriver<B> {
                 let mut sub_stream = subs.updates();
                 let mut act_stream = act.updates();
                 let mut run_to_sub: BTreeMap<String, String> = BTreeMap::new();
+                let mut sub_to_active_run: BTreeMap<String, String> = BTreeMap::new();
                 let mut last_forwarded: BTreeMap<
-                    String,
+                    (String, String),
                     (Option<SubscriptionLiveProgress>, bool),
                 > = BTreeMap::new();
                 let mut last_frozen_routes: BTreeMap<String, RouteChoiceValue> = BTreeMap::new();
@@ -2730,14 +2745,23 @@ impl<B: ManagementBackend> ManagementOpsDriver<B> {
 
                 let forward_for_job = |job: &JobRowState,
                                        run_to_sub: &BTreeMap<String, String>,
+                                       sub_to_active_run: &BTreeMap<String, String>,
                                        last_forwarded: &mut BTreeMap<
-                    String,
+                    (String, String),
                     (Option<SubscriptionLiveProgress>, bool),
                 >|
-                 -> Option<(SubscriptionOpsIntent, Option<String>)> {
+                 -> Option<(SubscriptionOpsIntent, Option<(String, String)>)> {
                     let sub_id = run_to_sub.get(&job.run_command_id)?;
+                    // Ignore late events for runs that have been superseded by a newer run!
+                    if sub_to_active_run.get(sub_id) != Some(&job.run_command_id) {
+                        return None;
+                    }
                     let (progress, settled, release_run) = if job.progress.state.is_terminal() {
-                        (None, true, Some(job.run_command_id.clone()))
+                        (
+                            None,
+                            true,
+                            Some((sub_id.clone(), job.run_command_id.clone())),
+                        )
                     } else if job.progress.state.is_active() || job.progress.observation_stale {
                         (
                             Some(SubscriptionLiveProgress {
@@ -2754,14 +2778,16 @@ impl<B: ManagementBackend> ManagementOpsDriver<B> {
                     } else {
                         return None;
                     };
-                    let key = (progress.clone(), settled);
-                    if last_forwarded.get(sub_id) == Some(&key) {
+                    let dedup_key = (sub_id.clone(), job.run_command_id.clone());
+                    let val = (progress.clone(), settled);
+                    if last_forwarded.get(&dedup_key) == Some(&val) {
                         return None;
                     }
-                    last_forwarded.insert(sub_id.clone(), key);
+                    last_forwarded.insert(dedup_key, val);
                     Some((
                         SubscriptionOpsIntent::SyncLiveProgress {
                             subscription_id: sub_id.clone(),
+                            run_command_id: Some(job.run_command_id.clone()),
                             progress,
                             settled,
                         },
@@ -2807,6 +2833,18 @@ impl<B: ManagementBackend> ManagementOpsDriver<B> {
                                                 .and_then(RunNowState::run_command_id)
                                         });
                                     if let Some(run_id) = active_cmd {
+                                        // Prune obsolete run mapping when a newer run supersedes an older one!
+                                        if let Some(prev_run_id) = sub_to_active_run.insert(
+                                            row.subscription_id.clone(),
+                                            run_id.to_owned(),
+                                        ) && prev_run_id != run_id
+                                        {
+                                            run_to_sub.remove(&prev_run_id);
+                                            last_forwarded.remove(&(
+                                                row.subscription_id.clone(),
+                                                prev_run_id,
+                                            ));
+                                        }
                                         if run_to_sub.insert(
                                             run_id.to_owned(),
                                             row.subscription_id.clone(),
@@ -2817,6 +2855,14 @@ impl<B: ManagementBackend> ManagementOpsDriver<B> {
                                             active_routes
                                                 .insert(run_id.to_owned(), choice.clone());
                                         }
+                                    } else if let Some(prev_run_id) =
+                                        sub_to_active_run.remove(&row.subscription_id)
+                                    {
+                                        run_to_sub.remove(&prev_run_id);
+                                        last_forwarded.remove(&(
+                                            row.subscription_id.clone(),
+                                            prev_run_id,
+                                        ));
                                     }
                                 }
                             }
@@ -2836,15 +2882,23 @@ impl<B: ManagementBackend> ManagementOpsDriver<B> {
                             }
                             for run_id in newly_linked_runs {
                                 if let Some(job) = latest_jobs.get(&run_id)
-                                    && let Some((intent, release_run)) =
-                                        forward_for_job(job, &run_to_sub, &mut last_forwarded)
+                                    && let Some((intent, release_run)) = forward_for_job(
+                                        job,
+                                        &run_to_sub,
+                                        &sub_to_active_run,
+                                        &mut last_forwarded,
+                                    )
                                 {
                                     let _ = subs.dispatch(intent).await;
-                                    if let Some(rel) = release_run {
-                                        last_frozen_routes.remove(&rel);
+                                    if let Some((rel_sub, rel_run)) = release_run {
+                                        run_to_sub.remove(&rel_run);
+                                        if sub_to_active_run.get(&rel_sub) == Some(&rel_run) {
+                                            sub_to_active_run.remove(&rel_sub);
+                                        }
+                                        last_frozen_routes.remove(&rel_run);
                                         let _ = rts
                                             .dispatch(RouteOpsIntent::ReleaseRunRoute {
-                                                run_command_id: rel,
+                                                run_command_id: rel_run,
                                             })
                                             .await;
                                     }
@@ -2857,15 +2911,22 @@ impl<B: ManagementBackend> ManagementOpsDriver<B> {
                             };
                             for job in &snap.view.jobs {
                                 latest_jobs.insert(job.run_command_id.clone(), job.clone());
-                                if let Some((intent, release_run)) =
-                                    forward_for_job(job, &run_to_sub, &mut last_forwarded)
-                                {
+                                if let Some((intent, release_run)) = forward_for_job(
+                                    job,
+                                    &run_to_sub,
+                                    &sub_to_active_run,
+                                    &mut last_forwarded,
+                                ) {
                                     let _ = subs.dispatch(intent).await;
-                                    if let Some(rel) = release_run {
-                                        last_frozen_routes.remove(&rel);
+                                    if let Some((rel_sub, rel_run)) = release_run {
+                                        run_to_sub.remove(&rel_run);
+                                        if sub_to_active_run.get(&rel_sub) == Some(&rel_run) {
+                                            sub_to_active_run.remove(&rel_sub);
+                                        }
+                                        last_frozen_routes.remove(&rel_run);
                                         let _ = rts
                                             .dispatch(RouteOpsIntent::ReleaseRunRoute {
-                                                run_command_id: rel,
+                                                run_command_id: rel_run,
                                             })
                                             .await;
                                     }
@@ -4306,6 +4367,181 @@ mod tests {
         assert_eq!(job_row.durable_revision, Some(3));
         assert!(job_row.supports_pause);
         assert!(!job_row.supports_resume);
+
+        driver.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn management_driver_prunes_obsolete_run_mapping_and_ignores_late_settlement_for_older_run() {
+        let raw_backend = RichStubManagementBackend::new();
+        let draft = SubscriptionDraft {
+            kind: SubscriptionKind::PublicIdentity,
+            title: "Creator Overlap".into(),
+            external_id: ExternalId {
+                namespace: "creator".into(),
+                value: "c-overlap".into(),
+            },
+            source_provider: "provider-a".into(),
+            config: SubscriptionConfig {
+                enabled: true,
+                interval_secs: 3600,
+                filters: SubscriptionFilters::default(),
+                route_policy: SubscriptionRoute::Direct,
+                execution_node_id: "node-1".into(),
+                parent_item_id: None,
+                account_ref: None,
+                initial_window: None,
+            },
+        };
+        raw_backend.subscriptions.lock().unwrap().push(SubscriptionEntry {
+            key: SubscriptionKey {
+                workspace_id: "ws-1".into(),
+                item_id: "sub-overlap".into(),
+                ..Default::default()
+            }
+            .into(),
+            revision: 1,
+            draft_json: serde_json::to_vec(&draft).unwrap(),
+            active_run_command_id: Some("run-1".into()),
+            ..Default::default()
+        });
+        let backend = Arc::new(raw_backend);
+        let driver = ManagementOpsDriver::start("node-1", "ws-1", backend.clone(), None).unwrap();
+        let mut sub_updates = driver.subscription_updates();
+
+        driver
+            .dispatch_subscription(SubscriptionOpsIntent::LoadProviderGroups)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(item) = sub_updates.next().await {
+                if !item.unwrap().view.groups.is_empty() {
+                    return;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        driver
+            .dispatch_subscription(SubscriptionOpsIntent::LoadGroupPage {
+                provider_id: "provider-a".into(),
+                reset: true,
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(item) = sub_updates.next().await {
+                if item.unwrap().view.groups.iter().any(|g| !g.entries.is_empty()) {
+                    return;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        // Start newer `run-2` on `sub-overlap` so `run-1` is now superseded!
+        driver
+            .dispatch_subscription(SubscriptionOpsIntent::SyncLiveProgress {
+                subscription_id: "sub-overlap".into(),
+                run_command_id: Some("run-2".into()),
+                progress: Some(SubscriptionLiveProgress {
+                    run_command_id: "run-2".into(),
+                    phase: "download".into(),
+                    percent: Some(33),
+                    rate_per_sec: Some(500.0),
+                    eta_seconds: Some(10),
+                    stale: false,
+                }),
+                settled: false,
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(item) = sub_updates.next().await {
+                let view = item.unwrap().view;
+                if let Some(row) = view.groups.first().and_then(|g| g.entries.first())
+                    && row.active_run_command_id.as_deref() == Some("run-2")
+                    && row.live_progress.as_ref().and_then(|p| p.percent) == Some(33)
+                {
+                    return;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        // Feed a LATE terminal progress frame for older `run-1` into ActivitySession!
+        driver
+            .dispatch_activity(ActivityIntent::ReceiveProgressFrame {
+                key: JobObservationKey {
+                    node_id: "node-1".into(),
+                    workspace_id: "ws-1".into(),
+                    namespace: "trove".into(),
+                    run_command_id: "run-1".into(),
+                },
+                progress: Box::new(JobProgressView {
+                    watermark: ObservationWatermark {
+                        attempt: 1,
+                        generation: 1,
+                        sequence: 10,
+                        stage_instance: 1,
+                        observation_id: "obs-old".into(),
+                    },
+                    observation_status: ObservationLifecycleStatus::Completed,
+                    state: ObservedJobState::Succeeded,
+                    phase: "done".into(),
+                    display_percent: Some(100),
+                    ..JobProgressView::default()
+                }),
+                active_targets: Vec::new(),
+            })
+            .await
+            .unwrap();
+
+        // Feed a live progress update for `run-2` and verify `run-2` is completely intact!
+        driver
+            .dispatch_activity(ActivityIntent::ReceiveProgressFrame {
+                key: JobObservationKey {
+                    node_id: "node-1".into(),
+                    workspace_id: "ws-1".into(),
+                    namespace: "trove".into(),
+                    run_command_id: "run-2".into(),
+                },
+                progress: Box::new(JobProgressView {
+                    watermark: ObservationWatermark {
+                        attempt: 1,
+                        generation: 1,
+                        sequence: 2,
+                        stage_instance: 1,
+                        observation_id: "obs-new".into(),
+                    },
+                    observation_status: ObservationLifecycleStatus::Live,
+                    state: ObservedJobState::Running,
+                    phase: "download".into(),
+                    display_percent: Some(67),
+                    ..JobProgressView::default()
+                }),
+                active_targets: Vec::new(),
+            })
+            .await
+            .unwrap();
+
+        let sub_after = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(item) = sub_updates.next().await {
+                let view = item.unwrap().view;
+                if let Some(row) = view.groups.first().and_then(|g| g.entries.first())
+                    && row.live_progress.as_ref().and_then(|p| p.percent) == Some(67)
+                {
+                    return view;
+                }
+            }
+            panic!("run-2 progress must remain live and advance to 67% after late run-1 settlement");
+        })
+        .await
+        .unwrap();
+        let row = &sub_after.groups[0].entries[0];
+        assert_eq!(row.active_run_command_id.as_deref(), Some("run-2"));
+        assert!(row.can_cancel_active_job);
 
         driver.close().await.unwrap();
     }

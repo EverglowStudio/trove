@@ -1106,8 +1106,16 @@ pub struct ViewSnapshot {
     pub revision: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_version: Option<ItemReadVersion>,
+    #[serde(
+        default,
+        with = "crate::item_version_serde::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub definition_version: Option<ItemVersion>,
     pub phase: ViewPhase,
     pub capabilities: ViewCapabilities,
+    #[serde(default)]
+    pub read_only_ceiling: bool,
     pub layout: ViewLayout,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub path: Vec<String>,
@@ -1136,6 +1144,8 @@ pub struct ViewSnapshot {
     pub resolved_media: Option<MediaOpenTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_error: Option<UiError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_refresh_error: Option<UiError>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub batch_context: Option<BatchViewOpenContext>,
 }
@@ -1248,6 +1258,15 @@ pub enum ViewIntent {
     /// Attach or update batch-view highlight & pending-sync context (D06).
     SetBatchContext {
         context: Option<BatchViewOpenContext>,
+    },
+    /// Enforce or lift a read-only ceiling on this `ViewSession` (blocks write actions such as
+    /// `view.rerandomize` before emitting any durable write work).
+    SetReadOnlyCeiling {
+        read_only: bool,
+    },
+    /// Set whether this session holds view-definition write authorization.
+    SetWriteAuthorization {
+        can_write_views: bool,
     },
     RunAction {
         action_key: String,
@@ -1408,7 +1427,8 @@ pub enum ViewReply {
         generation: u64,
         row_count: usize,
     },
-    /// Durable re-randomize commit succeeded and refreshed the initial page under the new seed.
+    /// Durable re-randomize commit succeeded. Post-persist refresh success/failure is reported
+    /// separately (`page` vs `refresh_error`) so a refresh error NEVER misreports the durable write!
     ReRandomized {
         generation: u64,
         command_id: String,
@@ -1419,9 +1439,14 @@ pub enum ViewReply {
         new_seed: String,
         #[serde(with = "crate::item_version_serde")]
         new_version: ItemVersion,
-        read_version: ItemReadVersion,
-        page: ResidentPage,
-        total_rows: u64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        read_version: Option<ItemReadVersion>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<ResidentPage>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        total_rows: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        refresh_error: Option<UiError>,
     },
     ReRandomizeFailed {
         generation: u64,
@@ -1495,6 +1520,13 @@ pub enum ViewFact {
         field_key: String,
         error: UiError,
     },
+    /// Emitted when a post-write follow-up query refresh failed after a durable commit succeeded.
+    RefreshFailed {
+        session_id: ViewSessionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command_id: Option<String>,
+        error: UiError,
+    },
     Closed {
         session_id: ViewSessionId,
     },
@@ -1521,6 +1553,9 @@ pub struct ViewSession {
     generation: u64,
     revision: u64,
     read_version: Option<ItemReadVersion>,
+    definition_version: Option<ItemVersion>,
+    read_only_ceiling: bool,
+    can_write_views: bool,
     phase: ViewPhase,
     layout: ViewLayout,
     pages: VecDeque<ResidentPage>,
@@ -1552,10 +1587,13 @@ pub struct ViewSession {
     preview_slot: Option<TaskId>,
     /// Replaceable media open resolution slot.
     media_resolve_slot: Option<TaskId>,
-    /// Replaceable durable re-randomize slot.
-    rerandomize_slot: Option<TaskId>,
+    /// Non-replaceable in-flight durable re-randomize command map (`command_id -> (seq, TaskId)`).
+    rerandomize_tasks: BTreeMap<String, (u64, TaskId)>,
+    rerandomize_seq: u64,
+    applied_rerandomize_seq: u64,
     resolved_media: Option<MediaOpenTarget>,
     media_error: Option<UiError>,
+    last_refresh_error: Option<UiError>,
     batch_context: Option<BatchViewOpenContext>,
     closed: bool,
 }
@@ -1591,6 +1629,9 @@ impl ViewSession {
             generation: 1,
             revision: 0,
             read_version: None,
+            definition_version: None,
+            read_only_ceiling: false,
+            can_write_views: true,
             phase: ViewPhase::Idle,
             layout,
             pages: VecDeque::new(),
@@ -1615,9 +1656,12 @@ impl ViewSession {
             prefetch_slot: None,
             preview_slot: None,
             media_resolve_slot: None,
-            rerandomize_slot: None,
+            rerandomize_tasks: BTreeMap::new(),
+            rerandomize_seq: 0,
+            applied_rerandomize_seq: 0,
             resolved_media: None,
             media_error: None,
+            last_refresh_error: None,
             batch_context: None,
             closed: false,
         }
@@ -1630,6 +1674,24 @@ impl ViewSession {
     pub fn with_batch_context(mut self, context: BatchViewOpenContext) -> Self {
         self.batch_context = Some(context);
         self
+    }
+
+    pub fn with_read_only_ceiling(mut self, read_only: bool) -> Self {
+        self.read_only_ceiling = read_only;
+        self
+    }
+
+    pub fn with_write_views(mut self, can_write_views: bool) -> Self {
+        self.can_write_views = can_write_views;
+        self
+    }
+
+    pub fn read_only_ceiling(&self) -> bool {
+        self.read_only_ceiling
+    }
+
+    pub fn can_write_views(&self) -> bool {
+        self.can_write_views
     }
 
     fn batch_member_ids(&self) -> Vec<String> {
@@ -1792,7 +1854,10 @@ impl ViewSession {
         cx.cancel_slot(&mut self.prefetch_slot);
         cx.cancel_slot(&mut self.preview_slot);
         cx.cancel_slot(&mut self.media_resolve_slot);
-        cx.cancel_slot(&mut self.rerandomize_slot);
+        for (cmd_id, (_, task)) in std::mem::take(&mut self.rerandomize_tasks) {
+            cx.cancel(task);
+            self.pending_actions.retain(|id| id != &cmd_id);
+        }
 
         let generation = self.bump_generation();
         self.pages.clear();
@@ -1992,6 +2057,17 @@ impl Feature for ViewSession {
         };
         let (active_sort_field, active_sort_direction) = self.active_sort_rule();
         let path = self.current_path();
+        let mut capabilities =
+            ViewCapabilities::for_source(effective_source, self.has_random_order());
+        if self.read_only_ceiling {
+            capabilities.can_rate = false;
+            capabilities.can_edit_view = false;
+            capabilities.can_rerandomize = false;
+        }
+        if !self.can_write_views {
+            capabilities.can_edit_view = false;
+            capabilities.can_rerandomize = false;
+        }
         ViewSnapshot {
             session_id: self.session_id.clone(),
             view_id: self.view_id.clone(),
@@ -2000,8 +2076,10 @@ impl Feature for ViewSession {
             generation: self.generation,
             revision: self.revision,
             read_version: self.read_version.clone(),
+            definition_version: self.definition_version.clone(),
             phase: self.phase.clone(),
-            capabilities: ViewCapabilities::for_source(effective_source, self.has_random_order()),
+            capabilities,
+            read_only_ceiling: self.read_only_ceiling,
             layout: self.layout,
             path,
             active_sort_field,
@@ -2024,6 +2102,7 @@ impl Feature for ViewSession {
             list_columns: self.list_column_prefs.layout_for_width(self.available_width),
             resolved_media: self.resolved_media.clone(),
             media_error: self.media_error.clone(),
+            last_refresh_error: self.last_refresh_error.clone(),
             batch_context: self.batch_context.clone(),
         }
     }
@@ -2878,24 +2957,39 @@ impl Feature for ViewSession {
                     self.batch_context = context.clone();
                     self.revision = self.revision.saturating_add(1);
                 }
+                ViewIntent::SetReadOnlyCeiling { read_only } => {
+                    self.read_only_ceiling = *read_only;
+                    self.revision = self.revision.saturating_add(1);
+                }
+                ViewIntent::SetWriteAuthorization { can_write_views } => {
+                    self.can_write_views = *can_write_views;
+                    self.revision = self.revision.saturating_add(1);
+                }
                 ViewIntent::RunAction {
                     action_key,
                     row_id,
                     command_id,
                     payload,
                 } => {
-                    if !self.pending_actions.contains(command_id) {
-                        self.pending_actions.push(command_id.clone());
-                    }
-                    self.revision = self.revision.saturating_add(1);
-                    cx.fact(ViewFact::ActionRequested {
-                        session_id: self.session_id.clone(),
-                        command_id: command_id.clone(),
-                        action_key: action_key.clone(),
-                        row_id: row_id.clone(),
-                    });
-
-                    if matches!(action_key.as_str(), "view.rerandomize" | "rerandomize") {
+                    let is_rerandomize =
+                        matches!(action_key.as_str(), "view.rerandomize" | "rerandomize");
+                    if is_rerandomize {
+                        if self.read_only_ceiling || !self.can_write_views {
+                            cx.fact(ViewFact::ActionFailed {
+                                session_id: self.session_id.clone(),
+                                command_id: command_id.clone(),
+                                action_key: action_key.clone(),
+                                error: UiError::permission_denied(if self.read_only_ceiling {
+                                    "cannot re-randomize view while read-only ceiling is active"
+                                } else {
+                                    "view write authorization is required to re-randomize"
+                                }),
+                            });
+                            return;
+                        }
+                        if self.rerandomize_tasks.contains_key(command_id) {
+                            return;
+                        }
                         let effective = self.effective_spec();
                         let requested_index = payload
                             .get("order_index")
@@ -2933,7 +3027,6 @@ impl Feature for ViewSession {
                                     .position(|o| matches!(o.kind, OrderKind::Random { .. }))
                             });
                         let Some(order_index) = order_index else {
-                            self.pending_actions.retain(|id| id != command_id);
                             cx.fact(ViewFact::ActionFailed {
                                 session_id: self.session_id.clone(),
                                 command_id: command_id.clone(),
@@ -2958,26 +3051,67 @@ impl Feature for ViewSession {
                         if new_seed == existing_seed {
                             new_seed = generate_random_seed();
                         }
+
+                        if !self.pending_actions.contains(command_id) {
+                            self.pending_actions.push(command_id.clone());
+                        }
+                        self.revision = self.revision.saturating_add(1);
+                        cx.fact(ViewFact::ActionRequested {
+                            session_id: self.session_id.clone(),
+                            command_id: command_id.clone(),
+                            action_key: action_key.clone(),
+                            row_id: row_id.clone(),
+                        });
+
                         self.cancel_page_slots(cx);
                         cx.cancel_slot(&mut self.primary_query_slot);
                         let generation = self.bump_generation();
                         let display_fields = self.requested_display_fields(&effective);
-                        cx.run_latest(
-                            &mut self.rerandomize_slot,
-                            ViewWork::ReRandomizeView {
-                                session_id: self.session_id.clone(),
-                                view_id: self.view_id.clone(),
-                                generation,
-                                command_id: command_id.clone(),
-                                spec: Box::new(effective),
-                                order_index,
-                                new_seed,
-                                scope: self.scope.clone(),
-                                limit: VIEW_PAGE_SIZE,
-                                display_fields,
-                            },
-                        );
+                        // Spawn as a NON-REPLACEABLE durable command so rapid re-clicks NEVER
+                        // cancel or strand an earlier durable write in `pending_actions`!
+                        self.rerandomize_seq = self.rerandomize_seq.saturating_add(1);
+                        let seq = self.rerandomize_seq;
+                        let task = cx.run(ViewWork::ReRandomizeView {
+                            session_id: self.session_id.clone(),
+                            view_id: self.view_id.clone(),
+                            generation,
+                            command_id: command_id.clone(),
+                            spec: Box::new(effective),
+                            order_index,
+                            new_seed,
+                            scope: self.scope.clone(),
+                            limit: VIEW_PAGE_SIZE,
+                            display_fields,
+                        });
+                        self.rerandomize_tasks.insert(command_id.clone(), (seq, task));
+                        return;
                     }
+
+                    if self.read_only_ceiling
+                        && crate::action_center::canonical_category_for_action_key(action_key)
+                            .is_some_and(crate::action_center::ActionCategory::is_write)
+                    {
+                        cx.fact(ViewFact::ActionFailed {
+                            session_id: self.session_id.clone(),
+                            command_id: command_id.clone(),
+                            action_key: action_key.clone(),
+                            error: UiError::permission_denied(format!(
+                                "action `{action_key}` rejected: read-only ceiling is active"
+                            )),
+                        });
+                        return;
+                    }
+
+                    if !self.pending_actions.contains(command_id) {
+                        self.pending_actions.push(command_id.clone());
+                    }
+                    self.revision = self.revision.saturating_add(1);
+                    cx.fact(ViewFact::ActionRequested {
+                        session_id: self.session_id.clone(),
+                        command_id: command_id.clone(),
+                        action_key: action_key.clone(),
+                        row_id: row_id.clone(),
+                    });
                 }
                 ViewIntent::ActionSettled { command_id } => {
                     self.pending_actions.retain(|id| id != command_id);
@@ -3005,7 +3139,9 @@ impl Feature for ViewSession {
                     cx.cancel_slot(&mut self.prefetch_slot);
                     cx.cancel_slot(&mut self.preview_slot);
                     cx.cancel_slot(&mut self.media_resolve_slot);
-                    cx.cancel_slot(&mut self.rerandomize_slot);
+                    for (_, task) in std::mem::take(&mut self.rerandomize_tasks).into_values() {
+                        cx.cancel(task);
+                    }
                     if let Some(nav) = &mut self.column_navigator {
                         for col in &mut nav.columns {
                             if let Some(task) = col.pending_task.take() {
@@ -3047,6 +3183,7 @@ impl Feature for ViewSession {
                     self.read_version = Some(read_version.clone());
                     self.total_rows = *total_rows;
                     self.refresh_notice = None;
+                    self.last_refresh_error = None;
                     if let Some(mount) = directory_mount {
                         self.directory_mount = Some((**mount).clone());
                     }
@@ -3320,7 +3457,7 @@ impl Feature for ViewSession {
                     }
                 }
                 ViewReply::ReRandomized {
-                    generation,
+                    generation: _,
                     command_id,
                     persisted_view_id,
                     updated_spec,
@@ -3330,58 +3467,102 @@ impl Feature for ViewSession {
                     read_version,
                     page,
                     total_rows,
+                    refresh_error,
                 } => {
-                    if self.rerandomize_slot == Some(*id) {
-                        self.rerandomize_slot = None;
-                    }
+                    let cmd_seq = self
+                        .rerandomize_tasks
+                        .remove(command_id)
+                        .map(|(seq, _)| seq)
+                        .unwrap_or_else(|| self.rerandomize_seq.saturating_add(1));
                     self.pending_actions.retain(|cid| cid != command_id);
-                    if *generation != self.generation {
-                        return;
+
+                    // NEVER drop a committed durable receipt even if `self.generation` moved on!
+                    // Only skip overwriting `self.spec` if a strictly newer re-randomize already applied.
+                    let is_latest_commit = cmd_seq >= self.applied_rerandomize_seq;
+                    if is_latest_commit {
+                        self.applied_rerandomize_seq = cmd_seq;
+                        if let Some(vid) = persisted_view_id
+                            && !vid.trim().is_empty()
+                        {
+                            self.view_id = vid.clone();
+                        }
+                        self.spec = (**updated_spec).clone();
+                        self.query_override = None;
+                        self.definition_version = Some(new_version.clone());
                     }
-                    self.cancel_page_slots(cx);
-                    cx.cancel_slot(&mut self.primary_query_slot);
-                    if let Some(vid) = persisted_view_id
-                        && !vid.trim().is_empty()
-                    {
-                        self.view_id = vid.clone();
-                    }
-                    self.spec = (**updated_spec).clone();
-                    self.query_override = None;
-                    // Advance generation so any stale cursors from the old seed are strictly rejected.
-                    let _ = self.bump_generation();
-                    self.read_version = Some(read_version.clone());
-                    self.total_rows = *total_rows;
-                    self.refresh_notice = None;
-                    self.pages.clear();
-                    if !page.rows.is_empty() {
-                        self.pages.push_back(page.clone());
-                    }
-                    self.phase = if self.pages.is_empty() {
-                        ViewPhase::Empty
-                    } else {
-                        ViewPhase::Ready
-                    };
+
                     cx.fact(ViewFact::ViewReRandomized {
                         session_id: self.session_id.clone(),
-                        view_id: self.view_id.clone(),
+                        view_id: persisted_view_id
+                            .clone()
+                            .filter(|v| !v.trim().is_empty())
+                            .unwrap_or_else(|| self.view_id.clone()),
                         command_id: command_id.clone(),
                         scope: rerandomized_scope.clone(),
                         new_seed: new_seed.clone(),
                         new_version: new_version.clone(),
                     });
+
+                    if !is_latest_commit {
+                        self.revision = self.revision.saturating_add(1);
+                        return;
+                    }
+
+                    if let Some(err) = refresh_error {
+                        // Durable write SUCCEEDED; report post-persist refresh failure separately!
+                        self.last_refresh_error = Some(err.clone());
+                        self.refresh_notice = Some(RefreshNotice::DefinitionUpdated {
+                            view_id: self.view_id.clone(),
+                        });
+                        self.revision = self.revision.saturating_add(1);
+                        cx.fact(ViewFact::RefreshFailed {
+                            session_id: self.session_id.clone(),
+                            command_id: Some(command_id.clone()),
+                            error: err.clone(),
+                        });
+                        return;
+                    }
+
+                    self.last_refresh_error = None;
+                    if self.search.is_active {
+                        self.refresh_notice = Some(RefreshNotice::DefinitionUpdated {
+                            view_id: self.view_id.clone(),
+                        });
+                        self.revision = self.revision.saturating_add(1);
+                        return;
+                    }
+
+                    if let (Some(rv), Some(loaded_page)) = (read_version, page) {
+                        self.cancel_page_slots(cx);
+                        cx.cancel_slot(&mut self.primary_query_slot);
+                        // Advance generation so any stale cursors from the old seed are strictly rejected.
+                        let _ = self.bump_generation();
+                        self.read_version = Some(rv.clone());
+                        self.total_rows = total_rows.unwrap_or(loaded_page.rows.len() as u64);
+                        self.refresh_notice = None;
+                        self.pages.clear();
+                        if !loaded_page.rows.is_empty() {
+                            self.pages.push_back(loaded_page.clone());
+                        }
+                        self.phase = if self.pages.is_empty() {
+                            ViewPhase::Empty
+                        } else {
+                            ViewPhase::Ready
+                        };
+                    } else {
+                        self.refresh_notice = Some(RefreshNotice::DefinitionUpdated {
+                            view_id: self.view_id.clone(),
+                        });
+                        self.revision = self.revision.saturating_add(1);
+                    }
                 }
                 ViewReply::ReRandomizeFailed {
-                    generation,
+                    generation: _,
                     command_id,
                     error,
                 } => {
-                    if self.rerandomize_slot == Some(*id) {
-                        self.rerandomize_slot = None;
-                    }
+                    self.rerandomize_tasks.remove(command_id);
                     self.pending_actions.retain(|cid| cid != command_id);
-                    if *generation != self.generation {
-                        return;
-                    }
                     if matches!(
                         error.code,
                         UiErrorCode::PermissionDenied | UiErrorCode::Unauthenticated

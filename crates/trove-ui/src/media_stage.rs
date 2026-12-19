@@ -492,6 +492,7 @@ struct PendingBoundaryRequest {
     request_id: u64,
     direction: SequenceContinuationDirection,
     step: MediaNavigationStep,
+    navigation_generation: u64,
 }
 
 /// Typed read/media error kinds surfaced in place without skipping to another work (§07).
@@ -877,6 +878,7 @@ pub struct MediaStageSession {
     has_prev_page: bool,
     has_next_page: bool,
     boundary_request_seq: u64,
+    navigation_generation: u64,
     pending_boundary_request: Option<PendingBoundaryRequest>,
     current_target: Option<MediaOpenTarget>,
     group_index: Option<usize>,
@@ -918,6 +920,7 @@ impl MediaStageSession {
             has_prev_page: false,
             has_next_page: false,
             boundary_request_seq: 0,
+            navigation_generation: 0,
             pending_boundary_request: None,
             current_target: None,
             group_index: None,
@@ -955,6 +958,15 @@ impl MediaStageSession {
 
     pub fn media_generation(&self) -> u64 {
         self.media_generation
+    }
+
+    pub fn navigation_generation(&self) -> u64 {
+        self.navigation_generation
+    }
+
+    fn invalidate_pending_boundary(&mut self) {
+        self.navigation_generation = self.navigation_generation.saturating_add(1);
+        self.pending_boundary_request = None;
     }
 
     pub fn current_target(&self) -> Option<&MediaOpenTarget> {
@@ -1054,6 +1066,7 @@ impl MediaStageSession {
         cx: &mut Context<MediaStageWork, MediaStageFact>,
     ) {
         cx.cancel_slot(&mut self.seek_slot);
+        self.invalidate_pending_boundary();
         self.media_generation = self.media_generation.saturating_add(1);
         self.boundary_notice = None;
         self.position_ms = 0;
@@ -1113,11 +1126,13 @@ impl MediaStageSession {
         if has_page && let Some(source) = self.sequence_source.clone() {
             if let Some(pending) = self.pending_boundary_request
                 && pending.direction == direction
+                && pending.navigation_generation == self.navigation_generation
             {
                 self.pending_boundary_request = Some(PendingBoundaryRequest {
                     request_id: pending.request_id,
                     direction,
                     step,
+                    navigation_generation: self.navigation_generation,
                 });
                 return;
             }
@@ -1127,6 +1142,7 @@ impl MediaStageSession {
                 request_id,
                 direction,
                 step,
+                navigation_generation: self.navigation_generation,
             });
             cx.fact(MediaStageFact::SequenceBoundaryRequested {
                 pane_id: self.pane_id.clone(),
@@ -1464,7 +1480,7 @@ impl Feature for MediaStageSession {
                     self.next_page_cursor = None;
                     self.has_prev_page = false;
                     self.has_next_page = false;
-                    self.pending_boundary_request = None;
+                    self.invalidate_pending_boundary();
                     if let Some(target) = self.sequence.get(*group_index, *member_index).cloned() {
                         self.switch_to_target(
                             target,
@@ -1487,7 +1503,7 @@ impl Feature for MediaStageSession {
                     self.next_page_cursor = window.next_cursor.clone();
                     self.has_prev_page = window.has_prev_page;
                     self.has_next_page = window.has_next_page;
-                    self.pending_boundary_request = None;
+                    self.invalidate_pending_boundary();
                     if let Some(target) = self.sequence.get(*group_index, *member_index).cloned() {
                         self.switch_to_target(
                             target,
@@ -1520,7 +1536,7 @@ impl Feature for MediaStageSession {
                     // Re-resolve cursor indices by stable identity for future successor navigation.
                     let prev_cursor = self.effective_cursor();
                     self.sequence = sequence.clone();
-                    self.pending_boundary_request = None;
+                    self.invalidate_pending_boundary();
                     if let Some(cur) = &self.current_target {
                         if let Some((g, m)) = self.sequence.locate(cur) {
                             self.group_index = Some(g);
@@ -1554,7 +1570,7 @@ impl Feature for MediaStageSession {
                     self.next_page_cursor = window.next_cursor.clone();
                     self.has_prev_page = window.has_prev_page;
                     self.has_next_page = window.has_next_page;
-                    self.pending_boundary_request = None;
+                    self.invalidate_pending_boundary();
                     if let Some(cur) = &self.current_target {
                         if let Some((g, m)) = self.sequence.locate(cur) {
                             self.group_index = Some(g);
@@ -1590,7 +1606,10 @@ impl Feature for MediaStageSession {
                     let Some(pending) = self.pending_boundary_request else {
                         return;
                     };
-                    if pending.request_id != *request_id || pending.direction != *direction {
+                    if pending.request_id != *request_id
+                        || pending.direction != *direction
+                        || pending.navigation_generation != self.navigation_generation
+                    {
                         return;
                     }
                     self.pending_boundary_request = None;
@@ -1639,10 +1658,11 @@ impl Feature for MediaStageSession {
                     direction,
                     error,
                 } => {
-                    if self
-                        .pending_boundary_request
-                        .is_none_or(|p| p.request_id != *request_id || p.direction != *direction)
-                    {
+                    if self.pending_boundary_request.is_none_or(|p| {
+                        p.request_id != *request_id
+                            || p.direction != *direction
+                            || p.navigation_generation != self.navigation_generation
+                    }) {
                         return;
                     }
                     self.pending_boundary_request = None;
@@ -1809,7 +1829,7 @@ impl Feature for MediaStageSession {
                     self.active_native_generation = None;
                     self.active_native_audio = false;
                     self.pending_open = None;
-                    self.pending_boundary_request = None;
+                    self.invalidate_pending_boundary();
                     self.playback_state = PlaybackState::Paused;
                     self.close_phase = MediaStageClosePhase::DrainingReads;
                     cx.run_latest(
@@ -1959,6 +1979,7 @@ mod test_store_tests {
         let mut s = TestStore::new(initial, initial_view);
 
         let drain_id = s.send(MediaStageIntent::Close, |e| {
+            e.state.navigation_generation = 1;
             e.state.close_phase = MediaStageClosePhase::DrainingReads;
             e.state.playback_state = PlaybackState::Paused;
             let id = e.run_latest(
