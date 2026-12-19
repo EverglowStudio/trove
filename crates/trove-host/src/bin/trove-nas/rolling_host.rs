@@ -941,6 +941,7 @@ impl RollingController {
             RollingTransportConfig {
                 slot: options.slot,
                 slots_dir: options.slots_dir,
+                workspace_id: controller.config.workspace_id.clone(),
                 library_token: lan.library_token,
                 file_http_signing_key: lan.file_http_signing_key,
                 file_store,

@@ -471,6 +471,7 @@ async fn observation_status_distinguishes_live_completed_and_inactive_unobserved
         cancel: CancellationToken::new(),
         pause: CancellationToken::new(),
         progress: progress.clone(),
+        handed_off: Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     let mut live_stream = execution.progress();
     let live_frame = live_stream.message().await.unwrap();

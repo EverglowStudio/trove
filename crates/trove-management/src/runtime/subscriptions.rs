@@ -250,8 +250,7 @@ impl Management {
             .await
             .map_err(weft_route::RouteError::from)?;
         let runtime_status = self
-            .routes
-            .as_ref()
+            .routes_runtime()
             .map(|runtime| runtime.status().borrow().clone());
         let (_, provider_routes) = self
             .store
@@ -1005,8 +1004,7 @@ impl Management {
             .await
             .map_err(weft_route::RouteError::from)?;
         let runtime_status = self
-            .routes
-            .as_ref()
+            .routes_runtime()
             .map(|runtime| runtime.status().borrow().clone());
 
         struct PluginInfo {

@@ -6318,14 +6318,8 @@ async fn rolling_cutover_resilience_across_discovery_and_crdt_flush() {
     }
 
     let cutover = Arc::new(Mutex::new(CutoverState::default()));
-    let blue_handler = Handler::Owner {
-        owner: blue_owner.clone(),
-        allow_proxy: false,
-    };
-    let green_handler = Handler::Owner {
-        owner: green_owner.clone(),
-        allow_proxy: false,
-    };
+    let blue_handler = Handler::for_workspace(blue_owner.clone(), false, "trove", workspace_id);
+    let green_handler = Handler::for_workspace(green_owner.clone(), false, "trove", workspace_id);
     let green_for_promote = green_owner.clone();
 
     let mut rpc_router = router(blue_handler.clone()).allow_overrides();
@@ -6806,10 +6800,7 @@ async fn analyzer_self_upgrade_resume_skips_committed_items_and_completes_remain
     let shutdown_tx_1 = Arc::new(shutdown_tx_1);
     let triggered_shutdown = Arc::new(AtomicBool::new(false));
 
-    let inner_handler = Handler::Owner {
-        owner: owner.clone(),
-        allow_proxy: false,
-    };
+    let inner_handler = Handler::for_workspace(owner.clone(), false, "trove", workspace_id);
     let mut rpc_router = router(inner_handler.clone()).allow_overrides();
     {
         let inner = inner_handler.clone();
@@ -7081,10 +7072,7 @@ async fn cutover_retry_classifies_errors_fails_fast_on_permanent_precondition_an
     let attempts = Arc::new(AtomicUsize::new(0));
     let cancel_trigger: Arc<Mutex<Option<watch::Sender<bool>>>> = Arc::new(Mutex::new(None));
 
-    let base_handler = Handler::Owner {
-        owner: owner.clone(),
-        allow_proxy: false,
-    };
+    let base_handler = Handler::for_workspace(owner.clone(), false, "trove", "retry-bounds");
     let mut rpc_router = router(base_handler).allow_overrides();
     {
         let mode = Arc::clone(&mode);

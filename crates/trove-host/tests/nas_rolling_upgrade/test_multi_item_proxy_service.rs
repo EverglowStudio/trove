@@ -608,7 +608,27 @@ pub async fn run() {
         })
         .await
         .expect("publish long stream and MP4 catalog items");
+    let long_item_id = seeded.created_items["long-media"].clone();
     let mp4_item_id = seeded.created_items["sample-mp4"].clone();
+    for (item_id, manifest) in [
+        (&long_item_id, &long_manifest),
+        (&mp4_item_id, &mp4_manifest),
+    ] {
+        pg_store
+            .item_set_local_file(
+                &space(),
+                &weft_core::items::LocalFileState {
+                    item_id: item_id.clone(),
+                    hash: manifest.hash.clone(),
+                    source_pairing_id: None,
+                    selected: true,
+                    status: weft_core::items::LocalFileStatus::Ready,
+                    verified_bytes: manifest.size,
+                },
+            )
+            .await
+            .expect("mark seeded media item local ready");
+    }
 
     let mgmt = rpc::connect(&ingress_ep.management_socket)
         .await

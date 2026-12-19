@@ -5,6 +5,7 @@ pub(super) mod issuer;
 use super::{config::execution, layout::Layout, runtime::Completion};
 use crate::host_support::{Error, Result};
 use bytes::Bytes;
+use connectrpc::ConnectError;
 use futures::{StreamExt, stream::FuturesUnordered};
 use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header};
 use http_body_util::Full;
@@ -40,7 +41,9 @@ use trove_host::nas_rollout::HostRolloutController;
 use trove_management::{Management, api::ManagementServiceExt, rpc::Authorizer};
 use weft_core::{
     file_http::{self, FILE_HTTP_PREFIX, FileHttp, FileHttpBody},
-    files::FileStore,
+    files::{FileHandler, FileScopeAuthorizer, FileStore},
+    items::ItemSpaceKey,
+    lan::LanFileAccess,
 };
 
 pub(super) const MANAGEMENT_HEADER: &str = "x-trove-management";
@@ -251,6 +254,7 @@ fn spawn_managed_local_socket(
 pub(super) struct RollingTransportConfig {
     pub(super) slot: String,
     pub(super) slots_dir: PathBuf,
+    pub(super) workspace_id: String,
     pub(super) library_token: Arc<str>,
     pub(super) file_http_signing_key: [u8; 32],
     pub(super) file_store: FileStore,
@@ -483,8 +487,9 @@ impl Transport {
         let backend_http_path = slot_dir.join("backend-http.sock");
         let root_management_path = layout.root.join("management.sock");
 
-        let analyzer_router = trove_host::analyzer_platform_router(owner.clone());
-        let local_router = trove_host::platform_router(owner, true, Arc::new(|_| Ok(())));
+        let analyzer_router =
+            trove_host::analyzer_platform_router(owner.clone(), cfg.workspace_id.clone());
+        let local_router = trove_host::platform_router(owner.clone(), true, Arc::new(|_| Ok(())));
         let local_router = trove_host::nas_rollout::register_local_dynamic(
             local_router,
             management.clone(),
@@ -545,7 +550,12 @@ impl Transport {
             root_management: AsyncMutex::new(None),
         });
 
-        let file_http = FileHttp::with_signing_key(cfg.file_store.clone(), cfg.file_http_signing_key);
+        let backend_files = build_workspace_signed_file_backend(
+            cfg.file_store.clone(),
+            owner,
+            cfg.workspace_id,
+            cfg.file_http_signing_key,
+        );
 
         let drain_grace = cfg.drain_grace;
         let platform_stop = stop.clone();
@@ -576,7 +586,6 @@ impl Transport {
         let backend_stop = stop.clone();
         let backend_attr = cfg.attribution.clone();
         let backend_token = cfg.library_token.clone();
-        let backend_store = cfg.file_store.clone();
         let backend_task = tokio::spawn(
             async move {
                 let _bound = backend_bound;
@@ -584,7 +593,7 @@ impl Transport {
                     backend_listener,
                     backend_service,
                     backend_token,
-                    Some((backend_store, file_http)),
+                    Some(backend_files),
                     backend_attr,
                     backend_stop,
                     drain_grace,
@@ -787,11 +796,90 @@ impl Body for TrackedFileHttpBody {
     }
 }
 
+#[derive(serde::Serialize)]
+struct BoundWorkspaceTicketScope {
+    app_id: String,
+    workspace_id: String,
+    space_epoch: String,
+    lineage: Vec<(String, u64)>,
+}
+
+fn valid_space_component(value: &str) -> bool {
+    !value.is_empty() && value.len() <= 128 && !value.contains('\0')
+}
+
+fn is_valid_file_hash(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Construct workspace-scoped signed `FileHandler` + `FileHttp` for the rolling backend socket.
+///
+/// Uses `LanFileAccess::for_workspace_with_signing_key` for `FileHttp` ticket verification and
+/// `handler_with_http_scoped_authorized` for `FileService` RPCs, binding the identical canonical
+/// workspace authorization witness into every issued ticket.
+fn build_workspace_signed_file_backend(
+    store: FileStore,
+    owner: Arc<weft_core::service::Owner>,
+    workspace_id: String,
+    signing_key: [u8; 32],
+) -> (FileHandler, FileHttp) {
+    let access = LanFileAccess::for_workspace_with_signing_key(
+        store.clone(),
+        owner.clone(),
+        "trove",
+        workspace_id.clone(),
+        signing_key,
+    );
+    let file_http = access.file_http();
+    let space = ItemSpaceKey {
+        app_id: "trove".into(),
+        workspace_id,
+    };
+    let valid_space =
+        valid_space_component(&space.app_id) && valid_space_component(&space.workspace_id);
+    let authorize: FileScopeAuthorizer = Arc::new(move |_ctx, hash| {
+        let owner = owner.clone();
+        let space = space.clone();
+        let hash = hash.to_owned();
+        Box::pin(async move {
+            if !valid_space {
+                return Err(ConnectError::permission_denied(
+                    "item space is not authorized for this endpoint",
+                ));
+            }
+            if !is_valid_file_hash(&hash) {
+                return Err(ConnectError::invalid_argument(
+                    "hash must be 64 lowercase hexadecimal characters",
+                ));
+            }
+            let Some(auth) = owner.authorize_ready_file_hash(space.clone(), hash).await? else {
+                return Err(ConnectError::permission_denied(
+                    "blob is not bound to an authorized ready file item",
+                ));
+            };
+            let encoded = serde_json::to_string(&BoundWorkspaceTicketScope {
+                app_id: space.app_id.clone(),
+                workspace_id: space.workspace_id.clone(),
+                space_epoch: auth.space_epoch,
+                lineage: auth.lineage,
+            })
+            .map_err(|_| ConnectError::internal("failed to encode ticket scope"))?;
+            Ok(Some(encoded))
+        })
+    });
+    let file_handler =
+        weft_core::files::handler_with_http_scoped_authorized(store, file_http.clone(), authorize);
+    (file_handler, file_http)
+}
+
 async fn serve_authenticated_unix_http(
     listener: UnixListener,
     service: Arc<RwLock<weft_core::rpc::Service>>,
     token: Arc<str>,
-    files: Option<(FileStore, FileHttp)>,
+    files: Option<(FileHandler, FileHttp)>,
     attribution: Arc<AttributionState>,
     stop: CancellationToken,
     grace: Duration,
@@ -855,8 +943,18 @@ async fn serve_authenticated_unix_http(
         grace,
         &attribution.inflight_requests,
         &stream_progress,
+        || {
+            if let Some((handler, http)) = &files {
+                handler.begin_close();
+                http.begin_close();
+            }
+        },
     )
     .await;
+    if let Some((handler, http)) = &files {
+        handler.drain().await;
+        http.drain().await;
+    }
     result
 }
 
@@ -877,6 +975,7 @@ async fn drain_join_set_with_activity(
     grace: Duration,
     inflight_requests: &AtomicU64,
     stream_progress: &AtomicU64,
+    on_force_close: impl FnOnce(),
 ) {
     let mut last_progress = stream_progress.load(Ordering::Acquire);
     loop {
@@ -895,6 +994,7 @@ async fn drain_join_set_with_activity(
             last_progress = now_progress;
             continue;
         }
+        on_force_close();
         connections.abort_all();
         while connections.join_next().await.is_some() {}
         return;
@@ -905,7 +1005,7 @@ async fn handle_authenticated_backend_request(
     request: Request<Incoming>,
     service: Arc<RwLock<weft_core::rpc::Service>>,
     token: &str,
-    files: Option<&(FileStore, FileHttp)>,
+    files: Option<&(FileHandler, FileHttp)>,
     attribution: Arc<AttributionState>,
     stream_progress: Arc<AtomicU64>,
 ) -> Response<TrackedFileHttpBody> {
@@ -965,10 +1065,9 @@ async fn handle_authenticated_backend_request(
             .starts_with("/weft.files.v1.FileService/")
         {
             match files {
-                Some((store, http)) => {
-                    let file_svc = TowerToHyperService::new(weft_core::files::service_with_http(
-                        store.clone(),
-                        http.clone(),
+                Some((handler, _)) => {
+                    let file_svc = TowerToHyperService::new(weft_core::files::service_from_handler(
+                        handler.clone(),
                     ));
                     match file_svc.call(request).await {
                         Ok(resp) => resp,
@@ -1217,6 +1316,11 @@ mod tests {
     #[tokio::test]
     async fn rolling_file_http_stream_keeps_inflight_elevated_through_demotion_and_delivers_exact_bytes()
     {
+        use weft_core::{
+            items::{ApplyItems, ItemContentKind, ItemFile, ItemMutation},
+            service::Owner,
+        };
+
         let dir = tempfile::tempdir_in("/tmp").unwrap();
         let cas_dir = dir.path().join("cas");
         let store = FileStore::open(&cas_dir).unwrap();
@@ -1230,12 +1334,73 @@ mod tests {
         fs::write(&src, &payload).unwrap();
         let manifest = store.import_file(&src).unwrap();
 
+        let other_src = dir.path().join("other.bin");
+        fs::write(&other_src, b"cross-workspace-secret").unwrap();
+        let other_manifest = store.import_file(&other_src).unwrap();
+
+        let db_url = format!("sqlite://{}?mode=rwc", dir.path().join("owner.sqlite").display());
+        let owner = Owner::open(&db_url).await.unwrap();
+        owner.attach_files(store.clone()).unwrap();
+
+        let bind_ready = |space: ItemSpaceKey, cmd: &str, hash: String, size: u64| {
+            let owner = owner.clone();
+            let cmd = cmd.to_owned();
+            async move {
+                let created = owner
+                    .item_apply(ApplyItems {
+                        space: space.clone(),
+                        command_id: cmd,
+                        expected_version: None,
+                        mutations: vec![ItemMutation::Create {
+                            temp_id: "f".into(),
+                            kind: ItemContentKind::File,
+                            types: Vec::new(),
+                            title: "blob".into(),
+                            properties: Default::default(),
+                            file: Some(ItemFile {
+                                hash,
+                                size,
+                                media_type: "application/octet-stream".into(),
+                            }),
+                        }],
+                    })
+                    .await
+                    .unwrap()
+                    .created_items;
+                owner
+                    .item_mark_local_ready(space, created["f"].clone())
+                    .await
+                    .unwrap();
+            }
+        };
+        bind_ready(
+            ItemSpaceKey {
+                app_id: "trove".into(),
+                workspace_id: "ws-stream".into(),
+            },
+            "bind-stream",
+            manifest.hash.clone(),
+            manifest.size,
+        )
+        .await;
+        bind_ready(
+            ItemSpaceKey {
+                app_id: "trove".into(),
+                workspace_id: "ws-other".into(),
+            },
+            "bind-other",
+            other_manifest.hash.clone(),
+            other_manifest.size,
+        )
+        .await;
+
         let signing_key = [0x42u8; 32];
-        let file_http = FileHttp::with_signing_key(store.clone(), signing_key);
-        let ticket = file_http
-            .issue_read(&manifest.hash, Duration::from_secs(60))
-            .await
-            .unwrap();
+        let (file_handler, file_http) = build_workspace_signed_file_backend(
+            store.clone(),
+            owner.clone(),
+            "ws-stream".into(),
+            signing_key,
+        );
 
         let sock = dir.path().join("backend-http.sock");
         let (bound, listener) = weft_host::BoundSocket::bind(&sock).unwrap();
@@ -1255,7 +1420,7 @@ mod tests {
         let server = tokio::spawn({
             let service = service.clone();
             let token = token.clone();
-            let store = store.clone();
+            let file_handler = file_handler.clone();
             let file_http = file_http.clone();
             let attribution = attribution.clone();
             let stop = stop.clone();
@@ -1265,7 +1430,7 @@ mod tests {
                     listener,
                     service,
                     token,
-                    Some((store, file_http)),
+                    Some((file_handler, file_http)),
                     attribution,
                     stop,
                     Duration::from_secs(5),
@@ -1287,9 +1452,41 @@ mod tests {
             let _ = conn.await;
         });
 
+        // Unauthorized cross-workspace blob must be denied fail-closed on FileService::OpenRead.
+        let denied_req = Request::builder()
+            .method(Method::POST)
+            .uri("http://localhost/weft.files.v1.FileService/OpenRead")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("connect-protocol-version", "1")
+            .body(Full::new(Bytes::from(
+                serde_json::json!({ "hash": other_manifest.hash, "ttlSeconds": 60 }).to_string(),
+            )))
+            .unwrap();
+        let denied_resp = sender.send_request(denied_req).await.unwrap();
+        assert_eq!(denied_resp.status(), StatusCode::FORBIDDEN);
+        let _ = denied_resp.into_body().collect().await.unwrap();
+
+        // Authorized workspace blob succeeds on FileService::OpenRead and returns a scoped signed ticket.
+        let open_req = Request::builder()
+            .method(Method::POST)
+            .uri("http://localhost/weft.files.v1.FileService/OpenRead")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .header(header::CONTENT_TYPE, "application/json")
+            .header("connect-protocol-version", "1")
+            .body(Full::new(Bytes::from(
+                serde_json::json!({ "hash": manifest.hash, "ttlSeconds": 60 }).to_string(),
+            )))
+            .unwrap();
+        let open_resp = sender.send_request(open_req).await.unwrap();
+        assert_eq!(open_resp.status(), StatusCode::OK);
+        let open_body = open_resp.into_body().collect().await.unwrap().to_bytes();
+        let open_json: serde_json::Value = serde_json::from_slice(&open_body).unwrap();
+        let ticket_path = open_json["path"].as_str().unwrap().to_owned();
+
         let req = Request::builder()
             .method(Method::GET)
-            .uri(format!("http://localhost{}", ticket.path))
+            .uri(format!("http://localhost{ticket_path}"))
             .body(Full::new(Bytes::new()))
             .unwrap();
         let mut resp = sender.send_request(req).await.unwrap();
@@ -1353,6 +1550,11 @@ mod tests {
         server.await.unwrap().unwrap();
         assert_eq!(attribution.inflight_requests(), 0);
         assert_eq!(attribution.active_connections(), 0);
+        assert_eq!(
+            file_http.available_readers(),
+            weft_core::file_http::MAX_HTTP_READERS
+        );
+        owner.close().await.unwrap();
     }
 
     #[tokio::test(start_paused = true)]
@@ -1361,6 +1563,7 @@ mod tests {
         let progress = Arc::new(AtomicU64::new(0));
         let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<u64>(4);
         let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let force_closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
 
         let mut connections = JoinSet::new();
         {
@@ -1382,12 +1585,14 @@ mod tests {
         let drain_task = tokio::spawn({
             let inflight = inflight.clone();
             let progress = progress.clone();
+            let force_closed = force_closed.clone();
             async move {
                 drain_join_set_with_activity(
                     &mut connections,
                     Duration::from_secs(30),
                     &inflight,
                     &progress,
+                    || force_closed.store(true, Ordering::Release),
                 )
                 .await;
             }
@@ -1404,6 +1609,7 @@ mod tests {
         drop(chunk_tx);
         drain_task.await.unwrap();
         assert!(completed.load(Ordering::Acquire));
+        assert!(!force_closed.load(Ordering::Acquire));
         assert_eq!(inflight.load(Ordering::Acquire), 0);
 
         // Stalled stream (inflight = 1, zero byte progress for a full grace interval) IS aborted.
@@ -1425,12 +1631,14 @@ mod tests {
         let stall_drain = tokio::spawn({
             let inflight = inflight.clone();
             let progress = progress.clone();
+            let force_closed = force_closed.clone();
             async move {
                 drain_join_set_with_activity(
                     &mut stalled_connections,
                     Duration::from_secs(30),
                     &inflight,
                     &progress,
+                    || force_closed.store(true, Ordering::Release),
                 )
                 .await;
             }
@@ -1438,6 +1646,7 @@ mod tests {
         tokio::time::advance(Duration::from_secs(31)).await;
         stall_drain.await.unwrap();
         assert!(!stalled_done.load(Ordering::Acquire));
+        assert!(force_closed.load(Ordering::Acquire));
         assert_eq!(inflight.load(Ordering::Acquire), 0);
     }
 }

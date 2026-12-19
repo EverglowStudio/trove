@@ -3794,9 +3794,9 @@ async fn verify_p1_8_private_sync_extension_pg_empty_and_populated(
     let remote_listener =
         tokio::net::UnixListener::bind(&remote_sock).expect("bind remote peer unix socket");
     let remote_stop = weft_core::CancellationToken::new();
-    let remote_router = trove_host::platform_router(
+    let remote_router = trove_host::platform_router_for_workspace(
         remote_owner.clone(),
-        false,
+        space().workspace_id,
         Arc::new(|_| Ok(())),
     );
     let remote_router = weft_core::peer::PeerService::new(

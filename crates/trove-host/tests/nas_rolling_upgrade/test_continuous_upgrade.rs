@@ -223,6 +223,20 @@ pub async fn run() {
         .await
         .expect("publish prepublished media item on Host A");
     let media_item_id = applied.created_items["media-1"].clone();
+    pg_store
+        .item_set_local_file(
+            &space(),
+            &weft_core::items::LocalFileState {
+                item_id: media_item_id.clone(),
+                hash: media_hash.clone(),
+                source_pairing_id: None,
+                selected: true,
+                status: weft_core::items::LocalFileStatus::Ready,
+                verified_bytes: media_bytes.len() as u64,
+            },
+        )
+        .await
+        .expect("mark prepublished media item local ready");
 
     // Obtain a real `FileHttp` `OpenRead` capability ticket FROM HOST A BEFORE CUTOVER via Ingress TLS!
     let tls_url = format!("https://{}", ingress_ep.listen);

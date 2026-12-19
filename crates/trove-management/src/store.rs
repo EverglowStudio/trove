@@ -330,6 +330,7 @@ impl ManagementStore {
             operations: None,
             schedule_changed: Default::default(),
             paid_inventory: Default::default(),
+            paid_sync_commands: Default::default(),
             inventory_wake: Default::default(),
             adopted_commands: Default::default(),
             adopted_subscriptions: Default::default(),

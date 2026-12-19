@@ -1669,12 +1669,20 @@ impl Management {
     /// cancelling `process_stop` or setting irreversible `admission.closed = true`.
     pub async fn demote_owner(&self) -> Result<()> {
         let _lifecycle = self.lifecycle_lock.lock().await;
-        {
+        let delegated_monitors = {
             let mut admission = self.admission.lock().expect("management admission");
             admission.paused = true;
-        }
+            let drained_delegated = std::mem::take(&mut admission.delegated);
+            drained_delegated
+                .values()
+                .filter_map(progress::DelegatedExecution::stop_for_shutdown)
+                .collect::<Vec<_>>()
+        };
         let draining_gen = self.owner_gate.transition_to_demoted();
         self.cancel_enrichment_runs();
+        for monitor in delegated_monitors {
+            let _ = monitor.await;
+        }
         let _ = self.stop_active_loops(None).await;
         if let Some(generation) = draining_gen {
             generation.drain().await;
@@ -3496,6 +3504,7 @@ mod resume_drain_tests {
                     cancel: CancellationToken::new(),
                     pause: drain_pause,
                     progress: drain_progress,
+                    handed_off: Arc::new(std::sync::atomic::AtomicBool::new(false)),
                 },
             );
 

@@ -792,21 +792,31 @@ pub fn platform_router_for_workspace(
     ViewQueryService::for_workspace(owner, workspace_id).register(router)
 }
 
-/// Least-privilege local router for media analyzers (`ItemService` + `SearchService` only).
+/// Least-privilege local router for media analyzers (`ItemService` + `SearchService` only),
+/// strictly scoped to a single `"trove"` workspace.
 ///
 /// Strictly omits `Rollout`, `AccountPrivateService`, `RouteService`, `RelayService`,
 /// `PlacementControl`, and `ManagementService`.
-pub fn analyzer_platform_router(owner: Arc<weft_core::service::Owner>) -> connectrpc::Router {
+pub fn analyzer_platform_router(
+    owner: Arc<weft_core::service::Owner>,
+    workspace_id: impl Into<String>,
+) -> connectrpc::Router {
     use trove_core::library::catalog::search::SearchService;
-    let handler = Arc::new(weft_core::rpc::Handler::Owner {
-        owner: owner.clone(),
-        allow_proxy: false,
-    });
+    let workspace_id = workspace_id.into();
+    let handler = Arc::new(weft_core::rpc::Handler::for_workspace(
+        owner.clone(),
+        false,
+        "trove",
+        workspace_id.clone(),
+    ));
     let router = weft_core::proto::weft::items::v1::ItemServiceExt::register(
         handler,
         connectrpc::Router::new(),
     );
-    SearchService::local(owner).register(router)
+    if workspace_id.is_empty() {
+        return router;
+    }
+    SearchService::for_workspace(owner, workspace_id).register(router)
 }
 
 fn local_platform_router(
