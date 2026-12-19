@@ -214,7 +214,7 @@ pub(super) async fn prepare(
     }
     output.media_type = ready.request.operation.media_type().into();
     let identity = SourceIdentity::Cas {
-        hash: info.file.hash,
+        hash: info.file.hash.clone(),
     };
     let representation = match &ready.request.operation {
         Operation::Thumbnail { .. } | Operation::Tile { .. } => {
@@ -227,7 +227,7 @@ pub(super) async fn prepare(
     // owners must continue releasing resources, and the backend pump must stay alive.
     original.close().await?;
     let entry = LibraryEntry {
-        item_id: info.item_id,
+        item_id: info.item_id.clone(),
         entry_id: info.entry_id,
         display_name: info.display_name,
         kind: LibraryItemKind::File,
@@ -237,9 +237,24 @@ pub(super) async fn prepare(
             media_type: output.media_type.clone(),
         }),
     };
+    let bindings = super::authorized::AuthorizedFileBindings {
+        source: super::authorized::BoundItemFile {
+            item: GetItem {
+                space: get.space.clone(),
+                item_id: info.item_id,
+            },
+            expected_hash: info.file.hash,
+            expected_size: info.file.size,
+        },
+        derived_output: Some(super::authorized::BoundItemFile {
+            item: get,
+            expected_hash: ready.file.hash.clone(),
+            expected_size: ready.file.size,
+        }),
+    };
     let reservation = shared.reserve()?;
     let mut media = native
-        .open_fixed(client, get, output, entry, representation)
+        .open_fixed(client, output, entry, representation, bindings)
         .await?;
     media.derivation = Some(ready);
     Ok(reservation.register(media, original.inner.revision, None))

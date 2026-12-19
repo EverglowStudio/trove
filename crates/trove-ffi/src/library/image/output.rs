@@ -338,42 +338,34 @@ impl Publication {
         let representation = Representation::Preview {
             original: SourceIdentity::Cas { hash: original },
         };
+        #[cfg(unix)]
+        let bindings = crate::library::authorized::AuthorizedFileBindings {
+            source: crate::library::authorized::BoundItemFile {
+                item: GetItem {
+                    space: space.clone(),
+                    item_id: source.item_id.clone(),
+                },
+                expected_hash: original_file.hash,
+                expected_size: original_file.size,
+            },
+            derived_output: Some(crate::library::authorized::BoundItemFile {
+                item: GetItem {
+                    space: space.clone(),
+                    item_id: self.item_id.clone(),
+                },
+                expected_hash: self.file.hash.clone(),
+                expected_size: self.file.size,
+            }),
+        };
         let media = match backing {
             #[cfg(unix)]
             Backing::Native(native) => {
                 native
-                    .open_fixed(
-                        client,
-                        GetItem {
-                            space: space.clone(),
-                            item_id: self.item_id.clone(),
-                        },
-                        file,
-                        source,
-                        representation,
-                    )
+                    .open_fixed(client, file, source, representation, bindings)
                     .await?
             }
             #[cfg(unix)]
             Backing::Daemon(daemon) => {
-                let bindings = crate::library::daemon::DaemonFileBindings {
-                    source: crate::library::daemon::BoundItemFile {
-                        item: GetItem {
-                            space: space.clone(),
-                            item_id: source.item_id.clone(),
-                        },
-                        expected_hash: original_file.hash,
-                        expected_size: original_file.size,
-                    },
-                    derived_output: Some(crate::library::daemon::BoundItemFile {
-                        item: GetItem {
-                            space: space.clone(),
-                            item_id: self.item_id.clone(),
-                        },
-                        expected_hash: self.file.hash.clone(),
-                        expected_size: self.file.size,
-                    }),
-                };
                 daemon
                     .open_fixed(client, file, source, representation, bindings)
                     .await?

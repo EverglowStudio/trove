@@ -42,22 +42,25 @@ use trove_ui::{
     MediaPaneBinding, MediaSequenceSource, MediaSequenceWindow, MediaStageClosePhase,
     MediaStageError, MediaStageErrorKind, MediaStageFact, MediaStageIntent, MediaStageReply,
     MediaStageSession, MediaStageSnapshot, MediaStageWork, OutputLease, PageRequestDirection,
-    PlaybackIntent, PlaybackState, ReconcileOutcome, Rect, ResourceBudget, SyncCommitRecord,
-    SyncCommitState, ThumbnailIntent, ThumbnailKey, ThumbnailReply, ThumbnailWindowSession,
-    ThumbnailWindowSnapshot, ThumbnailWork, UiError, UiErrorCode, VIEW_PAGE_SIZE,
-    ViewEditorIntent, ViewEditorReply, ViewEditorSession, ViewEditorSnapshot, ViewEditorWork,
-    ViewIntent, ViewReference, ViewReply, ViewSession, ViewSnapshot, ViewThisBatchState, ViewWork,
-    WorkspaceIntent, WorkspaceReply, WorkspaceSession, WorkspaceSnapshot, WorkspaceWork,
-    build_batch_view_context, build_batch_works_view_spec, compute_layout_with_stacks,
+    PendingSaveAsCommand, PendingSaveAsKey, PendingSaveAsLedger, PlaybackIntent, PlaybackState,
+    ReconcileOutcome, Rect, ResourceBudget, SyncCommitRecord, SyncCommitState, ThumbnailIntent,
+    ThumbnailKey, ThumbnailReply, ThumbnailWindowSession, ThumbnailWindowSnapshot, ThumbnailWork,
+    UiError, UiErrorCode, VIEW_PAGE_SIZE, ViewEditorIntent, ViewEditorPhase, ViewEditorReply,
+    ViewEditorSession, ViewEditorSnapshot, ViewEditorWork, ViewIntent, ViewReference, ViewReply,
+    ViewSession, ViewSnapshot, ViewThisBatchState, ViewWork, WorkspaceIntent, WorkspaceReply,
+    WorkspaceSession, WorkspaceSnapshot, WorkspaceWork, build_batch_view_context,
+    build_batch_works_view_spec, compute_layout_with_stacks,
     driver::{
         CANONICAL_BUILTIN_SIMILAR_SEED, CommitSettlementCheck, SyncWatermarkSnapshot,
         check_commit_settled, confirm_remote_watermark_snapshot,
         connection_intent_for_action_receipt, connection_intent_for_view_save,
         execute_action_work_with_store, execute_connection_work, execute_inspector_work,
         execute_view_editor_work, execute_view_work, fulfill_media_stage_boundary_request,
-        list_persisted_views, query_library_sync_watermark, query_remote_watermark_confirmation,
-        read_consistent_view_record, resolve_media_sequence_for_source, resolve_view_reference,
+        list_persisted_views, prepare_view_row_action_intent, query_library_sync_watermark,
+        query_remote_watermark_confirmation, read_consistent_view_record,
+        resolve_media_sequence_for_source, resolve_view_reference,
     },
+    is_uncertain_save_as_error, query_depends_on_rating,
 };
 use weft_core::{ConnectError, ErrorCode, client::Client};
 
@@ -246,6 +249,12 @@ struct ResolvedViewReferenceWire {
     view_id: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     persisted_item_id: Option<String>,
+    #[serde(
+        default,
+        with = "trove_ui::item_version_serde::option",
+        skip_serializing_if = "Option::is_none"
+    )]
+    definition_version: Option<ItemVersion>,
     spec: ViewSpec,
 }
 
@@ -826,6 +835,7 @@ struct AppCoordinator {
     registry: Arc<ChildRegistry>,
     target_state: Mutex<AppTargetState>,
     tracked_commits: Arc<Mutex<BTreeMap<String, TrackedCommitEntry>>>,
+    save_as_ledger: PendingSaveAsLedger,
     #[cfg(unix)]
     next_mgmt_handle_id: AtomicU64,
 }
@@ -1036,9 +1046,9 @@ impl AppCoordinator {
             }
             self.broadcast_connection_intent(intent).await;
         }
-        // Authoritatively propagate Work rating & Undo changes across all open TroveUiView
-        // instances so each view refilters/resorts according to its own predicate & order
-        // (removing rated works from `unrated`, inserting/resorting `rated`, preserving playback).
+        // Authoritatively propagate Work rating & Undo changes together with confirmed `ItemVersion`
+        // across all open TroveUiView instances so each view refilters/resorts according to its own
+        // predicate & order and preserves authoritative `(current_rating100, work_version)` for OCC.
         if let Some(work_id) = rating_work_id
             && (receipt.new_rating100.is_some() || receipt.rating_cleared)
         {
@@ -1046,9 +1056,10 @@ impl AppCoordinator {
             for view in views {
                 let _ = view
                     .session
-                    .dispatch(ViewIntent::TargetedWorkInvalidated {
+                    .dispatch(ViewIntent::TargetedWorkInvalidatedVersioned {
                         work_id: work_id.clone(),
                         new_rating100: receipt.new_rating100,
+                        new_version: receipt.confirmed_version.clone(),
                         removed_from_filter: false,
                     })
                     .await;
@@ -1075,7 +1086,7 @@ impl AppCoordinator {
         command_id: String,
         new_version: ItemVersion,
     ) {
-        self.on_view_save(command_id, new_version).await;
+        self.on_view_save(command_id, new_version.clone()).await;
         let effective_view_id = persisted_view_id.unwrap_or(original_view_id);
         let views = self.registry.live_views();
         for view in views {
@@ -1092,10 +1103,11 @@ impl AppCoordinator {
                 view.record_effective_spec(updated_spec.clone());
                 let _ = view
                     .session
-                    .dispatch(ViewIntent::DefinitionRefreshed {
+                    .dispatch(ViewIntent::DefinitionVersionedRefreshed {
                         view_id: effective_view_id.to_owned(),
                         spec: Box::new(updated_spec.clone()),
                         rerandomized_scope: Some(rerandomized_scope.clone()),
+                        definition_version: Some(new_version.clone()),
                     })
                     .await;
             }
@@ -1195,6 +1207,7 @@ impl TroveUiApp {
                 can_write_views: true,
             }),
             tracked_commits: Arc::new(Mutex::new(BTreeMap::new())),
+            save_as_ledger: PendingSaveAsLedger::new(),
             #[cfg(unix)]
             next_mgmt_handle_id: AtomicU64::new(1),
         });
@@ -1402,13 +1415,13 @@ impl TroveUiApp {
             ));
         }
         self.coordinator.verify_library_pairing_ffi().await?;
-        let (effective_view_id, spec, canonical_alias) = match spec_json {
+        let (effective_view_id, spec, definition_version, canonical_alias) = match spec_json {
             Some(json) => {
                 let spec: ViewSpec =
                     serde_json::from_str(&json).map_err(UiFfiError::invalid_json)?;
                 spec.validate().map_err(UiFfiError::from)?;
                 let alias = BuiltinViewAlias::from_alias(&view_id);
-                (view_id, spec, alias)
+                (view_id, spec, None, alias)
             }
             None => {
                 let resolved = resolve_view_reference(&self.core_library, &view_id).await?;
@@ -1416,17 +1429,29 @@ impl TroveUiApp {
                     ViewReference::BuiltinAlias { alias } => Some(alias),
                     _ => None,
                 };
-                (resolved.view_id, resolved.spec, alias)
+                (
+                    resolved.view_id,
+                    resolved.spec,
+                    resolved.definition_version,
+                    alias,
+                )
             }
         };
-        self.open_view_session(session_id, effective_view_id, spec, None, canonical_alias)
-            .await
+        self.open_view_session(
+            session_id,
+            effective_view_id,
+            spec,
+            definition_version,
+            None,
+            canonical_alias,
+        )
+        .await
     }
 
     /// Open a live `ViewSession` and atomically restore a serialized view pane context
     /// (`layout`, `path`/`column_path`, `query_override`/`query_override_json`, `selection`,
-    /// `anchor`, and device-local `list_column_prefs`), immediately issuing the initial or
-    /// anchor-relocate page query (Apple P1 #8).
+    /// `anchor`, optional `pixel_offset`, and device-local `list_column_prefs`), immediately
+    /// issuing the initial or anchor-relocate page query (Apple P1 #8).
     pub async fn open_view_with_context(
         &self,
         session_id: String,
@@ -1441,13 +1466,13 @@ impl TroveUiApp {
             ));
         }
         self.coordinator.verify_library_pairing_ffi().await?;
-        let (effective_view_id, spec, canonical_alias) = match spec_json {
+        let (effective_view_id, spec, definition_version, canonical_alias) = match spec_json {
             Some(json) => {
                 let spec: ViewSpec =
                     serde_json::from_str(&json).map_err(UiFfiError::invalid_json)?;
                 spec.validate().map_err(UiFfiError::from)?;
                 let alias = BuiltinViewAlias::from_alias(&view_id);
-                (view_id, spec, alias)
+                (view_id, spec, None, alias)
             }
             None => {
                 let resolved = resolve_view_reference(&self.core_library, &view_id).await?;
@@ -1455,20 +1480,38 @@ impl TroveUiApp {
                     ViewReference::BuiltinAlias { alias } => Some(alias),
                     _ => None,
                 };
-                (resolved.view_id, resolved.spec, alias)
+                (
+                    resolved.view_id,
+                    resolved.spec,
+                    resolved.definition_version,
+                    alias,
+                )
             }
         };
         let default_layout = spec.presentation.layout;
-        let restore_intent = match context_json {
+        let parsed_context = match context_json {
             Some(ctx_json) if !ctx_json.trim().is_empty() => {
                 Some(parse_view_open_context(&ctx_json, default_layout)?)
             }
             _ => None,
         };
         let handle = self
-            .open_view_session(session_id, effective_view_id, spec, None, canonical_alias)
+            .open_view_session(
+                session_id,
+                effective_view_id,
+                spec,
+                definition_version,
+                None,
+                canonical_alias,
+            )
             .await?;
-        if let Some(intent) = restore_intent {
+        if let Some((intent, initial_viewport_anchor)) = parsed_context {
+            if let Some(anchor) = initial_viewport_anchor {
+                *handle
+                    .viewport_anchor
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner()) = Some(anchor);
+            }
             let _ = handle.session.dispatch(intent).await?;
         }
         Ok(handle)
@@ -1618,7 +1661,11 @@ impl TroveUiApp {
                         ..
                     } if matches!(
                         action_key.as_str(),
-                        "work.rate" | "work.clearRating" | "work.clear_rating"
+                        "work.rate"
+                            | "work.clearRating"
+                            | "work.clear_rating"
+                            | "work.undoRating"
+                            | "work.undo_rating"
                     ) =>
                     {
                         Some(target_entity_id.clone())
@@ -1637,13 +1684,24 @@ impl TroveUiApp {
                             ActionWork::ReconcileCommand { command_id, .. } => {
                                 ActionReply::Reconciled {
                                     command_id,
-                                    outcome: ReconcileOutcome::ConfirmedFailed { error },
+                                    outcome: classify_reconcile_precheck_error(error),
                                 }
                             }
                             ActionWork::PersistUnresolved { .. } => unreachable!(),
                         });
                     }
-                    let reply = execute_action_work_with_store(&lib, &*st, work).await;
+                    let reply = match execute_action_work_with_store(&lib, &*st, work).await {
+                        ActionReply::Reconciled {
+                            command_id,
+                            outcome: ReconcileOutcome::ConfirmedFailed { error },
+                        } if is_transient_reconcile_error(&error) => ActionReply::Reconciled {
+                            command_id,
+                            outcome: ReconcileOutcome::Unknown {
+                                reason: error.message,
+                            },
+                        },
+                        other => other,
+                    };
                     match &reply {
                         ActionReply::Succeeded { receipt, .. } => {
                             coord.on_action_receipt(receipt, rating_work_id).await;
@@ -1660,7 +1718,11 @@ impl TroveUiApp {
                 }
             },
         )?;
-        let handle = Arc::new(TroveUiActionCenter { session });
+        let handle = Arc::new(TroveUiActionCenter {
+            session,
+            core_library: self.core_library.clone(),
+            coordinator: self.coordinator.clone(),
+        });
         {
             let mut state = self
                 .registry
@@ -1699,7 +1761,8 @@ impl TroveUiApp {
         let _guard = self.registry.enter_factory(&self.library)?;
         self.coordinator.verify_library_pairing_ffi().await?;
         let permissions = self.coordinator.editor_permissions(can_publish_mounts);
-        let (initial, initial_orig_published) = match existing_view_id {
+        let workspace_id = self.core_library.space().workspace_id.clone();
+        let (mut initial, initial_orig_published, ledger_key) = match existing_view_id {
             Some(view_ref) => {
                 if view_ref.trim().is_empty() {
                     return Err(UiFfiError::invalid_input(
@@ -1712,12 +1775,24 @@ impl TroveUiApp {
                         let (record, version) =
                             read_consistent_view_record(&self.core_library, &item_id).await?;
                         let orig_pub = record.spec.mount.as_ref().is_some_and(|m| m.publish);
+                        let key = PendingSaveAsKey::new(workspace_id, Some(item_id));
                         (
                             ViewEditorSession::from_record(&record, Some(version), permissions),
                             orig_pub,
+                            key,
                         )
                     }
-                    None => (ViewEditorSession::for_new_spec(resolved.spec, permissions), false),
+                    None => {
+                        let key = PendingSaveAsKey::new(
+                            workspace_id,
+                            Some(format!("builtin:{}", resolved.view_id)),
+                        );
+                        (
+                            ViewEditorSession::for_new_spec(resolved.spec, permissions),
+                            false,
+                            key,
+                        )
+                    }
                 }
             }
             None => {
@@ -1726,9 +1801,20 @@ impl TroveUiApp {
                     .spec;
                 template.name = "Untitled View".into();
                 template.mount = None;
-                (ViewEditorSession::for_new_spec(template, permissions), false)
+                let key = PendingSaveAsKey::new(workspace_id, None);
+                (
+                    ViewEditorSession::for_new_spec(template, permissions),
+                    false,
+                    key,
+                )
             }
         };
+
+        // Rehydrate any unresolved/uncertain Save-As command retained across prior editor close/drop.
+        let save_as_ledger = self.coordinator.save_as_ledger.clone();
+        if let Some(retained) = save_as_ledger.get(&ledger_key) {
+            initial = initial.with_pending_save_as(Some(retained));
+        }
 
         let mut store = Store::new(initial);
         if self.coordinator.read_only_ceiling() {
@@ -1741,6 +1827,8 @@ impl TroveUiApp {
         let coordinator = self.coordinator.clone();
         let original_published_mount = Arc::new(AtomicBool::new(initial_orig_published));
         let drv_orig_published = original_published_mount.clone();
+        let drv_ledger = save_as_ledger.clone();
+        let drv_ledger_key = ledger_key.clone();
         let session = FactSession::start_from_store(
             store,
             |_: &ViewEditorSnapshot| 0,
@@ -1751,13 +1839,51 @@ impl TroveUiApp {
                 let lib = driver_lib.clone();
                 let coord = coordinator.clone();
                 let orig_published = drv_orig_published.clone();
+                let ledger = drv_ledger.clone();
+                let key = drv_ledger_key.clone();
                 let save_cmd_id = match &work {
                     ViewEditorWork::SaveView { command_id, .. }
                     | ViewEditorWork::SaveAsView { command_id, .. } => Some(command_id.clone()),
                     ViewEditorWork::RunIsolatedPreview { .. } => None,
                 };
+                let is_save_as = matches!(work, ViewEditorWork::SaveAsView { .. });
+                if let ViewEditorWork::SaveAsView {
+                    ref command_id,
+                    ref source_item_id,
+                    ref new_name,
+                    ref spec,
+                } = work
+                {
+                    ledger.record(
+                        key.clone(),
+                        PendingSaveAsCommand {
+                            command_id: command_id.clone(),
+                            source_item_id: source_item_id.clone(),
+                            new_name: new_name.clone(),
+                            spec: (**spec).clone(),
+                            awaiting_reconcile: true,
+                            reason: Some("in_flight_save_as".into()),
+                        },
+                    );
+                }
                 async move {
                     if let Err(error) = coord.verify_library_pairing_ui().await {
+                        if is_save_as {
+                            if is_transient_reconcile_error(&error) {
+                                let normalized = if error.code == UiErrorCode::ResourceExhausted {
+                                    UiError::new(UiErrorCode::Unavailable, error.message.clone())
+                                } else {
+                                    error
+                                };
+                                if let Some(mut cur) = ledger.get(&key) {
+                                    cur.awaiting_reconcile = true;
+                                    cur.reason = Some(normalized.message.clone());
+                                    ledger.record(key.clone(), cur);
+                                }
+                                return Some(ViewEditorReply::SaveFailed { error: normalized });
+                            }
+                            ledger.clear(&key);
+                        }
                         return Some(match work {
                             ViewEditorWork::RunIsolatedPreview { .. } => {
                                 ViewEditorReply::PreviewFailed { error }
@@ -1780,12 +1906,43 @@ impl TroveUiApp {
                         ViewEditorWork::SaveAsView { spec, .. } => {
                             let live_perms = coord.editor_permissions(can_publish_mounts);
                             if let Err(error) = live_perms.check_save_allowed(spec, false) {
+                                ledger.clear(&key);
                                 return Some(ViewEditorReply::SaveFailed { error });
                             }
                         }
                         ViewEditorWork::RunIsolatedPreview { .. } => {}
                     }
-                    let reply = execute_view_editor_work(&lib, work).await;
+                    let reply = match execute_view_editor_work(&lib, work).await {
+                        ViewEditorReply::SaveFailed { error }
+                            if is_save_as && error.code == UiErrorCode::ResourceExhausted =>
+                        {
+                            ViewEditorReply::SaveFailed {
+                                error: UiError::new(UiErrorCode::Unavailable, error.message),
+                            }
+                        }
+                        other => other,
+                    };
+                    if is_save_as {
+                        match &reply {
+                            ViewEditorReply::SavedAs { .. } => {
+                                ledger.clear(&key);
+                            }
+                            ViewEditorReply::SaveFailed { error } => {
+                                if is_uncertain_save_as_error(error)
+                                    || is_transient_reconcile_error(error)
+                                {
+                                    if let Some(mut cur) = ledger.get(&key) {
+                                        cur.awaiting_reconcile = true;
+                                        cur.reason = Some(error.message.clone());
+                                        ledger.record(key.clone(), cur);
+                                    }
+                                } else {
+                                    ledger.clear(&key);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
                     match &reply {
                         ViewEditorReply::Saved {
                             record,
@@ -1819,6 +1976,8 @@ impl TroveUiApp {
             session,
             coordinator: self.coordinator.clone(),
             requested_can_publish_mounts: can_publish_mounts,
+            ledger: save_as_ledger,
+            ledger_key,
         });
         self.registry.register_view_editor_async(&handle).await?;
         Ok(handle)
@@ -1952,6 +2111,11 @@ impl TroveUiApp {
                                     },
                                 });
                             };
+                            // Accepting `MediaCommand::Seek` acknowledges the seek command on the
+                            // Rust media session; `MediaStageSession` intentionally keeps
+                            // `restore_pending_position_ms` armed across `SeekCompleted` until
+                            // playback actually settles via `RestorePositionSettled`, non-zero
+                            // playback observation, or an explicit user `Seek`.
                             let position_us = target_ms.saturating_mul(1_000);
                             match media.media().command(MediaCommand::Seek { position_us }) {
                                 Ok(_) => Some(MediaStageReply::SeekCompleted {
@@ -2421,6 +2585,7 @@ impl TroveUiApp {
         let wire = ResolvedViewReferenceWire {
             view_id: resolved.view_id,
             persisted_item_id: resolved.persisted_item_id,
+            definition_version: resolved.definition_version,
             spec: resolved.spec,
         };
         serde_json::to_string(&wire).map_err(UiFfiError::serialization)
@@ -2816,6 +2981,45 @@ impl TroveUiApp {
         serde_json::to_string(&readiness).map_err(UiFfiError::serialization)
     }
 
+    /// Build and dispatch a row-level `available_actions` command from `view`'s current live
+    /// `ViewSnapshot` directly through this app's shared `TroveUiActionCenter`, binding
+    /// `previous_rating100` and OCC `expected_version` strictly from the row's consistent
+    /// snapshot `(current_rating100, work_version)` pair.
+    pub async fn dispatch_view_row_action(
+        &self,
+        view: Arc<TroveUiView>,
+        row_id: String,
+        action_key: String,
+        command_id: String,
+        payload_json: Option<String>,
+    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        let _guard = self.registry.enter_factory(&self.library)?;
+        let ac = self.open_action_center()?;
+        ac.dispatch_view_row_action(view, row_id, action_key, command_id, payload_json)
+            .await
+    }
+
+    /// Export all unresolved Save-As command entries retained in this app's shared ledger as JSON
+    /// for optional persistence across process restarts.
+    pub fn export_pending_save_as_ledger_json(&self) -> Result<String, UiFfiError> {
+        let _guard = self.registry.enter_factory(&self.library)?;
+        self.coordinator
+            .save_as_ledger
+            .to_json()
+            .map_err(UiFfiError::from)
+    }
+
+    /// Restore previously persisted unresolved Save-As command entries into this app's shared
+    /// ledger so newly opened view editors automatically recover the original `command_id`.
+    pub fn restore_pending_save_as_ledger_json(&self, ledger_json: String) -> Result<(), UiFfiError> {
+        let _guard = self.registry.enter_factory(&self.library)?;
+        let parsed = PendingSaveAsLedger::from_json(&ledger_json).map_err(UiFfiError::from)?;
+        for (key, command) in parsed.all_pending() {
+            self.coordinator.save_as_ledger.record(key, command);
+        }
+        Ok(())
+    }
+
     /// Open any fixed-version file Item directly via the underlying `TroveLibrary::open_media_target`.
     pub async fn open_media_target(
         &self,
@@ -3192,7 +3396,7 @@ impl TroveUiApp {
     ) -> Result<Arc<TroveUiView>, UiFfiError> {
         let view_id = format!("batch:{}", ctx.run_command_id);
         let handle = self
-            .open_view_session(session_id, view_id, spec, Some(ctx), None)
+            .open_view_session(session_id, view_id, spec, None, Some(ctx), None)
             .await?;
         let _ = handle
             .session
@@ -3208,6 +3412,7 @@ impl TroveUiApp {
         session_id: String,
         view_id: String,
         spec: ViewSpec,
+        definition_version: Option<ItemVersion>,
         batch_context: Option<BatchViewOpenContext>,
         canonical_alias: Option<BuiltinViewAlias>,
     ) -> Result<Arc<TroveUiView>, UiFfiError> {
@@ -3215,6 +3420,7 @@ impl TroveUiApp {
         let effective_spec = Arc::new(Mutex::new(spec.clone()));
         let directory_mount: Arc<Mutex<Option<DirectoryMountContext>>> = Arc::new(Mutex::new(None));
         let mut initial = ViewSession::new(session_id.clone(), view_id, spec)
+            .with_definition_version(definition_version)
             .with_read_only_ceiling(self.coordinator.read_only_ceiling())
             .with_write_views(self.coordinator.can_write_views());
         if let Some(ctx) = batch_context {
@@ -3370,8 +3576,10 @@ impl TroveUiApp {
 
         let handle = Arc::new(TroveUiView {
             session,
+            coordinator: self.coordinator.clone(),
             effective_spec,
             directory_mount,
+            viewport_anchor: Mutex::new(None),
             canonical_alias,
             watch_cancel,
             watch_task: Mutex::new(Some(watch_task)),
@@ -3529,6 +3737,8 @@ fn default_mime_for_kind(kind: MediaItemKind) -> &'static str {
 fn map_library_error_to_ui_error(err: LibraryError) -> UiError {
     match err {
         LibraryError::Closed => UiError::new(UiErrorCode::Closed, "library session closed"),
+        LibraryError::Busy => UiError::new(UiErrorCode::ResourceExhausted, err.to_string()),
+        LibraryError::Cancelled => UiError::new(UiErrorCode::Cancelled, err.to_string()),
         LibraryError::InvalidInput => UiError::invalid_argument(err.to_string()),
         LibraryError::NotFound => UiError::new(UiErrorCode::NotFound, err.to_string()),
         LibraryError::PermissionDenied => {
@@ -3540,6 +3750,29 @@ fn map_library_error_to_ui_error(err: LibraryError) -> UiError {
         LibraryError::Unavailable => UiError::new(UiErrorCode::Unavailable, err.to_string()),
         LibraryError::Unsupported => UiError::new(UiErrorCode::Unsupported, err.to_string()),
         other => UiError::new(UiErrorCode::Internal, other.to_string()),
+    }
+}
+
+fn is_transient_reconcile_error(error: &UiError) -> bool {
+    matches!(
+        error.code,
+        UiErrorCode::Unavailable
+            | UiErrorCode::DeadlineExceeded
+            | UiErrorCode::ResourceExhausted
+            | UiErrorCode::Cancelled
+            | UiErrorCode::OutcomeUnknown
+    )
+}
+
+fn classify_reconcile_precheck_error(error: UiError) -> ReconcileOutcome {
+    if is_transient_reconcile_error(&error) {
+        ReconcileOutcome::Unknown {
+            reason: error.message,
+        }
+    } else if matches!(error.code, UiErrorCode::Conflict | UiErrorCode::VersionChanged) {
+        ReconcileOutcome::Conflict { error }
+    } else {
+        ReconcileOutcome::ConfirmedFailed { error }
     }
 }
 
@@ -3587,6 +3820,24 @@ fn is_media_stage_host_work(work: &MediaStageWork) -> bool {
     )
 }
 
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct ViewViewportAnchor {
+    first_visible_row_id: String,
+    pixel_offset: f64,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetViewportAnchorWire {
+    kind: String,
+    #[serde(default)]
+    first_visible_row_id: Option<String>,
+    #[serde(default)]
+    visible_row_ids: Vec<String>,
+    #[serde(default)]
+    pixel_offset: Option<f64>,
+}
+
 #[derive(Deserialize)]
 struct ViewOpenContextInput {
     #[serde(default)]
@@ -3604,15 +3855,24 @@ struct ViewOpenContextInput {
     #[serde(default)]
     anchor: Option<serde_json::Value>,
     #[serde(default)]
+    pixel_offset: Option<f64>,
+    #[serde(default)]
     list_column_prefs: Option<ListColumnPreferences>,
 }
 
 fn parse_view_open_context(
     context_json: &str,
     default_layout: ViewLayout,
-) -> Result<ViewIntent, UiFfiError> {
+) -> Result<(ViewIntent, Option<ViewViewportAnchor>), UiFfiError> {
     let raw: ViewOpenContextInput =
         serde_json::from_str(context_json).map_err(UiFfiError::invalid_json)?;
+    if let Some(px) = raw.pixel_offset
+        && !px.is_finite()
+    {
+        return Err(UiFfiError::invalid_input(
+            "pixel_offset must be a finite number",
+        ));
+    }
     let query_override = match (raw.query_override, raw.query_override_json) {
         (Some(q), _) => Some(Box::new(q)),
         (None, Some(q_json)) if !q_json.trim().is_empty() => {
@@ -3631,15 +3891,24 @@ fn parse_view_open_context(
             Some(parsed.row_id)
         }
     };
+    let viewport_anchor = anchor.as_ref().and_then(|row_id| {
+        raw.pixel_offset.map(|pixel_offset| ViewViewportAnchor {
+            first_visible_row_id: row_id.clone(),
+            pixel_offset,
+        })
+    });
     let path = raw.path.or(raw.column_path).unwrap_or_default();
-    Ok(ViewIntent::RestoreContext {
-        layout: raw.layout.unwrap_or(default_layout),
-        path,
-        query_override,
-        selection: raw.selection,
-        anchor,
-        list_column_prefs: raw.list_column_prefs,
-    })
+    Ok((
+        ViewIntent::RestoreContext {
+            layout: raw.layout.unwrap_or(default_layout),
+            path,
+            query_override,
+            selection: raw.selection,
+            anchor,
+            list_column_prefs: raw.list_column_prefs,
+        },
+        viewport_anchor,
+    ))
 }
 
 // ============================================================================
@@ -3794,8 +4063,10 @@ impl Drop for TroveUiWorkspace {
 #[derive(uniffi::Object)]
 pub struct TroveUiView {
     session: Arc<FactSession<ViewSession>>,
+    coordinator: Arc<AppCoordinator>,
     effective_spec: Arc<Mutex<ViewSpec>>,
     directory_mount: Arc<Mutex<Option<DirectoryMountContext>>>,
+    viewport_anchor: Mutex<Option<ViewViewportAnchor>>,
     canonical_alias: Option<BuiltinViewAlias>,
     watch_cancel: CancellationToken,
     watch_task: Mutex<Option<TaskHandle<()>>>,
@@ -3811,6 +4082,52 @@ impl TroveUiView {
             .effective_spec
             .lock()
             .unwrap_or_else(|err| err.into_inner()) = spec;
+    }
+
+    fn current_effective_spec(&self) -> ViewSpec {
+        self.effective_spec
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .clone()
+    }
+
+    fn update_viewport_anchor_state(
+        &self,
+        first_visible_row_id: Option<&str>,
+        visible_row_ids: &[String],
+        pixel_offset: Option<f64>,
+    ) -> Result<(), UiFfiError> {
+        if let Some(px) = pixel_offset
+            && !px.is_finite()
+        {
+            return Err(UiFfiError::invalid_input(
+                "pixel_offset must be a finite number",
+            ));
+        }
+        let mut slot = self
+            .viewport_anchor
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        match first_visible_row_id.filter(|id| !id.trim().is_empty()) {
+            Some(row_id) => {
+                let offset = match pixel_offset {
+                    Some(px) => px,
+                    None => slot
+                        .as_ref()
+                        .filter(|existing| existing.first_visible_row_id == row_id)
+                        .map_or(0.0, |existing| existing.pixel_offset),
+                };
+                *slot = Some(ViewViewportAnchor {
+                    first_visible_row_id: row_id.to_owned(),
+                    pixel_offset: offset,
+                });
+            }
+            None if visible_row_ids.is_empty() => {
+                *slot = None;
+            }
+            None => {}
+        }
+        Ok(())
     }
 
     fn media_sequence_source(&self) -> Result<(String, u64, MediaSequenceSource), UiFfiError> {
@@ -3879,17 +4196,86 @@ impl TroveUiView {
     }
 
     pub async fn dispatch_json(&self, intent_json: String) -> Result<UiSnapshotEnvelope, UiFfiError> {
-        let intent: ViewIntent =
-            serde_json::from_str(&intent_json).map_err(UiFfiError::invalid_json)?;
+        let intent: ViewIntent = match serde_json::from_str(&intent_json) {
+            Ok(intent) => intent,
+            Err(orig_err) => {
+                if let Ok(wire) = serde_json::from_str::<SetViewportAnchorWire>(&intent_json)
+                    && matches!(wire.kind.as_str(), "set_viewport_anchor" | "set_visible")
+                {
+                    let visible_row_ids = if wire.visible_row_ids.is_empty() {
+                        wire.first_visible_row_id.iter().cloned().collect()
+                    } else {
+                        wire.visible_row_ids
+                    };
+                    return self
+                        .set_viewport_anchor(
+                            wire.first_visible_row_id,
+                            visible_row_ids,
+                            wire.pixel_offset,
+                        )
+                        .await;
+                }
+                return Err(UiFfiError::invalid_json(orig_err));
+            }
+        };
         match &intent {
             ViewIntent::ChangeQuery { spec, .. }
             | ViewIntent::SaveDefinition { spec }
-            | ViewIntent::DefinitionRefreshed { spec, .. } => {
+            | ViewIntent::DefinitionRefreshed { spec, .. }
+            | ViewIntent::DefinitionVersionedRefreshed { spec, .. } => {
                 self.record_effective_spec((**spec).clone());
+            }
+            ViewIntent::SetVisible {
+                first_visible_row_id,
+                visible_row_ids,
+            } => {
+                self.update_viewport_anchor_state(
+                    first_visible_row_id.as_deref(),
+                    visible_row_ids,
+                    None,
+                )?;
             }
             _ => {}
         }
         self.session.dispatch(intent).await
+    }
+
+    /// Record the viewport's first visible row ID, visible row window, and pixel offset without
+    /// breaking `ViewIntent` strict deserialization, while forwarding `ViewIntent::SetVisible`
+    /// into `ViewSession` for anchor tracking and window prefetch.
+    pub async fn set_viewport_anchor(
+        &self,
+        first_visible_row_id: Option<String>,
+        visible_row_ids: Vec<String>,
+        pixel_offset: Option<f64>,
+    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        self.update_viewport_anchor_state(
+            first_visible_row_id.as_deref(),
+            &visible_row_ids,
+            pixel_offset,
+        )?;
+        self.session
+            .dispatch(ViewIntent::SetVisible {
+                first_visible_row_id,
+                visible_row_ids,
+            })
+            .await
+    }
+
+    /// Return the most recently reported viewport anchor (`{"first_visible_row_id": ..., "pixel_offset": ...}`)
+    /// as JSON for scroll/layout continuity across sliding-window page evictions.
+    pub fn viewport_anchor_json(&self) -> Result<Option<String>, UiFfiError> {
+        let _ = self.session.snapshot()?;
+        let guard = self
+            .viewport_anchor
+            .lock()
+            .unwrap_or_else(|err| err.into_inner());
+        match guard.as_ref() {
+            Some(anchor) => serde_json::to_string(anchor)
+                .map(Some)
+                .map_err(UiFfiError::serialization),
+            None => Ok(None),
+        }
     }
 
     /// Trigger a view toolbar or row action (e.g. `"view.rerandomize"` with optional
@@ -4052,6 +4438,8 @@ impl Drop for TroveUiInspector {
 #[derive(uniffi::Object)]
 pub struct TroveUiActionCenter {
     session: FactSession<ActionCenter>,
+    core_library: Arc<Library>,
+    coordinator: Arc<AppCoordinator>,
 }
 
 #[uniffi::export]
@@ -4071,6 +4459,60 @@ impl TroveUiActionCenter {
     pub async fn dispatch_json(&self, intent_json: String) -> Result<UiSnapshotEnvelope, UiFfiError> {
         let intent: ActionIntent =
             serde_json::from_str(&intent_json).map_err(UiFfiError::invalid_json)?;
+        self.session.dispatch(intent).await
+    }
+
+    /// Build and dispatch a row-level `available_actions` command from `view`'s current live
+    /// `ViewSnapshot` directly through this `ActionCenter`, binding `previous_rating100` and
+    /// OCC `expected_version` strictly from the row's consistent `(current_rating100, work_version)`.
+    pub async fn dispatch_view_row_action(
+        &self,
+        view: Arc<TroveUiView>,
+        row_id: String,
+        action_key: String,
+        command_id: String,
+        payload_json: Option<String>,
+    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        if !Arc::ptr_eq(&view.coordinator, &self.coordinator) {
+            return Err(UiFfiError::invalid_input(
+                "view does not belong to this TroveUiApp instance",
+            ));
+        }
+        if row_id.trim().is_empty()
+            || action_key.trim().is_empty()
+            || command_id.trim().is_empty()
+        {
+            return Err(UiFfiError::invalid_input(
+                "row_id, action_key, and command_id must be non-empty",
+            ));
+        }
+        self.coordinator.verify_library_pairing_ffi().await?;
+        let payload = match payload_json {
+            Some(json) if !json.trim().is_empty() => {
+                serde_json::from_str::<serde_json::Value>(&json)
+                    .map_err(UiFfiError::invalid_json)?
+            }
+            _ => serde_json::Value::Null,
+        };
+        let snapshot = view.session.current_view()?;
+        let mut intent = prepare_view_row_action_intent(
+            &self.core_library,
+            &snapshot,
+            &row_id,
+            &action_key,
+            command_id,
+            payload,
+        )
+        .await?;
+        if let ActionIntent::RateWork {
+            ref mut active_filter_may_exclude,
+            ..
+        } = intent
+        {
+            let spec = view.current_effective_spec();
+            *active_filter_may_exclude =
+                !snapshot.search.is_active && query_depends_on_rating(&spec.query);
+        }
         self.session.dispatch(intent).await
     }
 
@@ -4122,6 +4564,8 @@ pub struct TroveUiViewEditor {
     session: FactSession<ViewEditorSession>,
     coordinator: Arc<AppCoordinator>,
     requested_can_publish_mounts: bool,
+    ledger: PendingSaveAsLedger,
+    ledger_key: PendingSaveAsKey,
 }
 
 impl TroveUiViewEditor {
@@ -4184,10 +4628,39 @@ impl TroveUiViewEditor {
         self.session.dispatch(intent).await
     }
 
+    /// Reconcile any unresolved Save-As command retained across timeout, cancel, or editor reopen
+    /// using the exact original `command_id`.
+    pub async fn reconcile_pending_save_as(&self) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        self.session
+            .dispatch(ViewEditorIntent::ReconcilePendingSaveAs)
+            .await
+    }
+
+    /// Return any unresolved Save-As command tracked by this editor or the shared app ledger as JSON.
+    pub fn pending_save_as_json(&self) -> Result<Option<String>, UiFfiError> {
+        let pending = self
+            .session
+            .current_view()
+            .ok()
+            .and_then(|v| v.pending_save_as)
+            .or_else(|| self.ledger.get(&self.ledger_key));
+        match pending {
+            Some(cmd) => serde_json::to_string(&cmd)
+                .map(Some)
+                .map_err(UiFfiError::serialization),
+            None => Ok(None),
+        }
+    }
+
     pub async fn close(&self) -> UiCloseReport {
         self.session
             .close_once(async {
                 let _ = self.session.dispatch(ViewEditorIntent::Cancel).await;
+                if let Ok(view) = self.session.current_view()
+                    && let Some(pending) = view.pending_save_as
+                {
+                    self.ledger.record(self.ledger_key.clone(), pending);
+                }
                 self.session.shutdown().await
             })
             .await
@@ -4202,6 +4675,13 @@ impl ClosableSession for TroveUiViewEditor {
 
 impl Drop for TroveUiViewEditor {
     fn drop(&mut self) {
+        if let Ok(view) = self.session.current_view()
+            && let Some(mut pending) = view.pending_save_as
+            && (pending.awaiting_reconcile || matches!(view.phase, ViewEditorPhase::Saving))
+        {
+            pending.awaiting_reconcile = true;
+            self.ledger.record(self.ledger_key.clone(), pending);
+        }
         self.session.cancel();
     }
 }
@@ -4224,6 +4704,8 @@ struct SyncedStageSignature {
     binding: MediaPaneBinding,
     is_playing: bool,
     position_ms: u64,
+    restore_pending: bool,
+    position_is_explicit: bool,
 }
 
 async fn sync_media_stage_binding(
@@ -4249,11 +4731,15 @@ async fn sync_media_stage_binding(
         return;
     };
     let is_playing = matches!(snap.playback_state, PlaybackState::Playing);
+    let restore_pending = snap.restore_pending_position_ms.is_some();
+    let effective_position_ms = snap.restore_pending_position_ms.unwrap_or(snap.position_ms);
     let next_sig = SyncedStageSignature {
         tab_id: tab_id.clone(),
         binding: MediaPaneBinding::from(target),
         is_playing,
-        position_ms: snap.position_ms,
+        position_ms: effective_position_ms,
+        restore_pending,
+        position_is_explicit: snap.position_is_explicit,
     };
     if last_synced.as_ref() == Some(&next_sig) {
         return;
@@ -4300,6 +4786,32 @@ impl TroveUiMediaStage {
         let intent: MediaStageIntent =
             serde_json::from_str(&intent_json).map_err(UiFfiError::invalid_json)?;
         self.session.dispatch(intent).await
+    }
+
+    /// Arm a pending restored pause position before or immediately after opening a restored
+    /// media pane so transient `0` observations cannot overwrite the saved position.
+    pub async fn arm_restore_position(
+        &self,
+        position_ms: u64,
+    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        self.session
+            .dispatch(MediaStageIntent::ArmRestorePosition { position_ms })
+            .await
+    }
+
+    /// Confirm that actual playback has reached/settled at the restored target position for
+    /// `media_generation`, disarming the transient-zero restore guard cleanly.
+    pub async fn restore_position_settled(
+        &self,
+        media_generation: u64,
+        position_ms: u64,
+    ) -> Result<UiSnapshotEnvelope, UiFfiError> {
+        self.session
+            .dispatch(MediaStageIntent::RestorePositionSettled {
+                media_generation,
+                position_ms,
+            })
+            .await
     }
 
     /// Resolve a full Rust-backed `MediaSequenceWindow` from `source_json` (`view`, `search`,
@@ -4573,6 +5085,9 @@ struct JsonMediaStageSnapshot<'a> {
     playback_intent: PlaybackIntent,
     position_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
+    restore_pending_position_ms: Option<u64>,
+    position_is_explicit: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
     duration_ms: Option<u64>,
     volume: f32,
     user_muted: bool,
@@ -4609,6 +5124,8 @@ fn serialize_media_stage_snapshot(
         playback_state: &view.playback_state,
         playback_intent: view.playback_intent,
         position_ms: view.position_ms,
+        restore_pending_position_ms: view.restore_pending_position_ms,
+        position_is_explicit: view.position_is_explicit,
         duration_ms: view.duration_ms,
         volume: view.volume,
         user_muted: view.user_muted,

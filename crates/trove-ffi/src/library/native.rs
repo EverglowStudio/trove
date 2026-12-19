@@ -1,6 +1,10 @@
 use super::{
     LibraryCloseReport, LibraryEntry, LibraryError, LibraryFile, LibraryLocation, LibraryMediaInfo,
     TroveLibrary,
+    authorized::{
+        AuthorizedFileBindings, BoundItemFile, LivePairingAuth, cache_error, map_pairing_error,
+        open_authorized_remote_media,
+    },
     runtime::{Backing, Media, Runtime, record},
 };
 use std::{
@@ -14,7 +18,7 @@ use weft_core::{
     items::{GetItem, ItemFile, ItemSpaceKey, LocalFileStatus},
     transport::Transport,
 };
-use weft_file_cache::{CacheError, CacheLimits, FileCache, Manifest};
+use weft_file_cache::{CacheLimits, FileCache};
 use weft_media::{CacheSource, MediaSession, MediaSource, Representation};
 
 type Result<T> = std::result::Result<T, LibraryError>;
@@ -36,39 +40,38 @@ impl Host {
     }
 }
 
+struct NativePairingExpectation {
+    pairing_id: String,
+    route: &'static str,
+    base_url: String,
+    bearer_token: String,
+    trusted_cert_pem: String,
+}
+
 pub(super) struct Native {
     pub host: Host,
     pub cache: Arc<FileCache>,
     pub location: LibraryLocation,
-    expected_pairing: Option<(String, String, String, String)>,
+    expected_pairing: Option<NativePairingExpectation>,
 }
 
 impl Native {
+    fn live_pairing_auth(&self, space: &ItemSpaceKey) -> Option<LivePairingAuth> {
+        let expected = self.expected_pairing.as_ref()?;
+        Some(LivePairingAuth::Native {
+            host: Arc::downgrade(self.host.get()),
+            space: space.clone(),
+            pairing_id: expected.pairing_id.clone(),
+            expected_route: expected.route,
+            expected_url: expected.base_url.clone(),
+            expected_token: expected.bearer_token.clone(),
+            expected_cert: expected.trusted_cert_pem.clone(),
+        })
+    }
+
     pub(super) async fn verify_pairing_active(&self, space: &ItemSpaceKey) -> Result<()> {
-        let Some((pairing_id, expected_url, expected_token, expected_cert)) =
-            &self.expected_pairing
-        else {
-            return Ok(());
-        };
-        let live = self
-            .host
-            .get()
-            .files()
-            .owner()
-            .paired_record(&space.app_id, &space.workspace_id, pairing_id)
-            .await
-            .map_err(|err| match err.code {
-                weft_core::ErrorCode::FailedPrecondition
-                | weft_core::ErrorCode::NotFound
-                | weft_core::ErrorCode::PermissionDenied
-                | weft_core::ErrorCode::Unauthenticated => LibraryError::PermissionDenied,
-                _ => LibraryError::from(err),
-            })?;
-        if live.base_url != *expected_url
-            || live.bearer_token != *expected_token
-            || live.trusted_cert_pem != *expected_cert
-        {
-            return Err(LibraryError::PermissionDenied);
+        if let Some(auth) = self.live_pairing_auth(space) {
+            auth.verify_active_timed().await?;
         }
         Ok(())
     }
@@ -178,21 +181,16 @@ pub(super) async fn assemble(
                 Err(error) => {
                     base.close().await;
                     host.close().await;
-                    return Err(match error.code {
-                        weft_core::ErrorCode::FailedPrecondition
-                        | weft_core::ErrorCode::NotFound
-                        | weft_core::ErrorCode::PermissionDenied
-                        | weft_core::ErrorCode::Unauthenticated => LibraryError::PermissionDenied,
-                        _ => LibraryError::from(error),
-                    });
+                    return Err(map_pairing_error(error));
                 }
             };
-            Some((
-                pairing_id.clone(),
-                record.base_url,
-                record.bearer_token,
-                record.trusted_cert_pem,
-            ))
+            Some(NativePairingExpectation {
+                pairing_id: pairing_id.clone(),
+                route: record.route.as_str(),
+                base_url: record.base_url,
+                bearer_token: record.bearer_token,
+                trusted_cert_pem: record.trusted_cert_pem,
+            })
         }
     };
     let client = match &location {
@@ -322,6 +320,7 @@ impl Native {
         space: ItemSpaceKey,
         entry: LibraryEntry,
     ) -> Result<Media> {
+        self.verify_pairing_active(&space).await?;
         let expected = entry.file.as_ref().ok_or(LibraryError::InvalidInput)?;
         let get = GetItem {
             space,
@@ -331,21 +330,29 @@ impl Native {
         if actual.hash != expected.hash || actual.size != expected.size {
             return Err(LibraryError::VersionChanged);
         }
-        self.open_fixed(client, get, actual, entry, Representation::Original)
+        let bindings = AuthorizedFileBindings {
+            source: BoundItemFile {
+                item: get,
+                expected_hash: actual.hash.clone(),
+                expected_size: actual.size,
+            },
+            derived_output: None,
+        };
+        self.open_fixed(client, actual, entry, Representation::Original, bindings)
             .await
     }
 
     pub async fn open_fixed(
         &self,
         client: &Client,
-        get: GetItem,
         file: ItemFile,
         entry: LibraryEntry,
         representation: Representation,
+        bindings: AuthorizedFileBindings,
     ) -> Result<Media> {
-        let cache = self.cache.clone();
-        let reader = match &self.location {
+        match &self.location {
             LibraryLocation::Local => {
+                let get = bindings.target_item().clone();
                 let ready = client.item_file_state(get).await?;
                 if ready.hash != file.hash {
                     return Err(LibraryError::VersionChanged);
@@ -364,49 +371,52 @@ impl Native {
                 if reader.manifest().hash != file.hash || reader.manifest().size != file.size {
                     return Err(LibraryError::Integrity);
                 }
-                tokio::task::spawn_blocking(move || cache.open_local(reader))
+                let cache = self.cache.clone();
+                let reader = tokio::task::spawn_blocking(move || cache.open_local(reader))
                     .await
                     .map_err(|_| LibraryError::Worker)?
-                    .map_err(cache_error)?
+                    .map_err(cache_error)?;
+                let source = Arc::new(CacheSource::new(reader, representation.clone())?);
+                let inner = match MediaSession::open(source.clone()) {
+                    Ok(session) => session,
+                    Err(error) => {
+                        let _ = source.close().await;
+                        return Err(error.into());
+                    }
+                };
+                Ok(Media {
+                    session: Arc::new(crate::TroveMediaSession { inner }),
+                    info: LibraryMediaInfo {
+                        item_id: entry.item_id,
+                        entry_id: entry.entry_id,
+                        display_name: entry.display_name,
+                        file: LibraryFile {
+                            hash: file.hash,
+                            size: file.size,
+                            media_type: file.media_type,
+                        },
+                        representation: representation.into(),
+                    },
+                    owner: Weak::new(),
+                    revision: 0,
+                    target_validated: false,
+                    derivation: None,
+                })
             }
             LibraryLocation::Pair { .. } => {
-                let client = client.clone();
-                let manifest = Manifest {
-                    hash: file.hash.clone(),
-                    size: file.size,
-                };
-                tokio::task::spawn_blocking(move || cache.open_remote(manifest, client, 60))
-                    .await
-                    .map_err(|_| LibraryError::Worker)?
-                    .map_err(cache_error)?
+                let pairing_auth = self.live_pairing_auth(&bindings.source.item.space);
+                open_authorized_remote_media(
+                    &self.cache,
+                    client,
+                    file,
+                    entry,
+                    representation,
+                    pairing_auth,
+                    bindings,
+                )
+                .await
             }
-        };
-        let source = Arc::new(CacheSource::new(reader, representation.clone())?);
-        let inner = match MediaSession::open(source.clone()) {
-            Ok(session) => session,
-            Err(error) => {
-                let _ = source.close().await;
-                return Err(error.into());
-            }
-        };
-        Ok(Media {
-            session: Arc::new(crate::TroveMediaSession { inner }),
-            info: LibraryMediaInfo {
-                item_id: entry.item_id,
-                entry_id: entry.entry_id,
-                display_name: entry.display_name,
-                file: LibraryFile {
-                    hash: file.hash,
-                    size: file.size,
-                    media_type: file.media_type,
-                },
-                representation: representation.into(),
-            },
-            owner: Weak::new(),
-            revision: 0,
-            target_validated: false,
-            derivation: None,
-        })
+        }
     }
 
     pub async fn close(
@@ -433,19 +443,5 @@ impl Native {
             }
         }
         report
-    }
-}
-
-fn cache_error(error: CacheError) -> LibraryError {
-    match error {
-        CacheError::Closed => LibraryError::Closed,
-        CacheError::Busy => LibraryError::Busy,
-        CacheError::Cancelled => LibraryError::Cancelled,
-        CacheError::Invalid(_) => LibraryError::InvalidInput,
-        CacheError::Integrity(_) => LibraryError::Integrity,
-        CacheError::Worker => LibraryError::Worker,
-        CacheError::Http(401 | 403) => LibraryError::PermissionDenied,
-        CacheError::Http(_) => LibraryError::Unavailable,
-        _ => LibraryError::Storage,
     }
 }

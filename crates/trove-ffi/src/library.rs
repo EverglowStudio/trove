@@ -2,6 +2,8 @@
 
 pub mod capture;
 #[cfg(unix)]
+mod authorized;
+#[cfg(unix)]
 pub(crate) mod daemon;
 mod directory;
 pub mod error;
@@ -315,6 +317,11 @@ impl TroveLibrary {
         location: LibraryLocation,
     ) -> Result<Arc<Self>, LibraryError> {
         native::from_host(host, workspace_id, location).await
+    }
+
+    /// Borrow the underlying native `TroveHost` when backed by `Backing::Native`.
+    pub fn native_host(&self) -> Option<Arc<trove_host::TroveHost>> {
+        self.inner.native_host()
     }
 
     /// Rust-only: consume the actual media derivation result; foreign callers cannot manufacture Ready.

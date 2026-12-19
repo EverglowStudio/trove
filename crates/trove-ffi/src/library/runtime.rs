@@ -390,6 +390,14 @@ impl Runtime {
         self.client.lifetime().is_cancelled() || self.shared.lock().ensure_open().is_err()
     }
 
+    #[cfg(unix)]
+    pub(crate) fn native_host(&self) -> Option<Arc<trove_host::TroveHost>> {
+        match self.backing.as_ref() {
+            Backing::Native(native) => Some(native.host.get().clone()),
+            Backing::Daemon(_) | Backing::Web(_) => None,
+        }
+    }
+
     pub(crate) fn core_library(&self) -> (Library, Option<Client>) {
         #[cfg(unix)]
         if let Backing::Native(native) = self.backing.as_ref()

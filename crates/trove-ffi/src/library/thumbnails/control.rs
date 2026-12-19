@@ -501,15 +501,10 @@ async fn derive(
             .map_err(Failure::preview)?;
         return Publication::local(ready, request, native, space).map_err(Failure::new);
     }
-    #[cfg(unix)]
-    if let Backing::Daemon(daemon) = backing {
-        daemon
-            .verify_pairing_active()
-            .await
-            .map_err(Failure::new)?;
-    }
-    #[cfg(not(unix))]
-    let _ = (space, backing);
+    backing
+        .verify_pairing_live(space)
+        .await
+        .map_err(Failure::new)?;
     Publication::remote(
         remote::execute(client, request.clone(), cancel).await?,
         request,
