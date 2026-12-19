@@ -67,6 +67,7 @@ pub(super) struct PullPeer {
 pub struct Lan {
     pub config: weft_core::lan::LanConfig,
     pub(super) library_token: std::sync::Arc<str>,
+    pub(super) file_http_signing_key: [u8; 32],
     pub management_authorizer: Option<trove_management::rpc::Authorizer>,
     pub(super) pull: Option<PullPeer>,
     pub(super) account_pull_issuer: Option<super::transport::issuer::Endpoint>,
@@ -281,16 +282,53 @@ impl Config {
                 )
             })
             .transpose()?;
+        let file_http_signing_key = self.derive_file_http_signing_key(&key)?;
         Ok((
             Lan {
                 config: lan,
                 library_token: normalized_token,
+                file_http_signing_key,
                 management_authorizer,
                 pull,
                 account_pull_issuer,
             },
             authorize,
         ))
+    }
+
+    /// Derive a server-only 32-byte FileHttp capability signing key from private
+    /// server-only secrets (never `library_token`, which LAN clients possess).
+    /// Both Host A and Host B share the exact same key so Host-A tickets remain
+    /// valid across cutover while LAN clients cannot forge capability tickets.
+    fn derive_file_http_signing_key(&self, tls_key_pem: &[u8]) -> Result<[u8; 32]> {
+        if let Some(parent) = self.tls_key_file.parent() {
+            let dedicated = parent.join("file-http.key");
+            match std::fs::symlink_metadata(&dedicated) {
+                Ok(_) => {
+                    let raw = private_file::read(&dedicated, 4096, true)?;
+                    if raw.len() < 32 {
+                        return Err(Error::Invalid(
+                            "file-http.key must contain at least 32 private bytes",
+                        ));
+                    }
+                    return Ok(blake3::derive_key("trove.nas.file_http.v1", &raw));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(Error::io("inspect file-http.key", error)),
+            }
+        }
+        let mut material = Vec::with_capacity(tls_key_pem.len() + 128);
+        match std::fs::symlink_metadata(&self.database_url_file) {
+            Ok(_) => {
+                let database_url = self.database_url()?;
+                material.extend_from_slice(database_url.as_bytes());
+                material.push(0);
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(Error::io("inspect PostgreSQL URL file", error)),
+        }
+        material.extend_from_slice(tls_key_pem);
+        Ok(blake3::derive_key("trove.nas.file_http.v1", &material))
     }
 
     pub fn ingest(&self) -> weft_ingest::Config {

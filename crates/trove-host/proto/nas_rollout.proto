@@ -8,6 +8,7 @@ service Rollout {
   rpc Drain(DrainRequest) returns (DrainStatus);
   rpc Executors(ExecutorRequest) returns (ExecutorVersions);
   rpc Host(HostRolloutRequest) returns (HostRolloutStatus);
+  rpc HostEpoch(Status) returns (HostEpochReport);
   rpc Transfers(Status) returns (TransferStatusReport);
   rpc SwitchWorkerSupervisor(SwitchWorkerSupervisorRequest) returns (SwitchWorkerSupervisorResponse);
 }
@@ -152,6 +153,13 @@ message HostRolloutStatus {
   bool drained_cleanly = 11;
   uint64 inflight_requests = 12;
   uint64 active_connections = 13;
+  uint64 db_writer_epoch = 14;
+  string db_writer_holder_id = 15;
+}
+
+message HostEpochReport {
+  uint64 writer_epoch = 1;
+  string writer_holder_id = 2;
 }
 
 message TransferStatusEntry {

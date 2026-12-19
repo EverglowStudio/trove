@@ -25,5 +25,5 @@ pub use supervisor::{
 pub use transfer::{
     TransferClient, TransferError, TransferOperation, TransferPhase, TransferPluginEndpoint,
     TransferRegistry, TransferRequest, TransferResponse, TransferSpec, TransferState,
-    TransferWorker,
+    TransferTargetMetadata, TransferWorker,
 };

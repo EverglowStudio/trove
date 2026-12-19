@@ -93,6 +93,8 @@ pub struct Endpoints {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backend_http_socket: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub analyzer_platform_socket: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub slot: Option<String>,
 }
 
@@ -250,6 +252,7 @@ pub(super) struct RollingTransportConfig {
     pub(super) slot: String,
     pub(super) slots_dir: PathBuf,
     pub(super) library_token: Arc<str>,
+    pub(super) file_http_signing_key: [u8; 32],
     pub(super) file_store: FileStore,
     pub(super) health_listen: SocketAddr,
     pub(super) volume: super::config::volume::Volume,
@@ -386,6 +389,7 @@ impl Transport {
                 .local_addr()
                 .map_err(|e| Error::io("read TLS listen address", e))?,
             backend_http_socket: None,
+            analyzer_platform_socket: None,
             slot: None,
         };
         let issuer_task =
@@ -474,10 +478,12 @@ impl Transport {
             .map_err(|e| Error::io("prepare rolling slot socket directory", e))?;
 
         let platform_path = slot_dir.join("platform.sock");
+        let analyzer_platform_path = slot_dir.join("analyzer-platform.sock");
         let management_path = slot_dir.join("management.sock");
         let backend_http_path = slot_dir.join("backend-http.sock");
         let root_management_path = layout.root.join("management.sock");
 
+        let analyzer_router = trove_host::analyzer_platform_router(owner.clone());
         let local_router = trove_host::platform_router(owner, true, Arc::new(|_| Ok(())));
         let local_router = trove_host::nas_rollout::register_local_dynamic(
             local_router,
@@ -489,6 +495,9 @@ impl Transport {
         let (local_router, lan_router) =
             execution::register(cfg.local_router_extra, local_router, cfg.lan_router);
 
+        let analyzer_service = Arc::new(RwLock::new(weft_core::rpc::configured_service(
+            analyzer_router,
+        )));
         let local_service = Arc::new(RwLock::new(weft_core::rpc::configured_service(
             local_router,
         )));
@@ -497,6 +506,9 @@ impl Transport {
         // Bind all listeners synchronously before spawning any server tasks.
         let (platform_bound, platform_listener) = weft_host::BoundSocket::bind(&platform_path)
             .map_err(|e| Error::io("bind rolling platform socket", e))?;
+        let (analyzer_bound, analyzer_listener) =
+            weft_host::BoundSocket::bind(&analyzer_platform_path)
+                .map_err(|e| Error::io("bind rolling analyzer platform socket", e))?;
         let (backend_bound, backend_listener) = weft_host::BoundSocket::bind(&backend_http_path)
             .map_err(|e| Error::io("bind rolling backend HTTP socket", e))?;
         let health_listener = tokio::net::TcpListener::bind(cfg.health_listen)
@@ -533,8 +545,7 @@ impl Transport {
             root_management: AsyncMutex::new(None),
         });
 
-        let signing_key = blake3::derive_key("weft.file_http.cap.v1", cfg.library_token.as_bytes());
-        let file_http = FileHttp::with_signing_key(cfg.file_store.clone(), signing_key);
+        let file_http = FileHttp::with_signing_key(cfg.file_store.clone(), cfg.file_http_signing_key);
 
         let drain_grace = cfg.drain_grace;
         let platform_stop = stop.clone();
@@ -543,6 +554,21 @@ impl Transport {
                 let _bound = platform_bound;
                 serve_dynamic_unix_h2(platform_listener, local_service, platform_stop, drain_grace)
                     .await
+            }
+            .with_subscriber(logging.dispatch()),
+        );
+
+        let analyzer_stop = stop.clone();
+        let analyzer_platform_task = tokio::spawn(
+            async move {
+                let _bound = analyzer_bound;
+                serve_dynamic_unix_h2(
+                    analyzer_listener,
+                    analyzer_service,
+                    analyzer_stop,
+                    drain_grace,
+                )
+                .await
             }
             .with_subscriber(logging.dispatch()),
         );
@@ -603,6 +629,7 @@ impl Transport {
             platform_socket: platform_path,
             listen: SocketAddr::from(([0, 0, 0, 0], 0)),
             backend_http_socket: Some(backend_http_path),
+            analyzer_platform_socket: Some(analyzer_platform_path),
             slot: Some(cfg.slot),
         };
 
@@ -613,6 +640,10 @@ impl Transport {
             };
             let mut servers = FuturesUnordered::from_iter([
                 join("rolling platform UDS server", platform_task),
+                join(
+                    "rolling analyzer platform UDS server",
+                    analyzer_platform_task,
+                ),
                 join("rolling backend HTTP UDS server", backend_task),
                 join("NAS rolling health server", health_task),
             ]);

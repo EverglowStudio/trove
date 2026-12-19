@@ -39,9 +39,9 @@ use std::{
 };
 pub use transport::{
     Endpoints, FILE_GRANT_HEADER, ISSUE_FILE_GRANT_PATH, LOCAL_CONTROL_SERVICE, PairingRoute,
-    RESOLVE_PAIRED_ENDPOINT_PATH, ResolvedPairedEndpoint, WORKSPACE_HEADER, file_grant_headers,
-    issue_local_file_grant, platform_router, platform_router_for_workspace,
-    resolve_local_paired_endpoint,
+    RESOLVE_PAIRED_ENDPOINT_PATH, ResolvedPairedEndpoint, WORKSPACE_HEADER,
+    analyzer_platform_router, file_grant_headers, issue_local_file_grant, platform_router,
+    platform_router_for_workspace, resolve_local_paired_endpoint,
 };
 use trove_management::{Management, ManagementStore};
 use weft_file_host::FileHost;

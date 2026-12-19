@@ -122,6 +122,8 @@ enum Command {
         #[arg(long)]
         slots_dir: PathBuf,
         #[arg(long)]
+        analyzer_sockets_dir: PathBuf,
+        #[arg(long)]
         client_sockets_dir: PathBuf,
         /// Receive live listening FDs via SCM_RIGHTS from the outgoing ingress instead of binding directly.
         #[arg(long)]
@@ -326,6 +328,32 @@ fn resolve_rollout_command(
                 resolved,
             )
         }
+        RolloutCmd::IngressHold {
+            max_ms,
+            control_socket,
+        } => {
+            let resolved = control_socket.or(socket).unwrap_or_else(|| {
+                default_slots_dir(data_root, slots_dir, hints).join("ingress-control.sock")
+            });
+            (
+                RolloutCmd::IngressHold {
+                    max_ms,
+                    control_socket: Some(resolved.clone()),
+                },
+                resolved,
+            )
+        }
+        RolloutCmd::IngressReleaseHold { control_socket } => {
+            let resolved = control_socket.or(socket).unwrap_or_else(|| {
+                default_slots_dir(data_root, slots_dir, hints).join("ingress-control.sock")
+            });
+            (
+                RolloutCmd::IngressReleaseHold {
+                    control_socket: Some(resolved.clone()),
+                },
+                resolved,
+            )
+        }
         RolloutCmd::IngressHandoff {
             target_socket,
             control_socket,
@@ -337,6 +365,36 @@ fn resolve_rollout_command(
                 RolloutCmd::IngressHandoff {
                     target_socket,
                     control_socket: Some(resolved.clone()),
+                },
+                resolved,
+            )
+        }
+        RolloutCmd::WorkerSupervisorDrain { supervisor_socket } => {
+            let resolved = supervisor_socket
+                .or(socket)
+                .or_else(|| hints.supervisor_socket.clone())
+                .or_else(|| {
+                    std::env::var("TROVE_NAS_WORKER_SUPERVISOR_SOCKET")
+                        .ok()
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                        .map(PathBuf::from)
+                })
+                .unwrap_or_else(|| {
+                    let resolved_slots = default_slots_dir(data_root, slots_dir, hints);
+                    let default_sock = resolved_slots.join("worker-supervisor.sock");
+                    let next_sock = resolved_slots.join("worker-supervisor-next.sock");
+                    if default_sock.exists() {
+                        default_sock
+                    } else if next_sock.exists() {
+                        next_sock
+                    } else {
+                        default_sock
+                    }
+                });
+            (
+                RolloutCmd::WorkerSupervisorDrain {
+                    supervisor_socket: Some(resolved.clone()),
                 },
                 resolved,
             )
@@ -470,6 +528,7 @@ async fn execute(args: Args) -> Result<()> {
         }
         Command::Ingress {
             slots_dir,
+            analyzer_sockets_dir,
             client_sockets_dir,
             handoff_receive,
             initial_slot,
@@ -478,6 +537,7 @@ async fn execute(args: Args) -> Result<()> {
             return run_ingress(
                 config,
                 slots_dir,
+                analyzer_sockets_dir,
                 client_sockets_dir,
                 handoff_receive,
                 initial_slot,
@@ -621,6 +681,12 @@ async fn execute(args: Args) -> Result<()> {
                     if let Some(backend) = &endpoints.backend_http_socket {
                         obj.insert("backend_http_socket".into(), serde_json::json!(backend));
                     }
+                    if let Some(analyzer) = &endpoints.analyzer_platform_socket {
+                        obj.insert(
+                            "analyzer_platform_socket".into(),
+                            serde_json::json!(analyzer),
+                        );
+                    }
                     if let Some(slot) = &endpoints.slot {
                         obj.insert("slot".into(), serde_json::json!(slot));
                     }
@@ -642,9 +708,11 @@ async fn execute(args: Args) -> Result<()> {
 }
 
 #[cfg(unix)]
+#[allow(clippy::too_many_arguments)]
 async fn run_ingress(
     config: config::Config,
     slots_dir: PathBuf,
+    analyzer_sockets_dir: PathBuf,
     client_sockets_dir: PathBuf,
     handoff_receive: bool,
     initial_slot: String,
@@ -665,7 +733,8 @@ async fn run_ingress(
                 lan: BackendTarget::Unix {
                     path: slot_dir.join("backend-http.sock"),
                 },
-                platform_socket: slot_dir.join("platform.sock"),
+                // Forward analyzer platform.sock EXCLUSIVELY to the least-privilege analyzer router!
+                platform_socket: slot_dir.join("analyzer-platform.sock"),
                 management_socket: slot_dir.join("management.sock"),
                 account_pull_issuer: has_issuer.then(|| BackendTarget::Unix {
                     path: slot_dir.join("issuer-http.sock"),
@@ -681,6 +750,7 @@ async fn run_ingress(
         tls_key_pem,
         backend_tls_ca_pem: None,
         slots_dir,
+        analyzer_sockets_dir,
         client_sockets_dir,
         slots,
         initial_slot,
@@ -725,6 +795,7 @@ async fn run_ingress(
                 );
             }
             if let Ok(bound) = serving_rx.await {
+                ready_flag_for_task.store(true, Ordering::Release);
                 println!(
                     "{}",
                     serde_json::json!({
@@ -961,7 +1032,7 @@ fn rolling_subcommands_parse_all_compose_and_deploy_flags() {
         .is_err()
     );
 
-    // ingress + --handoff-receive
+    // ingress + --analyzer-sockets-dir + --handoff-receive
     let ingress = Args::try_parse_from([
         "trove-nas",
         "--config",
@@ -969,6 +1040,8 @@ fn rolling_subcommands_parse_all_compose_and_deploy_flags() {
         "ingress",
         "--slots-dir",
         "/slots",
+        "--analyzer-sockets-dir",
+        "/analyzer-sockets",
         "--client-sockets-dir",
         "/client-sockets",
         "--handoff-receive",
@@ -976,6 +1049,7 @@ fn rolling_subcommands_parse_all_compose_and_deploy_flags() {
     .unwrap();
     let Command::Ingress {
         slots_dir,
+        analyzer_sockets_dir,
         client_sockets_dir,
         handoff_receive,
         initial_slot,
@@ -985,6 +1059,7 @@ fn rolling_subcommands_parse_all_compose_and_deploy_flags() {
         panic!("expected Ingress");
     };
     assert_eq!(slots_dir, PathBuf::from("/slots"));
+    assert_eq!(analyzer_sockets_dir, PathBuf::from("/analyzer-sockets"));
     assert_eq!(client_sockets_dir, PathBuf::from("/client-sockets"));
     assert!(handoff_receive);
     assert_eq!(initial_slot, "blue");
@@ -1041,6 +1116,13 @@ fn rollout_host_transfer_and_ingress_subcommands_parse_exact_deploy_cli() {
         parse_rollout(&["host-status"]).unwrap().command,
         Command::Rollout {
             command: RC::HostStatus,
+            ..
+        }
+    ));
+    assert!(matches!(
+        parse_rollout(&["host-epoch"]).unwrap().command,
+        Command::Rollout {
+            command: RC::HostEpoch,
             ..
         }
     ));
@@ -1147,6 +1229,36 @@ fn rollout_host_transfer_and_ingress_subcommands_parse_exact_deploy_cli() {
     };
     assert_eq!(hold_ms, 5_000);
 
+    assert!(matches!(
+        parse_rollout(&["ingress-hold", "--max-ms", "10000"])
+            .unwrap()
+            .command,
+        Command::Rollout {
+            command: RC::IngressHold {
+                max_ms: 10_000,
+                control_socket: None
+            },
+            ..
+        }
+    ));
+    assert!(matches!(
+        parse_rollout(&["ingress-release-hold"]).unwrap().command,
+        Command::Rollout {
+            command: RC::IngressReleaseHold {
+                control_socket: None
+            },
+            ..
+        }
+    ));
+    assert!(matches!(
+        parse_rollout(&["worker-supervisor-drain"]).unwrap().command,
+        Command::Rollout {
+            command: RC::WorkerSupervisorDrain {
+                supervisor_socket: None
+            },
+            ..
+        }
+    ));
     assert!(matches!(
         parse_rollout(&["ingress-handoff"]).unwrap().command,
         Command::Rollout {
@@ -1278,4 +1390,36 @@ fn pid1_hints_and_rollout_socket_resolution_disambiguate_shared_slots_containers
         &Pid1Hints::default(),
     );
     assert_eq!(ingress_sock, PathBuf::from("/slots/ingress-control.sock"));
+
+    let (_, hold_sock) = resolve_rollout_command(
+        data_root,
+        None,
+        Some(PathBuf::from("/slots")),
+        trove_host::nas_rollout::Command::IngressHold {
+            max_ms: 10_000,
+            control_socket: None,
+        },
+        &Pid1Hints::default(),
+    );
+    assert_eq!(hold_sock, PathBuf::from("/slots/ingress-control.sock"));
+
+    let (drain_cmd, drain_sock) = resolve_rollout_command(
+        data_root,
+        None,
+        Some(PathBuf::from("/slots")),
+        trove_host::nas_rollout::Command::WorkerSupervisorDrain {
+            supervisor_socket: None,
+        },
+        &sup_hints,
+    );
+    assert_eq!(
+        drain_sock,
+        PathBuf::from("/slots/worker-supervisor-abc123.sock")
+    );
+    assert!(matches!(
+        drain_cmd,
+        trove_host::nas_rollout::Command::WorkerSupervisorDrain {
+            supervisor_socket: Some(p)
+        } if p == PathBuf::from("/slots/worker-supervisor-abc123.sock")
+    ));
 }

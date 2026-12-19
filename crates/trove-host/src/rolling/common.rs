@@ -6,21 +6,17 @@ use std::{
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Read, Write},
     os::unix::{
-        ffi::OsStrExt,
-        fs::{DirBuilderExt, FileTypeExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         net::UnixStream as StdUnixStream,
     },
     path::{Component, Path, PathBuf},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
 };
+use weft_host::BoundSocket;
 
 /// Upper bound on a single length-prefixed JSON control frame (4 MiB).
 pub(crate) const MAX_RPC_FRAME_BYTES: usize = 4 * 1024 * 1024;
@@ -392,110 +388,84 @@ pub(crate) fn decode_base64(input: &str) -> io::Result<Vec<u8>> {
     Ok(out)
 }
 
-/// Remove a Unix socket path only if its filesystem `(dev, ino)` still matches `identity`.
-pub(crate) fn remove_socket_with_identity(path: &Path, identity: (u64, u64)) -> io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_socket() && (meta.dev(), meta.ino()) == identity => {
-            fs::remove_file(path)
-        }
-        Ok(_) => Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            "socket path was replaced",
-        )),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
+/// Environment variable naming an optional file where detached transfer workers
+/// append `<pid> <pgid>\n` so external harnesses can deterministically reap sessions.
+pub(crate) const WORKER_PIDFILE_ENV: &str = "TROVE_ROLLING_WORKER_PIDFILE";
+
+/// Atomically append `<pid> <pgid>\n` to `TROVE_ROLLING_WORKER_PIDFILE` when configured.
+pub(crate) fn record_detached_worker_pidfile(pid: u32, pgid: u32) {
+    let Some(path) = std::env::var_os(WORKER_PIDFILE_ENV).filter(|v| !v.is_empty()) else {
+        return;
+    };
+    let path = PathBuf::from(path);
+    if regular_or_missing(&path).is_err() {
+        return;
     }
+    let Ok(mut file) = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW)
+        .open(&path)
+    else {
+        return;
+    };
+    if file.lock().is_err() {
+        return;
+    }
+    let line = format!("{pid} {pgid}\n");
+    let _ = file.write_all(line.as_bytes());
+    let _ = file.flush();
+    let _ = file.unlock();
 }
 
-/// Unix socket path guard that can be disarmed when its listening FD is handed off via `SCM_RIGHTS`.
+/// Unix socket path guard backed by [`weft_host::BoundSocket`] that can be disarmed on
+/// `SCM_RIGHTS` handoff or adopted disarmed until handoff commit ACK succeeds.
 pub(crate) struct ManagedUnixSocket {
     path: PathBuf,
-    identity: (u64, u64),
-    armed: Arc<AtomicBool>,
+    bound: BoundSocket,
 }
 
 impl ManagedUnixSocket {
     /// Bind a `0600` Unix stream listener, cleaning up any dead stale socket at `path`.
+    /// Returned guard is armed to unlink on drop.
     pub(crate) fn bind(path: &Path) -> io::Result<(Self, UnixListener)> {
-        if path
-            .as_os_str()
-            .as_bytes()
-            .iter()
-            .any(|b| matches!(b, b'\n' | b'\r'))
-        {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "socket path contains a line break",
-            ));
-        }
-        match fs::symlink_metadata(path) {
-            Ok(meta) => {
-                if !meta.file_type().is_socket() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidInput,
-                        "socket path is occupied by a non-socket",
-                    ));
-                }
-                match StdUnixStream::connect(path) {
-                    Err(error) if error.kind() == io::ErrorKind::ConnectionRefused => {
-                        remove_socket_with_identity(path, (meta.dev(), meta.ino()))?;
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-                    _ => {
-                        return Err(io::Error::new(
-                            io::ErrorKind::AddrInUse,
-                            "socket is active or its status is unknown",
-                        ));
-                    }
-                }
-            }
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
-        let listener = UnixListener::bind(path)?;
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-        let meta = fs::symlink_metadata(path)?;
+        let (bound, listener) = BoundSocket::bind(path)?;
         Ok((
             Self {
                 path: path.to_path_buf(),
-                identity: (meta.dev(), meta.ino()),
-                armed: Arc::new(AtomicBool::new(true)),
+                bound,
             },
             listener,
         ))
     }
 
     /// Adopt ownership of an existing socket path whose FD arrived via `SCM_RIGHTS`.
-    pub(crate) fn adopt(path: PathBuf) -> io::Result<Self> {
-        let meta = fs::symlink_metadata(&path)?;
-        if !meta.file_type().is_socket() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "adopted path is not a Unix socket",
-            ));
-        }
-        Ok(Self {
-            path,
-            identity: (meta.dev(), meta.ino()),
-            armed: Arc::new(AtomicBool::new(true)),
-        })
+    /// Starts **DISARMED** so dropping before handoff commit ACK never unlinks a live
+    /// socket still owned by the outgoing ingress. Call [`Self::arm_unlink`] only after
+    /// commit ACK succeeds.
+    pub(crate) fn adopt_existing(path: PathBuf) -> io::Result<Self> {
+        let bound = BoundSocket::adopt_existing(path.clone())?;
+        Ok(Self { path, bound })
     }
 
     pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 
-    /// Disarm unlink-on-drop after a successful `SCM_RIGHTS` handoff.
-    pub(crate) fn disarm(&self) {
-        self.armed.store(false, Ordering::Release);
+    /// Arm unlink-on-drop once handoff ownership has committed.
+    pub(crate) fn arm_unlink(&self) {
+        self.bound.arm_unlink();
     }
-}
 
-impl Drop for ManagedUnixSocket {
-    fn drop(&mut self) {
-        if self.armed.load(Ordering::Acquire) {
-            let _ = remove_socket_with_identity(&self.path, self.identity);
-        }
+    /// Disarm unlink-on-drop after a successful `SCM_RIGHTS` handoff.
+    pub(crate) fn disarm_unlink(&self) {
+        self.bound.disarm_unlink();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_unlink_armed(&self) -> bool {
+        self.bound.is_unlink_armed()
     }
 }
 

@@ -2,8 +2,8 @@
 //! `SCM_RIGHTS` live-socket handoff for zero-drop host cutover and ingress self-replacement.
 
 use super::common::{
-    ManagedUnixSocket, ensure_private_dir, now_ms, read_frame, validate_safe_id, write_frame,
-    write_json_atomic,
+    ManagedUnixSocket, ensure_private_dir, now_ms, read_frame, regular_or_missing,
+    validate_safe_id, write_frame, write_json_atomic,
 };
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Request, Response, StatusCode, Uri, Version, header};
@@ -19,7 +19,10 @@ use std::{
     convert::Infallible,
     fs, io,
     net::SocketAddr,
-    os::unix::io::{AsRawFd, OwnedFd, RawFd},
+    os::unix::{
+        io::{AsFd, BorrowedFd, OwnedFd},
+        net::UnixStream as StdUnixStream,
+    },
     path::{Path, PathBuf},
     pin::Pin,
     sync::{
@@ -49,6 +52,7 @@ const HANDOFF_IO_TIMEOUT: Duration = Duration::from_secs(5);
 const DEFAULT_CONTROL_SOCKET_NAME: &str = "ingress-control.sock";
 const DEFAULT_HANDOFF_SOCKET_NAME: &str = "ingress-handoff.sock";
 const STATE_FILE_NAME: &str = "ingress-state.json";
+const COMMITTED_SLOT_FILE_NAME: &str = "committed-slot.json";
 
 /// HTTP protocol preference for plaintext TCP backends.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +102,9 @@ pub struct IngressConfig {
     pub tls_key_pem: Vec<u8>,
     pub backend_tls_ca_pem: Option<Vec<u8>>,
     pub slots_dir: PathBuf,
+    /// Dedicated socket directory exposing ONLY least-privilege `platform.sock` to media analyzers.
+    pub analyzer_sockets_dir: PathBuf,
+    /// Dedicated socket directory exposing ONLY `management.sock` to local operators.
     pub client_sockets_dir: PathBuf,
     pub slots: BTreeMap<String, SlotEndpoints>,
     pub initial_slot: String,
@@ -142,6 +149,18 @@ impl IngressConfig {
         if self.tls_cert_pem.is_empty() || self.tls_key_pem.is_empty() {
             return Err(IngressError::Invalid(
                 "TLS certificate and private key PEM are required".into(),
+            ));
+        }
+        if self.analyzer_sockets_dir.as_os_str().is_empty()
+            || self.client_sockets_dir.as_os_str().is_empty()
+        {
+            return Err(IngressError::Invalid(
+                "analyzer_sockets_dir and client_sockets_dir are required".into(),
+            ));
+        }
+        if self.analyzer_sockets_dir == self.client_sockets_dir {
+            return Err(IngressError::Invalid(
+                "analyzer_sockets_dir and client_sockets_dir must be distinct directories".into(),
             ));
         }
         Ok(())
@@ -381,7 +400,11 @@ impl SharedIngress {
         }
     }
 
-    async fn switch_slot(&self, slot: &str) -> Result<IngressSwitchResult, IngressError> {
+    async fn switch_slot(
+        self: &Arc<Self>,
+        slot: &str,
+        hold_ms: u64,
+    ) -> Result<IngressSwitchResult, IngressError> {
         validate_safe_id(slot, "slot name")?;
         {
             let slots = self.slots.read().expect("slots read");
@@ -391,6 +414,10 @@ impl SharedIngress {
                 )));
             }
         }
+        let engaged_temp_hold = !self.hold_tx.borrow().held && hold_ms > 0;
+        if engaged_temp_hold {
+            self.set_hold(hold_ms);
+        }
         // Evict stale cached upstream H2 handles for the target slot so newly promoted
         // containers never reuse pre-restart sockets, while in-flight streams on the
         // previous slot retain their cloned senders until EOF.
@@ -398,17 +425,23 @@ impl SharedIngress {
             let mut pool = self.h2_pool.lock().await;
             pool.retain(|(cached_slot, _), _| cached_slot != slot);
         }
-        {
+        let prev_slot = {
             let mut active = self.active_slot.write().expect("active slot write");
-            *active = slot.to_owned();
-        }
-        write_json_atomic(
+            std::mem::replace(&mut *active, slot.to_owned())
+        };
+        if let Err(err) = write_json_atomic(
             &self.state_file,
             &PersistedIngressState {
                 active_slot: slot.to_owned(),
                 updated_at_ms: now_ms(),
             },
-        )?;
+        ) {
+            *self.active_slot.write().expect("active slot restore") = prev_slot;
+            if engaged_temp_hold {
+                self.release_hold();
+            }
+            return Err(err.into());
+        }
         self.release_hold();
         Ok(IngressSwitchResult {
             active_slot: slot.to_owned(),
@@ -657,6 +690,11 @@ impl ActiveAcceptors {
         }
     }
 
+    fn arm_unlink(&self) {
+        self.platform_guard.arm_unlink();
+        self.management_guard.arm_unlink();
+    }
+
     async fn reclaim(self) -> Result<OwnedListeners, IngressError> {
         self.pause.cancel();
         let lan = self
@@ -705,6 +743,7 @@ impl Ingress {
     ) -> Result<(), IngressError> {
         config.validate()?;
         ensure_private_dir(&config.slots_dir)?;
+        ensure_private_dir(&config.analyzer_sockets_dir)?;
         ensure_private_dir(&config.client_sockets_dir)?;
 
         let active_slot = load_or_initialize_active_slot(&config)?;
@@ -718,7 +757,7 @@ impl Ingress {
         };
         let issuer_addr = issuer.as_ref().map(|l| l.local_addr()).transpose()?;
 
-        let platform_path = config.client_sockets_dir.join("platform.sock");
+        let platform_path = config.analyzer_sockets_dir.join("platform.sock");
         let management_path = config.client_sockets_dir.join("management.sock");
         let (platform_guard, platform) = ManagedUnixSocket::bind(&platform_path)?;
         let (management_guard, management) = ManagedUnixSocket::bind(&management_path)?;
@@ -768,7 +807,17 @@ impl Ingress {
     ) -> Result<(), IngressError> {
         config.validate()?;
         ensure_private_dir(&config.slots_dir)?;
+        ensure_private_dir(&config.analyzer_sockets_dir)?;
         ensure_private_dir(&config.client_sockets_dir)?;
+
+        // Reboot/crash recovery: if `committed-slot.json` is present and no live predecessor
+        // ingress is listening on `ingress-control.sock`, bind listeners directly instead of
+        // hanging forever waiting for a dead handoff sender.
+        if let Some(recovered_slot) = try_reboot_recovery_slot(&config) {
+            let mut recovered = config;
+            recovered.initial_slot = recovered_slot;
+            return Self::serve_with_ready(recovered, serving_ready, stop).await;
+        }
 
         let handoff_path = config.handoff_socket_path();
         let (handoff_guard, handoff_listener) = ManagedUnixSocket::bind(&handoff_path)?;
@@ -831,7 +880,9 @@ impl Ingress {
         let management_path = listeners.management_guard.path().to_path_buf();
 
         // Start accepting on all handed-off FDs BEFORE acknowledging so the old
-        // instance can drop its listener copies with zero gap.
+        // instance can drop its listener copies with zero gap. Adopted socket guards
+        // remain DISARMED until commit ACK succeeds so any pre-ACK failure preserves
+        // the outgoing ingress's live socket paths!
         let acceptors = ActiveAcceptors::spawn(listeners, shared.clone());
 
         write_frame(
@@ -842,6 +893,7 @@ impl Ingress {
             },
         )
         .await?;
+        acceptors.arm_unlink();
         drop(stream);
         drop(handoff_listener);
         drop(handoff_guard);
@@ -929,13 +981,13 @@ fn adopt_handoff_listeners(
             HandoffListenerKind::PlatformUnix { path } => {
                 let std_unix = std::os::unix::net::UnixListener::from(fd);
                 std_unix.set_nonblocking(true)?;
-                let guard = ManagedUnixSocket::adopt(path.clone())?;
+                let guard = ManagedUnixSocket::adopt_existing(path.clone())?;
                 platform = Some((guard, UnixListener::from_std(std_unix)?));
             }
             HandoffListenerKind::ManagementUnix { path } => {
                 let std_unix = std::os::unix::net::UnixListener::from(fd);
                 std_unix.set_nonblocking(true)?;
-                let guard = ManagedUnixSocket::adopt(path.clone())?;
+                let guard = ManagedUnixSocket::adopt_existing(path.clone())?;
                 management = Some((guard, UnixListener::from_std(std_unix)?));
             }
             HandoffListenerKind::AccountPullIssuerTcp => {
@@ -1118,13 +1170,15 @@ async fn handle_control_connection(
         let mut handed_off_now = false;
         let response = match request {
             IngressRequest::Status => IngressResponse::Status(shared.status()),
-            IngressRequest::Switch { slot, hold_ms: _ } => match shared.switch_slot(&slot).await {
-                Ok(result) => IngressResponse::Switch(result),
-                Err(error) => IngressResponse::Error {
-                    code: "invalid".into(),
-                    message: error.to_string(),
-                },
-            },
+            IngressRequest::Switch { slot, hold_ms } => {
+                match shared.switch_slot(&slot, hold_ms).await {
+                    Ok(result) => IngressResponse::Switch(result),
+                    Err(error) => IngressResponse::Error {
+                        code: "invalid".into(),
+                        message: error.to_string(),
+                    },
+                }
+            }
             IngressRequest::Hold { max_ms } => {
                 let held = shared.set_hold(max_ms);
                 IngressResponse::Hold { held }
@@ -1138,6 +1192,13 @@ async fn handle_control_connection(
                 match perform_fd_handoff(&target, &shared, &acceptors_slot).await {
                     Ok(result) => {
                         handed_off_now = true;
+                        // Finalize control-socket release & lifecycle drain BEFORE writing
+                        // the JSON reply so a disconnected or slow control client can NEVER
+                        // leave the outgoing ingress holding `ingress-control.sock`!
+                        if release_shared_control {
+                            release_control.cancel();
+                        }
+                        handed_off_token.cancel();
                         IngressResponse::Handoff(result)
                     }
                     Err(error) => IngressResponse::Error {
@@ -1152,14 +1213,8 @@ async fn handle_control_connection(
             break;
         }
 
-        if handed_off_now {
-            if release_shared_control {
-                release_control.cancel();
-            }
-            handed_off_token.cancel();
-            if release_shared_control {
-                break;
-            }
+        if handed_off_now && release_shared_control {
+            break;
         }
     }
 }
@@ -1201,14 +1256,14 @@ async fn perform_fd_handoff(
             path: listeners.management_guard.path().to_path_buf(),
         },
     ];
-    let mut raw_fds: Vec<RawFd> = vec![
-        listeners.lan.as_raw_fd(),
-        listeners.platform.as_raw_fd(),
-        listeners.management.as_raw_fd(),
+    let mut borrowed_fds: Vec<BorrowedFd<'_>> = vec![
+        listeners.lan.as_fd(),
+        listeners.platform.as_fd(),
+        listeners.management.as_fd(),
     ];
     if let Some(ref issuer) = listeners.issuer {
         listener_kinds.push(HandoffListenerKind::AccountPullIssuerTcp);
-        raw_fds.push(issuer.as_raw_fd());
+        borrowed_fds.push(issuer.as_fd());
     }
 
     let payload = serde_json::to_vec(&IngressHandoffState {
@@ -1220,7 +1275,7 @@ async fn perform_fd_handoff(
     let send_and_ack = async {
         tokio::time::timeout(
             HANDOFF_IO_TIMEOUT,
-            weft_host::unix::fd_passing::send_fds_async(&handoff_stream, &payload, &raw_fds),
+            weft_host::unix::fd_passing::send_fds_async(&handoff_stream, &payload, &borrowed_fds),
         )
         .await
         .map_err(|_| IngressError::Handoff("timed out sending handoff FDs".into()))??;
@@ -1250,8 +1305,8 @@ async fn perform_fd_handoff(
 
     // Candidate adopted all listening FDs and began accepting. Disarm UDS unlink guards so
     // old ingress never removes client socket paths owned by ingress-next!
-    listeners.platform_guard.disarm();
-    listeners.management_guard.disarm();
+    listeners.platform_guard.disarm_unlink();
+    listeners.management_guard.disarm_unlink();
     drop(listeners);
 
     shared.draining.store(true, Ordering::Release);
@@ -1738,6 +1793,44 @@ fn error_response(status: StatusCode, message: String) -> Response<ProxyBody> {
         .expect("valid error response")
 }
 
+#[derive(Deserialize)]
+struct CommittedSlotMarker {
+    active_slot: String,
+    #[serde(default)]
+    active_ingress: Option<String>,
+}
+
+fn try_reboot_recovery_slot(config: &IngressConfig) -> Option<String> {
+    let committed_path = config.slots_dir.join(COMMITTED_SLOT_FILE_NAME);
+    if regular_or_missing(&committed_path).is_err() || !committed_path.exists() {
+        return None;
+    }
+    let bytes = fs::read(&committed_path).ok()?;
+    let committed: CommittedSlotMarker = serde_json::from_slice(&bytes).ok()?;
+    if !config.slots.contains_key(&committed.active_slot) {
+        return None;
+    }
+    if let Ok(svc_name) = std::env::var("TROVE_INGRESS_SERVICE") {
+        let trimmed = svc_name.trim();
+        if !trimmed.is_empty() && committed.active_ingress.as_deref() != Some(trimmed) {
+            return None;
+        }
+    }
+    let control_path = config.control_socket_path();
+    match StdUnixStream::connect(&control_path) {
+        Ok(_) => None, // Live predecessor ingress is running; wait for SCM_RIGHTS handoff.
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused
+            ) =>
+        {
+            Some(committed.active_slot)
+        }
+        Err(_) => None,
+    }
+}
+
 fn load_or_initialize_active_slot(config: &IngressConfig) -> Result<String, IngressError> {
     let state_path = config.state_file_path();
     if let Ok(bytes) = fs::read(&state_path)
@@ -2116,10 +2209,12 @@ mod tests {
     {
         let dir = tempfile::tempdir().unwrap();
         let slots_dir = dir.path().join("slots");
+        let analyzer_sockets_dir = dir.path().join("analyzer-sockets");
         let client_sockets_dir = dir.path().join("client-sockets");
         let blue_dir = slots_dir.join("blue");
         let green_dir = slots_dir.join("green");
         ensure_private_dir(&slots_dir).unwrap();
+        ensure_private_dir(&analyzer_sockets_dir).unwrap();
         ensure_private_dir(&client_sockets_dir).unwrap();
         ensure_private_dir(&blue_dir).unwrap();
         ensure_private_dir(&green_dir).unwrap();
@@ -2192,6 +2287,7 @@ mod tests {
             tls_key_pem: tls.key_pem.clone(),
             backend_tls_ca_pem: None,
             slots_dir: slots_dir.clone(),
+            analyzer_sockets_dir: analyzer_sockets_dir.clone(),
             client_sockets_dir: client_sockets_dir.clone(),
             slots,
             initial_slot: "blue".into(),
@@ -2356,9 +2452,11 @@ mod tests {
     async fn ingress_scm_rights_self_replacement_transfers_live_fds_with_zero_drops() {
         let dir = tempfile::tempdir().unwrap();
         let slots_dir = dir.path().join("slots");
+        let analyzer_sockets_dir = dir.path().join("analyzer-sockets");
         let client_sockets_dir = dir.path().join("client-sockets");
         let blue_dir = slots_dir.join("blue");
         ensure_private_dir(&slots_dir).unwrap();
+        ensure_private_dir(&analyzer_sockets_dir).unwrap();
         ensure_private_dir(&client_sockets_dir).unwrap();
         ensure_private_dir(&blue_dir).unwrap();
 
@@ -2406,6 +2504,7 @@ mod tests {
             tls_key_pem: tls.key_pem.clone(),
             backend_tls_ca_pem: None,
             slots_dir: slots_dir.clone(),
+            analyzer_sockets_dir: analyzer_sockets_dir.clone(),
             client_sockets_dir: client_sockets_dir.clone(),
             slots: slots.clone(),
             initial_slot: "blue".into(),
@@ -2629,5 +2728,238 @@ mod tests {
         next_task.await.unwrap().unwrap();
         backend_stop.cancel();
         blue_lan_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ingress_isolates_analyzer_and_client_socket_dirs_and_recovers_on_reboot() {
+        let dir = tempfile::tempdir().unwrap();
+        let slots_dir = dir.path().join("slots");
+        let analyzer_sockets_dir = dir.path().join("analyzer-sockets");
+        let client_sockets_dir = dir.path().join("client-sockets");
+        let blue_dir = slots_dir.join("blue");
+        let green_dir = slots_dir.join("green");
+        for d in [
+            &slots_dir,
+            &analyzer_sockets_dir,
+            &client_sockets_dir,
+            &blue_dir,
+            &green_dir,
+        ] {
+            ensure_private_dir(d).unwrap();
+        }
+        let tls = TestTls::generate();
+        let mut slots = BTreeMap::new();
+        for (name, slot_dir) in [("blue", &blue_dir), ("green", &green_dir)] {
+            slots.insert(
+                name.into(),
+                SlotEndpoints {
+                    lan: BackendTarget::Unix {
+                        path: slot_dir.join("backend-http.sock"),
+                    },
+                    platform_socket: slot_dir.join("analyzer-platform.sock"),
+                    management_socket: slot_dir.join("management.sock"),
+                    account_pull_issuer: None,
+                },
+            );
+        }
+
+        // Reject shared analyzer/client directory (P0 #2 / P1 #14).
+        let bad = IngressConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            account_pull_issuer_listen: None,
+            tls_cert_pem: tls.cert_pem.clone(),
+            tls_key_pem: tls.key_pem.clone(),
+            backend_tls_ca_pem: None,
+            slots_dir: slots_dir.clone(),
+            analyzer_sockets_dir: client_sockets_dir.clone(),
+            client_sockets_dir: client_sockets_dir.clone(),
+            slots: slots.clone(),
+            initial_slot: "blue".into(),
+            default_hold_ms: 5_000,
+            drain_grace: Duration::from_secs(2),
+            control_socket: None,
+            handoff_socket: None,
+        };
+        assert!(bad.validate().is_err());
+
+        // Write committed-slot.json with active_slot = "green" and NO live ingress-control.sock.
+        // serve_handoff_receive must recover directly into serving "green" (P1 #7)!
+        write_json_atomic(
+            &slots_dir.join(COMMITTED_SLOT_FILE_NAME),
+            &serde_json::json!({
+                "active_slot": "green",
+                "active_ingress": "ingress-next",
+                "active_supervisor": "worker-supervisor",
+                "active_supervisor_socket": "/slots/worker-supervisor.sock",
+                "active_supervisor_image": "sha256:0",
+                "active_ingress_image": "sha256:0"
+            }),
+        )
+        .unwrap();
+
+        let cfg = IngressConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            account_pull_issuer_listen: None,
+            tls_cert_pem: tls.cert_pem.clone(),
+            tls_key_pem: tls.key_pem.clone(),
+            backend_tls_ca_pem: None,
+            slots_dir: slots_dir.clone(),
+            analyzer_sockets_dir: analyzer_sockets_dir.clone(),
+            client_sockets_dir: client_sockets_dir.clone(),
+            slots,
+            initial_slot: "blue".into(),
+            default_hold_ms: 5_000,
+            drain_grace: Duration::from_secs(2),
+            control_socket: None,
+            handoff_socket: None,
+        };
+        let stop = CancellationToken::new();
+        let (serving_tx, serving_rx) = oneshot::channel();
+        let task = tokio::spawn(Ingress::serve_handoff_receive(
+            cfg,
+            None,
+            Some(serving_tx),
+            stop.clone(),
+        ));
+        let bound = tokio::time::timeout(Duration::from_secs(5), serving_rx)
+            .await
+            .expect("reboot recovery must not hang waiting for dead sender")
+            .unwrap();
+        assert_eq!(bound.platform_socket, analyzer_sockets_dir.join("platform.sock"));
+        assert_eq!(
+            bound.management_socket,
+            client_sockets_dir.join("management.sock")
+        );
+
+        // Verify analyzer dir contains ONLY platform.sock and client dir contains ONLY management.sock!
+        let analyzer_entries: Vec<String> = fs::read_dir(&analyzer_sockets_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(analyzer_entries, vec!["platform.sock"]);
+        let client_entries: Vec<String> = fs::read_dir(&client_sockets_dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(client_entries, vec!["management.sock"]);
+
+        let mut ctrl = IngressClient::connect(&bound.control_socket).await.unwrap();
+        let st = ctrl.status().await.unwrap();
+        assert_eq!(st.active_slot, "green");
+
+        drop(ctrl);
+        stop.cancel();
+        task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn adopted_socket_guards_start_disarmed_and_sender_finalizes_even_on_client_disconnect() {
+        let dir = tempfile::tempdir().unwrap();
+        let slots_dir = dir.path().join("slots");
+        let analyzer_sockets_dir = dir.path().join("analyzer-sockets");
+        let client_sockets_dir = dir.path().join("client-sockets");
+        let blue_dir = slots_dir.join("blue");
+        for d in [&slots_dir, &analyzer_sockets_dir, &client_sockets_dir, &blue_dir] {
+            ensure_private_dir(d).unwrap();
+        }
+
+        // P1 #17: adopt_existing must start DISARMED so dropping on pre-ACK failure never unlinks!
+        let live_sock = analyzer_sockets_dir.join("probe.sock");
+        let (_owner_guard, _owner_listener) = ManagedUnixSocket::bind(&live_sock).unwrap();
+        let adopted = ManagedUnixSocket::adopt_existing(live_sock.clone()).unwrap();
+        assert!(!adopted.is_unlink_armed());
+        drop(adopted);
+        assert!(
+            live_sock.exists(),
+            "dropping a disarmed adopted socket must preserve the owner's live socket path"
+        );
+        drop(_owner_listener);
+        drop(_owner_guard);
+        assert!(!live_sock.exists());
+
+        // P1 #18: Sender releases shared ingress-control.sock and exits even if the control client
+        // disconnects immediately after sending HandoffFds (before reading the reply)!
+        let tls = TestTls::generate();
+        let mut slots = BTreeMap::new();
+        slots.insert(
+            "blue".into(),
+            SlotEndpoints {
+                lan: BackendTarget::Unix {
+                    path: blue_dir.join("backend-http.sock"),
+                },
+                platform_socket: blue_dir.join("analyzer-platform.sock"),
+                management_socket: blue_dir.join("management.sock"),
+                account_pull_issuer: None,
+            },
+        );
+        let cfg = IngressConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            account_pull_issuer_listen: None,
+            tls_cert_pem: tls.cert_pem.clone(),
+            tls_key_pem: tls.key_pem.clone(),
+            backend_tls_ca_pem: None,
+            slots_dir: slots_dir.clone(),
+            analyzer_sockets_dir: analyzer_sockets_dir.clone(),
+            client_sockets_dir: client_sockets_dir.clone(),
+            slots,
+            initial_slot: "blue".into(),
+            default_hold_ms: 5_000,
+            drain_grace: Duration::from_secs(2),
+            control_socket: None,
+            handoff_socket: None,
+        };
+
+        let old_stop = CancellationToken::new();
+        let (old_tx, old_rx) = oneshot::channel();
+        let old_task = tokio::spawn(Ingress::serve_with_ready(
+            cfg.clone(),
+            Some(old_tx),
+            old_stop.clone(),
+        ));
+        let bound_old = old_rx.await.unwrap();
+
+        let next_stop = CancellationToken::new();
+        let (h_tx, h_rx) = oneshot::channel();
+        let (s_tx, s_rx) = oneshot::channel();
+        let next_task = tokio::spawn(Ingress::serve_handoff_receive(
+            cfg,
+            Some(h_tx),
+            Some(s_tx),
+            next_stop.clone(),
+        ));
+        let handoff_sock = h_rx.await.unwrap();
+
+        // Send HandoffFds frame and IMMEDIATELY drop the control connection without reading reply!
+        let mut raw_ctrl = UnixStream::connect(&bound_old.control_socket).await.unwrap();
+        write_frame(
+            &mut raw_ctrl,
+            &IngressRequest::HandoffFds {
+                target_socket: Some(handoff_sock),
+            },
+        )
+        .await
+        .unwrap();
+        drop(raw_ctrl);
+
+        // ingress-old must STILL release ingress-control.sock and exit cleanly on its own,
+        // and ingress-next must STILL acquire ingress-control.sock and become ready!
+        tokio::time::timeout(Duration::from_secs(5), old_task)
+            .await
+            .expect("old ingress must exit even after control client disconnect")
+            .unwrap()
+            .unwrap();
+        let bound_next = tokio::time::timeout(Duration::from_secs(5), s_rx)
+            .await
+            .expect("next ingress must bind shared control socket after old ingress releases it")
+            .unwrap();
+        assert_eq!(bound_next.control_socket, bound_old.control_socket);
+
+        let mut next_ctrl = IngressClient::connect(&bound_next.control_socket)
+            .await
+            .unwrap();
+        assert!(next_ctrl.status().await.unwrap().healthy);
+        drop(next_ctrl);
+        next_stop.cancel();
+        next_task.await.unwrap().unwrap();
     }
 }

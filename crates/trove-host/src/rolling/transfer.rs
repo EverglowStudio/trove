@@ -7,8 +7,9 @@
 
 use super::common::{
     decode_base64, encode_base64, ensure_private_dir, hex_lower, is_pid_alive, now_ms,
-    open_private_regular, read_frame, read_frame_sync, regular_or_missing, validate_safe_id,
-    verify_pinned_executable, write_frame, write_frame_sync, write_json_atomic,
+    open_private_regular, read_frame, read_frame_sync, record_detached_worker_pidfile,
+    regular_or_missing, validate_safe_id, verify_pinned_executable, write_frame, write_frame_sync,
+    write_json_atomic,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
@@ -38,7 +39,7 @@ use weft_plugin_host::{
     Registration, SharedCapacityLedger,
 };
 use weft_plugin_sdk::{
-    DiscoverRequest, IncrementalDiscovery, ProviderCapacity, ReadRequest, Target,
+    DiscoverRequest, DiscoveryRange, IncrementalDiscovery, ProviderCapacity, ReadRequest, Target,
     incremental_discovery,
 };
 
@@ -58,12 +59,64 @@ pub enum TransferPhase {
     Cancelled,
 }
 
-/// Durable and live state snapshot for a detached transfer worker.
+fn default_job_namespace() -> String {
+    "trove".into()
+}
+
+/// Target identity and public metadata captured from plugin discovery or a read spec,
+/// enabling durable `weft_ingest::jobs::JobStore` publication on any adopting host.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TransferTargetMetadata {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub size: Option<u64>,
+    #[serde(default)]
+    pub directory: bool,
+    #[serde(default)]
+    pub public_metadata_b64: Option<String>,
+}
+
+impl TransferTargetMetadata {
+    pub fn from_sdk_target(target: &Target) -> Self {
+        let name = if target.display_name.is_empty() {
+            target.id.clone()
+        } else {
+            target.display_name.clone()
+        };
+        Self {
+            id: target.id.clone(),
+            name,
+            version: target.version.clone(),
+            size: target.size,
+            directory: target.directory,
+            public_metadata_b64: (!target.public_metadata.is_empty())
+                .then(|| encode_base64(&target.public_metadata)),
+        }
+    }
+
+    pub fn public_metadata_bytes(&self) -> io::Result<Vec<u8>> {
+        match self.public_metadata_b64.as_deref() {
+            Some(b64) if !b64.is_empty() => decode_base64(b64),
+            _ => Ok(Vec::new()),
+        }
+    }
+}
+
+/// Durable and live state snapshot for a detached transfer worker.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferState {
     pub transfer_id: String,
+    #[serde(default = "default_job_namespace")]
+    pub namespace: String,
     pub command_id: String,
     pub attempt: i64,
+    #[serde(default)]
+    pub claim_worker_id: String,
+    #[serde(default)]
+    pub claim_token: Option<String>,
     pub plugin_id: String,
     pub artifact: String,
     pub executor: String,
@@ -83,10 +136,52 @@ pub struct TransferState {
     pub targets_discovered: u64,
     pub target_id: Option<String>,
     pub target_metadata_json: Option<String>,
+    #[serde(default)]
+    pub root_target: Option<TransferTargetMetadata>,
+    #[serde(default)]
+    pub file_target: Option<TransferTargetMetadata>,
     pub checkpoint_b64: Option<String>,
     pub error: Option<String>,
+    #[serde(default)]
+    pub error_code: Option<String>,
+    #[serde(default)]
+    pub retry_after: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub error_details: Vec<String>,
     pub owner_epoch: u64,
     pub updated_at_ms: i64,
+}
+
+impl std::fmt::Debug for TransferState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TransferState")
+            .field("transfer_id", &self.transfer_id)
+            .field("namespace", &self.namespace)
+            .field("command_id", &self.command_id)
+            .field("attempt", &self.attempt)
+            .field("claim_worker_id", &self.claim_worker_id)
+            .field("claim_token", &self.claim_token.as_ref().map(|_| "<redacted>"))
+            .field("plugin_id", &self.plugin_id)
+            .field("artifact", &self.artifact)
+            .field("executor", &self.executor)
+            .field("account_id", &self.account_id)
+            .field("subscription_item_id", &self.subscription_item_id)
+            .field("run_kind", &self.run_kind)
+            .field("worker_pid", &self.worker_pid)
+            .field("state", &self.state)
+            .field("bytes_received", &self.bytes_received)
+            .field("staged_bytes", &self.staged_bytes)
+            .field("expected_bytes", &self.expected_bytes)
+            .field("targets_discovered", &self.targets_discovered)
+            .field("target_id", &self.target_id)
+            .field("error", &self.error)
+            .field("error_code", &self.error_code)
+            .field("retry_after", &self.retry_after)
+            .field("error_details", &self.error_details)
+            .field("owner_epoch", &self.owner_epoch)
+            .field("updated_at_ms", &self.updated_at_ms)
+            .finish()
+    }
 }
 
 /// Pinned plugin endpoint executed by a detached transfer worker.
@@ -134,6 +229,10 @@ pub enum TransferOperation {
         context_b64: Option<String>,
         #[serde(default)]
         checkpoint_b64: Option<String>,
+        #[serde(default)]
+        backfill_through_b64: Option<String>,
+        #[serde(default)]
+        initial_discovery: bool,
         #[serde(default = "default_page_size")]
         page_size: u32,
         #[serde(default)]
@@ -172,11 +271,17 @@ fn default_detach_session() -> bool {
 }
 
 /// Specification written for and consumed by a detached `TransferWorker`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferSpec {
     pub transfer_id: String,
+    #[serde(default = "default_job_namespace")]
+    pub namespace: String,
     pub command_id: String,
     pub attempt: i64,
+    #[serde(default)]
+    pub claim_worker_id: String,
+    #[serde(default)]
+    pub claim_token: Option<String>,
     pub plugin_id: String,
     pub artifact: String,
     pub executor: String,
@@ -207,10 +312,31 @@ pub struct TransferSpec {
     pub detach_session: bool,
 }
 
+impl std::fmt::Debug for TransferSpec {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("TransferSpec")
+            .field("transfer_id", &self.transfer_id)
+            .field("namespace", &self.namespace)
+            .field("command_id", &self.command_id)
+            .field("attempt", &self.attempt)
+            .field("claim_worker_id", &self.claim_worker_id)
+            .field("claim_token", &self.claim_token.as_ref().map(|_| "<redacted>"))
+            .field("plugin_id", &self.plugin_id)
+            .field("artifact", &self.artifact)
+            .field("executor", &self.executor)
+            .field("run_kind", &self.run_kind)
+            .field("owner_epoch", &self.owner_epoch)
+            .finish()
+    }
+}
+
 impl TransferSpec {
     /// Validate spec fields before spawning or running a transfer worker.
     pub fn validate(&self) -> Result<(), TransferError> {
         validate_safe_id(&self.transfer_id, "transfer_id")?;
+        if self.namespace.is_empty() || self.namespace.len() > 128 {
+            return Err(TransferError::Invalid("invalid job namespace".into()));
+        }
         if self.command_id.is_empty() || self.command_id.len() > 256 {
             return Err(TransferError::Invalid("invalid command_id".into()));
         }
@@ -312,9 +438,21 @@ impl TransferSpec {
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum TransferRequest {
     Status,
-    Attach { host_id: String, writer_epoch: u64 },
-    AckPublished { writer_epoch: u64 },
-    Cancel { writer_epoch: u64 },
+    Attach {
+        host_id: String,
+        writer_epoch: u64,
+    },
+    UpdateLease {
+        writer_epoch: u64,
+        worker_id: String,
+        claim_token: String,
+    },
+    AckPublished {
+        writer_epoch: u64,
+    },
+    Cancel {
+        writer_epoch: u64,
+    },
 }
 
 /// Control RPC response sent over `<data_root>/transfers/<transfer_id>.sock`.
@@ -343,6 +481,13 @@ pub enum TransferError {
     Integrity(String),
     #[error("plugin execution failed: {0}")]
     Plugin(String),
+    #[error("plugin RPC failed ({code}): {message}")]
+    PluginRpc {
+        code: String,
+        message: String,
+        retry_after: Option<String>,
+        details: Vec<String>,
+    },
     #[error("CAS fence check failed: {0}")]
     FileStore(String),
     #[error("transfer I/O error: {0}")]
@@ -390,6 +535,8 @@ struct StreamCompleted {
     targets_discovered: u64,
     target_id: Option<String>,
     target_metadata_json: Option<String>,
+    root_target: Option<TransferTargetMetadata>,
+    file_target: Option<TransferTargetMetadata>,
     checkpoint_b64: Option<String>,
 }
 
@@ -415,9 +562,13 @@ impl TransferWorker {
             .stderr(Stdio::null())
             .kill_on_drop(false)
             .spawn()?;
-        child
+        let pid = child
             .id()
-            .ok_or_else(|| TransferError::Invalid("spawned transfer worker has no PID".into()))
+            .ok_or_else(|| TransferError::Invalid("spawned transfer worker has no PID".into()))?;
+        if spec.detach_session {
+            record_detached_worker_pidfile(pid, pid);
+        }
+        Ok(pid)
     }
 
     /// Run a transfer worker to completion (acknowledged, cancelled, or failed).
@@ -439,6 +590,9 @@ impl TransferWorker {
             // Detach into our own session/process group so Host A shutdown or signals
             // sent to Host A's process group cannot terminate this worker.
             let _ = nix::unistd::setsid();
+            let pid = std::process::id();
+            let pgid = u32::try_from(nix::unistd::getpgrp().as_raw()).unwrap_or(pid);
+            record_detached_worker_pidfile(pid, pgid);
         }
 
         let transfers_dir = spec.data_root.join("transfers");
@@ -458,7 +612,7 @@ impl TransferWorker {
         let holder_id = format!("transfer:{}", spec.transfer_id);
         let mut slot_guard: Option<ExternalSlotGuard> = Some(
             ledger
-                .reserve_external(&holder_id, pid, spec.slot_count)
+                .reserve_external(&holder_id, spec.slot_count)
                 .map_err(|error| match error {
                     weft_plugin_host::Error::Capacity => TransferError::Capacity,
                     other => TransferError::Plugin(other.to_string()),
@@ -480,9 +634,11 @@ impl TransferWorker {
         let chunks_path = spec.chunks_path();
         let (_bound_socket, listener) = BoundSocket::bind(&socket_path)?;
 
-        let (initial_target_id, initial_expected, initial_meta) = match &spec.operation {
+        let (initial_target_id, initial_expected, initial_meta, initial_file_target) = match &spec.operation {
             TransferOperation::Read {
                 target_id,
+                display_name,
+                version,
                 expected_bytes,
                 target_metadata_json,
                 ..
@@ -490,16 +646,30 @@ impl TransferWorker {
                 Some(target_id.clone()),
                 *expected_bytes,
                 target_metadata_json.clone(),
+                Some(TransferTargetMetadata {
+                    id: target_id.clone(),
+                    name: display_name.clone().unwrap_or_else(|| target_id.clone()),
+                    version: version.clone(),
+                    size: *expected_bytes,
+                    directory: false,
+                    public_metadata_b64: None,
+                }),
             ),
-            TransferOperation::Discover { target, .. } => {
-                ((!target.is_empty()).then(|| target.clone()), None, None)
-            }
+            TransferOperation::Discover { target, .. } => (
+                (!target.is_empty()).then(|| target.clone()),
+                None,
+                None,
+                None,
+            ),
         };
 
         let initial_state = TransferState {
             transfer_id: spec.transfer_id.clone(),
+            namespace: spec.namespace.clone(),
             command_id: spec.command_id.clone(),
             attempt: spec.attempt,
+            claim_worker_id: spec.claim_worker_id.clone(),
+            claim_token: spec.claim_token.clone(),
             plugin_id: spec.plugin_id.clone(),
             artifact: spec.artifact.clone(),
             executor: spec.executor.clone(),
@@ -519,11 +689,16 @@ impl TransferWorker {
             targets_discovered: 0,
             target_id: initial_target_id,
             target_metadata_json: initial_meta,
+            root_target: None,
+            file_target: initial_file_target,
             checkpoint_b64: match &spec.operation {
                 TransferOperation::Discover { checkpoint_b64, .. } => checkpoint_b64.clone(),
                 TransferOperation::Read { .. } => None,
             },
             error: None,
+            error_code: None,
+            retry_after: None,
+            error_details: Vec::new(),
             owner_epoch: spec.owner_epoch,
             updated_at_ms: now_ms(),
         };
@@ -633,6 +808,12 @@ impl TransferWorker {
                                     if completed.target_metadata_json.is_some() {
                                         guard.state.target_metadata_json = completed.target_metadata_json;
                                     }
+                                    if completed.root_target.is_some() {
+                                        guard.state.root_target = completed.root_target;
+                                    }
+                                    if completed.file_target.is_some() {
+                                        guard.state.file_target = completed.file_target;
+                                    }
                                     if completed.checkpoint_b64.is_some() {
                                         guard.state.checkpoint_b64 = completed.checkpoint_b64;
                                     }
@@ -667,6 +848,18 @@ impl TransferWorker {
                                     let mut guard = shared.lock().expect("transfer shared lock");
                                     guard.state.state = TransferPhase::Failed;
                                     guard.state.error = Some(error.to_string());
+                                    if let TransferError::PluginRpc {
+                                        code,
+                                        message,
+                                        retry_after,
+                                        details,
+                                    } = &error
+                                    {
+                                        guard.state.error = Some(message.clone());
+                                        guard.state.error_code = Some(code.clone());
+                                        guard.state.retry_after = retry_after.clone();
+                                        guard.state.error_details = details.clone();
+                                    }
                                     guard.state.updated_at_ms = now_ms();
                                     let _ = guard.persist();
                                 }
@@ -932,6 +1125,42 @@ async fn handle_control_connection(
                     }
                 }
             }
+            TransferRequest::UpdateLease {
+                writer_epoch,
+                worker_id,
+                claim_token,
+            } => {
+                if worker_id.is_empty()
+                    || worker_id.len() > 256
+                    || claim_token.is_empty()
+                    || claim_token.len() > 256
+                {
+                    TransferResponse::Error {
+                        code: "invalid".into(),
+                        message: "worker_id and claim_token must be non-empty".into(),
+                    }
+                } else {
+                    let observed = shared
+                        .lock()
+                        .expect("transfer shared lock")
+                        .state
+                        .owner_epoch;
+                    match validate_writer_epoch(&file_store, observed, writer_epoch) {
+                        Err(err_resp) => err_resp,
+                        Ok(valid_epoch) => {
+                            let mut guard = shared.lock().expect("transfer shared lock");
+                            guard.state.owner_epoch = valid_epoch;
+                            guard.state.claim_worker_id = worker_id;
+                            guard.state.claim_token = Some(claim_token);
+                            guard.state.updated_at_ms = now_ms();
+                            let _ = guard.persist();
+                            TransferResponse::Ok {
+                                state: guard.state.clone(),
+                            }
+                        }
+                    }
+                }
+            }
             TransferRequest::AckPublished { writer_epoch } => {
                 let check = {
                     let mut guard = shared.lock().expect("transfer shared lock");
@@ -1169,6 +1398,33 @@ impl StageFileWriter {
     }
 }
 
+fn extract_retry_after(rpc: &connectrpc::ConnectError) -> Option<String> {
+    [rpc.response_headers(), rpc.trailers()]
+        .into_iter()
+        .flat_map(|headers| headers.get_all("retry-after"))
+        .filter_map(|value| value.to_str().ok().map(str::trim))
+        .find(|value| !value.is_empty())
+        .map(str::to_owned)
+}
+
+fn plugin_error_to_transfer(error: weft_plugin_host::Error) -> TransferError {
+    match &error {
+        weft_plugin_host::Error::Rpc(rpc)
+        | weft_plugin_host::Error::RemoteTimeout(rpc)
+        | weft_plugin_host::Error::Protocol(rpc) => TransferError::PluginRpc {
+            code: rpc.code.as_str().to_owned(),
+            message: rpc
+                .message
+                .clone()
+                .unwrap_or_else(|| rpc.to_string()),
+            retry_after: extract_retry_after(rpc),
+            details: rpc.details.iter().map(|d| d.type_url.clone()).collect(),
+        },
+        weft_plugin_host::Error::Capacity => TransferError::Capacity,
+        _ => TransferError::Plugin(error.to_string()),
+    }
+}
+
 async fn execute_plugin_transfer(
     spec: TransferSpec,
     plugin_host: Arc<PluginHost>,
@@ -1256,6 +1512,7 @@ async fn execute_plugin_transfer(
                 directory: false,
                 ..Default::default()
             };
+            let file_meta_struct = TransferTargetMetadata::from_sdk_target(&target);
             stream_read_to_stage(
                 &handle,
                 &attempt,
@@ -1265,6 +1522,8 @@ async fn execute_plugin_transfer(
                 context,
                 *expected_bytes,
                 target_metadata_json.clone(),
+                None,
+                Some(file_meta_struct),
                 None,
                 0,
                 &spec.transfer_id,
@@ -1280,6 +1539,8 @@ async fn execute_plugin_transfer(
             target,
             context_b64,
             checkpoint_b64,
+            backfill_through_b64,
+            initial_discovery,
             page_size,
             describe_only,
             read_discovered_file,
@@ -1288,8 +1549,23 @@ async fn execute_plugin_transfer(
                 Some(b64) => decode_base64(b64)?,
                 None => Vec::new(),
             };
-            let incremental = match checkpoint_b64 {
-                Some(b64) if !b64.is_empty() => {
+            let incremental = match (checkpoint_b64.as_deref(), backfill_through_b64.as_deref()) {
+                (Some(after_b64), Some(through_b64)) => {
+                    let after = decode_base64(after_b64)?;
+                    let through = decode_base64(through_b64)?;
+                    Some(IncrementalDiscovery {
+                        start: Some(incremental_discovery::Start::Backfill(Box::new(
+                            DiscoveryRange {
+                                after,
+                                through,
+                                ..Default::default()
+                            },
+                        ))),
+                        ..Default::default()
+                    })
+                    .into()
+                }
+                (Some(b64), None) if !b64.is_empty() => {
                     let checkpoint = decode_base64(b64)?;
                     Some(IncrementalDiscovery {
                         start: Some(incremental_discovery::Start::Checkpoint(checkpoint)),
@@ -1297,6 +1573,11 @@ async fn execute_plugin_transfer(
                     })
                     .into()
                 }
+                _ if *initial_discovery => Some(IncrementalDiscovery {
+                    start: None,
+                    ..Default::default()
+                })
+                .into(),
                 _ => Default::default(),
             };
             let request = DiscoverRequest {
@@ -1309,10 +1590,10 @@ async fn execute_plugin_transfer(
             };
             let mut stream = handle
                 .discover_stream(&attempt, request, call_timeout)
-                .map_err(|error| TransferError::Plugin(error.to_string()))?;
+                .map_err(plugin_error_to_transfer)?;
 
             let mut targets_discovered = 0u64;
-            let mut latest_checkpoint: Option<String> = checkpoint_b64.clone();
+            let mut latest_checkpoint: Option<String> = None;
             let mut first_file: Option<Target> = None;
             let mut entry_target: Option<Target> = None;
             let mut last_persist = Instant::now();
@@ -1327,7 +1608,7 @@ async fn execute_plugin_transfer(
                     }
                     msg = stream.message() => msg,
                 };
-                match next.map_err(|error| TransferError::Plugin(error.to_string()))? {
+                match next.map_err(plugin_error_to_transfer)? {
                     Some(frame) => {
                         if let Some(entry) = frame.entry.as_option() {
                             if entry_target.is_none() {
@@ -1369,6 +1650,10 @@ async fn execute_plugin_transfer(
                 }
             }
 
+            let root_target = entry_target
+                .as_ref()
+                .filter(|entry| entry.directory)
+                .map(TransferTargetMetadata::from_sdk_target);
             let target_meta = entry_target.as_ref().map(|entry| {
                 serde_json::json!({
                     "id": entry.id,
@@ -1382,6 +1667,7 @@ async fn execute_plugin_transfer(
 
             if *read_discovered_file && let Some(file_target) = first_file {
                 let expected = file_target.size;
+                let file_meta_struct = TransferTargetMetadata::from_sdk_target(&file_target);
                 let file_meta = serde_json::json!({
                     "id": file_target.id,
                     "display_name": file_target.display_name,
@@ -1399,6 +1685,8 @@ async fn execute_plugin_transfer(
                     context,
                     expected,
                     Some(file_meta),
+                    root_target,
+                    Some(file_meta_struct),
                     latest_checkpoint,
                     targets_discovered,
                     &spec.transfer_id,
@@ -1417,8 +1705,10 @@ async fn execute_plugin_transfer(
                 sha256: None,
                 blake3: None,
                 targets_discovered,
-                target_id: entry_target.map(|e| e.id),
+                target_id: entry_target.as_ref().map(|e| e.id.clone()),
                 target_metadata_json: target_meta,
+                root_target,
+                file_target: first_file.as_ref().map(TransferTargetMetadata::from_sdk_target),
                 checkpoint_b64: latest_checkpoint,
             })
         }
@@ -1435,6 +1725,8 @@ async fn stream_read_to_stage(
     context: Vec<u8>,
     expected_bytes: Option<u64>,
     target_metadata_json: Option<String>,
+    root_target: Option<TransferTargetMetadata>,
+    file_target: Option<TransferTargetMetadata>,
     checkpoint_b64: Option<String>,
     targets_discovered: u64,
     transfer_id: &str,
@@ -1456,7 +1748,7 @@ async fn stream_read_to_stage(
 
     let mut stream = handle
         .read(attempt, request, call_timeout)
-        .map_err(|error| TransferError::Plugin(error.to_string()))?;
+        .map_err(plugin_error_to_transfer)?;
 
     let writer = StageFileWriter::spawn(
         stage_path.to_path_buf(),
@@ -1528,7 +1820,7 @@ async fn stream_read_to_stage(
             Ok(None) => break,
             Err(error) => {
                 writer.abort().await;
-                return Err(TransferError::Plugin(error.to_string()));
+                return Err(plugin_error_to_transfer(error));
             }
         }
     }
@@ -1551,6 +1843,8 @@ async fn stream_read_to_stage(
         targets_discovered,
         target_id: Some(target_id),
         target_metadata_json,
+        root_target,
+        file_target,
         checkpoint_b64,
     })
 }
@@ -1604,6 +1898,23 @@ impl TransferClient {
             &TransferRequest::Attach {
                 host_id: host_id.into(),
                 writer_epoch,
+            },
+            Some(writer_epoch),
+        )
+        .await
+    }
+
+    pub async fn update_lease(
+        &mut self,
+        writer_epoch: u64,
+        worker_id: impl Into<String>,
+        claim_token: impl Into<String>,
+    ) -> Result<TransferState, TransferError> {
+        self.call(
+            &TransferRequest::UpdateLease {
+                writer_epoch,
+                worker_id: worker_id.into(),
+                claim_token: claim_token.into(),
             },
             Some(writer_epoch),
         )
@@ -1909,8 +2220,11 @@ mod tests {
 
         let spec = TransferSpec {
             transfer_id: "xfer-rolling-01".into(),
+            namespace: "trove".into(),
             command_id: "cmd-01".into(),
             attempt: 1,
+            claim_worker_id: "host-a".into(),
+            claim_token: None,
             plugin_id: "fixture.streaming".into(),
             artifact: "v1.0.0".into(),
             executor: "builtin".into(),
@@ -2092,8 +2406,11 @@ mod tests {
 
         let spec = TransferSpec {
             transfer_id: "xfer-cancel-01".into(),
+            namespace: "trove".into(),
             command_id: "cmd-cancel".into(),
             attempt: 1,
+            claim_worker_id: "host-b".into(),
+            claim_token: None,
             plugin_id: "fixture.streaming".into(),
             artifact: "v1.0.0".into(),
             executor: "builtin".into(),
@@ -2165,14 +2482,15 @@ mod tests {
         ensure_private_dir(&cas_root).unwrap();
 
         let ledger = SharedCapacityLedger::open(&data_root, 2).unwrap();
-        let _held = ledger
-            .reserve_external("host-a:existing", std::process::id(), 2)
-            .unwrap();
+        let _held = ledger.reserve_external("host-a:existing", 2).unwrap();
 
         let spec = TransferSpec {
             transfer_id: "xfer-over-cap".into(),
+            namespace: "trove".into(),
             command_id: "cmd-cap".into(),
             attempt: 1,
+            claim_worker_id: "host-a".into(),
+            claim_token: None,
             plugin_id: "fixture.streaming".into(),
             artifact: "v1.0.0".into(),
             executor: "builtin".into(),
@@ -2237,8 +2555,11 @@ mod tests {
 
         let spec = TransferSpec {
             transfer_id: "xfer-discover-01".into(),
+            namespace: "trove".into(),
             command_id: "cmd-discover".into(),
             attempt: 1,
+            claim_worker_id: "host-a".into(),
+            claim_token: None,
             plugin_id: "fixture.streaming".into(),
             artifact: "v1.0.0".into(),
             executor: "builtin".into(),
@@ -2258,6 +2579,8 @@ mod tests {
                 target: "root-dir".into(),
                 context_b64: None,
                 checkpoint_b64: Some(encode_base64(b"cp-token-0")),
+                backfill_through_b64: None,
+                initial_discovery: false,
                 page_size: 32,
                 describe_only: false,
                 read_discovered_file: false,

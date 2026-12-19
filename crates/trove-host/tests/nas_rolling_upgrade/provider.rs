@@ -35,8 +35,11 @@ use weft_plugin_sdk::{
 pub const PROVIDER_ID: &str = "rolling.fixture";
 pub const PROVIDER_ARTIFACT_V1: &str = "rolling-v1";
 pub const S1_SUB_TARGET: &str = "creator/s1-history";
+pub const S1_FILE_ID: &str = "s1-large";
 pub const S2_SUB_TARGET: &str = "creator/s2-ordinary";
 pub const S2_FILE_ID: &str = "s2-ordinary-file";
+pub const T2_SUB_TARGET: &str = "creator/t2-reupgrade";
+pub const T2_FILE_ID: &str = "t2-reupgrade";
 pub const RATE_LIMIT_SUB_TARGET: &str = "creator/rate-limited";
 pub const EXTERNAL_FORMAT_NAME: &str = "rolling.external.v1";
 
@@ -51,7 +54,9 @@ struct RollingProvider {
     plugin_id: String,
     artifact: String,
     source_url: String,
+    s1_bytes: u64,
     s2_bytes: u64,
+    t2_bytes: u64,
     mode: String,
     dispatch_log: Option<PathBuf>,
 }
@@ -87,6 +92,76 @@ impl RollingProvider {
             }),
         };
         serde_json::to_vec(&meta).expect("serialize provider manifest metadata")
+    }
+
+    fn s1_file_target(&self) -> Target {
+        let metadata = json!({
+            "author": {
+                "external_id": {
+                    "namespace": self.plugin_id,
+                    "value": S1_SUB_TARGET
+                }
+            },
+            "work": {
+                "external_id": {
+                    "namespace": self.plugin_id,
+                    "value": "s1-large-work"
+                },
+                "title": "S1 Large Rolling Transfer"
+            },
+            "media": {
+                "external_id": {
+                    "namespace": self.plugin_id,
+                    "value": S1_FILE_ID
+                },
+                "name": "s1-large.bin",
+                "kind": "file"
+            }
+        });
+        Target {
+            id: S1_FILE_ID.into(),
+            display_name: "s1-large.bin".into(),
+            size: Some(self.s1_bytes),
+            version: "v1".into(),
+            directory: false,
+            public_metadata: serde_json::to_vec(&metadata).expect("serialize s1 metadata"),
+            ..Default::default()
+        }
+    }
+
+    fn t2_file_target(&self) -> Target {
+        let metadata = json!({
+            "author": {
+                "external_id": {
+                    "namespace": self.plugin_id,
+                    "value": T2_SUB_TARGET
+                }
+            },
+            "work": {
+                "external_id": {
+                    "namespace": self.plugin_id,
+                    "value": "t2-reupgrade-work"
+                },
+                "title": "T2 Re-Upgrade Subscription Work"
+            },
+            "media": {
+                "external_id": {
+                    "namespace": self.plugin_id,
+                    "value": T2_FILE_ID
+                },
+                "name": "t2-reupgrade.bin",
+                "kind": "file"
+            }
+        });
+        Target {
+            id: T2_FILE_ID.into(),
+            display_name: "t2-reupgrade.bin".into(),
+            size: Some(self.t2_bytes),
+            version: "v1".into(),
+            directory: false,
+            public_metadata: serde_json::to_vec(&metadata).expect("serialize t2 metadata"),
+            ..Default::default()
+        }
     }
 
     fn s2_file_target(&self) -> Target {
@@ -177,12 +252,34 @@ impl Plugin for RollingProvider {
             return Err(err);
         }
 
+        if request.target == S1_FILE_ID {
+            let frame = DiscoveryFrame {
+                invocation: Some(call.invocation).into(),
+                sequence: 1,
+                r#final: true,
+                entry: Some(self.s1_file_target()).into(),
+                ..Default::default()
+            };
+            return Ok(Box::pin(futures::stream::iter([Ok(frame)])));
+        }
+
         if request.describe_only && request.target == S2_FILE_ID {
             let frame = DiscoveryFrame {
                 invocation: Some(call.invocation).into(),
                 sequence: 1,
                 r#final: true,
                 entry: Some(self.s2_file_target()).into(),
+                ..Default::default()
+            };
+            return Ok(Box::pin(futures::stream::iter([Ok(frame)])));
+        }
+
+        if request.describe_only && request.target == T2_FILE_ID {
+            let frame = DiscoveryFrame {
+                invocation: Some(call.invocation).into(),
+                sequence: 1,
+                r#final: true,
+                entry: Some(self.t2_file_target()).into(),
                 ..Default::default()
             };
             return Ok(Box::pin(futures::stream::iter([Ok(frame)])));
@@ -206,6 +303,9 @@ impl Plugin for RollingProvider {
             if request.target == S2_SUB_TARGET {
                 frame.targets.push(self.s2_file_target());
                 frame.candidate_checkpoint = b"cp-s2-v1".to_vec();
+            } else if request.target == T2_SUB_TARGET {
+                frame.targets.push(self.t2_file_target());
+                frame.candidate_checkpoint = b"cp-t2-v1".to_vec();
             } else {
                 frame.candidate_checkpoint = b"cp-generic-v1".to_vec();
             }
@@ -434,10 +534,18 @@ pub async fn run_provider_process() {
         .unwrap_or_else(|_| PROVIDER_ARTIFACT_V1.to_owned());
     let source_url =
         std::env::var("ROLLING_SOURCE_URL").expect("ROLLING_SOURCE_URL required for provider");
+    let s1_bytes: u64 = std::env::var("ROLLING_S1_BYTES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(32 * 1024 * 1024);
     let s2_bytes: u64 = std::env::var("ROLLING_S2_BYTES")
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(2 * 1024 * 1024);
+    let t2_bytes: u64 = std::env::var("ROLLING_T2_BYTES")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(8 * 1024 * 1024);
     let mode = std::env::var("ROLLING_PROVIDER_MODE").unwrap_or_else(|_| "normal".to_owned());
     let dispatch_log = std::env::var_os("ROLLING_PROVIDER_DISPATCH_LOG").map(PathBuf::from);
 
@@ -448,7 +556,9 @@ pub async fn run_provider_process() {
         plugin_id,
         artifact,
         source_url,
+        s1_bytes,
         s2_bytes,
+        t2_bytes,
         mode,
         dispatch_log,
     };
@@ -481,22 +591,33 @@ pub fn write_provider_wrapper(dir: &Path, filename: &str) -> PathBuf {
     path
 }
 
-/// Write a sealed `plugins.json` manifest referencing our self-exec SDK provider.
-pub fn write_plugins_manifest(
-    root: &Path,
-    source_url: &str,
-    s2_bytes: u64,
-    mode: &str,
-) -> (PathBuf, PathBuf) {
-    write_plugins_manifest_with_dispatch_log(root, source_url, s2_bytes, mode, None)
-}
-
 /// Write a sealed `plugins.json` manifest with an optional `ROLLING_PROVIDER_DISPATCH_LOG`
 /// path for verifying paid external `dispatch_fenced` calls are never replayed.
 pub fn write_plugins_manifest_with_dispatch_log(
     root: &Path,
     source_url: &str,
     s2_bytes: u64,
+    mode: &str,
+    dispatch_log: Option<&Path>,
+) -> (PathBuf, PathBuf) {
+    write_plugins_manifest_with_sizes(
+        root,
+        source_url,
+        32 * 1024 * 1024,
+        s2_bytes,
+        8 * 1024 * 1024,
+        mode,
+        dispatch_log,
+    )
+}
+
+/// Write a sealed `plugins.json` manifest with explicit S1/S2/T2 byte sizes.
+pub fn write_plugins_manifest_with_sizes(
+    root: &Path,
+    source_url: &str,
+    s1_bytes: u64,
+    s2_bytes: u64,
+    t2_bytes: u64,
     mode: &str,
     dispatch_log: Option<&Path>,
 ) -> (PathBuf, PathBuf) {
@@ -511,7 +632,9 @@ pub fn write_plugins_manifest_with_dispatch_log(
     env_map.insert("ROLLING_PROVIDER_ID".into(), json!(PROVIDER_ID));
     env_map.insert("ROLLING_PROVIDER_ARTIFACT".into(), json!(PROVIDER_ARTIFACT_V1));
     env_map.insert("ROLLING_SOURCE_URL".into(), json!(source_url));
+    env_map.insert("ROLLING_S1_BYTES".into(), json!(s1_bytes.to_string()));
     env_map.insert("ROLLING_S2_BYTES".into(), json!(s2_bytes.to_string()));
+    env_map.insert("ROLLING_T2_BYTES".into(), json!(t2_bytes.to_string()));
     env_map.insert("ROLLING_PROVIDER_MODE".into(), json!(mode));
     if let Some(log) = dispatch_log {
         env_map.insert("ROLLING_PROVIDER_DISPATCH_LOG".into(), json!(log));

@@ -152,10 +152,9 @@ pub async fn run() {
     let base_used = base_snap.resident + base_snap.starting + base_snap.exiting + base_snap.reserved;
     let to_fill = SHARED_CAPACITY_LIMIT - base_used;
     let mut guards = Vec::with_capacity(to_fill);
-    let my_pid = std::process::id();
     for idx in 0..to_fill {
         let g = ledger
-            .reserve_external(&format!("sat-slot-{idx}"), my_pid, 1)
+            .reserve_external(&format!("sat-slot-{idx}"), 1)
             .unwrap_or_else(|e| panic!("failed to fill slot {idx}/{to_fill}: {e}"));
         guards.push(g);
     }
@@ -166,7 +165,7 @@ pub async fn run() {
     );
 
     // (a) Direct external reservation past 64/64 MUST be refused with `Capacity`.
-    let ext_err = match ledger.reserve_external("sat-overflow", my_pid, 1) {
+    let ext_err = match ledger.reserve_external("sat-overflow", 1) {
         Err(err) => err,
         Ok(_) => panic!("65th global slot reservation MUST be refused"),
     };

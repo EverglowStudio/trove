@@ -56,6 +56,32 @@ pub struct HostStatus {
     pub drained_cleanly: bool,
     pub inflight_requests: u64,
     pub active_connections: u64,
+    #[serde(default)]
+    pub db_writer_epoch: u64,
+    #[serde(default)]
+    pub db_writer_holder_id: String,
+}
+
+/// Authoritative writer epoch and holder reported directly from PostgreSQL `weft_metadata`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct HostEpochReport {
+    pub writer_epoch: u64,
+    pub writer_holder_id: String,
+}
+
+/// Result returned by `rollout ingress-hold` and `rollout ingress-release-hold`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct IngressHoldResult {
+    pub held: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_ms: Option<u64>,
+}
+
+/// Result returned by `rollout worker-supervisor-drain`.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct WorkerSupervisorDrainResult {
+    pub active_transfers: u64,
+    pub draining: bool,
 }
 
 /// Summary row for one live detached transfer in [`TransferStatusReport`].
@@ -122,6 +148,7 @@ pub struct WorkerSupervisorSwitchResult {
 /// Host-side whole-host rolling upgrade controller exposed over local `platform.sock`.
 pub trait HostRolloutController: Send + Sync {
     fn host_status(&self) -> HostRolloutFuture<'_, HostStatus>;
+    fn host_epoch(&self) -> HostRolloutFuture<'_, HostEpochReport>;
     fn handoff_prepare(&self, timeout_ms: u64) -> HostRolloutFuture<'_, HostStatus>;
     fn promote(
         &self,
@@ -263,6 +290,15 @@ impl Control {
             drained_cleanly: false,
             inflight_requests: 0,
             active_connections: 0,
+            db_writer_epoch: 1,
+            db_writer_holder_id: self.default_instance_id.clone(),
+        }
+    }
+
+    fn default_host_epoch(&self) -> HostEpochReport {
+        HostEpochReport {
+            writer_epoch: 1,
+            writer_holder_id: self.default_instance_id.clone(),
         }
     }
 }
@@ -321,6 +357,7 @@ pub fn register_local_dynamic(
     .with_route_limits("/trove.nas.v1.Rollout/Drain", limits)
     .with_route_limits("/trove.nas.v1.Rollout/Executors", limits)
     .with_route_limits("/trove.nas.v1.Rollout/Host", limits)
+    .with_route_limits("/trove.nas.v1.Rollout/HostEpoch", limits)
     .with_route_limits("/trove.nas.v1.Rollout/Transfers", limits)
     .with_route_limits("/trove.nas.v1.Rollout/SwitchWorkerSupervisor", limits)
 }
@@ -500,6 +537,19 @@ impl api::Rollout for Control {
         Ok(Response::new(api::HostRolloutStatus::from(status)))
     }
 
+    async fn host_epoch<'a>(
+        &'a self,
+        context: RequestContext,
+        _request: ServiceRequest<'_, api::Status>,
+    ) -> ServiceResult<impl Encodable<api::HostEpochReport> + Send + use<'a>> {
+        require_local(&context)?;
+        let report = match &self.host {
+            Some(controller) => controller.host_epoch().await?,
+            None => self.default_host_epoch(),
+        };
+        Ok(Response::new(api::HostEpochReport::from(report)))
+    }
+
     async fn transfers<'a>(
         &'a self,
         context: RequestContext,
@@ -649,6 +699,9 @@ pub enum Command {
     /// Report whole-host rolling slot, role, lock, writer epoch and build identity.
     #[command(name = "host-status")]
     HostStatus,
+    /// Query authoritative PostgreSQL writer_epoch and writer_holder_id directly.
+    #[command(name = "host-epoch")]
+    HostEpoch,
     /// Quiesce background loops, fence writers read-only and release root host.lock.
     #[command(name = "host-handoff-prepare")]
     HostHandoffPrepare {
@@ -695,6 +748,20 @@ pub enum Command {
         #[arg(long)]
         control_socket: Option<PathBuf>,
     },
+    /// Engage a bounded L7 ingress request hold barrier before cutover.
+    #[command(name = "ingress-hold")]
+    IngressHold {
+        #[arg(long, default_value_t = 10_000, value_parser = clap::value_parser!(u64).range(1..=60_000))]
+        max_ms: u64,
+        #[arg(long)]
+        control_socket: Option<PathBuf>,
+    },
+    /// Release an active L7 ingress request hold barrier immediately.
+    #[command(name = "ingress-release-hold")]
+    IngressReleaseHold {
+        #[arg(long)]
+        control_socket: Option<PathBuf>,
+    },
     /// Hand off live listening descriptors via SCM_RIGHTS to ingress-next.
     #[command(name = "ingress-handoff")]
     IngressHandoff {
@@ -706,6 +773,12 @@ pub enum Command {
     /// Switch the active host's target worker-supervisor UDS socket for new transfers.
     #[command(name = "worker-supervisor-switch")]
     WorkerSupervisorSwitch { socket: PathBuf },
+    /// Put a worker-supervisor into drain mode (rejecting new spawns while existing transfers finish).
+    #[command(name = "worker-supervisor-drain")]
+    WorkerSupervisorDrain {
+        #[arg(long)]
+        supervisor_socket: Option<PathBuf>,
+    },
 }
 
 #[derive(serde::Serialize)]
@@ -716,12 +789,15 @@ pub enum Output {
     Drain(DrainStatus),
     Executors(ExecutorVersions),
     Host(HostStatus),
+    HostEpoch(HostEpochReport),
     Transfers(TransferStatusReport),
     SupervisorStatus(SupervisorStatus),
     IngressStatus(IngressStatus),
     IngressSwitch(IngressSwitchResult),
+    IngressHold(IngressHoldResult),
     IngressHandoff(IngressHandoffResult),
     WorkerSupervisorSwitch(WorkerSupervisorSwitchResult),
+    WorkerSupervisorDrain(WorkerSupervisorDrainResult),
 }
 
 impl Command {
@@ -747,6 +823,28 @@ impl Command {
                 let result = client.switch(slot, hold_ms).await.map_err(ingress_error)?;
                 return Ok(Output::IngressSwitch(result));
             }
+            Self::IngressHold {
+                max_ms,
+                control_socket,
+            } => {
+                let target = control_socket.unwrap_or(socket);
+                let mut client = IngressClient::connect(&target)
+                    .await
+                    .map_err(ingress_error)?;
+                let held = client.hold(max_ms).await.map_err(ingress_error)?;
+                return Ok(Output::IngressHold(IngressHoldResult {
+                    held,
+                    max_ms: Some(max_ms),
+                }));
+            }
+            Self::IngressReleaseHold { control_socket } => {
+                let target = control_socket.unwrap_or(socket);
+                let mut client = IngressClient::connect(&target)
+                    .await
+                    .map_err(ingress_error)?;
+                let held = client.release_hold().await.map_err(ingress_error)?;
+                return Ok(Output::IngressHold(IngressHoldResult { held, max_ms: None }));
+            }
             Self::IngressHandoff {
                 target_socket,
                 control_socket,
@@ -769,6 +867,18 @@ impl Command {
                     .map_err(supervisor_error)?;
                 let status = client.status().await.map_err(supervisor_error)?;
                 return Ok(Output::SupervisorStatus(status));
+            }
+            Self::WorkerSupervisorDrain { supervisor_socket } => {
+                let target = supervisor_socket.unwrap_or(socket);
+                let mut client = WorkerSupervisorClient::connect(&target)
+                    .await
+                    .map_err(supervisor_error)?;
+                let (draining, active_transfers) =
+                    client.begin_drain().await.map_err(supervisor_error)?;
+                return Ok(Output::WorkerSupervisorDrain(WorkerSupervisorDrainResult {
+                    active_transfers: active_transfers as u64,
+                    draining,
+                }));
             }
             other => other.execute_host_rpc(socket).await,
         }
@@ -855,6 +965,10 @@ impl Command {
             Self::ExecutorRetire { version } => executors(Executor::Retire(version)).await,
             Self::ExecutorStatus => executors(Executor::Status(Default::default())).await,
             Self::HostStatus => host(HostOp::Status(Default::default())).await,
+            Self::HostEpoch => {
+                let response = client.host_epoch(api::Status::default()).await?;
+                Ok(Output::HostEpoch(response.into_owned().into()))
+            }
             Self::HostHandoffPrepare { timeout_ms } => {
                 host(HostOp::HandoffPrepareTimeoutMs(timeout_ms)).await
             }
@@ -896,7 +1010,10 @@ impl Command {
             }
             Self::IngressStatus { .. }
             | Self::IngressSwitch { .. }
+            | Self::IngressHold { .. }
+            | Self::IngressReleaseHold { .. }
             | Self::IngressHandoff { .. }
+            | Self::WorkerSupervisorDrain { .. }
             | Self::TransferStatus {
                 supervisor_socket: Some(_),
             } => unreachable!("handled before connecting to host platform socket"),
@@ -1191,7 +1308,28 @@ impl From<HostStatus> for api::HostRolloutStatus {
             drained_cleanly: value.drained_cleanly,
             inflight_requests: value.inflight_requests,
             active_connections: value.active_connections,
+            db_writer_epoch: value.db_writer_epoch,
+            db_writer_holder_id: value.db_writer_holder_id,
             ..Default::default()
+        }
+    }
+}
+
+impl From<HostEpochReport> for api::HostEpochReport {
+    fn from(value: HostEpochReport) -> Self {
+        Self {
+            writer_epoch: value.writer_epoch,
+            writer_holder_id: value.writer_holder_id,
+            ..Default::default()
+        }
+    }
+}
+
+impl From<api::HostEpochReport> for HostEpochReport {
+    fn from(value: api::HostEpochReport) -> Self {
+        Self {
+            writer_epoch: value.writer_epoch,
+            writer_holder_id: value.writer_holder_id,
         }
     }
 }
@@ -1223,6 +1361,8 @@ impl TryFrom<api::HostRolloutStatus> for HostStatus {
             drained_cleanly: value.drained_cleanly,
             inflight_requests: value.inflight_requests,
             active_connections: value.active_connections,
+            db_writer_epoch: value.db_writer_epoch,
+            db_writer_holder_id: value.db_writer_holder_id,
         })
     }
 }
@@ -1783,6 +1923,8 @@ fn host_status_and_transfer_report_json_match_deploy_schema_after_wire_round_tri
         drained_cleanly: false,
         inflight_requests: 3,
         active_connections: 4,
+        db_writer_epoch: 8,
+        db_writer_holder_id: "inst-blue-00".into(),
     };
     let encoded = api::HostRolloutStatus::from(status.clone()).encode_to_vec();
     let decoded = api::HostRolloutStatus::decode_from_slice(&encoded).unwrap();
@@ -1803,7 +1945,23 @@ fn host_status_and_transfer_report_json_match_deploy_schema_after_wire_round_tri
             "adopted_transfers": 1,
             "drained_cleanly": false,
             "inflight_requests": 3,
-            "active_connections": 4
+            "active_connections": 4,
+            "db_writer_epoch": 8,
+            "db_writer_holder_id": "inst-blue-00"
+        })
+    );
+
+    let epoch_report = HostEpochReport {
+        writer_epoch: 8,
+        writer_holder_id: "inst-blue-00".into(),
+    };
+    let encoded_ep = api::HostEpochReport::from(epoch_report.clone()).encode_to_vec();
+    let decoded_ep = api::HostEpochReport::decode_from_slice(&encoded_ep).unwrap();
+    assert_eq!(
+        serde_json::to_value(Output::HostEpoch(decoded_ep.into())).unwrap(),
+        json!({
+            "writer_epoch": 8,
+            "writer_holder_id": "inst-blue-00"
         })
     );
 
@@ -1898,6 +2056,14 @@ async fn host_rollout_rpcs_require_local_socket_and_round_trip_controller() {
             let st = self.status.lock().unwrap().clone();
             Box::pin(async move { Ok(st) })
         }
+        fn host_epoch(&self) -> HostRolloutFuture<'_, HostEpochReport> {
+            let st = self.status.lock().unwrap();
+            let report = HostEpochReport {
+                writer_epoch: st.db_writer_epoch,
+                writer_holder_id: st.db_writer_holder_id.clone(),
+            };
+            Box::pin(async move { Ok(report) })
+        }
         fn handoff_prepare(&self, _timeout_ms: u64) -> HostRolloutFuture<'_, HostStatus> {
             let mut st = self.status.lock().unwrap();
             st.role = "demoted".into();
@@ -1915,6 +2081,8 @@ async fn host_rollout_rpcs_require_local_socket_and_round_trip_controller() {
             st.role = "active".into();
             st.holds_root_lock = true;
             st.writer_epoch = expected_prev_epoch + 1;
+            st.db_writer_epoch = expected_prev_epoch + 1;
+            st.db_writer_holder_id = st.instance_id.clone();
             let out = st.clone();
             Box::pin(async move { Ok(out) })
         }
@@ -1986,6 +2154,8 @@ async fn host_rollout_rpcs_require_local_socket_and_round_trip_controller() {
             drained_cleanly: false,
             inflight_requests: 0,
             active_connections: 0,
+            db_writer_epoch: 4,
+            db_writer_holder_id: "inst-old".into(),
         }),
     });
     let socket = root.join("platform.sock");
@@ -2025,6 +2195,9 @@ async fn host_rollout_rpcs_require_local_socket_and_round_trip_controller() {
 
         let err = client.transfers(api::Status::default()).await.unwrap_err();
         assert_eq!(err.code, connectrpc::ErrorCode::PermissionDenied);
+
+        let err = client.host_epoch(api::Status::default()).await.unwrap_err();
+        assert_eq!(err.code, connectrpc::ErrorCode::PermissionDenied);
     }
 
     let Output::Host(st0) = Command::HostStatus.execute(socket.clone()).await.unwrap() else {
@@ -2032,6 +2205,14 @@ async fn host_rollout_rpcs_require_local_socket_and_round_trip_controller() {
     };
     assert_eq!(st0.role, "standby");
     assert!(st0.standby_ready);
+    assert_eq!(st0.db_writer_epoch, 4);
+    assert_eq!(st0.db_writer_holder_id, "inst-old");
+
+    let Output::HostEpoch(ep0) = Command::HostEpoch.execute(socket.clone()).await.unwrap() else {
+        panic!("expected HostEpoch output");
+    };
+    assert_eq!(ep0.writer_epoch, 4);
+    assert_eq!(ep0.writer_holder_id, "inst-old");
 
     let Output::Host(promoted) = (Command::HostPromote {
         expected_prev_epoch: 4,

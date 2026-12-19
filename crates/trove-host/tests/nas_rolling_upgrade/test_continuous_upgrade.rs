@@ -10,8 +10,8 @@ use super::{
     is_pid_alive,
     probes::{ProbeConfig, ProbeHarness},
     provider::{
-        PROVIDER_ARTIFACT_V1, PROVIDER_ID, S1_SUB_TARGET, S2_FILE_ID, S2_SUB_TARGET,
-        write_plugins_manifest,
+        PROVIDER_ARTIFACT_V1, PROVIDER_ID, S1_FILE_ID, S2_FILE_ID, S2_SUB_TARGET, T2_FILE_ID,
+        T2_SUB_TARGET, write_plugins_manifest_with_sizes,
     },
     space, stream_file_hashes, uuid,
 };
@@ -30,8 +30,8 @@ use trove_core::library::{
     },
 };
 use trove_host::rolling::{
-    IngressClient, TransferClient, TransferOperation, TransferPhase, TransferPluginEndpoint,
-    TransferSpec, WorkerSupervisorClient,
+    TransferClient, TransferOperation, TransferPhase, TransferPluginEndpoint, TransferSpec,
+    WorkerSupervisorClient,
 };
 use trove_management::{
     api::{self, record},
@@ -39,10 +39,11 @@ use trove_management::{
 };
 use weft_core::{
     client::Client,
+    file_http::FileHttp,
     files::{FileClient, FileStore},
     items::{ApplyItems, GetItem, ItemContentKind, ItemFile, ItemMutation},
 };
-use weft_ingest::jobs::{DiscoveryPage, JobKey, JobState, JobStore, SourceTarget, SubmitJob};
+use weft_ingest::jobs::{JobKey, JobState, JobStore, SubmitJob};
 use weft_storage::{Store, WriterFence};
 
 const DEFAULT_LARGE_BYTES: u64 = 32 * 1024 * 1024;
@@ -65,10 +66,10 @@ pub async fn run() {
 
     // 1) Start real local HTTP/1.1 source server with deterministic pacing gates.
     let http_source = LocalHttpSource::start().await;
-    let s1_path = "/file/s1-large";
+    let s1_path = format!("/file/{S1_FILE_ID}");
     let s2_path = format!("/file/{S2_FILE_ID}");
-    let t2_path = "/file/t2-reupgrade";
-    let s1_gate = http_source.add_stream(s1_path, 0xA11CE_5101, large_bytes, quarter_bytes);
+    let t2_path = format!("/file/{T2_FILE_ID}");
+    let s1_gate = http_source.add_stream(&s1_path, 0xA11CE_5101, large_bytes, quarter_bytes);
     let s2_gate = http_source.add_stream(
         &s2_path,
         0xB0B_5202,
@@ -76,7 +77,7 @@ pub async fn run() {
         S2_ORDINARY_BYTES / 2,
     );
     let t2_gate = http_source.add_stream(
-        t2_path,
+        &t2_path,
         0xCAFE_7203,
         T2_REUPGRADE_BYTES,
         T2_REUPGRADE_BYTES / 4,
@@ -84,11 +85,14 @@ pub async fn run() {
 
     // 2) Provision isolated PG + CAS + TLS + plugins.json manifest.
     let plugin_temp = tempfile::tempdir_in("/tmp").expect("plugin staging tempdir");
-    let (plugins_file, provider_wrapper) = write_plugins_manifest(
+    let (plugins_file, _provider_wrapper) = write_plugins_manifest_with_sizes(
         plugin_temp.path(),
         &http_source.base_url(),
+        large_bytes,
         S2_ORDINARY_BYTES,
+        T2_REUPGRADE_BYTES,
         "normal",
+        None,
     );
     let staging_budget = large_bytes.saturating_add(128 * 1024 * 1024);
     let env = IsolatedEnv::create(Some(plugins_file), staging_budget).await;
@@ -134,6 +138,21 @@ pub async fn run() {
     assert_eq!(host_a_status.pid, host_a_pid);
     let epoch_a = host_a_status.writer_epoch;
     assert!(epoch_a >= 1);
+    // P1 #8: Verify authoritative PG epoch & holder reported in both host-status and host-epoch!
+    assert_eq!(host_a_status.db_writer_epoch, epoch_a);
+    assert_eq!(host_a_status.db_writer_holder_id, host_a_status.instance_id);
+    let epoch_report_a = env
+        .rollout_cli(
+            Some(&env.slot_platform_socket("blue")),
+            &["host-epoch"],
+            true,
+        )
+        .await;
+    assert_eq!(epoch_report_a["writer_epoch"], epoch_a);
+    assert_eq!(
+        epoch_report_a["writer_holder_id"],
+        host_a_status.instance_id
+    );
 
     // Initialize Catalog on Host A via `Ingress` platform.sock and publish the media item.
     let ingress_platform_client =
@@ -181,6 +200,26 @@ pub async fn run() {
     assert_eq!(host_a_ticket.size, media_bytes.len() as u64);
     peer_client.close().await;
 
+    // Weft P0 #4 negative check: a FileHttp capability ticket forged using the LAN client
+    // library token (`weft.file_http.cap.v1`) MUST be rejected because NAS derives its signing
+    // key exclusively from server-only secrets (database_url + TLS private key / file-http.key).
+    let forged_key = blake3::derive_key("weft.file_http.cap.v1", TOKEN.as_bytes());
+    let forged_ticket = FileHttp::with_signing_key(FileStore::open(&cas_root).unwrap(), forged_key)
+        .issue_read(&media_hash, Duration::from_secs(300))
+        .await
+        .expect("sign forged LAN-token ticket");
+    let forged_status = super::probes::tls_get_status(
+        ingress_ep.listen,
+        &env.tls_cert_pem,
+        &forged_ticket.path,
+    )
+    .await;
+    assert!(
+        forged_status == http::StatusCode::UNAUTHORIZED
+            || forged_status == http::StatusCode::FORBIDDEN,
+        "forged LAN-token FileHttp ticket MUST be rejected with 401/403, got {forged_status}"
+    );
+
     // Create Account X + credentials + Subscriptions S1 (History) & S2 (Ordinary, SAME Account X) on Host A!
     let mgmt = rpc::connect(&ingress_ep.management_socket)
         .await
@@ -219,9 +258,6 @@ pub async fn run() {
     .await
     .expect("store Account X credential");
 
-    let s1_entry = ensure_sub(&mgmt, &node_id, &account_x, S1_SUB_TARGET, "S1 History", false).await;
-    let s1_sub_item_id = s1_entry.key.item_id.clone();
-
     // 4) Start continuous concurrent client probes BEFORE, DURING, and AFTER every switch!
     let probes = ProbeHarness::start(ProbeConfig {
         ingress_listen: ingress_ep.listen,
@@ -240,56 +276,71 @@ pub async fn run() {
     probes.wait_observed_epoch(epoch_a).await;
     probes.wait_range_samples(5).await;
 
-    // 5) Seed running PG job for Subscription S1 (History, Account X) and launch detached
-    //    `TransferWorker` via `WorkerSupervisor` pinned to Host A's plugin & epoch!
-    let cmd_s1 = uuid();
-    seed_running_job_for_transfer(
-        &pg_store,
-        &node_id,
-        &host_a_status.instance_id,
-        epoch_a as i64,
-        &cmd_s1,
-        S1_SUB_TARGET,
-        large_bytes,
-    )
-    .await;
+    // 5) P1 #13: Submit & start S1 (32 MiB / 2 GiB on Account X) through REAL Management RPCs
+    //    (`mutate(Source)` -> `submit_job` -> `start_job`), routing via `DetachedTransferExecutor`
+    //    -> `WorkerSupervisor` -> `TransferWorker` (ZERO bypassed PG seeding)!
+    let s1_source_id = uuid();
+    mgmt.mutate(api::Mutation {
+        command_id: uuid(),
+        expected_revision: 0,
+        record: Some(api::Record {
+            value: Some(record::Value::Source(Box::new(api::Source {
+                id: s1_source_id.clone(),
+                workspace_id: WORKSPACE_ID.into(),
+                provider: PROVIDER_ID.into(),
+                remote_id: S1_FILE_ID.into(),
+                execution_node_id: node_id.clone(),
+                label: "S1 Large Rolling File".into(),
+                entry_name: "s1-large.bin".into(),
+                enabled: true,
+                ..Default::default()
+            }))),
+            ..Default::default()
+        })
+        .into(),
+        ..Default::default()
+    })
+    .await
+    .expect("register S1 management source");
 
-    let transfer_s1_id = format!("xfer-s1-{}", &uuid()[..8]);
-    let s1_spec = build_read_transfer_spec(
-        &transfer_s1_id,
-        &cmd_s1,
-        &env.data_root,
-        &cas_root,
-        &provider_wrapper,
-        &http_source.base_url(),
-        s1_path,
-        "s1-large",
-        large_bytes,
-        epoch_a,
-        Some(account_x.clone()),
-        Some(s1_sub_item_id.clone()),
-        "history",
-    );
+    let cmd_s1 = uuid();
+    mgmt.submit_job(api::Submit {
+        start: Some(false),
+        command_id: cmd_s1.clone(),
+        source_id: s1_source_id,
+        artifact: PROVIDER_ARTIFACT_V1.into(),
+        max_file_bytes: large_bytes,
+        ..Default::default()
+    })
+    .await
+    .expect("submit S1 job via Management");
+    mgmt.start_job(api::Start {
+        command_id: cmd_s1.clone(),
+        account_id: Some(account_x.clone()),
+        anonymous: false,
+        return_on_admission: true,
+        route: Some(api::RouteChoice {
+            selection: Some(api::route_choice::Selection::Direct(true)),
+            ..Default::default()
+        })
+        .into(),
+        ..Default::default()
+    })
+    .await
+    .expect("start S1 job via Management");
+
     let mut sup_client = WorkerSupervisorClient::connect(&sup_sock)
         .await
         .expect("connect WorkerSupervisor");
-    let spawned_s1 = sup_client
-        .spawn_transfer(s1_spec.clone())
-        .await
-        .expect("spawn S1 detached transfer worker");
+    let spawned_s1 = wait_supervisor_transfer_for_command(&mut sup_client, &cmd_s1).await;
     let s1_worker_pid = spawned_s1.pid;
     let s1_sock = spawned_s1.socket_path.clone();
-
-    // Attach Host A to the live worker at epoch_a and wait deterministically until >= 25% received!
     let mut s1_client = connect_transfer_with_retry(&s1_sock).await;
-    let attached_a = s1_client
-        .attach(&host_a_status.instance_id, epoch_a)
-        .await
-        .expect("attach S1 worker to Host A");
-    assert_eq!(attached_a.worker_pid, s1_worker_pid);
 
+    // Wait deterministically until >= 25% received through the live detached worker!
     s1_gate.wait_sent_at_least(quarter_bytes).await;
     let st_at_25 = wait_transfer_bytes(&mut s1_client, quarter_bytes).await;
+    assert_eq!(st_at_25.worker_pid, s1_worker_pid);
     assert_eq!(st_at_25.state, TransferPhase::Running);
     assert!(st_at_25.bytes_received >= quarter_bytes);
 
@@ -313,11 +364,19 @@ pub async fn run() {
     assert_eq!(standby_b["holds_root_lock"], false);
     assert_eq!(standby_b["build_digest"], build_b_digest);
 
-    // Hold Ingress cleanly across the brief handoff-prepare -> promote -> switch window.
-    let mut ingress_ctrl = IngressClient::connect(&ingress_ep.control_socket)
-        .await
-        .expect("connect ingress-control");
-    assert!(ingress_ctrl.hold(5_000).await.expect("ingress hold"));
+    // P1 #15: Exercise real `rollout ingress-hold` & `rollout ingress-release-hold` CLI subcommands!
+    let hold_probe = env
+        .rollout_cli(None, &["ingress-hold", "--max-ms", "5000"], true)
+        .await;
+    assert_eq!(hold_probe["held"], true);
+    let release_probe = env
+        .rollout_cli(None, &["ingress-release-hold"], true)
+        .await;
+    assert_eq!(release_probe["held"], false);
+    let hold_a_to_b = env
+        .rollout_cli(None, &["ingress-hold", "--max-ms", "5000"], true)
+        .await;
+    assert_eq!(hold_a_to_b["held"], true);
 
     let prep_a = env
         .rollout_cli(
@@ -377,11 +436,10 @@ pub async fn run() {
     assert_eq!(s1_post_cutover.state, TransferPhase::Running);
 
     // 7) Concurrent same-account Ordinary incremental (Subscription S2, SAME Account X) on Host B
-    //    WHILE surviving S1 (History, Account X) continues streaming!
+    //    WHILE surviving S1 (same Account X) continues streaming!
     let s2_entry = ensure_sub(&mgmt, &node_id, &account_x, S2_SUB_TARGET, "S2 Ordinary", true).await;
     let s2_sub_item_id = s2_entry.key.item_id.clone();
     let s2_revision = s2_entry.revision;
-    assert_ne!(s1_sub_item_id, s2_sub_item_id);
 
     let s2_manual_cmd = uuid();
     let s2_receipt = mgmt
@@ -450,7 +508,7 @@ pub async fn run() {
         .await;
     assert_eq!(host_b_transfers["active_transfers"], 0);
 
-    // Verify PG job `cmd_s1` is durably Completed with attempt == 1!
+    // Verify PG job `cmd_s1` is durably Completed with attempt == 1 AND published_files == 1 (P0 #1)!
     let s1_job_key = JobKey {
         namespace: "trove".into(),
         command_id: cmd_s1.clone(),
@@ -463,11 +521,16 @@ pub async fn run() {
         .expect("full S1 job snapshot");
     assert_eq!(s1_job.state, JobState::Completed);
     assert_eq!(s1_job.attempt, 1);
+    assert_eq!(
+        s1_job.published_files, 1,
+        "P0 #1: S1 must durably publish its file target in PG: {s1_job:?}"
+    );
+    assert_eq!(s1_job.published_bytes, large_bytes);
 
     // Verify HTTP source server log for S1: EXACTLY 1 TCP connection, 1 HTTP request,
     // contiguous offsets `0..large_bytes`, 0 reconnects, 0 Range retries, 0 re-reads from 0!
     let log_snap = http_source.log_snapshot();
-    let s1_reqs = log_snap.requests_for_path(s1_path);
+    let s1_reqs = log_snap.requests_for_path(&s1_path);
     assert_eq!(
         s1_reqs.len(),
         1,
@@ -544,7 +607,10 @@ pub async fn run() {
     assert_ne!(host_a_rb_pid, host_a_pid);
     assert_ne!(host_a_rb_pid, host_b_pid);
 
-    assert!(ingress_ctrl.hold(5_000).await.expect("hold for rollback"));
+    let hold_rb = env
+        .rollout_cli(None, &["ingress-hold", "--max-ms", "5000"], true)
+        .await;
+    assert_eq!(hold_rb["held"], true);
     let demoted_b = env
         .rollout_cli(
             Some(&env.slot_platform_socket("green")),
@@ -594,43 +660,42 @@ pub async fn run() {
         .expect("Host B confirmed write must survive rollback to Host A");
     assert_eq!(preserved.summary.title, "Confirmed Write On Host B Epoch 2");
 
-    // Re-upgrade: A -> B (`epoch_c -> epoch_d = epoch_c + 1`) with an in-flight transfer `T2`!
-    let cmd_t2 = uuid();
-    seed_running_job_for_transfer(
-        &pg_store,
+    // Re-upgrade: A -> B (`epoch_c -> epoch_d = epoch_c + 1`) with a REAL Management-submitted
+    // subscription transfer `T2` (`run_subscription_now` -> `DetachedTransferExecutor` -> adopted
+    // on Host B -> settled to `subscription_runs.state == "completed"`, `published >= 1`)!
+    let t2_entry = ensure_sub(
+        &mgmt,
         &node_id,
-        &host_a_rb_instance,
-        epoch_c as i64,
-        &cmd_t2,
-        "creator/t2",
-        T2_REUPGRADE_BYTES,
+        &account_x,
+        T2_SUB_TARGET,
+        "T2 Re-Upgrade Subscription",
+        true,
     )
     .await;
-    let transfer_t2_id = format!("xfer-t2-{}", &uuid()[..8]);
-    let t2_spec = build_read_transfer_spec(
-        &transfer_t2_id,
-        &cmd_t2,
-        &env.data_root,
-        &cas_root,
-        &provider_wrapper,
-        &http_source.base_url(),
-        t2_path,
-        "t2-reupgrade",
-        T2_REUPGRADE_BYTES,
-        epoch_c,
-        None,
-        None,
-        "file",
+    let t2_sub_item_id = t2_entry.key.item_id.clone();
+    let t2_receipt = mgmt
+        .run_subscription_now(api::RunSubscriptionNowRequest {
+            command_id: uuid(),
+            key: Some(api::SubscriptionKey {
+                workspace_id: WORKSPACE_ID.into(),
+                item_id: t2_sub_item_id.clone(),
+                ..Default::default()
+            })
+            .into(),
+            expected_revision: t2_entry.revision,
+            ..Default::default()
+        })
+        .await
+        .expect("trigger T2 subscription via Management on Host A")
+        .into_owned();
+    assert!(
+        matches!(t2_receipt.status.as_str(), "accepted" | "running" | "queued")
+            || (t2_receipt.status == "deferred"
+                && matches!(t2_receipt.reason.as_str(), "active_run" | "already_running")),
+        "expected T2 subscription admitted on Host A, got {t2_receipt:?}"
     );
-    let spawned_t2 = sup_client
-        .spawn_transfer(t2_spec)
-        .await
-        .expect("spawn T2 transfer for re-upgrade");
+    let spawned_t2 = wait_supervisor_any_active_transfer(&mut sup_client).await;
     let mut t2_client = connect_transfer_with_retry(&spawned_t2.socket_path).await;
-    t2_client
-        .attach(&host_a_rb_instance, epoch_c)
-        .await
-        .expect("attach T2 to Host A");
     t2_gate.wait_sent_at_least(T2_REUPGRADE_BYTES / 4).await;
     let _ = wait_transfer_bytes(&mut t2_client, T2_REUPGRADE_BYTES / 4).await;
 
@@ -640,7 +705,10 @@ pub async fn run() {
         .await;
     let host_b_re_pid = host_b_re.pid();
 
-    assert!(ingress_ctrl.hold(5_000).await.expect("hold for re-upgrade"));
+    let hold_re = env
+        .rollout_cli(None, &["ingress-hold", "--max-ms", "5000"], true)
+        .await;
+    assert_eq!(hold_re["held"], true);
     let _ = env
         .rollout_cli(
             Some(&env.slot_platform_socket("blue")),
@@ -678,17 +746,20 @@ pub async fn run() {
     t2_gate.wait_completed().await;
     drop(t2_client);
     wait_supervisor_idle(&mut sup_client).await;
+    wait_subscription_run_completed(&mgmt, &t2_sub_item_id).await;
     let t2_job = JobStore::new(&pg_store)
         .query(&JobKey {
             namespace: "trove".into(),
-            command_id: cmd_t2,
+            command_id: spawned_t2.command_id,
         })
         .await
-        .expect("query T2 job");
-    assert_eq!(t2_job.state(), JobState::Completed);
+        .expect("query T2 job")
+        .into_full()
+        .expect("full T2 job snapshot");
+    assert_eq!(t2_job.state, JobState::Completed);
+    assert_eq!(t2_job.published_files, 1);
 
     // 9) Ingress Hot Self-Replacement (`SCM_RIGHTS`) while continuous external TLS probes run!
-    drop(ingress_ctrl);
     drop(mgmt);
     ingress_platform_client.close().await;
     probes.set_pause_uds(true);
@@ -854,7 +925,7 @@ pub async fn seed_running_job_for_transfer(
     command_id: &str,
     source: &str,
     max_file_bytes: u64,
-) {
+) -> (String, String) {
     pg_store.set_writer_fence(WriterFence::Active {
         epoch: writer_epoch,
         holder_id: worker_id.to_owned(),
@@ -876,7 +947,7 @@ pub async fn seed_running_job_for_transfer(
         source: source.to_owned(),
         incremental: None,
         expected_root: None,
-        name: entry_name.clone(),
+        name: entry_name,
         max_file_bytes: max_file_bytes.max(1024),
     })
     .await
@@ -885,34 +956,17 @@ pub async fn seed_running_job_for_transfer(
         .claim(&key, node_id, worker_id, 60_000)
         .await
         .expect("claim transfer PG job");
-    let root = SourceTarget {
-        id: format!("root-{command_id}"),
-        name: entry_name,
-        directory: true,
-        size: None,
-        version: String::new(),
-        public_metadata: Vec::new(),
-    };
-    let target = jobs.record_root(&claim, root).await.expect("record root");
-    jobs.pin_publication(&claim, &target.key)
-        .await
-        .expect("pin root");
-    jobs.prepare(&claim, &target.key, None)
-        .await
-        .expect("prepare root");
-    weft_ingest::jobs::publish_job_target(pg_store, &claim, &target.key)
-        .await
-        .expect("publish root");
-    jobs.record_page(&claim, &target.key, &[], DiscoveryPage::default())
-        .await
-        .expect("record empty root page");
+    let claim_token = claim.lease_proof().token;
     pg_store.set_writer_fence(WriterFence::ReadOnly);
+    (worker_id.to_owned(), claim_token)
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn build_read_transfer_spec(
     transfer_id: &str,
     command_id: &str,
+    claim_worker_id: &str,
+    claim_token: Option<String>,
     data_root: &Path,
     cas_root: &Path,
     provider_wrapper: &Path,
@@ -939,8 +993,11 @@ pub fn build_read_transfer_spec(
 
     TransferSpec {
         transfer_id: transfer_id.to_owned(),
+        namespace: "trove".into(),
         command_id: command_id.to_owned(),
         attempt: 1,
+        claim_worker_id: claim_worker_id.to_owned(),
+        claim_token,
         plugin_id: PROVIDER_ID.into(),
         artifact: PROVIDER_ARTIFACT_V1.into(),
         executor: "builtin".into(),
@@ -975,6 +1032,39 @@ pub fn build_read_transfer_spec(
         shutdown_timeout_ms: 5_000,
         detach_session: true,
     }
+}
+
+async fn wait_supervisor_transfer_for_command(
+    client: &mut WorkerSupervisorClient,
+    command_id: &str,
+) -> trove_host::rolling::TransferSummary {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let st = client.status().await.expect("supervisor status");
+            if let Some(found) = st.transfers.into_iter().find(|t| t.command_id == command_id) {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("timed out waiting for detached transfer for command {command_id}"))
+}
+
+async fn wait_supervisor_any_active_transfer(
+    client: &mut WorkerSupervisorClient,
+) -> trove_host::rolling::TransferSummary {
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let st = client.status().await.expect("supervisor status");
+            if let Some(found) = st.transfers.into_iter().next() {
+                return found;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for active detached transfer in WorkerSupervisor")
 }
 
 pub async fn connect_transfer_with_retry(socket_path: &Path) -> TransferClient {

@@ -6,7 +6,10 @@
 //! new spawns while letting in-flight workers finish to `active_transfers == 0`.
 
 use super::{
-    common::{ensure_private_dir, read_frame, verify_pinned_executable, write_frame},
+    common::{
+        ensure_private_dir, read_frame, record_detached_worker_pidfile, verify_pinned_executable,
+        write_frame,
+    },
     transfer::{TransferPhase, TransferSpec, TransferState},
 };
 use serde::{Deserialize, Serialize};
@@ -406,6 +409,9 @@ fn spawn_worker(
             message: "spawned transfer worker exited immediately without PID".into(),
         };
     };
+    if spec.detach_session {
+        record_detached_worker_pidfile(pid, pid);
+    }
 
     let transfer_id = spec.transfer_id.clone();
     let socket_path = spec.socket_path();
@@ -537,8 +543,11 @@ mod tests {
     ) -> TransferSpec {
         TransferSpec {
             transfer_id: id.into(),
+            namespace: "trove".into(),
             command_id: format!("cmd-{id}"),
             attempt: 1,
+            claim_worker_id: "supervisor-test".into(),
+            claim_token: None,
             plugin_id: "fixture.worker".into(),
             artifact: "v1".into(),
             executor: "builtin".into(),

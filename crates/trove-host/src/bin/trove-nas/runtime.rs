@@ -315,6 +315,9 @@ impl Services {
         stop: CancellationToken,
     ) -> Result<()> {
         let auto_promote = !options.standby;
+        let slot_name = options.slot.clone();
+        let slots_dir = options.slots_dir.clone();
+        let data_root = config.data_root.clone();
         let opened =
             rolling_host::RollingController::open(config, options, tools, video_tools, stop)
                 .await?;
@@ -339,7 +342,28 @@ impl Services {
         self.rolling = Some(opened.controller);
         self.promoted_rx = Some(opened.promoted_rx);
         if auto_promote {
-            controller.promote_internal(None).await.map_err(Error::from)?;
+            controller
+                .promote_internal(None, None)
+                .await
+                .map_err(Error::from)?;
+        } else if rolling_host::should_self_promote_from_committed_slot(
+            &slots_dir,
+            &slot_name,
+            &data_root,
+        )
+        .await?
+        {
+            // Crash/reboot recovery (P1 #7): this standby-flagged slot IS the committed active
+            // owner and no peer holds `host.lock`. Read the authoritative PG `(epoch, holder)`
+            // and promote atomically to `epoch + 1`.
+            let (pg_epoch, pg_holder) = controller
+                .authoritative_pg_epoch()
+                .await
+                .map_err(Error::from)?;
+            controller
+                .promote_internal(Some(pg_epoch), Some(pg_holder))
+                .await
+                .map_err(Error::from)?;
         }
         Ok(())
     }
@@ -684,11 +708,12 @@ impl Services {
                         workspace_id: config.workspace_id.clone(),
                         health_listen: config.health_listen,
                         volume: config.volume.clone(),
-                        config: lan.config.with_workspace_files(
+                        config: lan.config.with_workspace_files_signing_key(
                             file_store,
                             owner.clone(),
                             "trove",
                             config.workspace_id.clone(),
+                            lan.file_http_signing_key,
                         ),
                         account_pull_issuer: lan.account_pull_issuer,
                         management_authorizer: lan.management_authorizer,

@@ -360,6 +360,23 @@ async fn connect_tls_h2(
     Ok(sender)
 }
 
+pub async fn tls_get_status(addr: SocketAddr, tls_cert_pem: &[u8], path: &str) -> StatusCode {
+    let connector = build_tls_connector(tls_cert_pem);
+    let mut sender = connect_tls_h2(addr, &connector)
+        .await
+        .expect("connect TLS h2 for probe");
+    let req = Request::builder()
+        .method("GET")
+        .uri(format!("https://localhost{path}"))
+        .body(Full::new(Bytes::new()))
+        .expect("build GET request");
+    let resp = sender
+        .send_request(req)
+        .await
+        .expect("send TLS GET request");
+    resp.status()
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn run_range_probe_loop(
     addr: SocketAddr,

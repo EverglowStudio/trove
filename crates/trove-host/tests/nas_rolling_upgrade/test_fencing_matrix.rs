@@ -53,7 +53,7 @@ use weft_core::{
     items::{ApplyItems, ItemContentKind, ItemMutation},
     service::Owner,
 };
-use weft_ingest::jobs::{JobError, JobKey, JobState, JobStore, SubmitJob};
+use weft_ingest::jobs::{HandoffClaimExpectation, JobError, JobKey, JobState, JobStore, SubmitJob};
 use weft_storage::{
     Store, WriterFence,
     sea_orm::{
@@ -72,6 +72,9 @@ pub async fn run() {
         lost_notify_bytes,
         lost_notify_bytes,
     );
+    let unack_path = "/file/unack-preserve";
+    let unack_bytes: u64 = 128 * 1024 + 7;
+    let unack_gate = http_source.add_stream(unack_path, 0xBAD0_C0DE, unack_bytes, unack_bytes);
 
     let plugin_temp = tempfile::tempdir_in("/tmp").expect("plugin staging tempdir");
     let dispatch_log_path = plugin_temp.path().join("paid-dispatch.log");
@@ -492,10 +495,11 @@ pub async fn run() {
     assert_eq!(pre_unc, None);
 
     // =========================================================================
-    // 4) Lost worker completion notification & duplicate settlement idempotency
+    // 4) Lost worker completion notification, P0 #1 failed-publish preservation,
+    //    P1 #10/#11 wrong-holder rejection + PromoteGuard lock release, and idempotency
     // =========================================================================
     let cmd_lost = uuid();
-    seed_running_job_for_transfer(
+    let (lost_worker_id, lost_claim_token) = seed_running_job_for_transfer(
         &store_b,
         &node_id,
         &st_a.instance_id,
@@ -505,10 +509,21 @@ pub async fn run() {
         lost_notify_bytes,
     )
     .await;
+    let cmd_unack = uuid();
+    let (_unack_worker_id, _unack_real_token) = seed_running_job_for_transfer(
+        &store_b,
+        &node_id,
+        &st_a.instance_id,
+        epoch_live_a as i64,
+        &cmd_unack,
+        "creator/unack-preserve",
+        unack_bytes,
+    )
+    .await;
 
     // Demote Host A (`host-demote`) so it immediately fences ReadOnly and releases `host.lock`
     // while the real paid external op remains in-flight in `dispatch_fenced` AND NO active host
-    // is attached when the detached transfer completes!
+    // is attached when the detached transfers complete!
     drop(mgmt_a);
     plat_a.close().await;
     let demoted_a = env
@@ -521,13 +536,17 @@ pub async fn run() {
     assert_eq!(demoted_a["role"], "demoted");
     assert_eq!(demoted_a["holds_root_lock"], false);
 
-    // Spawn detached TransferWorker via WorkerSupervisor and let it run ALL THE WAY to
-    // `ReadyToPublish` while ZERO hosts are running/attached (dropped completion notification)!
+    // Spawn two detached TransferWorkers via WorkerSupervisor and let BOTH run ALL THE WAY to
+    // `ReadyToPublish` while ZERO hosts are running/attached:
+    //  (a) `lost_spec`: valid claim expectation -> Host B MUST durably publish & ack once.
+    //  (b) `unack_spec`: mismatched claim_token -> Host B MUST NOT ack & MUST preserve staged bytes (P0 #1)!
     let mut sup_client = WorkerSupervisorClient::connect(&sup_sock).await.unwrap();
     let lost_transfer_id = format!("xfer-lost-{}", &uuid()[..8]);
     let lost_spec = build_read_transfer_spec(
         &lost_transfer_id,
         &cmd_lost,
+        &lost_worker_id,
+        Some(lost_claim_token.clone()),
         &env.data_root,
         &cas_root,
         &provider_wrapper,
@@ -542,6 +561,27 @@ pub async fn run() {
     );
     let spawned_lost = sup_client.spawn_transfer(lost_spec).await.unwrap();
     lost_gate.wait_completed().await;
+
+    let unack_transfer_id = format!("xfer-unack-{}", &uuid()[..8]);
+    let unack_spec = build_read_transfer_spec(
+        &unack_transfer_id,
+        &cmd_unack,
+        &st_a.instance_id,
+        Some("wrong-claim-token-must-fail-adopt".into()),
+        &env.data_root,
+        &cas_root,
+        &provider_wrapper,
+        &http_source.base_url(),
+        unack_path,
+        "unack-preserve",
+        unack_bytes,
+        epoch_live_a,
+        None,
+        None,
+        "file",
+    );
+    let spawned_unack = sup_client.spawn_transfer(unack_spec).await.unwrap();
+    unack_gate.wait_completed().await;
 
     let mut lost_client = connect_transfer_with_retry(&spawned_lost.socket_path).await;
     let ready_state = tokio::time::timeout(WAIT, async {
@@ -560,10 +600,24 @@ pub async fn run() {
     let lost_blake3 = ready_state.blake3.clone().expect("ready blake3");
     drop(lost_client);
 
-    // Promote fresh Standby Host B (`epoch_live_a + 1`)!
-    // Host B MUST discover the buffered `ReadyToPublish` transfer via `TransferRegistry::scan_live`,
-    // seal it into CAS, complete PG job `cmd_lost` ONCE, ack the worker, AND recover `provider-window`
-    // + transition `dispatch_fenced -> unknown` + preserve `ProviderHold`!
+    let mut unack_client = connect_transfer_with_retry(&spawned_unack.socket_path).await;
+    let unack_ready = tokio::time::timeout(WAIT, async {
+        loop {
+            let st = unack_client.status().await.unwrap();
+            if st.state == TransferPhase::ReadyToPublish {
+                return st;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("unack TransferWorker must buffer ReadyToPublish");
+    assert_eq!(unack_ready.staged_bytes, unack_bytes);
+    let unack_stage_path = unack_ready.stage_path.clone();
+    let unack_sha256 = unack_ready.sha256.clone().expect("unack sha256");
+    drop(unack_client);
+
+    // Boot fresh Standby Host B (`green`)!
     let (host_b, _) = env
         .spawn_test_rolling_host(
             &current_exe,
@@ -573,6 +627,41 @@ pub async fn run() {
             Some(&sup_sock),
         )
         .await;
+
+    // P1 #10 & P1 #11: Calling host-promote with WRONG previous_holder_id MUST be atomically
+    // rejected in PG, leave PG epoch unchanged, AND PromoteGuard MUST release host.lock so the
+    // valid host-promote immediately after succeeds!
+    let wrong_holder_err = match env
+        .host_rpc(
+            "green",
+            RolloutCmd::HostPromote {
+                expected_prev_epoch: epoch_live_a,
+                previous_holder_id: "wrong-predecessor-holder-id".into(),
+            },
+        )
+        .await
+    {
+        Err(err) => err,
+        Ok(_) => panic!("promote MUST reject mismatched previous_holder_id in PG"),
+    };
+    assert_eq!(
+        wrong_holder_err.code,
+        weft_core::ErrorCode::FailedPrecondition,
+        "wrong previous_holder_id must fail with FailedPrecondition: {wrong_holder_err}"
+    );
+    assert_eq!(store_b.writer_epoch().await.unwrap().0 as u64, epoch_live_a);
+    let st_b_after_wrong = env.host_status("green").await;
+    assert_eq!(st_b_after_wrong.role, "standby");
+    assert!(
+        !st_b_after_wrong.holds_root_lock,
+        "PromoteGuard must release host.lock on failed promote"
+    );
+
+    // Now perform the valid promote (`epoch_live_a + 1`)!
+    // Host B MUST discover BOTH buffered `ReadyToPublish` transfers:
+    //  - seal, durably publish (`published_files == 1`), complete & ack `lost_notify` ONCE;
+    //  - refuse to ack `unack_preserve` (wrong claim_token) and leave its staged bytes intact;
+    //  - recover `provider-window`, transition `dispatch_fenced -> unknown`, preserve `ProviderHold`!
     let epoch_live_a_str = epoch_live_a.to_string();
     let promoted_b = env
         .rollout_cli(
@@ -591,11 +680,55 @@ pub async fn run() {
     assert_eq!(promoted_b["role"], "active");
     assert_eq!(promoted_b["writer_epoch"], epoch_live_b);
     assert!(
-        promoted_b["adopted_transfers"].as_u64().unwrap_or(0) >= 1,
-        "Host B must adopt the buffered ReadyToPublish transfer: {promoted_b}"
+        promoted_b["adopted_transfers"].as_u64().unwrap_or(0) >= 2,
+        "Host B must adopt both buffered ReadyToPublish transfers: {promoted_b}"
     );
 
-    // Wait for Host B to seal, complete, and acknowledge the worker (`active_transfers == 0`).
+    // Wait for Host B to seal, durably publish, complete, and acknowledge `lost_notify`!
+    tokio::time::timeout(WAIT, async {
+        while spawned_lost.socket_path.exists() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Host B must settle and acknowledge valid lost-notify worker");
+
+    // P0 #1 verification: after giving settlement retry loops time to run, `unack_preserve`
+    // MUST STILL be alive in ReadyToPublish with its staged file & bytes 100% intact on disk,
+    // and its PG job MUST NOT be Completed!
+    tokio::time::sleep(Duration::from_millis(1_200)).await;
+    let mut unack_check = connect_transfer_with_retry(&spawned_unack.socket_path).await;
+    let unack_after = unack_check.status().await.expect("unack worker still alive");
+    assert_eq!(
+        unack_after.state,
+        TransferPhase::ReadyToPublish,
+        "P0 #1: failed-settlement worker MUST NOT be acknowledged or cancelled"
+    );
+    assert!(
+        unack_stage_path.is_file(),
+        "P0 #1: failed-settlement staged file MUST be preserved on disk"
+    );
+    let (preserved_len, preserved_sha, _) = stream_file_hashes(&unack_stage_path);
+    assert_eq!(preserved_len, unack_bytes);
+    assert_eq!(preserved_sha, unack_sha256);
+    let unack_job = JobStore::new(&store_b)
+        .query(&JobKey {
+            namespace: "trove".into(),
+            command_id: cmd_unack,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        unack_job.state(),
+        JobState::Running,
+        "P0 #1: failed-settlement job must remain Running"
+    );
+    // Cleanly cancel the negative-test worker so supervisor returns to idle.
+    unack_check
+        .cancel(epoch_live_b)
+        .await
+        .expect("cancel negative-test unack worker");
+    drop(unack_check);
     wait_supervisor_idle(&mut sup_client).await;
 
     let lost_cas_path = cas_root
@@ -620,6 +753,10 @@ pub async fn run() {
         .into_full()
         .unwrap();
     assert_eq!(lost_job_after.state, JobState::Completed);
+    assert_eq!(
+        lost_job_after.published_files, 1,
+        "P0 #1: adopted lost-notify job must durably publish its target in PG"
+    );
     let rev_after_first = lost_job_after.revision;
 
     // Duplicate settlement idempotency: worker socket is gone & re-attempting adopt_lease_for_handoff
@@ -631,7 +768,16 @@ pub async fn run() {
     });
     assert!(
         JobStore::new(&store_b)
-            .adopt_lease_for_handoff(&lost_job_key, "duplicate-settle", 30_000)
+            .adopt_lease_for_handoff(
+                &lost_job_key,
+                &HandoffClaimExpectation {
+                    attempt: 1,
+                    worker_id: lost_worker_id,
+                    claim_token: Some(lost_claim_token),
+                },
+                "duplicate-settle",
+                30_000,
+            )
             .await
             .is_err()
     );
@@ -730,9 +876,52 @@ pub async fn run() {
     );
 
     ext_dispatch_task.abort();
-    host_a.stop_graceful(WAIT).await;
+    // Host A was intentionally force-demoted with a hung `dispatch_fenced` paid external op;
+    // Management::close_external() intentionally retains that unconfirmed cancellation fault.
+    host_a.stop_graceful_allow_fault(WAIT).await;
     drop(mgmt_b);
     host_b.stop_graceful(WAIT).await;
+
+    // =========================================================================
+    // 6) P1 #7 Crash/reboot self-promotion via committed-slot.json + P1 #15 drain CLI
+    // =========================================================================
+    fs::write(
+        env.slots_dir.join("committed-slot.json"),
+        serde_json::to_vec_pretty(&json!({
+            "active_slot": "green",
+            "active_ingress": "blue"
+        }))
+        .unwrap(),
+    )
+    .expect("write committed-slot.json for reboot recovery");
+    // Boot green with `standby = true` (`--standby`) while host.lock is free:
+    // because committed-slot.json names `green`, it MUST auto-promote to Active at epoch_live_b + 1!
+    let (host_b_reboot, _) = env
+        .spawn_test_rolling_host(
+            &current_exe,
+            "green",
+            true,
+            "sha256:matrix-build-b-reboot",
+            Some(&sup_sock),
+        )
+        .await;
+    let st_b_reboot = env.host_status("green").await;
+    assert_eq!(
+        st_b_reboot.role, "active",
+        "P1 #7: standby host matching committed-slot.json with free host.lock must auto-promote"
+    );
+    assert!(st_b_reboot.holds_root_lock);
+    assert_eq!(st_b_reboot.writer_epoch, epoch_live_b + 1);
+    assert_eq!(st_b_reboot.db_writer_epoch, epoch_live_b + 1);
+    host_b_reboot.stop_graceful(WAIT).await;
+
+    // P1 #15: Verify `rollout worker-supervisor-drain` CLI subcommand contract.
+    let drain_out = env
+        .rollout_cli(None, &["worker-supervisor-drain"], true)
+        .await;
+    assert_eq!(drain_out["draining"], true);
+    assert_eq!(drain_out["active_transfers"], 0);
+
     supervisor.stop_graceful(WAIT).await;
     store_b.close_pools().await.unwrap();
     http_source.stop().await;

@@ -230,6 +230,71 @@ impl Manifest {
             .await?;
         Ok(())
     }
+
+    /// Return transfer-worker endpoints for all plugins declared in this manifest.
+    #[cfg(feature = "nas")]
+    pub fn transfer_endpoints(
+        &self,
+    ) -> Vec<(String, String, crate::rolling::TransferPluginEndpoint)> {
+        self.0
+            .iter()
+            .filter_map(|prepared| {
+                let endpoint = registration_to_transfer_endpoint(&prepared.registration)?;
+                Some((
+                    prepared.registration.plugin_id.clone(),
+                    prepared.registration.artifact.clone(),
+                    endpoint,
+                ))
+            })
+            .collect()
+    }
+}
+
+#[cfg(feature = "nas")]
+fn registration_to_transfer_endpoint(
+    registration: &Registration,
+) -> Option<crate::rolling::TransferPluginEndpoint> {
+    match &registration.endpoint {
+        Endpoint::Executable(exec) => {
+            if exec.inherited_fd.is_some() {
+                return None;
+            }
+            let args = exec
+                .args
+                .iter()
+                .map(|a| a.to_str().map(str::to_owned))
+                .collect::<Option<Vec<_>>>()?;
+            let env = exec
+                .env
+                .iter()
+                .map(|(k, v)| Some((k.to_str()?.to_owned(), v.to_str()?.to_owned())))
+                .collect::<Option<BTreeMap<_, _>>>()?;
+            Some(crate::rolling::TransferPluginEndpoint::Executable {
+                path: exec.path.clone(),
+                args,
+                env,
+                cwd: exec.cwd.clone(),
+            })
+        }
+        Endpoint::DevelopmentSocket(socket_path) => {
+            Some(crate::rolling::TransferPluginEndpoint::DevelopmentSocket {
+                socket_path: socket_path.clone(),
+            })
+        }
+    }
+}
+
+/// Load and verify a sealed NAS plugin release endpoint by release name.
+#[cfg(feature = "nas")]
+pub fn load_nas_release_transfer_endpoint(
+    plugins_file: &Path,
+    release_name: &str,
+) -> trove_management::Result<(String, String, crate::rolling::TransferPluginEndpoint)> {
+    let (registration, _) = release::load(plugins_file, release_name)?;
+    let endpoint = registration_to_transfer_endpoint(&registration).ok_or(
+        trove_management::Error::Invalid("plugin release endpoint is not transferable"),
+    )?;
+    Ok((registration.plugin_id, registration.artifact, endpoint))
 }
 
 fn regular_file(path: &Path) -> Result<()> {

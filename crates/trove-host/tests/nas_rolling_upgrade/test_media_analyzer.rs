@@ -88,6 +88,66 @@ pub async fn run() {
     assert_eq!(st_b.role, "standby");
     assert!(st_b.standby_ready);
 
+    // 0) Verify strict least-privilege socket & router isolation (Trove P0 #2 & P1 #14):
+    //    (a) `<analyzer_sockets_dir>` contains ONLY `platform.sock` (ZERO `management.sock`),
+    //        and `<client_sockets_dir>` contains ONLY `management.sock`.
+    //    (b) Calling `trove.nas.v1.Rollout/Host` or `AccountPrivateService` through
+    //        `<analyzer_sockets_dir>/platform.sock` MUST be rejected (`Unimplemented`).
+    let analyzer_entries: Vec<String> = std::fs::read_dir(&env.analyzer_sockets_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        analyzer_entries,
+        vec!["platform.sock"],
+        "analyzer socket directory must expose ONLY platform.sock"
+    );
+    let client_entries: Vec<String> = std::fs::read_dir(&env.client_sockets_dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(
+        client_entries,
+        vec!["management.sock"],
+        "client socket directory must expose ONLY management.sock"
+    );
+    assert_eq!(
+        ingress_ep.platform_socket,
+        env.analyzer_sockets_dir.join("platform.sock")
+    );
+    let rollout_err = match trove_host::nas_rollout::Command::HostStatus
+        .execute(ingress_ep.platform_socket.clone())
+        .await
+    {
+        Err(err) => err,
+        Ok(_) => panic!("Rollout/Host MUST NOT be reachable on analyzer platform.sock"),
+    };
+    assert_eq!(
+        rollout_err.code,
+        connectrpc::ErrorCode::Unimplemented,
+        "Rollout/Host on analyzer socket must fail with Unimplemented: {rollout_err}"
+    );
+    let analyzer_probe_client = Client::unix(ingress_ep.platform_socket.to_str().unwrap())
+        .expect("connect analyzer socket for negative AccountPrivateService probe");
+    let (private_transport, private_cfg) = analyzer_probe_client
+        .connection()
+        .expect("analyzer socket connection");
+    let private_client =
+        weft_account_private::proto::weft::account_private::v1::AccountPrivateServiceClient::new(
+            private_transport,
+            private_cfg,
+        );
+    let private_err = private_client
+        .private_page(Default::default())
+        .await
+        .expect_err("AccountPrivateService MUST NOT be reachable on analyzer platform.sock");
+    assert_eq!(
+        private_err.code,
+        connectrpc::ErrorCode::Unimplemented,
+        "AccountPrivateService on analyzer socket must fail with Unimplemented: {private_err}"
+    );
+    analyzer_probe_client.close().await;
+
     // 1) Initialize Catalog + similarity schema and publish Part A's 16 media items via Ingress!
     let observer_client =
         Client::unix(ingress_ep.platform_socket.to_str().unwrap()).expect("observer UDS client");

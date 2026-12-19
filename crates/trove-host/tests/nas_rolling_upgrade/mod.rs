@@ -152,27 +152,47 @@ impl ManagedChild {
         status
     }
 
-    /// Send SIGTERM and await clean exit, falling back to SIGKILL if needed.
-    pub async fn stop_graceful(mut self, timeout: Duration) {
+    /// Send SIGTERM and await clean exit (status 0), falling back to SIGKILL if needed.
+    pub async fn stop_graceful(self, timeout: Duration) {
+        self.stop_graceful_inner(timeout, true).await;
+    }
+
+    /// Send SIGTERM and reap cleanly, allowing a non-zero exit when a test intentionally
+    /// force-demoted the host with an unconfirmed hung paid external dispatch.
+    pub async fn stop_graceful_allow_fault(self, timeout: Duration) {
+        self.stop_graceful_inner(timeout, false).await;
+    }
+
+    async fn stop_graceful_inner(mut self, timeout: Duration, require_zero_exit: bool) {
         let Some(mut child) = self.child.take() else {
             return;
         };
         if let Ok(raw) = i32::try_from(self.pid) {
             let _ = kill(Pid::from_raw(raw), Signal::SIGTERM);
         }
-        match tokio::time::timeout(timeout, child.wait()).await {
-            Ok(Ok(_)) => {}
+        let status = match tokio::time::timeout(timeout, child.wait()).await {
+            Ok(Ok(status)) => Some(status),
             _ => {
                 let _ = child.kill().await;
                 let _ = child.wait().await;
+                None
             }
-        }
+        };
         assert!(
             !is_pid_alive(self.pid),
             "{} pid {} still alive after stop_graceful",
             self.label,
             self.pid
         );
+        if require_zero_exit {
+            assert!(
+                status.is_some_and(|s| s.success()),
+                "{} pid {} did not exit cleanly on stop_graceful: {:?}",
+                self.label,
+                self.pid,
+                status
+            );
+        }
     }
 
     /// Immediately terminate with SIGKILL and reap via `wait()` (simulating crash).
@@ -247,6 +267,7 @@ pub struct IsolatedEnv {
     pub root: PathBuf,
     pub data_root: PathBuf,
     pub slots_dir: PathBuf,
+    pub analyzer_sockets_dir: PathBuf,
     pub client_sockets_dir: PathBuf,
     pub config_path: PathBuf,
     pub database_url: String,
@@ -260,10 +281,13 @@ impl IsolatedEnv {
         let root = temp.path().to_path_buf();
         let data_root = root.join("nas");
         let slots_dir = root.join("slots");
+        let analyzer_sockets_dir = root.join("analyzer-sockets");
         let client_sockets_dir = root.join("client-sockets");
         fs::create_dir_all(&slots_dir).expect("create slots_dir");
+        fs::create_dir_all(&analyzer_sockets_dir).expect("create analyzer_sockets_dir");
         fs::create_dir_all(&client_sockets_dir).expect("create client_sockets_dir");
         fs::set_permissions(&slots_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&analyzer_sockets_dir, fs::Permissions::from_mode(0o700)).unwrap();
         fs::set_permissions(&client_sockets_dir, fs::Permissions::from_mode(0o700)).unwrap();
 
         let database_url_file = PathBuf::from(
@@ -340,6 +364,7 @@ impl IsolatedEnv {
             root,
             data_root,
             slots_dir,
+            analyzer_sockets_dir,
             client_sockets_dir,
             config_path,
             database_url,
@@ -378,6 +403,8 @@ impl IsolatedEnv {
             .arg("ingress")
             .arg("--slots-dir")
             .arg(&self.slots_dir)
+            .arg("--analyzer-sockets-dir")
+            .arg(&self.analyzer_sockets_dir)
             .arg("--client-sockets-dir")
             .arg(&self.client_sockets_dir)
             .arg("--initial-slot")
@@ -421,6 +448,8 @@ impl IsolatedEnv {
             .arg("ingress")
             .arg("--slots-dir")
             .arg(&self.slots_dir)
+            .arg("--analyzer-sockets-dir")
+            .arg(&self.analyzer_sockets_dir)
             .arg("--client-sockets-dir")
             .arg(&self.client_sockets_dir)
             .arg("--handoff-receive")
@@ -484,7 +513,8 @@ impl IsolatedEnv {
             .env("ROLLING_HOST_STANDBY", if standby { "1" } else { "0" })
             .env("ROLLING_HOST_SLOTS_DIR", &self.slots_dir)
             .env("ROLLING_HOST_BUILD_DIGEST", build_digest)
-            .env("ROLLING_HOST_DRAIN_GRACE_SECS", "5");
+            .env("ROLLING_HOST_DRAIN_GRACE_SECS", "5")
+            .env("TROVE_NAS_WORKER_BINARY", env!("CARGO_BIN_EXE_trove-nas"));
         if let Some(sup) = supervisor_socket {
             cmd.env("ROLLING_HOST_SUPERVISOR_SOCKET", sup);
         }
@@ -653,9 +683,15 @@ pub async fn run_rolling_host_process() {
         }
         _ = signals.wait() => {}
     }
-    host.close()
-        .await
-        .unwrap_or_else(|err| panic!("rolling host close cleanly: {err:?}"));
+    host.close().await.unwrap_or_else(|err| {
+        let mut chain = vec![err.to_string()];
+        let mut cur: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(&err);
+        while let Some(src) = cur {
+            chain.push(format!("{src} ({src:?})"));
+            cur = src.source();
+        }
+        panic!("rolling host close cleanly: {}", chain.join(" -> "));
+    });
 }
 
 /// Compute streaming SHA-256 and BLAKE3 of a file on disk without buffering the file in RAM.
