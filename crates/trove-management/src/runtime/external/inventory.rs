@@ -177,6 +177,8 @@ impl Management {
             plugins: self.plugins.clone(),
             registry: self.registry.clone(),
             routes: self.routes_runtime().cloned(),
+            projection_locks: self.projection_locks.clone(),
+            shutdown: self.stop.clone(),
             cancel: self.stop.child_token(),
         };
         let session = match worker.inventory_session(uuid).await {

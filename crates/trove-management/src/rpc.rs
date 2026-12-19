@@ -1073,6 +1073,37 @@ impl ManagementService for Rpc {
             .map(Response::new)
             .map_err(|e| e.connect_error())
     }
+    async fn retry_job<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, RetryJobRequest>,
+    ) -> ServiceResult<impl Encodable<Job> + Send + use<'a>> {
+        (self.authorize)(&context)?;
+        let request = request.to_owned_message();
+        let return_on_admission = request.return_on_admission;
+        let (target_command_id, execution) = self
+            .finish("retry_job", self.management.retry_job(request))
+            .await?
+            .body;
+        if return_on_admission {
+            return self
+                .finish("retry_job", self.management.job(&target_command_id))
+                .await;
+        }
+        execution
+            .wait()
+            .await
+            .map(Response::new)
+            .map_err(|e| e.connect_error())
+    }
+    unary!(
+        repair_projections,
+        RepairProjectionsRequest,
+        RepairProjectionsResponse,
+        |m: Arc<Management>, r: RepairProjectionsRequest| async move {
+            m.repair_pending_projections(r.command_id.as_deref()).await
+        }
+    );
     async fn pause_job<'a>(
         &'a self,
         context: RequestContext,

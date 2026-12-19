@@ -17,9 +17,71 @@ pub(super) struct Input {
     capture: Box<Capture>,
     media_id: String,
     selection: RouteSelection,
+    pub(super) replay_retry: bool,
 }
 
 impl Input {
+    pub(super) fn from_replay_spec(
+        spec: &store::CaptureReplaySpec,
+        route_override: Option<&RouteChoice>,
+    ) -> Result<(Self, store::ReplayRouteSelection)> {
+        let route = match route_override {
+            Some(choice) if choice.selection.is_some() => {
+                store::ReplayRouteSelection::from_route_choice(choice)?
+            }
+            _ => spec.route.clone(),
+        };
+        let capture = spec.materialize_capture(now()?)?;
+        Ok((
+            Self {
+                capture: Box::new(capture),
+                media_id: spec.media_id.clone(),
+                selection: route.to_route_selection(),
+                replay_retry: true,
+            },
+            route,
+        ))
+    }
+
+    pub(super) async fn build_replay_spec(
+        &self,
+        store: &ManagementStore,
+        registry: &PluginRegistry,
+        binding: &Binding,
+    ) -> Option<store::CaptureReplaySpec> {
+        if !store::jobs::capture_has_non_allowlisted_headers(&self.capture) {
+            return store::CaptureReplaySpec::from_capture(
+                &self.capture,
+                &self.media_id,
+                &self.selection,
+                false,
+            );
+        }
+        if self.capture.provider == "browser" || self.capture.observed_snapshot.is_some() {
+            return None;
+        }
+        let candidate = store::CaptureReplaySpec::from_capture(
+            &self.capture,
+            &self.media_id,
+            &self.selection,
+            true,
+        )?;
+        let stripped_capture = candidate.materialize_capture(now().ok()?).ok()?;
+        let (_, account_policy) = registry
+            .resolve(&binding.request.plugin_id, Some(&binding.request.artifact))
+            .await
+            .ok()?;
+        let fallback = resolve_fallback_node_account(
+            store,
+            &binding.request.plugin_id,
+            &stripped_capture,
+            account_policy.as_deref(),
+        )
+        .await
+        .ok()?;
+        fallback.is_some().then_some(candidate)
+    }
+
     pub(super) fn take(request: &mut Start) -> Result<Option<Self>> {
         let Some(input) = std::mem::take(&mut request.captured_file).into_option() else {
             return Ok(None);
@@ -63,6 +125,7 @@ impl Input {
             capture: Box::new(capture),
             media_id: input.media_id,
             selection,
+            replay_retry: false,
         }))
     }
 
@@ -183,11 +246,14 @@ impl Preparation {
             .bind_account_ref(fallback.as_ref().map(|account| account.account_id.as_str()))
             .map_err(|e| Error::Ingest(weft_ingest::Error::Provider(e)))?;
         let invocation = attempt.invocation();
-        // This feature accepts a new single-file attempt, never a replay of an
-        // unknown or failed Capture command with replacement short-lived input.
-        if invocation.attempt != 1
-            || invocation.request_id != self.binding.request.key.request_id()?
-        {
+        // External capture starts accept only attempt 1; internal replay retries
+        // constructed from a secret-free durable CaptureReplaySpec advance attempt.
+        let valid_attempt = if self.input.replay_retry {
+            invocation.attempt >= 1
+        } else {
+            invocation.attempt == 1
+        };
+        if !valid_attempt || invocation.request_id != self.binding.request.key.request_id()? {
             return Err(Error::Conflict);
         }
         let permit = self
@@ -243,10 +309,12 @@ impl Preparation {
             now()?,
             fallback.as_ref().map(|account| &account.context),
         )?;
-        // Enroll the validated first attempt before the provider receives any input.
+        // Enroll the validated attempt before the provider receives any input.
         // A process exit immediately after publication is recoverable from the Job target.
         if self.writeback() {
-            self.store.enroll_capture_writeback(&self.binding).await?;
+            self.store
+                .enroll_capture_writeback(&self.binding, self.input.replay_retry)
+                .await?;
         }
         current(attempt, stopped)?;
         Ok(bytes)

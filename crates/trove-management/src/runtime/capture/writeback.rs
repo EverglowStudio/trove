@@ -16,12 +16,23 @@ pub struct CaptureWritebackPage {
 }
 
 impl ManagementStore {
-    pub(super) async fn enroll_capture_writeback(&self, original: &Binding) -> Result<()> {
+    pub(super) async fn enroll_capture_writeback(
+        &self,
+        original: &Binding,
+        replay_retry: bool,
+    ) -> Result<()> {
         let tx = self.begin().await?;
         let result = async {
             let (row, mut value) = locked_binding(&tx, &original.request.key.command_id).await?;
-            if value.request != original.request || value.capture_writeback.is_some() {
+            if value.request != original.request {
                 return Err(Error::Conflict);
+            }
+            match value.capture_writeback {
+                None => {}
+                Some(CaptureWriteback::NoPublication) if replay_retry => {}
+                Some(CaptureWriteback::AwaitingPublication) if replay_retry => return Ok(()),
+                Some(CaptureWriteback::Published { .. }) if replay_retry => return Ok(()),
+                _ => return Err(Error::Conflict),
             }
             JobStore::retain_details_in_transaction(&tx, &value.request.key).await?;
             value.capture_writeback = Some(CaptureWriteback::AwaitingPublication);
@@ -53,7 +64,7 @@ impl ManagementStore {
                     return Err(Error::Conflict);
                 }
                 JobRecord::Full(job) if job.published_files > 0 => {
-                    match publication(&tx, &job).await? {
+                    match publication(&tx, &job, value.capture_replay.is_some()).await? {
                         PublicationFreeze::StillRunning => return Ok(None),
                         PublicationFreeze::DirectorySettled => None,
                         PublicationFreeze::SingleFile(receipt) => Some(receipt),
@@ -222,9 +233,10 @@ enum PublicationFreeze {
 async fn publication(
     db: &impl ConnectionTrait,
     job: &weft_ingest::JobSnapshot,
+    allow_replay: bool,
 ) -> Result<PublicationFreeze> {
     let key = &job.request.key;
-    if job.attempt != 1 {
+    if job.attempt == 0 || (!allow_replay && job.attempt != 1) {
         return Err(Error::Conflict);
     }
     let root = job.root_target.as_deref().ok_or(Error::Schema)?;

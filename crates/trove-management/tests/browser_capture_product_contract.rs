@@ -2069,3 +2069,569 @@ async fn capture_fallback_node_account_rechecks_eligibility_after_route_acquisit
         assert_eq!(h.finish().await, Some(error.id));
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn retry_job_resumes_same_artifact_and_upgrades_to_new_command_on_new_artifact() {
+    use sea_orm::{
+        ConnectionTrait,
+        sea_query::{Alias, Expr, ExprTrait, Query},
+    };
+    use std::{
+        sync::{
+            Arc,
+            atomic::{AtomicBool, AtomicUsize, Ordering},
+        },
+        time::Duration,
+    };
+    use tokio::net::UnixListener;
+    use trove_browser_contract::{Capture, CapturedHeader, CapturedMedia, CapturedPage, unix_ms};
+    use weft_plugin_host::{Endpoint, Registration};
+    use weft_plugin_sdk::{
+        Call, ConnectError, DiscoverRequest, DiscoveryFrame, DiscoveryStream, Manifest,
+        PROTOCOL_VERSION, Plugin, PluginStream, ReadFrame, ReadRequest, Target,
+    };
+
+    const BODY: &[u8] = b"hello-retry";
+
+    struct ToggleCapturePlugin {
+        id: String,
+        artifact: String,
+        fail_reads: Arc<AtomicBool>,
+        read_attempts: Arc<AtomicUsize>,
+    }
+
+    impl Plugin for ToggleCapturePlugin {
+        fn manifest(&self) -> Manifest {
+            Manifest {
+                plugin_id: self.id.clone(),
+                artifact: self.artifact.clone(),
+                protocol_version: PROTOCOL_VERSION,
+                capabilities: vec!["discover".into(), "read".into()],
+                ..Default::default()
+            }
+        }
+
+        async fn discover_stream(
+            &self,
+            call: Call,
+            request: DiscoverRequest,
+        ) -> Result<DiscoveryStream, ConnectError> {
+            Ok(Box::pin(futures::stream::iter([Ok(DiscoveryFrame {
+                invocation: Some(call.invocation).into(),
+                sequence: 1,
+                r#final: true,
+                entry: Some(Target {
+                    id: request.target,
+                    display_name: "sample.bin".into(),
+                    version: "v1".into(),
+                    directory: false,
+                    size: Some(BODY.len() as u64),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })])))
+        }
+
+        async fn read(
+            &self,
+            call: Call,
+            _request: ReadRequest,
+        ) -> Result<PluginStream, ConnectError> {
+            self.read_attempts.fetch_add(1, Ordering::SeqCst);
+            if self.fail_reads.load(Ordering::SeqCst) {
+                return Err(ConnectError::unavailable(
+                    "synthetic transient upstream failure",
+                ));
+            }
+            Ok(Box::pin(async_stream::try_stream! {
+                yield ReadFrame {
+                    invocation: Some(call.invocation.clone()).into(),
+                    sequence: 1,
+                    offset: 0,
+                    data: BODY.to_vec(),
+                    ..Default::default()
+                };
+                yield ReadFrame {
+                    invocation: Some(call.invocation).into(),
+                    sequence: 2,
+                    offset: BODY.len() as u64,
+                    complete: true,
+                    ..Default::default()
+                };
+            }))
+        }
+    }
+
+    let h = Harness::open().await;
+    let provider = "trove.browser";
+    let fail_v1 = Arc::new(AtomicBool::new(true));
+    let attempts_v1 = Arc::new(AtomicUsize::new(0));
+    let sock_v1 = h.root.path().join(format!("{}.sock", id()));
+    let listener_v1 = UnixListener::bind(&sock_v1).unwrap();
+    let stop_v1 = CancellationToken::new();
+    let join_v1 = tokio::spawn(
+        Server::new(ToggleCapturePlugin {
+            id: provider.into(),
+            artifact: "v1".into(),
+            fail_reads: fail_v1.clone(),
+            read_attempts: attempts_v1.clone(),
+        })
+        .unwrap()
+        .serve(listener_v1, stop_v1.clone()),
+    );
+    h.management
+        .register(
+            Registration {
+                plugin_id: provider.into(),
+                artifact: "v1".into(),
+                endpoint: Endpoint::DevelopmentSocket(sock_v1.clone()),
+                startup_timeout: Duration::from_secs(5),
+                shutdown_timeout: Duration::from_secs(2),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 1. Cookie-free capture fails on v1 -> can_retry == true.
+    let now = unix_ms().unwrap();
+    let cap = Capture {
+        version: 1,
+        capture_id: id(),
+        provider: "browser".into(),
+        captured_at_ms: now,
+        expires_at_ms: now + 300_000,
+        page: CapturedPage {
+            url: "https://origin-a.invalid/video/1".into(),
+            title: "Retry Fixture".into(),
+            source_key: None,
+            headers: Some(ScopedHeaders {
+                origin: "https://origin-a.invalid".into(),
+                values: vec![CapturedHeader {
+                    name: "user-agent".into(),
+                    value: "SyntheticAgent/1.0".into(),
+                }],
+            }),
+        },
+        media: vec![CapturedMedia {
+            url: "https://origin-a.invalid/media/sample.bin".into(),
+            display_name: "sample.bin".into(),
+            source_key: None,
+            headers: ScopedHeaders {
+                origin: "https://origin-a.invalid".into(),
+                values: vec![CapturedHeader {
+                    name: "referer".into(),
+                    value: "https://origin-a.invalid/video/1".into(),
+                }],
+            },
+        }],
+        page_metadata: None,
+        selected_asset_ids: Vec::new(),
+        observed_snapshot: None,
+    };
+    let (src1, cmd_same) = submit(&h, &cap, "v1").await;
+    let first_err = h
+        .management
+        .start(start(&cmd_same, &cap))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap_err();
+    let failed_job = h.management.job(&cmd_same).await.unwrap();
+    assert_eq!(failed_job.state, "failed");
+    assert!(failed_job.can_retry);
+    assert_eq!(failed_job.attempt, Some(1));
+
+    // 2. Same artifact retry resumes SAME command_id on attempt 2 and completes.
+    fail_v1.store(false, Ordering::SeqCst);
+    let (retried_id, exec) = h
+        .management
+        .retry_job(RetryJobRequest {
+            command_id: cmd_same.clone(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert_eq!(retried_id, cmd_same);
+    let completed = exec.wait().await.unwrap();
+    assert_eq!(completed.command_id, cmd_same);
+    assert_eq!(completed.state, "completed");
+    assert_eq!(completed.attempt, Some(2));
+    assert_eq!(completed.published_files, 1);
+    assert!(!completed.can_retry);
+
+    // 3. Submit a second failed capture on v1, then deploy fixed plugin v2.
+    fail_v1.store(true, Ordering::SeqCst);
+    let mut cap2 = cap.clone();
+    cap2.capture_id = id();
+    cap2.media[0].url = "https://origin-a.invalid/media/sample-2.bin".into();
+    let (src2, cmd_old) = submit(&h, &cap2, "v1").await;
+    assert_ne!(src2.id, src1.id);
+    let _ = h
+        .management
+        .start(start(&cmd_old, &cap2))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap_err();
+    assert!(h.management.job(&cmd_old).await.unwrap().can_retry);
+
+    // Register upgraded v2 plugin (always succeeds).
+    let fail_v2 = Arc::new(AtomicBool::new(false));
+    let attempts_v2 = Arc::new(AtomicUsize::new(0));
+    let sock_v2 = h.root.path().join(format!("{}.sock", id()));
+    let listener_v2 = UnixListener::bind(&sock_v2).unwrap();
+    let stop_v2 = CancellationToken::new();
+    let join_v2 = tokio::spawn(
+        Server::new(ToggleCapturePlugin {
+            id: provider.into(),
+            artifact: "v2".into(),
+            fail_reads: fail_v2,
+            read_attempts: attempts_v2.clone(),
+        })
+        .unwrap()
+        .serve(listener_v2, stop_v2.clone()),
+    );
+    h.management.remove_plugin(provider).await.unwrap();
+    h.management
+        .register(
+            Registration {
+                plugin_id: provider.into(),
+                artifact: "v2".into(),
+                endpoint: Endpoint::DevelopmentSocket(sock_v2.clone()),
+                startup_timeout: Duration::from_secs(5),
+                shutdown_timeout: Duration::from_secs(2),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    // 3a. Invalid route (--local) on upgraded capture retry MUST fail BEFORE binding any orphan job (P1 #4).
+    let before_jobs = h
+        .management
+        .jobs(JobPage {
+            limit: 128,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .jobs
+        .len();
+    assert!(matches!(
+        h.management
+            .retry_job(RetryJobRequest {
+                command_id: cmd_old.clone(),
+                route: Some(RouteChoice {
+                    selection: Some(route_choice::Selection::Local(true)),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })
+            .await,
+        Err(Error::Invalid(_))
+    ));
+    let after_invalid_jobs = h
+        .management
+        .jobs(JobPage {
+            limit: 128,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .jobs
+        .len();
+    assert_eq!(
+        before_jobs, after_invalid_jobs,
+        "rejected upgraded retry must never leave an orphaned pending binding"
+    );
+
+    // 3b. Concurrent upgraded retries on the same original command_id enforce exclusivity (P1 #5).
+    let (res_a, res_b) = tokio::join!(
+        h.management.retry_job(RetryJobRequest {
+            command_id: cmd_old.clone(),
+            ..Default::default()
+        }),
+        h.management.retry_job(RetryJobRequest {
+            command_id: cmd_old.clone(),
+            ..Default::default()
+        }),
+    );
+    let ((new_cmd_id, exec_v2), competing_err) = match (res_a, res_b) {
+        (Ok(ok), Err(err)) | (Err(err), Ok(ok)) => (ok, err),
+        other => panic!(
+            "expected exactly one winner and one Conflict for concurrent upgraded retries, got: ({}, {})",
+            other.0.is_ok(),
+            other.1.is_ok()
+        ),
+    };
+    assert!(matches!(competing_err, Error::Conflict));
+    assert_ne!(new_cmd_id, cmd_old);
+    let completed_v2 = exec_v2.wait().await.unwrap();
+    assert_eq!(completed_v2.command_id, new_cmd_id);
+    assert_eq!(completed_v2.source_id, src2.id);
+    assert_eq!(completed_v2.state, "completed");
+    assert_eq!(completed_v2.published_files, 1);
+    assert_eq!(attempts_v2.load(Ordering::SeqCst), 1);
+
+    // 4. Secret-bearing generic browser capture MUST NOT persist cookies and MUST NOT be retryable.
+    let mut secret_cap = cap.clone();
+    secret_cap.capture_id = id();
+    secret_cap.media[0].url = "https://origin-a.invalid/media/private.bin".into();
+    secret_cap.media[0].headers.values.push(CapturedHeader {
+        name: "cookie".into(),
+        value: "private_session=NEVER_SAVE_THIS_COOKIE".into(),
+    });
+    let sock_v3 = h.root.path().join(format!("{}.sock", id()));
+    let listener_v3 = UnixListener::bind(&sock_v3).unwrap();
+    let stop_v3 = CancellationToken::new();
+    let join_v3 = tokio::spawn(
+        Server::new(ToggleCapturePlugin {
+            id: provider.into(),
+            artifact: "v3".into(),
+            fail_reads: Arc::new(AtomicBool::new(true)),
+            read_attempts: Arc::new(AtomicUsize::new(0)),
+        })
+        .unwrap()
+        .serve(listener_v3, stop_v3.clone()),
+    );
+    h.management.remove_plugin(provider).await.unwrap();
+    h.management
+        .register(
+            Registration {
+                plugin_id: provider.into(),
+                artifact: "v3".into(),
+                endpoint: Endpoint::DevelopmentSocket(sock_v3.clone()),
+                startup_timeout: Duration::from_secs(5),
+                shutdown_timeout: Duration::from_secs(2),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+    let (_, cmd_secret) = submit(&h, &secret_cap, "v3").await;
+    let _ = h
+        .management
+        .start(start(&cmd_secret, &secret_cap))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap_err();
+    let secret_job = h.management.job(&cmd_secret).await.unwrap();
+    assert_eq!(secret_job.state, "failed");
+    assert!(!secret_job.can_retry);
+    assert!(matches!(
+        h.management
+            .retry_job(RetryJobRequest {
+                command_id: cmd_secret.clone(),
+                ..Default::default()
+            })
+            .await,
+        Err(Error::Invalid(_))
+    ));
+    let row = h
+        .platform
+        .connection()
+        .query_one(
+            Query::select()
+                .column(Alias::new("payload"))
+                .from(Alias::new("trove_management_binding"))
+                .and_where(Expr::col(Alias::new("command_id")).eq(&cmd_secret)),
+        )
+        .await
+        .unwrap()
+        .expect("binding row exists");
+    let raw_payload: Vec<u8> = row.try_get("", "payload").unwrap();
+    assert!(
+        !String::from_utf8_lossy(&raw_payload).contains("NEVER_SAVE_THIS_COOKIE"),
+        "secret cookie value must never be written to binding SQL"
+    );
+
+    h.management.remove_plugin(provider).await.unwrap();
+    stop_v1.cancel();
+    stop_v2.cancel();
+    stop_v3.cancel();
+    join_v1.await.unwrap().unwrap();
+    join_v2.await.unwrap().unwrap();
+    join_v3.await.unwrap().unwrap();
+    std::fs::remove_file(sock_v1).unwrap();
+    std::fs::remove_file(sock_v2).unwrap();
+    std::fs::remove_file(sock_v3).unwrap();
+    assert_eq!(h.finish().await, Some(first_err.id));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn repair_pending_projections_recovers_unprojected_targets_without_redownload() {
+    use sea_orm::{
+        ConnectionTrait,
+        sea_query::{Alias, Expr, ExprTrait, Query},
+    };
+    use std::time::Duration;
+    use tokio::net::UnixListener;
+    use trove_browser_contract::{Capture, CapturedMedia, CapturedPage, unix_ms};
+    use weft_plugin_host::{Endpoint, Registration};
+    use weft_plugin_sdk::{
+        Call, ConnectError, DiscoverRequest, DiscoveryFrame, DiscoveryStream, Manifest,
+        PROTOCOL_VERSION, Plugin, PluginStream, ReadFrame, ReadRequest, Target,
+    };
+
+    const BODY: &[u8] = b"repair-bytes";
+
+    struct OneFilePlugin;
+    impl Plugin for OneFilePlugin {
+        fn manifest(&self) -> Manifest {
+            Manifest {
+                plugin_id: "trove.browser".into(),
+                artifact: "v1".into(),
+                protocol_version: PROTOCOL_VERSION,
+                capabilities: vec!["discover".into(), "read".into()],
+                ..Default::default()
+            }
+        }
+        async fn discover_stream(
+            &self,
+            call: Call,
+            request: DiscoverRequest,
+        ) -> Result<DiscoveryStream, ConnectError> {
+            Ok(Box::pin(futures::stream::iter([Ok(DiscoveryFrame {
+                invocation: Some(call.invocation).into(),
+                sequence: 1,
+                r#final: true,
+                entry: Some(Target {
+                    id: request.target,
+                    display_name: "repair.bin".into(),
+                    version: "v1".into(),
+                    directory: false,
+                    size: Some(BODY.len() as u64),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })])))
+        }
+        async fn read(
+            &self,
+            call: Call,
+            _request: ReadRequest,
+        ) -> Result<PluginStream, ConnectError> {
+            Ok(Box::pin(async_stream::try_stream! {
+                yield ReadFrame {
+                    invocation: Some(call.invocation.clone()).into(),
+                    sequence: 1,
+                    offset: 0,
+                    data: BODY.to_vec(),
+                    ..Default::default()
+                };
+                yield ReadFrame {
+                    invocation: Some(call.invocation).into(),
+                    sequence: 2,
+                    offset: BODY.len() as u64,
+                    complete: true,
+                    ..Default::default()
+                };
+            }))
+        }
+    }
+
+    let h = Harness::open().await;
+    let sock = h.root.path().join(format!("{}.sock", id()));
+    let listener = UnixListener::bind(&sock).unwrap();
+    let stop = CancellationToken::new();
+    let join = tokio::spawn(
+        Server::new(OneFilePlugin)
+            .unwrap()
+            .serve(listener, stop.clone()),
+    );
+    h.management
+        .register(
+            Registration {
+                plugin_id: "trove.browser".into(),
+                artifact: "v1".into(),
+                endpoint: Endpoint::DevelopmentSocket(sock.clone()),
+                startup_timeout: Duration::from_secs(5),
+                shutdown_timeout: Duration::from_secs(2),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let now = unix_ms().unwrap();
+    let cap = Capture {
+        version: 1,
+        capture_id: id(),
+        provider: "browser".into(),
+        captured_at_ms: now,
+        expires_at_ms: now + 300_000,
+        page: CapturedPage {
+            url: "https://origin-a.invalid/repair".into(),
+            title: "Repair Test".into(),
+            source_key: None,
+            headers: None,
+        },
+        media: vec![CapturedMedia {
+            url: "https://origin-a.invalid/media/repair.bin".into(),
+            display_name: "repair.bin".into(),
+            source_key: None,
+            headers: ScopedHeaders {
+                origin: "https://origin-a.invalid".into(),
+                values: Vec::new(),
+            },
+        }],
+        page_metadata: None,
+        selected_asset_ids: Vec::new(),
+        observed_snapshot: None,
+    };
+    let (_, cmd_id) = submit(&h, &cap, "v1").await;
+    let completed = h
+        .management
+        .start(start(&cmd_id, &cap))
+        .await
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    assert_eq!(completed.state, "completed");
+
+    // Simulate a target left unprojected after a transient CAS abort.
+    assert_eq!(
+        h.platform
+            .connection()
+            .execute(
+                Query::update()
+                    .table(Alias::new("weft_ingest_target"))
+                    .value(Alias::new("projected"), false)
+                    .and_where(Expr::col(Alias::new("command_id")).eq(&cmd_id))
+                    .and_where(Expr::col(Alias::new("projected")).eq(true)),
+            )
+            .await
+            .unwrap()
+            .rows_affected(),
+        1
+    );
+
+    // Remove the plugin to prove repair needs ZERO plugin calls / ZERO re-download.
+    h.management.remove_plugin("trove.browser").await.unwrap();
+    stop.cancel();
+    join.await.unwrap().unwrap();
+    std::fs::remove_file(sock).unwrap();
+
+    let repaired = h.management.repair_pending_projections(None).await.unwrap();
+    assert_eq!(repaired.jobs_scanned, 1);
+    assert_eq!(repaired.jobs_repaired, 1);
+    assert_eq!(repaired.targets_projected, 1);
+    assert_eq!(repaired.targets_remaining, 0);
+    assert_eq!(repaired.skipped_active, 0);
+
+    // Second run is a clean zero-work no-op.
+    let noop = h.management.repair_pending_projections(None).await.unwrap();
+    assert_eq!(noop.jobs_scanned, 0);
+    assert_eq!(noop.targets_projected, 0);
+
+    assert!(h.finish().await.is_none());
+}

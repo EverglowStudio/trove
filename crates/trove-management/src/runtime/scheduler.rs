@@ -1665,7 +1665,10 @@ impl Management {
                 record = self.ingest.cancel_and_wait(&key).await?;
             }
             let mut publications =
-                Publications::new(&self.store, &self.platform, binding.view.clone());
+                Publications::new(&self.store, &self.platform, binding.view.clone())
+                    .with_projection_lock(
+                        self.projection_lock(&binding.request.space.workspace_id),
+                    );
             if let JobRecord::Full(job) = &record
                 && !deleted
                 && should_run_local_job(&run, job, &self.store.node_id)
@@ -1882,11 +1885,18 @@ impl Management {
                     .pending_projections(&key, "", 1)
                     .await?
                     .is_empty();
-            if has_pending_projections
-                && let Err(projection) = publications
+            let projection_result = if !has_pending_projections {
+                Ok(())
+            } else if settling {
+                publications
+                    .drain_with_retry(library, self.ingest.jobs(), &job.request, &self.stop)
+                    .await
+            } else {
+                publications
                     .drain(library, self.ingest.jobs(), &job.request)
                     .await
-            {
+            };
+            if let Err(projection) = projection_result {
                 // A remote worker may still publish other files. Its next delivery wakes us.
                 if !settling {
                     if let Some(guard) = account_guard.as_mut() {

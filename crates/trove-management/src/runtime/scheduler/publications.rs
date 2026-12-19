@@ -5,7 +5,12 @@ use crate::{
     recently_deleted::ownership::LogicalFileOwner,
     store::records::{QuarantinedTarget, SubscriptionProjectionQuarantine},
 };
-use std::{collections::BTreeMap, collections::BTreeSet, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
+use tokio_util::sync::CancellationToken;
 use trove_core::library::{
     ItemFile, Library,
     catalog::{
@@ -13,7 +18,10 @@ use trove_core::library::{
         facts::{self, DEFAULT_VARIANT_KEY},
         identity::{self, AccountScope},
         normalize::normalize_mime,
-        projection::{LocalCompanionRole, LocalTargetMetadata, PublicationMetadata, PublishedFile},
+        projection::{
+            LocalCompanionRole, LocalTargetMetadata, ProjectedWorkCache, PublicationMetadata,
+            PublishedFile, is_body_conflict_abort,
+        },
     },
     views::ProviderViewSpec,
 };
@@ -62,11 +70,32 @@ pub(crate) fn is_terminal_projection_error(error: &Error) -> bool {
     }
 }
 
+pub(in crate::runtime) fn is_body_conflict_error(error: &Error) -> bool {
+    matches!(error, Error::Catalog(connect) if is_body_conflict_abort(connect))
+}
+
+async fn is_superseded_receipt(
+    jobs: &JobStore,
+    receipt: &weft_ingest::jobs::PublicationReceipt,
+) -> Result<bool> {
+    Ok(jobs
+        .publication_object(&receipt.object.reference)
+        .await?
+        .is_some_and(|current| {
+            current.item_id != receipt.object.item_id || current.revision > receipt.object.revision
+        }))
+}
+
+const PROJECTION_LOCK_CHUNK: usize = 16;
+const MAX_DRAIN_RETRIES: usize = 6;
+
 pub(in crate::runtime) struct Publications {
     management: crate::ManagementStore,
     platform: std::sync::Arc<weft_storage::Store>,
     view: Option<ProviderViewSpec>,
     delegated_owner: Option<DelegatedPublicationOwner>,
+    projection_lock: Option<Arc<tokio::sync::Mutex<()>>>,
+    work_cache: Option<ProjectedWorkCache>,
     local_collection: Option<String>,
     local_root_scope: Option<String>,
     initialized: bool,
@@ -94,11 +123,58 @@ impl Publications {
             platform: platform.clone(),
             view,
             delegated_owner,
+            projection_lock: None,
+            work_cache: None,
             local_collection: None,
             local_root_scope: None,
             initialized: false,
             invalid: BTreeMap::new(),
         }
+    }
+
+    pub(in crate::runtime) fn with_projection_lock(
+        mut self,
+        lock: Arc<tokio::sync::Mutex<()>>,
+    ) -> Self {
+        self.projection_lock = Some(lock);
+        self
+    }
+
+    pub(in crate::runtime) async fn drain_with_retry(
+        &mut self,
+        library: &Library,
+        jobs: &JobStore,
+        request: &SubmitJob,
+        shutdown: &CancellationToken,
+    ) -> std::result::Result<(), ProjectionFailure> {
+        let mut delay_ms = 200u64;
+        for attempt in 0..=MAX_DRAIN_RETRIES {
+            match Box::pin(self.drain(library, jobs, request)).await {
+                Ok(()) => return Ok(()),
+                Err(ProjectionFailure::Retry(error))
+                    if !is_body_conflict_error(&error)
+                        && attempt < MAX_DRAIN_RETRIES
+                        && !shutdown.is_cancelled() =>
+                {
+                    tracing::debug!(
+                        target: "trove_management::runtime::scheduler",
+                        job_id = %request.key.command_id,
+                        attempt = attempt + 1,
+                        delay_ms,
+                        error = %error,
+                        "retrying transient catalog projection failure"
+                    );
+                    self.work_cache = None;
+                    tokio::select! {
+                        _ = shutdown.cancelled() => return Err(ProjectionFailure::Retry(error)),
+                        _ = tokio::time::sleep(Duration::from_millis(delay_ms)) => {}
+                    }
+                    delay_ms = (delay_ms * 2).min(2_000);
+                }
+                Err(failure) => return Err(failure),
+            }
+        }
+        unreachable!("bounded loop always returns")
     }
 
     pub(in crate::runtime) async fn observe<T>(
@@ -183,23 +259,30 @@ impl Publications {
                 self.initialized = true;
             }
             let full = page.len() == store::MAX_PAGE as usize;
-            for target in page {
-                after = target.key.clone();
-                if self.invalid.contains_key(&after) {
-                    continue;
-                }
-                tracing::trace!(target:"trove_management::runtime::scheduler",job_id=%key.command_id,target_key=%after,"checking pending publication");
-                if Box::pin(self.project_target_to_catalog(
-                    library, &catalog, jobs, request, &target, &mut retry,
-                ))
-                .await?
-                    && let Err(error) = jobs.mark_projected(key, &after).await
-                {
-                    let mapped: Error = error.into();
-                    if mapped.is_fenced() {
-                        return Err(ProjectionFailure::Retry(Error::Fenced));
+            let lock = self.projection_lock.clone();
+            for chunk in page.chunks(PROJECTION_LOCK_CHUNK) {
+                let _guard = match &lock {
+                    Some(lock) => Some(lock.lock().await),
+                    None => None,
+                };
+                for target in chunk {
+                    after = target.key.clone();
+                    if self.invalid.contains_key(&after) {
+                        continue;
                     }
-                    retry.get_or_insert(mapped);
+                    tracing::trace!(target:"trove_management::runtime::scheduler",job_id=%key.command_id,target_key=%after,"checking pending publication");
+                    if Box::pin(self.project_target_to_catalog(
+                        library, &catalog, jobs, request, target, &mut retry,
+                    ))
+                    .await?
+                        && let Err(error) = jobs.mark_projected(key, &after).await
+                    {
+                        let mapped: Error = error.into();
+                        if mapped.is_fenced() {
+                            return Err(ProjectionFailure::Retry(Error::Fenced));
+                        }
+                        retry.get_or_insert(mapped);
+                    }
                 }
             }
             if !full {
@@ -289,6 +372,18 @@ impl Publications {
         retry: &mut Option<Error>,
     ) -> std::result::Result<bool, ProjectionFailure> {
         let receipt = target.publication.as_ref();
+        if let Some(receipt) = receipt
+            && is_superseded_receipt(jobs, receipt).await?
+        {
+            tracing::debug!(
+                target: "trove_management::runtime::scheduler",
+                job_id = %request.key.command_id,
+                target_key = %target.key,
+                receipt_revision = receipt.object.revision,
+                "acknowledging superseded publication receipt without applying stale metadata"
+            );
+            return Ok(true);
+        }
         let file = receipt.and_then(|receipt| receipt.object.file.as_ref());
 
         // Zero-media work publication: either a metadata-only receipt (`file: None`) or a
@@ -346,13 +441,7 @@ impl Publications {
             if let Err(error) = result {
                 let superseded = if let Some(receipt) = receipt {
                     error.code() == connectrpc::ErrorCode::Aborted
-                        && jobs
-                            .publication_object(&receipt.object.reference)
-                            .await?
-                            .is_some_and(|current| {
-                                current.item_id == receipt.object.item_id
-                                    && current.revision > receipt.object.revision
-                            })
+                        && is_superseded_receipt(jobs, receipt).await?
                 } else {
                     false
                 };
@@ -487,7 +576,7 @@ impl Publications {
             account_scope: effective_scope.as_str(),
         };
         let result = if request.incremental.is_some() {
-            Box::pin(self.management.project_subscribed_member(
+            Box::pin(self.management.project_subscribed_member_cached(
                 &self.platform,
                 library,
                 effective_provider,
@@ -495,22 +584,22 @@ impl Publications {
                 &public,
                 &variant_key,
                 None,
+                &mut self.work_cache,
             ))
             .await
         } else {
-            Box::pin(catalog.project_metadata(effective_provider, published, &public))
-                .await
-                .map_err(super::super::subscriptions::catalog_error)
+            Box::pin(catalog.project_metadata_cached(
+                effective_provider,
+                published,
+                &public,
+                &mut self.work_cache,
+            ))
+            .await
+            .map_err(super::super::subscriptions::catalog_error)
         };
         if let Err(error) = result {
             let superseded = error.code() == connectrpc::ErrorCode::Aborted
-                && jobs
-                    .publication_object(&receipt.object.reference)
-                    .await?
-                    .is_some_and(|current| {
-                        current.item_id == receipt.object.item_id
-                            && current.revision > receipt.object.revision
-                    });
+                && is_superseded_receipt(jobs, receipt).await?;
             if !superseded {
                 return self
                     .handle_target_failure(request, target, error, retry, false)

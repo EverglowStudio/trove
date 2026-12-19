@@ -6,17 +6,39 @@ use trove_core::library::{
         ROLE_PROPERTY, SOURCE_PROPERTY,
         batch_budget::CatalogBatchProgress,
         identity::AccountScope,
-        projection::{PublicationMetadata, PublicationPlan, PublishedFile, WORK_BODY_TEMP_ID},
+        projection::{
+            ProjectedWorkCache, PublicationMetadata, PublicationPlan, PublishedFile,
+            WORK_BODY_TEMP_ID, is_body_conflict_abort,
+        },
     },
     views::ProviderViewSpec,
 };
 use weft_storage::items::publication::{publication_edges_between, publication_state};
+
+const MAX_SUBSCRIBED_PROJECTION_CAS_RETRIES: usize = 8;
+
+async fn subscribed_projection_backoff(retry_index: usize) {
+    if retry_index == 0 {
+        return;
+    }
+    let delay_ms = (25u64 << (retry_index - 1).min(4)).min(400);
+    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+}
+
+fn is_retryable_graph_cas_abort(error: &Error) -> bool {
+    matches!(
+        error,
+        Error::Catalog(connect)
+            if connect.code == connectrpc::ErrorCode::Aborted && !is_body_conflict_abort(connect)
+    )
+}
 
 fn catalog(error: connectrpc::ConnectError) -> Error {
     Error::Catalog(std::sync::Arc::new(error))
 }
 
 impl ManagementStore {
+    #[cfg(test)]
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn project_subscribed_member(
         &self,
@@ -28,9 +50,33 @@ impl ManagementStore {
         variant_key: &str,
         reference: Option<&weft_ingest::jobs::PublicationRef>,
     ) -> Result<()> {
+        let mut work_cache = None;
+        self.project_subscribed_member_cached(
+            platform,
+            library,
+            provider,
+            file,
+            public,
+            variant_key,
+            reference,
+            &mut work_cache,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn project_subscribed_member_cached(
+        &self,
+        platform: &weft_storage::Store,
+        library: &Library,
+        provider: &str,
+        file: PublishedFile<'_>,
+        public: &PublicationMetadata,
+        variant_key: &str,
+        reference: Option<&weft_ingest::jobs::PublicationRef>,
+        work_cache: &mut Option<ProjectedWorkCache>,
+    ) -> Result<()> {
         let space = library.space();
-        // A delete or restore that commits after these reads changes this graph version.
-        let version = library.state().await.map_err(catalog)?.applied_version;
         let requested_scope = AccountScope::from_optional(file.account_scope).map_err(catalog)?;
         let scope = public
             .effective_account_scope(provider, &requested_scope)
@@ -45,86 +91,128 @@ impl ManagementStore {
             .member_external_id_scoped(provider, &scope)
             .and_then(|id| id.key())
             .map_err(catalog)?;
-        if ManagementStore::recently_deleted_excludes_variant_in_transaction(
-            &self.connection,
-            &space.workspace_id,
-            &member,
-            variant_key,
-        )
-        .await?
-        {
-            return Ok(());
-        }
-        if let Some(reference) = reference {
-            let owner = ownership::LogicalFileOwner {
-                source_provider: provider.to_owned(),
-                work_key: work_key.clone(),
-                member_key: member.clone(),
-                variant_key: variant_key.to_owned(),
-            };
-            self.reserve_file_ownership(&space, Some(reference), file.item_id, &owner)
+
+        for retry in 0..=MAX_SUBSCRIBED_PROJECTION_CAS_RETRIES {
+            // A delete or restore that commits after these reads changes this graph version.
+            let version = library.state().await.map_err(catalog)?.applied_version;
+            if ManagementStore::recently_deleted_excludes_variant_in_transaction(
+                &self.connection,
+                &space.workspace_id,
+                &member,
+                variant_key,
+            )
+            .await?
+            {
+                return Ok(());
+            }
+            if let Some(reference) = reference {
+                let owner = ownership::LogicalFileOwner {
+                    source_provider: provider.to_owned(),
+                    work_key: work_key.clone(),
+                    member_key: member.clone(),
+                    variant_key: variant_key.to_owned(),
+                };
+                self.reserve_file_ownership(&space, Some(reference), file.item_id, &owner)
+                    .await?;
+            }
+            let retained = entry::Entity::find()
+                .filter(entry::Column::Workspace.eq(&space.workspace_id))
+                .filter(entry::Column::SourceWorkKey.eq(&work_key))
+                .filter(entry::Column::State.is_in([RECOVERABLE, EXPIRED]))
+                .order_by_asc(entry::Column::TrashId)
+                .one(&self.connection)
                 .await?;
+            let mut observed_version = version.clone();
+            let attempt = async {
+                let Some(row) = retained else {
+                    return library
+                        .catalog()
+                        .project_metadata_at_cached(
+                            provider,
+                            file,
+                            public,
+                            version.clone(),
+                            work_cache,
+                        )
+                        .await
+                        .map_err(catalog);
+                };
+                let work_id = decode_entry(&row)?
+                    .member
+                    .into_option()
+                    .ok_or(Error::Schema)?
+                    .work_id;
+                let work = library.get(work_id.clone()).await.map_err(catalog)?;
+                if work.summary.alive {
+                    // The retained Work is already live (e.g. a sibling artifact or secondary variant
+                    // was deleted), so standard projection updates it natively without touching hidden siblings.
+                    return library
+                        .catalog()
+                        .project_metadata_at_cached(
+                            provider,
+                            file,
+                            public,
+                            version.clone(),
+                            work_cache,
+                        )
+                        .await
+                        .map_err(catalog);
+                }
+                *work_cache = None;
+                let planned = library
+                    .catalog()
+                    .plan_publication(provider, file, public, Some(&work))
+                    .await
+                    .map_err(catalog)?;
+                let progress = self
+                    .apply_retained_publication(
+                        platform,
+                        &space,
+                        &work_id,
+                        version.clone(),
+                        planned,
+                        "member-publication",
+                    )
+                    .await?;
+                observed_version = progress.version.clone();
+                library
+                    .catalog()
+                    .finalize_publication_body_scoped(
+                        provider,
+                        file.account_scope,
+                        public,
+                        Some(&work_id),
+                        progress
+                            .created_items
+                            .get(WORK_BODY_TEMP_ID)
+                            .map(String::as_str),
+                        &progress.version,
+                    )
+                    .await
+                    .map_err(catalog)?;
+                Ok(())
+            }
+            .await;
+            match attempt {
+                Ok(()) => return Ok(()),
+                Err(error)
+                    if is_retryable_graph_cas_abort(&error)
+                        && retry < MAX_SUBSCRIBED_PROJECTION_CAS_RETRIES =>
+                {
+                    *work_cache = None;
+                    let current = library.state().await.map_err(catalog)?.applied_version;
+                    if current == observed_version {
+                        return Err(error);
+                    }
+                    subscribed_projection_backoff(retry).await;
+                }
+                Err(error) => {
+                    *work_cache = None;
+                    return Err(error);
+                }
+            }
         }
-        let retained = entry::Entity::find()
-            .filter(entry::Column::Workspace.eq(&space.workspace_id))
-            .filter(entry::Column::SourceWorkKey.eq(work_key))
-            .filter(entry::Column::State.is_in([RECOVERABLE, EXPIRED]))
-            .order_by_asc(entry::Column::TrashId)
-            .one(&self.connection)
-            .await?;
-        let Some(row) = retained else {
-            return library
-                .catalog()
-                .project_metadata_at(provider, file, public, version)
-                .await
-                .map_err(catalog);
-        };
-        let work_id = decode_entry(&row)?
-            .member
-            .into_option()
-            .ok_or(Error::Schema)?
-            .work_id;
-        let work = library.get(work_id.clone()).await.map_err(catalog)?;
-        if work.summary.alive {
-            // The retained Work is already live (e.g. a sibling artifact or secondary variant
-            // was deleted), so standard projection updates it natively without touching hidden siblings.
-            return library
-                .catalog()
-                .project_metadata_at(provider, file, public, version)
-                .await
-                .map_err(catalog);
-        }
-        let planned = library
-            .catalog()
-            .plan_publication(provider, file, public, Some(&work))
-            .await
-            .map_err(catalog)?;
-        let progress = self
-            .apply_retained_publication(
-                platform,
-                &space,
-                &work_id,
-                version,
-                planned,
-                "member-publication",
-            )
-            .await?;
-        library
-            .catalog()
-            .finalize_publication_body_scoped(
-                provider,
-                file.account_scope,
-                public,
-                Some(&work_id),
-                progress
-                    .created_items
-                    .get(WORK_BODY_TEMP_ID)
-                    .map(String::as_str),
-                &progress.version,
-            )
-            .await
-            .map_err(catalog)?;
-        Ok(())
+        unreachable!("bounded loop always returns")
     }
 
     /// Project a zero-media subscribed Work envelope (no File/Artifact bytes),
@@ -139,7 +227,6 @@ impl ManagementStore {
         public: &PublicationMetadata,
     ) -> Result<String> {
         let space = library.space();
-        let version = library.state().await.map_err(catalog)?.applied_version;
         let requested_scope = AccountScope::from_optional(account_scope).map_err(catalog)?;
         let scope = public
             .effective_account_scope(provider, &requested_scope)
@@ -149,64 +236,100 @@ impl ManagementStore {
             .work_external_id_scoped(provider, &scope)
             .and_then(|id| id.key())
             .map_err(catalog)?;
-        let retained = entry::Entity::find()
-            .filter(entry::Column::Workspace.eq(&space.workspace_id))
-            .filter(entry::Column::SourceWorkKey.eq(work_key))
-            .filter(entry::Column::State.is_in([RECOVERABLE, EXPIRED]))
-            .order_by_asc(entry::Column::TrashId)
-            .one(&self.connection)
-            .await?;
-        let Some(row) = retained else {
-            return library
-                .catalog()
-                .project_work_metadata_at(provider, view, account_scope, public, version)
-                .await
-                .map_err(catalog);
-        };
-        let work_id = decode_entry(&row)?
-            .member
-            .into_option()
-            .ok_or(Error::Schema)?
-            .work_id;
-        let work = library.get(work_id.clone()).await.map_err(catalog)?;
-        if work.summary.alive {
-            return library
-                .catalog()
-                .project_work_metadata_at(provider, view, account_scope, public, version)
-                .await
-                .map_err(catalog);
+
+        for retry in 0..=MAX_SUBSCRIBED_PROJECTION_CAS_RETRIES {
+            let version = library.state().await.map_err(catalog)?.applied_version;
+            let retained = entry::Entity::find()
+                .filter(entry::Column::Workspace.eq(&space.workspace_id))
+                .filter(entry::Column::SourceWorkKey.eq(&work_key))
+                .filter(entry::Column::State.is_in([RECOVERABLE, EXPIRED]))
+                .order_by_asc(entry::Column::TrashId)
+                .one(&self.connection)
+                .await?;
+            let mut observed_version = version.clone();
+            let attempt = async {
+                let Some(row) = retained else {
+                    return library
+                        .catalog()
+                        .project_work_metadata_at(
+                            provider,
+                            view,
+                            account_scope,
+                            public,
+                            version.clone(),
+                        )
+                        .await
+                        .map_err(catalog);
+                };
+                let work_id = decode_entry(&row)?
+                    .member
+                    .into_option()
+                    .ok_or(Error::Schema)?
+                    .work_id;
+                let work = library.get(work_id.clone()).await.map_err(catalog)?;
+                if work.summary.alive {
+                    return library
+                        .catalog()
+                        .project_work_metadata_at(
+                            provider,
+                            view,
+                            account_scope,
+                            public,
+                            version.clone(),
+                        )
+                        .await
+                        .map_err(catalog);
+                }
+                let (_, planned) = library
+                    .catalog()
+                    .plan_work_publication(provider, view, account_scope, public, Some(&work))
+                    .await
+                    .map_err(catalog)?;
+                let progress = self
+                    .apply_retained_publication(
+                        platform,
+                        &space,
+                        &work_id,
+                        version.clone(),
+                        planned,
+                        "work-publication",
+                    )
+                    .await?;
+                observed_version = progress.version.clone();
+                library
+                    .catalog()
+                    .finalize_publication_body_scoped(
+                        provider,
+                        account_scope,
+                        public,
+                        Some(&work_id),
+                        progress
+                            .created_items
+                            .get(WORK_BODY_TEMP_ID)
+                            .map(String::as_str),
+                        &progress.version,
+                    )
+                    .await
+                    .map_err(catalog)?;
+                Ok(work_id)
+            }
+            .await;
+            match attempt {
+                Ok(work_id) => return Ok(work_id),
+                Err(error)
+                    if is_retryable_graph_cas_abort(&error)
+                        && retry < MAX_SUBSCRIBED_PROJECTION_CAS_RETRIES =>
+                {
+                    let current = library.state().await.map_err(catalog)?.applied_version;
+                    if current == observed_version {
+                        return Err(error);
+                    }
+                    subscribed_projection_backoff(retry).await;
+                }
+                Err(error) => return Err(error),
+            }
         }
-        let (_, planned) = library
-            .catalog()
-            .plan_work_publication(provider, view, account_scope, public, Some(&work))
-            .await
-            .map_err(catalog)?;
-        let progress = self
-            .apply_retained_publication(
-                platform,
-                &space,
-                &work_id,
-                version,
-                planned,
-                "work-publication",
-            )
-            .await?;
-        library
-            .catalog()
-            .finalize_publication_body_scoped(
-                provider,
-                account_scope,
-                public,
-                Some(&work_id),
-                progress
-                    .created_items
-                    .get(WORK_BODY_TEMP_ID)
-                    .map(String::as_str),
-                &progress.version,
-            )
-            .await
-            .map_err(catalog)?;
-        Ok(work_id)
+        unreachable!("bounded loop always returns")
     }
 
     async fn apply_retained_publication(
@@ -227,7 +350,9 @@ impl ManagementStore {
                 .applied_version
                 != version
             {
-                return Err(Error::Conflict);
+                return Err(catalog(connectrpc::ConnectError::aborted(
+                    "catalog changed before retained publication",
+                )));
             }
             let mut progress = CatalogBatchProgress::new(version);
             for batch in batches {

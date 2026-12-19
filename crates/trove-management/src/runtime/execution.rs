@@ -50,16 +50,51 @@ struct Input {
 }
 
 impl Management {
-    pub(super) async fn publication_consumer(&self, binding: &Binding) -> Publications {
+    pub(super) async fn resolve_plugin_view(
+        &self,
+        plugin_id: &str,
+        artifact: &str,
+    ) -> Option<ProviderViewSpec> {
         let plugins = self.plugins.lock().await;
-        let view = plugins
-            .version(&binding.request.plugin_id, &binding.request.artifact)
-            .and_then(|registered| registered.metadata.view.as_ref());
-        Publications::new(
-            &self.store,
-            &self.platform,
-            binding.view.clone().or_else(|| view.cloned()),
-        )
+        plugins
+            .version(plugin_id, artifact)
+            .and_then(|registered| registered.metadata.view.clone())
+    }
+
+    pub(super) async fn publication_consumer(&self, binding: &Binding) -> Publications {
+        let view = if binding.view_frozen || binding.view.is_some() {
+            binding.view.clone()
+        } else {
+            self.resolve_plugin_view(&binding.request.plugin_id, &binding.request.artifact)
+                .await
+        };
+        Publications::new(&self.store, &self.platform, view)
+            .with_projection_lock(self.projection_lock(&binding.request.space.workspace_id))
+    }
+
+    /// Strict consumer for offline/post-hoc projection repair: requires either
+    /// a frozen view on the binding, `weft.local-import`, or a live registered
+    /// plugin for `binding.request.plugin_id` so repair never silently applies
+    /// unverifiable fallback authorship/display-provider defaults.
+    pub(super) async fn publication_consumer_checked(
+        &self,
+        binding: &Binding,
+    ) -> Result<Publications> {
+        let view = if binding.view_frozen
+            || binding.view.is_some()
+            || binding.request.plugin_id == "weft.local-import"
+        {
+            binding.view.clone()
+        } else {
+            let plugins = self.plugins.lock().await;
+            let registered = plugins
+                .version(&binding.request.plugin_id, &binding.request.artifact)
+                .or_else(|| plugins.current.get(&binding.request.plugin_id))
+                .ok_or(Error::NotFound)?;
+            registered.metadata.view.clone()
+        };
+        Ok(Publications::new(&self.store, &self.platform, view)
+            .with_projection_lock(self.projection_lock(&binding.request.space.workspace_id)))
     }
 
     /// Admission owns the complete future, including route acquisition/release.
@@ -71,7 +106,23 @@ impl Management {
 
     pub(crate) async fn start_file(
         &self,
+        request: Start,
+        processor: Option<(
+            Arc<dyn crate::placement::PlacementProcessor>,
+            weft_core::files::FileUse,
+        )>,
+        binding: Option<Binding>,
+        dispatched: Option<DispatchedJob>,
+    ) -> Result<Execution> {
+        self.start_file_with_capture(request, None, None, processor, binding, dispatched)
+            .await
+    }
+
+    pub(super) async fn start_file_with_capture(
+        &self,
         mut request: Start,
+        captured_override: Option<super::capture::Input>,
+        replay_spec_override: Option<store::CaptureReplaySpec>,
         processor: Option<(
             Arc<dyn crate::placement::PlacementProcessor>,
             weft_core::files::FileUse,
@@ -98,7 +149,10 @@ impl Management {
             }
             _ => return Err(Error::Invalid("invalid route choice")),
         }
-        let captured = super::capture::Input::take(&mut request)?;
+        let captured = match captured_override {
+            Some(input) => Some(input),
+            None => super::capture::Input::take(&mut request)?,
+        };
         if !request.context_json.is_empty() {
             let selectors = store::json_context(&request.context_json)?;
             if binding
@@ -190,6 +244,38 @@ impl Management {
             pause: pause.clone(),
             progress: progress.clone(),
         };
+        // Compute secret-free capture replay specification outside the admission
+        // mutex so ready-account lookup never contends with admission state.
+        let replay_spec_to_persist = if explicit_start
+            && binding.request.incremental.is_none()
+            && binding.placement.is_none()
+        {
+            match replay_spec_override {
+                Some(spec) => Some(spec),
+                None => match captured.as_ref() {
+                    Some(input) => {
+                        input
+                            .build_replay_spec(&self.store, &self.registry, &binding)
+                            .await
+                    }
+                    None => None,
+                },
+            }
+        } else {
+            None
+        };
+        let frozen_view =
+            if explicit_start && !binding.view_frozen && binding.request.incremental.is_none() {
+                Some(
+                    self.resolve_plugin_view(&binding.request.plugin_id, &binding.request.artifact)
+                        .await,
+                )
+            } else {
+                None
+            };
+        let is_replay_retry = captured.as_ref().is_some_and(|c| c.replay_retry);
+        let repair_queue = self.projection_repair_queue.clone();
+        let repair_wake = self.projection_repair_wake.clone();
         // Perform disk I/O outside the admission lock. An existing execution or
         // terminal receipt takes precedence over a new transfer reservation.
         let download = if terminal_receipt {
@@ -216,7 +302,7 @@ impl Management {
                 }
                 return Err(Error::Conflict);
             }
-            if captured.is_some()
+            if captured.as_ref().is_some_and(|c| !c.replay_retry)
                 && let Some(previous) = admission.executions.get(&request.command_id)
             {
                 match previous.done.completed() {
@@ -293,8 +379,15 @@ impl Management {
                                     None => (None, None),
                                 };
                                 if explicit_start {
-                                    let result =
-                                        store.remember_start(&request, captured.is_some()).await;
+                                    let result = store
+                                        .remember_start(
+                                            &request,
+                                            captured.is_some(),
+                                            is_replay_retry,
+                                            replay_spec_to_persist.as_ref(),
+                                            frozen_view.as_ref().map(|v| v.as_ref()),
+                                        )
+                                        .await;
                                     let _ = saved.send(result.clone());
                                     result?;
                                 }
@@ -355,11 +448,31 @@ impl Management {
                                             processing_store
                                                 .unregister_adopted_command(&submission.key.command_id);
                                         }
-                                        let projection = Box::pin(
-                                            publications.drain(&library, jobs, submission),
+                                        let projection_raw = Box::pin(
+                                            publications.drain_with_retry(
+                                                &library,
+                                                jobs,
+                                                submission,
+                                                &processing_shutdown,
+                                            ),
                                         )
-                                        .await
-                                        .map_err(ProjectionFailure::into_error);
+                                        .await;
+                                        if let Err(ProjectionFailure::Retry(ref error)) =
+                                            projection_raw
+                                            && !error.is_fenced()
+                                            && !super::scheduler::publications::is_body_conflict_error(
+                                                error,
+                                            )
+                                            && !processing_shutdown.is_cancelled()
+                                        {
+                                            enqueue_projection_repair(
+                                                &repair_queue,
+                                                &repair_wake,
+                                                submission.key.command_id.clone(),
+                                            );
+                                        }
+                                        let projection =
+                                            projection_raw.map_err(ProjectionFailure::into_error);
                                         Error::combine(result, projection)?
                                     }
                                 } else {
@@ -605,8 +718,20 @@ async fn run(
     }
     store.check_placement_source(binding).await?;
     if let Some(captured) = input.captured {
-        if !matches!(&snapshot, JobRecord::Full(record) if record.state == JobState::Pending && record.attempt == 0)
-        {
+        let valid_state = match &snapshot {
+            JobRecord::Full(record) if record.state == JobState::Pending && record.attempt == 0 => {
+                true
+            }
+            JobRecord::Full(record)
+                if captured.replay_retry
+                    && record.state == JobState::Failed
+                    && record.attempt >= 1 =>
+            {
+                true
+            }
+            _ => false,
+        };
+        if !valid_state {
             return Err(Error::Conflict);
         }
         return super::capture::execute(

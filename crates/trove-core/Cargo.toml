@@ -38,7 +38,7 @@ hex = "0.4"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["time"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 tokio = { workspace = true, features = ["macros", "time"] }

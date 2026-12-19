@@ -19,7 +19,10 @@ mod schema;
 mod session;
 pub(crate) mod subscriptions;
 mod validate;
-pub(crate) use jobs::{Binding, CaptureWriteback, decode_binding, encode_binding, job_key};
+pub(crate) use jobs::{
+    Binding, CaptureReplaySpec, CaptureWriteback, ReplayRouteSelection, decode_binding,
+    encode_binding, job_key,
+};
 
 use crate::{Error, Result, api::*};
 use entities::{metadata, receipt, record as rows};

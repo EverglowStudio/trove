@@ -223,7 +223,15 @@ impl Worker {
                         plan.view.clone(),
                         plan.owner.clone(),
                     )
-                    .drain(&library, self.ingest.jobs(), &snapshot.request)
+                    .with_projection_lock(
+                        self.projection_lock(&snapshot.request.space.workspace_id),
+                    )
+                    .drain_with_retry(
+                        &library,
+                        self.ingest.jobs(),
+                        &snapshot.request,
+                        &self.shutdown,
+                    )
                     .await
                     .map_err(ProjectionFailure::into_error)?;
                 }

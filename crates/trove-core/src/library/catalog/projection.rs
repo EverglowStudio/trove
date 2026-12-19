@@ -50,6 +50,105 @@ pub const PUBLICATION_PROVIDER: &str = "trove:publication_provider";
 const LOCAL_IMPORT_PROVIDER: &str = identity::LOCAL_IMPORT_PLUGIN_ID;
 const MAX_PUBLIC_METADATA_BYTES: usize = 1024 * 1024; // Weft target control message limit.
 pub const WORK_BODY_TEMP_ID: &str = "work-body";
+const MAX_PROJECTION_CAS_RETRIES: usize = 8;
+
+const BODY_CONFLICT_NEWLY_CREATED: &str = "newly created work body was concurrently modified";
+const BODY_CONFLICT_LOCKED: &str =
+    "work body became locked concurrently during publication body write";
+const BODY_CONFLICT_EDIT: &str = "publication work body was concurrently modified";
+
+/// Returns true when a Connect `Aborted` error represents a semantic work-body
+/// content/lock conflict rather than a retryable catalog graph version CAS race.
+/// Callers must never automatically retry these aborts, as retrying could
+/// overwrite a concurrent user edit to the work body.
+pub fn is_body_conflict_abort(error: &ConnectError) -> bool {
+    error.code == ErrorCode::Aborted
+        && matches!(
+            error.message.as_deref(),
+            Some(BODY_CONFLICT_NEWLY_CREATED | BODY_CONFLICT_LOCKED | BODY_CONFLICT_EDIT)
+        )
+}
+
+enum ProjectionAttemptError {
+    GraphCasConflict {
+        error: ConnectError,
+        observed_version: ItemVersion,
+    },
+    Other(ConnectError),
+}
+
+impl From<ConnectError> for ProjectionAttemptError {
+    fn from(error: ConnectError) -> Self {
+        Self::Other(error)
+    }
+}
+
+/// Short-lived per-drain cache allowing consecutive member projections of the
+/// same Work to reuse the already-converged Work, Author, and Tag graph state
+/// whenever the observed Catalog version and Work-level metadata fingerprint
+/// have not changed since the preceding commit.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectedWorkCache {
+    workspace_id: String,
+    work_id: String,
+    fingerprint: [u8; 32],
+    version: ItemVersion,
+}
+
+impl ProjectedWorkCache {
+    pub fn work_id(&self) -> &str {
+        &self.work_id
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+async fn projection_cas_backoff(retry_index: usize) {
+    if retry_index == 0 {
+        return;
+    }
+    let delay_ms = (25u64 << (retry_index - 1).min(4)).min(400);
+    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+}
+
+#[cfg(target_arch = "wasm32")]
+async fn projection_cas_backoff(_retry_index: usize) {}
+
+#[derive(Serialize)]
+struct WorkProjectionFingerprint<'a> {
+    workspace_id: &'a str,
+    provider: &'a str,
+    source_provider: &'a str,
+    record_pub_provider: bool,
+    effective_scope: Option<&'a str>,
+    default_role: &'a str,
+    work: &'a PublicWork,
+    authors: &'a [PublicAuthor],
+    tags: &'a [PublicTag],
+}
+
+fn work_projection_fingerprint(
+    workspace_id: &str,
+    provider: &str,
+    source_provider: &str,
+    record_pub_provider: bool,
+    effective_scope: &AccountScope,
+    default_role: &str,
+    public: &PublicMetadata,
+) -> Result<[u8; 32], ConnectError> {
+    let encoded = serde_json::to_vec(&WorkProjectionFingerprint {
+        workspace_id,
+        provider,
+        source_provider,
+        record_pub_provider,
+        effective_scope: effective_scope.as_str(),
+        default_role,
+        work: &public.work,
+        authors: &public.authors,
+        tags: &public.tags,
+    })
+    .map_err(|_| ConnectError::internal("failed to serialize work projection fingerprint"))?;
+    Ok(*blake3::hash(&encoded).as_bytes())
+}
 
 // Require a JSON object at each record boundary. Serde's derived struct
 // deserializer also accepts positional arrays, including for ExternalId.
@@ -156,7 +255,7 @@ struct PublicMetadata {
     member_class: MetadataMemberClass,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PublicAuthor {
     #[serde(deserialize_with = "object")]
@@ -173,7 +272,7 @@ struct PublicAuthor {
     ext: Option<Map<String, Value>>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 struct PublicTag {
     name: String,
     namespace: Option<String>,
@@ -277,7 +376,7 @@ impl PublicTag {
     }
 }
 
-#[derive(Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PublicWork {
     #[serde(deserialize_with = "object")]
@@ -1732,7 +1831,7 @@ impl Catalog<'_> {
             .await
     }
 
-    /// Project an already-parsed zero-media work envelope with optimistic single retry.
+    /// Project an already-parsed zero-media work envelope with bounded CAS retries.
     pub async fn project_work_metadata(
         &self,
         provider: &str,
@@ -1740,21 +1839,37 @@ impl Catalog<'_> {
         account_scope: Option<&str>,
         public: &PublicationMetadata,
     ) -> Result<String, ConnectError> {
-        let version = self.library.state().await?.applied_version;
-        let result = self
-            .project_work_metadata_at(provider, view, account_scope, public, version.clone())
-            .await;
-        if let Err(error) = &result
-            && error.code == ErrorCode::Aborted
-        {
-            let current = self.library.state().await?.applied_version;
-            if current != version {
-                return self
-                    .project_work_metadata_at(provider, view, account_scope, public, current)
-                    .await;
+        let mut version = self.library.state().await?.applied_version;
+        for retry in 0..=MAX_PROJECTION_CAS_RETRIES {
+            match self
+                .project_work_metadata_at_inner(
+                    provider,
+                    view,
+                    account_scope,
+                    public,
+                    version.clone(),
+                )
+                .await
+            {
+                Ok(work_id) => return Ok(work_id),
+                Err(ProjectionAttemptError::GraphCasConflict {
+                    error,
+                    observed_version,
+                }) if retry < MAX_PROJECTION_CAS_RETRIES => {
+                    let current = self.library.state().await?.applied_version;
+                    if current == observed_version {
+                        return Err(error);
+                    }
+                    projection_cas_backoff(retry).await;
+                    version = self.library.state().await?.applied_version;
+                }
+                Err(
+                    ProjectionAttemptError::GraphCasConflict { error, .. }
+                    | ProjectionAttemptError::Other(error),
+                ) => return Err(error),
             }
         }
-        result
+        unreachable!("bounded loop always returns")
     }
 
     /// Project a zero-media work envelope against an observed catalog version.
@@ -1766,18 +1881,45 @@ impl Catalog<'_> {
         public: &PublicationMetadata,
         version: ItemVersion,
     ) -> Result<String, ConnectError> {
+        self.project_work_metadata_at_inner(provider, view, account_scope, public, version)
+            .await
+            .map_err(|err| match err {
+                ProjectionAttemptError::GraphCasConflict { error, .. }
+                | ProjectionAttemptError::Other(error) => error,
+            })
+    }
+
+    async fn project_work_metadata_at_inner(
+        &self,
+        provider: &str,
+        view: Option<&ProviderViewSpec>,
+        account_scope: Option<&str>,
+        public: &PublicationMetadata,
+        version: ItemVersion,
+    ) -> Result<String, ProjectionAttemptError> {
         nonempty(provider, 1024, "publication provider")?;
         if public.has_media() {
             return Err(ConnectError::invalid_argument(
                 "publication with media requires a PublishedFile; use project_metadata",
-            ));
+            )
+            .into());
         }
         let (work_ref, plan) = self
             .plan_work_publication(provider, view, account_scope, public, None)
             .await?;
         let progress = plan
-            .apply(self.library, "work-publication", version)
-            .await?;
+            .apply(self.library, "work-publication", version.clone())
+            .await
+            .map_err(|error| {
+                if error.code == ErrorCode::Aborted {
+                    ProjectionAttemptError::GraphCasConflict {
+                        error,
+                        observed_version: version,
+                    }
+                } else {
+                    ProjectionAttemptError::Other(error)
+                }
+            })?;
         let work_id = match work_ref {
             ItemRef::Id(id) => id,
             ItemRef::Temp(temp) => progress
@@ -1795,7 +1937,17 @@ impl Catalog<'_> {
                 .map(String::as_str),
             &progress.version,
         )
-        .await?;
+        .await
+        .map_err(|error| {
+            if error.code == ErrorCode::Aborted && !is_body_conflict_abort(&error) {
+                ProjectionAttemptError::GraphCasConflict {
+                    error,
+                    observed_version: progress.version.clone(),
+                }
+            } else {
+                ProjectionAttemptError::Other(error)
+            }
+        })?;
         Ok(work_id)
     }
 
@@ -1806,21 +1958,50 @@ impl Catalog<'_> {
         file: PublishedFile<'_>,
         public: &PublicationMetadata,
     ) -> Result<(), ConnectError> {
-        let version = self.library.state().await?.applied_version;
-        let result = self
-            .project_metadata_at(provider, file, public, version.clone())
-            .await;
-        if let Err(error) = &result
-            && error.code == ErrorCode::Aborted
-        {
-            let current = self.library.state().await?.applied_version;
-            if current != version {
-                return self
-                    .project_metadata_at(provider, file, public, current)
-                    .await;
+        let mut cache = None;
+        self.project_metadata_cached(provider, file, public, &mut cache)
+            .await
+    }
+
+    /// Apply an already parsed envelope with bounded CAS retries and an optional
+    /// per-drain `ProjectedWorkCache` to skip redundant Work/Author/Tag planning
+    /// across consecutive members of the same Work.
+    pub async fn project_metadata_cached(
+        &self,
+        provider: &str,
+        file: PublishedFile<'_>,
+        public: &PublicationMetadata,
+        cache: &mut Option<ProjectedWorkCache>,
+    ) -> Result<(), ConnectError> {
+        let mut version = self.library.state().await?.applied_version;
+        for retry in 0..=MAX_PROJECTION_CAS_RETRIES {
+            match self
+                .project_metadata_at_cached_inner(provider, file, public, version.clone(), cache)
+                .await
+            {
+                Ok(()) => return Ok(()),
+                Err(ProjectionAttemptError::GraphCasConflict {
+                    error,
+                    observed_version,
+                }) if retry < MAX_PROJECTION_CAS_RETRIES => {
+                    *cache = None;
+                    let current = self.library.state().await?.applied_version;
+                    if current == observed_version {
+                        return Err(error);
+                    }
+                    projection_cas_backoff(retry).await;
+                    version = self.library.state().await?.applied_version;
+                }
+                Err(
+                    ProjectionAttemptError::GraphCasConflict { error, .. }
+                    | ProjectionAttemptError::Other(error),
+                ) => {
+                    *cache = None;
+                    return Err(error);
+                }
             }
         }
-        result
+        unreachable!("bounded loop always returns")
     }
 
     /// Apply only against the version the host observed before checking member visibility.
@@ -1831,14 +2012,156 @@ impl Catalog<'_> {
         public: &PublicationMetadata,
         version: ItemVersion,
     ) -> Result<(), ConnectError> {
+        let mut cache = None;
+        self.project_metadata_at_cached(provider, file, public, version, &mut cache)
+            .await
+    }
+
+    /// Apply against an observed catalog version, using `cache` when the observed
+    /// graph version and Work-level metadata fingerprint match the previous commit.
+    pub async fn project_metadata_at_cached(
+        &self,
+        provider: &str,
+        file: PublishedFile<'_>,
+        public: &PublicationMetadata,
+        version: ItemVersion,
+        cache: &mut Option<ProjectedWorkCache>,
+    ) -> Result<(), ConnectError> {
+        self.project_metadata_at_cached_inner(provider, file, public, version, cache)
+            .await
+            .map_err(|err| match err {
+                ProjectionAttemptError::GraphCasConflict { error, .. }
+                | ProjectionAttemptError::Other(error) => error,
+            })
+    }
+
+    async fn project_metadata_at_cached_inner(
+        &self,
+        provider: &str,
+        file: PublishedFile<'_>,
+        public: &PublicationMetadata,
+        version: ItemVersion,
+        cache: &mut Option<ProjectedWorkCache>,
+    ) -> Result<(), ProjectionAttemptError> {
         nonempty(provider, 1024, "publication provider")?;
-        let plan = self.plan_publication(provider, file, public, None).await?;
-        let progress = plan.apply(self.library, "publication", version).await?;
+        let norm_provider = publication_provider(provider);
+        let explicit_scope = AccountScope::from_optional(file.account_scope)?;
+        let effective_scope = public.effective_account_scope(norm_provider, &explicit_scope)?;
+        let (source_provider, record_pub_provider) = resolve_provider_pair(
+            norm_provider,
+            file.view_source(norm_provider),
+            &public.0.work,
+        )?;
+        let workspace_id = self.library.space().workspace_id;
+        let default_role = file
+            .view
+            .map(ProviderViewSpec::effective_creator_role)
+            .unwrap_or("author");
+        let fingerprint = work_projection_fingerprint(
+            &workspace_id,
+            norm_provider,
+            &source_provider,
+            record_pub_provider,
+            &effective_scope,
+            default_role,
+            &public.0,
+        )?;
+
+        if let Some(cached) = cache.as_ref()
+            && cached.workspace_id == workspace_id
+            && cached.version == version
+            && cached.fingerprint == fingerprint
+            && let Some(plan) = self
+                .plan_publication_with_cached_work(
+                    norm_provider,
+                    &source_provider,
+                    record_pub_provider,
+                    &effective_scope,
+                    file,
+                    public,
+                    &cached.work_id,
+                )
+                .await?
+        {
+            let work_id = cached.work_id.clone();
+            let progress = plan
+                .apply(self.library, "publication", version.clone())
+                .await
+                .map_err(|error| {
+                    if error.code == ErrorCode::Aborted {
+                        ProjectionAttemptError::GraphCasConflict {
+                            error,
+                            observed_version: version,
+                        }
+                    } else {
+                        ProjectionAttemptError::Other(error)
+                    }
+                })?;
+            self.finalize_publication_body_scoped(
+                provider,
+                file.account_scope,
+                public,
+                Some(&work_id),
+                None,
+                &progress.version,
+            )
+            .await
+            .map_err(|error| {
+                if error.code == ErrorCode::Aborted && !is_body_conflict_abort(&error) {
+                    ProjectionAttemptError::GraphCasConflict {
+                        error,
+                        observed_version: progress.version.clone(),
+                    }
+                } else {
+                    ProjectionAttemptError::Other(error)
+                }
+            })?;
+            *cache = Some(ProjectedWorkCache {
+                workspace_id,
+                work_id,
+                fingerprint,
+                version: progress.version,
+            });
+            return Ok(());
+        }
+
+        *cache = None;
+        let (work_ref, plan) = self
+            .plan_publication_resolved_with_file_transfers(
+                provider,
+                file,
+                public,
+                None,
+                &BTreeSet::new(),
+                None,
+            )
+            .await?;
+        let progress = plan
+            .apply(self.library, "publication", version.clone())
+            .await
+            .map_err(|error| {
+                if error.code == ErrorCode::Aborted {
+                    ProjectionAttemptError::GraphCasConflict {
+                        error,
+                        observed_version: version,
+                    }
+                } else {
+                    ProjectionAttemptError::Other(error)
+                }
+            })?;
+        let work_id = match work_ref {
+            ItemRef::Id(id) => id,
+            ItemRef::Temp(temp) => progress
+                .created_items
+                .get(&temp)
+                .cloned()
+                .ok_or_else(|| ConnectError::internal("missing created work item"))?,
+        };
         self.finalize_publication_body_scoped(
             provider,
             file.account_scope,
             public,
-            progress.created_items.get("work").map(String::as_str),
+            Some(&work_id),
             progress
                 .created_items
                 .get(WORK_BODY_TEMP_ID)
@@ -1846,6 +2169,23 @@ impl Catalog<'_> {
             &progress.version,
         )
         .await
+        .map_err(|error| {
+            if error.code == ErrorCode::Aborted && !is_body_conflict_abort(&error) {
+                ProjectionAttemptError::GraphCasConflict {
+                    error,
+                    observed_version: progress.version.clone(),
+                }
+            } else {
+                ProjectionAttemptError::Other(error)
+            }
+        })?;
+        *cache = Some(ProjectedWorkCache {
+            workspace_id,
+            work_id,
+            fingerprint,
+            version: progress.version,
+        });
+        Ok(())
     }
 
     /// Write or verify a publication's `trove:work_body` text after applying its
@@ -1997,9 +2337,7 @@ impl Catalog<'_> {
                 .as_deref()
                 .is_some_and(|existing| !existing.is_empty() && existing != body_text)
         {
-            return Err(ConnectError::aborted(
-                "newly created work body was concurrently modified",
-            ));
+            return Err(ConnectError::aborted(BODY_CONFLICT_NEWLY_CREATED));
         }
         if prev_text.as_deref() == Some(body_text) {
             return Ok(());
@@ -2009,7 +2347,14 @@ impl Catalog<'_> {
 
         let after_version = self
             .write_work_body_text(&body_id, body_text, Some(&prev_version))
-            .await?;
+            .await
+            .map_err(|error| {
+                if error.code == ErrorCode::Aborted {
+                    ConnectError::aborted(BODY_CONFLICT_EDIT)
+                } else {
+                    error
+                }
+            })?;
 
         // Post-write linearizability guard (Codex P1-9): if a concurrent graph
         // commit locked `body` while `item_body_edit` was in flight, roll the
@@ -2025,9 +2370,7 @@ impl Catalog<'_> {
                         .write_work_body_text(&body_id, old_text, Some(applied_ver))
                         .await;
                 }
-                return Err(ConnectError::aborted(
-                    "work body became locked concurrently during publication body write",
-                ));
+                return Err(ConnectError::aborted(BODY_CONFLICT_LOCKED));
             }
         }
         Ok(())
@@ -2332,6 +2675,28 @@ impl Catalog<'_> {
         allowed_transfer_file_keys: &BTreeSet<String>,
         variant_key_override: Option<&str>,
     ) -> Result<PublicationPlan, ConnectError> {
+        let (_, plan) = self
+            .plan_publication_resolved_with_file_transfers(
+                provider,
+                publication,
+                metadata,
+                retained_work,
+                allowed_transfer_file_keys,
+                variant_key_override,
+            )
+            .await?;
+        Ok(plan)
+    }
+
+    async fn plan_publication_resolved_with_file_transfers(
+        &self,
+        provider: &str,
+        publication: PublishedFile<'_>,
+        metadata: &PublicationMetadata,
+        retained_work: Option<&Item>,
+        allowed_transfer_file_keys: &BTreeSet<String>,
+        variant_key_override: Option<&str>,
+    ) -> Result<(ItemRef, PublicationPlan), ConnectError> {
         let public = &metadata.0;
         let Some(media) = &public.media else {
             return Err(ConnectError::invalid_argument(
@@ -2399,7 +2764,89 @@ impl Catalog<'_> {
             plan.snapshot_member_edits(self, provider, &effective_scope, metadata)
                 .await?;
         }
-        Ok(plan)
+        Ok((work, plan))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn plan_publication_with_cached_work(
+        &self,
+        provider: &str,
+        source_provider: &str,
+        record_pub_provider: bool,
+        effective_scope: &AccountScope,
+        publication: PublishedFile<'_>,
+        metadata: &PublicationMetadata,
+        cached_work_id: &str,
+    ) -> Result<Option<PublicationPlan>, ConnectError> {
+        let public = &metadata.0;
+        let Some(media) = &public.media else {
+            return Err(ConnectError::invalid_argument(
+                "zero-media publication cannot bind a File item; use project_work_metadata",
+            ));
+        };
+        if identity::is_local_provider(provider)
+            && matches!(
+                public.member_class,
+                MetadataMemberClass::SingleFileTarget { .. }
+            )
+        {
+            return Err(ConnectError::invalid_argument(
+                "local import requires a persisted LocalMemberIdentity (local-member:<uuid>), not a path-derived single-file target",
+            ));
+        }
+        metadata.validate_namespaces(provider, effective_scope)?;
+
+        let scoped_work_key =
+            identity::scoped_work_external_id(provider, effective_scope, &public.work.external_id)?
+                .key()?;
+        let work_item = match self.library.get(cached_work_id.to_owned()).await {
+            Ok(item) => item,
+            Err(error) if error.code == ErrorCode::NotFound => return Ok(None),
+            Err(error) => return Err(error),
+        };
+        if !work_item.summary.alive
+            || !work_item.summary.types.iter().any(|ty| ty == WORK_TYPE)
+            || work_item
+                .properties
+                .get(EXTERNAL_ID_PROPERTY)
+                .and_then(Value::as_str)
+                != Some(scoped_work_key.as_str())
+        {
+            return Ok(None);
+        }
+
+        let file = self.library.get(publication.item_id.into()).await?;
+        if !file.summary.alive || file.summary.kind != ItemContentKind::File {
+            return Err(ConnectError::invalid_argument(
+                "publication requires a live File item",
+            ));
+        }
+        if publication.file.is_some() && file.summary.file.as_ref() != publication.file {
+            return Err(ConnectError::aborted("published File version has changed"));
+        }
+
+        let mut plan = PublicationPlan::default();
+        let work = ItemRef::Id(work_item.summary.id);
+        let empty_transfers = BTreeSet::new();
+        self.publication_member(
+            provider,
+            source_provider,
+            record_pub_provider,
+            effective_scope,
+            publication,
+            public,
+            media,
+            &work,
+            &file,
+            &empty_transfers,
+            None,
+            &mut plan,
+        )
+        .await?;
+        plan.snapshots.insert(file.summary.id, file.properties);
+        plan.snapshot_member_edits(self, provider, effective_scope, metadata)
+            .await?;
+        Ok(Some(plan))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3071,6 +3518,245 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(body_snap.text.as_deref(), Some(original_body.as_str()));
+
+        drop(library);
+        owner.close().await.unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test]
+    async fn projected_work_cache_reuses_work_and_invalidates_on_external_edit() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = weft_core::service::Owner::open(&format!(
+            "sqlite:{}",
+            dir.path().join("pub-work-cache.sqlite").display()
+        ))
+        .await
+        .unwrap();
+        let library = Library::local(owner.clone(), "pub-work-cache-space");
+        let catalog = library.catalog();
+        catalog.initialize().await.unwrap();
+
+        let make_file = |idx: u8| ItemMutation::Create {
+            temp_id: format!("file-{idx}"),
+            kind: ItemContentKind::File,
+            types: vec![FILE_TYPE.into()],
+            title: format!("p{idx:04}.jpg"),
+            properties: ItemProperties::new(),
+            file: Some(ItemFile {
+                hash: format!("{idx:02x}").repeat(32),
+                size: 1024 + u64::from(idx),
+                media_type: "image/jpeg".into(),
+            }),
+        };
+        let created = library
+            .apply(
+                "seed-files".into(),
+                None,
+                vec![make_file(1), make_file(2), make_file(3)],
+            )
+            .await
+            .unwrap();
+        let tags: Vec<String> = (0..30).map(|i| format!("tag-{i:02}")).collect();
+        let make_meta = |ordinal: u64, title: &str| {
+            PublicationMetadata::parse(
+                &serde_json::to_vec(&serde_json::json!({
+                    "author": {
+                        "external_id": {"namespace": "trove.alpha", "value": "author:1"},
+                        "title": "Alpha Author"
+                    },
+                    "work": {
+                        "external_id": {"namespace": "trove.alpha", "value": "work:gallery-1"},
+                        "title": title,
+                    },
+                    "media": {
+                        "external_id": {"namespace": "trove.alpha", "value": format!("work:gallery-1:p:{ordinal}")},
+                        "name": format!("p{ordinal:04}.jpg"),
+                        "kind": "image",
+                        "mime": "image/jpeg",
+                        "page_ordinal": ordinal,
+                    },
+                    "tags": tags,
+                }))
+                .unwrap(),
+            )
+            .unwrap()
+        };
+
+        let mut cache = None;
+        catalog
+            .project_metadata_cached(
+                "trove.alpha",
+                PublishedFile {
+                    item_id: &created.created_items["file-1"],
+                    ..PublishedFile::default()
+                },
+                &make_meta(1, "Original Gallery"),
+                &mut cache,
+            )
+            .await
+            .unwrap();
+        let first_cache = cache.clone().expect("cache populated after page 1");
+        let work_id = first_cache.work_id().to_owned();
+
+        // Page 2 with unchanged catalog version hits the cache fast path and advances version.
+        catalog
+            .project_metadata_cached(
+                "trove.alpha",
+                PublishedFile {
+                    item_id: &created.created_items["file-2"],
+                    ..PublishedFile::default()
+                },
+                &make_meta(2, "Original Gallery"),
+                &mut cache,
+            )
+            .await
+            .unwrap();
+        let second_cache = cache.clone().expect("cache retained after page 2");
+        assert_eq!(second_cache.work_id(), work_id);
+        assert_ne!(second_cache.version, first_cache.version);
+
+        // External edit locks title and advances catalog version, invalidating the cache.
+        catalog
+            .patch_work_metadata(
+                &work_id,
+                &WorkMetadataPatch {
+                    title: Some("User Locked Title".into()),
+                    lock_fields: vec!["title".into()],
+                    ..WorkMetadataPatch::default()
+                },
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+
+        // Page 3 detects version mismatch, falls back cleanly, preserves locked title, and attaches page 3.
+        catalog
+            .project_metadata_cached(
+                "trove.alpha",
+                PublishedFile {
+                    item_id: &created.created_items["file-3"],
+                    ..PublishedFile::default()
+                },
+                &make_meta(3, "Original Gallery"),
+                &mut cache,
+            )
+            .await
+            .unwrap();
+        let third_cache = cache.clone().expect("cache refreshed after page 3");
+        assert_eq!(third_cache.work_id(), work_id);
+
+        let work = library.get(work_id.clone()).await.unwrap();
+        assert_eq!(work.summary.title, "User Locked Title");
+        let artifacts = catalog
+            .children_all(&work_id, WORK_ARTIFACT_RELATION)
+            .await
+            .unwrap();
+        assert_eq!(artifacts.len(), 3);
+        let work_tags = catalog
+            .children_all(&work_id, WORK_TAG_RELATION)
+            .await
+            .unwrap();
+        assert_eq!(work_tags.len(), 30);
+
+        drop(library);
+        owner.close().await.unwrap();
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn project_metadata_retries_past_concurrent_aborts() {
+        let dir = tempfile::tempdir().unwrap();
+        let owner = weft_core::service::Owner::open(&format!(
+            "sqlite:{}",
+            dir.path().join("pub-concurrent-retries.sqlite").display()
+        ))
+        .await
+        .unwrap();
+        let library = Library::local(owner.clone(), "pub-concurrent-space");
+        library.catalog().initialize().await.unwrap();
+
+        let count = 6u8;
+        let mutations: Vec<_> = (1..=count)
+            .map(|idx| ItemMutation::Create {
+                temp_id: format!("file-{idx}"),
+                kind: ItemContentKind::File,
+                types: vec![FILE_TYPE.into()],
+                title: format!("p{idx:04}.jpg"),
+                properties: ItemProperties::new(),
+                file: Some(ItemFile {
+                    hash: format!("{idx:02x}").repeat(32),
+                    size: 512 + u64::from(idx),
+                    media_type: "image/jpeg".into(),
+                }),
+            })
+            .collect();
+        let created = library
+            .apply("seed-concurrent-files".into(), None, mutations)
+            .await
+            .unwrap();
+
+        let mut tasks = Vec::new();
+        for idx in 1..=count {
+            let owner = owner.clone();
+            let file_id = created.created_items[&format!("file-{idx}")].clone();
+            tasks.push(tokio::spawn(async move {
+                let lib = Library::local(owner, "pub-concurrent-space");
+                let meta = PublicationMetadata::parse(
+                    &serde_json::to_vec(&serde_json::json!({
+                        "work": {
+                            "external_id": {"namespace": "trove.alpha", "value": "work:concurrent-1"},
+                            "title": "Concurrent Gallery",
+                        },
+                        "media": {
+                            "external_id": {"namespace": "trove.alpha", "value": format!("work:concurrent-1:p:{idx}")},
+                            "name": format!("p{idx:04}.jpg"),
+                            "kind": "image",
+                            "mime": "image/jpeg",
+                            "page_ordinal": idx,
+                        },
+                        "tags": ["alpha", "beta", "gamma"],
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+                lib.catalog()
+                    .project_metadata(
+                        "trove.alpha",
+                        PublishedFile {
+                            item_id: &file_id,
+                            ..PublishedFile::default()
+                        },
+                        &meta,
+                    )
+                    .await
+            }));
+        }
+        for task in tasks {
+            task.await.unwrap().unwrap();
+        }
+
+        let work = library
+            .catalog()
+            .lookup(
+                Some(WORK_TYPE.into()),
+                ExternalId {
+                    namespace: "trove.alpha".into(),
+                    value: "work:concurrent-1".into(),
+                },
+                String::new(),
+                2,
+            )
+            .await
+            .unwrap();
+        assert_eq!(work.entries.len(), 1);
+        let artifacts = library
+            .catalog()
+            .children_all(&work.entries[0].item.id, WORK_ARTIFACT_RELATION)
+            .await
+            .unwrap();
+        assert_eq!(artifacts.len(), usize::from(count));
 
         drop(library);
         owner.close().await.unwrap();

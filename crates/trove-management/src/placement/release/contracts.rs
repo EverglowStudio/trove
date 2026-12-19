@@ -508,7 +508,9 @@ async fn prepared_lookup_is_complete_or_capacity_and_survives_actual_reopen() {
         let value = store::Binding {
             executor: store::BUILTIN.into(),
             capture_writeback: None,
+            capture_replay: None,
             view: None,
+            view_frozen: false,
             start_on_submit: false,
             recovery_start: None,
             source_id: p.intent.source_id.clone(),

@@ -221,9 +221,14 @@ async fn dispatch(
         if needs_projection {
             let library = manager.store.library(&binding.request.space.workspace_id)?;
             manager
-                .publication_consumer(binding)
-                .await
-                .drain(&library, manager.ingest.jobs(), &binding.request)
+                .publication_consumer_checked(binding)
+                .await?
+                .drain_with_retry(
+                    &library,
+                    manager.ingest.jobs(),
+                    &binding.request,
+                    &manager.stop,
+                )
                 .await
                 .map_err(ProjectionFailure::into_error)?;
             did_work = true;

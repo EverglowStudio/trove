@@ -383,6 +383,13 @@ enum JobCommand {
     #[command(about = "从 stdin 读取 Submit JSON，默认立即启动；start=false 可延后启动")]
     Submit,
     Start(StartArgs),
+    #[command(about = "重试失败的非订阅任务；若插件版本已更新则自动在同源上用新版插件启动新任务")]
+    Retry(RetryArgs),
+    #[command(about = "补投影已下载但尚未写入 Catalog 的目标（零重新下载）")]
+    RepairProjections {
+        #[arg(long, value_name = "COMMAND_ID")]
+        command_id: Option<String>,
+    },
     #[command(about = "观察当前执行；阶段写 stderr、最终 Job JSON 写 stdout；中断只停止观察")]
     Observe {
         command_id: String,
@@ -480,6 +487,21 @@ struct StartArgs {
         help = "Canonical identity of the Capture's only media"
     )]
     media_id: Option<String>,
+}
+#[derive(Args)]
+#[command(group(clap::ArgGroup::new("route").required(false).args(["local", "direct", "node", "pool"])))]
+struct RetryArgs {
+    command_id: String,
+    #[arg(long)]
+    local: bool,
+    #[arg(long)]
+    direct: bool,
+    #[arg(long)]
+    node: Option<String>,
+    #[arg(long)]
+    pool: Option<String>,
+    #[arg(long, help = "接纳后立即返回 Job JSON，不等待执行结束")]
+    return_on_admission: bool,
 }
 #[derive(Subcommand)]
 enum PluginCommand {
@@ -1406,6 +1428,36 @@ where
                 ..Default::default()
             }
         ),
+        Command::Job(JobCommand::RepairProjections { command_id }) => call!(
+            repair_projections,
+            RepairProjectionsRequest {
+                command_id,
+                ..Default::default()
+            }
+        ),
+        Command::Job(JobCommand::Retry(r)) => {
+            let selection = if r.local {
+                Some(route_choice::Selection::Local(true))
+            } else if r.direct {
+                Some(route_choice::Selection::Direct(true))
+            } else if let Some(node) = r.node {
+                Some(route_choice::Selection::Node(node))
+            } else {
+                r.pool.map(route_choice::Selection::Pool)
+            };
+            let request = RetryJobRequest {
+                command_id: r.command_id,
+                route: selection
+                    .map(|selection| RouteChoice {
+                        selection: Some(selection),
+                        ..Default::default()
+                    })
+                    .into(),
+                return_on_admission: r.return_on_admission,
+                ..Default::default()
+            };
+            call!(retry_job, request)
+        }
         Command::Job(JobCommand::Start(r)) => {
             let selection = if r.local {
                 route_choice::Selection::Local(true)

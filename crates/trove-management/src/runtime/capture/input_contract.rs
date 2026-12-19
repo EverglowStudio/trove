@@ -323,7 +323,10 @@ async fn reopen_recovers_each_original_target_when_the_capture_owner_missed_its_
             .claim(key, &store.node_id, "capture-fixture", 60_000)
             .await
             .unwrap();
-        store.enroll_capture_writeback(&binding).await.unwrap();
+        store
+            .enroll_capture_writeback(&binding, false)
+            .await
+            .unwrap();
         let root = jobs.record_root(&claim, target.clone()).await.unwrap().key;
         jobs.pin_publication(&claim, &root).await.unwrap();
         let stage = format!("{}.part", id());
@@ -445,7 +448,10 @@ async fn zero_file_paused_and_completed_captures_leave_the_pending_index() {
             .claim(key, &store.node_id, "capture-fixture", 60_000)
             .await
             .unwrap();
-        store.enroll_capture_writeback(&binding).await.unwrap();
+        store
+            .enroll_capture_writeback(&binding, false)
+            .await
+            .unwrap();
         if completed {
             let target = SourceTarget {
                 id: source.remote_id.clone(),
@@ -485,7 +491,9 @@ async fn zero_file_paused_and_completed_captures_leave_the_pending_index() {
                 ..Default::default()
             };
             assert!(matches!(
-                store.remember_start(&request, false).await,
+                store
+                    .remember_start(&request, false, false, None, None)
+                    .await,
                 Err(Error::Conflict)
             ));
         }
@@ -779,7 +787,10 @@ async fn directory_capture_writeback_settles_without_conflict_and_allows_compact
         .claim(key, &store.node_id, "capture-dir-fixture", 60_000)
         .await
         .unwrap();
-    store.enroll_capture_writeback(&binding).await.unwrap();
+    store
+        .enroll_capture_writeback(&binding, false)
+        .await
+        .unwrap();
 
     let root_target = SourceTarget {
         id: src.remote_id.clone(),
@@ -1402,6 +1413,225 @@ async fn fallback_node_account_enforces_64_account_cutoff_before_reading_credent
             .is_none()
     );
 
+    drop(store);
+    platform.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn capture_replay_spec_strictly_rejects_secret_headers_and_round_trips_binding() {
+    use trove_browser_contract::CapturedHeader;
+
+    let platform = Store::open("sqlite::memory:").await.unwrap();
+    let store = ManagementStore::open(&platform).await.unwrap();
+
+    // 1. Generic browser capture with cookie or authorization MUST return None.
+    for secret_header in [
+        ("cookie", "sid=super-secret-cookie-123"),
+        ("Authorization", "Bearer super-secret-token-456"),
+        ("x-custom-session", "opaque-secret-789"),
+    ] {
+        let mut cap = capture("browser");
+        cap.media[0].headers.values.push(CapturedHeader {
+            name: secret_header.0.into(),
+            value: secret_header.1.into(),
+        });
+        let mid = media_id(&cap, &cap.media[0]).unwrap();
+        assert!(
+            store::CaptureReplaySpec::from_capture(&cap, &mid, &RouteSelection::Direct, false)
+                .is_none(),
+            "generic browser capture carrying {} must never produce a replay spec",
+            secret_header.0
+        );
+        assert!(
+            store::CaptureReplaySpec::from_capture(&cap, &mid, &RouteSelection::Direct, true)
+                .is_none(),
+            "generic browser capture must never strip secrets even with account flag"
+        );
+    }
+
+    // 2. Cookie-free generic browser capture with only allowlisted headers succeeds and round-trips through SQL Binding.
+    let mut public_cap = capture("browser");
+    public_cap.page.headers = Some(ScopedHeaders {
+        origin: "https://capture.invalid".into(),
+        values: vec![
+            CapturedHeader {
+                name: "user-agent".into(),
+                value: "SyntheticAgent/1.0".into(),
+            },
+            CapturedHeader {
+                name: "accept-language".into(),
+                value: "en-US".into(),
+            },
+        ],
+    });
+    public_cap.media[0].headers.values.push(CapturedHeader {
+        name: "referer".into(),
+        value: "https://capture.invalid/page".into(),
+    });
+    let public_mid = media_id(&public_cap, &public_cap.media[0]).unwrap();
+    let public_spec = store::CaptureReplaySpec::from_capture(
+        &public_cap,
+        &public_mid,
+        &RouteSelection::Direct,
+        false,
+    )
+    .expect("cookie-free generic browser capture must produce a replay spec");
+    let src = source(&store, &public_cap);
+    put_source(&store, &src, 0).await;
+    let binding = bind(&store, &src).await;
+    let req = Start {
+        command_id: binding.request.key.command_id.clone(),
+        anonymous: true,
+        route: Some(RouteChoice {
+            selection: Some(route_choice::Selection::Direct(true)),
+            ..Default::default()
+        })
+        .into(),
+        ..Default::default()
+    };
+    store
+        .remember_start(&req, true, false, Some(&public_spec), None)
+        .await
+        .unwrap();
+    let reloaded = store
+        .binding(&binding.request.key.command_id)
+        .await
+        .unwrap();
+    let saved_spec = reloaded
+        .capture_replay
+        .expect("capture_replay persisted on Binding");
+    assert_eq!(saved_spec.provider, "browser");
+    assert_eq!(saved_spec.media_id, public_mid);
+    assert_eq!(saved_spec.route, store::ReplayRouteSelection::Direct);
+
+    // 3. Named provider capture carrying ephemeral cookies: rejected unless node account is ready,
+    // and when allowed strips ALL non-allowlisted headers so zero secrets exist in serialized JSON.
+    let mut named_cap = capture("alpha");
+    named_cap.page.headers = Some(ScopedHeaders {
+        origin: "https://capture.invalid".into(),
+        values: vec![
+            CapturedHeader {
+                name: "cookie".into(),
+                value: "session=MUST_NEVER_PERSIST_999".into(),
+            },
+            CapturedHeader {
+                name: "user-agent".into(),
+                value: "SyntheticAgent/1.0".into(),
+            },
+        ],
+    });
+    named_cap.media[0].headers.values.push(CapturedHeader {
+        name: "cookie".into(),
+        value: "session=MUST_NEVER_PERSIST_999".into(),
+    });
+    let named_mid = media_id(&named_cap, &named_cap.media[0]).unwrap();
+    assert!(
+        store::CaptureReplaySpec::from_capture(
+            &named_cap,
+            &named_mid,
+            &RouteSelection::Direct,
+            false
+        )
+        .is_none()
+    );
+    let mut stripped = store::CaptureReplaySpec::from_capture(
+        &named_cap,
+        &named_mid,
+        &RouteSelection::Direct,
+        true,
+    )
+    .expect("named provider with ready node account strips ephemeral cookies");
+    let serialized = serde_json::to_string(&stripped).unwrap();
+    assert!(!serialized.contains("MUST_NEVER_PERSIST_999"));
+    assert!(!serialized.contains("cookie"));
+    assert_eq!(stripped.page.headers.as_ref().unwrap().values.len(), 1);
+    assert!(stripped.media[0].headers.values.is_empty());
+
+    // 4. Tampering a CaptureReplaySpec with a secret header fails validate_non_secret with Error::Schema.
+    stripped.media[0].headers.values.push(CapturedHeader {
+        name: "authorization".into(),
+        value: "Bearer tampered".into(),
+    });
+    assert!(matches!(
+        stripped.validate_non_secret("trove.alpha", &named_mid),
+        Err(Error::Schema)
+    ));
+
+    // 5. Private tokens in media URL, signed referer URL, or URL fragment MUST return None (P0 #1).
+    let mut tokenized_media = capture("browser");
+    tokenized_media.media[0].url = "https://capture.invalid/file?access_token=PRIVATE_TOKEN".into();
+    let tok_mid = media_id(&tokenized_media, &tokenized_media.media[0]).unwrap();
+    assert!(
+        store::CaptureReplaySpec::from_capture(
+            &tokenized_media,
+            &tok_mid,
+            &RouteSelection::Direct,
+            false
+        )
+        .is_none()
+    );
+
+    let mut signed_referer = capture("browser");
+    signed_referer.media[0].headers.values.push(CapturedHeader {
+        name: "referer".into(),
+        value: "https://capture.invalid/page?Signature=SECRET_SIG".into(),
+    });
+    let ref_mid = media_id(&signed_referer, &signed_referer.media[0]).unwrap();
+    assert!(
+        store::CaptureReplaySpec::from_capture(
+            &signed_referer,
+            &ref_mid,
+            &RouteSelection::Direct,
+            false
+        )
+        .is_none()
+    );
+
+    // 6. External Start on an already-Failed capture cannot attach or replace capture_replay (P1 #3).
+    let jobs = weft_ingest::jobs::JobStore::new(&platform);
+    let failed_binding = bind(&store, &src).await;
+    let claim = jobs
+        .claim(
+            &failed_binding.request.key,
+            &store.node_id,
+            "worker-1",
+            60_000,
+        )
+        .await
+        .unwrap();
+    jobs.fail(
+        &claim,
+        weft_ingest::jobs::JobFailure {
+            kind: weft_ingest::jobs::FailureKind::Provider,
+            operation: "read".into(),
+            detail: "synthetic failure".into(),
+        },
+    )
+    .await
+    .unwrap();
+    let external_req = Start {
+        command_id: failed_binding.request.key.command_id.clone(),
+        anonymous: true,
+        route: Some(RouteChoice {
+            selection: Some(route_choice::Selection::Direct(true)),
+            ..Default::default()
+        })
+        .into(),
+        ..Default::default()
+    };
+    assert!(matches!(
+        store
+            .remember_start(&external_req, true, false, Some(&public_spec), None)
+            .await,
+        Err(Error::Conflict)
+    ));
+    let untouched = store
+        .binding(&failed_binding.request.key.command_id)
+        .await
+        .unwrap();
+    assert!(untouched.capture_replay.is_none());
+
+    drop(jobs);
     drop(store);
     platform.close().await.unwrap();
 }

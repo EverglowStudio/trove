@@ -171,6 +171,8 @@ pub(super) fn project(
                             | "get_job"
                             | "list_jobs"
                             | "start_job"
+                            | "retry_job"
+                            | "repair_projections"
                             | "cancel_job"
                             | "wait_job"
                             | "pause_job"

@@ -1075,7 +1075,10 @@ impl BridgeRuntime {
     ) -> BridgeResult {
         if !matches!(
             action,
-            BridgeJobAction::Cancel | BridgeJobAction::Pause | BridgeJobAction::Resume
+            BridgeJobAction::Cancel
+                | BridgeJobAction::Pause
+                | BridgeJobAction::Resume
+                | BridgeJobAction::Retry
         ) {
             return BridgeResult::Error {
                 code: BridgeErrorCode::InvalidRequest,
@@ -1106,7 +1109,21 @@ impl BridgeRuntime {
                     .resume_in_workspace(command_id, workspace)
                     .await
                     .map_err(map_management_error),
-                BridgeJobAction::Retry => Err(BridgeErrorCode::InvalidRequest),
+                BridgeJobAction::Retry => {
+                    let req = api::RetryJobRequest {
+                        command_id: command_id.to_owned(),
+                        return_on_admission: true,
+                        ..Default::default()
+                    };
+                    match self.management.retry_job(req).await {
+                        Ok((target_command_id, _)) => self
+                            .management
+                            .job(&target_command_id)
+                            .await
+                            .map_err(map_management_error),
+                        Err(err) => Err(map_management_error(err)),
+                    }
+                }
             };
             match outcome {
                 Ok(job) => BridgeResult::JobUpdated {
@@ -1140,10 +1157,12 @@ impl BridgeRuntime {
                     tokio::time::timeout(RPC_TIMEOUT, remote.rpc.resume_job(key)).await
                 }
                 BridgeJobAction::Retry => {
-                    return BridgeResult::Error {
-                        code: BridgeErrorCode::InvalidRequest,
-                        block_reason: None,
+                    let req = api::RetryJobRequest {
+                        command_id: command_id.to_owned(),
+                        return_on_admission: true,
+                        ..Default::default()
                     };
+                    tokio::time::timeout(RPC_TIMEOUT, remote.rpc.retry_job(req)).await
                 }
             };
             match rpc_result {

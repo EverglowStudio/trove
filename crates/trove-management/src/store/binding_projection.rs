@@ -79,6 +79,17 @@ fn validate(value: &Binding) -> Result<()> {
             return Err(Error::Schema);
         }
     }
+    if let Some(replay) = &value.capture_replay {
+        if value.placement.is_some()
+            || value.recovery_start.is_some()
+            || value.request.incremental.is_some()
+        {
+            return Err(Error::Schema);
+        }
+        replay
+            .validate_non_secret(&value.request.plugin_id, &value.request.source)
+            .map_err(|_| Error::Schema)?;
+    }
     match &value.placement {
         Some(placement) => placement.validate_binding(value).map_err(|_| Error::Schema),
         None if value.request.expected_root.is_none() => Ok(()),

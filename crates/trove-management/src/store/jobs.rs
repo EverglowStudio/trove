@@ -1,7 +1,357 @@
 use super::{entities::binding, *};
 use sea_orm::ActiveModelTrait;
+use trove_browser_contract::{
+    Capture, CapturedMedia, CapturedPage, CapturedPageMetadata, ObservedSnapshot, ScopedHeaders,
+    VERSION as CAPTURE_VERSION, media_id as capture_media_id, page_id as capture_page_id,
+};
 use weft_ingest::jobs::{JobKey as DurableKey, JobRecord, SubmitJob};
+use weft_route::RouteSelection;
 use weft_storage::items::ItemSpaceKey;
+
+/// Strict allowlist of non-secret HTTP request headers permitted in a persisted
+/// `CaptureReplaySpec`. Cookies, `authorization`, and any custom/session tokens
+/// are strictly excluded and rejected at validation time.
+pub(crate) const ALLOWED_REPLAY_HEADERS: &[&str] = &[
+    "user-agent",
+    "accept",
+    "accept-language",
+    "referer",
+    "origin",
+];
+
+const MAX_CAPTURE_REPLAY_BINDING_BYTES: usize = MAX_CONTEXT_BYTES + MAX_RECORD_BYTES;
+
+pub(crate) fn is_allowed_replay_header(name: &str) -> bool {
+    let lower = name.trim().to_ascii_lowercase();
+    ALLOWED_REPLAY_HEADERS.contains(&lower.as_str())
+}
+
+pub(crate) fn capture_has_non_allowlisted_headers(capture: &Capture) -> bool {
+    let page_has = capture.page.headers.as_ref().is_some_and(|headers| {
+        headers
+            .values
+            .iter()
+            .any(|header| !is_allowed_replay_header(&header.name))
+    });
+    let media_has = capture.media.iter().any(|media| {
+        media
+            .headers
+            .values
+            .iter()
+            .any(|header| !is_allowed_replay_header(&header.name))
+    });
+    page_has || media_has
+}
+
+fn filter_non_secret_headers(headers: &ScopedHeaders) -> ScopedHeaders {
+    ScopedHeaders {
+        origin: headers.origin.clone(),
+        values: headers
+            .values
+            .iter()
+            .filter(|header| is_allowed_replay_header(&header.name))
+            .cloned()
+            .collect(),
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", content = "id", rename_all = "snake_case")]
+pub(crate) enum ReplayRouteSelection {
+    Direct,
+    Node(String),
+    Pool(String),
+}
+
+impl ReplayRouteSelection {
+    pub(crate) fn from_route_selection(selection: &RouteSelection) -> Option<Self> {
+        match selection {
+            RouteSelection::Direct => Some(Self::Direct),
+            RouteSelection::Node(id) => Some(Self::Node(id.clone())),
+            RouteSelection::Pool(id) => Some(Self::Pool(id.clone())),
+        }
+    }
+
+    pub(crate) fn from_route_choice(choice: &RouteChoice) -> Result<Self> {
+        match choice.selection.as_ref() {
+            Some(route_choice::Selection::Direct(true)) => Ok(Self::Direct),
+            Some(route_choice::Selection::Node(id)) => {
+                weft_route::validate_route_id(id)
+                    .map_err(|_| Error::Invalid("invalid retry route node id"))?;
+                Ok(Self::Node(id.clone()))
+            }
+            Some(route_choice::Selection::Pool(id)) => {
+                weft_route::validate_route_id(id)
+                    .map_err(|_| Error::Invalid("invalid retry route pool id"))?;
+                Ok(Self::Pool(id.clone()))
+            }
+            _ => Err(Error::Invalid("retry route requires direct, node or pool")),
+        }
+    }
+
+    pub(crate) fn to_route_selection(&self) -> RouteSelection {
+        match self {
+            Self::Direct => RouteSelection::Direct,
+            Self::Node(id) => RouteSelection::Node(id.clone()),
+            Self::Pool(id) => RouteSelection::Pool(id.clone()),
+        }
+    }
+
+    pub(crate) fn to_route_choice(&self) -> RouteChoice {
+        RouteChoice {
+            selection: Some(match self {
+                Self::Direct => route_choice::Selection::Direct(true),
+                Self::Node(id) => route_choice::Selection::Node(id.clone()),
+                Self::Pool(id) => route_choice::Selection::Pool(id.clone()),
+            }),
+            ..Default::default()
+        }
+    }
+
+    pub(crate) fn validate(&self) -> Result<()> {
+        match self {
+            Self::Direct => Ok(()),
+            Self::Node(id) | Self::Pool(id) => {
+                weft_route::validate_route_id(id).map_err(|_| Error::Schema)
+            }
+        }
+    }
+}
+
+/// Strictly secret-free durable browser capture replay specification.
+///
+/// Persisted on `Binding` only when all retained headers pass `ALLOWED_REPLAY_HEADERS`.
+/// Ephemeral cookies and `authorization` headers are never stored; account-backed
+/// providers attach fresh live credentials from the Management credential store on retry.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct CaptureReplaySpec {
+    pub provider: String,
+    pub media_id: String,
+    pub route: ReplayRouteSelection,
+    pub page: CapturedPage,
+    pub media: Vec<CapturedMedia>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_metadata: Option<CapturedPageMetadata>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub selected_asset_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_snapshot: Option<ObservedSnapshot>,
+}
+
+impl CaptureReplaySpec {
+    pub(crate) fn from_capture(
+        capture: &Capture,
+        media_id: &str,
+        route: &RouteSelection,
+        allow_stripped_for_node_account: bool,
+    ) -> Option<Self> {
+        let route = ReplayRouteSelection::from_route_selection(route)?;
+        let has_non_allowlisted = capture_has_non_allowlisted_headers(capture);
+        if has_non_allowlisted
+            && (!allow_stripped_for_node_account
+                || capture.provider == "browser"
+                || capture.observed_snapshot.is_some())
+        {
+            return None;
+        }
+        let spec = Self {
+            provider: capture.provider.clone(),
+            media_id: media_id.to_owned(),
+            route,
+            page: CapturedPage {
+                url: capture.page.url.clone(),
+                title: capture.page.title.clone(),
+                source_key: capture.page.source_key.clone(),
+                headers: capture.page.headers.as_ref().map(filter_non_secret_headers),
+            },
+            media: capture
+                .media
+                .iter()
+                .map(|item| CapturedMedia {
+                    url: item.url.clone(),
+                    display_name: item.display_name.clone(),
+                    source_key: item.source_key.clone(),
+                    headers: filter_non_secret_headers(&item.headers),
+                })
+                .collect(),
+            page_metadata: capture.page_metadata.clone(),
+            selected_asset_ids: capture.selected_asset_ids.clone(),
+            observed_snapshot: capture.observed_snapshot.clone(),
+        };
+        let plugin_id = format!("trove.{}", capture.provider);
+        spec.validate_non_secret(&plugin_id, media_id)
+            .ok()
+            .map(|()| spec)
+    }
+
+    pub(crate) fn with_route(&self, route: ReplayRouteSelection) -> Self {
+        let mut cloned = self.clone();
+        cloned.route = route;
+        cloned
+    }
+
+    pub(crate) fn materialize_capture(&self, now_ms: u64) -> Result<Capture> {
+        let capture = Capture {
+            version: CAPTURE_VERSION,
+            capture_id: uuid::Uuid::now_v7().to_string(),
+            provider: self.provider.clone(),
+            captured_at_ms: now_ms,
+            expires_at_ms: now_ms.saturating_add(trove_browser_contract::MAX_LIFETIME_MS),
+            page: self.page.clone(),
+            media: self.media.clone(),
+            page_metadata: self.page_metadata.clone(),
+            selected_asset_ids: self.selected_asset_ids.clone(),
+            observed_snapshot: self.observed_snapshot.clone(),
+        };
+        capture.validate(now_ms).map_err(|_| Error::Schema)?;
+        Ok(capture)
+    }
+
+    pub(crate) fn validate_non_secret(&self, plugin_id: &str, source: &str) -> Result<()> {
+        use trove_core::library::catalog::facts::{validate_public_text, validate_public_url};
+
+        fn check_public_url(raw: &str, field: &str) -> Result<()> {
+            validate_public_url(raw, field).map_err(|_| Error::Schema)?;
+            let parsed = reqwest::Url::parse(raw).map_err(|_| Error::Schema)?;
+            if parsed.fragment().is_some() {
+                return Err(Error::Schema);
+            }
+            Ok(())
+        }
+        fn check_public_text(raw: &str, field: &str) -> Result<()> {
+            validate_public_text(raw, field).map_err(|_| Error::Schema)
+        }
+        fn check_scoped_headers(headers: &ScopedHeaders) -> Result<()> {
+            check_public_url(&headers.origin, "capture replay header origin")?;
+            for header in &headers.values {
+                if !is_allowed_replay_header(&header.name) {
+                    return Err(Error::Schema);
+                }
+                let lower = header.name.trim().to_ascii_lowercase();
+                if matches!(lower.as_str(), "referer" | "origin") {
+                    check_public_url(&header.value, "capture replay header url")?;
+                } else {
+                    check_public_text(&header.value, "capture replay header value")?;
+                }
+            }
+            Ok(())
+        }
+
+        if format!("trove.{}", self.provider) != plugin_id || self.media_id != source {
+            return Err(Error::Schema);
+        }
+        self.route.validate()?;
+
+        check_public_url(&self.page.url, "capture replay page url")?;
+        check_public_text(&self.page.title, "capture replay page title")?;
+        if let Some(key) = &self.page.source_key {
+            check_public_text(key, "capture replay page source key")?;
+        }
+        if let Some(headers) = &self.page.headers {
+            check_scoped_headers(headers)?;
+        }
+        for item in &self.media {
+            check_public_url(&item.url, "capture replay media url")?;
+            check_public_text(&item.display_name, "capture replay media display name")?;
+            if let Some(key) = &item.source_key {
+                check_public_text(key, "capture replay media source key")?;
+            }
+            check_scoped_headers(&item.headers)?;
+        }
+        if let Some(meta) = &self.page_metadata {
+            if let Some(title) = &meta.title {
+                check_public_text(title, "capture replay metadata title")?;
+            }
+            if let Some(author) = &meta.author {
+                check_public_text(author, "capture replay metadata author")?;
+            }
+            if let Some(summary) = &meta.summary {
+                check_public_text(summary, "capture replay metadata summary")?;
+            }
+            if let Some(published_at) = &meta.published_at {
+                check_public_text(published_at, "capture replay metadata published_at")?;
+            }
+            for tag in &meta.tags {
+                check_public_text(tag, "capture replay metadata tag")?;
+            }
+            if let Some(canonical_url) = &meta.canonical_url {
+                check_public_url(canonical_url, "capture replay metadata canonical_url")?;
+            }
+        }
+        for asset_id in &self.selected_asset_ids {
+            check_public_text(asset_id, "capture replay selected asset id")?;
+        }
+        if let Some(snapshot) = &self.observed_snapshot {
+            check_public_text(&snapshot.schema, "capture replay snapshot schema")?;
+            check_public_text(&snapshot.work_id, "capture replay snapshot work_id")?;
+            check_public_url(
+                &snapshot.canonical_url,
+                "capture replay snapshot canonical_url",
+            )?;
+            if let Some(author) = &snapshot.author {
+                check_public_text(&author.id, "capture replay snapshot author id")?;
+                if let Some(name) = &author.display_name {
+                    check_public_text(name, "capture replay snapshot author display_name")?;
+                }
+                if let Some(handle) = &author.handle {
+                    check_public_text(handle, "capture replay snapshot author handle")?;
+                }
+                if let Some(profile_url) = &author.profile_url {
+                    check_public_url(profile_url, "capture replay snapshot author profile_url")?;
+                }
+            }
+            if let Some(title) = &snapshot.title {
+                check_public_text(title, "capture replay snapshot title")?;
+            }
+            if let Some(body) = &snapshot.body {
+                check_public_text(body, "capture replay snapshot body")?;
+            }
+            if let Some(published_at) = &snapshot.published_at {
+                check_public_text(published_at, "capture replay snapshot published_at")?;
+            }
+            for tag in &snapshot.tags {
+                check_public_text(tag, "capture replay snapshot tag")?;
+            }
+            for asset in &snapshot.assets {
+                check_public_text(&asset.asset_id, "capture replay snapshot asset_id")?;
+                check_public_url(&asset.url, "capture replay snapshot asset url")?;
+                if let Some(name) = &asset.display_name {
+                    check_public_text(name, "capture replay snapshot asset display_name")?;
+                }
+                if let Some(mime) = &asset.mime_type {
+                    check_public_text(mime, "capture replay snapshot asset mime_type")?;
+                }
+            }
+        }
+
+        let encoded = serde_json::to_vec(self).map_err(|_| Error::Schema)?;
+        if encoded.len() > MAX_CONTEXT_BYTES {
+            return Err(Error::Schema);
+        }
+        let sample = self.materialize_capture(1_700_000_000_000)?;
+        let matches_single_media = sample.media.len() == 1
+            && capture_media_id(&sample, &sample.media[0]).map_err(|_| Error::Schema)?
+                == self.media_id;
+        let matches_observed_snapshot = sample.provider != "browser"
+            && sample.observed_snapshot.as_ref().is_some_and(|snapshot| {
+                let page_match = capture_page_id(&sample)
+                    .map(|pid| pid == self.media_id)
+                    .unwrap_or(false);
+                let work_match = self.media_id == snapshot.work_id
+                    || self.media_id == format!("{}:work:{}", sample.provider, snapshot.work_id);
+                page_match || work_match
+            });
+        if !matches_single_media && !matches_observed_snapshot {
+            return Err(Error::Schema);
+        }
+        Ok(())
+    }
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
 
 #[derive(Clone, serde::Serialize, serde::Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -16,7 +366,11 @@ pub(crate) struct Binding {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture_writeback: Option<CaptureWriteback>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capture_replay: Option<CaptureReplaySpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub view: Option<trove_core::library::views::ProviderViewSpec>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub view_frozen: bool,
 }
 
 #[derive(Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
@@ -146,14 +500,24 @@ impl ManagementStore {
 
     /// Persist the product binding and its ingest submission in one transaction.
     pub(crate) async fn bind_job(&self, submit: Submit) -> Result<(Binding, JobRecord)> {
-        self.bind_submission(submit, None).await
+        self.bind_submission(submit, None, None, None, None).await
+    }
+    pub(crate) async fn bind_retry_job(
+        &self,
+        submit: Submit,
+        capture_replay: Option<CaptureReplaySpec>,
+        recovery_start: Option<Start>,
+        frozen_view: Option<Option<trove_core::library::views::ProviderViewSpec>>,
+    ) -> Result<(Binding, JobRecord)> {
+        self.bind_submission(submit, None, capture_replay, recovery_start, frozen_view)
+            .await
     }
     pub(crate) async fn bind_file_job(
         &self,
         submit: Submit,
         placement: Option<crate::placement::PlacementIntent>,
     ) -> Result<Binding> {
-        self.bind_submission(submit, placement)
+        self.bind_submission(submit, placement, None, None, None)
             .await
             .map(|(binding, _)| binding)
     }
@@ -162,6 +526,9 @@ impl ManagementStore {
         &self,
         mut submit: Submit,
         placement: Option<crate::placement::PlacementIntent>,
+        initial_capture_replay: Option<CaptureReplaySpec>,
+        initial_recovery_start: Option<Start>,
+        initial_frozen_view: Option<Option<trove_core::library::views::ProviderViewSpec>>,
     ) -> Result<(Binding, JobRecord)> {
         validate::known_fields(&submit)?;
         let key = job_key(&submit.command_id)?;
@@ -244,16 +611,23 @@ impl ManagementStore {
                 &source.workspace_id,
                 &self.node_id,
             )?;
+            let (view, view_frozen) = match initial_frozen_view {
+                Some(view) => (view, true),
+                None => (None, false),
+            };
             let mut binding = Binding {
                 executor: executor(defaults.as_ref())?,
                 start_on_submit,
-                recovery_start: start_on_submit
-                    .then(|| anonymous_start(&submit.command_id, &source.provider)),
+                recovery_start: initial_recovery_start.or_else(|| {
+                    start_on_submit.then(|| anonymous_start(&submit.command_id, &source.provider))
+                }),
                 source_id: source.id,
                 source_revision: revision,
                 placement: None,
                 capture_writeback: None,
-                view: None,
+                capture_replay: initial_capture_replay,
+                view,
+                view_frozen,
                 request: SubmitJob {
                     key,
                     incremental: None,
@@ -310,9 +684,17 @@ impl ManagementStore {
         };
         finish(tx, result).await
     }
-    /// Only selectors are restartable. Browser envelopes and per-call plugin
-    /// context stay in the live capture owner and are never written to SQL.
-    pub(crate) async fn remember_start(&self, start: &Start, captured: bool) -> Result<()> {
+    /// Only selectors and strictly secret-free capture replay specs are persisted.
+    /// Raw browser cookies/authorization headers and per-call plugin context stay
+    /// in the live owner and are never written to SQL.
+    pub(crate) async fn remember_start(
+        &self,
+        start: &Start,
+        captured: bool,
+        is_replay_retry: bool,
+        capture_replay: Option<&CaptureReplaySpec>,
+        frozen_view: Option<Option<&trove_core::library::views::ProviderViewSpec>>,
+    ) -> Result<()> {
         let selectors = if captured || !start.context_json.is_empty() {
             None
         } else {
@@ -338,12 +720,81 @@ impl ManagementStore {
                     _ => Err(Error::Conflict),
                 };
             }
+            if captured {
+                let job =
+                    weft_ingest::JobStore::query_connection(&tx, &binding.request.key).await?;
+                if !is_replay_retry {
+                    match &job {
+                        JobRecord::Full(snapshot)
+                            if snapshot.state == weft_ingest::JobState::Pending
+                                && snapshot.attempt == 0 => {}
+                        record
+                            if matches!(
+                                record.state(),
+                                weft_ingest::JobState::Completed | weft_ingest::JobState::Cancelled
+                            ) =>
+                        {
+                            return Ok(());
+                        }
+                        _ => return Err(Error::Conflict),
+                    }
+                } else {
+                    let valid = matches!(
+                        &job,
+                        JobRecord::Full(snapshot)
+                            if (snapshot.state == weft_ingest::JobState::Pending
+                                && snapshot.attempt == 0)
+                                || (snapshot.state == weft_ingest::JobState::Failed
+                                    && snapshot.attempt >= 1)
+                    );
+                    if !valid {
+                        return Err(Error::Conflict);
+                    }
+                }
+            }
             weft_ingest::jobs::JobStore::resume_by_user_in_transaction(&tx, &binding.request.key)
                 .await?;
-            if binding.recovery_start == selectors {
+            let mut changed = false;
+            if binding.recovery_start != selectors {
+                binding.recovery_start = selectors;
+                changed = true;
+            }
+            if let Some(replay) = capture_replay {
+                if let Some(existing) = &binding.capture_replay {
+                    if !is_replay_retry {
+                        return Err(Error::Conflict);
+                    }
+                    // Internal retries may update only the authorized route; all other
+                    // capture fields remain immutable from the original admission.
+                    let existing_bytes = serde_json::to_vec(existing).map_err(|_| Error::Schema)?;
+                    let normalized_bytes =
+                        serde_json::to_vec(&replay.with_route(existing.route.clone()))
+                            .map_err(|_| Error::Schema)?;
+                    if existing_bytes != normalized_bytes {
+                        return Err(Error::Conflict);
+                    }
+                    if existing.route != replay.route {
+                        binding.capture_replay = Some(existing.with_route(replay.route.clone()));
+                        changed = true;
+                    }
+                } else if is_replay_retry {
+                    return Err(Error::Conflict);
+                } else {
+                    binding.capture_replay = Some(replay.clone());
+                    changed = true;
+                }
+            }
+            if let Some(view_opt) = frozen_view
+                && !binding.view_frozen
+                && binding.request.incremental.is_none()
+            {
+                binding.view = view_opt.cloned();
+                binding.view_frozen = true;
+                changed = true;
+            }
+            if !changed {
                 return Ok(());
             }
-            binding.recovery_start = selectors;
             let mut active: binding::ActiveModel = row.into();
             binding_projection::set(&mut active, &binding)?;
             active.update(&tx).await?;
@@ -763,11 +1214,19 @@ impl ManagementStore {
     }
 }
 
-// Only placement binding envelopes use the existing one-MiB control budget.
+// Only placement/incremental bindings use the existing one-MiB control budget,
+// and secret-free capture replay bindings use the bounded capture context budget.
 // The ordinary record limit and all public record mutation limits stay unchanged.
 pub(crate) fn encode_binding(binding: &Binding) -> Result<Vec<u8>> {
     if binding.placement.is_none() && binding.request.incremental.is_none() {
-        return encode(binding);
+        if binding.capture_replay.is_none() {
+            return encode(binding);
+        }
+        let bytes = serde_json::to_vec(binding).map_err(|_| Error::Schema)?;
+        if bytes.len() > MAX_CAPTURE_REPLAY_BINDING_BYTES {
+            return Err(Error::Capacity);
+        }
+        return Ok(bytes);
     }
     let bytes = serde_json::to_vec(binding).map_err(|_| Error::Schema)?;
     if bytes.len() > weft_ingest::jobs::MAX_CONTROL_BYTES {
@@ -780,11 +1239,15 @@ pub(crate) fn decode_binding(bytes: &[u8]) -> Result<Binding> {
         return Err(Error::Schema);
     }
     let binding: Binding = serde_json::from_slice(bytes).map_err(|_| Error::Schema)?;
-    if binding.placement.is_none()
-        && binding.request.incremental.is_none()
-        && bytes.len() > MAX_RECORD_BYTES
-    {
-        return Err(Error::Schema);
+    if binding.placement.is_none() && binding.request.incremental.is_none() {
+        let limit = if binding.capture_replay.is_some() {
+            MAX_CAPTURE_REPLAY_BINDING_BYTES
+        } else {
+            MAX_RECORD_BYTES
+        };
+        if bytes.len() > limit {
+            return Err(Error::Schema);
+        }
     }
     // M5 reads only the exact persisted encoding. This also rejects ignored
     // unknown fields in nested external types and noncanonical envelopes.

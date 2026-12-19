@@ -70,6 +70,11 @@ impl Execution {
         self.handed_off.load(std::sync::atomic::Ordering::Acquire)
     }
 }
+enum RetryReservation {
+    InFlight,
+    Replaced(Box<Execution>),
+}
+
 pub(crate) struct Admission {
     pub(crate) closed: bool,
     pub(crate) paused: bool,
@@ -80,6 +85,7 @@ pub(crate) struct Admission {
     executions: BTreeMap<String, Execution>,
     delegated: BTreeMap<String, progress::DelegatedExecution>,
     delegated_settled_attempts: BTreeMap<String, u64>,
+    retry_reservations: BTreeMap<String, RetryReservation>,
 }
 
 /// Join handles for the 5 background owner loops so `demote_owner()` and
@@ -332,6 +338,139 @@ fn storage_exhausted(error: &Error) -> bool {
 use crate::scratch::{ScratchAdmission, ScratchWaitError};
 use plugins::{PluginRegistry, RegisteredPlugin, RegisteredPlugins, RestartSpec};
 
+const MAX_PENDING_PROJECTION_REPAIRS: usize = 512;
+const MAX_BACKGROUND_PROJECTION_REPAIRS: u8 = 8;
+
+pub(crate) fn enqueue_projection_repair(
+    queue: &Mutex<BTreeMap<String, (u8, tokio::time::Instant)>>,
+    wake: &tokio::sync::Notify,
+    command_id: String,
+) {
+    let mut guard = queue.lock().expect("projection repair queue");
+    if guard.contains_key(&command_id) {
+        return;
+    }
+    if guard.len() >= MAX_PENDING_PROJECTION_REPAIRS {
+        tracing::warn!(
+            target: "trove::management",
+            job_id = %command_id,
+            capacity = MAX_PENDING_PROJECTION_REPAIRS,
+            "background projection repair queue at capacity; operator can run RepairProjections"
+        );
+        return;
+    }
+    guard.insert(
+        command_id,
+        (0, tokio::time::Instant::now() + Duration::from_secs(2)),
+    );
+    drop(guard);
+    wake.notify_one();
+}
+
+async fn run_projection_repairs(
+    manager: std::sync::Weak<Management>,
+    stop: CancellationToken,
+    queue: Arc<Mutex<BTreeMap<String, (u8, tokio::time::Instant)>>>,
+    wake: Arc<tokio::sync::Notify>,
+) -> Result<()> {
+    loop {
+        if stop.is_cancelled() {
+            return Ok(());
+        }
+        let next_due = {
+            let now = tokio::time::Instant::now();
+            let guard = queue.lock().expect("projection repair queue");
+            let mut ready: Option<(String, u8)> = None;
+            let mut earliest: Option<tokio::time::Instant> = None;
+            for (id, (attempts, due_at)) in guard.iter() {
+                if *due_at <= now {
+                    ready = Some((id.clone(), *attempts));
+                    break;
+                }
+                earliest = Some(match earliest {
+                    Some(prev) => prev.min(*due_at),
+                    None => *due_at,
+                });
+            }
+            (ready, earliest)
+        };
+        match next_due {
+            (Some((id, attempts)), _) => {
+                queue.lock().expect("projection repair queue").remove(&id);
+                let Some(manager) = manager.upgrade() else {
+                    return Ok(());
+                };
+                match manager.repair_pending_projections(Some(&id)).await {
+                    Ok(resp) if resp.targets_remaining == 0 && resp.skipped_active == 0 => {}
+                    Ok(_) if attempts + 1 < MAX_BACKGROUND_PROJECTION_REPAIRS => {
+                        let delay = Duration::from_secs((2u64 << attempts.min(4)).min(30));
+                        queue
+                            .lock()
+                            .expect("projection repair queue")
+                            .entry(id)
+                            .or_insert((attempts + 1, tokio::time::Instant::now() + delay));
+                    }
+                    Ok(_) | Err(Error::NotFound | Error::Closed) => {}
+                    Err(error) => {
+                        Failure::record(error, "repair_projections");
+                        if attempts + 1 < MAX_BACKGROUND_PROJECTION_REPAIRS {
+                            let delay = Duration::from_secs((2u64 << attempts.min(4)).min(30));
+                            queue
+                                .lock()
+                                .expect("projection repair queue")
+                                .entry(id)
+                                .or_insert((attempts + 1, tokio::time::Instant::now() + delay));
+                        }
+                    }
+                }
+            }
+            (None, Some(deadline)) => {
+                tokio::select! {
+                    _ = stop.cancelled() => return Ok(()),
+                    _ = wake.notified() => {}
+                    _ = tokio::time::sleep_until(deadline) => {}
+                }
+            }
+            (None, None) => {
+                tokio::select! {
+                    _ = stop.cancelled() => return Ok(()),
+                    _ = wake.notified() => {}
+                }
+            }
+        }
+    }
+}
+
+struct RetryReservationGuard<'a> {
+    management: &'a Management,
+    command_id: String,
+    armed: bool,
+}
+
+impl<'a> RetryReservationGuard<'a> {
+    fn disarm(mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RetryReservationGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let mut admission = self
+                .management
+                .admission
+                .lock()
+                .expect("management admission");
+            if matches!(
+                admission.retry_reservations.get(&self.command_id),
+                Some(RetryReservation::InFlight)
+            ) {
+                admission.retry_reservations.remove(&self.command_id);
+            }
+        }
+    }
+}
+
 /// The native product coordinator borrows shared services. `close` pauses and
 /// joins ingest and releases every route; host then closes Host/routes/files/DB
 /// and finally its single logging owner.
@@ -346,6 +485,9 @@ pub struct Management {
     pub(crate) owner_gate: lifecycle::OwnerGenerationGate,
     handoff_route_sink: Arc<std::sync::RwLock<Option<execution::HandoffRouteSink>>>,
     adopted_claims: Mutex<BTreeMap<String, weft_ingest::jobs::JobClaim>>,
+    projection_repair_queue: Arc<Mutex<BTreeMap<String, (u8, tokio::time::Instant)>>>,
+    projection_repair_wake: Arc<tokio::sync::Notify>,
+    projection_repair_task: std::sync::OnceLock<Completion<()>>,
     #[cfg(test)]
     pub(crate) version_commit_hook: Mutex<
         Option<
@@ -365,6 +507,7 @@ pub struct Management {
     admitted: tokio::sync::watch::Sender<()>,
     pub(crate) subscription_accounts:
         Arc<Mutex<BTreeMap<String, scheduler::SubscriptionAccountSlot>>>,
+    projection_locks: Arc<Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>>,
     download_admission: Option<DownloadAdmission>,
     scratch_admission: Option<Arc<ScratchAdmission>>,
     pub(crate) platform: Arc<Store>,
@@ -972,6 +1115,9 @@ impl Management {
             owner_gate,
             handoff_route_sink: Arc::new(std::sync::RwLock::new(None)),
             adopted_claims: Mutex::new(BTreeMap::new()),
+            projection_repair_queue: Arc::new(Mutex::new(BTreeMap::new())),
+            projection_repair_wake: Arc::new(tokio::sync::Notify::new()),
+            projection_repair_task: Default::default(),
             #[cfg(test)]
             version_commit_hook: Mutex::new(None),
             #[cfg(test)]
@@ -982,6 +1128,7 @@ impl Management {
             placement_recovery: Default::default(),
             admitted: tokio::sync::watch::channel(()).0,
             subscription_accounts: Arc::new(Mutex::new(BTreeMap::new())),
+            projection_locks: Arc::new(Mutex::new(BTreeMap::new())),
             processing: Arc::new(processing::ProcessingQueue::new()),
             platform,
             download_admission,
@@ -1006,6 +1153,7 @@ impl Management {
                 executions: BTreeMap::new(),
                 delegated: BTreeMap::new(),
                 delegated_settled_attempts: BTreeMap::new(),
+                retry_reservations: BTreeMap::new(),
             }),
             stop,
             active_token: Mutex::new(None),
@@ -1015,6 +1163,17 @@ impl Management {
             enrichment: Default::default(),
         });
         let _ = this.self_weak.set(Arc::downgrade(&this));
+        let _ = this.projection_repair_task.set(owned(
+            run_projection_repairs(
+                Arc::downgrade(&this),
+                this.stop.clone(),
+                this.projection_repair_queue.clone(),
+                this.projection_repair_wake.clone(),
+            ),
+            "repair_projections",
+            &this.logging,
+            this.failures.clone(),
+        ));
         this.residency.attach(&this);
         if let Some(epoch_stop) = initial_epoch_stop {
             *this.active_token.lock().expect("management active token") = Some(epoch_stop.clone());
@@ -2556,6 +2715,374 @@ impl Management {
         Err(Error::Conflict)
     }
 
+    pub(crate) fn projection_lock(&self, workspace_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.projection_locks
+            .lock()
+            .expect("management projection locks")
+            .entry(workspace_id.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
+
+    pub async fn repair_pending_projections(
+        &self,
+        command_id: Option<&str>,
+    ) -> Result<RepairProjectionsResponse> {
+        let _work = self.admit_work()?;
+        if let Some(id) = command_id {
+            store::uuid(id)?;
+        }
+        if !self.store.has_catalog() {
+            return Ok(RepairProjectionsResponse::default());
+        }
+
+        let mut response = RepairProjectionsResponse::default();
+        let jobs = self.ingest.jobs();
+
+        let ids: Vec<String> = if let Some(id) = command_id {
+            let binding = self.store.binding(id).await?;
+            if binding.request.incremental.is_some() {
+                return Err(Error::Conflict);
+            }
+            vec![id.to_owned()]
+        } else {
+            let mut all = Vec::new();
+            let mut after = String::new();
+            loop {
+                let page = self.store.binding_ids(&after, store::MAX_PAGE).await?;
+                let Some(last) = page.last().cloned() else {
+                    break;
+                };
+                after = last;
+                let full = page.len() == store::MAX_PAGE as usize;
+                all.extend(page);
+                if !full {
+                    break;
+                }
+            }
+            all
+        };
+
+        for id in ids {
+            if self.stop.is_cancelled() {
+                return Err(Error::Closed);
+            }
+            let binding = match self.store.binding(&id).await {
+                Ok(binding) => binding,
+                Err(Error::NotFound) if command_id.is_none() => continue,
+                Err(error) => return Err(error),
+            };
+            if binding.request.incremental.is_some() {
+                continue;
+            }
+            let active = self
+                .admission
+                .lock()
+                .expect("management admission")
+                .executions
+                .get(&id)
+                .is_some_and(|e| e.done.completed().is_none());
+            if active {
+                response.skipped_active += 1;
+                continue;
+            }
+            let record = match jobs.query(&binding.request.key).await {
+                Ok(record) => record,
+                Err(weft_ingest::jobs::JobError::NotFound) => continue,
+                Err(error) => return Err(error.into()),
+            };
+            let JobRecord::Full(snapshot) = &record else {
+                continue;
+            };
+            let before_pending = count_pending_projections(jobs, &binding.request.key).await?;
+            if before_pending == 0 {
+                continue;
+            }
+            response.jobs_scanned += 1;
+            let library = self.store.library(&binding.request.space.workspace_id)?;
+            let mut publications = match self.publication_consumer_checked(&binding).await {
+                Ok(publications) => publications,
+                Err(Error::NotFound) if command_id.is_none() => {
+                    tracing::warn!(
+                        target: "trove::management",
+                        job_id = %id,
+                        provider_id = %binding.request.plugin_id,
+                        targets_remaining = before_pending,
+                        "skipping legacy unprojected targets because provider plugin is unregistered and view is not frozen"
+                    );
+                    response.targets_remaining += before_pending;
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
+            let drain_result = publications
+                .drain_with_retry(&library, jobs, &binding.request, &self.stop)
+                .await;
+            let after_pending = count_pending_projections(jobs, &binding.request.key).await?;
+            let projected_now = before_pending.saturating_sub(after_pending);
+            response.targets_projected += projected_now;
+            response.targets_remaining += after_pending;
+            if projected_now > 0 || (drain_result.is_ok() && after_pending == 0) {
+                response.jobs_repaired += 1;
+            }
+            if let Err(failure) = drain_result {
+                tracing::warn!(
+                    target: "trove::management",
+                    job_id = %id,
+                    targets_projected = projected_now,
+                    targets_remaining = after_pending,
+                    error = %failure.into_error(),
+                    "repair_pending_projections left unprojected targets"
+                );
+            } else if snapshot.state == JobState::Completed && after_pending == 0 {
+                if let Err(error) = self
+                    .store
+                    .index_job_results(jobs, &binding.request.key)
+                    .await
+                {
+                    retain_shutdown_failure(&self.failures, error, "index_job_results");
+                }
+                let _ = self.store.set_job_diagnostic(&id, None).await;
+            }
+        }
+        Ok(response)
+    }
+
+    /// Retry a failed non-incremental job from its durable replay input
+    /// (`CaptureReplaySpec` or `recovery_start`). Resumes the same `command_id`
+    /// when the plugin artifact and source revision match; binds and starts a new
+    /// `command_id` on the same `source_id` when the plugin artifact has been upgraded.
+    pub async fn retry_job(&self, request: RetryJobRequest) -> Result<(String, Execution)> {
+        let _work = self.admit_work()?;
+        store::uuid(&request.command_id)?;
+
+        // Reserve exclusivity by original command_id before any async repair or binding
+        // work so concurrent upgraded retries cannot spawn duplicate replacement jobs.
+        {
+            let mut admission = self.admission.lock().expect("management admission");
+            if admission.closed {
+                return Err(Error::Closed);
+            }
+            if admission
+                .executions
+                .get(&request.command_id)
+                .is_some_and(|e| e.done.completed().is_none())
+            {
+                return Err(Error::Conflict);
+            }
+            match admission.retry_reservations.get(&request.command_id) {
+                Some(RetryReservation::InFlight) => return Err(Error::Conflict),
+                Some(RetryReservation::Replaced(execution)) => match execution.done.completed() {
+                    None => return Err(Error::Conflict),
+                    Some(Ok(job)) if job.state == "completed" => return Err(Error::Conflict),
+                    _ => {}
+                },
+                None => {}
+            }
+            admission
+                .retry_reservations
+                .insert(request.command_id.clone(), RetryReservation::InFlight);
+        }
+        let guard = RetryReservationGuard {
+            management: self,
+            command_id: request.command_id.clone(),
+            armed: true,
+        };
+
+        let binding = self.store.binding(&request.command_id).await?;
+        if binding.request.incremental.is_some() || binding.placement.is_some() {
+            return Err(Error::Conflict);
+        }
+        // First drain any already-downloaded unprojected targets on the failed job
+        // so already-published work is visible before attempting a retry.
+        if self.store.has_catalog() {
+            let _ = self
+                .repair_pending_projections(Some(&request.command_id))
+                .await;
+        }
+        let (record, _) = self
+            .ingest
+            .jobs()
+            .query_with_transfer(&binding.request.key)
+            .await?;
+        if record.state() != JobState::Failed {
+            return Err(Error::Conflict);
+        }
+        if binding.capture_replay.is_none() && binding.recovery_start.is_none() {
+            return Err(Error::Invalid("job does not have durable retry input"));
+        }
+        let source_record = self
+            .store
+            .get(Key {
+                kind: "source".into(),
+                id: binding.source_id.clone(),
+                ..Default::default()
+            })
+            .await?;
+        let Some(record::Value::Source(source)) = &source_record.value else {
+            return Err(Error::Schema);
+        };
+        if !source.enabled {
+            return Err(Error::Disabled);
+        }
+        let (current_artifact, current_view) = {
+            let plugins = self.plugins.lock().await;
+            let registered = plugins
+                .current
+                .get(&binding.request.plugin_id)
+                .ok_or(Error::NotFound)?;
+            (
+                registered.handle.manifest().artifact.clone(),
+                registered.metadata.view.clone(),
+            )
+        };
+        let reuse_command = current_artifact == binding.request.artifact
+            && source_record.revision == binding.source_revision;
+
+        // Validate and materialize the complete retry input BEFORE binding any
+        // replacement command so invalid routes or capacity failures never leave
+        // orphaned pending jobs.
+        enum PreparedRetry {
+            Capture {
+                captured: capture::Input,
+                persisted_spec: Box<store::CaptureReplaySpec>,
+                route: RouteChoice,
+            },
+            Selectors {
+                start: Start,
+            },
+        }
+        let prepared = if let Some(spec) = &binding.capture_replay {
+            let (captured, resolved_route) =
+                capture::Input::from_replay_spec(spec, request.route.as_option())?;
+            let persisted_spec = Box::new(spec.with_route(resolved_route.clone()));
+            PreparedRetry::Capture {
+                captured,
+                persisted_spec,
+                route: resolved_route.to_route_choice(),
+            }
+        } else if let Some(saved_start) = &binding.recovery_start {
+            let mut start = saved_start.clone();
+            start.return_on_admission = false;
+            if let Some(choice) = request.route.as_option()
+                && let Some(selection) = choice.selection.as_ref()
+            {
+                match selection {
+                    route_choice::Selection::Local(true)
+                        if binding.request.plugin_id == "weft.local-import" => {}
+                    route_choice::Selection::Direct(true) => {}
+                    route_choice::Selection::Node(id) | route_choice::Selection::Pool(id) => {
+                        weft_route::validate_route_id(id)
+                            .map_err(|_| Error::Invalid("invalid retry route choice"))?;
+                    }
+                    _ => return Err(Error::Invalid("invalid retry route choice")),
+                }
+                start.route = Some(choice.clone()).into();
+            }
+            PreparedRetry::Selectors { start }
+        } else {
+            return Err(Error::Invalid("job does not have durable retry input"));
+        };
+
+        check_download(&self.download_admission).await?;
+        let candidate_command_id = if reuse_command {
+            binding.request.key.command_id.clone()
+        } else {
+            uuid::Uuid::now_v7().to_string()
+        };
+        {
+            let admission = self.admission.lock().expect("management admission");
+            admission.execution_capacity(&candidate_command_id)?;
+        }
+
+        let (target_command_id, target_binding, newly_bound) = if reuse_command {
+            (
+                binding.request.key.command_id.clone(),
+                binding.clone(),
+                false,
+            )
+        } else {
+            let (initial_replay, initial_recovery) = match &prepared {
+                PreparedRetry::Capture { persisted_spec, .. } => {
+                    (Some((**persisted_spec).clone()), None)
+                }
+                PreparedRetry::Selectors { start } => {
+                    let mut recovery = start.clone();
+                    recovery.command_id = candidate_command_id.clone();
+                    (None, Some(recovery))
+                }
+            };
+            let (new_binding, _) = self
+                .store
+                .bind_retry_job(
+                    Submit {
+                        command_id: candidate_command_id.clone(),
+                        source_id: binding.source_id.clone(),
+                        artifact: current_artifact,
+                        max_file_bytes: binding.request.max_file_bytes,
+                        start: Some(false),
+                        ..Default::default()
+                    },
+                    initial_replay,
+                    initial_recovery,
+                    Some(current_view),
+                )
+                .await?;
+            (candidate_command_id, new_binding, true)
+        };
+
+        let start_result = match prepared {
+            PreparedRetry::Capture {
+                captured,
+                persisted_spec,
+                route,
+            } => {
+                let start = Start {
+                    command_id: target_command_id.clone(),
+                    anonymous: true,
+                    route: Some(route).into(),
+                    return_on_admission: false,
+                    ..Default::default()
+                };
+                self.start_file_with_capture(
+                    start,
+                    Some(captured),
+                    Some(*persisted_spec),
+                    None,
+                    Some(target_binding.clone()),
+                    None,
+                )
+                .await
+            }
+            PreparedRetry::Selectors { mut start } => {
+                start.command_id = target_command_id.clone();
+                self.start_file(start, None, Some(target_binding.clone()), None)
+                    .await
+            }
+        };
+        let execution = match start_result {
+            Ok(execution) => execution,
+            Err(error) => {
+                if newly_bound {
+                    // Compensate a freshly bound unstarted replacement so it never
+                    // remains as an orphaned pending job consuming quota or blocking drain.
+                    let _ = execution::withdraw(&self.ingest, &target_binding).await;
+                }
+                return Err(error);
+            }
+        };
+
+        {
+            let mut admission = self.admission.lock().expect("management admission");
+            admission.retry_reservations.insert(
+                request.command_id,
+                RetryReservation::Replaced(Box::new(execution.clone())),
+            );
+        }
+        guard.disarm();
+        Ok((target_command_id, execution))
+    }
+
     pub async fn job(&self, command_id: &str) -> Result<Job> {
         self.job_in_workspace(command_id, None).await
     }
@@ -3058,6 +3585,9 @@ impl Management {
         // Accepted integration workers first drain their original Action/weft-ingest
         // work and routes. Product ownership closes shared services afterwards.
         let _ = self.stop_active_loops(None).await;
+        if let Some(repair_task) = self.projection_repair_task.get() {
+            self.join_owned(repair_task.clone()).await;
+        }
         if let Some(generation) = draining_gen {
             generation.drain().await;
         }
@@ -3164,6 +3694,29 @@ pub fn provider_views_from_plugins(plugins: &Plugins) -> Result<Vec<ProviderView
     }
     Ok(specs)
 }
+async fn count_pending_projections(
+    jobs: &weft_ingest::jobs::JobStore,
+    key: &weft_ingest::jobs::JobKey,
+) -> Result<u64> {
+    let mut after = String::new();
+    let mut total = 0u64;
+    loop {
+        let page = jobs
+            .pending_projections(key, &after, store::MAX_PAGE)
+            .await?;
+        let count = page.len();
+        total += count as u64;
+        let Some(last) = page.last() else {
+            break;
+        };
+        after.clone_from(&last.key);
+        if count < store::MAX_PAGE as usize {
+            break;
+        }
+    }
+    Ok(total)
+}
+
 fn job_wire(
     binding: &Binding,
     record: &JobRecord,
@@ -3188,6 +3741,10 @@ fn job_wire(
             JobState::Failed => "failed",
         }
         .into(),
+        can_retry: binding.request.incremental.is_none()
+            && binding.placement.is_none()
+            && record.state() == JobState::Failed
+            && (binding.capture_replay.is_some() || binding.recovery_start.is_some()),
         ..Default::default()
     };
     if let Some(transfer) = transfer {

@@ -1380,7 +1380,7 @@ pub(super) fn project_job_entry(
         error_code: job.failure_kind.clone().filter(|code| {
             code.len() <= 64 && code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
         }),
-        can_retry: false,
+        can_retry: job.can_retry,
         can_cancel: matches!(
             state,
             BridgeJobState::Pending | BridgeJobState::Running | BridgeJobState::Paused
@@ -1744,6 +1744,18 @@ mod tests {
         };
         let projected = project_job("node", &missing_files_known, None);
         assert_eq!((projected.items_done, projected.items_total), (1, 1));
+        assert!(!projected.can_retry);
+
+        let retryable_failed = Job {
+            command_id: "cmd-retryable".into(),
+            provider_id: "trove.example".into(),
+            state: "failed".into(),
+            can_retry: true,
+            ..Default::default()
+        };
+        let projected = project_job("node", &retryable_failed, None);
+        assert!(projected.can_retry);
+        assert!(!projected.can_cancel);
     }
 
     #[test]

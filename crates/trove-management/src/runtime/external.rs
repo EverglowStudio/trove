@@ -63,7 +63,20 @@ struct Worker {
     plugins: RegisteredPlugins,
     registry: PluginRegistry,
     routes: Option<Arc<RouteRuntime>>,
+    projection_locks: Arc<Mutex<BTreeMap<String, Arc<tokio::sync::Mutex<()>>>>>,
+    shutdown: CancellationToken,
     cancel: CancellationToken,
+}
+
+impl Worker {
+    fn projection_lock(&self, workspace_id: &str) -> Arc<tokio::sync::Mutex<()>> {
+        self.projection_locks
+            .lock()
+            .expect("management projection locks")
+            .entry(workspace_id.to_owned())
+            .or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+            .clone()
+    }
 }
 
 enum Command {
@@ -169,6 +182,8 @@ impl Management {
             plugins: self.plugins.clone(),
             registry: self.registry.clone(),
             routes: self.routes_runtime().cloned(),
+            projection_locks: self.projection_locks.clone(),
+            shutdown: self.stop.clone(),
             cancel: cancel.clone(),
         };
         // No pool wait, descriptor call, route acquisition or credential read

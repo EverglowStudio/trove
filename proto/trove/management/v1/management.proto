@@ -676,6 +676,7 @@ message Job {
   // Server-authoritative pause/resume capabilities derived from durable run/binding state.
   bool can_pause = 25;
   bool can_resume = 26;
+  bool can_retry = 27;
 }
 // Latest observation of one admitted file execution. No durable progress history.
 enum TaskState {
@@ -985,6 +986,21 @@ message Start {
   bytes context_json = 5; // Per-call non-account context, read from stdin by CLI.
   bool return_on_admission = 7; // Acknowledge ownership so a caller can subscribe immediately.
   CapturedFileInput captured_file = 6; // Provider matches Source/plugin as trove.<provider>; explicit route.
+}
+message RetryJobRequest {
+  string command_id = 1;
+  RouteChoice route = 2; // Optional route override; defaults to the saved route.
+  bool return_on_admission = 3; // Acknowledge ownership so a caller can subscribe immediately.
+}
+message RepairProjectionsRequest {
+  optional string command_id = 1; // Omit to repair all non-incremental jobs with pending projections.
+}
+message RepairProjectionsResponse {
+  uint64 jobs_scanned = 1;
+  uint64 jobs_repaired = 2;
+  uint64 targets_projected = 3;
+  uint64 targets_remaining = 4;
+  uint64 skipped_active = 5;
 }
 message MappingPage {
   string command_id = 1;
@@ -1497,6 +1513,8 @@ service ManagementService {
   rpc GetBrowserWatchLiveStatus(Empty) returns (BrowserWatchLiveStatus);
   rpc SubmitJob(Submit) returns (Job);
   rpc StartJob(Start) returns (Job);
+  rpc RetryJob(RetryJobRequest) returns (Job);
+  rpc RepairProjections(RepairProjectionsRequest) returns (RepairProjectionsResponse);
   rpc PauseJob(JobKey) returns (Job);
   rpc ResumeJob(JobKey) returns (Job);
   rpc WaitJob(JobKey) returns (Job);
