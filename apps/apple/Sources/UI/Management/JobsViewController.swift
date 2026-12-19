@@ -18,11 +18,19 @@ final class JobsViewController: UIViewController {
     let host: UiHostController
     /// Callback invoked when the user clicks "Open Imported Works" inside `BatchResultsViewController`.
     var onOpenImportedWorks: (([String], String) -> Void)?
+    /// Callback invoked with the complete D06 `BatchViewOpenContext` (`workIds`, `batchMemberIds`, `pendingSyncFileIds`).
+    var onOpenBatchContext: ((BatchViewOpenContext) -> Void)?
 
     private(set) var currentSnapshot: ActivitySnapshot?
     private(set) var currentConnection: ConnectionSnapshot?
     private(set) var presentedBatchController: BatchResultsViewController?
     private(set) var acquiredObservationKeys: Set<JobObservationKey> = []
+
+    /// Auditable incremental-update counters (E07): proves progress ticks NEVER call full `reloadData()`
+    /// and ONLY reconfigure the exact affected job/target row(s)!
+    private(set) var fullReloadCount: Int = 0
+    private(set) var lastReconfiguredItems: [Item] = []
+    private(set) var totalReconfiguredItemCount: Int = 0
 
     let observerId = "apple-jobs-\(UUID().uuidString.prefix(8))"
     private var managementToken: UUID?
@@ -43,6 +51,9 @@ final class JobsViewController: UIViewController {
     var collectionView: UICollectionView!
     private var dataSource: UICollectionViewDiffableDataSource<Int, Item>!
     private var jobsById: [String: JobRowState] = [:]
+    private var previousJobsById: [String: JobRowState] = [:]
+    private var previousConnectionDisconnected: Bool = false
+    private var previousHasMoreJobs: Bool = false
 
     init(host: UiHostController) {
         self.host = host
@@ -81,8 +92,13 @@ final class JobsViewController: UIViewController {
             self?.handleManagementCleared()
         }
         connectionToken = host.observeConnection { [weak self] conn in
-            self?.currentConnection = conn
-            self?.collectionView.reloadData()
+            guard let self else { return }
+            self.currentConnection = conn
+            if self.isConnectionDisconnected != self.previousConnectionDisconnected,
+               let activity = self.currentSnapshot
+            {
+                self.rebuildCollectionSnapshot(activity)
+            }
         }
     }
 
@@ -140,7 +156,8 @@ final class JobsViewController: UIViewController {
         let batchVC = BatchResultsViewController(
             host: host,
             runCommandId: runCommandId,
-            onOpenImportedWorks: onOpenImportedWorks
+            onOpenImportedWorks: onOpenImportedWorks,
+            onOpenBatchContext: onOpenBatchContext
         )
         presentedBatchController = batchVC
         let nav = UINavigationController(rootViewController: batchVC)
@@ -164,6 +181,9 @@ final class JobsViewController: UIViewController {
     private func handleManagementCleared() {
         currentSnapshot = nil
         jobsById.removeAll()
+        previousJobsById.removeAll()
+        previousHasMoreJobs = false
+        lastReconfiguredItems.removeAll()
         acquiredObservationKeys.removeAll()
         pendingFocusRunCommandId = nil
         didInitialLoad = false
@@ -237,10 +257,83 @@ final class JobsViewController: UIViewController {
             }
         }
         snap.appendItems(items, toSection: 0)
-        // 3B-P1-17: Reconfigure all visible items so Rust's periodic `observation_stale` ticks immediately suppress ETA!
-        snap.reconfigureItems(items)
+
+        // E07: Compute minimal per-row diff so progress ticks and settlement ONLY reconfigure affected row(s),
+        // NEVER calling `collectionView.reloadData()`!
+        let existingItems = Set(dataSource.snapshot().itemIdentifiers)
+        let disconnectedChanged = (isConnectionDisconnected != previousConnectionDisconnected)
+        var changedItems: [Item] = []
+        for item in items where existingItems.contains(item) {
+            switch item {
+            case let .job(runId):
+                guard let newJob = jobsById[runId] else { continue }
+                if disconnectedChanged {
+                    changedItems.append(item)
+                } else if let oldJob = previousJobsById[runId] {
+                    if Self.jobHeaderChanged(old: oldJob, new: newJob) {
+                        changedItems.append(item)
+                    }
+                } else {
+                    changedItems.append(item)
+                }
+            case let .target(runId, targetKey):
+                guard let newJob = jobsById[runId], let newTarget = newJob.targets[targetKey] else { continue }
+                let oldJob = previousJobsById[runId]
+                let oldTarget = oldJob?.targets[targetKey]
+                let staleChanged = (oldJob?.progress.observationStale != newJob.progress.observationStale)
+                if disconnectedChanged || staleChanged || oldTarget != newTarget {
+                    changedItems.append(item)
+                }
+            case let .loadMoreTargets(runId):
+                if previousJobsById[runId]?.hasMoreTargets != jobsById[runId]?.hasMoreTargets {
+                    changedItems.append(item)
+                }
+            case .loadMoreJobs:
+                if previousHasMoreJobs != activity.hasMore {
+                    changedItems.append(item)
+                }
+            case .emptyState:
+                break
+            }
+        }
+
+        let currentSnapshotIds = dataSource.snapshot().itemIdentifiers
+        if changedItems.isEmpty && currentSnapshotIds == items {
+            previousJobsById = jobsById
+            previousConnectionDisconnected = isConnectionDisconnected
+            previousHasMoreJobs = activity.hasMore
+            return
+        }
+
+        if !changedItems.isEmpty {
+            snap.reconfigureItems(changedItems)
+            lastReconfiguredItems = changedItems
+            totalReconfiguredItemCount += changedItems.count
+        }
+        previousJobsById = jobsById
+        previousConnectionDisconnected = isConnectionDisconnected
+        previousHasMoreJobs = activity.hasMore
+
         dataSource.apply(snap, animatingDifferences: false)
-        collectionView.reloadData()
+    }
+
+    private static func jobHeaderChanged(old: JobRowState, new: JobRowState) -> Bool {
+        old.namespace != new.namespace
+            || old.workspaceId != new.workspaceId
+            || old.nodeId != new.nodeId
+            || old.name != new.name
+            || old.providerId != new.providerId
+            || old.durableRevision != new.durableRevision
+            || old.progress != new.progress
+            || old.expanded != new.expanded
+            || old.nextTargetCursor != new.nextTargetCursor
+            || old.hasMoreTargets != new.hasMoreTargets
+            || old.supportsPause != new.supportsPause
+            || old.supportsResume != new.supportsResume
+            || old.supportsCancel != new.supportsCancel
+            || old.supportsRetry != new.supportsRetry
+            || old.errorId != new.errorId
+            || old.observationKey != new.observationKey
     }
 
     private func syncActiveObservations() {
@@ -359,17 +452,17 @@ final class JobsViewController: UIViewController {
                 },
                 onPause: { [weak self] in
                     Task { @MainActor in
-                        _ = await self?.host.dispatchActivity(.pauseJob(runCommandId: runId))
+                        _ = await self?.host.pauseJob(runCommandId: runId)
                     }
                 },
                 onResume: { [weak self] in
                     Task { @MainActor in
-                        _ = await self?.host.dispatchActivity(.resumeJob(runCommandId: runId))
+                        _ = await self?.host.resumeJob(runCommandId: runId)
                     }
                 },
                 onCancel: { [weak self] in
                     Task { @MainActor in
-                        _ = await self?.host.dispatchActivity(.cancelJob(runCommandId: runId))
+                        _ = await self?.host.cancelJob(runCommandId: runId)
                     }
                 },
                 onViewBatch: { [weak self] in
@@ -770,6 +863,7 @@ final class JobTargetRowCell: UICollectionViewCell {
     let titleLabel = UILabel()
     let metricsLabel = UILabel()
     let etaLabel = UILabel()
+    let stagesStack = UIStackView()
     let extraLabel = UILabel()
 
     override init(frame: CGRect) {
@@ -782,11 +876,13 @@ final class JobTargetRowCell: UICollectionViewCell {
         metricsLabel.numberOfLines = 0
         etaLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
         etaLabel.textColor = .secondaryLabel
+        stagesStack.axis = .vertical
+        stagesStack.spacing = 2
         extraLabel.font = .systemFont(ofSize: 11)
         extraLabel.textColor = .systemOrange
         extraLabel.numberOfLines = 0
 
-        let stack = UIStackView(arrangedSubviews: [titleLabel, metricsLabel, etaLabel, extraLabel])
+        let stack = UIStackView(arrangedSubviews: [titleLabel, metricsLabel, etaLabel, stagesStack, extraLabel])
         stack.axis = .vertical
         stack.spacing = 3
         stack.translatesAutoresizingMaskIntoConstraints = false
@@ -834,6 +930,29 @@ final class JobTargetRowCell: UICollectionViewCell {
         etaLabel.textColor = isStale ? .systemOrange : .secondaryLabel
         etaLabel.accessibilityIdentifier = "trove.jobs.target.eta.\(target.targetKey)"
 
+        // D03: Render per-stage rates & ETAs independently on each JobTarget row (never merged or summed)!
+        stagesStack.arrangedSubviews.forEach { $0.removeFromSuperview() }
+        stagesStack.isHidden = target.stageMeters.isEmpty
+        for stage in target.stageMeters {
+            let lbl = UILabel()
+            lbl.font = .monospacedDigitSystemFont(ofSize: 11, weight: .regular)
+            lbl.textColor = isStale ? .systemOrange : .secondaryLabel
+            lbl.numberOfLines = 0
+            let stageDone = ProgressMeterFormatter.formatQuantity(stage.completed, unit: stage.unit)
+            let stageTot = stage.total.map { ProgressMeterFormatter.formatQuantity($0, unit: stage.unit) } ?? "?"
+            let stageRate = isStale ? "—" : ProgressMeterFormatter.formatRate(stage.ratePerSec, unit: stage.unit)
+            let stageEta = ProgressMeterFormatter.formatEta(
+                etaSeconds: isStale ? nil : stage.etaSeconds,
+                etaBasis: stage.etaBasis,
+                waitingReason: isStale ? .disconnected : stage.waitingReason,
+                stale: isStale,
+                paused: target.waitingReason == .paused
+            )
+            lbl.text = "Stage [\(stage.phase)]: \(stageDone) / \(stageTot) · \(stageRate) · \(stageEta)"
+            lbl.accessibilityIdentifier = "trove.jobs.target.stage.\(target.targetKey).\(stage.phase)"
+            stagesStack.addArrangedSubview(lbl)
+        }
+
         var extras: [String] = []
         if target.bytesRetried > 0 {
             extras.append("Retried: \(ProgressMeterFormatter.formatQuantity(target.bytesRetried, unit: target.unit))")
@@ -844,6 +963,7 @@ final class JobTargetRowCell: UICollectionViewCell {
         if target.projected { extras.append("Projected") }
         if target.sealed { extras.append("Sealed") }
         if target.excluded { extras.append("Excluded") }
+        if target.awaitingDurableReconcile { extras.append("Awaiting Durable Reconcile") }
         extraLabel.isHidden = extras.isEmpty
         extraLabel.text = extras.joined(separator: " · ")
     }

@@ -10,6 +10,7 @@ final class WorkspaceRootViewController: UIViewController {
     let paneTreeController: PaneTreeContainerViewController
 
     private var workspaceToken: UUID?
+    private var viewsCatalogToken: UUID?
     private var currentWorkspace: WorkspaceSnapshot?
 
     private let sidebarContainer = UIView()
@@ -37,14 +38,16 @@ final class WorkspaceRootViewController: UIViewController {
 
     private(set) lazy var jobsController: JobsViewController = {
         let vc = JobsViewController(host: host)
-        vc.onOpenImportedWorks = { [weak self] workIds, runId in
-            self?.openImportedWorksBatch(workIds: workIds, runCommandId: runId)
+        vc.onOpenBatchContext = { [weak self] context in
+            self?.openImportedWorksBatch(context: context)
         }
         return vc
     }()
 
     private(set) var activeViewEditorController: ViewEditorViewController?
+    private(set) var activeTargetConfigController: TargetConfigurationViewController?
     private(set) var lastOpenedBatchWorkIds: [String] = []
+    private(set) var lastOpenedBatchContext: BatchViewOpenContext?
 
     private var sidebarWidthConstraint: NSLayoutConstraint!
 
@@ -66,8 +69,10 @@ final class WorkspaceRootViewController: UIViewController {
     deinit {
         let host = self.host
         let token = workspaceToken
+        let catalogToken = viewsCatalogToken
         Task { @MainActor in
             if let token { host.removeWorkspaceObserver(token) }
+            if let catalogToken { host.removeViewsCatalogObserver(catalogToken) }
         }
     }
 
@@ -99,8 +104,19 @@ final class WorkspaceRootViewController: UIViewController {
             }
         }
 
+        if host.onOpenTargetConfiguration == nil {
+            host.onOpenTargetConfiguration = { [weak self] in
+                _ = self?.openTargetConfiguration()
+            }
+        }
+
         workspaceToken = host.observeWorkspace { [weak self] snapshot in
             self?.applyWorkspaceSnapshot(snapshot)
+        }
+        viewsCatalogToken = host.observeViewsCatalog { [weak self] _ in
+            if let ws = self?.currentWorkspace {
+                self?.applyWorkspaceSnapshot(ws)
+            }
         }
     }
 
@@ -141,8 +157,14 @@ final class WorkspaceRootViewController: UIViewController {
     }
 
     /// Mounts and reveals the requested P4 pure-UIKit management controller (`Subscriptions`, `Routes`, or `Jobs`).
-    func showManagementSection(_ section: ManagementSection) {
+    func showManagementSection(
+        _ section: ManagementSection,
+        subscriptionConfiguration: SubscriptionViewConfiguration? = nil
+    ) {
         managementOverlayContainer.isHidden = false
+        if section == .subscriptions {
+            subscriptionsController.applyViewConfiguration(subscriptionConfiguration ?? .defaultAll)
+        }
         if mountedManagementSection == section, mountedManagementController != nil {
             return
         }
@@ -154,6 +176,19 @@ final class WorkspaceRootViewController: UIViewController {
         }
         mountManagementViewController(target)
         mountedManagementSection = section
+    }
+
+    /// Presents the pure-UIKit Targets & Execution Node configuration sheet (E01).
+    @discardableResult
+    func openTargetConfiguration() -> TargetConfigurationViewController {
+        let sheet = TargetConfigurationViewController(host: host)
+        activeTargetConfigController = sheet
+        let nav = UINavigationController(rootViewController: sheet)
+        nav.modalPresentationStyle = .formSheet
+        if presentedViewController == nil && view.window != nil {
+            present(nav, animated: true)
+        }
+        return sheet
     }
 
     /// Opens a live P3 pure-UIKit `ViewEditorViewController` modal sheet backed by `UiViewEditorDriver`.
@@ -191,27 +226,44 @@ final class WorkspaceRootViewController: UIViewController {
     }
 
     private func openImportedWorksBatch(workIds: [String], runCommandId: String) {
-        lastOpenedBatchWorkIds = workIds
-        guard !workIds.isEmpty else { return }
-        let trimmedRun = runCommandId.trimmingCharacters(in: .whitespacesAndNewlines)
+        openImportedWorksBatch(context: BatchViewOpenContext(
+            runCommandId: runCommandId,
+            workIds: workIds,
+            batchMemberIds: [],
+            pendingSyncFileIds: []
+        ))
+    }
+
+    /// Opens an authoritative D06 batch Works view carrying exact `workIds`, `batchMemberIds`,
+    /// and `pendingSyncFileIds` via Rust `openBatchViewWithContext`.
+    func openImportedWorksBatch(context: BatchViewOpenContext) {
+        lastOpenedBatchContext = context
+        lastOpenedBatchWorkIds = context.workIds
+        guard !context.workIds.isEmpty else { return }
+        let trimmedRun = context.runCommandId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedRun.isEmpty else { return }
-        // 3B-P1-18: Register authorized work_ids and open a real Rust-backed Works batch ViewSession via `openBatchView`.
-        host.registerPendingBatchWorkIds(runCommandId: trimmedRun, workIds: workIds)
+        let normalizedContext = BatchViewOpenContext(
+            runCommandId: trimmedRun,
+            workIds: context.workIds,
+            batchMemberIds: context.batchMemberIds,
+            pendingSyncFileIds: context.pendingSyncFileIds
+        )
+        lastOpenedBatchContext = normalizedContext
+        host.registerPendingBatchContext(normalizedContext)
         let tabId = "tab-batch-\(trimmedRun)-\(UUIDv7.generate().prefix(8))"
         Task { @MainActor [weak self] in
             guard let self else { return }
             let wsSnap = await self.host.dispatchWorkspace(.addViewTab(
                 tabId: tabId,
                 viewId: "batch:\(trimmedRun)",
-                title: "Batch \(trimmedRun.prefix(8)) (\(workIds.count) works)",
+                title: "Batch \(trimmedRun.prefix(8)) (\(normalizedContext.workIds.count) works)",
                 layout: .list,
                 select: true
             ))
             let sessionId = wsSnap?.tabs[tabId]?.root.collectPanes().first?.viewState?.sessionId ?? "vs-batch-\(trimmedRun)"
             _ = try? await self.host.openBatchViewSession(
                 sessionId: sessionId,
-                runCommandId: trimmedRun,
-                workIds: workIds
+                context: normalizedContext
             )
         }
     }
@@ -302,7 +354,9 @@ final class WorkspaceRootViewController: UIViewController {
         paneTreeController.recomputeAndApplyLayout()
     }
 
-    private func resolvedSourceKind(forTab tab: WorkspaceTab) -> ViewSourceKind? {
+    private func resolvedViewDescriptor(
+        forTab tab: WorkspaceTab
+    ) -> (sourceKind: ViewSourceKind, subscriptionConfig: SubscriptionViewConfiguration?)? {
         let viewId: String
         switch tab.kind {
         case let .independent(vid):
@@ -311,18 +365,25 @@ final class WorkspaceRootViewController: UIViewController {
             return nil
         }
         if let persisted = host.viewsCatalog.persisted.first(where: { $0.itemId == viewId }) {
-            return persisted.spec.source.kind
+            let subConfig = persisted.spec.source.kind == .subscriptions
+                ? SubscriptionViewConfiguration.from(viewId: viewId, spec: persisted.spec, isCustomPersisted: true)
+                : nil
+            return (persisted.spec.source.kind, subConfig)
         }
         if let builtin = host.viewsCatalog.builtin.first(where: { $0.id == viewId }) {
-            return builtin.spec.source.kind
+            let subConfig = builtin.spec.source.kind == .subscriptions
+                ? SubscriptionViewConfiguration.from(viewId: viewId, spec: builtin.spec, isCustomPersisted: false)
+                : nil
+            return (builtin.spec.source.kind, subConfig)
         }
         if let sessionId = tab.root.collectPanes().first?.viewState?.sessionId,
            let snap = host.viewSnapshot(for: sessionId)
         {
-            return snap.sourceKind
+            let subConfig = snap.sourceKind == .subscriptions ? SubscriptionViewConfiguration.defaultAll : nil
+            return (snap.sourceKind, subConfig)
         }
-        if viewId == "subscriptions" { return .subscriptions }
-        if viewId == "jobs" { return .jobs }
+        if viewId == "subscriptions" { return (.subscriptions, .defaultAll) }
+        if viewId == "jobs" { return (.jobs, nil) }
         return nil
     }
 
@@ -332,11 +393,15 @@ final class WorkspaceRootViewController: UIViewController {
             let section: ManagementSection = (fixed == .routes) ? .routes : .jobs
             showManagementSection(section)
         } else if let activeTab = snapshot.activeTab,
-                  let sourceKind = resolvedSourceKind(forTab: activeTab),
-                  sourceKind == .subscriptions || sourceKind == .jobs
+                  let descriptor = resolvedViewDescriptor(forTab: activeTab),
+                  descriptor.sourceKind == .subscriptions || descriptor.sourceKind == .jobs
         {
-            // 3B-P1-12: Route saved/builtin Subscriptions & Jobs views by resolved `ViewSpec.source`, never hardcoded tab IDs!
-            showManagementSection(sourceKind == .subscriptions ? .subscriptions : .jobs)
+            // 3B-P1-12 & F04: Route saved/builtin Subscriptions & Jobs views by resolved `ViewSpec.source`,
+            // passing each composed subscription view's configured columns & actions into `SubscriptionsViewController`!
+            showManagementSection(
+                descriptor.sourceKind == .subscriptions ? .subscriptions : .jobs,
+                subscriptionConfiguration: descriptor.subscriptionConfig
+            )
         } else {
             managementOverlayContainer.isHidden = true
             clearManagementViewController()

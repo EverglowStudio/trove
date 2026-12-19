@@ -11,6 +11,8 @@ final class BatchResultsViewController: UIViewController {
     let runCommandId: String
     /// Callback invoked when the user clicks "Open Imported Works" with the exact resolved `imported_work_ids`.
     var onOpenImportedWorks: (([String], String) -> Void)?
+    /// Callback invoked with the complete D06 `BatchViewOpenContext` (`workIds`, `batchMemberIds`, `pendingSyncFileIds`).
+    var onOpenBatchContext: ((BatchViewOpenContext) -> Void)?
 
     private(set) var currentBatch: ViewThisBatchState?
     private var managementToken: UUID?
@@ -37,11 +39,13 @@ final class BatchResultsViewController: UIViewController {
     init(
         host: UiHostController,
         runCommandId: String,
-        onOpenImportedWorks: (([String], String) -> Void)? = nil
+        onOpenImportedWorks: (([String], String) -> Void)? = nil,
+        onOpenBatchContext: ((BatchViewOpenContext) -> Void)? = nil
     ) {
         self.host = host
         self.runCommandId = runCommandId
         self.onOpenImportedWorks = onOpenImportedWorks
+        self.onOpenBatchContext = onOpenBatchContext
         super.init(nibName: nil, bundle: nil)
         title = "View This Batch"
         modalPresentationStyle = .formSheet
@@ -105,9 +109,18 @@ final class BatchResultsViewController: UIViewController {
 
     func triggerOpenImportedWorks() {
         guard let batch = currentBatch, canOpenImportedWorks(for: batch) else { return }
-        let workIds = batch.importedWorkIds
-        let runId = batch.runCommandId
-        onOpenImportedWorks?(workIds, runId)
+        let resolvedFromHost = host.currentViewThisBatchContext()
+        let context: BatchViewOpenContext
+        if let resolved = resolvedFromHost,
+           resolved.runCommandId == batch.runCommandId,
+           !resolved.workIds.isEmpty
+        {
+            context = resolved
+        } else {
+            context = batch.openContext
+        }
+        onOpenBatchContext?(context)
+        onOpenImportedWorks?(context.workIds, context.runCommandId)
         if presentingViewController != nil || navigationController?.presentingViewController != nil {
             dismiss(animated: true)
         }

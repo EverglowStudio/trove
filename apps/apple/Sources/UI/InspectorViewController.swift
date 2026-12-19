@@ -21,6 +21,14 @@ final class InspectorViewController: UIViewController {
     private(set) var currentSnapshot: InspectorSnapshot = .init()
     private(set) var currentActionCenter: ActionCenterSnapshot = .init()
     private(set) var activeConflict: ConflictRequiresReloadFact?
+    /// Exact newly added/updated member/file IDs highlighted when inspecting a D06 batch view row.
+    var highlightedMemberIds: Set<String> = [] {
+        didSet {
+            if highlightedMemberIds != oldValue, let detail = currentSnapshot.detail {
+                renderMembers(detail.members)
+            }
+        }
+    }
 
     private let scrollView = UIScrollView()
     private let contentStack = UIStackView()
@@ -650,16 +658,20 @@ final class InspectorViewController: UIViewController {
         membersStack.addArrangedSubview(header)
 
         for member in members {
-            var config = UIButton.Configuration.plain()
-            config.title = member.title
+            let isBatchHighlighted = highlightedMemberIds.contains(member.fileId)
+                || highlightedMemberIds.contains(member.bindingId)
+            var config = isBatchHighlighted ? UIButton.Configuration.tinted() : UIButton.Configuration.plain()
+            config.title = isBatchHighlighted ? "\(member.title)  •  New in batch" : member.title
             config.subtitle = isDisambiguationPending
                 ? "\(member.mediaKind.rawValue.uppercased()) — Select Work above first"
                 : member.mediaKind.rawValue.uppercased()
             config.contentInsets = NSDirectionalEdgeInsets(top: 4, leading: 6, bottom: 4, trailing: 6)
             let btn = UIButton(configuration: config)
-            btn.contentHorizontalAlignment = .leading
+            btn.contentHorizontalAlignment = UIControl.ContentHorizontalAlignment.leading
             btn.isEnabled = !isDisambiguationPending
-            btn.accessibilityIdentifier = "trove.inspector.member.\(member.fileId)"
+            btn.accessibilityIdentifier = isBatchHighlighted
+                ? "trove.inspector.member.highlighted.\(member.fileId)"
+                : "trove.inspector.member.\(member.fileId)"
             btn.addAction(UIAction { [weak self] _ in
                 guard let self, !self.isDisambiguationPending else { return }
                 self.onOpenMember?(member)

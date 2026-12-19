@@ -92,7 +92,7 @@ private final class ContractWorkspaceDriver: UiWorkspaceDriver, @unchecked Senda
             var activeAudioPaneId = ws.activeAudioPaneId
             let iconOnly = ws.iconOnlyTabs
             var normal = ws.normalTabs
-            let unpinned = ws.unpinnedTabs
+            var unpinned = ws.unpinnedTabs
             var closed = ws.closed
 
             switch kind {
@@ -259,6 +259,194 @@ private final class ContractWorkspaceDriver: UiWorkspaceDriver, @unchecked Senda
                             kind: targetTab.kind, root: newRoot,
                             maximizedPaneId: targetTab.maximizedPaneId, stackedSelections: targetTab.stackedSelections
                         )
+                    } else {
+                        if let remainingSource = Self.removingPane(from: sourceTab.root, paneId: sourcePaneId) {
+                            tabs[sourceTabId] = WorkspaceTab(
+                                tabId: sourceTab.tabId, title: sourceTab.title, pinState: sourceTab.pinState,
+                                kind: sourceTab.kind, root: remainingSource,
+                                maximizedPaneId: sourceTab.maximizedPaneId, stackedSelections: sourceTab.stackedSelections
+                            )
+                        } else {
+                            tabs.removeValue(forKey: sourceTabId)
+                            normal.removeAll { $0 == sourceTabId }
+                            unpinned.removeAll { $0 == sourceTabId }
+                        }
+                        let newTargetRoot = Self.wrappingPane(
+                            in: targetTab.root,
+                            targetPaneId: targetPaneId,
+                            movedPane: sourcePane,
+                            axis: .horizontal,
+                            insertFirst: false
+                        )
+                        tabs[targetTabId] = WorkspaceTab(
+                            tabId: targetTab.tabId, title: targetTab.title, pinState: targetTab.pinState,
+                            kind: targetTab.kind, root: newTargetRoot,
+                            maximizedPaneId: targetTab.maximizedPaneId, stackedSelections: targetTab.stackedSelections
+                        )
+                        activeTabId = targetTabId
+                    }
+                }
+
+            case "add_view_tab":
+                if let tabId = obj["tab_id"] as? String,
+                   let viewId = obj["view_id"] as? String,
+                   let title = obj["title"] as? String
+                {
+                    let layout = (obj["layout"] as? String).flatMap { ViewLayout(rawValue: $0) } ?? .list
+                    let pane = Pane(
+                        paneId: "pane-\(tabId)",
+                        kind: .view(ViewPaneState(
+                            sessionId: "sess-\(tabId)",
+                            context: ViewPaneContext(viewId: viewId, layout: layout)
+                        ))
+                    )
+                    tabs[tabId] = WorkspaceTab(
+                        tabId: tabId, title: title, pinState: .unpinned,
+                        kind: .independent(viewId: viewId), root: .leaf(pane)
+                    )
+                    unpinned.append(tabId)
+                    if (obj["select"] as? Bool) ?? true {
+                        activeTabId = tabId
+                        activeFixed = nil
+                        focusedPaneId = pane.paneId
+                    }
+                }
+
+            case "update_view_context":
+                if let tabId = obj["tab_id"] as? String,
+                   let paneId = obj["pane_id"] as? String,
+                   let ctxObj = obj["context"],
+                   let data = try? JSONSerialization.data(withJSONObject: ctxObj),
+                   let ctx = try? UiJson.decode(ViewPaneContext.self, from: String(decoding: data, as: UTF8.self)),
+                   let tab = tabs[tabId]
+                {
+                    let updatedRoot = Self.updateViewPane(in: tab.root, paneId: paneId) { vs in
+                        ViewPaneState(
+                            sessionId: vs.sessionId,
+                            context: ctx,
+                            inspector: vs.inspector,
+                            searchInputExpanded: vs.searchInputExpanded,
+                            listColumnsMinWidth: vs.listColumnsMinWidth,
+                            columnDepth: vs.columnDepth
+                        )
+                    }
+                    tabs[tabId] = WorkspaceTab(
+                        tabId: tab.tabId, title: tab.title, pinState: tab.pinState,
+                        kind: tab.kind, root: updatedRoot,
+                        maximizedPaneId: tab.maximizedPaneId, stackedSelections: tab.stackedSelections
+                    )
+                }
+
+            case "double_click_media":
+                if let tabId = obj["tab_id"] as? String,
+                   let paneId = obj["pane_id"] as? String,
+                   let mediaObj = obj["media"],
+                   let mediaData = try? JSONSerialization.data(withJSONObject: mediaObj),
+                   let binding = try? UiJson.decode(MediaPaneBinding.self, from: String(decoding: mediaData, as: UTF8.self)),
+                   let tab = tabs[tabId],
+                   let viewState = tab.root.findPane(paneId)?.viewState
+                {
+                    let newTabId = "tab-split-\(s.revision)"
+                    let clonedPaneId = "pane-clone-\(s.revision)"
+                    let clonedSessionId = "sess-clone-\(s.revision)"
+                    let mediaPaneId = "pane-media-split-\(s.revision)"
+                    let clonedView = Pane(
+                        paneId: clonedPaneId,
+                        kind: .view(ViewPaneState(
+                            sessionId: clonedSessionId,
+                            context: viewState.context,
+                            inspector: viewState.inspector
+                        ))
+                    )
+                    let mediaPane = Pane(
+                        paneId: mediaPaneId,
+                        kind: .media(MediaPaneState(
+                            binding: binding, positionMs: 0, isPlaying: binding.mediaKind.supportsAudio,
+                            wasPlayingBeforeLeave: false, playerPinned: false, volume: 1.0, userMuted: false
+                        ))
+                    )
+                    let splitTab = WorkspaceTab(
+                        tabId: newTabId,
+                        title: binding.title,
+                        pinState: .unpinned,
+                        kind: .split(sourceTabId: tabId, sourceViewId: viewState.context.viewId),
+                        root: .split(
+                            id: "split-\(s.revision)",
+                            axis: .horizontal,
+                            ratio: 0.35,
+                            first: .leaf(clonedView),
+                            second: .leaf(mediaPane)
+                        )
+                    )
+                    tabs[newTabId] = splitTab
+                    unpinned.append(newTabId)
+                    activeTabId = newTabId
+                    focusedPaneId = mediaPaneId
+                    if binding.mediaKind.supportsAudio {
+                        activeAudioPaneId = mediaPaneId
+                    }
+                    let ctxJson = try UiJson.encode(viewState.context)
+                    emittedFacts.append(UiFactEvent(
+                        kind: "work.clone_view_session",
+                        json: #"{"kind":"clone_view_session","from_session_id":"\#(viewState.sessionId)","to_session_id":"\#(clonedSessionId)","context":\#(ctxJson)}"#
+                    ))
+                    let bindingJson = try UiJson.encode(binding)
+                    emittedFacts.append(UiFactEvent(
+                        kind: "work.open_media_in_pane",
+                        json: #"{"kind":"open_media_in_pane","tab_id":"\#(newTabId)","pane_id":"\#(mediaPaneId)","media":\#(bindingJson)}"#
+                    ))
+                }
+
+            case "update_media_stage_state":
+                if let tabId = obj["tab_id"] as? String,
+                   let paneId = obj["pane_id"] as? String,
+                   let mediaKindRaw = obj["media_kind"] as? String,
+                   let mediaKind = MediaItemKind(rawValue: mediaKindRaw),
+                   let tab = tabs[tabId]
+                {
+                    let posMs = (obj["position_ms"] as? UInt64) ?? UInt64((obj["position_ms"] as? Int) ?? 0)
+                    let isPlaying = (obj["is_playing"] as? Bool) ?? false
+                    let activateAudio = (obj["activate_audio"] as? Bool) ?? false
+                    let decodedBinding: MediaPaneBinding?
+                    if let bObj = obj["binding"], !(bObj is NSNull),
+                       let bData = try? JSONSerialization.data(withJSONObject: bObj)
+                    {
+                        decodedBinding = try? UiJson.decode(MediaPaneBinding.self, from: String(decoding: bData, as: UTF8.self))
+                    } else {
+                        decodedBinding = nil
+                    }
+                    var updatedUserMuted = false
+                    var updatedVolume: Float = 1.0
+                    let updatedRoot = Self.updateMediaPane(in: tab.root, paneId: paneId) { media in
+                        updatedUserMuted = media.userMuted
+                        updatedVolume = media.volume
+                        return MediaPaneState(
+                            binding: decodedBinding ?? media.binding,
+                            positionMs: posMs,
+                            isPlaying: isPlaying,
+                            wasPlayingBeforeLeave: media.wasPlayingBeforeLeave,
+                            playerPinned: media.playerPinned,
+                            volume: media.volume,
+                            userMuted: media.userMuted
+                        )
+                    }
+                    tabs[tabId] = WorkspaceTab(
+                        tabId: tab.tabId, title: tab.title, pinState: tab.pinState,
+                        kind: tab.kind, root: updatedRoot,
+                        maximizedPaneId: tab.maximizedPaneId, stackedSelections: tab.stackedSelections
+                    )
+                    if activateAudio && mediaKind.supportsAudio {
+                        if let prev = activeAudioPaneId, prev != paneId {
+                            emittedFacts.append(UiFactEvent(
+                                kind: "work.mute_audio_pane",
+                                json: #"{"kind":"mute_audio_pane","pane_id":"\#(prev)"}"#
+                            ))
+                        }
+                        activeAudioPaneId = paneId
+                        emittedFacts.append(UiFactEvent(
+                            kind: "work.apply_audio_state",
+                            json: #"{"kind":"apply_audio_state","pane_id":"\#(paneId)","volume":\#(updatedVolume),"effective_muted":\#(updatedUserMuted ? "true" : "false")}"#
+                        ))
                     }
                 }
 
@@ -508,6 +696,26 @@ private final class ContractWorkspaceDriver: UiWorkspaceDriver, @unchecked Senda
         }
     }
 
+    private static func updateViewPane(
+        in node: PaneNode,
+        paneId: String,
+        transform: (ViewPaneState) -> ViewPaneState
+    ) -> PaneNode {
+        switch node {
+        case let .leaf(pane):
+            if pane.paneId == paneId, case let .view(vs) = pane.kind {
+                return .leaf(Pane(paneId: pane.paneId, kind: .view(transform(vs))))
+            }
+            return node
+        case let .split(id, axis, ratio, first, second):
+            return .split(
+                id: id, axis: axis, ratio: ratio,
+                first: updateViewPane(in: first, paneId: paneId, transform: transform),
+                second: updateViewPane(in: second, paneId: paneId, transform: transform)
+            )
+        }
+    }
+
     private static func updatingSplitRatio(in node: PaneNode, splitId: String, ratio: Double) -> PaneNode {
         switch node {
         case .leaf:
@@ -535,17 +743,35 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
         var preSearchAnchor: ViewAnchor?
         var preSearchLayout: ViewLayout = .list
         var receivedIntents: [String] = []
+        var receivedRemovedFromFilterPatches: [Bool] = []
+        var rerandomizeCount: Int = 0
+        var pagedDataset: [ViewRow] = []
+        var pageSize: Int = 64
+        var maxResidentPages: Int = 3
+        var windowStartPage: Int = 0
+        var windowPageCount: Int = 1
+        var onRerandomized: (@Sendable (Int) -> Void)?
     }
 
     private let box: LockedBox<State>
     private let stateChannel = StreamChannel<UiSnapshotEnvelope>()
     private let factChannel = StreamChannel<UiFactEvent>()
 
-    init(initial: ViewSnapshot) {
+    init(
+        initial: ViewSnapshot,
+        pagedDataset: [ViewRow] = [],
+        pageSize: Int = 64,
+        maxResidentPages: Int = 3
+    ) {
         self.box = LockedBox(State(
             revision: 1,
             snapshot: initial,
-            persistedWideColumns: initial.listColumns.visibleColumns
+            persistedWideColumns: initial.listColumns.visibleColumns,
+            pagedDataset: pagedDataset,
+            pageSize: pageSize,
+            maxResidentPages: maxResidentPages,
+            windowStartPage: 0,
+            windowPageCount: pagedDataset.isEmpty ? 1 : max(1, (initial.rows.count + pageSize - 1) / pageSize)
         ))
     }
 
@@ -555,6 +781,18 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
 
     var receivedIntents: [String] {
         box.withLock { $0.receivedIntents }
+    }
+
+    var receivedRemovedFromFilterPatches: [Bool] {
+        box.withLock { $0.receivedRemovedFromFilterPatches }
+    }
+
+    var rerandomizeCount: Int {
+        box.withLock { $0.rerandomizeCount }
+    }
+
+    func setOnRerandomized(_ handler: (@Sendable (Int) -> Void)?) {
+        box.withLock { $0.onRerandomized = handler }
     }
 
     func pushCustomSnapshot(_ transform: (ViewSnapshot) -> ViewSnapshot) throws {
@@ -579,6 +817,7 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
         let obj = try JSONSerialization.jsonObject(with: Data(intentJson.utf8)) as? [String: Any] ?? [:]
         let kind = obj["kind"] as? String ?? ""
 
+        var emittedFacts: [UiFactEvent] = []
         let env: UiSnapshotEnvelope = try box.withLock { s in
             s.receivedIntents.append(kind)
             var snap = s.snapshot
@@ -590,13 +829,83 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
             var phase = snap.phase
             var colNav = snap.columnNavigator
             var rows = snap.rows
+            var hasPrevious = snap.hasPrevious
+            var hasNext = snap.hasNext
+            var residentPageCount = snap.residentPageCount
             var activeSortField = snap.activeSortField
             var activeSortDirection = snap.activeSortDirection
 
             switch kind {
             case "request_page":
-                if phase == .idle {
+                if !s.pagedDataset.isEmpty {
+                    let direction = (obj["direction"] as? [String: Any])?["direction"] as? String
+                        ?? (obj["direction"] as? String)
+                        ?? "next"
+                    let totalPages = max(1, (s.pagedDataset.count + s.pageSize - 1) / s.pageSize)
+                    if direction == "next" {
+                        let nextEndPage = min(totalPages, s.windowStartPage + s.windowPageCount + 1)
+                        if nextEndPage > s.windowStartPage + s.windowPageCount {
+                            if nextEndPage - s.windowStartPage > s.maxResidentPages {
+                                s.windowStartPage = nextEndPage - s.maxResidentPages
+                                s.windowPageCount = s.maxResidentPages
+                            } else {
+                                s.windowPageCount = nextEndPage - s.windowStartPage
+                            }
+                        }
+                    } else if direction == "prev" {
+                        if s.windowStartPage > 0 {
+                            s.windowStartPage -= 1
+                            s.windowPageCount = min(s.maxResidentPages, totalPages - s.windowStartPage)
+                        }
+                    }
+                    let startIdx = s.windowStartPage * s.pageSize
+                    let endIdx = min(s.pagedDataset.count, (s.windowStartPage + s.windowPageCount) * s.pageSize)
+                    rows = Array(s.pagedDataset[startIdx..<endIdx])
+                    hasPrevious = s.windowStartPage > 0
+                    hasNext = endIdx < s.pagedDataset.count
+                    residentPageCount = s.windowPageCount
                     phase = rows.isEmpty ? .empty : .ready
+                } else if phase == .idle {
+                    phase = rows.isEmpty ? .empty : .ready
+                }
+
+            case "targeted_work_invalidated":
+                if let removed = obj["removed_from_filter"] as? Bool {
+                    s.receivedRemovedFromFilterPatches.append(removed)
+                }
+
+            case "submit_search":
+                search = SearchUiState(
+                    isActive: !search.queryText.isEmpty,
+                    inputExpanded: search.inputExpanded,
+                    queryText: search.queryText,
+                    readiness: .ready,
+                    restoreContext: search.restoreContext
+                )
+
+            case "open_media":
+                if let rowId = obj["row_id"] as? String,
+                   let row = rows.first(where: { $0.rowId == rowId })
+                {
+                    let target = MediaOpenTarget(
+                        sessionId: snap.sessionId,
+                        queryGeneration: snap.generation,
+                        rowId: row.rowId,
+                        title: row.title,
+                        workId: row.workId,
+                        artifactId: row.binding?.artifactId,
+                        bindingId: row.binding?.bindingId,
+                        fileId: row.mediaRef?.fileId ?? row.binding?.fileId ?? row.rowId,
+                        expectedHash: row.mediaRef?.expectedHash ?? row.binding?.expectedHash ?? "hash-\(row.rowId)",
+                        expectedSize: row.mediaRef?.expectedSize ?? row.binding?.expectedSize ?? 1024,
+                        aliasOccurrence: nil,
+                        mediaKind: row.mediaRef?.mediaKind ?? .image
+                    )
+                    let targetJson = try UiJson.encode(target)
+                    emittedFacts.append(UiFactEvent(
+                        kind: "media_open_ready",
+                        json: #"{"kind":"media_open_ready","target":\#(targetJson)}"#
+                    ))
                 }
 
             case "sort_by_field":
@@ -768,18 +1077,107 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
             snap = ViewSnapshot(
                 sessionId: snap.sessionId, viewId: snap.viewId, title: snap.title, sourceKind: snap.sourceKind,
                 generation: snap.generation, revision: s.revision + 1, readVersion: snap.readVersion,
-                phase: phase, capabilities: snap.capabilities, layout: layout, path: snap.path,
+                phase: phase, capabilities: snap.capabilities, readOnlyCeiling: snap.readOnlyCeiling,
+                layout: layout, path: snap.path,
                 activeSortField: activeSortField, activeSortDirection: activeSortDirection,
                 sections: snap.sections, rows: rows, selection: selection, anchor: anchor,
-                hasPrevious: snap.hasPrevious, hasNext: snap.hasNext,
-                residentPageCount: snap.residentPageCount, totalRows: snap.totalRows,
+                hasPrevious: hasPrevious, hasNext: hasNext,
+                residentPageCount: residentPageCount, totalRows: snap.totalRows,
                 pendingActions: snap.pendingActions, refreshNotice: snap.refreshNotice,
                 search: search, columnNavigator: colNav, listColumns: cols,
-                resolvedMedia: snap.resolvedMedia, mediaError: snap.mediaError
+                resolvedMedia: snap.resolvedMedia, mediaError: snap.mediaError,
+                lastRefreshError: snap.lastRefreshError,
+                batchContext: snap.batchContext
             )
             s.revision += 1
             s.snapshot = snap
             return UiSnapshotEnvelope(revision: s.revision, generation: snap.generation, json: try UiJson.encode(snap))
+        }
+        stateChannel.yield(env)
+        for f in emittedFacts { factChannel.yield(f) }
+        return env
+    }
+
+    func runActionJson(
+        actionKey: String,
+        rowId: String?,
+        commandId: String,
+        payloadJson: String?
+    ) async throws -> UiSnapshotEnvelope {
+        var emittedFacts: [UiFactEvent] = []
+        var rerandCallback: (@Sendable (Int) -> Void)?
+        var nextRerandCount = 0
+        let env: UiSnapshotEnvelope = try box.withLock { s in
+            s.receivedIntents.append("run_action:\(actionKey)")
+            var snap = s.snapshot
+            if actionKey == "view.rerandomize" || actionKey == "rerandomize" {
+                emittedFacts.append(UiFactEvent(
+                    kind: "action_requested",
+                    json: #"{"session_id":"\#(snap.sessionId)","action_key":"view.rerandomize","command_id":"\#(commandId)"}"#
+                ))
+                if snap.readOnlyCeiling {
+                    let errJson = try UiJson.encode(UiError(code: .permissionDenied, message: "Read-only ceiling blocks re-randomize"))
+                    emittedFacts.append(UiFactEvent(
+                        kind: "action_failed",
+                        json: #"{"session_id":"\#(snap.sessionId)","action_key":"view.rerandomize","command_id":"\#(commandId)","error":\#(errJson)}"#
+                    ))
+                } else {
+                    s.rerandomizeCount += 1
+                    nextRerandCount = s.rerandomizeCount
+                    rerandCallback = s.onRerandomized
+                    let reversedRows = Array(snap.rows.reversed())
+                    snap = ViewSnapshot(
+                        sessionId: snap.sessionId, viewId: snap.viewId, title: snap.title, sourceKind: snap.sourceKind,
+                        generation: snap.generation + 1, revision: s.revision + 1, readVersion: snap.readVersion,
+                        phase: snap.phase, capabilities: snap.capabilities, readOnlyCeiling: snap.readOnlyCeiling,
+                        layout: snap.layout, path: snap.path,
+                        activeSortField: snap.activeSortField, activeSortDirection: snap.activeSortDirection,
+                        sections: snap.sections, rows: reversedRows, selection: snap.selection, anchor: snap.anchor,
+                        hasPrevious: snap.hasPrevious, hasNext: snap.hasNext,
+                        residentPageCount: snap.residentPageCount, totalRows: snap.totalRows,
+                        pendingActions: snap.pendingActions, refreshNotice: nil,
+                        search: snap.search, columnNavigator: snap.columnNavigator, listColumns: snap.listColumns,
+                        resolvedMedia: snap.resolvedMedia, mediaError: snap.mediaError,
+                        lastRefreshError: nil,
+                        batchContext: snap.batchContext
+                    )
+                    emittedFacts.append(UiFactEvent(
+                        kind: "view_re_randomized",
+                        json: #"{"session_id":"\#(snap.sessionId)","view_id":"\#(snap.viewId)","command_id":"\#(commandId)","scope":[],"new_seed":"seed-\#(nextRerandCount)","new_version":[]}"#
+                    ))
+                }
+            }
+            s.revision += 1
+            s.snapshot = snap
+            return UiSnapshotEnvelope(revision: s.revision, generation: snap.generation, json: try UiJson.encode(snap))
+        }
+        stateChannel.yield(env)
+        for f in emittedFacts { factChannel.yield(f) }
+        rerandCallback?(nextRerandCount)
+        return env
+    }
+
+    func setReadOnlyCeiling(readOnly: Bool) async throws -> UiSnapshotEnvelope {
+        let env: UiSnapshotEnvelope = try box.withLock { s in
+            let snap = s.snapshot
+            let updated = ViewSnapshot(
+                sessionId: snap.sessionId, viewId: snap.viewId, title: snap.title, sourceKind: snap.sourceKind,
+                generation: snap.generation, revision: s.revision + 1, readVersion: snap.readVersion,
+                phase: snap.phase, capabilities: snap.capabilities, readOnlyCeiling: readOnly,
+                layout: snap.layout, path: snap.path,
+                activeSortField: snap.activeSortField, activeSortDirection: snap.activeSortDirection,
+                sections: snap.sections, rows: snap.rows, selection: snap.selection, anchor: snap.anchor,
+                hasPrevious: snap.hasPrevious, hasNext: snap.hasNext,
+                residentPageCount: snap.residentPageCount, totalRows: snap.totalRows,
+                pendingActions: snap.pendingActions, refreshNotice: snap.refreshNotice,
+                search: snap.search, columnNavigator: snap.columnNavigator, listColumns: snap.listColumns,
+                resolvedMedia: snap.resolvedMedia, mediaError: snap.mediaError,
+                lastRefreshError: snap.lastRefreshError,
+                batchContext: snap.batchContext
+            )
+            s.revision += 1
+            s.snapshot = updated
+            return UiSnapshotEnvelope(revision: s.revision, generation: updated.generation, json: try UiJson.encode(updated))
         }
         stateChannel.yield(env)
         return env
@@ -937,6 +1335,7 @@ private final class ContractActionCenterDriver: UiActionCenterDriver, @unchecked
         var snapshot: ActionCenterSnapshot = .init()
         var dispatchedRateCount: Int = 0
         var lastUndoVersion: ItemVersion?
+        var onRatingCommitted: (@Sendable (String, Int64?) -> Void)?
     }
 
     private let box = LockedBox(State())
@@ -945,6 +1344,9 @@ private final class ContractActionCenterDriver: UiActionCenterDriver, @unchecked
 
     var dispatchedRateCount: Int { box.withLock { $0.dispatchedRateCount } }
     var lastUndoVersion: ItemVersion? { box.withLock { $0.lastUndoVersion } }
+    func setOnRatingCommitted(_ handler: (@Sendable (String, Int64?) -> Void)?) {
+        box.withLock { $0.onRatingCommitted = handler }
+    }
 
     func snapshot() throws -> UiSnapshotEnvelope {
         try box.withLock { s in
@@ -958,8 +1360,11 @@ private final class ContractActionCenterDriver: UiActionCenterDriver, @unchecked
         let obj = try JSONSerialization.jsonObject(with: Data(intentJson.utf8)) as? [String: Any] ?? [:]
         let kind = obj["kind"] as? String ?? ""
         var factsToEmit: [UiFactEvent] = []
+        var ratingCommitEvent: (String, Int64?)?
+        var ratingCallback: (@Sendable (String, Int64?) -> Void)?
 
         let env: UiSnapshotEnvelope = try box.withLock { s in
+            ratingCallback = s.onRatingCommitted
             switch kind {
             case "rate_work":
                 s.dispatchedRateCount += 1
@@ -973,6 +1378,7 @@ private final class ContractActionCenterDriver: UiActionCenterDriver, @unchecked
                 } else {
                     newRating = nil
                 }
+                ratingCommitEvent = (workId, newRating)
                 let confirmedVer: ItemVersion = [ItemPeerVersion(peerId: "18446744073709551615", counter: UInt32(s.dispatchedRateCount))]
                 let undo = UndoToken(
                     workId: workId,
@@ -997,6 +1403,7 @@ private final class ContractActionCenterDriver: UiActionCenterDriver, @unchecked
                    let token = try? JSONDecoder().decode(UndoToken.self, from: data)
                 {
                     s.lastUndoVersion = token.confirmedVersion
+                    ratingCommitEvent = (token.workId, token.restoreRating100)
                     s.snapshot = ActionCenterSnapshot(latestUndo: nil)
                     let restoreJson = token.restoreRating100.map { "\($0)" } ?? "null"
                     let verJson = try UiJson.encode(token.confirmedVersion)
@@ -1013,6 +1420,9 @@ private final class ContractActionCenterDriver: UiActionCenterDriver, @unchecked
             return UiSnapshotEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(s.snapshot))
         }
 
+        if let ev = ratingCommitEvent {
+            ratingCallback?(ev.0, ev.1)
+        }
         stateChannel.yield(env)
         for f in factsToEmit { factChannel.yield(f) }
         return env
@@ -1034,6 +1444,9 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
         var completedReplies: [String] = []
         var lastBackendClosedAcknowledged: Bool?
         var skippedRustReaderClose: Bool = false
+        var sequence: MediaSequence?
+        var groupIndex: Int = 0
+        var memberIndex: Int = 0
     }
 
     let paneId: String
@@ -1049,6 +1462,40 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
     var completedReplies: [String] { box.withLock { $0.completedReplies } }
     var lastBackendClosedAcknowledged: Bool? { box.withLock { $0.lastBackendClosedAcknowledged } }
     var skippedRustReaderClose: Bool { box.withLock { $0.skippedRustReaderClose } }
+
+    private static func target(in sequence: MediaSequence, groupIndex: Int, memberIndex: Int) -> MediaOpenTarget? {
+        switch sequence {
+        case .empty:
+            return nil
+        case let .works(groups):
+            guard groups.indices.contains(groupIndex), groups[groupIndex].members.indices.contains(memberIndex) else { return nil }
+            return groups[groupIndex].members[memberIndex]
+        case let .similarClusters(clusters):
+            guard clusters.indices.contains(groupIndex), clusters[groupIndex].members.indices.contains(memberIndex) else { return nil }
+            return clusters[groupIndex].members[memberIndex].target
+        case let .flat(items):
+            guard items.indices.contains(memberIndex) else { return nil }
+            return items[memberIndex]
+        }
+    }
+
+    private static func groupMemberCount(in sequence: MediaSequence, groupIndex: Int) -> Int {
+        switch sequence {
+        case .empty: return 0
+        case let .works(groups): return groups.indices.contains(groupIndex) ? groups[groupIndex].members.count : 0
+        case let .similarClusters(clusters): return clusters.indices.contains(groupIndex) ? clusters[groupIndex].members.count : 0
+        case let .flat(items): return groupIndex == 0 ? items.count : 0
+        }
+    }
+
+    private static func groupCount(in sequence: MediaSequence) -> Int {
+        switch sequence {
+        case .empty: return 0
+        case let .works(groups): return groups.count
+        case let .similarClusters(clusters): return clusters.count
+        case .flat: return 1
+        }
+    }
 
     func emitRetireNativeMedia(generation: UInt64, taskId: UInt64 = 500) throws {
         let env: UiSnapshotEnvelope = try box.withLock { s in
@@ -1088,6 +1535,129 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
         let env: UiSnapshotEnvelope = try box.withLock { s in
             var cur = s.snapshot
             switch kind {
+            case "open_target":
+                if let targetObj = obj["target"],
+                   let data = try? JSONSerialization.data(withJSONObject: targetObj),
+                   let target = try? UiJson.decode(MediaOpenTarget.self, from: String(decoding: data, as: UTF8.self))
+                {
+                    s.sequence = .flat(items: [target])
+                    s.groupIndex = 0
+                    s.memberIndex = 0
+                    cur = MediaStageSnapshot(
+                        paneId: cur.paneId, mediaGeneration: cur.mediaGeneration + 1, currentTarget: target,
+                        playbackState: target.mediaKind.supportsAudio ? .playing : .paused,
+                        playbackIntent: target.mediaKind.supportsAudio ? .playing : .paused,
+                        positionMs: 0, durationMs: cur.durationMs,
+                        volume: cur.volume, userMuted: cur.userMuted, closePhase: cur.closePhase, pendingWork: cur.pendingWork
+                    )
+                }
+            case "open_sequence":
+                if let seqObj = obj["sequence"],
+                   let data = try? JSONSerialization.data(withJSONObject: seqObj),
+                   let seq = try? UiJson.decode(MediaSequence.self, from: String(decoding: data, as: UTF8.self))
+                {
+                    let gIdx = (obj["group_index"] as? Int) ?? 0
+                    let mIdx = (obj["member_index"] as? Int) ?? 0
+                    s.sequence = seq
+                    s.groupIndex = gIdx
+                    s.memberIndex = mIdx
+                    let tgt = Self.target(in: seq, groupIndex: gIdx, memberIndex: mIdx)
+                    let autoPlay = tgt?.mediaKind.supportsAudio ?? false
+                    cur = MediaStageSnapshot(
+                        paneId: cur.paneId, mediaGeneration: cur.mediaGeneration + 1, currentTarget: tgt,
+                        playbackState: autoPlay ? .playing : .paused,
+                        playbackIntent: autoPlay ? .playing : .paused,
+                        positionMs: 0, durationMs: cur.durationMs,
+                        volume: cur.volume, userMuted: cur.userMuted, closePhase: cur.closePhase, pendingWork: cur.pendingWork
+                    )
+                }
+            case "navigate_next_item", "next_item":
+                if let seq = s.sequence {
+                    let countInGroup = Self.groupMemberCount(in: seq, groupIndex: s.groupIndex)
+                    if s.memberIndex + 1 < countInGroup {
+                        s.memberIndex += 1
+                    } else if s.groupIndex + 1 < Self.groupCount(in: seq) {
+                        s.groupIndex += 1
+                        s.memberIndex = 0
+                    }
+                    let tgt = Self.target(in: seq, groupIndex: s.groupIndex, memberIndex: s.memberIndex)
+                    let autoPlay = tgt?.mediaKind.supportsAudio ?? false
+                    cur = MediaStageSnapshot(
+                        paneId: cur.paneId, mediaGeneration: cur.mediaGeneration + 1, currentTarget: tgt,
+                        playbackState: autoPlay ? .playing : .paused,
+                        playbackIntent: autoPlay ? .playing : .paused,
+                        positionMs: 0, durationMs: cur.durationMs,
+                        volume: cur.volume, userMuted: cur.userMuted, closePhase: cur.closePhase, pendingWork: cur.pendingWork
+                    )
+                }
+            case "navigate_prev_item", "prev_item":
+                if let seq = s.sequence {
+                    if s.memberIndex > 0 {
+                        s.memberIndex -= 1
+                    } else if s.groupIndex > 0 {
+                        s.groupIndex -= 1
+                        s.memberIndex = max(0, Self.groupMemberCount(in: seq, groupIndex: s.groupIndex) - 1)
+                    }
+                    let tgt = Self.target(in: seq, groupIndex: s.groupIndex, memberIndex: s.memberIndex)
+                    let autoPlay = tgt?.mediaKind.supportsAudio ?? false
+                    cur = MediaStageSnapshot(
+                        paneId: cur.paneId, mediaGeneration: cur.mediaGeneration + 1, currentTarget: tgt,
+                        playbackState: autoPlay ? .playing : .paused,
+                        playbackIntent: autoPlay ? .playing : .paused,
+                        positionMs: 0, durationMs: cur.durationMs,
+                        volume: cur.volume, userMuted: cur.userMuted, closePhase: cur.closePhase, pendingWork: cur.pendingWork
+                    )
+                }
+            case "navigate_next_work", "next_work":
+                if let seq = s.sequence, s.groupIndex + 1 < Self.groupCount(in: seq) {
+                    s.groupIndex += 1
+                    s.memberIndex = 0
+                    let tgt = Self.target(in: seq, groupIndex: s.groupIndex, memberIndex: s.memberIndex)
+                    let autoPlay = tgt?.mediaKind.supportsAudio ?? false
+                    cur = MediaStageSnapshot(
+                        paneId: cur.paneId, mediaGeneration: cur.mediaGeneration + 1, currentTarget: tgt,
+                        playbackState: autoPlay ? .playing : .paused,
+                        playbackIntent: autoPlay ? .playing : .paused,
+                        positionMs: 0, durationMs: cur.durationMs,
+                        volume: cur.volume, userMuted: cur.userMuted, closePhase: cur.closePhase, pendingWork: cur.pendingWork
+                    )
+                }
+            case "navigate_prev_work", "prev_work":
+                if let seq = s.sequence, s.groupIndex > 0 {
+                    s.groupIndex -= 1
+                    s.memberIndex = 0
+                    let tgt = Self.target(in: seq, groupIndex: s.groupIndex, memberIndex: s.memberIndex)
+                    let autoPlay = tgt?.mediaKind.supportsAudio ?? false
+                    cur = MediaStageSnapshot(
+                        paneId: cur.paneId, mediaGeneration: cur.mediaGeneration + 1, currentTarget: tgt,
+                        playbackState: autoPlay ? .playing : .paused,
+                        playbackIntent: autoPlay ? .playing : .paused,
+                        positionMs: 0, durationMs: cur.durationMs,
+                        volume: cur.volume, userMuted: cur.userMuted, closePhase: cur.closePhase, pendingWork: cur.pendingWork
+                    )
+                }
+            case "pause":
+                cur = MediaStageSnapshot(
+                    paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
+                    playbackState: .paused, playbackIntent: .paused,
+                    positionMs: cur.positionMs, durationMs: cur.durationMs,
+                    volume: cur.volume, userMuted: cur.userMuted, closePhase: cur.closePhase, pendingWork: cur.pendingWork
+                )
+            case "play":
+                cur = MediaStageSnapshot(
+                    paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
+                    playbackState: .playing, playbackIntent: .playing,
+                    positionMs: cur.positionMs, durationMs: cur.durationMs,
+                    volume: cur.volume, userMuted: cur.userMuted, closePhase: cur.closePhase, pendingWork: cur.pendingWork
+                )
+            case "seek":
+                let targetMs = (obj["target_ms"] as? UInt64) ?? UInt64((obj["target_ms"] as? Int) ?? 0)
+                cur = MediaStageSnapshot(
+                    paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
+                    playbackState: cur.playbackState, playbackIntent: cur.playbackIntent,
+                    positionMs: targetMs, durationMs: cur.durationMs,
+                    volume: cur.volume, userMuted: cur.userMuted, closePhase: cur.closePhase, pendingWork: cur.pendingWork
+                )
             case "set_user_muted":
                 let muted = obj["muted"] as? Bool ?? false
                 cur = MediaStageSnapshot(
@@ -1320,6 +1890,52 @@ private final class ContractConnectionDriver: UiConnectionDriver, @unchecked Sen
     func close() async throws -> UiCloseReport { stateChannel.finish(); factChannel.finish(); return UiCloseReport(clean: true, errors: []) }
 }
 
+private final class ContractSaveAsEditorDriver: UiViewEditorDriver, @unchecked Sendable {
+    private let sourceViewId: String
+    private let factChannel = StreamChannel<UiFactEvent>()
+    private let stateChannel = StreamChannel<UiSnapshotEnvelope>()
+    private let savedCounter = LockedBox(0)
+
+    init(sourceViewId: String) {
+        self.sourceViewId = sourceViewId
+    }
+
+    func snapshot() throws -> UiSnapshotEnvelope {
+        let snap = ViewEditorSnapshot(
+            originalItemId: sourceViewId,
+            draft: ViewSpec(name: "Editor Draft", source: .works, presentation: ViewPresentation(layout: .list)),
+            permissions: EditorPermissions(canWriteViews: true, canPublishMounts: false)
+        )
+        return UiSnapshotEnvelope(revision: 1, generation: 1, json: try UiJson.encode(snap))
+    }
+    func states() -> UniFfiStream<UiSnapshotEnvelope> { stateChannel.stream() }
+    func facts() -> UniFfiStream<UiFactEvent> { factChannel.stream() }
+
+    func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope {
+        let obj = try JSONSerialization.jsonObject(with: Data(intentJson.utf8)) as? [String: Any] ?? [:]
+        if (obj["kind"] as? String) == "save_as" {
+            let newName = (obj["new_name"] as? String) ?? "Copy"
+            let num = savedCounter.withLock { c -> Int in c += 1; return c }
+            let newId = "view-new-\(sourceViewId)-\(num)"
+            let record = ViewRecord(
+                itemId: newId,
+                spec: ViewSpec(name: newName, source: .works, presentation: ViewPresentation(layout: .list)),
+                enabled: true
+            )
+            let recordJson = try UiJson.encode(record)
+            let factJson = #"{"kind":"saved_as_new_view","item_id":"\#(newId)","record":\#(recordJson),"open_unpinned_tab":true}"#
+            factChannel.yield(UiFactEvent(kind: "saved_as_new_view", json: factJson))
+        }
+        return try snapshot()
+    }
+
+    func close() async throws -> UiCloseReport {
+        stateChannel.finish()
+        factChannel.finish()
+        return UiCloseReport(clean: true, errors: [])
+    }
+}
+
 private final class ContractAppDriver: UiAppDriver, @unchecked Sendable {
     let workspace: ContractWorkspaceDriver
     let actionCenter = ContractActionCenterDriver()
@@ -1328,10 +1944,35 @@ private final class ContractAppDriver: UiAppDriver, @unchecked Sendable {
     let viewDrivers: LockedBox<[String: ContractViewDriver]>
     let inspectorDrivers = LockedBox<[ContractInspectorDriver]>([])
     let mediaDrivers = LockedBox<[String: ContractMediaStageDriver]>([:])
+    let targetStatusBox: LockedBox<TargetStatusSnapshot>
+    let openedContextPayloads = LockedBox<[String: ViewOpenContextPayload]>([:])
+    let sequenceProvider = LockedBox<(@Sendable (String?, UInt32?, String?) -> (MediaSequence, Int, Int))?>(nil)
+    let openMediaSequenceFromViewCount = LockedBox(0)
 
-    init(workspace: ContractWorkspaceDriver, views: [String: ContractViewDriver] = [:]) {
+    init(
+        workspace: ContractWorkspaceDriver,
+        views: [String: ContractViewDriver] = [:],
+        targetStatus: TargetStatusSnapshot = TargetStatusSnapshot(
+            libraryNodeId: "apple-local",
+            workspaceId: "default",
+            libraryIsRemote: false,
+            remoteSyncConfigured: false,
+            remoteSyncNodeId: nil,
+            managementNodeId: nil,
+            capabilities: Capabilities(
+                localLibrary: true,
+                localManagement: true,
+                remoteMedia: false,
+                remoteManagement: false,
+                searchReady: true
+            ),
+            readOnlyCeiling: false,
+            canWriteViews: true
+        )
+    ) {
         self.workspace = workspace
         self.viewDrivers = LockedBox(views)
+        self.targetStatusBox = LockedBox(targetStatus)
     }
 
     func openWorkspaceDriver(persistedJson: String?, storePath: String?) throws -> any UiWorkspaceDriver { workspace }
@@ -1340,9 +1981,35 @@ private final class ContractAppDriver: UiAppDriver, @unchecked Sendable {
     func openThumbnailsDriver() throws -> any UiThumbnailsDriver { thumbnails }
 
     func openViewDriver(sessionId: String, viewId: String, specJson: String?) async throws -> any UiViewDriver {
-        viewDrivers.withLock { map in
+        try await openViewWithContextDriver(sessionId: sessionId, viewId: viewId, specJson: specJson, contextJson: nil)
+    }
+
+    func openViewWithContextDriver(sessionId: String, viewId: String, specJson: String?, contextJson: String?) async throws -> any UiViewDriver {
+        let decodedCtx = contextJson.flatMap { try? UiJson.decode(ViewOpenContextPayload.self, from: $0) }
+        if let decodedCtx {
+            openedContextPayloads.withLock { $0[sessionId] = decodedCtx }
+        }
+        return viewDrivers.withLock { map in
             if let existing = map[sessionId] { return existing }
-            let created = ContractViewDriver(initial: ViewSnapshot(sessionId: sessionId, viewId: viewId, title: viewId))
+            let searchState: SearchUiState
+            if let q = decodedCtx?.searchQuery, !q.isEmpty {
+                searchState = SearchUiState(isActive: true, inputExpanded: false, queryText: q, readiness: .ready, restoreContext: nil)
+            } else {
+                searchState = SearchUiState()
+            }
+            let created = ContractViewDriver(initial: ViewSnapshot(
+                sessionId: sessionId,
+                viewId: viewId,
+                title: viewId,
+                layout: decodedCtx?.layout ?? .list,
+                rows: [
+                    ViewRow(rowId: "row-hit-1", workId: "work-1", title: "Cyberpunk Hit 1"),
+                    ViewRow(rowId: "row-hit-2", workId: "work-2", title: "Cyberpunk Hit 2"),
+                ],
+                selection: decodedCtx?.selection,
+                anchor: decodedCtx?.anchor,
+                search: searchState
+            ))
             map[sessionId] = created
             return created
         }
@@ -1362,6 +2029,75 @@ private final class ContractAppDriver: UiAppDriver, @unchecked Sendable {
             let created = ContractMediaStageDriver(paneId: paneId)
             map[paneId] = created
             return created
+        }
+    }
+
+    func openViewEditorDriver(existingViewId: String?, canPublishMounts: Bool) async throws -> any UiViewEditorDriver {
+        ContractSaveAsEditorDriver(sourceViewId: existingViewId ?? "new")
+    }
+
+    func openMediaSequenceFromViewDriver(
+        stage: any UiMediaStageDriver,
+        view: any UiViewDriver,
+        anchorRowId: String?,
+        anchorMemberIndex: UInt32?,
+        anchorFileId: String?,
+        pageLimit: UInt32?
+    ) async throws -> UiSnapshotEnvelope {
+        openMediaSequenceFromViewCount.withLock { $0 += 1 }
+        if let provider = sequenceProvider.withLock({ $0 }) {
+            let (seq, gIdx, mIdx) = provider(anchorRowId, anchorMemberIndex, anchorFileId)
+            let intentJson = try UiJson.encode(MediaStageIntent.openSequence(sequence: seq, groupIndex: gIdx, memberIndex: mIdx))
+            return try await stage.dispatchJson(intentJson: intentJson)
+        }
+        return try stage.snapshot()
+    }
+
+    func targetStatusJson() throws -> String {
+        try targetStatusBox.withLock { try UiJson.encode($0) }
+    }
+
+    func setManagementAuthorization(
+        localManagement: Bool,
+        remoteManagement: Bool,
+        managementNodeId: String?
+    ) async throws -> String {
+        try targetStatusBox.withLock { cur in
+            cur = TargetStatusSnapshot(
+                libraryNodeId: cur.libraryNodeId,
+                workspaceId: cur.workspaceId,
+                libraryIsRemote: cur.libraryIsRemote,
+                remoteSyncConfigured: cur.remoteSyncConfigured,
+                remoteSyncNodeId: cur.remoteSyncNodeId,
+                managementNodeId: managementNodeId,
+                capabilities: Capabilities(
+                    localLibrary: cur.capabilities.localLibrary,
+                    localManagement: localManagement,
+                    remoteMedia: cur.capabilities.remoteMedia,
+                    remoteManagement: remoteManagement,
+                    searchReady: cur.capabilities.searchReady
+                ),
+                readOnlyCeiling: cur.readOnlyCeiling,
+                canWriteViews: cur.canWriteViews
+            )
+            return try UiJson.encode(cur)
+        }
+    }
+
+    func setReadOnlyCeiling(readOnly: Bool) async throws -> String {
+        try targetStatusBox.withLock { cur in
+            cur = TargetStatusSnapshot(
+                libraryNodeId: cur.libraryNodeId,
+                workspaceId: cur.workspaceId,
+                libraryIsRemote: cur.libraryIsRemote,
+                remoteSyncConfigured: cur.remoteSyncConfigured,
+                remoteSyncNodeId: cur.remoteSyncNodeId,
+                managementNodeId: cur.managementNodeId,
+                capabilities: cur.capabilities,
+                readOnlyCeiling: readOnly,
+                canWriteViews: !readOnly
+            )
+            return try UiJson.encode(cur)
         }
     }
 
@@ -2228,11 +2964,768 @@ final class WorkspaceUIKitContracts: XCTestCase {
         try await eventually { firstCell.thumbnailImageView.image != nil }
     }
 
-    private func eventually(_ predicate: @MainActor () -> Bool) async throws {
+    // MARK: Deliverable 1: Default Launch Restores Local Synced Library, Dual Targets & Offline Local Rating
+
+    func testDefaultNoArgsLaunchRestoresLocalWorkspaceAndOfflineLocalMetadataRatingContinues() async throws {
+        defer { TroveTargetProfile.clear() }
+        TroveTargetProfile.clear()
+
+        // 1. Regular launch without arguments MUST resolve default local synced library (never standalone-only landing)!
+        let defaultConfig = TroveLaunchConfiguration.fromProcessArguments([], savedProfile: nil)
+        XCTAssertNil(defaultConfig.platformSock)
+        XCTAssertNotNil(defaultConfig.libraryRoot)
+        XCTAssertTrue(defaultConfig.autoCreateDefaultLocalLibrary)
+
+        let viewSnap = ViewSnapshot(
+            sessionId: "sess-local",
+            viewId: "recent_imports",
+            title: "Recent Imports",
+            layout: .list,
+            rows: [ViewRow(rowId: "r-local-1", workId: "work-local-1", title: "Local Work 1")]
+        )
+        let pane = Pane(paneId: "pane-local", kind: .view(ViewPaneState(sessionId: "sess-local", context: ViewPaneContext(viewId: "recent_imports", layout: .list))))
+        let ws = WorkspaceSnapshot(
+            workspaceId: "default", activeTabId: "tab-local", activeFixedEntry: nil, focusedPaneId: "pane-local",
+            activeAudioPaneId: nil, iconOnlyTabs: [], normalTabs: ["tab-local"], unpinnedTabs: [], fixedBottom: [],
+            tabs: ["tab-local": WorkspaceTab(tabId: "tab-local", title: "Recent Imports", pinState: .normal, kind: .independent(viewId: "recent_imports"), root: .leaf(pane))],
+            closed: false
+        )
+        let appDriver = ContractAppDriver(
+            workspace: ContractWorkspaceDriver(initial: ws),
+            views: ["sess-local": ContractViewDriver(initial: viewSnap)],
+            targetStatus: TargetStatusSnapshot(
+                libraryNodeId: "apple-local",
+                workspaceId: "default",
+                libraryIsRemote: false,
+                remoteSyncConfigured: true,
+                remoteSyncNodeId: "nas-main",
+                managementNodeId: "exec-nas",
+                capabilities: Capabilities(
+                    localLibrary: true,
+                    localManagement: false,
+                    remoteMedia: true,
+                    remoteManagement: true,
+                    searchReady: true
+                ),
+                readOnlyCeiling: false,
+                canWriteViews: true
+            )
+        )
+        let sceneDelegate = TroveSceneDelegate()
+        let scene = try XCTUnwrap(UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.first)
+        let testWindow = UIWindow(windowScene: scene)
+        testWindow.frame = CGRect(x: 0, y: 0, width: 1024, height: 640)
+        sceneDelegate.window = testWindow
+        self.window = testWindow
+
+        var receivedConfig: TroveLaunchConfiguration?
+        sceneDelegate.hostFactory = { cfg in
+            receivedConfig = cfg
+            return try UiHostController(appDriver: appDriver, launchConfiguration: cfg)
+        }
+        sceneDelegate.startLaunch(configuration: defaultConfig)
+        try await eventually {
+            sceneDelegate.workspaceRootController != nil && sceneDelegate.hostController != nil
+        }
+        let host = try XCTUnwrap(sceneDelegate.hostController)
+        self.host = host
+        XCTAssertEqual(receivedConfig?.libraryRoot, defaultConfig.libraryRoot)
+        XCTAssertTrue(testWindow.rootViewController is WorkspaceRootViewController, "No-arg launch must mount unified WorkspaceRootViewController")
+
+        let root = try XCTUnwrap(sceneDelegate.workspaceRootController)
+        root.view.setNeedsLayout()
+        root.view.layoutIfNeeded()
+
+        // 2. Verify active target & sync status displayed clearly in Sidebar & ViewPane badges!
+        try await eventually {
+            root.sidebarController.targetStatusButton.accessibilityValue?.contains("nas-main") == true
+                && root.paneTreeController.viewPaneController(for: "pane-local")?.connectionStatusBadgeLabel.text?.contains("exec-nas") == true
+        }
+
+        // 3. Configure independent management execution node via TargetConfigurationViewController!
+        let targetSheet = root.openTargetConfiguration()
+        targetSheet.loadViewIfNeeded()
+        targetSheet.managementNodeField.text = "exec-cloud-2"
+        targetSheet.localManagementSwitch.isOn = true
+        targetSheet.remoteManagementSwitch.isOn = true
+        targetSheet.readOnlyCeilingSwitch.isOn = false
+        await targetSheet.applyChanges()
+        try await eventually {
+            host.targetStatus?.managementNodeId == "exec-cloud-2"
+                && host.targetStatus?.localManagementAuthorized == true
+                && host.targetStatus?.remoteManagementAuthorized == true
+        }
+
+        // 4. Simulate NAS disconnect (.offline with pending sync count) -> local metadata browsing & rating MUST continue!
+        let pendingCommits: [String: SyncCommitRecord] = [
+            "c-1": SyncCommitRecord(commitId: "c-1", state: .pendingSync(localVersion: [ItemPeerVersion(peerId: "1", counter: 1)]), updatedAtMs: 1_000),
+            "c-2": SyncCommitRecord(commitId: "c-2", state: .pendingSync(localVersion: [ItemPeerVersion(peerId: "1", counter: 2)]), updatedAtMs: 2_000),
+        ]
+        appDriver.connection.push(ConnectionSnapshot(phase: .offline, syncCommits: pendingCommits))
+        try await eventually {
+            root.sidebarController.targetStatusButton.accessibilityValue?.contains("Pending Sync (2)") == true
+        }
+        let vp = try XCTUnwrap(root.paneTreeController.viewPaneController(for: "pane-local"))
+        let inspDriver = try XCTUnwrap(appDriver.inspectorDrivers.withLock { $0.first })
+        try inspDriver.setSnapshot(InspectorSnapshot(
+            generation: 1, phase: .ready,
+            target: InspectorTarget(rowId: "r-local-1", itemId: nil, workId: "work-local-1", artifactId: nil, bindingId: nil, fileId: nil, expectedHash: nil, expectedSize: nil),
+            detail: InspectorDetail(title: "Local Work 1", rating100: nil, disambiguation: .singleWork(workId: "work-local-1", workTitle: "Local Work 1", rating100: nil)),
+            canPreview: true, canRate: true, ratingDisabledReason: nil, resolvedWorkId: "work-local-1"
+        ))
+        try await eventually { vp.inspectorController.isRatingInteractive }
+        XCTAssertTrue(vp.inspectorController.dispatchRating(stars: 5), "Local rating must succeed even while remote NAS is offline")
+        try await eventually { appDriver.actionCenter.dispatchedRateCount == 1 }
+    }
+
+    // MARK: Deliverable 2a: Section Headers (Date + 2-Level Similarity Band/Cluster) in BOTH List & Gallery
+
+    func testSectionHeadersRenderInBothListAndGalleryForDatesAndSimilarityBands() async throws {
+        // 1. Daily date sections (A03)
+        let dateSections = [
+            SectionSnapshot(sectionId: "sec-2026-12-18", level: 0, label: "2026-12-18", path: ["2026-12-18"], continuedFromPrevious: false, totalItems: 2),
+            SectionSnapshot(sectionId: "sec-2026-12-17", level: 0, label: "2026-12-17", path: ["2026-12-17"], continuedFromPrevious: false, totalItems: 1),
+        ]
+        let dateRows = [
+            ViewRow(rowId: "d1", workId: "w1", groupPath: ["2026-12-18"], title: "Day 18 A"),
+            ViewRow(rowId: "d2", workId: "w2", groupPath: ["2026-12-18"], title: "Day 18 B"),
+            ViewRow(rowId: "d3", workId: "w3", groupPath: ["2026-12-17"], title: "Day 17 A"),
+        ]
+        let viewSnap = ViewSnapshot(
+            sessionId: "sess-sec",
+            viewId: "recent_imports",
+            title: "Recent Imports",
+            layout: .list,
+            sections: dateSections,
+            rows: dateRows
+        )
+        let pane = Pane(paneId: "pane-sec", kind: .view(ViewPaneState(sessionId: "sess-sec", context: ViewPaneContext(viewId: "recent_imports", layout: .list))))
+        let ws = WorkspaceSnapshot(
+            workspaceId: "ws-sec", activeTabId: "tab-sec", activeFixedEntry: nil, focusedPaneId: "pane-sec",
+            activeAudioPaneId: nil, iconOnlyTabs: [], normalTabs: ["tab-sec"], unpinnedTabs: [], fixedBottom: [],
+            tabs: ["tab-sec": WorkspaceTab(tabId: "tab-sec", title: "Recent", pinState: .normal, kind: .independent(viewId: "recent_imports"), root: .leaf(pane))],
+            closed: false
+        )
+        let viewDriver = ContractViewDriver(initial: viewSnap)
+        let host = try UiHostController(appDriver: ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws), views: ["sess-sec": viewDriver]))
+        self.host = host
+
+        let root = WorkspaceRootViewController(host: host, layoutChrome: .zeroDividerNet)
+        _ = try mountInWindow(root, size: CGSize(width: 960, height: 640))
+        try await eventually { root.paneTreeController.viewPaneController(for: "pane-sec")?.renderedSections.count == 2 }
+        let vp = try XCTUnwrap(root.paneTreeController.viewPaneController(for: "pane-sec"))
+        vp.compactListCollectionView.layoutIfNeeded()
+
+        // Verify List mode renders BOTH date section headers!
+        XCTAssertEqual(vp.compactListCollectionView.numberOfSections, 2)
+        XCTAssertEqual(vp.compactListCollectionView.numberOfItems(inSection: 0), 2)
+        XCTAssertEqual(vp.compactListCollectionView.numberOfItems(inSection: 1), 1)
+        let listHeader0 = try XCTUnwrap(vp.compactListCollectionView.supplementaryView(forElementKind: UICollectionView.elementKindSectionHeader, at: IndexPath(item: 0, section: 0)) as? ViewSectionHeaderView)
+        let listHeader1 = try XCTUnwrap(vp.compactListCollectionView.supplementaryView(forElementKind: UICollectionView.elementKindSectionHeader, at: IndexPath(item: 0, section: 1)) as? ViewSectionHeaderView)
+        XCTAssertEqual(listHeader0.titleLabel.text, "2026-12-18")
+        XCTAssertEqual(listHeader1.titleLabel.text, "2026-12-17")
+
+        // Switch to Gallery mode -> verify BOTH date section headers render in Gallery too!
+        _ = await host.dispatchView(sessionId: "sess-sec", .setLayout(layout: .gallery))
+        try await eventually { vp.currentSnapshot?.layout == .gallery }
+        vp.galleryGridCollectionView.layoutIfNeeded()
+        XCTAssertEqual(vp.galleryGridCollectionView.numberOfSections, 2)
+        let galHeader0 = try XCTUnwrap(vp.galleryGridCollectionView.supplementaryView(forElementKind: UICollectionView.elementKindSectionHeader, at: IndexPath(item: 0, section: 0)) as? ViewSectionHeaderView)
+        XCTAssertEqual(galHeader0.titleLabel.text, "2026-12-18")
+
+        // 2. Two-level similarity band + cluster headers (A07/G01) in BOTH Gallery AND List!
+        let simSections = [
+            SectionSnapshot(sectionId: "sec-exact", level: 0, label: "Exact Matches", path: ["exact"], continuedFromPrevious: false, totalItems: 3),
+            SectionSnapshot(sectionId: "sec-exact-c1", level: 1, label: "Cluster #1", path: ["exact", "c1"], continuedFromPrevious: false, totalItems: 2),
+            SectionSnapshot(sectionId: "sec-exact-c2", level: 1, label: "Cluster #2", path: ["exact", "c2"], continuedFromPrevious: false, totalItems: 1),
+            SectionSnapshot(sectionId: "sec-near", level: 0, label: "Near Matches", path: ["near"], continuedFromPrevious: false, totalItems: 1),
+            SectionSnapshot(sectionId: "sec-near-c3", level: 1, label: "Cluster #3", path: ["near", "c3"], continuedFromPrevious: false, totalItems: 1),
+        ]
+        let simRows = [
+            ViewRow(rowId: "s1", workId: "sw1", groupPath: ["exact", "c1"], title: "Exact A"),
+            ViewRow(rowId: "s2", workId: "sw2", groupPath: ["exact", "c1"], title: "Exact B"),
+            ViewRow(rowId: "s3", workId: "sw3", groupPath: ["exact", "c2"], title: "Exact C"),
+            ViewRow(rowId: "s4", workId: "sw4", groupPath: ["near", "c3"], title: "Near A"),
+        ]
+        try viewDriver.pushCustomSnapshot { old in
+            ViewSnapshot(
+                sessionId: old.sessionId, viewId: "similar", title: "Similar",
+                generation: old.generation + 1, layout: .gallery,
+                sections: simSections, rows: simRows
+            )
+        }
+        try await eventually { vp.renderedSections.count == 3 }
+        vp.galleryGridCollectionView.layoutIfNeeded()
+        XCTAssertEqual(vp.galleryGridCollectionView.numberOfSections, 3)
+        let simGal0 = try XCTUnwrap(vp.galleryGridCollectionView.supplementaryView(forElementKind: UICollectionView.elementKindSectionHeader, at: IndexPath(item: 0, section: 0)) as? ViewSectionHeaderView)
+        XCTAssertEqual(simGal0.ancestorLabel.text, "Exact Matches")
+        XCTAssertEqual(simGal0.titleLabel.text, "Cluster #1")
+        let simGal2 = try XCTUnwrap(vp.galleryGridCollectionView.supplementaryView(forElementKind: UICollectionView.elementKindSectionHeader, at: IndexPath(item: 0, section: 2)) as? ViewSectionHeaderView)
+        XCTAssertEqual(simGal2.ancestorLabel.text, "Near Matches")
+        XCTAssertEqual(simGal2.titleLabel.text, "Cluster #3")
+
+        _ = await host.dispatchView(sessionId: "sess-sec", .setLayout(layout: .list))
+        try await eventually { vp.currentSnapshot?.layout == .list }
+        vp.compactListCollectionView.layoutIfNeeded()
+        XCTAssertEqual(vp.compactListCollectionView.numberOfSections, 3)
+        let simList0 = try XCTUnwrap(vp.compactListCollectionView.supplementaryView(forElementKind: UICollectionView.elementKindSectionHeader, at: IndexPath(item: 0, section: 0)) as? ViewSectionHeaderView)
+        XCTAssertEqual(simList0.ancestorLabel.text, "Exact Matches")
+        XCTAssertEqual(simList0.titleLabel.text, "Cluster #1")
+    }
+
+    // MARK: Deliverable 2b: Bidirectional Infinite Pagination Past Page 4 -> Page 5 (320+ Rows, 192-Row Sliding Window)
+
+    func testBidirectionalInfinitePaginationPastPage4Steady192RowWindowZeroDropsOrDups() async throws {
+        let totalRows = 320
+        let allRows: [ViewRow] = (1...totalRows).map { idx in
+            ViewRow(rowId: String(format: "row-%03d", idx), workId: "work-\(idx)", title: "Work #\(idx)")
+        }
+        let initialPage = Array(allRows[0..<64])
+        let viewSnap = ViewSnapshot(
+            sessionId: "sess-page",
+            viewId: "recent_imports",
+            title: "Recent Imports",
+            generation: 1,
+            phase: .ready,
+            layout: .list,
+            rows: initialPage,
+            hasPrevious: false,
+            hasNext: true,
+            residentPageCount: 1,
+            totalRows: UInt64(totalRows)
+        )
+        let pane = Pane(paneId: "pane-page", kind: .view(ViewPaneState(sessionId: "sess-page", context: ViewPaneContext(viewId: "recent_imports", layout: .list))))
+        let ws = WorkspaceSnapshot(
+            workspaceId: "ws-page", activeTabId: "tab-page", activeFixedEntry: nil, focusedPaneId: "pane-page",
+            activeAudioPaneId: nil, iconOnlyTabs: [], normalTabs: ["tab-page"], unpinnedTabs: [], fixedBottom: [],
+            tabs: ["tab-page": WorkspaceTab(tabId: "tab-page", title: "Recent", pinState: .normal, kind: .independent(viewId: "recent_imports"), root: .leaf(pane))],
+            closed: false
+        )
+        let viewDriver = ContractViewDriver(initial: viewSnap, pagedDataset: allRows, pageSize: 64, maxResidentPages: 3)
+        let host = try UiHostController(appDriver: ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws), views: ["sess-page": viewDriver]))
+        self.host = host
+
+        let root = WorkspaceRootViewController(host: host, layoutChrome: .zeroDividerNet)
+        _ = try mountInWindow(root, size: CGSize(width: 960, height: 600))
+        try await eventually { root.paneTreeController.viewPaneController(for: "pane-page")?.currentSnapshot?.rows.count == 64 }
+        let vp = try XCTUnwrap(root.paneTreeController.viewPaneController(for: "pane-page"))
+
+        var seenIds = Set(vp.currentSnapshot?.rows.map(\.rowId) ?? [])
+
+        // Scroll sequentially through Page 2 (128), Page 3 (192), Page 4 (192 window: 65..256), AND Page 5 (192 window: 129..320)!
+        let expectedEndRowIds = ["row-128", "row-192", "row-256", "row-320"]
+        for expectedEnd in expectedEndRowIds {
+            vp.compactListCollectionView.layoutIfNeeded()
+            let bottomY = max(0, vp.compactListCollectionView.contentSize.height - vp.compactListCollectionView.bounds.height)
+            vp.compactListCollectionView.contentOffset = CGPoint(x: 0, y: bottomY)
+            vp.evaluatePaginationForCurrentScroll()
+            try await eventually { vp.currentSnapshot?.rows.last?.rowId == expectedEnd }
+
+            let currentIds = vp.currentSnapshot?.rows.map(\.rowId) ?? []
+            XCTAssertEqual(Set(currentIds).count, currentIds.count, "Window must have zero duplicate rows at \(expectedEnd)")
+            seenIds.formUnion(currentIds)
+        }
+
+        XCTAssertEqual(vp.currentSnapshot?.rows.count, 192, "Sliding 3-page window stays capped at 192 rows")
+        XCTAssertEqual(vp.currentSnapshot?.rows.first?.rowId, "row-129")
+        XCTAssertEqual(vp.currentSnapshot?.rows.last?.rowId, "row-320")
+        XCTAssertEqual(vp.currentSnapshot?.hasNext, false)
+        XCTAssertEqual(vp.currentSnapshot?.hasPrevious, true)
+        XCTAssertEqual(seenIds.count, totalRows, "All 320 rows must be visited across pages 1..5 with zero drops")
+
+        // Bidirectional upward pagination: scroll to top -> loads 65..256 -> scroll to top -> loads 1..192!
+        for expectedFirst in ["row-065", "row-001"] {
+            vp.compactListCollectionView.layoutIfNeeded()
+            vp.compactListCollectionView.contentOffset = .zero
+            vp.evaluatePaginationForCurrentScroll()
+            try await eventually { vp.currentSnapshot?.rows.first?.rowId == expectedFirst }
+            let currentIds = vp.currentSnapshot?.rows.map(\.rowId) ?? []
+            XCTAssertEqual(Set(currentIds).count, currentIds.count)
+        }
+        XCTAssertEqual(vp.currentSnapshot?.hasPrevious, false)
+    }
+
+    // MARK: Deliverable 3: Column Mode Incremental Updates Preserve Ancestor Instances & Scroll Anchors (A02/A07)
+
+    func testColumnModeIncrementalUpdatesPreserveAncestorColumnsAndScrollOffset() async throws {
+        let rootRows = (0..<40).map { i in
+            ViewRow(rowId: "dir-\(i)", binding: RowBinding(isDirectory: true), title: "Folder \(i)")
+        }
+        let initialColumns = ColumnNavigatorSnapshot(
+            breadcrumbCollapsedAncestors: [],
+            visibleColumnIndices: [0],
+            columns: [ColumnState(columnIndex: 0, title: "Root", path: [], rows: rootRows)],
+            inspectorFile: nil
+        )
+        let viewSnap = ViewSnapshot(
+            sessionId: "sess-col-inc",
+            viewId: "native",
+            title: "Native",
+            sourceKind: .directory,
+            layout: .column,
+            columnNavigator: initialColumns
+        )
+        let pane = Pane(paneId: "pane-col-inc", kind: .view(ViewPaneState(sessionId: "sess-col-inc", context: ViewPaneContext(viewId: "native", layout: .column))))
+        let ws = WorkspaceSnapshot(
+            workspaceId: "ws-col-inc", activeTabId: "tab-col-inc", activeFixedEntry: nil, focusedPaneId: "pane-col-inc",
+            activeAudioPaneId: nil, iconOnlyTabs: [], normalTabs: ["tab-col-inc"], unpinnedTabs: [], fixedBottom: [],
+            tabs: ["tab-col-inc": WorkspaceTab(tabId: "tab-col-inc", title: "Native", pinState: .normal, kind: .independent(viewId: "native"), root: .leaf(pane))],
+            closed: false
+        )
+        let viewDriver = ContractViewDriver(initial: viewSnap)
+        let host = try UiHostController(appDriver: ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws), views: ["sess-col-inc": viewDriver]))
+        self.host = host
+
+        let root = WorkspaceRootViewController(host: host, layoutChrome: .zeroDividerNet)
+        _ = try mountInWindow(root, size: CGSize(width: 1280, height: 600))
+        try await eventually { root.paneTreeController.viewPaneController(for: "pane-col-inc")?.renderedColumnCount == 1 }
+        let vp = try XCTUnwrap(root.paneTreeController.viewPaneController(for: "pane-col-inc"))
+        vp.view.layoutIfNeeded()
+
+        let col0View = try XCTUnwrap(vp.columnView(at: 0))
+        let col0Table = try XCTUnwrap(vp.columnTableView(at: 0))
+        col0Table.layoutIfNeeded()
+        col0Table.setContentOffset(CGPoint(x: 0, y: 240), animated: false)
+        XCTAssertEqual(col0Table.contentOffset.y, 240, accuracy: 1.0)
+
+        // Drill into dir-5 -> opens Column 1 WITHOUT recreating Column 0 or resetting its scroll offset!
+        _ = await host.dispatchView(sessionId: "sess-col-inc", .columnSelectEntry(columnIndex: 0, rowId: "dir-5"))
+        try await eventually { vp.renderedColumnCount == 2 }
+        XCTAssertTrue(vp.columnView(at: 0) === col0View, "Column 0 view controller/view instance must be preserved across drilldown")
+        XCTAssertTrue(vp.columnTableView(at: 0) === col0Table)
+        XCTAssertEqual(col0Table.contentOffset.y, 240, accuracy: 1.0, "Column 0 scroll anchor must be preserved")
+
+        let col1ViewBefore = try XCTUnwrap(vp.columnView(at: 1))
+        // Drill into Column 1 -> opens Column 2 while keeping BOTH Column 0 and Column 1 intact!
+        _ = await host.dispatchView(sessionId: "sess-col-inc", .columnSelectEntry(columnIndex: 1, rowId: "child-1"))
+        try await eventually { vp.renderedColumnCount == 3 }
+        XCTAssertTrue(vp.columnView(at: 0) === col0View)
+        XCTAssertTrue(vp.columnView(at: 1) === col1ViewBefore)
+        XCTAssertEqual(col0Table.contentOffset.y, 240, accuracy: 1.0)
+
+        // Switch parent directory selection in Column 0 to dir-12 -> Column 0 STILL preserved, Column 1 replaced, Column 2 removed!
+        _ = await host.dispatchView(sessionId: "sess-col-inc", .columnSelectEntry(columnIndex: 0, rowId: "dir-12"))
+        try await eventually { vp.renderedColumnCount == 2 && vp.currentSnapshot?.columnNavigator?.columns.last?.title == "Folder-dir-12" }
+        XCTAssertTrue(vp.columnView(at: 0) === col0View)
+        XCTAssertEqual(col0Table.contentOffset.y, 240, accuracy: 1.0)
+        XCTAssertFalse(vp.columnView(at: 1) === col1ViewBefore, "Changed parent selection must replace descendant column")
+    }
+
+    // MARK: Deliverable 4: Toolbar Save-As Creates New View ID (A05) & Re-Randomize Persists, Syncs Siblings, & Honors Read-Only (G02)
+
+    func testToolbarSaveAsCreatesNewViewIdAndRerandomizeRefreshesSiblingsAndRespectsReadOnly() async throws {
+        let rows = [
+            ViewRow(rowId: "r-1", workId: "w-1", title: "Alpha"),
+            ViewRow(rowId: "r-2", workId: "w-2", title: "Beta"),
+            ViewRow(rowId: "r-3", workId: "w-3", title: "Gamma"),
+        ]
+        let caps = ViewCapabilities(canSearch: true, canRate: true, canEditView: true, canRerandomize: true)
+        let snapA = ViewSnapshot(sessionId: "sess-rand-a", viewId: "random_stash", title: "Random Stash", capabilities: caps, layout: .list, rows: rows)
+        let snapB = ViewSnapshot(sessionId: "sess-rand-b", viewId: "random_stash", title: "Random Stash", capabilities: caps, layout: .list, rows: rows)
+
+        let paneA = Pane(paneId: "pane-rand-a", kind: .view(ViewPaneState(sessionId: "sess-rand-a", context: ViewPaneContext(viewId: "random_stash", layout: .list))))
+        let paneB = Pane(paneId: "pane-rand-b", kind: .view(ViewPaneState(sessionId: "sess-rand-b", context: ViewPaneContext(viewId: "random_stash", layout: .list))))
+        let mediaPane = Pane(paneId: "pane-media-keep", kind: .media(MediaPaneState(
+            binding: MediaPaneBinding(title: "Active Video", rowId: "r-1", workId: "w-1", artifactId: nil, bindingId: nil, fileId: "f-vid-1", expectedHash: "h1", expectedSize: 100, aliasOccurrence: nil, mediaKind: .video),
+            positionMs: 5000, isPlaying: true, wasPlayingBeforeLeave: false, playerPinned: false, volume: 1.0, userMuted: false
+        )))
+        let tab = WorkspaceTab(
+            tabId: "tab-rand", title: "Random", pinState: .normal, kind: .independent(viewId: "random_stash"),
+            root: .split(id: "s1", axis: .horizontal, ratio: 0.5, first: .split(id: "s2", axis: .vertical, ratio: 0.5, first: .leaf(paneA), second: .leaf(paneB)), second: .leaf(mediaPane))
+        )
+        let ws = WorkspaceSnapshot(
+            workspaceId: "ws-rand", activeTabId: "tab-rand", activeFixedEntry: nil, focusedPaneId: "pane-rand-a",
+            activeAudioPaneId: "pane-media-keep", iconOnlyTabs: [], normalTabs: ["tab-rand"], unpinnedTabs: [], fixedBottom: [],
+            tabs: ["tab-rand": tab], closed: false
+        )
+
+        let driverA = ContractViewDriver(initial: snapA)
+        let driverB = ContractViewDriver(initial: snapB)
+        // Simulate Rust AppCoordinator::on_view_rerandomized refreshing sibling session B!
+        driverA.setOnRerandomized { _ in
+            try? driverB.pushCustomSnapshot { old in
+                ViewSnapshot(
+                    sessionId: old.sessionId, viewId: old.viewId, title: old.title,
+                    generation: old.generation + 1, capabilities: old.capabilities, layout: old.layout,
+                    rows: Array(old.rows.reversed())
+                )
+            }
+        }
+        let appDriver = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws), views: ["sess-rand-a": driverA, "sess-rand-b": driverB])
+        let host = try UiHostController(appDriver: appDriver)
+        self.host = host
+
+        let root = WorkspaceRootViewController(host: host, layoutChrome: .zeroDividerNet)
+        _ = try mountInWindow(root, size: CGSize(width: 1024, height: 640))
+        try await eventually {
+            root.paneTreeController.viewPaneController(for: "pane-rand-a")?.currentSnapshot?.rows.first?.rowId == "r-1"
+                && root.paneTreeController.viewPaneController(for: "pane-rand-b")?.currentSnapshot?.rows.first?.rowId == "r-1"
+        }
+        let vpA = try XCTUnwrap(root.paneTreeController.viewPaneController(for: "pane-rand-a"))
+        let vpB = try XCTUnwrap(root.paneTreeController.viewPaneController(for: "pane-rand-b"))
+
+        // Start playback on media stage to prove Re-Randomize preserves active playback!
+        _ = await host.dispatchMediaStage(paneId: "pane-media-keep", .play)
+
+        // 1. Toolbar Re-Randomize calls `runActionJson("view.rerandomize")`, consumes ActionRequested, refreshes sibling B, preserves playback!
+        var rerandFacts: [ViewReRandomizedFact] = []
+        _ = host.observeViewRerandomized { rerandFacts.append($0) }
+        _ = await vpA.triggerRerandomize()
+        try await eventually {
+            vpA.currentSnapshot?.rows.first?.rowId == "r-3"
+                && vpB.currentSnapshot?.rows.first?.rowId == "r-3"
+                && host.consumedViewActionRequests.contains(where: { $0.actionKey == "view.rerandomize" })
+                && !rerandFacts.isEmpty
+        }
+        XCTAssertEqual(host.mediaStageSnapshot(for: "pane-media-keep")?.playbackState, .playing, "Re-randomize must preserve active playback")
+
+        // 2. Toolbar Save-As creates a BRAND-NEW view ID (never duplicating `random_stash`) and opens a new tab!
+        let savedRecord = await vpA.triggerSaveAs(newName: "Saved Random Copy")
+        let created = try XCTUnwrap(savedRecord)
+        XCTAssertNotEqual(created.itemId, "random_stash", "Toolbar Save-As MUST create a brand-new view ID")
+        XCTAssertEqual(created.spec.name, "Saved Random Copy")
+        try await eventually {
+            host.workspaceSnapshot?.tabs.values.contains(where: {
+                if case let .independent(vid) = $0.kind { return vid == created.itemId }
+                return false
+            }) == true
+        }
+
+        // 3. Read-only ceiling disables toolbar Save-As & Re-Randomize and rejects rerandomize without mutating seed!
+        _ = await host.setReadOnlyCeiling(true)
+        try await eventually {
+            vpA.currentSnapshot?.readOnlyCeiling == true
+                && !vpA.toolbarRerandomizeButton.isEnabled
+                && !vpA.toolbarSaveAsButton.isEnabled
+        }
+        let countBefore = driverA.rerandomizeCount
+        _ = await vpA.triggerRerandomize()
+        XCTAssertEqual(driverA.rerandomizeCount, countBefore, "Read-only ceiling must block re-randomize mutation")
+        try await eventually { host.lastErrorMessage?.contains("Read-only") == true }
+    }
+
+    // MARK: Deliverable 5: Authoritative Rating Refilter/Resort (No Hardcoded `removedFromFilter = false`, A06/F02)
+
+    func testAuthoritativeRatingRefilterAndResortWithoutHardcodedRemovedFromFilterFalse() async throws {
+        let unratedInitial = ViewSnapshot(
+            sessionId: "sess-unrated", viewId: "unrated", title: "Unrated", layout: .list,
+            rows: [
+                ViewRow(rowId: "r-1", workId: "w-1", title: "Work 1"),
+                ViewRow(rowId: "r-2", workId: "w-2", title: "Work 2"),
+                ViewRow(rowId: "r-3", workId: "w-3", title: "Work 3"),
+            ],
+            selection: "r-2",
+            anchor: ViewAnchor(rowId: "r-2", lastKnownKeys: nil)
+        )
+        let ratedInitial = ViewSnapshot(
+            sessionId: "sess-rated", viewId: "rated", title: "Rated", layout: .list,
+            rows: [
+                ViewRow(rowId: "r-9", workId: "w-9", title: "Work 9", fields: [RowFieldValue(key: "work.rating100", format: .rating, value: .rating100(80))]),
+            ]
+        )
+        let paneUnrated = Pane(paneId: "pane-unrated", kind: .view(ViewPaneState(sessionId: "sess-unrated", context: ViewPaneContext(viewId: "unrated", layout: .list))))
+        let paneRated = Pane(paneId: "pane-rated", kind: .view(ViewPaneState(sessionId: "sess-rated", context: ViewPaneContext(viewId: "rated", layout: .list))))
+        let paneMedia = Pane(paneId: "pane-media-rate", kind: .media(MediaPaneState(
+            binding: nil, positionMs: 0, isPlaying: true, wasPlayingBeforeLeave: false, playerPinned: false, volume: 1.0, userMuted: false
+        )))
+        let tab = WorkspaceTab(
+            tabId: "tab-rate", title: "Rate", pinState: .normal, kind: .independent(viewId: "unrated"),
+            root: .split(id: "sr1", axis: .horizontal, ratio: 0.5, first: .split(id: "sr2", axis: .vertical, ratio: 0.5, first: .leaf(paneUnrated), second: .leaf(paneRated)), second: .leaf(paneMedia))
+        )
+        let ws = WorkspaceSnapshot(
+            workspaceId: "ws-rate", activeTabId: "tab-rate", activeFixedEntry: nil, focusedPaneId: "pane-unrated",
+            activeAudioPaneId: "pane-media-rate", iconOnlyTabs: [], normalTabs: ["tab-rate"], unpinnedTabs: [], fixedBottom: [],
+            tabs: ["tab-rate": tab], closed: false
+        )
+
+        let unratedDriver = ContractViewDriver(initial: unratedInitial)
+        let ratedDriver = ContractViewDriver(initial: ratedInitial)
+        let appDriver = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws), views: ["sess-unrated": unratedDriver, "sess-rated": ratedDriver])
+
+        // Simulate Rust AppCoordinator::on_action_receipt authoritatively refiltering `unrated` & resorting `rated`!
+        appDriver.actionCenter.setOnRatingCommitted { workId, newRating in
+            if workId == "w-2", let rating = newRating, rating > 0 {
+                try? unratedDriver.pushCustomSnapshot { old in
+                    ViewSnapshot(
+                        sessionId: old.sessionId, viewId: old.viewId, title: old.title,
+                        generation: old.generation + 1, layout: old.layout,
+                        rows: old.rows.filter { $0.workId != "w-2" },
+                        selection: "r-3",
+                        anchor: ViewAnchor(rowId: "r-3", lastKnownKeys: nil)
+                    )
+                }
+                try? ratedDriver.pushCustomSnapshot { old in
+                    let inserted = ViewRow(rowId: "r-2", workId: "w-2", title: "Work 2", fields: [RowFieldValue(key: "work.rating100", format: .rating, value: .rating100(rating))])
+                    return ViewSnapshot(
+                        sessionId: old.sessionId, viewId: old.viewId, title: old.title,
+                        generation: old.generation + 1, layout: old.layout,
+                        rows: [inserted] + old.rows.filter { $0.workId != "w-2" }
+                    )
+                }
+            } else if workId == "w-2", newRating == nil {
+                try? unratedDriver.pushCustomSnapshot { old in
+                    ViewSnapshot(
+                        sessionId: old.sessionId, viewId: old.viewId, title: old.title,
+                        generation: old.generation + 1, layout: old.layout,
+                        rows: [
+                            ViewRow(rowId: "r-1", workId: "w-1", title: "Work 1"),
+                            ViewRow(rowId: "r-2", workId: "w-2", title: "Work 2"),
+                            ViewRow(rowId: "r-3", workId: "w-3", title: "Work 3"),
+                        ],
+                        selection: "r-2",
+                        anchor: ViewAnchor(rowId: "r-2", lastKnownKeys: nil)
+                    )
+                }
+                try? ratedDriver.pushCustomSnapshot { old in
+                    ViewSnapshot(
+                        sessionId: old.sessionId, viewId: old.viewId, title: old.title,
+                        generation: old.generation + 1, layout: old.layout,
+                        rows: old.rows.filter { $0.workId != "w-2" }
+                    )
+                }
+            }
+        }
+
+        let host = try UiHostController(appDriver: appDriver)
+        self.host = host
+        let root = WorkspaceRootViewController(host: host, layoutChrome: .zeroDividerNet)
+        _ = try mountInWindow(root, size: CGSize(width: 1024, height: 640))
+        try await eventually {
+            root.paneTreeController.viewPaneController(for: "pane-unrated")?.currentSnapshot?.rows.count == 3
+                && root.paneTreeController.viewPaneController(for: "pane-rated")?.currentSnapshot?.rows.count == 1
+        }
+        let vpUnrated = try XCTUnwrap(root.paneTreeController.viewPaneController(for: "pane-unrated"))
+        let vpRated = try XCTUnwrap(root.paneTreeController.viewPaneController(for: "pane-rated"))
+        _ = await host.dispatchMediaStage(paneId: "pane-media-rate", .play)
+
+        try await eventually { appDriver.inspectorDrivers.withLock { $0.count >= 2 } }
+        let readySnap = InspectorSnapshot(
+            generation: 1, phase: .ready,
+            target: InspectorTarget(rowId: "r-2", itemId: nil, workId: "w-2", artifactId: nil, bindingId: nil, fileId: nil, expectedHash: nil, expectedSize: nil),
+            detail: InspectorDetail(title: "Work 2", rating100: nil, disambiguation: .singleWork(workId: "w-2", workTitle: "Work 2", rating100: nil)),
+            canPreview: true, canRate: true, ratingDisabledReason: nil, resolvedWorkId: "w-2"
+        )
+        for inspDriver in appDriver.inspectorDrivers.withLock({ $0 }) {
+            try inspDriver.setSnapshot(readySnap)
+        }
+        try await eventually { vpUnrated.inspectorController.isRatingInteractive }
+
+        // Rate Work 2 as 5★ -> Rust removes it from `unrated` keeping anchor on `r-3`, inserts at top of `rated`,
+        // preserves active playback, and Swift NEVER dispatches hardcoded `removedFromFilter = false`!
+        XCTAssertTrue(vpUnrated.inspectorController.dispatchRating(stars: 5))
+        try await eventually {
+            vpUnrated.currentSnapshot?.rows.map(\.workId) == ["w-1", "w-3"]
+                && vpUnrated.currentSnapshot?.anchor?.rowId == "r-3"
+                && vpRated.currentSnapshot?.rows.first?.workId == "w-2"
+        }
+        XCTAssertTrue(unratedDriver.receivedRemovedFromFilterPatches.isEmpty, "UiHostController must NEVER inject hardcoded removedFromFilter = false")
+        XCTAssertTrue(ratedDriver.receivedRemovedFromFilterPatches.isEmpty)
+        XCTAssertEqual(host.mediaStageSnapshot(for: "pane-media-rate")?.playbackState, .playing)
+
+        // Undo reverses cleanly in BOTH views!
+        XCTAssertTrue(vpUnrated.inspectorController.triggerUndo())
+        try await eventually {
+            vpUnrated.currentSnapshot?.rows.map(\.workId) == ["w-1", "w-2", "w-3"]
+                && vpRated.currentSnapshot?.rows.map(\.workId) == ["w-9"]
+        }
+    }
+
+    // MARK: Deliverable 6: Split-Pane Search Preservation, Rust 2-Image+1-Video Sequence, Image->Video Audio Ownership & 01:23 Pause Restore
+
+    func testSplitPaneSearchPreservationRustMultiMemberSequenceAndImageToVideoAudioAndPauseRestore() async throws {
+        let hitRow = ViewRow(
+            rowId: "row-hit-1", workId: "work-1", title: "Multi-Member Work 1",
+            mediaRef: MediaRef(fileId: "w1-img-1", expectedHash: "h-i1", expectedSize: 100, mediaType: "image/jpeg", mediaKind: .image, width: 800, height: 600, durationMs: nil)
+        )
+        let searchSnap = ViewSnapshot(
+            sessionId: "sess-search-src", viewId: "recent_imports", title: "Recent Imports",
+            layout: .list, rows: [hitRow], selection: "row-hit-1",
+            anchor: ViewAnchor(rowId: "row-hit-1", lastKnownKeys: nil),
+            search: SearchUiState(isActive: true, inputExpanded: false, queryText: "cyberpunk", readiness: .ready, restoreContext: nil)
+        )
+        let otherMediaPane = Pane(
+            paneId: "pane-media-prior",
+            kind: .media(MediaPaneState(
+                binding: MediaPaneBinding(title: "Prior Video", rowId: "r-prior", workId: "w-prior", artifactId: nil, bindingId: nil, fileId: "f-prior", expectedHash: "hp", expectedSize: 200, aliasOccurrence: nil, mediaKind: .video),
+                positionMs: 12_000, isPlaying: true, wasPlayingBeforeLeave: false, playerPinned: false, volume: 0.9, userMuted: false
+            ))
+        )
+        let srcPane = Pane(
+            paneId: "pane-search-src",
+            kind: .view(ViewPaneState(
+                sessionId: "sess-search-src",
+                context: ViewPaneContext(viewId: "recent_imports", layout: .list, selection: "row-hit-1", anchor: ViewAnchor(rowId: "row-hit-1", lastKnownKeys: nil), searchQuery: "cyberpunk")
+            ))
+        )
+        let ws = WorkspaceSnapshot(
+            workspaceId: "ws-b03", activeTabId: "tab-src", activeFixedEntry: nil, focusedPaneId: "pane-search-src",
+            activeAudioPaneId: "pane-media-prior", iconOnlyTabs: [], normalTabs: ["tab-src", "tab-prior"], unpinnedTabs: [], fixedBottom: [],
+            tabs: [
+                "tab-src": WorkspaceTab(tabId: "tab-src", title: "Recent", pinState: .normal, kind: .independent(viewId: "recent_imports"), root: .leaf(srcPane)),
+                "tab-prior": WorkspaceTab(tabId: "tab-prior", title: "Prior", pinState: .normal, kind: .independent(viewId: "rated"), root: .leaf(otherMediaPane)),
+            ],
+            closed: false
+        )
+
+        let srcDriver = ContractViewDriver(initial: searchSnap)
+        let appDriver = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws), views: ["sess-search-src": srcDriver])
+
+        // Rust sequence: Work 1 (2 images + 1 video) + Work 2 (1 image) (B03)!
+        let w1Img1 = MediaOpenTarget(sessionId: "sess-search-src", queryGeneration: 1, rowId: "row-hit-1", title: "Work 1 Img 1", workId: "work-1", artifactId: "a1", bindingId: "b1", fileId: "w1-img-1", expectedHash: "h1", expectedSize: 100, aliasOccurrence: nil, mediaKind: .image)
+        let w1Img2 = MediaOpenTarget(sessionId: "sess-search-src", queryGeneration: 1, rowId: "row-hit-1", title: "Work 1 Img 2", workId: "work-1", artifactId: "a2", bindingId: "b2", fileId: "w1-img-2", expectedHash: "h2", expectedSize: 100, aliasOccurrence: nil, mediaKind: .image)
+        let w1Vid1 = MediaOpenTarget(sessionId: "sess-search-src", queryGeneration: 1, rowId: "row-hit-1", title: "Work 1 Video", workId: "work-1", artifactId: "a3", bindingId: "b3", fileId: "w1-vid-1", expectedHash: "h3", expectedSize: 500, aliasOccurrence: nil, mediaKind: .video)
+        let w2Img1 = MediaOpenTarget(sessionId: "sess-search-src", queryGeneration: 1, rowId: "row-hit-2", title: "Work 2 Img 1", workId: "work-2", artifactId: "a4", bindingId: "b4", fileId: "w2-img-1", expectedHash: "h4", expectedSize: 100, aliasOccurrence: nil, mediaKind: .image)
+        appDriver.sequenceProvider.withLock {
+            $0 = { _, _, _ in
+                (.works(groups: [
+                    WorkMediaGroup(workId: "work-1", title: "Work 1", rating100: nil, members: [w1Img1, w1Img2, w1Vid1]),
+                    WorkMediaGroup(workId: "work-2", title: "Work 2", rating100: nil, members: [w2Img1]),
+                ]), 0, 0)
+            }
+        }
+
+        let host = try UiHostController(appDriver: appDriver)
+        self.host = host
+        let root = WorkspaceRootViewController(host: host, layoutChrome: .zeroDividerNet)
+        _ = try mountInWindow(root, size: CGSize(width: 1100, height: 640))
+        try await eventually { root.paneTreeController.viewPaneController(for: "pane-search-src")?.currentSnapshot != nil }
+        let srcVP = try XCTUnwrap(root.paneTreeController.viewPaneController(for: "pane-search-src"))
+
+        // 1. Double-click search hit -> opens split tab inheriting `searchQuery: "cyberpunk"` AND opens Rust continuous sequence!
+        srcVP.openOrPreviewSelectedRow()
+        try await eventually {
+            host.workspaceSnapshot?.activeTab?.isSplitTab == true
+                && appDriver.openMediaSequenceFromViewCount.withLock { $0 >= 1 }
+        }
+        let splitTab = try XCTUnwrap(host.workspaceSnapshot?.activeTab)
+        let splitPanes = splitTab.root.collectPanes()
+        let clonedViewPane = try XCTUnwrap(splitPanes.first(where: { $0.viewState != nil }))
+        let splitMediaPane = try XCTUnwrap(splitPanes.first(where: { $0.mediaState != nil }))
+        let clonedSessionId = try XCTUnwrap(clonedViewPane.viewState?.sessionId)
+
+        // Verify split-pane clone payload carried active `searchQuery` and displays collapsed icon + query badge!
+        try await eventually {
+            appDriver.openedContextPayloads.withLock { $0[clonedSessionId]?.searchQuery == "cyberpunk" }
+                && root.paneTreeController.viewPaneController(for: clonedViewPane.paneId)?.activeSearchPillButton.isHidden == false
+        }
+        let clonedVP = try XCTUnwrap(root.paneTreeController.viewPaneController(for: clonedViewPane.paneId))
+        XCTAssertTrue(clonedVP.activeSearchPillButton.title(for: .normal)?.contains("cyberpunk") == true)
+        XCTAssertTrue(clonedVP.inlineSearchTextField.isHidden, "Cloned search pane must collapse input to icon + query badge")
+
+        // 2. Verify Rust 2-image + 1-video continuous sequence navigation (`←→` across all members & Works, `↑↓` across Works)!
+        let mediaVC = try XCTUnwrap(root.paneTreeController.mediaStageController(for: splitMediaPane.paneId))
+        try await eventually { mediaVC.currentSnapshot?.currentTarget?.fileId == "w1-img-1" }
+
+        // → steps to 2nd image of Work 1!
+        mediaVC.performNavigateNextItem()
+        try await eventually { mediaVC.currentSnapshot?.currentTarget?.fileId == "w1-img-2" }
+
+        // → steps from image -> video (3rd member of Work 1)! MUST trigger workspace audio ownership switch (mute prior BEFORE applying new)!
+        host.clearAudioEventLog()
+        mediaVC.performNavigateNextItem()
+        try await eventually {
+            mediaVC.currentSnapshot?.currentTarget?.fileId == "w1-vid-1"
+                && host.workspaceSnapshot?.activeAudioPaneId == splitMediaPane.paneId
+                && host.audioEventLog.count >= 2
+        }
+        XCTAssertEqual(host.audioEventLog[0], .muteAudioPane(paneId: "pane-media-prior"), "Prior audio owner MUST be muted first on image->video switch")
+        XCTAssertEqual(host.audioEventLog[1], .applyAudioState(paneId: splitMediaPane.paneId, volume: 1.0, effectiveMuted: false))
+
+        // → crosses Work boundary into Work 2's first member!
+        mediaVC.performNavigateNextItem()
+        try await eventually { mediaVC.currentSnapshot?.currentTarget?.fileId == "w2-img-1" }
+
+        // ↑ jumps back to Work 1's first member (`w1-img-1`), ↓ jumps back to Work 2's first member (`w2-img-1`)!
+        mediaVC.performNavigatePrevWork()
+        try await eventually { mediaVC.currentSnapshot?.currentTarget?.fileId == "w1-img-1" }
+        mediaVC.performNavigateNextWork()
+        try await eventually { mediaVC.currentSnapshot?.currentTarget?.fileId == "w2-img-1" }
+
+        // 3. Pause video at 01:23 (`83_000` ms) -> switch away & restart -> restores exact `83_000` ms PAUSED!
+        mediaVC.performNavigatePrevItem() // back to w1-vid-1
+        try await eventually { mediaVC.currentSnapshot?.currentTarget?.fileId == "w1-vid-1" }
+        _ = await host.dispatchMediaStage(paneId: splitMediaPane.paneId, .pause)
+        _ = await host.dispatchMediaStage(paneId: splitMediaPane.paneId, .seek(targetMs: 83_000))
+        try await eventually {
+            host.workspaceSnapshot?.tabs[splitTab.tabId]?.root.findPane(splitMediaPane.paneId)?.mediaState?.positionMs == 83_000
+                && host.workspaceSnapshot?.tabs[splitTab.tabId]?.root.findPane(splitMediaPane.paneId)?.mediaState?.isPlaying == false
+        }
+
+        // Simulate restart with persisted workspace snapshot containing paused 01:23 (`83_000` ms) media pane!
+        let persistedWs = try XCTUnwrap(host.workspaceSnapshot)
+        let restartedApp = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: persistedWs))
+        let restartedHost = try UiHostController(appDriver: restartedApp)
+        defer { Task { @MainActor in _ = await restartedHost.closeAll() } }
+        let restartedTree = PaneTreeContainerViewController(host: restartedHost, layoutChrome: .zeroDividerNet)
+        restartedTree.loadViewIfNeeded()
+        restartedTree.view.frame = CGRect(x: 0, y: 0, width: 1000, height: 600)
+        restartedTree.view.layoutIfNeeded()
+        let restoredMediaVC = try XCTUnwrap(restartedTree.mediaStageController(for: splitMediaPane.paneId))
+        try await eventually {
+            restoredMediaVC.currentSnapshot?.currentTarget?.fileId == "w1-vid-1"
+                && restoredMediaVC.currentSnapshot?.positionMs == 83_000
+                && restoredMediaVC.currentSnapshot?.playbackState == .paused
+        }
+    }
+
+    // MARK: Deliverable 7: Unified Sidebar -> PaneTree Drag-and-Drop (Tabs & Catalog Views -> 4-Edge Split & Center Merge, B02)
+
+    func testSidebarToPaneTreeUnifiedDragAndDropAcceptsTabsAndCatalogViews() async throws {
+        let paneA = Pane(paneId: "pane-a", kind: .view(ViewPaneState(sessionId: "sess-a", context: ViewPaneContext(viewId: "recent_imports"))))
+        let paneB = Pane(paneId: "pane-b", kind: .view(ViewPaneState(sessionId: "sess-b", context: ViewPaneContext(viewId: "rated"))))
+        let ws = WorkspaceSnapshot(
+            workspaceId: "ws-dnd", activeTabId: "tab-a", activeFixedEntry: nil, focusedPaneId: "pane-a",
+            activeAudioPaneId: nil, iconOnlyTabs: [], normalTabs: ["tab-a", "tab-b"], unpinnedTabs: [], fixedBottom: [],
+            tabs: [
+                "tab-a": WorkspaceTab(tabId: "tab-a", title: "Recent Imports", pinState: .normal, kind: .independent(viewId: "recent_imports"), root: .leaf(paneA)),
+                "tab-b": WorkspaceTab(tabId: "tab-b", title: "Rated", pinState: .normal, kind: .independent(viewId: "rated"), root: .leaf(paneB)),
+            ],
+            closed: false
+        )
+        let appDriver = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws))
+        let host = try UiHostController(appDriver: appDriver)
+        self.host = host
+
+        let root = WorkspaceRootViewController(host: host, layoutChrome: .zeroDividerNet)
+        _ = try mountInWindow(root, size: CGSize(width: 1100, height: 640))
+
+        // 1. Drag open sidebar tab (`tab-b`) directly onto `pane-a`'s right drop edge!
+        let tabDragItem = try XCTUnwrap(root.sidebarController.dragItem(for: .tab(tabId: "tab-b", pinState: .normal)))
+        let tabDropped = await root.paneTreeController.handleDragItemDrop(tabDragItem, ontoPaneId: "pane-a", edge: .right)
+        XCTAssertTrue(tabDropped, "PaneTree must directly accept Sidebar tab UIDragItem")
+        try await eventually {
+            let ids = host.workspaceSnapshot?.tabs["tab-a"]?.root.collectPanes().map(\.paneId) ?? []
+            return ids.contains("pane-a") && ids.contains("pane-b")
+        }
+
+        // 2. Drag unopened catalog view (`stash`) from Sidebar directly onto `pane-a`'s bottom drop edge!
+        let catalogDragItem = try XCTUnwrap(root.sidebarController.dragItem(for: .catalogView(viewId: "stash", title: "Stash")))
+        let catalogDropped = await root.paneTreeController.handleDragItemDrop(catalogDragItem, ontoPaneId: "pane-a", edge: .bottom)
+        XCTAssertTrue(catalogDropped, "PaneTree must directly accept Sidebar catalog view UIDragItem")
+        try await eventually {
+            let panes = host.workspaceSnapshot?.tabs["tab-a"]?.root.collectPanes() ?? []
+            return panes.count == 3 && panes.contains(where: { $0.viewState?.context.viewId == "stash" })
+        }
+
+        // 3. Center merge drop (`edge: nil`) from another catalog view (`similar`)!
+        let centerDragItem = try XCTUnwrap(root.sidebarController.dragItem(for: .catalogView(viewId: "similar", title: "Similar")))
+        let centerDropped = await root.paneTreeController.handleDragItemDrop(centerDragItem, ontoPaneId: "pane-b", edge: nil)
+        XCTAssertTrue(centerDropped, "PaneTree center-merge drop zone must accept Sidebar UIDragItem")
+        try await eventually {
+            let panes = host.workspaceSnapshot?.tabs["tab-a"]?.root.collectPanes() ?? []
+            return panes.count == 4 && panes.contains(where: { $0.viewState?.context.viewId == "similar" })
+        }
+    }
+
+    private func eventually(
+        _ predicate: @MainActor () -> Bool,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) async throws {
         let deadline = ContinuousClock.now + .seconds(5)
         while !predicate() {
             guard ContinuousClock.now < deadline else {
-                XCTFail("Timed out waiting for UIKit workspace contract condition")
+                XCTFail("Timed out waiting for UIKit workspace contract condition", file: file, line: line)
                 throw NSError(domain: "WorkspaceUIKitContracts", code: 1)
             }
             try await Task.sleep(for: .milliseconds(10))

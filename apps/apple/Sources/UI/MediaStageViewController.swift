@@ -68,10 +68,13 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
     private var accumulatedDrainErrors: [String] = []
     private var closePhaseContinuations: [CheckedContinuation<Void, Never>] = []
 
-    // Persisted media restore + player-focused inspector sync (3A-P1-8 & 3A-P1-9).
+    // Persisted media restore, media-kind workspace sync, + player-focused inspector sync (3A-P1-8, 3A-P1-9, B04/B05).
     private var hasRestoredPersistedBinding = false
+    private var isRestoringPersistedBinding = false
     private var pendingRestoredPositionMs: UInt64?
     private var lastSyncedInspectorTargetKey: String?
+    private var previousMediaKind: MediaItemKind?
+    private var lastWorkspaceStageSyncKey: String?
 
     // Native sub-stages
     private let stageCanvas = UIView()
@@ -124,6 +127,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         let cTok = cancelToken
         let wsTok = workspaceToken
         Task { @MainActor in
+            host.unbindMediaStageFromWorkspace(paneId: paneId)
             host.unregisterMediaParticipant(paneId: paneId)
             if let sTok { host.removeMediaStageObserver(paneId: paneId, token: sTok) }
             if let wTok { host.removeMediaWorkObserver(paneId: paneId, token: wTok) }
@@ -146,6 +150,11 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
 
         host.registerMediaParticipant(self)
         _ = try? host.ensureMediaStageSession(paneId: paneId)
+        host.bindMediaStageToWorkspace(
+            paneId: paneId,
+            tabId: resolvedTabId,
+            activateAudioOnTransition: true
+        )
 
         stageToken = host.observeMediaStage(paneId: paneId) { [weak self] snapshot in
             self?.applyStageSnapshot(snapshot)
@@ -360,6 +369,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
 
     func openMediaBindingFromWorkspace(_ binding: MediaPaneBinding, tabId: String) {
         self.tabId = tabId
+        hasRestoredPersistedBinding = true
         let target = MediaOpenTarget(
             sessionId: "workspace-\(tabId)",
             queryGeneration: 1,
@@ -420,6 +430,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
     }
 
     private func performDrainForClose() async -> [String] {
+        host.unbindMediaStageFromWorkspace(paneId: paneId)
         attachTask?.cancel()
         if let pendingAttach = attachTask {
             await pendingAttach.value
@@ -748,7 +759,10 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             retryButton.isHidden = !err.canRetryInPlace
         }
 
-        if let notice = snapshot.boundaryNotice {
+        if snapshot.loadingBoundary {
+            boundaryPill.isHidden = false
+            boundaryPill.text = "  Loading more…  "
+        } else if let notice = snapshot.boundaryNotice {
             boundaryPill.isHidden = false
             boundaryPill.text = notice == .startOfSequence ? "  Start of sequence  " : "  End of sequence  "
         } else {
@@ -768,6 +782,10 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         appliedVolume = snapshot.volume
         volumeSlider.value = snapshot.volume
         updateAudioControlsAppearance()
+
+        // B04/B05: Sync active target binding, mediaKind (image <-> video), pause position, and audio ownership
+        // back to Rust `WorkspaceSession` without clobbering an in-flight persisted position restore.
+        syncStageStateToWorkspace(snapshot)
 
         // 3A-P1-9: Keep a per-pane InspectorSession synced to the active media target so player-focused
         // rating shortcuts (`1`-`5`/`0`) prepare exact OCC expected_version & previous_rating100 via Rust.
@@ -817,6 +835,37 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
                     self.reportRuntimeError(error, mediaGeneration: activeGen)
                 }
             }
+        }
+    }
+
+    private func syncStageStateToWorkspace(_ snapshot: MediaStageSnapshot) {
+        guard !isRestoringPersistedBinding,
+              let target = snapshot.currentTarget,
+              !host.isClosed,
+              !host.isAuthorizationRevoked
+        else {
+            return
+        }
+        if let pendingPos = pendingRestoredPositionMs, pendingPos > 0, snapshot.positionMs == 0 {
+            return
+        }
+        let currentKind = target.mediaKind
+        let transitionedToAudio = (previousMediaKind != nil && !previousMediaKind!.supportsAudio && currentKind.supportsAudio)
+        previousMediaKind = currentKind
+
+        let currentTab = resolvedTabId
+        let isPlaying = (snapshot.playbackState == .playing)
+        let syncKey = "\(currentTab)|\(target.fileId)|\(target.rowId)|\(currentKind.rawValue)|\(snapshot.positionMs)|\(isPlaying)"
+        guard syncKey != lastWorkspaceStageSyncKey || transitionedToAudio else { return }
+        lastWorkspaceStageSyncKey = syncKey
+
+        Task { @MainActor [weak self] in
+            guard let self, !self.host.isClosed, !self.host.isAuthorizationRevoked else { return }
+            _ = await self.host.syncMediaStageToWorkspace(
+                paneId: self.paneId,
+                tabId: currentTab,
+                activateAudio: transitionedToAudio
+            )
         }
     }
 
@@ -958,6 +1007,11 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         }
         if tabId != owningTab.tabId {
             tabId = owningTab.tabId
+            host.bindMediaStageToWorkspace(
+                paneId: paneId,
+                tabId: owningTab.tabId,
+                activateAudioOnTransition: true
+            )
         }
         isMaximized = (owningTab.maximizedPaneId == paneId)
         maximizeButton.setImage(
@@ -969,12 +1023,17 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
             pinButton.setImage(UIImage(systemName: isPinned ? "pin.fill" : "pin"), for: .normal)
             pinButton.tintColor = isPinned ? .systemYellow : .white
 
-            // 3A-P1-8: Restore persisted media binding PAUSED at its saved position on restart/rehydration!
+            // 3A-P1-8 & B05: Restore persisted media binding PAUSED at its exact saved position (e.g. 01:23)
+            // without clobbering an active Rust `openMediaSequenceFromView` launch or overwriting `positionMs` with `0`!
             if !hasRestoredPersistedBinding,
                currentSnapshot?.currentTarget == nil,
-               let binding = mediaState.binding
+               let binding = mediaState.binding,
+               !host.hasPendingMediaOpen(for: binding),
+               !host.hasOpenedSequence(for: paneId)
             {
                 hasRestoredPersistedBinding = true
+                isRestoringPersistedBinding = true
+                previousMediaKind = binding.mediaKind
                 if mediaState.positionMs > 0 {
                     pendingRestoredPositionMs = mediaState.positionMs
                 }
@@ -982,6 +1041,7 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
                 let currentTab = owningTab.tabId
                 Task { @MainActor [weak self] in
                     guard let self, !self.host.isClosed, !self.host.isAuthorizationRevoked else { return }
+                    defer { self.isRestoringPersistedBinding = false }
                     let target = MediaOpenTarget(
                         sessionId: "workspace-\(currentTab)",
                         queryGeneration: 1,
@@ -1001,6 +1061,12 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
                     if savedPos > 0 {
                         _ = await self.host.dispatchMediaStage(paneId: self.paneId, .seek(targetMs: savedPos))
                     }
+                    self.pendingRestoredPositionMs = nil
+                    _ = await self.host.syncMediaStageToWorkspace(
+                        paneId: self.paneId,
+                        tabId: currentTab,
+                        activateAudio: false
+                    )
                 }
             }
         }
@@ -1009,6 +1075,9 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
     private func handleMediaSessionState(_ state: MediaState, mediaGeneration: UInt64) {
         guard mediaGeneration == expectedAttachGeneration else { return }
         let posMs = (state.observedPositionUs ?? 0) / 1_000
+        if isRestoringPersistedBinding || (pendingRestoredPositionMs != nil && posMs == 0) {
+            return
+        }
         let durMs = state.capabilities?.durationUs.map { $0 / 1_000 }
         positionLabel.text = Self.formatTime(seconds: Double(posMs) / 1000.0)
         if let durMs, durMs > 0 {
@@ -1017,18 +1086,32 @@ final class MediaStageViewController: UIViewController, MediaStageDrainParticipa
         }
         let gen = currentSnapshot?.mediaGeneration ?? mediaGeneration
         let currentTab = resolvedTabId
+        let currentTarget = currentSnapshot?.currentTarget
+        let isPlaying = (state.phase == .playing)
         Task { @MainActor [weak self] in
             guard let self, self.expectedAttachGeneration == mediaGeneration else { return }
             _ = await self.host.dispatchMediaStage(
                 paneId: self.paneId,
                 .observePosition(mediaGeneration: gen, positionMs: posMs, durationMs: durMs)
             )
-            _ = await self.host.dispatchWorkspace(.updateMediaPlayback(
-                tabId: currentTab,
-                paneId: self.paneId,
-                positionMs: posMs,
-                isPlaying: state.phase == .playing
-            ))
+            if let target = currentTarget ?? self.currentSnapshot?.currentTarget {
+                _ = await self.host.dispatchWorkspace(.updateMediaStageState(
+                    tabId: currentTab,
+                    paneId: self.paneId,
+                    binding: target.asPaneBinding,
+                    mediaKind: target.mediaKind,
+                    positionMs: posMs,
+                    isPlaying: isPlaying,
+                    activateAudio: false
+                ))
+            } else {
+                _ = await self.host.dispatchWorkspace(.updateMediaPlayback(
+                    tabId: currentTab,
+                    paneId: self.paneId,
+                    positionMs: posMs,
+                    isPlaying: isPlaying
+                ))
+            }
         }
     }
 

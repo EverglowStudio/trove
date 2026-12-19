@@ -18,13 +18,20 @@ final class SubscriptionsViewController: UIViewController {
 
     private(set) var currentSnapshot: SubscriptionOpsSnapshot?
     private(set) var currentRoutesSnapshot: RouteOpsSnapshot?
+    private(set) var activeViewConfiguration: SubscriptionViewConfiguration = .defaultAll
     private(set) var presentedEditorSheet: SubscriptionEditorSheetViewController?
     private(set) var presentedPaidSyncModal: PaidSyncModalViewController?
 
+    /// Auditable incremental-update counters (F04): proves progress ticks & settlement NEVER call full `reloadData()`
+    /// and ONLY reconfigure the exact affected row(s)!
+    private(set) var fullReloadCount: Int = 0
+    private(set) var lastReconfiguredItems: [Item] = []
+    private(set) var totalReconfiguredItemCount: Int = 0
+
     private var managementToken: UUID?
     private var managementClearedToken: UUID?
-    private let observerId = "apple-subs-\(UUID().uuidString.prefix(8))"
-    private var acquiredObservationKeys: Set<JobObservationKey> = []
+    let observerId = "apple-subs-\(UUID().uuidString.prefix(8))"
+    private(set) var acquiredObservationKeys: Set<JobObservationKey> = []
     private var autoLoadedGroupIds: Set<String> = []
     private var isObservingVisible = false
     private var didInitialLoad = false
@@ -43,6 +50,9 @@ final class SubscriptionsViewController: UIViewController {
     private var dataSource: UICollectionViewDiffableDataSource<String, Item>!
     private var groupsById: [String: ProviderGroupState] = [:]
     private var rowsByKey: [String: SubscriptionRowState] = [:]
+    private var previousGroupsById: [String: ProviderGroupState] = [:]
+    private var previousRowsByKey: [String: SubscriptionRowState] = [:]
+    private var previousViewConfiguration: SubscriptionViewConfiguration = .defaultAll
 
     init(host: UiHostController) {
         self.host = host
@@ -89,10 +99,32 @@ final class SubscriptionsViewController: UIViewController {
         if !didInitialLoad, host.managementDriver != nil {
             didInitialLoad = true
             Task { @MainActor in
-                _ = await host.dispatchSubscription(.loadProviderGroups)
+                await hydrateSubscriptionsAndRoutes()
             }
         }
         syncActiveObservations()
+    }
+
+    /// Independently hydrates BOTH subscription provider groups AND route nodes/pools regardless of cold-start order (C04).
+    func hydrateSubscriptionsAndRoutes() async {
+        _ = try? host.ensureManagementSession()
+        _ = await host.dispatchSubscription(.loadProviderGroups)
+        _ = await host.dispatchRoute(.loadRoutes)
+    }
+
+    /// Applies the active composed `trove:view` definition (configured columns & actions) to this controller (F04).
+    /// When the progress column is hidden, immediately releases all live progress observers without cancelling jobs!
+    func applyViewConfiguration(_ configuration: SubscriptionViewConfiguration) {
+        let changed = (activeViewConfiguration != configuration)
+        activeViewConfiguration = configuration
+        title = configuration.title
+        if isViewLoaded {
+            titleLabel.text = configuration.title
+        }
+        syncActiveObservations()
+        if changed, isViewLoaded, let subs = currentSnapshot {
+            applyCollectionSnapshot(subs.groups)
+        }
     }
 
     override func viewDidDisappear(_ animated: Bool) {
@@ -155,6 +187,9 @@ final class SubscriptionsViewController: UIViewController {
         currentRoutesSnapshot = nil
         groupsById.removeAll()
         rowsByKey.removeAll()
+        previousGroupsById.removeAll()
+        previousRowsByKey.removeAll()
+        lastReconfiguredItems.removeAll()
         autoLoadedGroupIds.removeAll()
         acquiredObservationKeys.removeAll()
         didInitialLoad = false
@@ -263,19 +298,110 @@ final class SubscriptionsViewController: UIViewController {
             }
             snap.appendItems(items, toSection: group.providerId)
         }
-        dataSource.apply(snap, animatingDifferences: false)
-        // Ensure headers and cells reflect updated in-place properties (progress, toggles, RunNow).
-        collectionView.reloadData()
+
+        // F04: Incremental per-row diff/reconfigure — NEVER call `collectionView.reloadData()`!
+        let existingItems = Set(dataSource.snapshot().itemIdentifiers)
+        let configChanged = (activeViewConfiguration != previousViewConfiguration)
+        var changedItems: [Item] = []
+
+        for group in groups {
+            let oldGroup = previousGroupsById[group.providerId]
+            for row in group.entries {
+                let item = Item.subscription(providerId: group.providerId, subscriptionId: row.subscriptionId)
+                guard existingItems.contains(item) else { continue }
+                let key = "\(group.providerId)::\(row.subscriptionId)"
+                if configChanged || previousRowsByKey[key] != row {
+                    changedItems.append(item)
+                }
+            }
+            let placeholder = Item.emptyGroupPlaceholder(providerId: group.providerId)
+            if group.entries.isEmpty && existingItems.contains(placeholder) {
+                if oldGroup?.canAddSubscription != group.canAddSubscription
+                    || oldGroup?.unavailableReason != group.unavailableReason
+                {
+                    changedItems.append(placeholder)
+                }
+            }
+            let loadMore = Item.loadMore(providerId: group.providerId)
+            if group.hasMore && existingItems.contains(loadMore) {
+                if oldGroup?.loadingPage != group.loadingPage || oldGroup?.hasMore != group.hasMore {
+                    changedItems.append(loadMore)
+                }
+            }
+        }
+
+        let currentSnap = dataSource.snapshot()
+        let structureUnchanged = currentSnap.sectionIdentifiers == snap.sectionIdentifiers
+            && currentSnap.itemIdentifiers == snap.itemIdentifiers
+        let anyHeaderChanged = groups.contains { group in
+            Self.groupHeaderChanged(old: previousGroupsById[group.providerId], new: group)
+        }
+        if structureUnchanged && changedItems.isEmpty && !anyHeaderChanged {
+            previousGroupsById = groupsById
+            previousRowsByKey = rowsByKey
+            previousViewConfiguration = activeViewConfiguration
+            return
+        }
+
+        if !changedItems.isEmpty {
+            snap.reconfigureItems(changedItems)
+            lastReconfiguredItems = changedItems
+            totalReconfiguredItemCount += changedItems.count
+        }
+
+        let oldGroupsSnapshot = previousGroupsById
+        previousGroupsById = groupsById
+        previousRowsByKey = rowsByKey
+        previousViewConfiguration = activeViewConfiguration
+
+        if !structureUnchanged || !changedItems.isEmpty {
+            dataSource.apply(snap, animatingDifferences: false)
+        }
+
+        // Update any changed visible section headers in place without full table reload.
+        for (secIdx, group) in groups.enumerated() {
+            guard Self.groupHeaderChanged(old: oldGroupsSnapshot[group.providerId], new: group) else { continue }
+            let headerIndexPath = IndexPath(item: 0, section: secIdx)
+            if let headerView = collectionView.supplementaryView(
+                forElementKind: UICollectionView.elementKindSectionHeader,
+                at: headerIndexPath
+            ) as? ProviderGroupHeaderView {
+                headerView.configure(
+                    group: group,
+                    onAdd: { [weak self] in _ = self?.openAddSubscriptionSheet(for: group.providerId) },
+                    onSyncPaid: { [weak self] in _ = self?.openPaidSyncModal(for: group.providerId) }
+                )
+            }
+        }
+    }
+
+    private static func groupHeaderChanged(old: ProviderGroupState?, new: ProviderGroupState) -> Bool {
+        guard let old else { return true }
+        return old.label != new.label
+            || old.totalSubscriptionCount != new.totalSubscriptionCount
+            || old.pluginAvailable != new.pluginAvailable
+            || old.authorized != new.authorized
+            || old.unavailableReason != new.unavailableReason
+            || old.providerRouteOverride != new.providerRouteOverride
+            || old.routeReady != new.routeReady
+            || old.routeUnavailableReason != new.routeUnavailableReason
+            || old.canAddSubscription != new.canAddSubscription
+            || old.supportsPaidSync != new.supportsPaidSync
+            || old.scopedAccounts != new.scopedAccounts
     }
 
     private func syncActiveObservations() {
         guard isObservingVisible, let subs = currentSnapshot else { return }
         var desiredKeys = Set<JobObservationKey>()
-        // 3B-P0-5 & 3B-P1-14: Read authoritative Rust `row.observationKey` (canonical `"trove"` namespace!).
-        for group in subs.groups {
-            for row in group.entries {
-                if let key = row.observationKey {
-                    desiredKeys.insert(key)
+        // F04: Only observe live job progress when the active composed subscription view actually displays
+        // the progress column! Hiding progress immediately releases observations while jobs continue running.
+        if activeViewConfiguration.observesLiveProgress {
+            // 3B-P0-5 & 3B-P1-14: Read authoritative Rust `row.observationKey` (canonical `"trove"` namespace!).
+            for group in subs.groups {
+                for row in group.entries {
+                    if let key = row.observationKey {
+                        desiredKeys.insert(key)
+                    }
                 }
             }
         }
@@ -406,6 +532,7 @@ final class SubscriptionsViewController: UIViewController {
             else { return }
             cell.configure(
                 row: row,
+                viewConfiguration: self.activeViewConfiguration,
                 onToggleEnabled: { [weak self] enabled in
                     let commandId = UUIDv7.generate()
                     Task { @MainActor in
@@ -423,21 +550,21 @@ final class SubscriptionsViewController: UIViewController {
                 onRunNow: { [weak self] in
                     let requestId = UUIDv7.generate()
                     Task { @MainActor in
-                        _ = await self?.host.dispatchSubscription(.runNow(
+                        _ = await self?.host.runSubscriptionNow(
                             requestId: requestId,
                             subscriptionId: subId,
                             expectedRevision: row.revision,
-                            deferExecution: false
-                        ))
+                            enqueueIfBusy: true
+                        )
                     }
                 },
                 onWithdrawPending: { [weak self] reqId in
                     Task { @MainActor in
-                        _ = await self?.host.dispatchSubscription(.withdrawPendingRunNow(
+                        _ = await self?.host.withdrawPendingRunNow(
                             subscriptionId: subId,
                             requestId: reqId,
                             expectedRevision: row.revision
-                        ))
+                        )
                     }
                 },
                 onJumpToJob: { [weak self] runId in
@@ -445,7 +572,7 @@ final class SubscriptionsViewController: UIViewController {
                 },
                 onCancelRunningJob: { [weak self] runId in
                     Task { @MainActor in
-                        _ = await self?.host.dispatchActivity(.cancelJob(runCommandId: runId))
+                        _ = await self?.host.cancelJob(runCommandId: runId)
                     }
                 }
             )
@@ -543,12 +670,11 @@ final class SubscriptionsViewController: UIViewController {
 
     @objc private func handleRefresh() {
         autoLoadedGroupIds.removeAll()
-        _ = try? host.ensureManagementSession()
         let groupsToReload = groupsById.values
             .filter { $0.totalSubscriptionCount > 0 || !$0.entries.isEmpty }
             .map(\.providerId)
         Task { @MainActor in
-            _ = await host.dispatchSubscription(.loadProviderGroups)
+            await hydrateSubscriptionsAndRoutes()
             for providerId in groupsToReload {
                 _ = await host.dispatchSubscription(.loadGroupPage(providerId: providerId, reset: true))
             }
@@ -654,6 +780,7 @@ final class ProviderGroupHeaderView: UICollectionReusableView {
 final class SubscriptionRowCell: UICollectionViewCell {
     let nameLabel = UILabel()
     let configMetaLabel = UILabel()
+    let nextRunLabel = UILabel()
     let scheduleToggleSwitch = UISwitch()
     let scheduleHintLabel = UILabel()
     let routeLabel = UILabel()
@@ -686,6 +813,10 @@ final class SubscriptionRowCell: UICollectionViewCell {
         configMetaLabel.font = .systemFont(ofSize: 11)
         configMetaLabel.textColor = .secondaryLabel
         configMetaLabel.numberOfLines = 0
+
+        nextRunLabel.font = .monospacedDigitSystemFont(ofSize: 11, weight: .medium)
+        nextRunLabel.textColor = .secondaryLabel
+        nextRunLabel.numberOfLines = 0
 
         scheduleHintLabel.font = .systemFont(ofSize: 10)
         scheduleHintLabel.textColor = .secondaryLabel
@@ -749,6 +880,7 @@ final class SubscriptionRowCell: UICollectionViewCell {
         let stack = UIStackView(arrangedSubviews: [
             topRow,
             configMetaLabel,
+            nextRunLabel,
             routeLabel,
             liveProgressLabel,
             runNowStatusLabel,
@@ -773,6 +905,7 @@ final class SubscriptionRowCell: UICollectionViewCell {
 
     func configure(
         row: SubscriptionRowState,
+        viewConfiguration: SubscriptionViewConfiguration = .defaultAll,
         onToggleEnabled: @escaping (Bool) -> Void,
         onEdit: @escaping () -> Void,
         onRunNow: @escaping () -> Void,
@@ -800,20 +933,36 @@ final class SubscriptionRowCell: UICollectionViewCell {
         viewJobButton.accessibilityIdentifier = "trove.subscriptions.view-job.\(row.subscriptionId)"
         cancelRunningJobButton.accessibilityIdentifier = "trove.subscriptions.cancel-job.\(row.subscriptionId)"
 
-        // Plane 1: Persisted Config
+        // Plane 1: Persisted Config + C01 `next_run_at_ms`
         let intervalMin = max(1, row.draft.config.intervalSecs / 60)
-        var metaParts = [
-            "Kind: \(row.draft.kind.rawValue)",
-            "Target: \(row.draft.externalId.namespace):\(row.draft.externalId.value)",
-            "Every \(intervalMin)m",
-        ]
-        if let acct = row.draft.config.accountRef {
+        var metaParts: [String] = []
+        if viewConfiguration.showScheduleColumn {
+            metaParts.append("Kind: \(row.draft.kind.rawValue)")
+            metaParts.append("Target: \(row.draft.externalId.namespace):\(row.draft.externalId.value)")
+            metaParts.append("Every \(intervalMin)m")
+        }
+        if viewConfiguration.showAccountColumn, let acct = row.draft.config.accountRef {
             metaParts.append("Account: \(acct)")
         }
         if let blocked = row.blockedReason {
             metaParts.append("Blocked: \(blocked)")
         }
         configMetaLabel.text = metaParts.joined(separator: " · ")
+        configMetaLabel.isHidden = metaParts.isEmpty
+
+        if let nextRunMs = row.effectiveNextRunAtMs {
+            nextRunLabel.text = "Next run: \(Self.formatTimestampMs(nextRunMs))"
+        } else if !row.draft.config.enabled {
+            nextRunLabel.text = "Next run: Schedule paused"
+        } else {
+            nextRunLabel.text = "Next run: Pending schedule"
+        }
+        nextRunLabel.accessibilityIdentifier = "trove.subscriptions.next-run.\(row.subscriptionId)"
+        nextRunLabel.isHidden = !viewConfiguration.showNextRunColumn
+
+        scheduleHintLabel.isHidden = !viewConfiguration.showToggleAction
+        scheduleToggleSwitch.isHidden = !viewConfiguration.showToggleAction
+        editButton.isHidden = !viewConfiguration.showEditAction
 
         // Plane 2: Effective Route + Frozen Active Route
         var routeParts = ["Next route: \(row.effectiveRoute.summaryText)"]
@@ -822,9 +971,10 @@ final class SubscriptionRowCell: UICollectionViewCell {
         }
         routeLabel.text = routeParts.joined(separator: " | ")
         routeLabel.textColor = row.effectiveRoute.ready ? .label : .systemOrange
+        routeLabel.isHidden = !viewConfiguration.showRouteColumn
 
-        // Plane 3: Live Progress & RunNow State
-        if let live = row.liveProgress {
+        // Plane 3: Live Progress & RunNow State (gated by composed view's progress column!)
+        if viewConfiguration.showProgressColumn, let live = row.liveProgress {
             liveProgressLabel.isHidden = false
             let pctText = live.percent.map { "\($0)%" } ?? "…"
             let rateText = live.ratePerSec.map { String(format: "%.1f/s", $0) } ?? "—"
@@ -835,7 +985,7 @@ final class SubscriptionRowCell: UICollectionViewCell {
             liveProgressLabel.isHidden = true
         }
 
-        if let rn = row.runNow {
+        if let rn = row.runNow, viewConfiguration.showProgressColumn || viewConfiguration.showRunNowAction {
             runNowStatusLabel.isHidden = false
             runNowStatusLabel.text = "Run Now: \(rn.displayLabel)"
         } else {
@@ -847,10 +997,11 @@ final class SubscriptionRowCell: UICollectionViewCell {
         let resolvedRunId = row.observationKey?.runCommandId ?? row.activeRunCommandId ?? row.runNow?.runCommandId
         activeRunId = resolvedRunId
 
-        withdrawPendingButton.isHidden = !(row.canWithdrawPending && pendingRequestId != nil)
-        viewJobButton.isHidden = (resolvedRunId == nil)
-        cancelRunningJobButton.isHidden = !(row.canCancelActiveJob && resolvedRunId != nil)
-        cancelRunningJobButton.isEnabled = row.canCancelActiveJob && resolvedRunId != nil
+        runNowButton.isHidden = !viewConfiguration.showRunNowAction
+        withdrawPendingButton.isHidden = !(viewConfiguration.showRunNowAction && row.canWithdrawPending && pendingRequestId != nil)
+        viewJobButton.isHidden = !(viewConfiguration.showViewJobAction && resolvedRunId != nil)
+        cancelRunningJobButton.isHidden = !(viewConfiguration.showCancelJobAction && row.canCancelActiveJob && resolvedRunId != nil)
+        cancelRunningJobButton.isEnabled = viewConfiguration.showCancelJobAction && row.canCancelActiveJob && resolvedRunId != nil
 
         // Plane 4: Settled Historical Run Summary (never fabricated from first active run!)
         if let settled = row.lastSettledRun {
@@ -866,6 +1017,15 @@ final class SubscriptionRowCell: UICollectionViewCell {
             settledHistoryLabel.text = "Last settled: No runs yet"
         }
         settledHistoryLabel.accessibilityIdentifier = "trove.subscriptions.settled.\(row.subscriptionId)"
+        settledHistoryLabel.isHidden = !viewConfiguration.showLastRunColumn
+    }
+
+    private static func formatTimestampMs(_ ms: Int64) -> String {
+        let date = Date(timeIntervalSince1970: TimeInterval(ms) / 1000.0)
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withFullDate, .withTime, .withSpaceBetweenDateAndTime, .withColonSeparatorInTime]
+        formatter.timeZone = TimeZone(secondsFromGMT: 0)
+        return formatter.string(from: date) + " UTC"
     }
 
     @objc private func handleToggle() {
@@ -952,7 +1112,7 @@ final class SubscriptionEditorSheetViewController: UIViewController {
     let host: UiHostController
     let group: ProviderGroupState
     let existingRow: SubscriptionRowState?
-    let routes: RouteOpsSnapshot?
+    private(set) var routes: RouteOpsSnapshot?
 
     /// Accounts exposed to the user — strictly scoped to `group.providerId` (zero cross-provider leakage!).
     let availableAccounts: [ProviderAccountOption]
@@ -1108,18 +1268,7 @@ final class SubscriptionEditorSheetViewController: UIViewController {
         accountSegmentedControl.accessibilityIdentifier = "trove.subscriptions.form.account"
 
         // Route choices (Inherit, Direct + enabled nodes/pools, preserving any existing route policy!)
-        currentRouteChoices = buildRouteChoices()
-        routeSegmentedControl.removeAllSegments()
-        for (idx, item) in currentRouteChoices.enumerated() {
-            routeSegmentedControl.insertSegment(withTitle: item.label, at: idx, animated: false)
-        }
-        if let existingPolicy = existingRow?.draft.config.routePolicy,
-           let idx = currentRouteChoices.firstIndex(where: { $0.route == existingPolicy })
-        {
-            routeSegmentedControl.selectedSegmentIndex = idx
-        } else {
-            routeSegmentedControl.selectedSegmentIndex = 0
-        }
+        rebuildRouteSegmentedControl(preserving: existingRow?.draft.config.routePolicy)
         routeSegmentedControl.addTarget(self, action: #selector(handleRouteChanged), for: .valueChanged)
 
         initialWindowLabel.font = .systemFont(ofSize: 12, weight: .semibold)
@@ -1186,7 +1335,21 @@ final class SubscriptionEditorSheetViewController: UIViewController {
         applyCapabilityControls(preserveExisting: existingRow != nil)
 
         managementToken = host.observeManagement { [weak self] mgmt in
-            self?.evaluatePendingSubmission(mgmt)
+            guard let self else { return }
+            if self.routes != mgmt.routes {
+                let previouslySelected: SubscriptionRoute? = self.currentRouteChoices.indices.contains(self.routeSegmentedControl.selectedSegmentIndex)
+                    ? self.currentRouteChoices[self.routeSegmentedControl.selectedSegmentIndex].route
+                    : self.existingRow?.draft.config.routePolicy
+                self.routes = mgmt.routes
+                self.rebuildRouteSegmentedControl(preserving: previouslySelected)
+            }
+            self.evaluatePendingSubmission(mgmt)
+        }
+        if routes == nil || (routes?.catalog.nodes.isEmpty == true && routes?.catalog.pools.isEmpty == true) {
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                _ = await self.host.dispatchRoute(.loadRoutes)
+            }
         }
         managementClearedToken = host.observeManagementCleared { [weak self] in
             guard let self else { return }
@@ -1466,6 +1629,21 @@ final class SubscriptionEditorSheetViewController: UIViewController {
         }
     }
 
+    private func rebuildRouteSegmentedControl(preserving preferredRoute: SubscriptionRoute?) {
+        currentRouteChoices = buildRouteChoices()
+        routeSegmentedControl.removeAllSegments()
+        for (idx, item) in currentRouteChoices.enumerated() {
+            routeSegmentedControl.insertSegment(withTitle: item.label, at: idx, animated: false)
+        }
+        if let preferredRoute,
+           let idx = currentRouteChoices.firstIndex(where: { $0.route == preferredRoute })
+        {
+            routeSegmentedControl.selectedSegmentIndex = idx
+        } else if !currentRouteChoices.isEmpty {
+            routeSegmentedControl.selectedSegmentIndex = 0
+        }
+    }
+
     private func buildRouteChoices() -> [(label: String, route: SubscriptionRoute)] {
         var choices: [(String, SubscriptionRoute)] = [
             ("Inherit", .inherit),
@@ -1655,7 +1833,10 @@ final class PaidSyncModalViewController: UIViewController {
               preview.accountId == accountId,
               !preview.isExpired
         else { return }
-        let allowPauseMissing = preview.canApplyPauseMissing && pauseMissingSwitch.isOn
+        let allowPauseMissing = preview.canApplyPauseMissing
+            && preview.complete
+            && preview.indeterminateCount == 0
+            && pauseMissingSwitch.isOn
         _ = await host.dispatchSubscription(.confirmApplyPaidSync(
             commandId: UUIDv7.generate(),
             previewId: preview.previewId,
@@ -1726,11 +1907,14 @@ final class PaidSyncModalViewController: UIViewController {
             return
         }
 
-        // 3B-P0-5: Read authoritative Rust `preview.isExpired` and `preview.canApplyPauseMissing` directly!
+        // 3B-P0-5 & C03: Read authoritative Rust `preview.isExpired`, `canApplyPauseMissing`,
+        // `indeterminateCount`, and `warnings` directly!
         let expired = preview.isExpired
-        let canPauseMissing = preview.canApplyPauseMissing
+        let hasIndeterminate = preview.indeterminateCount > 0
+        let canPauseMissing = preview.canApplyPauseMissing && preview.complete && !hasIndeterminate && !expired
 
-        summaryCountsLabel.text = "Preview \(preview.previewId) (batch \(preview.batchId), v\(preview.ruleVersion)): Added \(preview.addedCount) · Existing \(preview.existingCount) · Conflict \(preview.conflictCount) · May Pause \(preview.mayPauseCount)"
+        let indeterminateSummary = hasIndeterminate ? " · Indeterminate \(preview.indeterminateCount)" : ""
+        summaryCountsLabel.text = "Preview \(preview.previewId) (batch \(preview.batchId), v\(preview.ruleVersion)): Added \(preview.addedCount) · Existing \(preview.existingCount) · Conflict \(preview.conflictCount) · May Pause \(preview.mayPauseCount)\(indeterminateSummary)"
         expiryCountdownLabel.text = expired
             ? "Expired — fetch a fresh preview before applying."
             : "Valid until \(preview.expiresAtMs)ms (account: \(preview.accountId))"
@@ -1744,16 +1928,28 @@ final class PaidSyncModalViewController: UIViewController {
             let reason = preview.incompleteReason ?? "upstream pages incomplete"
             warnings.append("Incomplete inventory (\(reason)): pausing missing subscriptions is strictly disabled.")
         }
+        if hasIndeterminate {
+            warnings.append("\(preview.indeterminateCount) indeterminate item(s): pausing missing subscriptions is strictly disabled until full inventory resolves.")
+        }
+        for warning in preview.warnings where !warning.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            warnings.append(warning)
+        }
         warningBannerView.isHidden = warnings.isEmpty
         warningBannerLabel.text = warnings.joined(separator: "\n")
 
-        // Strict C03 safety guards driven directly by Rust's `canApplyPauseMissing` & `isExpired`:
+        // Strict C03 safety guards driven directly by Rust's `canApplyPauseMissing`, `complete`, `indeterminateCount`, & `isExpired`:
         if !canPauseMissing {
             pauseMissingSwitch.isOn = false
             pauseMissingSwitch.isEnabled = false
-            pauseMissingReasonLabel.text = !preview.complete
-                ? "Disabled: incomplete preview cannot pause missing subscriptions."
-                : "Disabled: preview expired."
+            if !preview.complete {
+                pauseMissingReasonLabel.text = "Disabled: incomplete preview cannot pause missing subscriptions."
+            } else if hasIndeterminate {
+                pauseMissingReasonLabel.text = "Disabled: preview contains \(preview.indeterminateCount) indeterminate item(s)."
+            } else if expired {
+                pauseMissingReasonLabel.text = "Disabled: preview expired."
+            } else {
+                pauseMissingReasonLabel.text = "Disabled: pausing missing subscriptions is not permitted for this preview."
+            }
         } else {
             pauseMissingSwitch.isEnabled = true
             pauseMissingReasonLabel.text = "Pause subscriptions missing from this complete paid inventory (Trove tracking only; never modifies upstream billing)."

@@ -79,14 +79,22 @@ final class RoutesViewController: UIViewController {
 
     override func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
-        // 3B-P1-8: Bootstrap management session on view entry before initial catalog load.
+        // 3B-P1-8 & C04: Bootstrap management session and independently hydrate BOTH routes AND provider groups
+        // regardless of whether Routes or Subscriptions opened first on cold start!
         _ = try? host.ensureManagementSession()
         if !didInitialLoad, host.managementDriver != nil {
             didInitialLoad = true
             Task { @MainActor in
-                _ = await host.dispatchRoute(.loadRoutes)
+                await hydrateRoutesAndProviders()
             }
         }
+    }
+
+    /// Independently hydrates BOTH route catalog (feeds/nodes/pools/overrides) and subscription provider groups (C04).
+    func hydrateRoutesAndProviders() async {
+        _ = try? host.ensureManagementSession()
+        _ = await host.dispatchRoute(.loadRoutes)
+        _ = await host.dispatchSubscription(.loadProviderGroups)
     }
 
     // MARK: - Public Testable Actions
@@ -681,9 +689,8 @@ final class RoutesViewController: UIViewController {
     }
 
     @objc private func handleReloadCatalog() {
-        _ = try? host.ensureManagementSession()
         Task { @MainActor in
-            _ = await host.dispatchRoute(.loadRoutes)
+            await hydrateRoutesAndProviders()
         }
     }
 

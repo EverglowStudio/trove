@@ -146,6 +146,9 @@ final class PaneTreeContainerViewController: UIViewController {
         targetPaneId: String,
         edge: DropEdge?
     ) async {
+        if sourceTabId == targetTabId && sourcePaneId == targetPaneId {
+            return
+        }
         if let edge {
             _ = await host.dispatchWorkspace(.splitPaneAtEdge(
                 sourceTabId: sourceTabId,
@@ -162,6 +165,97 @@ final class PaneTreeContainerViewController: UIViewController {
                 targetPaneId: targetPaneId
             ))
         }
+    }
+
+    /// Unified drop handler accepting drags originating from EITHER another Pane OR `SidebarViewController`
+    /// (open sidebar tabs AND catalog views) onto 4-edge split or center-merge drop zones (B02).
+    func handleWorkspaceDrop(
+        payload: WorkspaceDragPayload,
+        targetTabId: String,
+        targetPaneId: String,
+        edge: DropEdge?
+    ) async {
+        switch payload {
+        case let .pane(sourceTabId, sourcePaneId):
+            await handleDrop(
+                sourceTabId: sourceTabId,
+                sourcePaneId: sourcePaneId,
+                targetTabId: targetTabId,
+                targetPaneId: targetPaneId,
+                edge: edge
+            )
+        case let .sidebarTab(tabId, _, primaryPaneId):
+            let resolvedPaneId = primaryPaneId
+                ?? currentWorkspace?.tabs[tabId]?.root.collectPanes().first?.paneId
+            guard let sourcePaneId = resolvedPaneId else { return }
+            await handleDrop(
+                sourceTabId: tabId,
+                sourcePaneId: sourcePaneId,
+                targetTabId: targetTabId,
+                targetPaneId: targetPaneId,
+                edge: edge
+            )
+        case let .catalogView(viewId, title):
+            let newTabId = "tab-drop-\(viewId)-\(UUIDv7.generate().prefix(8))"
+            let updated = await host.dispatchWorkspace(.addViewTab(
+                tabId: newTabId,
+                viewId: viewId,
+                title: title,
+                layout: nil,
+                select: false
+            ))
+            let sourcePaneId = updated?.tabs[newTabId]?.root.collectPanes().first?.paneId
+                ?? host.workspaceSnapshot?.tabs[newTabId]?.root.collectPanes().first?.paneId
+            guard let sourcePaneId else { return }
+            await handleDrop(
+                sourceTabId: newTabId,
+                sourcePaneId: sourcePaneId,
+                targetTabId: targetTabId,
+                targetPaneId: targetPaneId,
+                edge: edge
+            )
+        }
+    }
+
+    /// Directly accepts a `UIDragItem` produced by `SidebarViewController` or `PaneWrapperView` (B02).
+    @discardableResult
+    func handleDragItemDrop(
+        _ dragItem: UIDragItem,
+        ontoPaneId targetPaneId: String,
+        edge: DropEdge?
+    ) async -> Bool {
+        guard let payload = Self.extractDragPayload(from: dragItem),
+              let targetWrapper = paneWrappers[targetPaneId]
+        else {
+            return false
+        }
+        await handleWorkspaceDrop(
+            payload: payload,
+            targetTabId: targetWrapper.tabId,
+            targetPaneId: targetPaneId,
+            edge: edge
+        )
+        return true
+    }
+
+    static func extractDragPayload(from dragItem: UIDragItem) -> WorkspaceDragPayload? {
+        if let unified = dragItem.localObject as? WorkspaceDragPayload {
+            return unified
+        }
+        if let legacy = dragItem.localObject as? DragPayload {
+            return .pane(sourceTabId: legacy.sourceTabId, sourcePaneId: legacy.sourcePaneId)
+        }
+        if let sidebarItem = dragItem.localObject as? SidebarViewController.Item {
+            switch sidebarItem {
+            case let .tab(tabId, pinState):
+                return .sidebarTab(tabId: tabId, pinState: pinState, primaryPaneId: nil)
+            case let .catalogView(viewId, title):
+                return .catalogView(viewId: viewId, title: title)
+            case .newViewAction:
+                return nil
+            }
+        }
+        return nil
     }
 
     // MARK: - Registry Reconciliation & Rust Layout Application
@@ -202,9 +296,17 @@ final class PaneTreeContainerViewController: UIViewController {
         for (paneId, entry) in alivePanes {
             if let existingWrapper = paneWrappers[paneId] {
                 // 3A-P1-7: Update owning tabId across cross-tab reparenting on BOTH wrapper and child controller!
+                let tabChanged = existingWrapper.tabId != entry.tabId
                 existingWrapper.tabId = entry.tabId
                 if let mediaVC = paneControllers[paneId] as? MediaStageViewController {
                     mediaVC.tabId = entry.tabId
+                    if tabChanged {
+                        host.bindMediaStageToWorkspace(
+                            paneId: paneId,
+                            tabId: entry.tabId,
+                            activateAudioOnTransition: true
+                        )
+                    }
                 } else if let viewVC = paneControllers[paneId] as? ViewPaneViewController {
                     viewVC.tabId = entry.tabId
                 }
@@ -240,9 +342,8 @@ final class PaneTreeContainerViewController: UIViewController {
             wrapper.onDropCommitted = { [weak self] payload, targetTabId, targetPaneId, edge in
                 guard let self else { return }
                 Task { @MainActor in
-                    await self.handleDrop(
-                        sourceTabId: payload.sourceTabId,
-                        sourcePaneId: payload.sourcePaneId,
+                    await self.handleWorkspaceDrop(
+                        payload: payload,
                         targetTabId: targetTabId,
                         targetPaneId: targetPaneId,
                         edge: edge
@@ -464,7 +565,7 @@ private final class PaneWrapperView: UIView, UIDragInteractionDelegate, UIDropIn
     let paneId: String
 
     var onFocusRequested: ((String, String) -> Void)?
-    var onDropCommitted: ((PaneTreeContainerViewController.DragPayload, String, String, DropEdge?) -> Void)?
+    var onDropCommitted: ((WorkspaceDragPayload, String, String, DropEdge?) -> Void)?
 
     private let dropOverlay = UIView()
 
@@ -509,14 +610,19 @@ private final class PaneWrapperView: UIView, UIDragInteractionDelegate, UIDropIn
     func dragInteraction(_ interaction: UIDragInteraction, itemsForBeginning session: any UIDragSession) -> [UIDragItem] {
         let provider = NSItemProvider(object: paneId as NSString)
         let item = UIDragItem(itemProvider: provider)
-        item.localObject = PaneTreeContainerViewController.DragPayload(sourceTabId: tabId, sourcePaneId: paneId)
+        item.localObject = WorkspaceDragPayload.pane(sourceTabId: tabId, sourcePaneId: paneId)
         return [item]
     }
 
     // MARK: UIDropInteractionDelegate
 
     func dropInteraction(_ interaction: UIDropInteraction, canHandle session: any UIDropSession) -> Bool {
-        session.localDragSession != nil
+        if let first = session.items.first,
+           PaneTreeContainerViewController.extractDragPayload(from: first) != nil
+        {
+            return true
+        }
+        return session.localDragSession != nil
     }
 
     func dropInteraction(_ interaction: UIDropInteraction, sessionDidUpdate session: any UIDropSession) -> UIDropProposal {
@@ -532,10 +638,14 @@ private final class PaneWrapperView: UIView, UIDragInteractionDelegate, UIDropIn
 
     func dropInteraction(_ interaction: UIDropInteraction, performDrop session: any UIDropSession) {
         dropOverlay.isHidden = true
-        guard let payload = session.items.first?.localObject as? PaneTreeContainerViewController.DragPayload else {
+        guard let first = session.items.first,
+              let payload = PaneTreeContainerViewController.extractDragPayload(from: first)
+        else {
             return
         }
-        if payload.sourceTabId == tabId && payload.sourcePaneId == paneId {
+        if case let .pane(sourceTabId, sourcePaneId) = payload,
+           sourceTabId == tabId && sourcePaneId == paneId
+        {
             return
         }
         let edge = computeDropEdge(at: session.location(in: self))

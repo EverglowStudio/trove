@@ -150,11 +150,13 @@ enum UiErrorCode: String, Sendable, Codable, Equatable, Hashable {
     case `internal`
 }
 
-struct UiError: Sendable, Codable, Equatable, Hashable, Error {
+struct UiError: Sendable, Codable, Equatable, Hashable, LocalizedError {
     let code: UiErrorCode
     let message: String
     let errorId: String?
     let retryable: Bool
+
+    var errorDescription: String? { message }
 
     enum CodingKeys: String, CodingKey {
         case code, message, retryable
@@ -933,6 +935,252 @@ struct PaneInspectorSelection: Sendable, Codable, Equatable, Hashable {
     }
 }
 
+struct BatchViewOpenContext: Sendable, Codable, Equatable, Hashable {
+    let runCommandId: String
+    let workIds: [String]
+    let batchMemberIds: [String]
+    let pendingSyncFileIds: [String]
+    let hasPendingSync: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case runCommandId = "run_command_id"
+        case workIds = "work_ids"
+        case batchMemberIds = "batch_member_ids"
+        case pendingSyncFileIds = "pending_sync_file_ids"
+        case hasPendingSync = "has_pending_sync"
+    }
+
+    init(
+        runCommandId: String,
+        workIds: [String],
+        batchMemberIds: [String] = [],
+        pendingSyncFileIds: [String] = [],
+        hasPendingSync: Bool? = nil
+    ) {
+        self.runCommandId = runCommandId
+        self.workIds = workIds
+        self.batchMemberIds = batchMemberIds
+        self.pendingSyncFileIds = pendingSyncFileIds
+        self.hasPendingSync = hasPendingSync ?? !pendingSyncFileIds.isEmpty
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        runCommandId = try c.decode(String.self, forKey: .runCommandId)
+        workIds = try c.decodeIfPresent([String].self, forKey: .workIds) ?? []
+        batchMemberIds = try c.decodeIfPresent([String].self, forKey: .batchMemberIds) ?? []
+        pendingSyncFileIds = try c.decodeIfPresent([String].self, forKey: .pendingSyncFileIds) ?? []
+        hasPendingSync = try c.decodeIfPresent(Bool.self, forKey: .hasPendingSync) ?? !pendingSyncFileIds.isEmpty
+    }
+}
+
+struct TargetStatusSnapshot: Sendable, Codable, Equatable, Hashable {
+    let libraryNodeId: String
+    let workspaceId: String
+    let libraryIsRemote: Bool
+    let remoteSyncConfigured: Bool
+    let remoteSyncNodeId: String?
+    let managementNodeId: String?
+    let capabilities: Capabilities
+    let readOnlyCeiling: Bool
+    let canWriteViews: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case libraryNodeId = "library_node_id"
+        case workspaceId = "workspace_id"
+        case libraryIsRemote = "library_is_remote"
+        case remoteSyncConfigured = "remote_sync_configured"
+        case remoteSyncNodeId = "remote_sync_node_id"
+        case managementNodeId = "management_node_id"
+        case capabilities
+        case readOnlyCeiling = "read_only_ceiling"
+        case canWriteViews = "can_write_views"
+    }
+
+    init(
+        libraryNodeId: String = "local",
+        workspaceId: String = "default",
+        libraryIsRemote: Bool = false,
+        remoteSyncConfigured: Bool = false,
+        remoteSyncNodeId: String? = nil,
+        managementNodeId: String? = nil,
+        capabilities: Capabilities = .init(localLibrary: true, localManagement: false, remoteMedia: false, remoteManagement: false, searchReady: true),
+        readOnlyCeiling: Bool = false,
+        canWriteViews: Bool = true
+    ) {
+        self.libraryNodeId = libraryNodeId
+        self.workspaceId = workspaceId
+        self.libraryIsRemote = libraryIsRemote
+        self.remoteSyncConfigured = remoteSyncConfigured
+        self.remoteSyncNodeId = remoteSyncNodeId
+        self.managementNodeId = managementNodeId
+        self.capabilities = capabilities
+        self.readOnlyCeiling = readOnlyCeiling
+        self.canWriteViews = canWriteViews
+    }
+
+    var localManagementAuthorized: Bool { capabilities.localManagement }
+    var remoteManagementAuthorized: Bool { capabilities.remoteManagement }
+    var remoteSyncAttached: Bool { remoteSyncConfigured }
+
+    var targetSummaryText: String {
+        var parts: [String] = []
+        let libLabel = libraryIsRemote ? "Remote: \(libraryNodeId)" : "Local: \(libraryNodeId)"
+        parts.append(libLabel)
+        if remoteSyncConfigured, let syncNode = remoteSyncNodeId, !syncNode.isEmpty {
+            parts.append("Sync: \(syncNode)")
+        }
+        if let mgmtNode = managementNodeId, !mgmtNode.isEmpty {
+            parts.append("Mgmt: \(mgmtNode)")
+        } else {
+            parts.append("Mgmt: None")
+        }
+        if readOnlyCeiling {
+            parts.append("Read-Only")
+        }
+        return parts.joined(separator: " · ")
+    }
+}
+
+/// Unified local drag payload bridging `SidebarViewController` (tabs & catalog views)
+/// and `PaneTreeContainerViewController` (4-edge split & center-merge drop zones).
+enum WorkspaceDragPayload: Sendable, Equatable {
+    case pane(sourceTabId: String, sourcePaneId: String)
+    case sidebarTab(tabId: String, pinState: SidebarPinState, primaryPaneId: String?)
+    case catalogView(viewId: String, title: String)
+}
+
+/// Composed-view presentation & action configuration passed from a saved/builtin `trove:view`
+/// (`ViewSource.subscriptions`) into `SubscriptionsViewController` (F04).
+struct SubscriptionViewConfiguration: Sendable, Equatable {
+    static let liveProgressFieldKeys: Set<String> = [
+        "run.progress",
+        "run.rate",
+        "run.eta",
+        "run.stage",
+    ]
+
+    static let defaultFieldKeys: [String] = [
+        "subscription.provider",
+        "subscription.name",
+        "subscription.enabled",
+        "subscription.interval",
+        "subscription.kind",
+        "schedule.nextRun",
+        "schedule.blockedReason",
+        "route.configured",
+        "route.effective",
+        "run.progress",
+        "run.rate",
+        "run.eta",
+        "history.lastRunAt",
+        "history.lastImported",
+        "history.lastStatus",
+    ]
+
+    static let defaultActionKeys: Set<String> = [
+        "subscription.add",
+        "subscription.edit",
+        "subscription.toggleEnabled",
+        "subscription.syncPaid",
+        "subscription.runNow",
+        "job.viewResults",
+        "job.cancel",
+    ]
+
+    static let defaultAll = SubscriptionViewConfiguration(
+        viewId: "subscriptions",
+        title: "Subscriptions",
+        orderedFieldKeys: defaultFieldKeys,
+        enabledActionKeys: defaultActionKeys
+    )
+
+    let viewId: String?
+    let title: String
+    let orderedFieldKeys: [String]
+    let visibleFieldKeys: Set<String>
+    let enabledActionKeys: Set<String>
+
+    var observesLiveProgress: Bool {
+        !visibleFieldKeys.isDisjoint(with: Self.liveProgressFieldKeys)
+    }
+
+    var showScheduleColumn: Bool {
+        !visibleFieldKeys.isDisjoint(with: ["subscription.interval", "subscription.kind", "subscription.provider", "schedule.blockedReason"])
+    }
+
+    var showAccountColumn: Bool {
+        !visibleFieldKeys.isDisjoint(with: ["subscription.provider", "subscription.kind", "subscription.interval", "subscription.account"])
+    }
+
+    var showNextRunColumn: Bool {
+        visibleFieldKeys.contains("schedule.nextRun")
+    }
+
+    var showRouteColumn: Bool {
+        !visibleFieldKeys.isDisjoint(with: ["route.configured", "route.effective"])
+    }
+
+    var showProgressColumn: Bool {
+        observesLiveProgress
+    }
+
+    var showLastRunColumn: Bool {
+        !visibleFieldKeys.isDisjoint(with: ["history.lastRunAt", "history.lastImported", "history.lastStatus"])
+    }
+
+    var showToggleAction: Bool {
+        enabledActionKeys.contains("subscription.toggleEnabled") || visibleFieldKeys.contains("subscription.enabled")
+    }
+
+    var showEditAction: Bool {
+        enabledActionKeys.contains("subscription.edit")
+    }
+
+    var showRunNowAction: Bool {
+        enabledActionKeys.contains("subscription.runNow")
+    }
+
+    var showViewJobAction: Bool {
+        !enabledActionKeys.isDisjoint(with: ["job.viewResults", "subscription.viewRuns"])
+    }
+
+    var showCancelJobAction: Bool {
+        enabledActionKeys.contains("job.cancel")
+    }
+
+    init(
+        viewId: String?,
+        title: String,
+        orderedFieldKeys: [String],
+        enabledActionKeys: Set<String>
+    ) {
+        self.viewId = viewId
+        self.title = title
+        self.orderedFieldKeys = orderedFieldKeys
+        self.visibleFieldKeys = Set(orderedFieldKeys)
+        self.enabledActionKeys = enabledActionKeys
+    }
+
+    static func from(viewId: String, spec: ViewSpec, isCustomPersisted: Bool = false) -> SubscriptionViewConfiguration {
+        let configuredFields = spec.presentation.fields.map(\.key)
+        let configuredActions = Set(spec.actions.map(\.key))
+        let fields = configuredFields.isEmpty ? defaultFieldKeys : configuredFields
+        let actions: Set<String>
+        if !configuredActions.isEmpty || (isCustomPersisted && !configuredFields.isEmpty) {
+            actions = configuredActions
+        } else {
+            actions = defaultActionKeys
+        }
+        return SubscriptionViewConfiguration(
+            viewId: viewId,
+            title: spec.name.isEmpty ? "Subscriptions" : spec.name,
+            orderedFieldKeys: fields,
+            enabledActionKeys: actions
+        )
+    }
+}
+
 struct ViewPaneContext: Sendable, Codable, Equatable, Hashable {
     let viewId: String
     let layout: ViewLayout?
@@ -941,6 +1189,7 @@ struct ViewPaneContext: Sendable, Codable, Equatable, Hashable {
     let selection: String?
     let anchor: ViewAnchor?
     let searchQuery: String?
+    let batchContext: BatchViewOpenContext?
 
     enum CodingKeys: String, CodingKey {
         case viewId = "view_id"
@@ -949,6 +1198,7 @@ struct ViewPaneContext: Sendable, Codable, Equatable, Hashable {
         case columnPath = "column_path"
         case selection, anchor
         case searchQuery = "search_query"
+        case batchContext = "batch_context"
     }
 
     init(
@@ -958,7 +1208,8 @@ struct ViewPaneContext: Sendable, Codable, Equatable, Hashable {
         columnPath: [String] = [],
         selection: String? = nil,
         anchor: ViewAnchor? = nil,
-        searchQuery: String? = nil
+        searchQuery: String? = nil,
+        batchContext: BatchViewOpenContext? = nil
     ) {
         self.viewId = viewId
         self.layout = layout
@@ -967,6 +1218,7 @@ struct ViewPaneContext: Sendable, Codable, Equatable, Hashable {
         self.selection = selection
         self.anchor = anchor
         self.searchQuery = searchQuery
+        self.batchContext = batchContext
     }
 
     init(from decoder: Decoder) throws {
@@ -978,6 +1230,7 @@ struct ViewPaneContext: Sendable, Codable, Equatable, Hashable {
         selection = try c.decodeIfPresent(String.self, forKey: .selection)
         anchor = try c.decodeIfPresent(ViewAnchor.self, forKey: .anchor)
         searchQuery = try c.decodeIfPresent(String.self, forKey: .searchQuery)
+        batchContext = try c.decodeIfPresent(BatchViewOpenContext.self, forKey: .batchContext)
     }
 }
 
@@ -1526,6 +1779,15 @@ enum WorkspaceIntent: Sendable, Encodable, Equatable {
     case setPlayerPinned(tabId: String, paneId: String, pinned: Bool)
     case updateMediaPlayback(tabId: String, paneId: String, positionMs: UInt64, isPlaying: Bool)
     case updateMediaKind(tabId: String, paneId: String, mediaKind: MediaItemKind)
+    case updateMediaStageState(
+        tabId: String,
+        paneId: String,
+        binding: MediaPaneBinding?,
+        mediaKind: MediaItemKind,
+        positionMs: UInt64,
+        isPlaying: Bool,
+        activateAudio: Bool
+    )
     case focusPane(tabId: String, paneId: String)
     case activateAudioPane(tabId: String, paneId: String)
     case setMediaVolume(tabId: String, paneId: String, volume: Float)
@@ -1541,7 +1803,7 @@ enum WorkspaceIntent: Sendable, Encodable, Equatable {
     case closeWorkspace
 
     enum CodingKeys: String, CodingKey {
-        case kind, entry, badge, title, layout, select, selection, context, media, pinned, volume, muted, edge, ratio, commit
+        case kind, entry, badge, title, layout, select, selection, context, media, binding, pinned, volume, muted, edge, ratio, commit
         case tabId = "tab_id"
         case viewId = "view_id"
         case pinState = "pin_state"
@@ -1550,6 +1812,7 @@ enum WorkspaceIntent: Sendable, Encodable, Equatable {
         case positionMs = "position_ms"
         case isPlaying = "is_playing"
         case mediaKind = "media_kind"
+        case activateAudio = "activate_audio"
         case sourceTabId = "source_tab_id"
         case sourcePaneId = "source_pane_id"
         case targetTabId = "target_tab_id"
@@ -1616,6 +1879,15 @@ enum WorkspaceIntent: Sendable, Encodable, Equatable {
             try c.encode(tabId, forKey: .tabId)
             try c.encode(paneId, forKey: .paneId)
             try c.encode(mediaKind, forKey: .mediaKind)
+        case let .updateMediaStageState(tabId, paneId, binding, mediaKind, positionMs, isPlaying, activateAudio):
+            try c.encode("update_media_stage_state", forKey: .kind)
+            try c.encode(tabId, forKey: .tabId)
+            try c.encode(paneId, forKey: .paneId)
+            try c.encodeIfPresent(binding, forKey: .binding)
+            try c.encode(mediaKind, forKey: .mediaKind)
+            try c.encode(positionMs, forKey: .positionMs)
+            try c.encode(isPlaying, forKey: .isPlaying)
+            try c.encode(activateAudio, forKey: .activateAudio)
         case let .focusPane(tabId, paneId):
             try c.encode("focus_pane", forKey: .kind)
             try c.encode(tabId, forKey: .tabId)
@@ -2174,6 +2446,7 @@ struct ViewRow: Sendable, Codable, Equatable, Hashable {
     let badges: [Badge]
     let mediaRef: MediaRef?
     let availableActions: [AvailableAction]
+    let highlightedMemberIds: [String]
 
     enum CodingKeys: String, CodingKey {
         case rowId = "row_id"
@@ -2185,6 +2458,7 @@ struct ViewRow: Sendable, Codable, Equatable, Hashable {
         case title, subtitle, fields, badges
         case mediaRef = "media_ref"
         case availableActions = "available_actions"
+        case highlightedMemberIds = "highlighted_member_ids"
     }
 
     init(
@@ -2199,7 +2473,8 @@ struct ViewRow: Sendable, Codable, Equatable, Hashable {
         fields: [RowFieldValue] = [],
         badges: [Badge] = [],
         mediaRef: MediaRef? = nil,
-        availableActions: [AvailableAction] = []
+        availableActions: [AvailableAction] = [],
+        highlightedMemberIds: [String] = []
     ) {
         self.rowId = rowId
         self.itemId = itemId
@@ -2213,6 +2488,7 @@ struct ViewRow: Sendable, Codable, Equatable, Hashable {
         self.badges = badges
         self.mediaRef = mediaRef
         self.availableActions = availableActions
+        self.highlightedMemberIds = highlightedMemberIds
     }
 
     init(from decoder: Decoder) throws {
@@ -2229,6 +2505,7 @@ struct ViewRow: Sendable, Codable, Equatable, Hashable {
         badges = try c.decodeIfPresent([Badge].self, forKey: .badges) ?? []
         mediaRef = try c.decodeIfPresent(MediaRef.self, forKey: .mediaRef)
         availableActions = try c.decodeIfPresent([AvailableAction].self, forKey: .availableActions) ?? []
+        highlightedMemberIds = try c.decodeIfPresent([String].self, forKey: .highlightedMemberIds) ?? []
     }
 
     func fieldValue(for key: String) -> RowFieldValue? {
@@ -2332,6 +2609,7 @@ struct ViewOpenContextPayload: Sendable, Codable, Equatable, Hashable {
     let selection: String?
     let anchor: ViewAnchor?
     let anchorRowId: String?
+    let searchQuery: String?
     let listColumnPrefs: ListColumnPreferences?
 
     enum CodingKeys: String, CodingKey {
@@ -2339,6 +2617,7 @@ struct ViewOpenContextPayload: Sendable, Codable, Equatable, Hashable {
         case columnPath = "column_path"
         case queryOverride = "query_override"
         case queryOverrideJson = "query_override_json"
+        case searchQuery = "search_query"
         case listColumnPrefs = "list_column_prefs"
     }
 
@@ -2351,6 +2630,7 @@ struct ViewOpenContextPayload: Sendable, Codable, Equatable, Hashable {
         selection: String? = nil,
         anchor: ViewAnchor? = nil,
         anchorRowId: String? = nil,
+        searchQuery: String? = nil,
         listColumnPrefs: ListColumnPreferences? = nil
     ) {
         self.layout = layout
@@ -2361,6 +2641,7 @@ struct ViewOpenContextPayload: Sendable, Codable, Equatable, Hashable {
         self.selection = selection
         self.anchor = anchor
         self.anchorRowId = anchorRowId ?? anchor?.rowId
+        self.searchQuery = searchQuery
         self.listColumnPrefs = listColumnPrefs
     }
 
@@ -2382,6 +2663,7 @@ struct ViewOpenContextPayload: Sendable, Codable, Equatable, Hashable {
             anchor = nil
             anchorRowId = nil
         }
+        searchQuery = try c.decodeIfPresent(String.self, forKey: .searchQuery)
         listColumnPrefs = try c.decodeIfPresent(ListColumnPreferences.self, forKey: .listColumnPrefs)
     }
 
@@ -2398,6 +2680,7 @@ struct ViewOpenContextPayload: Sendable, Codable, Equatable, Hashable {
         } else if let anchorRowId {
             try c.encode(anchorRowId, forKey: .anchor)
         }
+        try c.encodeIfPresent(searchQuery, forKey: .searchQuery)
         try c.encodeIfPresent(listColumnPrefs, forKey: .listColumnPrefs)
     }
 }
@@ -2556,6 +2839,7 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
     let readVersion: ItemReadVersion?
     let phase: ViewPhase
     let capabilities: ViewCapabilities
+    let readOnlyCeiling: Bool
     let layout: ViewLayout
     let path: [String]
     let activeSortField: String?
@@ -2575,6 +2859,8 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
     let listColumns: ListColumnsLayoutSnapshot
     let resolvedMedia: MediaOpenTarget?
     let mediaError: UiError?
+    let lastRefreshError: UiError?
+    let batchContext: BatchViewOpenContext?
 
     enum CodingKeys: String, CodingKey {
         case sessionId = "session_id"
@@ -2584,6 +2870,7 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
         case generation, revision
         case readVersion = "read_version"
         case phase, capabilities, layout, path, sections, rows, selection, anchor
+        case readOnlyCeiling = "read_only_ceiling"
         case activeSortField = "active_sort_field"
         case activeSortDirection = "active_sort_direction"
         case hasPrevious = "has_previous"
@@ -2597,6 +2884,8 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
         case listColumns = "list_columns"
         case resolvedMedia = "resolved_media"
         case mediaError = "media_error"
+        case lastRefreshError = "last_refresh_error"
+        case batchContext = "batch_context"
     }
 
     init(
@@ -2609,6 +2898,7 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
         readVersion: ItemReadVersion? = nil,
         phase: ViewPhase = .ready,
         capabilities: ViewCapabilities = .init(),
+        readOnlyCeiling: Bool = false,
         layout: ViewLayout = .list,
         path: [String] = [],
         activeSortField: String? = nil,
@@ -2627,7 +2917,9 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
         columnNavigator: ColumnNavigatorSnapshot? = nil,
         listColumns: ListColumnsLayoutSnapshot = .init(),
         resolvedMedia: MediaOpenTarget? = nil,
-        mediaError: UiError? = nil
+        mediaError: UiError? = nil,
+        lastRefreshError: UiError? = nil,
+        batchContext: BatchViewOpenContext? = nil
     ) {
         self.sessionId = sessionId
         self.viewId = viewId
@@ -2638,6 +2930,7 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
         self.readVersion = readVersion
         self.phase = phase
         self.capabilities = capabilities
+        self.readOnlyCeiling = readOnlyCeiling
         self.layout = layout
         self.path = path
         self.activeSortField = activeSortField
@@ -2657,6 +2950,8 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
         self.listColumns = listColumns
         self.resolvedMedia = resolvedMedia
         self.mediaError = mediaError
+        self.lastRefreshError = lastRefreshError
+        self.batchContext = batchContext
     }
 
     init(from decoder: Decoder) throws {
@@ -2670,6 +2965,7 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
         readVersion = try c.decodeIfPresent(ItemReadVersion.self, forKey: .readVersion)
         phase = try c.decode(ViewPhase.self, forKey: .phase)
         capabilities = try c.decode(ViewCapabilities.self, forKey: .capabilities)
+        readOnlyCeiling = try c.decodeIfPresent(Bool.self, forKey: .readOnlyCeiling) ?? false
         layout = try c.decode(ViewLayout.self, forKey: .layout)
         path = try c.decodeIfPresent([String].self, forKey: .path) ?? []
         activeSortField = try c.decodeIfPresent(String.self, forKey: .activeSortField)
@@ -2689,6 +2985,66 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
         listColumns = try c.decodeIfPresent(ListColumnsLayoutSnapshot.self, forKey: .listColumns) ?? .init()
         resolvedMedia = try c.decodeIfPresent(MediaOpenTarget.self, forKey: .resolvedMedia)
         mediaError = try c.decodeIfPresent(UiError.self, forKey: .mediaError)
+        lastRefreshError = try c.decodeIfPresent(UiError.self, forKey: .lastRefreshError)
+        batchContext = try c.decodeIfPresent(BatchViewOpenContext.self, forKey: .batchContext)
+    }
+}
+
+struct ViewActionRequestedFact: Sendable, Decodable, Equatable {
+    let sessionId: String
+    let commandId: String
+    let actionKey: String
+    let rowId: String?
+
+    enum CodingKeys: String, CodingKey {
+        case sessionId = "session_id"
+        case commandId = "command_id"
+        case actionKey = "action_key"
+        case rowId = "row_id"
+    }
+}
+
+struct ViewActionFailedFact: Sendable, Decodable, Equatable {
+    let sessionId: String
+    let commandId: String
+    let actionKey: String
+    let error: UiError
+
+    enum CodingKeys: String, CodingKey {
+        case sessionId = "session_id"
+        case commandId = "command_id"
+        case actionKey = "action_key"
+        case error
+    }
+}
+
+struct ViewReRandomizedFact: Sendable, Decodable, Equatable {
+    let sessionId: String
+    let viewId: String
+    let commandId: String
+    let scope: [String]
+    let newSeed: String
+    let newVersion: ItemVersion
+
+    enum CodingKeys: String, CodingKey {
+        case sessionId = "session_id"
+        case viewId = "view_id"
+        case commandId = "command_id"
+        case scope
+        case newSeed = "new_seed"
+        case newVersion = "new_version"
+    }
+}
+
+struct WorkExcludedByFilterFact: Sendable, Decodable, Equatable {
+    let sessionId: String
+    let workId: String
+    let retainPlayback: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case sessionId = "session_id"
+        case workId = "work_id"
+        case retainPlayback = "retain_playback"
     }
 }
 
@@ -2784,6 +3140,8 @@ enum ViewIntent: Sendable, Encodable, Equatable {
     case targetedWorkInvalidated(workId: String, newRating100: Int64?, removedFromFilter: Bool)
     case applyRefresh
     case saveDefinition(spec: ViewSpec)
+    case setReadOnlyCeiling(readOnly: Bool)
+    case setWriteAuthorization(canWriteViews: Bool)
     case runAction(actionKey: String, rowId: String?, commandId: String, payload: JSONValue)
     case actionSettled(commandId: String)
     case reconcile
@@ -2807,6 +3165,8 @@ enum ViewIntent: Sendable, Encodable, Equatable {
         case removedFromFilter = "removed_from_filter"
         case actionKey = "action_key"
         case commandId = "command_id"
+        case readOnly = "read_only"
+        case canWriteViews = "can_write_views"
     }
 
     func encode(to encoder: Encoder) throws {
@@ -2889,6 +3249,12 @@ enum ViewIntent: Sendable, Encodable, Equatable {
         case let .saveDefinition(spec):
             try c.encode("save_definition", forKey: .kind)
             try c.encode(spec, forKey: .spec)
+        case let .setReadOnlyCeiling(readOnly):
+            try c.encode("set_read_only_ceiling", forKey: .kind)
+            try c.encode(readOnly, forKey: .readOnly)
+        case let .setWriteAuthorization(canWriteViews):
+            try c.encode("set_write_authorization", forKey: .kind)
+            try c.encode(canWriteViews, forKey: .canWriteViews)
         case let .runAction(actionKey, rowId, commandId, payload):
             try c.encode("run_action", forKey: .kind)
             try c.encode(actionKey, forKey: .actionKey)
@@ -4069,6 +4435,9 @@ struct MediaStageSnapshot: Sendable, Codable, Equatable, Hashable {
     let userMuted: Bool
     let lastRenderedFrameGeneration: UInt64?
     let boundaryNotice: BoundaryNotice?
+    let hasPrevPage: Bool
+    let hasNextPage: Bool
+    let loadingBoundary: Bool
     let closePhase: MediaStageClosePhase
     let activeMediaGeneration: UInt64?
     let pendingWork: [PendingMediaStageWork]
@@ -4087,6 +4456,9 @@ struct MediaStageSnapshot: Sendable, Codable, Equatable, Hashable {
         case userMuted = "user_muted"
         case lastRenderedFrameGeneration = "last_rendered_frame_generation"
         case boundaryNotice = "boundary_notice"
+        case hasPrevPage = "has_prev_page"
+        case hasNextPage = "has_next_page"
+        case loadingBoundary = "loading_boundary"
         case closePhase = "close_phase"
         case activeMediaGeneration = "active_media_generation"
         case pendingWork = "pending_work"
@@ -4106,6 +4478,9 @@ struct MediaStageSnapshot: Sendable, Codable, Equatable, Hashable {
         userMuted: Bool = false,
         lastRenderedFrameGeneration: UInt64? = nil,
         boundaryNotice: BoundaryNotice? = nil,
+        hasPrevPage: Bool = false,
+        hasNextPage: Bool = false,
+        loadingBoundary: Bool = false,
         closePhase: MediaStageClosePhase = .idle,
         activeMediaGeneration: UInt64? = nil,
         pendingWork: [PendingMediaStageWork] = []
@@ -4123,6 +4498,9 @@ struct MediaStageSnapshot: Sendable, Codable, Equatable, Hashable {
         self.userMuted = userMuted
         self.lastRenderedFrameGeneration = lastRenderedFrameGeneration
         self.boundaryNotice = boundaryNotice
+        self.hasPrevPage = hasPrevPage
+        self.hasNextPage = hasNextPage
+        self.loadingBoundary = loadingBoundary
         self.closePhase = closePhase
         self.activeMediaGeneration = activeMediaGeneration
         self.pendingWork = pendingWork
@@ -4143,6 +4521,9 @@ struct MediaStageSnapshot: Sendable, Codable, Equatable, Hashable {
         userMuted = try c.decodeIfPresent(Bool.self, forKey: .userMuted) ?? false
         lastRenderedFrameGeneration = try c.decodeIfPresent(UInt64.self, forKey: .lastRenderedFrameGeneration)
         boundaryNotice = try c.decodeIfPresent(BoundaryNotice.self, forKey: .boundaryNotice)
+        hasPrevPage = try c.decodeIfPresent(Bool.self, forKey: .hasPrevPage) ?? false
+        hasNextPage = try c.decodeIfPresent(Bool.self, forKey: .hasNextPage) ?? false
+        loadingBoundary = try c.decodeIfPresent(Bool.self, forKey: .loadingBoundary) ?? false
         closePhase = try c.decode(MediaStageClosePhase.self, forKey: .closePhase)
         activeMediaGeneration = try c.decodeIfPresent(UInt64.self, forKey: .activeMediaGeneration)
         pendingWork = try c.decodeIfPresent([PendingMediaStageWork].self, forKey: .pendingWork) ?? []
@@ -4665,10 +5046,38 @@ struct ConnectionSnapshot: Sendable, Codable, Equatable, Hashable {
         closed = try c.decodeIfPresent(Bool.self, forKey: .closed) ?? false
     }
 
+    var pendingSyncCount: Int {
+        syncCommits.values.filter {
+            if case .pendingSync = $0.state { return true }
+            return false
+        }.count
+    }
+
+    var remoteConfirmedCount: Int {
+        syncCommits.values.filter {
+            if case .remoteConfirmed = $0.state { return true }
+            return false
+        }.count
+    }
+
+    var localSavedCount: Int {
+        syncCommits.values.filter {
+            if case .localSaved = $0.state { return true }
+            return false
+        }.count
+    }
+
     var badgeText: String {
         switch phase {
         case .unauthorized: return "Unauthorized"
-        case .offline: return "Offline"
+        case .offline:
+            if pendingSyncCount > 0 {
+                return "Offline · Pending Sync (\(pendingSyncCount))"
+            }
+            if localSavedCount > 0 {
+                return "Offline · Local Saved (\(localSavedCount))"
+            }
+            return "Offline"
         case .daemonUnavailable: return "Daemon Offline"
         case .connecting: return "Connecting"
         case .reconnecting: return "Reconnecting"
@@ -6598,7 +7007,12 @@ struct SubscriptionRowState: Sendable, Codable, Equatable {
     let subscriptionId: String
     let revision: UInt64
     let draft: SubscriptionDraft
+    let draftDirty: Bool
+    let draftBaseRevision: UInt64?
+    let draftConflict: Bool
+    let serverRevision: UInt64?
     let nextCheckAtMs: Int64?
+    let nextRunAtMs: Int64?
     let blockedReason: String?
     let effectiveRoute: EffectiveRouteDisplay
     let activeRunCommandId: String?
@@ -6613,10 +7027,19 @@ struct SubscriptionRowState: Sendable, Codable, Equatable {
     let settledQuarantineCount: UInt64
     let runHistory: [SettledRunSummary]
 
+    var effectiveNextRunAtMs: Int64? {
+        nextRunAtMs ?? nextCheckAtMs
+    }
+
     enum CodingKeys: String, CodingKey {
         case subscriptionId = "subscription_id"
         case revision, draft
+        case draftDirty = "draft_dirty"
+        case draftBaseRevision = "draft_base_revision"
+        case draftConflict = "draft_conflict"
+        case serverRevision = "server_revision"
         case nextCheckAtMs = "next_check_at_ms"
+        case nextRunAtMs = "next_run_at_ms"
         case blockedReason = "blocked_reason"
         case effectiveRoute = "effective_route"
         case activeRunCommandId = "active_run_command_id"
@@ -6635,7 +7058,12 @@ struct SubscriptionRowState: Sendable, Codable, Equatable {
         subscriptionId: String,
         revision: UInt64 = 1,
         draft: SubscriptionDraft,
+        draftDirty: Bool = false,
+        draftBaseRevision: UInt64? = nil,
+        draftConflict: Bool = false,
+        serverRevision: UInt64? = nil,
         nextCheckAtMs: Int64? = nil,
+        nextRunAtMs: Int64? = nil,
         blockedReason: String? = nil,
         effectiveRoute: EffectiveRouteDisplay = .init(),
         activeRunCommandId: String? = nil,
@@ -6652,7 +7080,12 @@ struct SubscriptionRowState: Sendable, Codable, Equatable {
         self.subscriptionId = subscriptionId
         self.revision = revision
         self.draft = draft
-        self.nextCheckAtMs = nextCheckAtMs
+        self.draftDirty = draftDirty
+        self.draftBaseRevision = draftBaseRevision
+        self.draftConflict = draftConflict
+        self.serverRevision = serverRevision
+        self.nextCheckAtMs = nextCheckAtMs ?? nextRunAtMs
+        self.nextRunAtMs = nextRunAtMs ?? nextCheckAtMs
         self.blockedReason = blockedReason
         self.effectiveRoute = effectiveRoute
         self.activeRunCommandId = activeRunCommandId
@@ -6680,7 +7113,14 @@ struct SubscriptionRowState: Sendable, Codable, Equatable {
         subscriptionId = try c.decode(String.self, forKey: .subscriptionId)
         revision = try c.decode(UInt64.self, forKey: .revision)
         draft = try c.decode(SubscriptionDraft.self, forKey: .draft)
-        nextCheckAtMs = try c.decodeIfPresent(Int64.self, forKey: .nextCheckAtMs)
+        draftDirty = try c.decodeIfPresent(Bool.self, forKey: .draftDirty) ?? false
+        draftBaseRevision = try c.decodeIfPresent(UInt64.self, forKey: .draftBaseRevision)
+        draftConflict = try c.decodeIfPresent(Bool.self, forKey: .draftConflict) ?? false
+        serverRevision = try c.decodeIfPresent(UInt64.self, forKey: .serverRevision)
+        let decodedCheck = try c.decodeIfPresent(Int64.self, forKey: .nextCheckAtMs)
+        let decodedRun = try c.decodeIfPresent(Int64.self, forKey: .nextRunAtMs)
+        nextCheckAtMs = decodedCheck ?? decodedRun
+        nextRunAtMs = decodedRun ?? decodedCheck
         blockedReason = try c.decodeIfPresent(String.self, forKey: .blockedReason)
         effectiveRoute = try c.decodeIfPresent(EffectiveRouteDisplay.self, forKey: .effectiveRoute) ?? .init()
         activeRunCommandId = try c.decodeIfPresent(String.self, forKey: .activeRunCommandId)
@@ -6957,10 +7397,12 @@ struct PaidSyncPreviewState: Sendable, Codable, Equatable, Hashable {
     let createdAtMs: UInt64
     let expiresAtMs: UInt64
     let complete: Bool
-    /// Authoritative Rust-computed expiry & pause-missing eligibility (Wave 3B P0 #5).
+    /// Authoritative Rust-computed expiry & pause-missing eligibility (Wave 3B P0 #5 / C03).
     let isExpired: Bool
     let canApplyPauseMissing: Bool
     let incompleteReason: String?
+    let indeterminateCount: UInt64
+    let warnings: [String]
     let items: [PaidSyncPreviewItemState]
     let addedCount: UInt64
     let existingCount: UInt64
@@ -6982,6 +7424,8 @@ struct PaidSyncPreviewState: Sendable, Codable, Equatable, Hashable {
         case isExpired = "is_expired"
         case canApplyPauseMissing = "can_apply_pause_missing"
         case incompleteReason = "incomplete_reason"
+        case indeterminateCount = "indeterminate_count"
+        case warnings
         case items
         case addedCount = "added_count"
         case existingCount = "existing_count"
@@ -7004,6 +7448,8 @@ struct PaidSyncPreviewState: Sendable, Codable, Equatable, Hashable {
         isExpired: Bool = false,
         canApplyPauseMissing: Bool? = nil,
         incompleteReason: String? = nil,
+        indeterminateCount: UInt64 = 0,
+        warnings: [String] = [],
         items: [PaidSyncPreviewItemState] = [],
         addedCount: UInt64 = 0,
         existingCount: UInt64 = 0,
@@ -7022,7 +7468,9 @@ struct PaidSyncPreviewState: Sendable, Codable, Equatable, Hashable {
         self.expiresAtMs = expiresAtMs
         self.complete = complete
         self.isExpired = isExpired
-        self.canApplyPauseMissing = canApplyPauseMissing ?? (complete && !isExpired)
+        self.indeterminateCount = indeterminateCount
+        self.warnings = warnings
+        self.canApplyPauseMissing = canApplyPauseMissing ?? (complete && indeterminateCount == 0 && !isExpired)
         self.incompleteReason = incompleteReason
         self.items = items
         self.addedCount = addedCount
@@ -7045,7 +7493,10 @@ struct PaidSyncPreviewState: Sendable, Codable, Equatable, Hashable {
         expiresAtMs = try c.decode(UInt64.self, forKey: .expiresAtMs)
         complete = try c.decode(Bool.self, forKey: .complete)
         isExpired = try c.decodeIfPresent(Bool.self, forKey: .isExpired) ?? false
-        canApplyPauseMissing = try c.decodeIfPresent(Bool.self, forKey: .canApplyPauseMissing) ?? false
+        indeterminateCount = try c.decodeIfPresent(UInt64.self, forKey: .indeterminateCount) ?? 0
+        warnings = try c.decodeIfPresent([String].self, forKey: .warnings) ?? []
+        canApplyPauseMissing = try c.decodeIfPresent(Bool.self, forKey: .canApplyPauseMissing)
+            ?? (complete && indeterminateCount == 0 && !isExpired)
         incompleteReason = try c.decodeIfPresent(String.self, forKey: .incompleteReason)
         items = try c.decodeIfPresent([PaidSyncPreviewItemState].self, forKey: .items) ?? []
         addedCount = try c.decodeIfPresent(UInt64.self, forKey: .addedCount) ?? 0
@@ -7432,6 +7883,7 @@ struct JobTargetRowState: Sendable, Codable, Equatable {
     let projected: Bool
     let excluded: Bool
     let observationStale: Bool
+    let awaitingDurableReconcile: Bool
     let failureLabel: String?
     let stageMeters: [StageMeterView]
 
@@ -7449,6 +7901,7 @@ struct JobTargetRowState: Sendable, Codable, Equatable {
         case bytesRetried = "bytes_retried"
         case sealed, projected, excluded
         case observationStale = "observation_stale"
+        case awaitingDurableReconcile = "awaiting_durable_reconcile"
         case failureLabel = "failure_label"
         case stageMeters = "stage_meters"
     }
@@ -7474,6 +7927,7 @@ struct JobTargetRowState: Sendable, Codable, Equatable {
         projected: Bool = false,
         excluded: Bool = false,
         observationStale: Bool = false,
+        awaitingDurableReconcile: Bool = false,
         failureLabel: String? = nil,
         stageMeters: [StageMeterView] = []
     ) {
@@ -7497,6 +7951,7 @@ struct JobTargetRowState: Sendable, Codable, Equatable {
         self.projected = projected
         self.excluded = excluded
         self.observationStale = observationStale
+        self.awaitingDurableReconcile = awaitingDurableReconcile
         self.failureLabel = failureLabel
         self.stageMeters = stageMeters
     }
@@ -7523,6 +7978,7 @@ struct JobTargetRowState: Sendable, Codable, Equatable {
         projected = try c.decodeIfPresent(Bool.self, forKey: .projected) ?? false
         excluded = try c.decodeIfPresent(Bool.self, forKey: .excluded) ?? false
         observationStale = try c.decodeIfPresent(Bool.self, forKey: .observationStale) ?? false
+        awaitingDurableReconcile = try c.decodeIfPresent(Bool.self, forKey: .awaitingDurableReconcile) ?? false
         failureLabel = try c.decodeIfPresent(String.self, forKey: .failureLabel)
         stageMeters = try c.decodeIfPresent([StageMeterView].self, forKey: .stageMeters) ?? []
     }
@@ -7998,6 +8454,16 @@ struct ViewThisBatchState: Sendable, Codable, Equatable, Hashable {
         syncLagFileIds = try c.decodeIfPresent([String].self, forKey: .syncLagFileIds) ?? []
         nextCursor = try c.decodeIfPresent(String.self, forKey: .nextCursor)
         hasMore = try c.decodeIfPresent(Bool.self, forKey: .hasMore) ?? false
+    }
+
+    var openContext: BatchViewOpenContext {
+        BatchViewOpenContext(
+            runCommandId: runCommandId,
+            workIds: importedWorkIds,
+            batchMemberIds: importedFileIds,
+            pendingSyncFileIds: syncLagFileIds,
+            hasPendingSync: !syncLagFileIds.isEmpty
+        )
     }
 }
 

@@ -51,9 +51,13 @@ final class SidebarViewController: UIViewController {
 
     private var workspaceObserverToken: UUID?
     private var catalogObserverToken: UUID?
+    private var targetStatusObserverToken: UUID?
+    private var connectionObserverToken: UUID?
 
     private var currentWorkspace: WorkspaceSnapshot?
     private var currentCatalog: ViewListEnvelope = .init()
+    private var currentTargetStatus: TargetStatusSnapshot?
+    private var currentConnection: ConnectionSnapshot?
 
     private let headerBar = UIView()
     private let appTitleLabel = UILabel()
@@ -65,6 +69,7 @@ final class SidebarViewController: UIViewController {
 
     private let footerDivider = UIView()
     private let fixedFooterStack = UIStackView()
+    let targetStatusButton = UIButton(type: .system)
     private let routesButton = UIButton(type: .system)
     private let jobsButton = UIButton(type: .system)
     private let jobsBadgeLabel = UILabel()
@@ -83,9 +88,13 @@ final class SidebarViewController: UIViewController {
         let host = self.host
         let wsToken = workspaceObserverToken
         let catToken = catalogObserverToken
+        let targetToken = targetStatusObserverToken
+        let connToken = connectionObserverToken
         Task { @MainActor in
             if let wsToken { host.removeWorkspaceObserver(wsToken) }
             if let catToken { host.removeViewsCatalogObserver(catToken) }
+            if let targetToken { host.removeTargetStatusObserver(targetToken) }
+            if let connToken { host.removeConnectionObserver(connToken) }
         }
     }
 
@@ -106,7 +115,16 @@ final class SidebarViewController: UIViewController {
             self?.currentCatalog = catalog
             self?.reloadSnapshot()
         }
+        targetStatusObserverToken = host.observeTargetStatus { [weak self] status in
+            self?.currentTargetStatus = status
+            self?.updateTargetStatusButton()
+        }
+        connectionObserverToken = host.observeConnection { [weak self] conn in
+            self?.currentConnection = conn
+            self?.updateTargetStatusButton()
+        }
         updateWidthModeAppearance()
+        updateTargetStatusButton()
     }
 
     func toggleWidthMode() {
@@ -317,6 +335,15 @@ final class SidebarViewController: UIViewController {
         view.addSubview(fixedFooterStack)
 
         configureFooterButton(
+            targetStatusButton,
+            title: "Local Library",
+            symbol: "externaldrive.connected.to.line.below",
+            id: "trove.sidebar.fixed.target-status",
+            action: #selector(handleTargetStatusTapped)
+        )
+        targetStatusButton.titleLabel?.lineBreakMode = .byTruncatingTail
+
+        configureFooterButton(
             routesButton,
             title: "Routes",
             symbol: "point.3.connected.trianglepath.dotted",
@@ -347,6 +374,7 @@ final class SidebarViewController: UIViewController {
             jobsBadgeLabel.widthAnchor.constraint(greaterThanOrEqualToConstant: 20),
         ])
 
+        fixedFooterStack.addArrangedSubview(targetStatusButton)
         fixedFooterStack.addArrangedSubview(routesButton)
         fixedFooterStack.addArrangedSubview(jobsButton)
     }
@@ -428,8 +456,50 @@ final class SidebarViewController: UIViewController {
         newViewHeaderButton.isHidden = isCompact
         routesButton.configuration?.title = isCompact ? nil : "Routes"
         jobsButton.configuration?.title = isCompact ? nil : "Jobs"
+        updateTargetStatusButton()
         collectionView.collectionViewLayout.invalidateLayout()
         reloadSnapshot()
+    }
+
+    private func updateTargetStatusButton() {
+        guard isViewLoaded else { return }
+        let isCompact = widthMode == .compactIcons
+        let targetText = currentTargetStatus?.targetSummaryText ?? "Local Library"
+        let syncText = currentConnection?.badgeText
+        let fullText: String
+        if let syncText, !syncText.isEmpty, syncText != "Connected" {
+            fullText = "\(targetText) • \(syncText)"
+        } else {
+            fullText = targetText
+        }
+        var config = targetStatusButton.configuration ?? UIButton.Configuration.plain()
+        config.title = isCompact ? nil : fullText
+        let tint: UIColor
+        if currentTargetStatus?.readOnlyCeiling == true {
+            config.image = UIImage(systemName: "lock.fill")
+            tint = .systemOrange
+        } else if let conn = currentConnection {
+            switch conn.phase {
+            case .connected:
+                config.image = UIImage(systemName: conn.pendingSyncCount > 0 ? "arrow.triangle.2.circlepath" : "checkmark.circle.fill")
+                tint = conn.pendingSyncCount > 0 ? .systemOrange : .systemGreen
+            case .offline, .daemonUnavailable:
+                config.image = UIImage(systemName: "icloud.slash")
+                tint = .systemOrange
+            case .connecting, .reconnecting:
+                config.image = UIImage(systemName: "arrow.triangle.2.circlepath")
+                tint = .systemYellow
+            case .unauthorized:
+                config.image = UIImage(systemName: "exclamationmark.triangle.fill")
+                tint = .systemRed
+            }
+        } else {
+            config.image = UIImage(systemName: "externaldrive.connected.to.line.below")
+            tint = .secondaryLabel
+        }
+        config.baseForegroundColor = tint
+        targetStatusButton.configuration = config
+        targetStatusButton.accessibilityValue = fullText
     }
 
     private func reloadSnapshot() {
@@ -498,6 +568,10 @@ final class SidebarViewController: UIViewController {
 
     @objc private func handleNewView() {
         host.onOpenViewEditor?(nil)
+    }
+
+    @objc private func handleTargetStatusTapped() {
+        host.onOpenTargetConfiguration?()
     }
 
     @objc private func handleRoutesTapped() {
@@ -627,23 +701,50 @@ extension SidebarViewController: UICollectionViewDelegate {
     }
 }
 
-// MARK: - Native UICollectionView Drag & Drop Reorder / Cross-Section Pin State
+// MARK: - Native UICollectionView Drag & Drop Reorder / Cross-Section Pin State / PaneTree Drop (B02)
 
 extension SidebarViewController: UICollectionViewDragDelegate, UICollectionViewDropDelegate {
+    /// Produces the unified `WorkspaceDragPayload` drag item for a sidebar item (used by BOTH
+    /// `UICollectionViewDragDelegate` and XCTest Sidebar -> PaneTree drop verification).
+    func dragItem(for item: Item) -> UIDragItem? {
+        switch item {
+        case let .tab(tabId, pinState):
+            let primaryPaneId = currentWorkspace?.tabs[tabId]?.root.collectPanes().first?.paneId
+            let payload = WorkspaceDragPayload.sidebarTab(
+                tabId: tabId,
+                pinState: pinState,
+                primaryPaneId: primaryPaneId
+            )
+            let provider = NSItemProvider(object: tabId as NSString)
+            let dragItem = UIDragItem(itemProvider: provider)
+            dragItem.localObject = payload
+            return dragItem
+        case let .catalogView(viewId, title):
+            let payload = WorkspaceDragPayload.catalogView(viewId: viewId, title: title)
+            let provider = NSItemProvider(object: viewId as NSString)
+            let dragItem = UIDragItem(itemProvider: provider)
+            dragItem.localObject = payload
+            return dragItem
+        case .newViewAction:
+            return nil
+        }
+    }
+
+    func dragItems(for indexPath: IndexPath) -> [UIDragItem] {
+        guard let item = dataSource.itemIdentifier(for: indexPath),
+              let dragItem = dragItem(for: item)
+        else {
+            return []
+        }
+        return [dragItem]
+    }
+
     func collectionView(
         _ collectionView: UICollectionView,
         itemsForBeginning session: any UIDragSession,
         at indexPath: IndexPath
     ) -> [UIDragItem] {
-        guard let item = dataSource.itemIdentifier(for: indexPath),
-              case let .tab(tabId, _) = item
-        else {
-            return []
-        }
-        let provider = NSItemProvider(object: tabId as NSString)
-        let dragItem = UIDragItem(itemProvider: provider)
-        dragItem.localObject = item
-        return [dragItem]
+        dragItems(for: indexPath)
     }
 
     func collectionView(
@@ -667,10 +768,22 @@ extension SidebarViewController: UICollectionViewDragDelegate, UICollectionViewD
         _ collectionView: UICollectionView,
         performDropWith coordinator: any UICollectionViewDropCoordinator
     ) {
-        guard let dropItem = coordinator.items.first,
-              let sourceItem = dropItem.dragItem.localObject as? Item,
-              case let .tab(tabId, sourcePin) = sourceItem
-        else {
+        guard let dropItem = coordinator.items.first else {
+            return
+        }
+        let tabId: String
+        let sourcePin: SidebarPinState
+        if let payload = dropItem.dragItem.localObject as? WorkspaceDragPayload,
+           case let .sidebarTab(id, pin, _) = payload
+        {
+            tabId = id
+            sourcePin = pin
+        } else if let sourceItem = dropItem.dragItem.localObject as? Item,
+                  case let .tab(id, pin) = sourceItem
+        {
+            tabId = id
+            sourcePin = pin
+        } else {
             return
         }
 

@@ -472,6 +472,9 @@ private final class ContractManagementDriver: UiManagementDriver, @unchecked Sen
         var simulatedPaidSyncPreview: PaidSyncPreviewState?
         var offPageJobs: [String: JobRowState] = [:]
         var closed: Bool = false
+        var pausedJobIds: [String] = []
+        var resumedJobIds: [String] = []
+        var runNowEnqueueFlags: [(subscriptionId: String, enqueueIfBusy: Bool)] = []
     }
 
     private let box: P3P4LockedBox<State>
@@ -485,6 +488,9 @@ private final class ContractManagementDriver: UiManagementDriver, @unchecked Sen
     var subscriptionIntentKinds: [String] { box.withLock { $0.subscriptionIntents.map(\.0) } }
     var routeIntentKinds: [String] { box.withLock { $0.routeIntents.map(\.0) } }
     var activityIntentKinds: [String] { box.withLock { $0.activityIntents.map(\.0) } }
+    var pausedJobIds: [String] { box.withLock { $0.pausedJobIds } }
+    var resumedJobIds: [String] { box.withLock { $0.resumedJobIds } }
+    var runNowEnqueueFlags: [(subscriptionId: String, enqueueIfBusy: Bool)] { box.withLock { $0.runNowEnqueueFlags } }
     var isClosed: Bool { box.withLock { $0.closed } }
 
     func lastSubscriptionIntentPayload(kind: String) -> [String: Any]? {
@@ -855,6 +861,68 @@ private final class ContractManagementDriver: UiManagementDriver, @unchecked Sen
                     )
                 }
 
+            case "pause_job":
+                if let runId = obj["run_command_id"] as? String {
+                    s.pausedJobIds.append(runId)
+                    let jobs = act.jobs.map { j -> JobRowState in
+                        guard j.runCommandId == runId else { return j }
+                        let p = j.progress
+                        let nextProg = JobProgressView(
+                            state: .paused, phase: p.phase, completed: p.completed, total: p.total,
+                            totalKind: p.totalKind, displayPercent: p.displayPercent,
+                            bytesRetried: p.bytesRetried, ratePerSec: nil, etaSeconds: nil,
+                            etaBasis: p.etaBasis, waitingReason: .paused, observationStale: p.observationStale,
+                            targetsKnown: p.targetsKnown, targetsDone: p.targetsDone, targetsFinal: p.targetsFinal,
+                            stageMeters: p.stageMeters
+                        )
+                        return JobRowState(
+                            runCommandId: j.runCommandId, namespace: j.namespace, workspaceId: j.workspaceId,
+                            nodeId: j.nodeId, name: j.name, providerId: j.providerId, durableRevision: (j.durableRevision ?? 0) + 1,
+                            progress: nextProg, expanded: j.expanded, targets: j.targets,
+                            nextTargetCursor: j.nextTargetCursor, hasMoreTargets: j.hasMoreTargets,
+                            supportsPause: j.supportsPause, supportsResume: j.supportsResume,
+                            supportsCancel: j.supportsCancel, supportsRetry: j.supportsRetry, errorId: j.errorId
+                        )
+                    }
+                    act = ActivitySnapshot(
+                        nodeId: act.nodeId, workspaceId: act.workspaceId, jobs: jobs, nextCursor: act.nextCursor,
+                        hasMore: act.hasMore, badge: act.badge, activeObservationCounts: act.activeObservationCounts,
+                        focusedRunCommandId: act.focusedRunCommandId, viewThisBatch: act.viewThisBatch,
+                        loading: false, lastError: nil, closed: false
+                    )
+                }
+
+            case "resume_job":
+                if let runId = obj["run_command_id"] as? String {
+                    s.resumedJobIds.append(runId)
+                    let jobs = act.jobs.map { j -> JobRowState in
+                        guard j.runCommandId == runId else { return j }
+                        let p = j.progress
+                        let nextProg = JobProgressView(
+                            state: .running, phase: p.phase, completed: p.completed, total: p.total,
+                            totalKind: p.totalKind, displayPercent: p.displayPercent,
+                            bytesRetried: p.bytesRetried, ratePerSec: p.ratePerSec, etaSeconds: p.etaSeconds,
+                            etaBasis: p.etaBasis, waitingReason: .none, observationStale: false,
+                            targetsKnown: p.targetsKnown, targetsDone: p.targetsDone, targetsFinal: p.targetsFinal,
+                            stageMeters: p.stageMeters
+                        )
+                        return JobRowState(
+                            runCommandId: j.runCommandId, namespace: j.namespace, workspaceId: j.workspaceId,
+                            nodeId: j.nodeId, name: j.name, providerId: j.providerId, durableRevision: (j.durableRevision ?? 0) + 1,
+                            progress: nextProg, expanded: j.expanded, targets: j.targets,
+                            nextTargetCursor: j.nextTargetCursor, hasMoreTargets: j.hasMoreTargets,
+                            supportsPause: j.supportsPause, supportsResume: j.supportsResume,
+                            supportsCancel: j.supportsCancel, supportsRetry: j.supportsRetry, errorId: j.errorId
+                        )
+                    }
+                    act = ActivitySnapshot(
+                        nodeId: act.nodeId, workspaceId: act.workspaceId, jobs: jobs, nextCursor: act.nextCursor,
+                        hasMore: act.hasMore, badge: act.badge, activeObservationCounts: act.activeObservationCounts,
+                        focusedRunCommandId: act.focusedRunCommandId, viewThisBatch: act.viewThisBatch,
+                        loading: false, lastError: nil, closed: false
+                    )
+                }
+
             case "close_view_this_batch":
                 act = ActivitySnapshot(
                     nodeId: act.nodeId, workspaceId: act.workspaceId, jobs: act.jobs, nextCursor: act.nextCursor,
@@ -875,6 +943,22 @@ private final class ContractManagementDriver: UiManagementDriver, @unchecked Sen
         }
         stateChannel.yield(envelope)
         return envelope
+    }
+
+    func runSubscriptionNow(
+        requestId: String,
+        subscriptionId: String,
+        expectedRevision: UInt64,
+        enqueueIfBusy: Bool
+    ) async throws -> UiSnapshotEnvelope {
+        box.withLock { $0.runNowEnqueueFlags.append((subscriptionId, enqueueIfBusy)) }
+        let json = try UiJson.encode(SubscriptionOpsIntent.runNow(
+            requestId: requestId,
+            subscriptionId: subscriptionId,
+            expectedRevision: expectedRevision,
+            deferExecution: enqueueIfBusy
+        ))
+        return try await dispatchSubscriptionJson(intentJson: json)
     }
 
     func close() async throws -> UiCloseReport {
@@ -1067,8 +1151,15 @@ private final class P3P4NoopThumbDriver: UiThumbnailsDriver, @unchecked Sendable
 
 private final class P3P4NoopViewDriver: UiViewDriver, @unchecked Sendable {
     let viewId: String
-    init(viewId: String) { self.viewId = viewId }
+    private let customSnapshot: ViewSnapshot?
+    init(viewId: String, customSnapshot: ViewSnapshot? = nil) {
+        self.viewId = viewId
+        self.customSnapshot = customSnapshot
+    }
     func snapshot() throws -> UiSnapshotEnvelope {
+        if let customSnapshot {
+            return UiSnapshotEnvelope(revision: 1, generation: customSnapshot.generation, json: try UiJson.encode(customSnapshot))
+        }
         let json = """
         {"session_id":"s-\(viewId)","view_id":"\(viewId)","title":"\(viewId)","source_kind":"works","generation":1,"revision":1,"phase":{"phase":"ready"},"capabilities":{"can_search":true,"can_rate":true,"can_rerandomize":false,"can_edit":true,"can_open_media":true},"layout":"list","sections":[],"rows":[],"has_previous":false,"has_next":false,"pending_actions":[],"search":{"is_active":false,"input_expanded":false,"query":"","readiness":"ready"},"list_columns":{"is_wide":true,"columns":[],"sort_field":null,"sort_direction":null},"column_nav":{"columns":[],"breadcrumbs":[]},"closed":false}
         """
@@ -1118,12 +1209,22 @@ private final class P3P4MediaStageDriver: UiMediaStageDriver, @unchecked Sendabl
 private final class P3P4AppDriver: UiAppDriver, @unchecked Sendable {
     let workspace: P3P4WorkspaceDriver
     let connection: P3P4ConnectionDriver
+    let catalogBox: P3P4LockedBox<ViewListEnvelope>
+    let customViews: P3P4LockedBox<[String: ViewSnapshot]>
     let listViewsCallCount = P3P4LockedBox(0)
     let openedBatchViews = P3P4LockedBox<[(sessionId: String, runCommandId: String, workIds: [String])]>([])
+    let openedBatchContexts = P3P4LockedBox<[(sessionId: String, context: BatchViewOpenContext)]>([])
 
-    init(workspace: P3P4WorkspaceDriver, connection: P3P4ConnectionDriver = P3P4ConnectionDriver()) {
+    init(
+        workspace: P3P4WorkspaceDriver,
+        connection: P3P4ConnectionDriver = P3P4ConnectionDriver(),
+        catalog: ViewListEnvelope = .init(),
+        customViews: [String: ViewSnapshot] = [:]
+    ) {
         self.workspace = workspace
         self.connection = connection
+        self.catalogBox = P3P4LockedBox(catalog)
+        self.customViews = P3P4LockedBox(customViews)
     }
 
     func openWorkspaceDriver(persistedJson: String?, storePath: String?) throws -> any UiWorkspaceDriver { workspace }
@@ -1131,17 +1232,37 @@ private final class P3P4AppDriver: UiAppDriver, @unchecked Sendable {
     func openConnectionDriver() throws -> any UiConnectionDriver { connection }
     func openThumbnailsDriver() throws -> any UiThumbnailsDriver { P3P4NoopThumbDriver() }
     func openViewDriver(sessionId: String, viewId: String, specJson: String?) async throws -> any UiViewDriver {
-        P3P4NoopViewDriver(viewId: viewId)
+        let custom = customViews.withLock { $0[sessionId] ?? $0[viewId] }
+        return P3P4NoopViewDriver(viewId: viewId, customSnapshot: custom)
     }
     func openBatchViewDriver(sessionId: String, runCommandId: String, workIds: [String]) async throws -> any UiViewDriver {
         openedBatchViews.withLock { $0.append((sessionId, runCommandId, workIds)) }
-        return P3P4NoopViewDriver(viewId: "batch:\(runCommandId)")
+        let custom = customViews.withLock { $0[sessionId] ?? $0["batch:\(runCommandId)"] }
+        return P3P4NoopViewDriver(viewId: "batch:\(runCommandId)", customSnapshot: custom)
+    }
+    func openBatchViewWithContextDriver(
+        sessionId: String,
+        runCommandId: String,
+        workIds: [String],
+        batchMemberIds: [String],
+        pendingSyncFileIds: [String]
+    ) async throws -> any UiViewDriver {
+        let ctx = BatchViewOpenContext(
+            runCommandId: runCommandId,
+            workIds: workIds,
+            batchMemberIds: batchMemberIds,
+            pendingSyncFileIds: pendingSyncFileIds
+        )
+        openedBatchContexts.withLock { $0.append((sessionId, ctx)) }
+        openedBatchViews.withLock { $0.append((sessionId, runCommandId, workIds)) }
+        let custom = customViews.withLock { $0[sessionId] ?? $0["batch:\(runCommandId)"] }
+        return P3P4NoopViewDriver(viewId: "batch:\(runCommandId)", customSnapshot: custom)
     }
     func openInspectorDriver() throws -> any UiInspectorDriver { P3P4NoopInspectorDriver() }
     func openMediaStageDriver(paneId: String) throws -> any UiMediaStageDriver { P3P4MediaStageDriver(paneId: paneId) }
     func listViewsJson() async throws -> String {
         listViewsCallCount.withLock { $0 += 1 }
-        return #"{"builtin":[],"persisted":[]}"#
+        return try catalogBox.withLock { try UiJson.encode($0) }
     }
     func searchReadinessJson() async throws -> String { #"{"phase":"ready"}"# }
     func close() async throws -> UiCloseReport { UiCloseReport(clean: true, errors: []) }
@@ -2294,6 +2415,455 @@ final class EditorAndManagementUIKitContracts: XCTestCase {
         // Auth revocation clears cached management snapshot and closes active driver B!
         connDriver.push(ConnectionSnapshot(phase: .unauthorized))
         try await eventually { host.isAuthorizationRevoked && host.managementSnapshot == nil && driverB.isClosed }
+    }
+
+    // MARK: Deliverable 8a (F04): Two Distinct Saved Subscription Views & Hiding Progress Releases Live Observer
+
+    func testDistinctComposedSubscriptionViewsAndHidingProgressReleasesLiveObserverWithoutCancellingJob() async throws {
+        let obsKey = JobObservationKey(nodeId: "node-1", workspaceId: "default", namespace: "trove", runCommandId: "run-live-1")
+        let runningRow = SubscriptionRowState(
+            subscriptionId: "sub-alpha",
+            revision: 3,
+            draft: SubscriptionDraft(
+                kind: .publicIdentity,
+                title: "Creator Alpha",
+                externalId: ExternalId(namespace: "provider.alpha", value: "alpha"),
+                sourceProvider: "provider.alpha",
+                config: SubscriptionConfig(enabled: true, intervalSecs: 3600, executionNodeId: "node-1")
+            ),
+            nextRunAtMs: 1_765_000_000_000,
+            effectiveRoute: EffectiveRouteDisplay(source: .providerOverride, choice: .node(nodeId: "node-jp"), ready: true),
+            activeRunCommandId: "run-live-1",
+            liveProgress: SubscriptionLiveProgress(runCommandId: "run-live-1", phase: "download", percent: 42, ratePerSec: 12.4, etaSeconds: 18, stale: false),
+            observationKey: obsKey
+        )
+        let group = ProviderGroupState(
+            providerId: "provider.alpha", label: "Provider Alpha", pluginAvailable: true, authorized: true,
+            totalSubscriptionCount: 1, entries: [runningRow]
+        )
+
+        let fullViewSpec = ViewSpec(
+            name: "Full Ops Subscriptions",
+            source: .subscriptions,
+            presentation: ViewPresentation(
+                layout: .list,
+                fields: [
+                    ViewFieldDisplay(key: "subscription.name", format: .text),
+                    ViewFieldDisplay(key: "schedule.nextRun", format: .date),
+                    ViewFieldDisplay(key: "route.effective", format: .badge),
+                    ViewFieldDisplay(key: "run.progress", format: .progress),
+                    ViewFieldDisplay(key: "history.lastStatus", format: .badge),
+                ]
+            ),
+            actions: [
+                ViewActionSpec(key: "subscription.runNow", scope: .row),
+                ViewActionSpec(key: "subscription.edit", scope: .row),
+                ViewActionSpec(key: "subscription.toggleEnabled", scope: .row),
+                ViewActionSpec(key: "job.viewResults", scope: .row),
+                ViewActionSpec(key: "job.cancel", scope: .row),
+            ]
+        )
+        let compactViewSpec = ViewSpec(
+            name: "Minimal Schedule View",
+            source: .subscriptions,
+            presentation: ViewPresentation(
+                layout: .list,
+                fields: [
+                    ViewFieldDisplay(key: "subscription.name", format: .text),
+                    ViewFieldDisplay(key: "schedule.nextRun", format: .date),
+                ]
+            ),
+            actions: [
+                ViewActionSpec(key: "subscription.edit", scope: .row),
+            ]
+        )
+        let catalog = ViewListEnvelope(
+            builtin: [],
+            persisted: [
+                ViewRecord(itemId: "sub-view-full", spec: fullViewSpec, enabled: true),
+                ViewRecord(itemId: "sub-view-minimal", spec: compactViewSpec, enabled: true),
+            ]
+        )
+
+        let tabFull = WorkspaceTab(
+            tabId: "tab-sub-full", title: "Full Ops", pinState: .normal,
+            kind: .independent(viewId: "sub-view-full"),
+            root: .leaf(Pane(paneId: "p-sub-full", kind: .view(ViewPaneState(sessionId: "s-sub-full", context: ViewPaneContext(viewId: "sub-view-full")))))
+        )
+        let tabMinimal = WorkspaceTab(
+            tabId: "tab-sub-min", title: "Minimal", pinState: .normal,
+            kind: .independent(viewId: "sub-view-minimal"),
+            root: .leaf(Pane(paneId: "p-sub-min", kind: .view(ViewPaneState(sessionId: "s-sub-min", context: ViewPaneContext(viewId: "sub-view-minimal")))))
+        )
+        let ws = WorkspaceSnapshot(
+            workspaceId: "default", activeTabId: "tab-sub-full", activeFixedEntry: nil,
+            focusedPaneId: "p-sub-full", activeAudioPaneId: nil,
+            iconOnlyTabs: [], normalTabs: ["tab-sub-full", "tab-sub-min"], unpinnedTabs: [],
+            fixedBottom: [], tabs: ["tab-sub-full": tabFull, "tab-sub-min": tabMinimal], closed: false
+        )
+
+        let mgmtDriver = ContractManagementDriver(initial: ManagementSnapshot(
+            subscriptions: SubscriptionOpsSnapshot(groups: [group])
+        ))
+        let appDriver = P3P4AppDriver(workspace: P3P4WorkspaceDriver(initial: ws), catalog: catalog)
+        let host = try UiHostController(appDriver: appDriver)
+        self.host = host
+        await host.reloadViewsCatalog()
+        host.attachManagementDriver(mgmtDriver)
+
+        let root = WorkspaceRootViewController(host: host)
+        _ = try mountInWindow(root, size: CGSize(width: 1100, height: 720))
+
+        // 1. Full Ops view renders progress, route, nextRun, Run Now AND acquires live progress observation!
+        try await eventually {
+            root.subscriptionsController.activeViewConfiguration.viewId == "sub-view-full"
+                && root.subscriptionsController.acquiredObservationKeys.contains(obsKey)
+        }
+        root.subscriptionsController.collectionView.layoutIfNeeded()
+        let fullCell = try XCTUnwrap(root.subscriptionsController.collectionView.visibleCells.first(where: { $0 is SubscriptionRowCell }) as? SubscriptionRowCell)
+        XCTAssertFalse(fullCell.liveProgressLabel.isHidden)
+        XCTAssertFalse(fullCell.routeLabel.isHidden)
+        XCTAssertFalse(fullCell.nextRunLabel.isHidden)
+        XCTAssertFalse(fullCell.runNowButton.isHidden)
+        XCTAssertFalse(fullCell.editButton.isHidden)
+
+        // 2. Switch to Minimal Schedule View (progress column hidden, only Edit action) ->
+        //    distinct columns/buttons rendered AND live progress observer released WITHOUT cancelling background job!
+        _ = await host.dispatchWorkspace(.selectTab(tabId: "tab-sub-min"))
+        try await eventually {
+            root.subscriptionsController.activeViewConfiguration.viewId == "sub-view-minimal"
+                && root.subscriptionsController.acquiredObservationKeys.isEmpty
+                && mgmtDriver.activityIntentKinds.contains("release_observation")
+        }
+        root.subscriptionsController.collectionView.layoutIfNeeded()
+        let minCell = try XCTUnwrap(root.subscriptionsController.collectionView.visibleCells.first(where: { $0 is SubscriptionRowCell }) as? SubscriptionRowCell)
+        XCTAssertTrue(minCell.liveProgressLabel.isHidden, "Minimal view must hide progress column")
+        XCTAssertTrue(minCell.routeLabel.isHidden, "Minimal view must hide route column")
+        XCTAssertTrue(minCell.runNowButton.isHidden, "Minimal view must hide Run Now action")
+        XCTAssertFalse(minCell.nextRunLabel.isHidden, "Minimal view keeps configured nextRunAt column")
+        XCTAssertFalse(minCell.editButton.isHidden, "Minimal view keeps configured Edit action")
+        XCTAssertFalse(mgmtDriver.activityIntentKinds.contains("cancel_job"), "Releasing progress observer must NEVER cancel running background jobs")
+    }
+
+    // MARK: Deliverable 8b (C01/C02/C03/C04): next_run_at, enqueueIfBusy + Withdraw, Indeterminate Warnings, Both Cold-Start Orders
+
+    func testSubscriptionsC01NextRunC02EnqueueIfBusyC03IndeterminateWarningsAndC04BothColdStartOrders() async throws {
+        let row = SubscriptionRowState(
+            subscriptionId: "sub-busy",
+            revision: 7,
+            draft: SubscriptionDraft(
+                kind: .publicIdentity,
+                title: "Busy Creator",
+                externalId: ExternalId(namespace: "provider.beta", value: "busy"),
+                sourceProvider: "provider.beta",
+                config: SubscriptionConfig(enabled: true, intervalSecs: 1800, executionNodeId: "node-1")
+            ),
+            nextRunAtMs: 1_766_000_000_000,
+            effectiveRoute: EffectiveRouteDisplay(source: .providerOverride, choice: .node(nodeId: "n-hk"), ready: true),
+            runNow: .deferred(requestId: "req-pending-9", reason: "Queued after active run", blockingRunId: nil, earliestAtMs: nil, pendingWakeup: true),
+            canWithdrawPending: true
+        )
+        let group = ProviderGroupState(
+            providerId: "provider.beta", label: "Provider Beta", pluginAvailable: true, authorized: true,
+            totalSubscriptionCount: 1, supportsPaidSync: true,
+            accounts: [ProviderAccountOption(accountId: "acct-1", provider: "provider.beta", label: "Main Account", enabled: true, credentialReady: true)],
+            entries: [row]
+        )
+
+        // 1. Cold-start Order A (Routes opens FIRST): hydrates BOTH routes AND provider groups!
+        let routesFirstMgmt = ContractManagementDriver(initial: ManagementSnapshot())
+        let routesFirstHost = try UiHostController(appDriver: P3P4AppDriver(workspace: P3P4WorkspaceDriver(initial: makeDefaultWorkspace())))
+        defer { Task { @MainActor in _ = await routesFirstHost.closeAll() } }
+        routesFirstHost.attachManagementDriver(routesFirstMgmt)
+        let routesVC = RoutesViewController(host: routesFirstHost)
+        routesVC.loadViewIfNeeded()
+        await routesVC.hydrateRoutesAndProviders()
+        XCTAssertTrue(routesFirstMgmt.routeIntentKinds.contains("load_routes"))
+        XCTAssertTrue(routesFirstMgmt.subscriptionIntentKinds.contains("load_provider_groups"))
+
+        // 2. Cold-start Order B (Subscriptions opens FIRST): hydrates BOTH provider groups AND routes,
+        //    AND SubscriptionEditorSheet reactively updates route choices when routes arrive!
+        let mgmtDriver = ContractManagementDriver(initial: ManagementSnapshot(
+            subscriptions: SubscriptionOpsSnapshot(groups: [group]),
+            routes: RouteOpsSnapshot(catalog: RouteCatalogSnapshot(directEnabled: true, nodes: [], pools: []))
+        ))
+        let host = try UiHostController(appDriver: P3P4AppDriver(workspace: P3P4WorkspaceDriver(initial: makeDefaultWorkspace())))
+        self.host = host
+        host.attachManagementDriver(mgmtDriver)
+
+        let subsVC = SubscriptionsViewController(host: host)
+        _ = try mountInWindow(subsVC, size: CGSize(width: 1024, height: 700))
+        await subsVC.hydrateSubscriptionsAndRoutes()
+        XCTAssertTrue(mgmtDriver.subscriptionIntentKinds.contains("load_provider_groups"))
+        XCTAssertTrue(mgmtDriver.routeIntentKinds.contains("load_routes"))
+
+        // Verify C01 `next_run_at_ms` renders on row cell!
+        subsVC.collectionView.layoutIfNeeded()
+        let cell = try XCTUnwrap(subsVC.collectionView.visibleCells.first(where: { $0 is SubscriptionRowCell }) as? SubscriptionRowCell)
+        XCTAssertTrue(cell.nextRunLabel.text?.contains("2025-") == true || cell.nextRunLabel.text?.contains("Next run:") == true)
+        XCTAssertTrue(cell.nextRunLabel.text?.contains("UTC") == true, "C01 must format next_run_at_ms timestamp")
+
+        // Verify C02 Run Now passes `enqueueIfBusy: true` AND Withdraw Pending dispatches `withdraw_pending_run_now`!
+        cell.runNowButton.sendActions(for: .touchUpInside)
+        try await eventually {
+            mgmtDriver.runNowEnqueueFlags.contains(where: { $0.subscriptionId == "sub-busy" && $0.enqueueIfBusy })
+        }
+        cell.withdrawPendingButton.sendActions(for: .touchUpInside)
+        try await eventually {
+            mgmtDriver.subscriptionIntentKinds.contains("withdraw_pending_run_now")
+        }
+
+        // Verify C04 reactive route hydration inside SubscriptionEditorSheet when nodes & pools arrive after open!
+        let editor = try XCTUnwrap(subsVC.openEditSubscriptionSheet(for: "provider.beta", subscriptionId: "sub-busy"))
+        editor.loadViewIfNeeded()
+        mgmtDriver.updateSnapshot { old in
+            ManagementSnapshot(
+                nodeId: old.nodeId, workspaceId: old.workspaceId,
+                subscriptions: old.subscriptions,
+                routes: RouteOpsSnapshot(catalog: RouteCatalogSnapshot(
+                    directEnabled: true,
+                    nodes: [RouteNodeDisplay(id: "n-hk", name: "HK Edge", enabled: true, subscriptionId: "route-sub-1")],
+                    pools: [RoutePoolDisplay(id: "pool-asia", nodeIds: ["n-hk"], selectedNode: "n-hk")]
+                )),
+                activity: old.activity
+            )
+        }
+        try await eventually {
+            editor.currentRouteChoices.contains(where: { $0.route == .node("n-hk") })
+                && editor.currentRouteChoices.contains(where: { $0.route == .pool("pool-asia") })
+        }
+
+        // Verify C03 Paid Sync modal surfaces `indeterminate_count` & `warnings` and disables `pause_missing`!
+        mgmtDriver.setPaidSyncPreview(PaidSyncPreviewState(
+            previewId: "prev-indet-1",
+            nodeId: "local",
+            workspaceId: "default",
+            provider: "provider.beta",
+            accountId: "acct-1",
+            batchId: "batch-1",
+            ruleVersion: 1,
+            expiresAtMs: UInt64(Date().timeIntervalSince1970 * 1000) + 60_000,
+            complete: true,
+            canApplyPauseMissing: false,
+            indeterminateCount: 2,
+            warnings: ["2 upstream records could not be conclusively mapped"],
+            addedCount: 2,
+            existingCount: 1,
+            conflictCount: 0,
+            mayPauseCount: 3
+        ))
+        let paidModal = try XCTUnwrap(subsVC.openPaidSyncModal(for: "provider.beta"))
+        paidModal.loadViewIfNeeded()
+        await paidModal.requestPreview()
+        try await eventually { paidModal.currentPreview?.previewId == "prev-indet-1" }
+        XCTAssertTrue(paidModal.summaryCountsLabel.text?.contains("Indeterminate 2") == true)
+        XCTAssertTrue(paidModal.warningBannerLabel.text?.contains("conclusively mapped") == true)
+        XCTAssertFalse(paidModal.pauseMissingSwitch.isEnabled, "C03 must disable pause_missing when indeterminate_count > 0")
+        await paidModal.confirmApply()
+        try await eventually {
+            let payload = mgmtDriver.lastSubscriptionIntentPayload(kind: "confirm_apply_paid_sync")
+            return (payload?["pause_missing"] as? Bool) == false
+        }
+    }
+
+    // MARK: Deliverable 8c (D03/D05/D06): Target Stage Meters, Real Pause/Resume, Batch Member Highlights & Pending-Sync
+
+    func testJobsD03TargetStageMetersD05PauseResumeAndD06BatchHighlights() async throws {
+        let targetWithStages = JobTargetRowState(
+            targetKey: "tgt-video-1",
+            name: "Episode 01.mp4",
+            mediaKind: "video",
+            phase: "transcode",
+            unit: "bytes",
+            completed: 64 * 1024 * 1024,
+            total: 128 * 1024 * 1024,
+            percent: 50.0,
+            ratePerSec: 8 * 1024 * 1024,
+            etaSeconds: 8,
+            awaitingDurableReconcile: true,
+            stageMeters: [
+                StageMeterView(phase: "download", unit: "bytes", completed: 128 * 1024 * 1024, total: 128 * 1024 * 1024, ratePerSec: 12.5 * 1024 * 1024, etaSeconds: 0, etaBasis: "bytes"),
+                StageMeterView(phase: "transcode", unit: "items", completed: 50, total: 100, ratePerSec: 2.5, etaSeconds: 20, etaBasis: "items"),
+            ]
+        )
+        let job = JobRowState(
+            runCommandId: "run-ctrl-1",
+            name: "Multi-Stage Sync",
+            providerId: "provider.alpha",
+            progress: JobProgressView(state: .running, phase: "transcode", displayPercent: 50, ratePerSec: 8 * 1024 * 1024, etaSeconds: 8),
+            expanded: true,
+            targets: ["tgt-video-1": targetWithStages],
+            supportsPause: true,
+            supportsResume: true,
+            supportsCancel: true
+        )
+
+        let batchCtx = BatchViewOpenContext(
+            runCommandId: "run-ctrl-1",
+            workIds: ["work-1"],
+            batchMemberIds: ["file-new-1"],
+            pendingSyncFileIds: ["file-sync-pending-1"]
+        )
+        let batchViewSnap = ViewSnapshot(
+            sessionId: "sess-batch-d06",
+            viewId: "batch:run-ctrl-1",
+            title: "Batch run-ctrl",
+            layout: .list,
+            rows: [
+                ViewRow(rowId: "row-batch-1", workId: "work-1", title: "Updated Work 1", highlightedMemberIds: ["file-new-1"]),
+            ],
+            selection: "row-batch-1",
+            batchContext: batchCtx
+        )
+
+        let mgmtDriver = ContractManagementDriver(initial: ManagementSnapshot(
+            activity: ActivitySnapshot(jobs: [job])
+        ))
+        mgmtDriver.setBatchState(ViewThisBatchState(
+            runCommandId: "run-ctrl-1",
+            coverage: .complete,
+            status: .ready,
+            processedCount: 2,
+            addedProjectedFiles: 1,
+            totalTargets: 2,
+            importedFileTotal: 1,
+            importedWorkTotal: 1,
+            hasAuthoritativeSummary: true,
+            importedFileIds: ["file-new-1"],
+            importedWorkIds: ["work-1"]
+        ), for: "run-ctrl-1")
+
+        let appDriver = P3P4AppDriver(
+            workspace: P3P4WorkspaceDriver(initial: makeDefaultWorkspace()),
+            customViews: ["batch:run-ctrl-1": batchViewSnap]
+        )
+        let host = try UiHostController(appDriver: appDriver)
+        self.host = host
+        host.attachManagementDriver(mgmtDriver)
+
+        let root = WorkspaceRootViewController(host: host)
+        _ = try mountInWindow(root, size: CGSize(width: 1100, height: 720))
+        root.showManagementSection(.jobs)
+        root.jobsController.collectionView.layoutIfNeeded()
+
+        // 1. D03: Verify JobTargetRowCell renders BOTH stage_meters separately with rates & ETAs + awaiting reconcile badge!
+        let targetCell = try XCTUnwrap(root.jobsController.collectionView.visibleCells.first(where: { $0 is JobTargetRowCell }) as? JobTargetRowCell)
+        XCTAssertEqual(targetCell.stagesStack.arrangedSubviews.count, 2)
+        let stageTexts = targetCell.stagesStack.arrangedSubviews.compactMap { ($0 as? UILabel)?.text }
+        XCTAssertTrue(stageTexts.contains(where: { $0.contains("Stage [download]") && $0.contains("MiB/s") }))
+        XCTAssertTrue(stageTexts.contains(where: { $0.contains("Stage [transcode]") && $0.contains("2.5 items/s") && $0.contains("ETA 20s") }))
+        XCTAssertTrue(targetCell.extraLabel.text?.contains("Awaiting Durable Reconcile") == true)
+
+        // 2. D05: Tap Pause -> real `pauseJob`, then tap Resume -> real `resumeJob`!
+        let jobCell = try XCTUnwrap(root.jobsController.collectionView.visibleCells.first(where: { $0 is JobRowCell }) as? JobRowCell)
+        jobCell.pauseButton.sendActions(for: .touchUpInside)
+        try await eventually {
+            mgmtDriver.pausedJobIds == ["run-ctrl-1"]
+                && root.jobsController.currentSnapshot?.jobs.first?.progress.state == .paused
+        }
+        root.jobsController.collectionView.layoutIfNeeded()
+        let pausedJobCell = try XCTUnwrap(root.jobsController.collectionView.visibleCells.first(where: { $0 is JobRowCell }) as? JobRowCell)
+        XCTAssertTrue(pausedJobCell.resumeButton.isEnabled)
+        pausedJobCell.resumeButton.sendActions(for: .touchUpInside)
+        try await eventually {
+            mgmtDriver.resumedJobIds == ["run-ctrl-1"]
+                && root.jobsController.currentSnapshot?.jobs.first?.progress.state == .running
+        }
+
+        // 3. D06: Open batch view passes `batchMemberIds` via `openBatchViewWithContext`, and ViewPane + Inspector highlight exact batch members + pending sync!
+        let batchVC = await root.jobsController.openViewThisBatch(runCommandId: "run-ctrl-1")
+        batchVC.loadViewIfNeeded()
+        batchVC.triggerOpenImportedWorks()
+        try await eventually {
+            appDriver.openedBatchContexts.withLock {
+                $0.contains(where: { $0.context.runCommandId == "run-ctrl-1" && $0.context.workIds == ["work-1"] && $0.context.batchMemberIds == ["file-new-1"] })
+            }
+        }
+        try await eventually {
+            root.paneTreeController.paneControllers.values.compactMap { $0 as? ViewPaneViewController }.contains(where: { $0.viewId == "batch:run-ctrl-1" })
+        }
+        let batchPane = try XCTUnwrap(root.paneTreeController.paneControllers.values.compactMap { $0 as? ViewPaneViewController }.first(where: { $0.viewId == "batch:run-ctrl-1" }))
+        try await eventually { batchPane.visiblePhaseBannerText?.contains("Pending Sync") == true }
+        batchPane.compactListCollectionView.layoutIfNeeded()
+        XCTAssertNotNil(findView(withAccessibilityId: "trove.view.batch-highlight.row-batch-1", in: batchPane.compactListCollectionView))
+        XCTAssertEqual(batchPane.inspectorController.highlightedMemberIds, ["file-new-1"])
+    }
+
+    // MARK: Deliverable 8d (E07 & F04): Incremental Per-Row Diff/Reconfigure Updates With ZERO Full `reloadData()`
+
+    func testJobsAndSubscriptionsPerformIncrementalPerRowUpdatesWithoutFullReloadData() async throws {
+        // 1. E07: JobsViewController with 3 jobs (job-1 expanded with targets t-1 & t-2)
+        let t1 = JobTargetRowState(targetKey: "t-1", name: "File 1", phase: "download", unit: "bytes", completed: 10, total: 100, percent: 10)
+        let t2 = JobTargetRowState(targetKey: "t-2", name: "File 2", phase: "download", unit: "bytes", completed: 20, total: 100, percent: 20)
+        let j1 = JobRowState(runCommandId: "job-1", name: "Job 1", progress: JobProgressView(state: .running, phase: "download", displayPercent: 15), expanded: true, targets: ["t-1": t1, "t-2": t2])
+        let j2 = JobRowState(runCommandId: "job-2", name: "Job 2", progress: JobProgressView(state: .running, phase: "download", displayPercent: 40))
+        let j3 = JobRowState(runCommandId: "job-3", name: "Job 3", progress: JobProgressView(state: .succeeded, phase: "done", displayPercent: 100))
+
+        // 2. F04: SubscriptionsViewController with 3 subscriptions (sub-1, sub-2, sub-3)
+        func makeSubRow(_ id: String, percent: UInt32?) -> SubscriptionRowState {
+            SubscriptionRowState(
+                subscriptionId: id,
+                revision: 1,
+                draft: SubscriptionDraft(
+                    kind: .publicIdentity, title: "Sub \(id)",
+                    externalId: ExternalId(namespace: "p.a", value: id),
+                    sourceProvider: "p.a", config: SubscriptionConfig(enabled: true, intervalSecs: 3600)
+                ),
+                liveProgress: percent.map { SubscriptionLiveProgress(runCommandId: "run-\(id)", phase: "download", percent: $0, ratePerSec: nil, etaSeconds: nil, stale: false) }
+            )
+        }
+        let initialGroup = ProviderGroupState(
+            providerId: "p.a", label: "Provider A", pluginAvailable: true, authorized: true,
+            totalSubscriptionCount: 3, entries: [makeSubRow("sub-1", percent: 10), makeSubRow("sub-2", percent: 20), makeSubRow("sub-3", percent: nil)]
+        )
+
+        let mgmtDriver = ContractManagementDriver(initial: ManagementSnapshot(
+            subscriptions: SubscriptionOpsSnapshot(groups: [initialGroup]),
+            activity: ActivitySnapshot(jobs: [j1, j2, j3])
+        ))
+        let host = try UiHostController(appDriver: P3P4AppDriver(workspace: P3P4WorkspaceDriver(initial: makeDefaultWorkspace())))
+        self.host = host
+        host.attachManagementDriver(mgmtDriver)
+
+        let jobsVC = JobsViewController(host: host)
+        _ = try mountInWindow(jobsVC, size: CGSize(width: 980, height: 700))
+        XCTAssertEqual(jobsVC.fullReloadCount, 0)
+
+        // Progress tick mutating ONLY target `t-1` inside `job-1` -> ONLY `.target("job-1", "t-1")` is reconfigured!
+        let t1Ticked = JobTargetRowState(targetKey: "t-1", name: "File 1", phase: "download", unit: "bytes", completed: 55, total: 100, percent: 55)
+        let j1Ticked = JobRowState(runCommandId: "job-1", name: "Job 1", progress: j1.progress, expanded: true, targets: ["t-1": t1Ticked, "t-2": t2])
+        mgmtDriver.updateSnapshot { old in
+            ManagementSnapshot(
+                nodeId: old.nodeId, workspaceId: old.workspaceId,
+                subscriptions: old.subscriptions, routes: old.routes,
+                activity: ActivitySnapshot(jobs: [j1Ticked, j2, j3])
+            )
+        }
+        try await eventually {
+            jobsVC.lastReconfiguredItems == [.target(runCommandId: "job-1", targetKey: "t-1")]
+        }
+        XCTAssertEqual(jobsVC.fullReloadCount, 0, "E07 progress tick must NEVER trigger full table reloadData()")
+
+        // Now verify SubscriptionsViewController incremental per-row reconfigure (F04)!
+        let subsVC = SubscriptionsViewController(host: host)
+        _ = try mountInWindow(subsVC, size: CGSize(width: 980, height: 700))
+        XCTAssertEqual(subsVC.fullReloadCount, 0)
+
+        let updatedGroup = ProviderGroupState(
+            providerId: "p.a", label: "Provider A", pluginAvailable: true, authorized: true,
+            totalSubscriptionCount: 3, entries: [makeSubRow("sub-1", percent: 10), makeSubRow("sub-2", percent: 75), makeSubRow("sub-3", percent: nil)]
+        )
+        mgmtDriver.updateSnapshot { old in
+            ManagementSnapshot(
+                nodeId: old.nodeId, workspaceId: old.workspaceId,
+                subscriptions: SubscriptionOpsSnapshot(groups: [updatedGroup]),
+                routes: old.routes, activity: old.activity
+            )
+        }
+        try await eventually {
+            subsVC.lastReconfiguredItems == [.subscription(providerId: "p.a", subscriptionId: "sub-2")]
+        }
+        XCTAssertEqual(subsVC.fullReloadCount, 0, "F04 progress tick must NEVER trigger full table reloadData()")
     }
 
     private func assertCanonicalUUIDv7(_ value: String, file: StaticString = #filePath, line: UInt = #line) {

@@ -3,10 +3,86 @@ import Foundation
 import TroveFfiApple
 import UIKit
 
-/// Launch configuration parsed from process arguments for daemon, local library, or fixture startup.
+/// Persisted target & execution-node profile allowing independent configuration of:
+/// 1) Local synced library / media target
+/// 2) Optional paired remote sync peer (disconnectable without blocking local browsing/rating)
+/// 3) Independent management execution node & authorization
+struct TroveTargetProfile: Sendable, Codable, Equatable {
+    static let defaultsKey = "trove.targetProfile.v1"
+
+    var workspaceId: String
+    var libraryRoot: String?
+    var platformSock: String?
+    var pairingId: String?
+    var remoteSyncNodeId: String?
+    var remoteSyncPlatformSock: String?
+    var remoteSyncPairingId: String?
+    var managementNodeId: String?
+    var managementSock: String?
+    var managementToken: String?
+    var managementPairingId: String?
+    var localManagementAuthorized: Bool
+    var remoteManagementAuthorized: Bool
+    var readOnlyCeiling: Bool
+
+    init(
+        workspaceId: String = "default",
+        libraryRoot: String? = nil,
+        platformSock: String? = nil,
+        pairingId: String? = nil,
+        remoteSyncNodeId: String? = nil,
+        remoteSyncPlatformSock: String? = nil,
+        remoteSyncPairingId: String? = nil,
+        managementNodeId: String? = nil,
+        managementSock: String? = nil,
+        managementToken: String? = nil,
+        managementPairingId: String? = nil,
+        localManagementAuthorized: Bool = false,
+        remoteManagementAuthorized: Bool = false,
+        readOnlyCeiling: Bool = false
+    ) {
+        self.workspaceId = workspaceId
+        self.libraryRoot = libraryRoot
+        self.platformSock = platformSock
+        self.pairingId = pairingId
+        self.remoteSyncNodeId = remoteSyncNodeId
+        self.remoteSyncPlatformSock = remoteSyncPlatformSock
+        self.remoteSyncPairingId = remoteSyncPairingId
+        self.managementNodeId = managementNodeId
+        self.managementSock = managementSock
+        self.managementToken = managementToken
+        self.managementPairingId = managementPairingId
+        self.localManagementAuthorized = localManagementAuthorized
+        self.remoteManagementAuthorized = remoteManagementAuthorized
+        self.readOnlyCeiling = readOnlyCeiling
+    }
+
+    static func load(defaults: UserDefaults = .standard) -> TroveTargetProfile? {
+        guard let json = defaults.string(forKey: defaultsKey) else { return nil }
+        return try? UiJson.decode(TroveTargetProfile.self, from: json)
+    }
+
+    func save(defaults: UserDefaults = .standard) {
+        if let json = try? UiJson.encode(self) {
+            defaults.set(json, forKey: Self.defaultsKey)
+        }
+    }
+
+    static func clear(defaults: UserDefaults = .standard) {
+        defaults.removeObject(forKey: defaultsKey)
+    }
+}
+
+/// Launch configuration parsed from process arguments and persisted local synced library profile.
 struct TroveLaunchConfiguration: Sendable, Equatable {
     let platformSock: String?
     let managementSock: String?
+    let managementToken: String?
+    let managementNodeId: String?
+    let managementPairingId: String?
+    let remoteSyncNodeId: String?
+    let remoteSyncPlatformSock: String?
+    let remoteSyncPairingId: String?
     let workspaceId: String
     let fileGrantToken: String?
     let mediaCacheRoot: String
@@ -15,8 +91,72 @@ struct TroveLaunchConfiguration: Sendable, Equatable {
     let fixturePath: String?
     let storeDir: String
     let nodeId: String
+    let readOnlyCeiling: Bool
+    let localManagementAuthorized: Bool?
+    let remoteManagementAuthorized: Bool?
+    let autoCreateDefaultLocalLibrary: Bool
 
-    static func fromProcessArguments(_ arguments: [String] = ProcessInfo.processInfo.arguments) -> TroveLaunchConfiguration {
+    init(
+        platformSock: String? = nil,
+        managementSock: String? = nil,
+        managementToken: String? = nil,
+        managementNodeId: String? = nil,
+        managementPairingId: String? = nil,
+        remoteSyncNodeId: String? = nil,
+        remoteSyncPlatformSock: String? = nil,
+        remoteSyncPairingId: String? = nil,
+        workspaceId: String = "default",
+        fileGrantToken: String? = nil,
+        mediaCacheRoot: String = FileManager.default.temporaryDirectory.appendingPathComponent("TroveMediaCache").path,
+        libraryRoot: String? = nil,
+        pairingId: String? = nil,
+        fixturePath: String? = nil,
+        storeDir: String = FileManager.default.temporaryDirectory.appendingPathComponent("Trove").path,
+        nodeId: String = "apple-local",
+        readOnlyCeiling: Bool = false,
+        localManagementAuthorized: Bool? = nil,
+        remoteManagementAuthorized: Bool? = nil,
+        autoCreateDefaultLocalLibrary: Bool = false
+    ) {
+        self.platformSock = platformSock
+        self.managementSock = managementSock
+        self.managementToken = managementToken
+        self.managementNodeId = managementNodeId
+        self.managementPairingId = managementPairingId
+        self.remoteSyncNodeId = remoteSyncNodeId
+        self.remoteSyncPlatformSock = remoteSyncPlatformSock
+        self.remoteSyncPairingId = remoteSyncPairingId
+        self.workspaceId = workspaceId
+        self.fileGrantToken = fileGrantToken
+        self.mediaCacheRoot = mediaCacheRoot
+        self.libraryRoot = libraryRoot
+        self.pairingId = pairingId
+        self.fixturePath = fixturePath
+        self.storeDir = storeDir
+        self.nodeId = nodeId
+        self.readOnlyCeiling = readOnlyCeiling
+        self.localManagementAuthorized = localManagementAuthorized
+        self.remoteManagementAuthorized = remoteManagementAuthorized
+        self.autoCreateDefaultLocalLibrary = autoCreateDefaultLocalLibrary
+    }
+
+    static func defaultAppSupportDirectory() -> URL {
+        FileManager.default
+            .urls(for: .applicationSupportDirectory, in: .userDomainMask)
+            .first?
+            .appendingPathComponent("Trove", isDirectory: true)
+            ?? FileManager.default.temporaryDirectory.appendingPathComponent("Trove", isDirectory: true)
+    }
+
+    static func defaultLocalLibraryRoot(storeDir: String? = nil) -> String {
+        let base = storeDir.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? defaultAppSupportDirectory()
+        return base.appendingPathComponent("library", isDirectory: true).path
+    }
+
+    static func fromProcessArguments(
+        _ arguments: [String] = ProcessInfo.processInfo.arguments,
+        savedProfile: TroveTargetProfile? = TroveTargetProfile.load()
+    ) -> TroveLaunchConfiguration {
         func value(after flag: String) -> String? {
             guard let index = arguments.firstIndex(of: flag), index + 1 < arguments.count else {
                 return nil
@@ -24,28 +164,60 @@ struct TroveLaunchConfiguration: Sendable, Equatable {
             return arguments[index + 1]
         }
 
-        let appSupport = FileManager.default
-            .urls(for: .applicationSupportDirectory, in: .userDomainMask)
-            .first?
-            .appendingPathComponent("Trove", isDirectory: true)
-            ?? FileManager.default.temporaryDirectory.appendingPathComponent("Trove", isDirectory: true)
+        let appSupport = defaultAppSupportDirectory()
         let caches = FileManager.default
             .urls(for: .cachesDirectory, in: .userDomainMask)
             .first?
             .appendingPathComponent("TroveMediaCache", isDirectory: true)
             ?? FileManager.default.temporaryDirectory.appendingPathComponent("TroveMediaCache", isDirectory: true)
 
+        let storeDir = value(after: "-trove-store-dir") ?? appSupport.path
+        let explicitPlatformSock = value(after: "-trove-platform-sock")
+        let explicitLibraryRoot = value(after: "-trove-library-root")
+        let profilePlatformSock = savedProfile?.platformSock
+        let profileLibraryRoot = savedProfile?.libraryRoot
+
+        let resolvedPlatformSock = explicitPlatformSock ?? profilePlatformSock
+        // Regular launch without arguments restores the local synced library workspace (never a standalone-only landing)!
+        let resolvedLibraryRoot: String?
+        let autoCreateLocal: Bool
+        if let explicit = explicitLibraryRoot {
+            resolvedLibraryRoot = explicit
+            autoCreateLocal = false
+        } else if let savedRoot = profileLibraryRoot {
+            resolvedLibraryRoot = savedRoot
+            autoCreateLocal = true
+        } else if resolvedPlatformSock == nil {
+            resolvedLibraryRoot = defaultLocalLibraryRoot(storeDir: storeDir)
+            autoCreateLocal = true
+        } else {
+            resolvedLibraryRoot = nil
+            autoCreateLocal = false
+        }
+
+        let explicitReadOnly = arguments.contains("-trove-read-only")
+
         return TroveLaunchConfiguration(
-            platformSock: value(after: "-trove-platform-sock"),
-            managementSock: value(after: "-trove-management-sock"),
-            workspaceId: value(after: "-trove-workspace") ?? "default",
+            platformSock: resolvedPlatformSock,
+            managementSock: value(after: "-trove-management-sock") ?? savedProfile?.managementSock,
+            managementToken: value(after: "-trove-management-token") ?? savedProfile?.managementToken,
+            managementNodeId: value(after: "-trove-management-node") ?? savedProfile?.managementNodeId,
+            managementPairingId: value(after: "-trove-management-pairing") ?? savedProfile?.managementPairingId,
+            remoteSyncNodeId: value(after: "-trove-remote-sync-node") ?? savedProfile?.remoteSyncNodeId,
+            remoteSyncPlatformSock: value(after: "-trove-remote-sync-sock") ?? savedProfile?.remoteSyncPlatformSock,
+            remoteSyncPairingId: value(after: "-trove-remote-sync-pairing") ?? savedProfile?.remoteSyncPairingId,
+            workspaceId: value(after: "-trove-workspace") ?? savedProfile?.workspaceId ?? "default",
             fileGrantToken: value(after: "-trove-grant"),
             mediaCacheRoot: value(after: "-trove-cache-root") ?? caches.path,
-            libraryRoot: value(after: "-trove-library-root"),
-            pairingId: value(after: "-trove-pairing"),
+            libraryRoot: resolvedLibraryRoot,
+            pairingId: value(after: "-trove-pairing") ?? savedProfile?.pairingId,
             fixturePath: value(after: "-trove-fixture"),
-            storeDir: value(after: "-trove-store-dir") ?? appSupport.path,
-            nodeId: value(after: "-trove-node-id") ?? "apple-\(ProcessInfo.processInfo.hostName)"
+            storeDir: storeDir,
+            nodeId: value(after: "-trove-node-id") ?? "apple-\(ProcessInfo.processInfo.hostName)",
+            readOnlyCeiling: explicitReadOnly || (savedProfile?.readOnlyCeiling ?? false),
+            localManagementAuthorized: savedProfile?.localManagementAuthorized,
+            remoteManagementAuthorized: savedProfile?.remoteManagementAuthorized,
+            autoCreateDefaultLocalLibrary: autoCreateLocal
         )
     }
 
@@ -170,10 +342,14 @@ final class UiHostController {
     private(set) var connectionSnapshot: ConnectionSnapshot?
     private(set) var thumbnailSnapshot: ThumbnailWindowSnapshot?
     private(set) var managementSnapshot: ManagementSnapshot?
+    private(set) var targetStatus: TargetStatusSnapshot?
     private(set) var viewsCatalog: ViewListEnvelope = .init()
     private(set) var lastErrorMessage: String?
     private(set) var isClosed = false
     private(set) var isAuthorizationRevoked = false
+    private(set) var remoteSyncLibrary: TroveLibrary?
+    private(set) var managementPairedLibrary: TroveLibrary?
+    private(set) var consumedViewActionRequests: [ViewActionRequestedFact] = []
     private var closeTask: Task<UiCloseReport, Never>?
 
     private(set) var managementDriver: (any UiManagementDriver)?
@@ -214,16 +390,20 @@ final class UiHostController {
     /// Strongly retains retiring media stage controllers until both native drain and Rust `UiCloseReport` settle (3A-P0-2).
     private var retiringMediaParticipants: [String: any MediaStageDrainParticipant] = [:]
 
-    /// Pending resolved media sequence cached on `media_open_ready` so `open_media_in_pane` preserves Work/member navigation (3A-P1-5).
-    private struct PendingResolvedSequence {
-        let sequence: MediaSequence
-        let groupIndex: Int
-        let memberIndex: Int
+    /// Pending Rust view source recorded on `media_open_ready` / inspector member open so
+    /// `open_media_in_pane` opens the full Rust-backed multi-member continuous sequence (B03).
+    private struct PendingMediaOpenSource {
+        let sessionId: String
+        let queryGeneration: UInt64
+        let target: MediaOpenTarget
+        let memberIndex: UInt32?
     }
-    private var pendingMediaSequencesByFileKey: [String: PendingResolvedSequence] = [:]
+    private var pendingMediaOpenSourcesByKey: [String: PendingMediaOpenSource] = [:]
+    private var sequenceOpenedPaneIds: Set<String> = []
 
-    /// Authorized imported batch work IDs keyed by `runCommandId` so `batch:<runId>` tabs open via `openBatchView` (3B-P1-18).
-    private var pendingBatchWorkIdsByRunId: [String: [String]] = [:]
+    /// Authorized imported D06 batch contexts keyed by `runCommandId` carrying `workIds`,
+    /// exact newly added/updated `batchMemberIds`, and `pendingSyncFileIds`.
+    private var pendingBatchContextsByRunId: [String: BatchViewOpenContext] = [:]
 
     /// Per-pane gallery thumbnail viewports aggregated into the shared Rust `ThumbnailWindowSession` (3A-P1-15).
     private var galleryViewportsByPane: [String: (visible: [ThumbnailRequest], prefetch: [ThumbnailRequest])] = [:]
@@ -252,7 +432,10 @@ final class UiHostController {
     private var thumbnailImageObservers: [UUID: (ThumbnailKey, UIImage?) -> Void] = [:]
     private var managementObservers: [UUID: (ManagementSnapshot) -> Void] = [:]
     private var managementClearedObservers: [UUID: () -> Void] = [:]
+    private var targetStatusObservers: [UUID: (TargetStatusSnapshot) -> Void] = [:]
     private var viewsCatalogObservers: [UUID: (ViewListEnvelope) -> Void] = [:]
+    private var viewActionRequestedObservers: [UUID: (ViewActionRequestedFact) -> Void] = [:]
+    private var viewRerandomizedObservers: [UUID: (ViewReRandomizedFact) -> Void] = [:]
     private var conflictObservers: [UUID: (ConflictRequiresReloadFact) -> Void] = [:]
     private var authRevokedObservers: [UUID: (String) -> Void] = [:]
     private var viewObservers: [String: [UUID: (ViewSnapshot) -> Void]] = [:]
@@ -269,6 +452,9 @@ final class UiHostController {
 
     /// Invoked when the user selects `Subscriptions`, `Routes`, or `Jobs` management section.
     var onOpenManagementSection: ((ManagementSection) -> Void)?
+
+    /// Invoked when the user opens the Targets & Execution Node configuration sheet.
+    var onOpenTargetConfiguration: (() -> Void)?
 
     /// Optional error presentation hook for surfacing fatal quit/dispatch errors to the active scene.
     var onErrorPresented: ((String) -> Void)?
@@ -372,6 +558,87 @@ final class UiHostController {
         return controller
     }
 
+    /// Opens either the configured daemon/existing library OR restores/bootstraps the default
+    /// local synced library workspace on regular launch without arguments, while applying
+    /// independent remote sync peer & management execution node configuration without blocking local mode.
+    static func openDefaultOrConfigured(configuration: TroveLaunchConfiguration) async throws -> UiHostController {
+        let controller: UiHostController
+        if configuration.platformSock != nil {
+            controller = try await connectDaemon(configuration: configuration)
+        } else {
+            let root = configuration.libraryRoot ?? TroveLaunchConfiguration.defaultLocalLibraryRoot(storeDir: configuration.storeDir)
+            let effectiveConfig = TroveLaunchConfiguration(
+                platformSock: nil,
+                managementSock: configuration.managementSock,
+                managementToken: configuration.managementToken,
+                managementNodeId: configuration.managementNodeId,
+                managementPairingId: configuration.managementPairingId,
+                remoteSyncNodeId: configuration.remoteSyncNodeId,
+                remoteSyncPlatformSock: configuration.remoteSyncPlatformSock,
+                remoteSyncPairingId: configuration.remoteSyncPairingId,
+                workspaceId: configuration.workspaceId,
+                fileGrantToken: configuration.fileGrantToken,
+                mediaCacheRoot: configuration.mediaCacheRoot,
+                libraryRoot: root,
+                pairingId: configuration.pairingId,
+                fixturePath: configuration.fixturePath,
+                storeDir: configuration.storeDir,
+                nodeId: configuration.nodeId,
+                readOnlyCeiling: configuration.readOnlyCeiling,
+                localManagementAuthorized: configuration.localManagementAuthorized,
+                remoteManagementAuthorized: configuration.remoteManagementAuthorized,
+                autoCreateDefaultLocalLibrary: configuration.autoCreateDefaultLocalLibrary
+            )
+            if effectiveConfig.autoCreateDefaultLocalLibrary {
+                try FileManager.default.createDirectory(
+                    atPath: effectiveConfig.storeDir,
+                    withIntermediateDirectories: true
+                )
+                try FileManager.default.createDirectory(
+                    atPath: root,
+                    withIntermediateDirectories: true
+                )
+            }
+            controller = try await openExisting(configuration: effectiveConfig)
+        }
+
+        if configuration.readOnlyCeiling {
+            _ = await controller.setReadOnlyCeiling(true)
+        }
+        if let localMgmt = configuration.localManagementAuthorized,
+           let remoteMgmt = configuration.remoteManagementAuthorized
+        {
+            _ = await controller.setManagementAuthorization(
+                localManagement: localMgmt,
+                remoteManagement: remoteMgmt,
+                managementNodeId: configuration.managementNodeId
+            )
+        }
+        // Attach optional independent remote sync peer without blocking local library startup if NAS is offline!
+        if let syncNode = configuration.remoteSyncNodeId,
+           !syncNode.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let syncSock = configuration.remoteSyncPlatformSock ?? configuration.platformSock,
+           let syncPairing = configuration.remoteSyncPairingId
+        {
+            do {
+                let remoteLib = try await TroveLibrary.connectDaemon(
+                    platformSock: syncSock,
+                    managementSock: configuration.managementSock,
+                    workspaceId: configuration.workspaceId,
+                    fileGrantToken: configuration.fileGrantToken,
+                    mediaCacheRoot: configuration.mediaCacheRoot,
+                    location: .pair(pairingId: syncPairing)
+                )
+                _ = try await controller.attachRemoteSyncLibrary(remoteNodeId: syncNode, remoteLibrary: remoteLib)
+            } catch {
+                // Keep local synced library usable even when remote NAS is disconnected!
+                _ = await controller.dispatchConnection(.disconnect(reason: "Remote sync peer unreachable: \(error.localizedDescription)"))
+            }
+        }
+        _ = controller.refreshTargetStatus()
+        return controller
+    }
+
     private static func loadPersistedWorkspace(at path: String?) -> String? {
         guard let path, FileManager.default.fileExists(atPath: path) else { return nil }
         return try? String(contentsOfFile: path, encoding: .utf8)
@@ -392,6 +659,7 @@ final class UiHostController {
         if let env = try? thumbnailsDriver.snapshot() {
             applyThumbnailEnvelope(env)
         }
+        _ = refreshTargetStatus()
     }
 
     private func startCoreStreams() {
@@ -641,6 +909,42 @@ final class UiHostController {
     }
 
     @discardableResult
+    func observeTargetStatus(_ handler: @escaping (TargetStatusSnapshot) -> Void) -> UUID {
+        let token = UUID()
+        targetStatusObservers[token] = handler
+        if let status = targetStatus {
+            handler(status)
+        }
+        return token
+    }
+
+    func removeTargetStatusObserver(_ token: UUID) {
+        targetStatusObservers.removeValue(forKey: token)
+    }
+
+    @discardableResult
+    func observeViewActionRequested(_ handler: @escaping (ViewActionRequestedFact) -> Void) -> UUID {
+        let token = UUID()
+        viewActionRequestedObservers[token] = handler
+        return token
+    }
+
+    func removeViewActionRequestedObserver(_ token: UUID) {
+        viewActionRequestedObservers.removeValue(forKey: token)
+    }
+
+    @discardableResult
+    func observeViewRerandomized(_ handler: @escaping (ViewReRandomizedFact) -> Void) -> UUID {
+        let token = UUID()
+        viewRerandomizedObservers[token] = handler
+        return token
+    }
+
+    func removeViewRerandomizedObserver(_ token: UUID) {
+        viewRerandomizedObservers.removeValue(forKey: token)
+    }
+
+    @discardableResult
     func registerActiveViewEditorInvalidator(_ invalidator: @escaping @MainActor () async -> Void) -> UUID {
         let token = UUID()
         activeViewEditorInvalidators[token] = invalidator
@@ -814,7 +1118,39 @@ final class UiHostController {
     func registerPendingBatchWorkIds(runCommandId: String, workIds: [String]) {
         let key = runCommandId.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !key.isEmpty, !workIds.isEmpty else { return }
-        pendingBatchWorkIdsByRunId[key] = workIds
+        registerPendingBatchContext(BatchViewOpenContext(runCommandId: key, workIds: workIds))
+    }
+
+    func registerPendingBatchContext(_ context: BatchViewOpenContext) {
+        let key = context.runCommandId.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !key.isEmpty, !context.workIds.isEmpty else { return }
+        pendingBatchContextsByRunId[key] = context
+    }
+
+    /// Registers an explicit Rust view source for a pending media open (e.g. from Inspector member tap)
+    /// so `open_media_in_pane` resolves the full Rust multi-member sequence anchored at `target` (B03).
+    func registerPendingMediaOpenSource(
+        sessionId: String,
+        queryGeneration: UInt64,
+        target: MediaOpenTarget,
+        memberIndex: UInt32? = nil
+    ) {
+        let seqKey = "\(target.rowId)|\(target.fileId)|\(target.expectedHash)"
+        pendingMediaOpenSourcesByKey[seqKey] = PendingMediaOpenSource(
+            sessionId: sessionId,
+            queryGeneration: queryGeneration,
+            target: target,
+            memberIndex: memberIndex
+        )
+    }
+
+    func hasPendingMediaOpen(for binding: MediaPaneBinding) -> Bool {
+        let seqKey = "\(binding.rowId)|\(binding.fileId)|\(binding.expectedHash)"
+        return pendingMediaOpenSourcesByKey[seqKey] != nil
+    }
+
+    func hasOpenedSequence(for paneId: String) -> Bool {
+        sequenceOpenedPaneIds.contains(paneId)
     }
 
     // MARK: - Session Acquisition (Per-Pane View / Inspector / MediaStage)
@@ -833,12 +1169,8 @@ final class UiHostController {
         if viewDrivers[sessionId] == nil {
             if viewId.hasPrefix("batch:") {
                 let runId = String(viewId.dropFirst("batch:".count)).trimmingCharacters(in: .whitespacesAndNewlines)
-                if let workIds = pendingBatchWorkIdsByRunId[runId], !workIds.isEmpty {
-                    return try await openBatchViewSession(
-                        sessionId: sessionId,
-                        runCommandId: runId,
-                        workIds: workIds
-                    )
+                if let batchCtx = pendingBatchContextsByRunId[runId], !batchCtx.workIds.isEmpty {
+                    return try await openBatchViewSession(sessionId: sessionId, context: batchCtx)
                 }
             }
             let effectiveContextJson: String?
@@ -880,12 +1212,59 @@ final class UiHostController {
         return viewSnapshots[sessionId]
     }
 
-    /// Opens a real Rust-backed Works ViewSession strictly scoped to authorized imported batch work IDs (3B-P1-18).
+    /// Restores active search query, results, selection, and collapsed-to-pill input state on a cloned or
+    /// restored `ViewSession` so split-pane search never resets to default unfiltered rows (B01/B08).
+    func restoreSearchContextIfNeeded(
+        sessionId: String,
+        searchQuery: String,
+        selection: String? = nil,
+        anchor: ViewAnchor? = nil
+    ) async {
+        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !isClosed, !isAuthorizationRevoked else { return }
+        guard viewDrivers[sessionId] != nil else { return }
+        if let snap = viewSnapshots[sessionId],
+           snap.search.isActive,
+           snap.search.queryText == searchQuery
+        {
+            if snap.search.inputExpanded {
+                _ = await dispatchView(sessionId: sessionId, .collapseSearchInput)
+            }
+            return
+        }
+        _ = await dispatchView(sessionId: sessionId, .enterSearch)
+        _ = await dispatchView(sessionId: sessionId, .updateSearchText(text: searchQuery))
+        _ = await dispatchView(sessionId: sessionId, .submitSearch)
+        _ = await dispatchView(sessionId: sessionId, .collapseSearchInput)
+        if let selection {
+            _ = await dispatchView(sessionId: sessionId, .select(rowId: selection))
+        }
+        if let anchorRowId = anchor?.rowId {
+            _ = await dispatchView(
+                sessionId: sessionId,
+                .setVisible(firstVisibleRowId: anchorRowId, visibleRowIds: [anchorRowId])
+            )
+        }
+    }
+
+    /// Opens a real Rust-backed Works ViewSession strictly scoped to authorized imported batch work IDs (D06).
     @discardableResult
     func openBatchViewSession(
         sessionId: String,
         runCommandId: String,
         workIds: [String]
+    ) async throws -> ViewSnapshot? {
+        try await openBatchViewSession(
+            sessionId: sessionId,
+            context: BatchViewOpenContext(runCommandId: runCommandId, workIds: workIds)
+        )
+    }
+
+    /// Opens a live D06 batch result view carrying `workIds`, exact `batchMemberIds`, and `pendingSyncFileIds`.
+    @discardableResult
+    func openBatchViewSession(
+        sessionId: String,
+        context: BatchViewOpenContext
     ) async throws -> ViewSnapshot? {
         guard !isClosed, !isAuthorizationRevoked else { return nil }
         if let existingDriver = viewDrivers.removeValue(forKey: sessionId) {
@@ -894,10 +1273,12 @@ final class UiHostController {
             viewWatermarks.removeValue(forKey: sessionId)
             _ = try? await existingDriver.close()
         }
-        let driver = try await appDriver.openBatchViewDriver(
+        let driver = try await appDriver.openBatchViewWithContextDriver(
             sessionId: sessionId,
-            runCommandId: runCommandId,
-            workIds: workIds
+            runCommandId: context.runCommandId,
+            workIds: context.workIds,
+            batchMemberIds: context.batchMemberIds,
+            pendingSyncFileIds: context.pendingSyncFileIds
         )
         attachViewDriver(sessionId: sessionId, driver: driver)
         if viewSnapshots[sessionId]?.phase == .idle {
@@ -1141,6 +1522,117 @@ final class UiHostController {
         }
     }
 
+    /// Executes a view toolbar/row action (e.g. `"view.rerandomize"`) via Rust `TroveUiView.runActionJson`,
+    /// persisting new seeds with OCC, refreshing sibling instances, and enforcing read-only ceilings (G02/E05).
+    @discardableResult
+    func runViewAction(
+        sessionId: String,
+        actionKey: String,
+        rowId: String? = nil,
+        commandId: String = UUIDv7.generate(),
+        payloadJson: String? = nil
+    ) async -> ViewSnapshot? {
+        guard !isClosed, !isAuthorizationRevoked else { return viewSnapshots[sessionId] }
+        guard let driver = viewDrivers[sessionId] else { return viewSnapshots[sessionId] }
+        do {
+            let envelope = try await driver.runActionJson(
+                actionKey: actionKey,
+                rowId: rowId,
+                commandId: commandId,
+                payloadJson: payloadJson
+            )
+            applyViewEnvelope(sessionId: sessionId, envelope: envelope)
+            return viewSnapshots[sessionId]
+        } catch {
+            recordError(error)
+            return viewSnapshots[sessionId]
+        }
+    }
+
+    /// Saves a copy of an existing view as a brand-new `trove:view` ID via Rust `ViewEditorSession.saveAs`
+    /// (matching `ViewEditorViewController`'s Save-As flow), reloads the views catalog, and opens an
+    /// unpinned tab bound to the new view ID (A05).
+    @discardableResult
+    func saveViewAsNew(
+        sourceViewId: String,
+        newName: String,
+        preferredLayout: ViewLayout? = nil
+    ) async -> ViewRecord? {
+        let trimmedName = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty, !isClosed, !isAuthorizationRevoked else { return nil }
+        if targetStatus?.readOnlyCeiling == true || targetStatus?.canWriteViews == false {
+            recordError(UiError(code: .permissionDenied, message: "Cannot save a new view while read-only ceiling is active."))
+            return nil
+        }
+        do {
+            let driver = try await openViewEditorDriver(existingViewId: sourceViewId, canPublishMounts: false)
+            defer {
+                Task { @MainActor in
+                    _ = try? await driver.close()
+                }
+            }
+            let factsStream = driver.facts()
+            let factTask = Task<ViewRecord?, Never> {
+                do {
+                    for try await fact in factsStream {
+                        guard let decoded = try? UiJson.decode(ViewEditorFactEvent.self, from: fact.json) else {
+                            continue
+                        }
+                        switch decoded {
+                        case let .savedAsNewView(_, record, _):
+                            return record
+                        case let .validationBlocked(errors):
+                            await MainActor.run {
+                                self.recordError(UiError(code: .invalidArgument, message: errors.joined(separator: "; ")))
+                            }
+                            return nil
+                        case .cancelled:
+                            return nil
+                        default:
+                            continue
+                        }
+                    }
+                } catch {}
+                return nil
+            }
+            let saveAsJson = try UiJson.encode(ViewEditorIntent.saveAs(newName: trimmedName))
+            let env = try await driver.dispatchJson(intentJson: saveAsJson)
+            if let snap = try? UiJson.decode(ViewEditorSnapshot.self, from: env.json),
+               case let .error(err) = snap.phase
+            {
+                factTask.cancel()
+                recordError(err)
+                return nil
+            }
+            let record: ViewRecord? = await withTaskGroup(of: ViewRecord?.self) { group in
+                group.addTask { await factTask.value }
+                group.addTask {
+                    try? await Task.sleep(for: .seconds(5))
+                    return nil
+                }
+                let first = await group.next() ?? nil
+                factTask.cancel()
+                group.cancelAll()
+                return first
+            }
+            if let record {
+                await reloadViewsCatalog()
+                let newTabId = "tab-saveas-\(record.itemId)-\(UUIDv7.generate().prefix(8))"
+                _ = await dispatchWorkspace(.addViewTab(
+                    tabId: newTabId,
+                    viewId: record.itemId,
+                    title: record.spec.name,
+                    layout: preferredLayout ?? record.spec.presentation.layout,
+                    select: true
+                ))
+            }
+            return record
+        } catch {
+            recordError(error)
+            return nil
+        }
+    }
+
     @discardableResult
     func dispatchInspector(paneId: String, _ intent: InspectorIntent) async -> InspectorSnapshot? {
         if isClosed || isAuthorizationRevoked {
@@ -1235,6 +1727,110 @@ final class UiHostController {
             return mediaStageSnapshots[paneId]?.pendingWork ?? []
         }
         return list
+    }
+
+    /// Binds a live media stage driver to the active workspace tab so Rust automatically bridges
+    /// media-kind transitions (`image` <-> `video`) and pause positions into `WorkspaceSession` (B04/B05).
+    func bindMediaStageToWorkspace(
+        paneId: String,
+        tabId: String,
+        activateAudioOnTransition: Bool = true
+    ) {
+        guard !isClosed, !isAuthorizationRevoked, !tabId.isEmpty else { return }
+        if mediaStageDrivers[paneId] == nil {
+            _ = try? ensureMediaStageSession(paneId: paneId)
+        }
+        guard let stageDriver = mediaStageDrivers[paneId] else { return }
+        try? stageDriver.bindWorkspaceDriver(
+            workspace: workspaceDriver,
+            tabId: tabId,
+            activateAudioOnTransition: activateAudioOnTransition
+        )
+    }
+
+    func unbindMediaStageFromWorkspace(paneId: String) {
+        mediaStageDrivers[paneId]?.unbindWorkspace()
+    }
+
+    /// Synchronizes full media stage state (`binding`, `media_kind`, `position_ms`, `is_playing`,
+    /// `activate_audio`) into `WorkspaceSession` via Rust `syncToWorkspace` / `updateMediaStageState` (B04/B05).
+    @discardableResult
+    func syncMediaStageToWorkspace(
+        paneId: String,
+        tabId: String,
+        activateAudio: Bool
+    ) async -> WorkspaceSnapshot? {
+        guard !isClosed, !isAuthorizationRevoked, !tabId.isEmpty else { return workspaceSnapshot }
+        guard let stageDriver = mediaStageDrivers[paneId] else { return workspaceSnapshot }
+        do {
+            if let env = try await stageDriver.syncToWorkspaceDriver(
+                workspace: workspaceDriver,
+                tabId: tabId,
+                activateAudio: activateAudio
+            ) {
+                applyWorkspaceEnvelope(env)
+                return workspaceSnapshot
+            }
+            if let env = try await workspaceDriver.updateMediaStageStateDriver(
+                tabId: tabId,
+                stage: stageDriver,
+                activateAudio: activateAudio
+            ) {
+                applyWorkspaceEnvelope(env)
+                return workspaceSnapshot
+            }
+            if let snap = mediaStageSnapshots[paneId], let target = snap.currentTarget {
+                return await dispatchWorkspace(.updateMediaStageState(
+                    tabId: tabId,
+                    paneId: paneId,
+                    binding: target.asPaneBinding,
+                    mediaKind: target.mediaKind,
+                    positionMs: snap.positionMs,
+                    isPlaying: snap.playbackState == .playing,
+                    activateAudio: activateAudio
+                ))
+            }
+        } catch {
+            recordError(error)
+        }
+        return workspaceSnapshot
+    }
+
+    /// Opens a full Rust-backed multi-member continuous media sequence from `sessionId` into `paneId` (B03).
+    @discardableResult
+    func openMediaSequenceFromView(
+        paneId: String,
+        tabId: String,
+        sourceSessionId: String,
+        anchorRowId: String?,
+        anchorMemberIndex: UInt32?,
+        anchorFileId: String?,
+        pageLimit: UInt32? = nil
+    ) async -> MediaStageSnapshot? {
+        guard !isClosed, !isAuthorizationRevoked else { return mediaStageSnapshots[paneId] }
+        _ = try? ensureMediaStageSession(paneId: paneId)
+        guard let stageDriver = mediaStageDrivers[paneId],
+              let viewDriver = viewDrivers[sourceSessionId]
+        else {
+            return mediaStageSnapshots[paneId]
+        }
+        sequenceOpenedPaneIds.insert(paneId)
+        bindMediaStageToWorkspace(paneId: paneId, tabId: tabId, activateAudioOnTransition: true)
+        do {
+            let env = try await appDriver.openMediaSequenceFromViewDriver(
+                stage: stageDriver,
+                view: viewDriver,
+                anchorRowId: anchorRowId,
+                anchorMemberIndex: anchorMemberIndex,
+                anchorFileId: anchorFileId,
+                pageLimit: pageLimit
+            )
+            applyMediaStageEnvelope(paneId: paneId, envelope: env)
+            return mediaStageSnapshots[paneId]
+        } catch {
+            recordError(error)
+            return mediaStageSnapshots[paneId]
+        }
     }
 
     @discardableResult
@@ -1459,6 +2055,135 @@ final class UiHostController {
         }
     }
 
+    // MARK: - Dual-Target Status, Sync Watermarks & Authorization (E01)
+
+    @discardableResult
+    func refreshTargetStatus() -> TargetStatusSnapshot? {
+        guard !isClosed else { return targetStatus }
+        guard let json = try? appDriver.targetStatusJson(),
+              let decoded = try? UiJson.decode(TargetStatusSnapshot.self, from: json)
+        else {
+            return targetStatus
+        }
+        applyTargetStatus(decoded)
+        return decoded
+    }
+
+    private func applyTargetStatus(_ status: TargetStatusSnapshot) {
+        targetStatus = status
+        for observer in targetStatusObservers.values {
+            observer(status)
+        }
+    }
+
+    @discardableResult
+    func attachRemoteSyncLibrary(
+        remoteNodeId: String,
+        remoteLibrary: TroveLibrary
+    ) async throws -> TargetStatusSnapshot {
+        let json = try await appDriver.attachRemoteSyncLibrary(
+            remoteNodeId: remoteNodeId,
+            remoteLibrary: remoteLibrary
+        )
+        if let previous = remoteSyncLibrary, previous !== remoteLibrary {
+            _ = try? await previous.close()
+        }
+        remoteSyncLibrary = remoteLibrary
+        let decoded = try UiJson.decode(TargetStatusSnapshot.self, from: json)
+        applyTargetStatus(decoded)
+        return decoded
+    }
+
+    @discardableResult
+    func detachRemoteSyncLibrary() async -> TargetStatusSnapshot? {
+        do {
+            let json = try await appDriver.detachRemoteSyncLibrary()
+            if let prev = remoteSyncLibrary {
+                remoteSyncLibrary = nil
+                _ = try? await prev.close()
+            }
+            let decoded = try UiJson.decode(TargetStatusSnapshot.self, from: json)
+            applyTargetStatus(decoded)
+            return decoded
+        } catch {
+            recordError(error)
+            return targetStatus
+        }
+    }
+
+    @discardableResult
+    func setManagementAuthorization(
+        localManagement: Bool,
+        remoteManagement: Bool,
+        managementNodeId: String?
+    ) async -> TargetStatusSnapshot? {
+        do {
+            let json = try await appDriver.setManagementAuthorization(
+                localManagement: localManagement,
+                remoteManagement: remoteManagement,
+                managementNodeId: managementNodeId
+            )
+            let decoded = try UiJson.decode(TargetStatusSnapshot.self, from: json)
+            applyTargetStatus(decoded)
+            return decoded
+        } catch {
+            recordError(error)
+            return targetStatus
+        }
+    }
+
+    @discardableResult
+    func setReadOnlyCeiling(_ readOnly: Bool) async -> TargetStatusSnapshot? {
+        do {
+            let json = try await appDriver.setReadOnlyCeiling(readOnly: readOnly)
+            let decoded = try UiJson.decode(TargetStatusSnapshot.self, from: json)
+            applyTargetStatus(decoded)
+            for (sessionId, driver) in viewDrivers {
+                if let env = try? await driver.setReadOnlyCeiling(readOnly: readOnly) {
+                    applyViewEnvelope(sessionId: sessionId, envelope: env)
+                }
+            }
+            return decoded
+        } catch {
+            recordError(error)
+            return targetStatus
+        }
+    }
+
+    @discardableResult
+    func setWriteAuthorization(canWriteViews: Bool) async -> TargetStatusSnapshot? {
+        do {
+            let json = try await appDriver.setWriteAuthorization(canWriteViews: canWriteViews)
+            let decoded = try UiJson.decode(TargetStatusSnapshot.self, from: json)
+            applyTargetStatus(decoded)
+            for (sessionId, driver) in viewDrivers {
+                if let env = try? await driver.setWriteAuthorization(canWriteViews: canWriteViews) {
+                    applyViewEnvelope(sessionId: sessionId, envelope: env)
+                }
+            }
+            return decoded
+        } catch {
+            recordError(error)
+            return targetStatus
+        }
+    }
+
+    /// Polls attached remote sync peer watermarks and promotes causally settled local commits to `RemoteConfirmed`.
+    @discardableResult
+    func pollRemoteWatermarks() async -> [String] {
+        guard !isClosed, !isAuthorizationRevoked else { return [] }
+        do {
+            let confirmed = try await connectionDriver.pollRemoteWatermarks()
+            if let env = try? connectionDriver.snapshot() {
+                applyConnectionEnvelope(env)
+            }
+            return confirmed
+        } catch {
+            // Remote sync failure must NEVER block local library browsing or writes.
+            return []
+        }
+    }
+
     // MARK: - Views Catalog & Wave 3B Management / View Editor Hooks
 
     func reloadViewsCatalog() async {
@@ -1481,6 +2206,7 @@ final class UiHostController {
         guard let uiApp else { throw UiHostError.managementUnavailable }
         let handle = try uiApp.attachManagementUnix(managementSock: managementSock, workspaceId: workspaceId)
         attachManagementDriver(handle)
+        _ = refreshTargetStatus()
         return handle
     }
 
@@ -1490,7 +2216,31 @@ final class UiHostController {
         guard let uiApp else { throw UiHostError.managementUnavailable }
         let handle = try uiApp.attachManagementPaired(managementToken: managementToken, workspaceId: workspaceId)
         attachManagementDriver(handle)
+        _ = refreshTargetStatus()
         return handle
+    }
+
+    /// Attach a remote management execution node targeting an independent paired HTTPS `TroveLibrary` (E01).
+    @discardableResult
+    func attachManagementPairedLibrary(
+        managementNodeId: String,
+        pairedLibrary: TroveLibrary,
+        managementToken: String,
+        workspaceId: String
+    ) async throws -> any UiManagementDriver {
+        let driver = try await appDriver.attachManagementPairedLibraryDriver(
+            managementNodeId: managementNodeId,
+            pairedLibrary: pairedLibrary,
+            managementToken: managementToken,
+            workspaceId: workspaceId
+        )
+        if let previous = managementPairedLibrary, previous !== pairedLibrary {
+            _ = try? await previous.close()
+        }
+        managementPairedLibrary = pairedLibrary
+        await replaceManagementDriver(driver)
+        _ = refreshTargetStatus()
+        return driver
     }
 
     /// Attaches any `UiManagementDriver` (production `TroveUiManagement` or deterministic test driver),
@@ -1570,7 +2320,8 @@ final class UiHostController {
         managementTasks = [stateTask, factTask]
     }
 
-    /// Returns the attached `UiManagementDriver` or attaches via `launchConfiguration.managementSock` if configured.
+    /// Returns the attached `UiManagementDriver` or attaches via configured independent management
+    /// execution target (paired remote management token OR local Unix management socket).
     @discardableResult
     func ensureManagementSession() throws -> any UiManagementDriver {
         guard !isClosed, !isAuthorizationRevoked else {
@@ -1579,13 +2330,32 @@ final class UiHostController {
         if let existing = managementDriver {
             return existing
         }
-        if let config = launchConfiguration, let sock = config.managementSock {
-            let driver = try appDriver.attachManagementUnixDriver(
-                managementSock: sock,
-                workspaceId: config.workspaceId
-            )
-            attachManagementDriver(driver)
-            return driver
+        if let config = launchConfiguration {
+            // Respect explicit remote management token target independently of local library target.
+            if let token = config.managementToken,
+               !token.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               config.remoteManagementAuthorized != false
+            {
+                let driver = try appDriver.attachManagementPairedDriver(
+                    managementToken: token,
+                    workspaceId: config.workspaceId
+                )
+                attachManagementDriver(driver)
+                _ = refreshTargetStatus()
+                return driver
+            }
+            if let sock = config.managementSock,
+               !sock.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+               config.localManagementAuthorized != false
+            {
+                let driver = try appDriver.attachManagementUnixDriver(
+                    managementSock: sock,
+                    workspaceId: config.workspaceId
+                )
+                attachManagementDriver(driver)
+                _ = refreshTargetStatus()
+                return driver
+            }
         }
         throw UiHostError.managementUnavailable
     }
@@ -1680,6 +2450,130 @@ final class UiHostController {
         }
     }
 
+    @discardableResult
+    func pauseJob(runCommandId: String) async -> ManagementSnapshot? {
+        guard !isClosed, !isAuthorizationRevoked else { return nil }
+        guard let driver = try? ensureManagementSession() else {
+            recordError(UiHostError.managementUnavailable)
+            return managementSnapshot
+        }
+        let generation = managementAttachmentGeneration
+        do {
+            let envelope = try await driver.pauseJob(runCommandId: runCommandId)
+            guard generation == managementAttachmentGeneration else { return managementSnapshot }
+            applyManagementEnvelope(envelope, generation: generation)
+            return managementSnapshot
+        } catch {
+            if generation == managementAttachmentGeneration { recordError(error) }
+            return managementSnapshot
+        }
+    }
+
+    @discardableResult
+    func resumeJob(runCommandId: String) async -> ManagementSnapshot? {
+        guard !isClosed, !isAuthorizationRevoked else { return nil }
+        guard let driver = try? ensureManagementSession() else {
+            recordError(UiHostError.managementUnavailable)
+            return managementSnapshot
+        }
+        let generation = managementAttachmentGeneration
+        do {
+            let envelope = try await driver.resumeJob(runCommandId: runCommandId)
+            guard generation == managementAttachmentGeneration else { return managementSnapshot }
+            applyManagementEnvelope(envelope, generation: generation)
+            return managementSnapshot
+        } catch {
+            if generation == managementAttachmentGeneration { recordError(error) }
+            return managementSnapshot
+        }
+    }
+
+    @discardableResult
+    func cancelJob(runCommandId: String) async -> ManagementSnapshot? {
+        guard !isClosed, !isAuthorizationRevoked else { return nil }
+        guard let driver = try? ensureManagementSession() else {
+            recordError(UiHostError.managementUnavailable)
+            return managementSnapshot
+        }
+        let generation = managementAttachmentGeneration
+        do {
+            let envelope = try await driver.cancelJob(runCommandId: runCommandId)
+            guard generation == managementAttachmentGeneration else { return managementSnapshot }
+            applyManagementEnvelope(envelope, generation: generation)
+            return managementSnapshot
+        } catch {
+            if generation == managementAttachmentGeneration { recordError(error) }
+            return managementSnapshot
+        }
+    }
+
+    @discardableResult
+    func runSubscriptionNow(
+        requestId: String,
+        subscriptionId: String,
+        expectedRevision: UInt64,
+        enqueueIfBusy: Bool
+    ) async -> ManagementSnapshot? {
+        guard !isClosed, !isAuthorizationRevoked else { return nil }
+        guard let driver = try? ensureManagementSession() else {
+            recordError(UiHostError.managementUnavailable)
+            return managementSnapshot
+        }
+        let generation = managementAttachmentGeneration
+        do {
+            let envelope = try await driver.runSubscriptionNow(
+                requestId: requestId,
+                subscriptionId: subscriptionId,
+                expectedRevision: expectedRevision,
+                enqueueIfBusy: enqueueIfBusy
+            )
+            guard generation == managementAttachmentGeneration else { return managementSnapshot }
+            applyManagementEnvelope(envelope, generation: generation)
+            return managementSnapshot
+        } catch {
+            if generation == managementAttachmentGeneration { recordError(error) }
+            return managementSnapshot
+        }
+    }
+
+    @discardableResult
+    func withdrawPendingRunNow(
+        subscriptionId: String,
+        requestId: String,
+        expectedRevision: UInt64
+    ) async -> ManagementSnapshot? {
+        guard !isClosed, !isAuthorizationRevoked else { return nil }
+        guard let driver = try? ensureManagementSession() else {
+            recordError(UiHostError.managementUnavailable)
+            return managementSnapshot
+        }
+        let generation = managementAttachmentGeneration
+        do {
+            let envelope = try await driver.withdrawPendingRunNow(
+                subscriptionId: subscriptionId,
+                requestId: requestId,
+                expectedRevision: expectedRevision
+            )
+            guard generation == managementAttachmentGeneration else { return managementSnapshot }
+            applyManagementEnvelope(envelope, generation: generation)
+            return managementSnapshot
+        } catch {
+            if generation == managementAttachmentGeneration { recordError(error) }
+            return managementSnapshot
+        }
+    }
+
+    /// Reads the authoritative D06 `BatchViewOpenContext` from Rust `TroveUiManagement.viewThisBatchContextJson()`.
+    func currentViewThisBatchContext() -> BatchViewOpenContext? {
+        if let driver = managementDriver,
+           let json = try? driver.viewThisBatchContextJson(),
+           let decoded = try? UiJson.decode(BatchViewOpenContext.self, from: json)
+        {
+            return decoded
+        }
+        return managementSnapshot?.activity.viewThisBatch?.openContext
+    }
+
     /// Wave 3B handoff: open a `TroveUiViewEditor` session for creating or editing a `trove:view`.
     func openViewEditor(existingViewId: String? = nil, canPublishMounts: Bool? = nil) async throws -> TroveUiViewEditor {
         guard let uiApp else { throw UiHostError.viewEditorUnavailable }
@@ -1744,25 +2638,36 @@ final class UiHostController {
         case let .openMediaInPane(tabId, paneId, media):
             guard !isAuthorizationRevoked else { return }
             let seqKey = "\(media.rowId)|\(media.fileId)|\(media.expectedHash)"
-            if let resolved = pendingMediaSequencesByFileKey.removeValue(forKey: seqKey) {
-                mediaParticipants[paneId]?.value?.openMediaSequenceFromWorkspace(
-                    resolved.sequence,
-                    groupIndex: resolved.groupIndex,
-                    memberIndex: resolved.memberIndex,
-                    tabId: tabId
+            if let pending = pendingMediaOpenSourcesByKey.removeValue(forKey: seqKey),
+               viewDrivers[pending.sessionId] != nil
+            {
+                sequenceOpenedPaneIds.insert(paneId)
+                if let stageVC = mediaParticipants[paneId]?.value as? MediaStageViewController {
+                    stageVC.tabId = tabId
+                }
+                _ = await openMediaSequenceFromView(
+                    paneId: paneId,
+                    tabId: tabId,
+                    sourceSessionId: pending.sessionId,
+                    anchorRowId: pending.target.rowId,
+                    anchorMemberIndex: pending.memberIndex,
+                    anchorFileId: pending.target.fileId
                 )
             } else {
+                bindMediaStageToWorkspace(paneId: paneId, tabId: tabId, activateAudioOnTransition: true)
                 mediaParticipants[paneId]?.value?.openMediaBindingFromWorkspace(media, tabId: tabId)
             }
 
         case let .cloneViewSession(_, toSessionId, context):
-            // 3A-P1-8: Restore full cloned view pane context (+ device list column preferences) atomically via Rust.
+            // 3A-P1-8 & B01/B08: Restore full cloned view pane context including active searchQuery,
+            // selection, anchor, and device list column preferences atomically via Rust.
             let payload = ViewOpenContextPayload(
                 layout: context.layout,
                 columnPath: context.columnPath,
                 queryOverrideJson: context.queryOverrideJson,
                 selection: context.selection,
                 anchor: context.anchor,
+                searchQuery: context.searchQuery,
                 listColumnPrefs: loadListColumnPreferences(forViewId: context.viewId)
             )
             let contextJson = try? UiJson.encode(payload)
@@ -1771,6 +2676,14 @@ final class UiHostController {
                 viewId: context.viewId,
                 contextJson: contextJson
             )
+            if let searchQuery = context.searchQuery, !searchQuery.isEmpty {
+                await restoreSearchContextIfNeeded(
+                    sessionId: toSessionId,
+                    searchQuery: searchQuery,
+                    selection: context.selection,
+                    anchor: context.anchor
+                )
+            }
 
         case let .drainTabResources(_, paneIds, viewSessionIds, mediaPaneIds):
             await drainSubtreeResources(
@@ -1791,94 +2704,11 @@ final class UiHostController {
         }
     }
 
-    /// Builds a real ordered `MediaSequence` from a View snapshot so `↑/↓/←/→` navigate Works & members (3A-P1-5).
-    private func buildMediaSequence(
-        from snapshot: ViewSnapshot,
-        activeTarget: MediaOpenTarget
-    ) -> PendingResolvedSequence {
-        var groups: [WorkMediaGroup] = []
-        var activeGroupIdx = 0
-        var activeMemberIdx = 0
-        var found = false
-
-        for row in snapshot.rows {
-            guard let ref = row.mediaRef else { continue }
-            let rowTarget = MediaOpenTarget(
-                sessionId: snapshot.sessionId,
-                queryGeneration: snapshot.generation,
-                rowId: row.rowId,
-                title: row.title,
-                workId: row.workId,
-                artifactId: row.binding?.artifactId,
-                bindingId: row.binding?.bindingId,
-                fileId: ref.fileId,
-                expectedHash: ref.expectedHash,
-                expectedSize: ref.expectedSize,
-                aliasOccurrence: row.binding?.aliasOccurrence,
-                mediaKind: ref.mediaKind
-            )
-            let matchesActive = (row.rowId == activeTarget.rowId)
-                || (row.workId != nil && row.workId == activeTarget.workId)
-            let targetToUse = matchesActive ? activeTarget : rowTarget
-
-            let workKey = targetToUse.workId ?? row.rowId
-            if let existingIdx = groups.firstIndex(where: { $0.workId == workKey }) {
-                let g = groups[existingIdx]
-                var members = g.members
-                if matchesActive {
-                    activeGroupIdx = existingIdx
-                    activeMemberIdx = members.count
-                    found = true
-                }
-                members.append(targetToUse)
-                groups[existingIdx] = WorkMediaGroup(
-                    workId: g.workId,
-                    title: g.title,
-                    rating100: g.rating100,
-                    members: members
-                )
-            } else {
-                if matchesActive {
-                    activeGroupIdx = groups.count
-                    activeMemberIdx = 0
-                    found = true
-                }
-                let rating100: Int64? = row.fields.compactMap { field in
-                    if case let .rating100(val) = field.value { return val }
-                    return nil
-                }.first
-                groups.append(WorkMediaGroup(
-                    workId: workKey,
-                    title: row.title,
-                    rating100: rating100,
-                    members: [targetToUse]
-                ))
-            }
-        }
-
-        if !found {
-            let groupId = activeTarget.workId ?? activeTarget.rowId
-            groups.append(WorkMediaGroup(
-                workId: groupId,
-                title: activeTarget.title,
-                rating100: nil,
-                members: [activeTarget]
-            ))
-            activeGroupIdx = groups.count - 1
-            activeMemberIdx = 0
-        }
-
-        return PendingResolvedSequence(
-            sequence: .works(groups: groups),
-            groupIndex: activeGroupIdx,
-            memberIndex: activeMemberIdx
-        )
-    }
-
     private func handleViewFact(sessionId: String, fact: UiFactEvent) async {
         switch fact.kind {
         case "media_open_ready":
-            // 3A-P1-2: Decode typed Rust envelope `{ "kind": "media_open_ready", "target": { ... } }`.
+            // 3A-P1-2 & B03: Decode typed Rust envelope and record the source view so
+            // `open_media_in_pane` opens the full Rust-backed multi-member continuous sequence!
             let decodedTarget: MediaOpenTarget?
             if let wrapped = try? UiJson.decode(MediaOpenReadyFact.self, from: fact.json) {
                 decodedTarget = wrapped.target
@@ -1894,8 +2724,12 @@ final class UiHostController {
             else { return }
             guard let ws = workspaceSnapshot else { return }
 
-            let seqKey = "\(target.rowId)|\(target.fileId)|\(target.expectedHash)"
-            pendingMediaSequencesByFileKey[seqKey] = buildMediaSequence(from: viewSnap, activeTarget: target)
+            registerPendingMediaOpenSource(
+                sessionId: sessionId,
+                queryGeneration: viewSnap.generation,
+                target: target,
+                memberIndex: nil
+            )
 
             for tab in ws.tabs.values {
                 if let pane = tab.root.collectPanes().first(where: { $0.viewState?.sessionId == sessionId }) {
@@ -1907,6 +2741,31 @@ final class UiHostController {
                     break
                 }
             }
+
+        case "action_requested":
+            if let requested = try? UiJson.decode(ViewActionRequestedFact.self, from: fact.json) {
+                consumedViewActionRequests.append(requested)
+                for observer in viewActionRequestedObservers.values {
+                    observer(requested)
+                }
+            }
+
+        case "view_re_randomized":
+            if let rerand = try? UiJson.decode(ViewReRandomizedFact.self, from: fact.json) {
+                await reloadViewsCatalog()
+                for observer in viewRerandomizedObservers.values {
+                    observer(rerand)
+                }
+            }
+
+        case "action_failed":
+            if let failed = try? UiJson.decode(ViewActionFailedFact.self, from: fact.json) {
+                recordError(failed.error)
+            }
+
+        case "work_excluded_by_filter":
+            // Active playback is explicitly preserved when a rated Work leaves an unrated filter view (A06/F02).
+            break
 
         case "authorization_revoked":
             // 3A-P0-1: View-level authorization revocation immediately clears protected surfaces & sessions.
@@ -1989,17 +2848,8 @@ final class UiHostController {
         switch fact.kind {
         case "work_rating_committed":
             guard let committed = try? UiJson.decode(WorkRatingCommittedFact.self, from: fact.json) else { return }
-            // Propagate targeted rating update to every open ViewSession without rebuilding scroll position.
-            for sessionId in Array(viewDrivers.keys) {
-                _ = await dispatchView(
-                    sessionId: sessionId,
-                    .targetedWorkInvalidated(
-                        workId: committed.workId,
-                        newRating100: committed.newRating100,
-                        removedFromFilter: false
-                    )
-                )
-            }
+            // Authoritative view refiltering & resorting is performed exclusively by Rust `TroveUiApp`
+            // (never patched with hardcoded `removedFromFilter = false` in Swift! A06/F02).
             // Propagate confirmed rating & OCC version to every open InspectorSession.
             for paneId in Array(inspectorDrivers.keys) {
                 _ = await dispatchInspector(
@@ -2035,7 +2885,8 @@ final class UiHostController {
     /// thumbnails, and detaches/drains all protected media surfaces on authorization revocation.
     func handleAuthorizationRevoked(reason: String) async {
         isAuthorizationRevoked = true
-        pendingMediaSequencesByFileKey.removeAll()
+        pendingMediaOpenSourcesByKey.removeAll()
+        sequenceOpenedPaneIds.removeAll()
 
         // 1. Clear views catalog.
         viewsCatalog = .init()
@@ -2220,6 +3071,7 @@ final class UiHostController {
             mediaStageTasks.removeValue(forKey: mediaPaneId)?.forEach { $0.cancel() }
             mediaStageSnapshots.removeValue(forKey: mediaPaneId)
             mediaStageWatermarks.removeValue(forKey: mediaPaneId)
+            sequenceOpenedPaneIds.remove(mediaPaneId)
             mediaParticipants.removeValue(forKey: mediaPaneId)
             retiringMediaParticipants.removeValue(forKey: mediaPaneId)
         }
@@ -2373,6 +3225,15 @@ final class UiHostController {
             if !appReport.clean { errors.append(contentsOf: appReport.errors) }
         } catch {
             errors.append("uiApp: \(error.localizedDescription)")
+        }
+
+        if let remoteLib = remoteSyncLibrary {
+            remoteSyncLibrary = nil
+            _ = try? await remoteLib.close()
+        }
+        if let pairedMgmtLib = managementPairedLibrary {
+            managementPairedLibrary = nil
+            _ = try? await pairedMgmtLib.close()
         }
 
         if let library {

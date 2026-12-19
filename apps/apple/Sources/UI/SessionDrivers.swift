@@ -11,9 +11,27 @@ protocol UiWorkspaceDriver: AnyObject, Sendable {
     func facts() -> UniFfiStream<UiFactEvent>
     func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope
     func computeLayoutJson(width: Double, height: Double, chromeJson: String?) throws -> String
+    func updateMediaStageStateDriver(
+        tabId: String,
+        stage: any UiMediaStageDriver,
+        activateAudio: Bool
+    ) async throws -> UiSnapshotEnvelope?
     func persistJson() throws -> String
     func lastPersistError() -> String?
     func close() async throws -> UiCloseReport
+}
+
+extension UiWorkspaceDriver {
+    func updateMediaStageStateDriver(
+        tabId: String,
+        stage: any UiMediaStageDriver,
+        activateAudio: Bool
+    ) async throws -> UiSnapshotEnvelope? {
+        guard let updateJson = try stage.workspaceStageUpdateJson(tabId: tabId, activateAudio: activateAudio) else {
+            return nil
+        }
+        return try await dispatchJson(intentJson: updateJson)
+    }
 }
 
 protocol UiViewDriver: AnyObject, Sendable {
@@ -21,7 +39,55 @@ protocol UiViewDriver: AnyObject, Sendable {
     func states() -> UniFfiStream<UiSnapshotEnvelope>
     func facts() -> UniFfiStream<UiFactEvent>
     func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope
+    func runActionJson(
+        actionKey: String,
+        rowId: String?,
+        commandId: String,
+        payloadJson: String?
+    ) async throws -> UiSnapshotEnvelope
+    func setReadOnlyCeiling(readOnly: Bool) async throws -> UiSnapshotEnvelope
+    func setWriteAuthorization(canWriteViews: Bool) async throws -> UiSnapshotEnvelope
+    func mediaSequenceSourceJson() throws -> String
     func close() async throws -> UiCloseReport
+}
+
+extension UiViewDriver {
+    func runActionJson(
+        actionKey: String,
+        rowId: String?,
+        commandId: String,
+        payloadJson: String?
+    ) async throws -> UiSnapshotEnvelope {
+        let payload: JSONValue
+        if let payloadJson, !payloadJson.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let decoded = try? UiJson.decode(JSONValue.self, from: payloadJson)
+        {
+            payload = decoded
+        } else {
+            payload = .null
+        }
+        let intent = ViewIntent.runAction(
+            actionKey: actionKey,
+            rowId: rowId,
+            commandId: commandId,
+            payload: payload
+        )
+        return try await dispatchJson(intentJson: try UiJson.encode(intent))
+    }
+
+    func setReadOnlyCeiling(readOnly: Bool) async throws -> UiSnapshotEnvelope {
+        let intent = ViewIntent.setReadOnlyCeiling(readOnly: readOnly)
+        return try await dispatchJson(intentJson: try UiJson.encode(intent))
+    }
+
+    func setWriteAuthorization(canWriteViews: Bool) async throws -> UiSnapshotEnvelope {
+        let intent = ViewIntent.setWriteAuthorization(canWriteViews: canWriteViews)
+        return try await dispatchJson(intentJson: try UiJson.encode(intent))
+    }
+
+    func mediaSequenceSourceJson() throws -> String {
+        throw UiError(code: .unsupported, message: "mediaSequenceSourceJson requires a live TroveUiView or sequence-aware test driver")
+    }
 }
 
 protocol UiInspectorDriver: AnyObject, Sendable {
@@ -45,10 +111,80 @@ protocol UiMediaStageDriver: AnyObject, Sendable {
     func states() -> UniFfiStream<UiSnapshotEnvelope>
     func facts() -> UniFfiStream<UiFactEvent>
     func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope
+    func openMediaSequence(
+        sessionId: String,
+        queryGeneration: UInt64,
+        sourceJson: String,
+        anchorRowId: String?,
+        anchorMemberIndex: UInt32?,
+        anchorFileId: String?,
+        pageLimit: UInt32?
+    ) async throws -> UiSnapshotEnvelope
+    func bindWorkspaceDriver(
+        workspace: any UiWorkspaceDriver,
+        tabId: String,
+        activateAudioOnTransition: Bool
+    ) throws
+    func unbindWorkspace()
+    func workspaceStageUpdateJson(tabId: String, activateAudio: Bool) throws -> String?
+    func syncToWorkspaceDriver(
+        workspace: any UiWorkspaceDriver,
+        tabId: String,
+        activateAudio: Bool
+    ) async throws -> UiSnapshotEnvelope?
     func activeMedia() -> TroveLibraryMedia?
     func pendingWorkJson() throws -> String
     func completeWorkJson(taskId: UInt64, replyJson: String) async throws -> UiSnapshotEnvelope
     func close() async throws -> UiCloseReport
+}
+
+extension UiMediaStageDriver {
+    func openMediaSequence(
+        sessionId: String,
+        queryGeneration: UInt64,
+        sourceJson: String,
+        anchorRowId: String?,
+        anchorMemberIndex: UInt32?,
+        anchorFileId: String?,
+        pageLimit: UInt32?
+    ) async throws -> UiSnapshotEnvelope {
+        throw UiError(code: .unsupported, message: "openMediaSequence requires a live TroveUiMediaStage or sequence-aware test driver")
+    }
+
+    func bindWorkspaceDriver(
+        workspace: any UiWorkspaceDriver,
+        tabId: String,
+        activateAudioOnTransition: Bool
+    ) throws {}
+
+    func unbindWorkspace() {}
+
+    func workspaceStageUpdateJson(tabId: String, activateAudio: Bool) throws -> String? {
+        let env = try snapshot()
+        let snap = try UiJson.decode(MediaStageSnapshot.self, from: env.json)
+        guard let target = snap.currentTarget else { return nil }
+        let intent = WorkspaceIntent.updateMediaStageState(
+            tabId: tabId,
+            paneId: snap.paneId,
+            binding: target.asPaneBinding,
+            mediaKind: target.mediaKind,
+            positionMs: snap.positionMs,
+            isPlaying: snap.playbackState == .playing,
+            activateAudio: activateAudio
+        )
+        return try UiJson.encode(intent)
+    }
+
+    func syncToWorkspaceDriver(
+        workspace: any UiWorkspaceDriver,
+        tabId: String,
+        activateAudio: Bool
+    ) async throws -> UiSnapshotEnvelope? {
+        guard let json = try workspaceStageUpdateJson(tabId: tabId, activateAudio: activateAudio) else {
+            return nil
+        }
+        return try await workspace.dispatchJson(intentJson: json)
+    }
 }
 
 protocol UiThumbnailsDriver: AnyObject, Sendable {
@@ -66,7 +202,53 @@ protocol UiConnectionDriver: AnyObject, Sendable {
     func states() -> UniFfiStream<UiSnapshotEnvelope>
     func facts() -> UniFfiStream<UiFactEvent>
     func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope
+    func localSyncWatermarkJson() async throws -> String
+    func recordLocalWriteJson(
+        commitId: String,
+        localVersionJson: String,
+        remoteSyncConfigured: Bool?
+    ) async throws -> UiSnapshotEnvelope
+    func checkCommitSettledJson(commandId: String) async throws -> String
+    func confirmRemoteWatermarkJson(remoteWatermarkJson: String) async throws -> [String]
+    func pollRemoteWatermarks() async throws -> [String]
+    func pollRemoteLibraryWatermarks(
+        remoteNodeId: String,
+        remoteLibrary: TroveLibrary
+    ) async throws -> [String]
     func close() async throws -> UiCloseReport
+}
+
+extension UiConnectionDriver {
+    func localSyncWatermarkJson() async throws -> String {
+        throw UiError(code: .unsupported, message: "localSyncWatermarkJson requires a live TroveUiConnection")
+    }
+
+    func recordLocalWriteJson(
+        commitId: String,
+        localVersionJson: String,
+        remoteSyncConfigured: Bool?
+    ) async throws -> UiSnapshotEnvelope {
+        try snapshot()
+    }
+
+    func checkCommitSettledJson(commandId: String) async throws -> String {
+        #"{"command_id":"\#(commandId)","settled":false}"#
+    }
+
+    func confirmRemoteWatermarkJson(remoteWatermarkJson: String) async throws -> [String] {
+        []
+    }
+
+    func pollRemoteWatermarks() async throws -> [String] {
+        []
+    }
+
+    func pollRemoteLibraryWatermarks(
+        remoteNodeId: String,
+        remoteLibrary: TroveLibrary
+    ) async throws -> [String] {
+        []
+    }
 }
 
 protocol UiViewEditorDriver: AnyObject, Sendable {
@@ -85,7 +267,95 @@ protocol UiManagementDriver: AnyObject, Sendable {
     func dispatchSubscriptionJson(intentJson: String) async throws -> UiSnapshotEnvelope
     func dispatchRouteJson(intentJson: String) async throws -> UiSnapshotEnvelope
     func dispatchActivityJson(intentJson: String) async throws -> UiSnapshotEnvelope
+    func pauseJob(runCommandId: String) async throws -> UiSnapshotEnvelope
+    func resumeJob(runCommandId: String) async throws -> UiSnapshotEnvelope
+    func cancelJob(runCommandId: String) async throws -> UiSnapshotEnvelope
+    func setManagementCapabilities(canControlJobs: Bool) async throws -> UiSnapshotEnvelope
+    func runSubscriptionNow(
+        requestId: String,
+        subscriptionId: String,
+        expectedRevision: UInt64,
+        enqueueIfBusy: Bool
+    ) async throws -> UiSnapshotEnvelope
+    func withdrawPendingRunNow(
+        subscriptionId: String,
+        requestId: String,
+        expectedRevision: UInt64
+    ) async throws -> UiSnapshotEnvelope
+    func editSubscriptionDraftJson(
+        subscriptionId: String,
+        draftJson: String
+    ) async throws -> UiSnapshotEnvelope
+    func discardSubscriptionDraft(subscriptionId: String) async throws -> UiSnapshotEnvelope
+    func viewThisBatchContextJson() throws -> String?
     func close() async throws -> UiCloseReport
+}
+
+extension UiManagementDriver {
+    func pauseJob(runCommandId: String) async throws -> UiSnapshotEnvelope {
+        try await dispatchActivityJson(intentJson: try UiJson.encode(ActivityIntent.pauseJob(runCommandId: runCommandId)))
+    }
+
+    func resumeJob(runCommandId: String) async throws -> UiSnapshotEnvelope {
+        try await dispatchActivityJson(intentJson: try UiJson.encode(ActivityIntent.resumeJob(runCommandId: runCommandId)))
+    }
+
+    func cancelJob(runCommandId: String) async throws -> UiSnapshotEnvelope {
+        try await dispatchActivityJson(intentJson: try UiJson.encode(ActivityIntent.cancelJob(runCommandId: runCommandId)))
+    }
+
+    func setManagementCapabilities(canControlJobs: Bool) async throws -> UiSnapshotEnvelope {
+        let json = #"{"kind":"set_management_capabilities","can_control_jobs":\#(canControlJobs ? "true" : "false")}"#
+        return try await dispatchActivityJson(intentJson: json)
+    }
+
+    func runSubscriptionNow(
+        requestId: String,
+        subscriptionId: String,
+        expectedRevision: UInt64,
+        enqueueIfBusy: Bool
+    ) async throws -> UiSnapshotEnvelope {
+        let intent = SubscriptionOpsIntent.runNow(
+            requestId: requestId,
+            subscriptionId: subscriptionId,
+            expectedRevision: expectedRevision,
+            deferExecution: enqueueIfBusy
+        )
+        return try await dispatchSubscriptionJson(intentJson: try UiJson.encode(intent))
+    }
+
+    func withdrawPendingRunNow(
+        subscriptionId: String,
+        requestId: String,
+        expectedRevision: UInt64
+    ) async throws -> UiSnapshotEnvelope {
+        let intent = SubscriptionOpsIntent.withdrawPendingRunNow(
+            subscriptionId: subscriptionId,
+            requestId: requestId,
+            expectedRevision: expectedRevision
+        )
+        return try await dispatchSubscriptionJson(intentJson: try UiJson.encode(intent))
+    }
+
+    func editSubscriptionDraftJson(
+        subscriptionId: String,
+        draftJson: String
+    ) async throws -> UiSnapshotEnvelope {
+        let json = #"{"kind":"edit_subscription_draft","subscription_id":"\#(subscriptionId)","draft":\#(draftJson)}"#
+        return try await dispatchSubscriptionJson(intentJson: json)
+    }
+
+    func discardSubscriptionDraft(subscriptionId: String) async throws -> UiSnapshotEnvelope {
+        let json = #"{"kind":"discard_subscription_draft","subscription_id":"\#(subscriptionId)"}"#
+        return try await dispatchSubscriptionJson(intentJson: json)
+    }
+
+    func viewThisBatchContextJson() throws -> String? {
+        let env = try snapshot()
+        let mgmt = try UiJson.decode(ManagementSnapshot.self, from: env.json)
+        guard let batch = mgmt.activity.viewThisBatch else { return nil }
+        return try UiJson.encode(batch.openContext)
+    }
 }
 
 protocol UiAppDriver: AnyObject, Sendable {
@@ -96,11 +366,64 @@ protocol UiAppDriver: AnyObject, Sendable {
     func openViewDriver(sessionId: String, viewId: String, specJson: String?) async throws -> any UiViewDriver
     func openViewWithContextDriver(sessionId: String, viewId: String, specJson: String?, contextJson: String?) async throws -> any UiViewDriver
     func openBatchViewDriver(sessionId: String, runCommandId: String, workIds: [String]) async throws -> any UiViewDriver
+    func openBatchViewWithContextDriver(
+        sessionId: String,
+        runCommandId: String,
+        workIds: [String],
+        batchMemberIds: [String],
+        pendingSyncFileIds: [String]
+    ) async throws -> any UiViewDriver
+    func openBatchViewJsonDriver(sessionId: String, batchContextJson: String) async throws -> any UiViewDriver
     func openInspectorDriver() throws -> any UiInspectorDriver
     func openMediaStageDriver(paneId: String) throws -> any UiMediaStageDriver
+    func openMediaSequenceFromViewDriver(
+        stage: any UiMediaStageDriver,
+        view: any UiViewDriver,
+        anchorRowId: String?,
+        anchorMemberIndex: UInt32?,
+        anchorFileId: String?,
+        pageLimit: UInt32?
+    ) async throws -> UiSnapshotEnvelope
+    func openMediaSequenceDriver(
+        stage: any UiMediaStageDriver,
+        sessionId: String,
+        queryGeneration: UInt64,
+        sourceJson: String,
+        anchorRowId: String?,
+        anchorMemberIndex: UInt32?,
+        anchorFileId: String?,
+        pageLimit: UInt32?
+    ) async throws -> UiSnapshotEnvelope
+    func resolveViewReferenceJson(viewRef: String) async throws -> String
+    func resolveMediaSequenceJson(
+        sessionId: String,
+        queryGeneration: UInt64,
+        sourceJson: String,
+        anchorRowId: String?,
+        anchorMemberIndex: UInt32?,
+        anchorFileId: String?,
+        pageLimit: UInt32?
+    ) async throws -> String
+    func targetStatusJson() throws -> String
+    func attachRemoteSyncLibrary(remoteNodeId: String, remoteLibrary: TroveLibrary) async throws -> String
+    func detachRemoteSyncLibrary() async throws -> String
+    func setManagementAuthorization(
+        localManagement: Bool,
+        remoteManagement: Bool,
+        managementNodeId: String?
+    ) async throws -> String
+    func setReadOnlyCeiling(readOnly: Bool) async throws -> String
+    func setWriteAuthorization(canWriteViews: Bool) async throws -> String
+    func resumeJob(runCommandId: String) async throws -> UiSnapshotEnvelope
     func openViewEditorDriver(existingViewId: String?, canPublishMounts: Bool) async throws -> any UiViewEditorDriver
     func attachManagementUnixDriver(managementSock: String, workspaceId: String) throws -> any UiManagementDriver
     func attachManagementPairedDriver(managementToken: String, workspaceId: String) throws -> any UiManagementDriver
+    func attachManagementPairedLibraryDriver(
+        managementNodeId: String,
+        pairedLibrary: TroveLibrary,
+        managementToken: String,
+        workspaceId: String
+    ) async throws -> any UiManagementDriver
     func listViewsJson() async throws -> String
     func searchReadinessJson() async throws -> String
     func close() async throws -> UiCloseReport
@@ -137,6 +460,18 @@ extension UiAppDriver {
             if let encoded = try? UiJson.encode(intent) {
                 _ = try? await driver.dispatchJson(intentJson: encoded)
             }
+            if let searchQuery = ctx.searchQuery, !searchQuery.isEmpty {
+                for step in [
+                    ViewIntent.enterSearch,
+                    ViewIntent.updateSearchText(text: searchQuery),
+                    ViewIntent.submitSearch,
+                    ViewIntent.collapseSearchInput,
+                ] {
+                    if let encoded = try? UiJson.encode(step) {
+                        _ = try? await driver.dispatchJson(intentJson: encoded)
+                    }
+                }
+            }
         }
         return driver
     }
@@ -150,6 +485,138 @@ extension UiAppDriver {
         return try await openViewDriver(sessionId: sessionId, viewId: viewId, specJson: nil)
     }
 
+    func openBatchViewWithContextDriver(
+        sessionId: String,
+        runCommandId: String,
+        workIds: [String],
+        batchMemberIds: [String],
+        pendingSyncFileIds: [String]
+    ) async throws -> any UiViewDriver {
+        try await openBatchViewDriver(sessionId: sessionId, runCommandId: runCommandId, workIds: workIds)
+    }
+
+    func openBatchViewJsonDriver(sessionId: String, batchContextJson: String) async throws -> any UiViewDriver {
+        let ctx = try UiJson.decode(BatchViewOpenContext.self, from: batchContextJson)
+        return try await openBatchViewWithContextDriver(
+            sessionId: sessionId,
+            runCommandId: ctx.runCommandId,
+            workIds: ctx.workIds,
+            batchMemberIds: ctx.batchMemberIds,
+            pendingSyncFileIds: ctx.pendingSyncFileIds
+        )
+    }
+
+    func openMediaSequenceFromViewDriver(
+        stage: any UiMediaStageDriver,
+        view: any UiViewDriver,
+        anchorRowId: String?,
+        anchorMemberIndex: UInt32?,
+        anchorFileId: String?,
+        pageLimit: UInt32?
+    ) async throws -> UiSnapshotEnvelope {
+        let viewEnv = try view.snapshot()
+        let viewSnap = try UiJson.decode(ViewSnapshot.self, from: viewEnv.json)
+        let matchingRow = anchorRowId.flatMap { rowId in viewSnap.rows.first(where: { $0.rowId == rowId }) }
+            ?? anchorFileId.flatMap { fileId in viewSnap.rows.first(where: { $0.mediaRef?.fileId == fileId }) }
+            ?? viewSnap.rows.first
+        if let row = matchingRow, let ref = row.mediaRef {
+            let target = MediaOpenTarget(
+                sessionId: viewSnap.sessionId,
+                queryGeneration: viewSnap.generation,
+                rowId: row.rowId,
+                title: row.title,
+                workId: row.workId,
+                artifactId: row.binding?.artifactId,
+                bindingId: row.binding?.bindingId,
+                fileId: anchorFileId ?? ref.fileId,
+                expectedHash: ref.expectedHash,
+                expectedSize: ref.expectedSize,
+                aliasOccurrence: row.binding?.aliasOccurrence,
+                mediaKind: ref.mediaKind
+            )
+            return try await stage.dispatchJson(intentJson: try UiJson.encode(MediaStageIntent.openTarget(target: target)))
+        }
+        return try stage.snapshot()
+    }
+
+    func openMediaSequenceDriver(
+        stage: any UiMediaStageDriver,
+        sessionId: String,
+        queryGeneration: UInt64,
+        sourceJson: String,
+        anchorRowId: String?,
+        anchorMemberIndex: UInt32?,
+        anchorFileId: String?,
+        pageLimit: UInt32?
+    ) async throws -> UiSnapshotEnvelope {
+        try await stage.openMediaSequence(
+            sessionId: sessionId,
+            queryGeneration: queryGeneration,
+            sourceJson: sourceJson,
+            anchorRowId: anchorRowId,
+            anchorMemberIndex: anchorMemberIndex,
+            anchorFileId: anchorFileId,
+            pageLimit: pageLimit
+        )
+    }
+
+    func resolveViewReferenceJson(viewRef: String) async throws -> String {
+        throw UiError(code: .unsupported, message: "resolveViewReferenceJson requires a live TroveUiApp")
+    }
+
+    func resolveMediaSequenceJson(
+        sessionId: String,
+        queryGeneration: UInt64,
+        sourceJson: String,
+        anchorRowId: String?,
+        anchorMemberIndex: UInt32?,
+        anchorFileId: String?,
+        pageLimit: UInt32?
+    ) async throws -> String {
+        throw UiError(code: .unsupported, message: "resolveMediaSequenceJson requires a live TroveUiApp")
+    }
+
+    func targetStatusJson() throws -> String {
+        try UiJson.encode(TargetStatusSnapshot())
+    }
+
+    func attachRemoteSyncLibrary(remoteNodeId: String, remoteLibrary: TroveLibrary) async throws -> String {
+        throw UiError(code: .unsupported, message: "attachRemoteSyncLibrary requires a live TroveUiApp")
+    }
+
+    func detachRemoteSyncLibrary() async throws -> String {
+        try targetStatusJson()
+    }
+
+    func setManagementAuthorization(
+        localManagement: Bool,
+        remoteManagement: Bool,
+        managementNodeId: String?
+    ) async throws -> String {
+        try UiJson.encode(TargetStatusSnapshot(
+            managementNodeId: (localManagement || remoteManagement) ? (managementNodeId ?? "local") : nil,
+            capabilities: Capabilities(
+                localLibrary: true,
+                localManagement: localManagement,
+                remoteMedia: false,
+                remoteManagement: remoteManagement,
+                searchReady: true
+            )
+        ))
+    }
+
+    func setReadOnlyCeiling(readOnly: Bool) async throws -> String {
+        try UiJson.encode(TargetStatusSnapshot(readOnlyCeiling: readOnly))
+    }
+
+    func setWriteAuthorization(canWriteViews: Bool) async throws -> String {
+        try UiJson.encode(TargetStatusSnapshot(canWriteViews: canWriteViews))
+    }
+
+    func resumeJob(runCommandId: String) async throws -> UiSnapshotEnvelope {
+        throw UiHostError.managementUnavailable
+    }
+
     func openViewEditorDriver(existingViewId: String?, canPublishMounts: Bool) async throws -> any UiViewEditorDriver {
         throw UiHostError.viewEditorUnavailable
     }
@@ -161,15 +628,77 @@ extension UiAppDriver {
     func attachManagementPairedDriver(managementToken: String, workspaceId: String) throws -> any UiManagementDriver {
         throw UiHostError.managementUnavailable
     }
+
+    func attachManagementPairedLibraryDriver(
+        managementNodeId: String,
+        pairedLibrary: TroveLibrary,
+        managementToken: String,
+        workspaceId: String
+    ) async throws -> any UiManagementDriver {
+        throw UiHostError.managementUnavailable
+    }
 }
 
 // MARK: - Direct Production Conformances on Real TroveFfiApple Handles
 
-extension TroveUiWorkspace: UiWorkspaceDriver {}
+extension TroveUiWorkspace: UiWorkspaceDriver {
+    func updateMediaStageStateDriver(
+        tabId: String,
+        stage: any UiMediaStageDriver,
+        activateAudio: Bool
+    ) async throws -> UiSnapshotEnvelope? {
+        if let rustStage = stage as? TroveUiMediaStage {
+            return try await updateMediaStageState(
+                tabId: tabId,
+                stage: rustStage,
+                activateAudio: activateAudio
+            )
+        }
+        guard let updateJson = try stage.workspaceStageUpdateJson(tabId: tabId, activateAudio: activateAudio) else {
+            return nil
+        }
+        return try await dispatchJson(intentJson: updateJson)
+    }
+}
+
 extension TroveUiView: UiViewDriver {}
 extension TroveUiInspector: UiInspectorDriver {}
 extension TroveUiActionCenter: UiActionCenterDriver {}
-extension TroveUiMediaStage: UiMediaStageDriver {}
+
+extension TroveUiMediaStage: UiMediaStageDriver {
+    func bindWorkspaceDriver(
+        workspace: any UiWorkspaceDriver,
+        tabId: String,
+        activateAudioOnTransition: Bool
+    ) throws {
+        if let rustWorkspace = workspace as? TroveUiWorkspace {
+            try bindWorkspace(
+                workspace: rustWorkspace,
+                tabId: tabId,
+                activateAudioOnTransition: activateAudioOnTransition
+            )
+        }
+    }
+
+    func syncToWorkspaceDriver(
+        workspace: any UiWorkspaceDriver,
+        tabId: String,
+        activateAudio: Bool
+    ) async throws -> UiSnapshotEnvelope? {
+        if let rustWorkspace = workspace as? TroveUiWorkspace {
+            return try await syncToWorkspace(
+                workspace: rustWorkspace,
+                tabId: tabId,
+                activateAudio: activateAudio
+            )
+        }
+        guard let updateJson = try workspaceStageUpdateJson(tabId: tabId, activateAudio: activateAudio) else {
+            return nil
+        }
+        return try await workspace.dispatchJson(intentJson: updateJson)
+    }
+}
+
 extension TroveUiThumbnails: UiThumbnailsDriver {}
 extension TroveUiConnection: UiConnectionDriver {}
 extension TroveUiViewEditor: UiViewEditorDriver {}
@@ -222,12 +751,96 @@ extension TroveUiApp: UiAppDriver {
         )
     }
 
+    func openBatchViewWithContextDriver(
+        sessionId: String,
+        runCommandId: String,
+        workIds: [String],
+        batchMemberIds: [String],
+        pendingSyncFileIds: [String]
+    ) async throws -> any UiViewDriver {
+        try await openBatchViewWithContext(
+            sessionId: sessionId,
+            runCommandId: runCommandId,
+            workIds: workIds,
+            batchMemberIds: batchMemberIds,
+            pendingSyncFileIds: pendingSyncFileIds
+        )
+    }
+
+    func openBatchViewJsonDriver(sessionId: String, batchContextJson: String) async throws -> any UiViewDriver {
+        try await openBatchViewJson(sessionId: sessionId, batchContextJson: batchContextJson)
+    }
+
     func openInspectorDriver() throws -> any UiInspectorDriver {
         try openInspector()
     }
 
     func openMediaStageDriver(paneId: String) throws -> any UiMediaStageDriver {
         try openMediaStage(paneId: paneId)
+    }
+
+    func openMediaSequenceFromViewDriver(
+        stage: any UiMediaStageDriver,
+        view: any UiViewDriver,
+        anchorRowId: String?,
+        anchorMemberIndex: UInt32?,
+        anchorFileId: String?,
+        pageLimit: UInt32?
+    ) async throws -> UiSnapshotEnvelope {
+        if let rustStage = stage as? TroveUiMediaStage, let rustView = view as? TroveUiView {
+            return try await openMediaSequenceFromView(
+                stage: rustStage,
+                view: rustView,
+                anchorRowId: anchorRowId,
+                anchorMemberIndex: anchorMemberIndex,
+                anchorFileId: anchorFileId,
+                pageLimit: pageLimit
+            )
+        }
+        let sourceJson = try view.mediaSequenceSourceJson()
+        let viewSnap = try UiJson.decode(ViewSnapshot.self, from: try view.snapshot().json)
+        return try await stage.openMediaSequence(
+            sessionId: viewSnap.sessionId,
+            queryGeneration: viewSnap.generation,
+            sourceJson: sourceJson,
+            anchorRowId: anchorRowId,
+            anchorMemberIndex: anchorMemberIndex,
+            anchorFileId: anchorFileId,
+            pageLimit: pageLimit
+        )
+    }
+
+    func openMediaSequenceDriver(
+        stage: any UiMediaStageDriver,
+        sessionId: String,
+        queryGeneration: UInt64,
+        sourceJson: String,
+        anchorRowId: String?,
+        anchorMemberIndex: UInt32?,
+        anchorFileId: String?,
+        pageLimit: UInt32?
+    ) async throws -> UiSnapshotEnvelope {
+        if let rustStage = stage as? TroveUiMediaStage {
+            return try await openMediaSequence(
+                stage: rustStage,
+                sessionId: sessionId,
+                queryGeneration: queryGeneration,
+                sourceJson: sourceJson,
+                anchorRowId: anchorRowId,
+                anchorMemberIndex: anchorMemberIndex,
+                anchorFileId: anchorFileId,
+                pageLimit: pageLimit
+            )
+        }
+        return try await stage.openMediaSequence(
+            sessionId: sessionId,
+            queryGeneration: queryGeneration,
+            sourceJson: sourceJson,
+            anchorRowId: anchorRowId,
+            anchorMemberIndex: anchorMemberIndex,
+            anchorFileId: anchorFileId,
+            pageLimit: pageLimit
+        )
     }
 
     func openViewEditorDriver(existingViewId: String?, canPublishMounts: Bool) async throws -> any UiViewEditorDriver {
@@ -240,5 +853,19 @@ extension TroveUiApp: UiAppDriver {
 
     func attachManagementPairedDriver(managementToken: String, workspaceId: String) throws -> any UiManagementDriver {
         try attachManagementPaired(managementToken: managementToken, workspaceId: workspaceId)
+    }
+
+    func attachManagementPairedLibraryDriver(
+        managementNodeId: String,
+        pairedLibrary: TroveLibrary,
+        managementToken: String,
+        workspaceId: String
+    ) async throws -> any UiManagementDriver {
+        try await attachManagementPairedLibrary(
+            managementNodeId: managementNodeId,
+            pairedLibrary: pairedLibrary,
+            managementToken: managementToken,
+            workspaceId: workspaceId
+        )
     }
 }
