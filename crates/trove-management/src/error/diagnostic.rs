@@ -540,6 +540,7 @@ impl<'a> Node<'a> {
                 match error {
                     E::Closed => Leaf(Cause::plain("ingest.closed")),
                     E::Fenced => Leaf(Cause::plain("ingest.fenced")),
+                    E::HandedOff => Leaf(Cause::plain("ingest.handed_off")),
                     E::ProviderLost => Leaf(Cause::plain("plugin.crashed")),
                     E::Cancelled => Leaf(Cause::plain("ingest.cancelled")),
                     E::Capacity => Leaf(Cause::plain("ingest.capacity")),

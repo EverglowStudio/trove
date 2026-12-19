@@ -7,8 +7,8 @@
 
 use super::{
     common::{
-        ensure_private_dir, read_frame, record_detached_worker_pidfile, verify_pinned_executable,
-        write_frame,
+        ensure_private_dir, read_frame, record_detached_worker_pidfile_with_id,
+        verify_pinned_executable, write_frame,
     },
     transfer::{TransferPhase, TransferSpec, TransferState},
 };
@@ -63,6 +63,7 @@ pub enum SupervisorRequest {
     SpawnTransfer(Box<TransferSpec>),
     Status,
     BeginDrain,
+    CancelDrain,
 }
 
 /// Length-prefixed JSON RPC response returned by `WorkerSupervisor`.
@@ -277,14 +278,22 @@ async fn handle_connection(
 
         let response = match request {
             SupervisorRequest::Status => {
-                let snapshot = state.lock().expect("supervisor state lock").snapshot();
+                let snapshot = state.lock().unwrap_or_else(|e| e.into_inner()).snapshot();
                 SupervisorResponse::Status(snapshot)
             }
             SupervisorRequest::BeginDrain => {
-                let mut guard = state.lock().expect("supervisor state lock");
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
                 guard.draining = true;
                 SupervisorResponse::Draining {
                     draining: true,
+                    active_transfers: guard.active_count(),
+                }
+            }
+            SupervisorRequest::CancelDrain => {
+                let mut guard = state.lock().unwrap_or_else(|e| e.into_inner());
+                guard.draining = false;
+                SupervisorResponse::Draining {
+                    draining: false,
                     active_transfers: guard.active_count(),
                 }
             }
@@ -410,7 +419,7 @@ fn spawn_worker(
         };
     };
     if spec.detach_session {
-        record_detached_worker_pidfile(pid, pid);
+        record_detached_worker_pidfile_with_id(pid, pid, Some(&spec.transfer_id));
     }
 
     let transfer_id = spec.transfer_id.clone();
@@ -521,6 +530,18 @@ impl WorkerSupervisorClient {
             } => Ok((draining, active_transfers)),
             other => Err(SupervisorError::Invalid(format!(
                 "unexpected drain response: {other:?}"
+            ))),
+        }
+    }
+
+    pub async fn cancel_drain(&mut self) -> Result<(bool, usize), SupervisorError> {
+        match self.call(&SupervisorRequest::CancelDrain).await? {
+            SupervisorResponse::Draining {
+                draining,
+                active_transfers,
+            } => Ok((draining, active_transfers)),
+            other => Err(SupervisorError::Invalid(format!(
+                "unexpected cancel_drain response: {other:?}"
             ))),
         }
     }
@@ -719,6 +740,137 @@ mod tests {
         assert!(st_final.draining);
         // Because the child was properly reaped by wait(), kill(pid, 0) must report ESRCH (not zombie!).
         assert!(!is_pid_alive(spawned.pid));
+
+        drop(client);
+        stop.cancel();
+        sup_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn supervisor_cancel_drain_restores_spawn_while_active_transfer_continues() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_root = dir.path().join("data");
+        let cas_root = dir.path().join("cas");
+        let slots_dir = dir.path().join("slots");
+        ensure_private_dir(&data_root).unwrap();
+        ensure_private_dir(&cas_root).unwrap();
+        ensure_private_dir(&slots_dir).unwrap();
+
+        let make_gated_worker = |tag: &str| -> (PathBuf, PathBuf, PathBuf) {
+            let ready_fifo = dir.path().join(format!("ready-{tag}.fifo"));
+            let gate_fifo = dir.path().join(format!("gate-{tag}.fifo"));
+            nix::unistd::mkfifo(&ready_fifo, nix::sys::stat::Mode::from_bits_truncate(0o600))
+                .unwrap();
+            nix::unistd::mkfifo(&gate_fifo, nix::sys::stat::Mode::from_bits_truncate(0o600))
+                .unwrap();
+            let bin = dir.path().join(format!("fake-worker-{tag}"));
+            let script = format!(
+                "#!/bin/sh\n\
+                 set -eu\n\
+                 printf 'ready-{tag}\\n' > '{}'\n\
+                 read _line < '{}'\n\
+                 exit 0\n",
+                ready_fifo.display(),
+                gate_fifo.display(),
+            );
+            fs::write(&bin, script).unwrap();
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o700)).unwrap();
+            (bin, ready_fifo, gate_fifo)
+        };
+
+        let (bin1, ready1, gate1) = make_gated_worker("w1");
+        let (bin2, ready2, gate2) = make_gated_worker("w2");
+
+        let sock = slots_dir.join("worker-supervisor.sock");
+        let (active_tx, mut active_rx) = watch::channel(0usize);
+        let stop = CancellationToken::new();
+        let sup_task = tokio::spawn({
+            let sock = sock.clone();
+            let data_root = data_root.clone();
+            let cas_root = cas_root.clone();
+            let stop = stop.clone();
+            async move {
+                WorkerSupervisor::serve_with_config(
+                    &sock,
+                    &data_root,
+                    &cas_root,
+                    WorkerSupervisorConfig::default(),
+                    Some(active_tx),
+                    stop,
+                )
+                .await
+            }
+        });
+
+        let mut client = loop {
+            match WorkerSupervisorClient::connect(&sock).await {
+                Ok(c) => break c,
+                Err(_) => tokio::task::yield_now().await,
+            }
+        };
+
+        let ready1_reader = tokio::task::spawn_blocking(move || fs::read_to_string(&ready1).unwrap());
+        let w1 = client
+            .spawn_transfer(make_spec("xfer-resume-1", &data_root, &cas_root, bin1))
+            .await
+            .unwrap();
+        assert_eq!(ready1_reader.await.unwrap().trim(), "ready-w1");
+        assert!(is_pid_alive(w1.pid));
+
+        // Begin drain: rejects new transfer while worker 1 keeps running.
+        let (draining, active) = client.begin_drain().await.unwrap();
+        assert!(draining);
+        assert_eq!(active, 1);
+
+        let err = client
+            .spawn_transfer(make_spec(
+                "xfer-resume-2",
+                &data_root,
+                &cas_root,
+                bin2.clone(),
+            ))
+            .await
+            .unwrap_err();
+        assert!(err.is_draining(), "expected Draining error, got {err:?}");
+
+        // Cancel drain: clears draining without disturbing active worker 1.
+        let (draining, active) = client.cancel_drain().await.unwrap();
+        assert!(!draining);
+        assert_eq!(active, 1);
+        assert!(is_pid_alive(w1.pid));
+
+        let st_mid = client.status().await.unwrap();
+        assert!(!st_mid.draining);
+        assert_eq!(st_mid.active_transfers, 1);
+
+        // New transfer spawn now succeeds alongside worker 1.
+        let ready2_reader = tokio::task::spawn_blocking(move || fs::read_to_string(&ready2).unwrap());
+        let w2 = client
+            .spawn_transfer(make_spec("xfer-resume-2", &data_root, &cas_root, bin2))
+            .await
+            .unwrap();
+        assert_eq!(ready2_reader.await.unwrap().trim(), "ready-w2");
+        assert!(is_pid_alive(w1.pid));
+        assert!(is_pid_alive(w2.pid));
+
+        let st_both = client.status().await.unwrap();
+        assert!(!st_both.draining);
+        assert_eq!(st_both.active_transfers, 2);
+
+        // Release both workers and wait deterministically for reaper -> 0.
+        tokio::task::spawn_blocking(move || {
+            fs::write(&gate1, b"go\n").unwrap();
+            fs::write(&gate2, b"go\n").unwrap();
+        })
+        .await
+        .unwrap();
+        active_rx.wait_for(|&n| n == 0).await.unwrap();
+
+        assert!(!is_pid_alive(w1.pid));
+        assert!(!is_pid_alive(w2.pid));
+        let st_done = client.status().await.unwrap();
+        assert!(!st_done.draining);
+        assert_eq!(st_done.active_transfers, 0);
 
         drop(client);
         stop.cancel();

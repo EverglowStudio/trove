@@ -49,6 +49,8 @@ const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const HANDOFF_MAX_PAYLOAD: usize = 256 * 1024;
 const HANDOFF_MAX_FDS: usize = 8;
 const HANDOFF_IO_TIMEOUT: Duration = Duration::from_secs(5);
+const MAX_HOLD_MS: u64 = 180_000;
+const HOLD_EXPIRED_FENCED_MESSAGE: &str = "cutover hold expired before switch; backend fenced";
 const DEFAULT_CONTROL_SOCKET_NAME: &str = "ingress-control.sock";
 const DEFAULT_HANDOFF_SOCKET_NAME: &str = "ingress-handoff.sock";
 const STATE_FILE_NAME: &str = "ingress-state.json";
@@ -194,6 +196,8 @@ pub struct IngressStatus {
     pub active_connections: usize,
     pub draining: bool,
     pub held: bool,
+    #[serde(default)]
+    pub expired_fenced: bool,
 }
 
 /// Result returned by `IngressRequest::Switch`.
@@ -294,8 +298,15 @@ enum EndpointKind {
 #[derive(Clone, Copy, Debug)]
 struct HoldState {
     held: bool,
+    expired_fenced: bool,
     generation: u64,
     deadline: Option<tokio::time::Instant>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HoldWaitOutcome {
+    Proceed,
+    ExpiredFenced,
 }
 
 struct SharedIngress {
@@ -305,7 +316,6 @@ struct SharedIngress {
     slots: RwLock<BTreeMap<String, SlotEndpoints>>,
     active_slot: RwLock<String>,
     hold_tx: watch::Sender<HoldState>,
-    hold_gen: AtomicU64,
     inflight: AtomicUsize,
     active_connections: AtomicUsize,
     draining: AtomicBool,
@@ -321,8 +331,12 @@ struct SharedIngress {
 
 impl SharedIngress {
     fn status(&self) -> IngressStatus {
-        let active_slot = self.active_slot.read().expect("active slot read").clone();
-        let held = self.hold_tx.borrow().held;
+        let active_slot = self
+            .active_slot
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let hold = *self.hold_tx.borrow();
         IngressStatus {
             healthy: true,
             active_slot,
@@ -330,7 +344,8 @@ impl SharedIngress {
             inflight: self.inflight.load(Ordering::Acquire),
             active_connections: self.active_connections.load(Ordering::Acquire),
             draining: self.draining.load(Ordering::Acquire),
-            held,
+            held: hold.held,
+            expired_fenced: hold.expired_fenced,
         }
     }
 
@@ -340,44 +355,56 @@ impl SharedIngress {
         } else {
             max_ms
         };
-        let clamped_ms = effective_ms.clamp(1, 60_000);
-        let generation = self.hold_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let clamped_ms = effective_ms.clamp(1, MAX_HOLD_MS);
         let deadline = tokio::time::Instant::now() + Duration::from_millis(clamped_ms);
-        self.hold_tx.send_replace(HoldState {
-            held: true,
-            generation,
-            deadline: Some(deadline),
+        let mut generation = 0u64;
+        self.hold_tx.send_modify(|state| {
+            state.generation = state.generation.wrapping_add(1);
+            generation = state.generation;
+            state.held = true;
+            state.expired_fenced = false;
+            state.deadline = Some(deadline);
         });
         let shared = self.clone();
         tokio::spawn(async move {
             tokio::time::sleep_until(deadline).await;
-            shared.release_hold_if_generation(generation);
+            shared.expire_hold_if_generation(generation);
         });
         true
     }
 
     fn release_hold(&self) {
-        let generation = self.hold_gen.fetch_add(1, Ordering::AcqRel) + 1;
-        self.hold_tx.send_replace(HoldState {
-            held: false,
-            generation,
-            deadline: None,
+        self.hold_tx.send_modify(|state| {
+            state.generation = state.generation.wrapping_add(1);
+            state.held = false;
+            state.expired_fenced = false;
+            state.deadline = None;
         });
     }
 
-    fn release_hold_if_generation(&self, expected_gen: u64) {
-        let current = *self.hold_tx.borrow();
-        if current.held && current.generation == expected_gen {
-            self.release_hold();
-        }
+    fn expire_hold_if_generation(&self, expected_gen: u64) {
+        self.hold_tx.send_if_modified(|state| {
+            if state.held && state.generation == expected_gen {
+                state.generation = state.generation.wrapping_add(1);
+                state.held = false;
+                state.expired_fenced = true;
+                state.deadline = None;
+                true
+            } else {
+                false
+            }
+        });
     }
 
-    async fn wait_for_hold_release(&self) {
+    async fn wait_for_hold_release(&self) -> HoldWaitOutcome {
         let mut rx = self.hold_tx.subscribe();
         loop {
             let snapshot = *rx.borrow_and_update();
+            if snapshot.expired_fenced {
+                return HoldWaitOutcome::ExpiredFenced;
+            }
             if !snapshot.held {
-                return;
+                return HoldWaitOutcome::Proceed;
             }
             match snapshot.deadline {
                 Some(deadline) => {
@@ -385,15 +412,19 @@ impl SharedIngress {
                         biased;
                         changed = rx.changed() => {
                             if changed.is_err() {
-                                return;
+                                return HoldWaitOutcome::ExpiredFenced;
                             }
                         }
-                        _ = tokio::time::sleep_until(deadline) => return,
+                        _ = tokio::time::sleep_until(deadline) => {
+                            // Fail closed when the hold expires before Switch/ReleaseHold so
+                            // queued requests are never forwarded back to a demoted backend.
+                            self.expire_hold_if_generation(snapshot.generation);
+                        }
                     }
                 }
                 None => {
                     if rx.changed().await.is_err() {
-                        return;
+                        return HoldWaitOutcome::ExpiredFenced;
                     }
                 }
             }
@@ -407,26 +438,27 @@ impl SharedIngress {
     ) -> Result<IngressSwitchResult, IngressError> {
         validate_safe_id(slot, "slot name")?;
         {
-            let slots = self.slots.read().expect("slots read");
+            let slots = self.slots.read().unwrap_or_else(|e| e.into_inner());
             if !slots.contains_key(slot) {
                 return Err(IngressError::Invalid(format!(
                     "unknown backend slot '{slot}'"
                 )));
             }
         }
-        let engaged_temp_hold = !self.hold_tx.borrow().held && hold_ms > 0;
+        let prev_hold = *self.hold_tx.borrow();
+        let engaged_temp_hold = !prev_hold.held && !prev_hold.expired_fenced && hold_ms > 0;
         if engaged_temp_hold {
             self.set_hold(hold_ms);
         }
-        // Evict stale cached upstream H2 handles for the target slot so newly promoted
-        // containers never reuse pre-restart sockets, while in-flight streams on the
-        // previous slot retain their cloned senders until EOF.
+        // Evict cached upstream H2 handles on slot switch so newly promoted containers never
+        // reuse pre-restart sockets and idle connections to the outgoing slot close cleanly,
+        // while in-flight streams retain their active hyper connection driver until EOF.
         {
             let mut pool = self.h2_pool.lock().await;
-            pool.retain(|(cached_slot, _), _| cached_slot != slot);
+            pool.clear();
         }
         let prev_slot = {
-            let mut active = self.active_slot.write().expect("active slot write");
+            let mut active = self.active_slot.write().unwrap_or_else(|e| e.into_inner());
             std::mem::replace(&mut *active, slot.to_owned())
         };
         if let Err(err) = write_json_atomic(
@@ -436,7 +468,7 @@ impl SharedIngress {
                 updated_at_ms: now_ms(),
             },
         ) {
-            *self.active_slot.write().expect("active slot restore") = prev_slot;
+            *self.active_slot.write().unwrap_or_else(|e| e.into_inner()) = prev_slot;
             if engaged_temp_hold {
                 self.release_hold();
             }
@@ -1419,8 +1451,10 @@ async fn proxy_request(
 ) -> Response<ProxyBody> {
     let inflight_guard = shared.enter_inflight();
 
-    // Wait on bounded cutover hold barrier if currently active.
-    shared.wait_for_hold_release().await;
+    // Wait on bounded cutover hold barrier if currently active; fail closed if the hold expired.
+    if shared.wait_for_hold_release().await == HoldWaitOutcome::ExpiredFenced {
+        return hold_expired_response(kind, req.headers());
+    }
 
     let (slot, target) = match shared.active_target(kind) {
         Ok(pair) => pair,
@@ -1785,12 +1819,53 @@ fn prepare_h1_request(req: &mut Request<Incoming>, target: &BackendTarget) -> io
     Ok(())
 }
 
+fn is_connect_request(headers: &HeaderMap) -> bool {
+    if headers.contains_key("connect-protocol-version") {
+        return true;
+    }
+    headers
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|ct| {
+            let media = ct.split(';').next().unwrap_or("").trim();
+            media.eq_ignore_ascii_case("application/proto")
+                || media.eq_ignore_ascii_case("application/json")
+                || media.to_ascii_lowercase().starts_with("application/connect+")
+        })
+}
+
+fn hold_expired_response(kind: EndpointKind, req_headers: &HeaderMap) -> Response<ProxyBody> {
+    if matches!(kind, EndpointKind::Platform | EndpointKind::Management)
+        || is_connect_request(req_headers)
+    {
+        let body = serde_json::json!({
+            "code": "unavailable",
+            "message": HOLD_EXPIRED_FENCED_MESSAGE,
+        })
+        .to_string();
+        let mut response = Response::new(ProxyBody::Full(Full::new(Bytes::from(body))));
+        *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+        response.headers_mut().insert(
+            header::CONTENT_TYPE,
+            HeaderValue::from_static("application/json"),
+        );
+        response
+    } else {
+        error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            HOLD_EXPIRED_FENCED_MESSAGE.to_owned(),
+        )
+    }
+}
+
 fn error_response(status: StatusCode, message: String) -> Response<ProxyBody> {
-    Response::builder()
-        .status(status)
-        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
-        .body(ProxyBody::Full(Full::new(Bytes::from(message))))
-        .expect("valid error response")
+    let mut response = Response::new(ProxyBody::Full(Full::new(Bytes::from(message))));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; charset=utf-8"),
+    );
+    response
 }
 
 #[derive(Deserialize)]
@@ -1861,6 +1936,7 @@ fn build_shared_ingress(
     let tls_connector = build_tls_connector(ca_pem)?;
     let (hold_tx, _) = watch::channel(HoldState {
         held: false,
+        expired_fenced: false,
         generation: 0,
         deadline: None,
     });
@@ -1872,7 +1948,6 @@ fn build_shared_ingress(
         slots: RwLock::new(config.slots.clone()),
         active_slot: RwLock::new(active_slot),
         hold_tx,
-        hold_gen: AtomicU64::new(0),
         inflight: AtomicUsize::new(0),
         active_connections: AtomicUsize::new(0),
         draining: AtomicBool::new(false),
@@ -2961,5 +3036,727 @@ mod tests {
         drop(next_ctrl);
         next_stop.cancel();
         next_task.await.unwrap().unwrap();
+    }
+
+    async fn spawn_counting_tcp_backend(
+        tag: &'static str,
+        hits: Arc<AtomicUsize>,
+        stop: CancellationToken,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => break,
+                    accepted = listener.accept() => {
+                        let (stream, _) = match accepted {
+                            Ok(pair) => pair,
+                            Err(_) => break,
+                        };
+                        let hits = hits.clone();
+                        tokio::spawn(async move {
+                            let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
+                                let hits = hits.clone();
+                                async move {
+                                    hits.fetch_add(1, Ordering::AcqRel);
+                                    let body = Full::new(Bytes::from(format!(
+                                        "{tag}:{}",
+                                        req.uri().path()
+                                    )))
+                                    .map_err(|never| match never {})
+                                    .boxed_unsync();
+                                    Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header("x-backend", tag)
+                                            .body(body)
+                                            .unwrap(),
+                                    )
+                                }
+                            });
+                            let _ = hyper_auto::Builder::new(TokioExecutor::new())
+                                .serve_connection(TokioIo::new(stream), svc)
+                                .await;
+                        });
+                    }
+                }
+            }
+        });
+        (addr, task)
+    }
+
+    async fn spawn_counting_unix_h2_backend(
+        path: PathBuf,
+        tag: &'static str,
+        hits: Arc<AtomicUsize>,
+        stop: CancellationToken,
+    ) -> tokio::task::JoinHandle<()> {
+        let listener = UnixListener::bind(&path).unwrap();
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => break,
+                    accepted = listener.accept() => {
+                        let (stream, _) = match accepted {
+                            Ok(pair) => pair,
+                            Err(_) => break,
+                        };
+                        let hits = hits.clone();
+                        tokio::spawn(async move {
+                            let svc = hyper::service::service_fn(move |req: Request<Incoming>| {
+                                let hits = hits.clone();
+                                async move {
+                                    hits.fetch_add(1, Ordering::AcqRel);
+                                    Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .header("x-backend", tag)
+                                            .body(Full::new(Bytes::from(format!(
+                                                "{tag}:{}",
+                                                req.uri().path()
+                                            ))))
+                                            .unwrap(),
+                                    )
+                                }
+                            });
+                            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                                .serve_connection(TokioIo::new(stream), svc)
+                                .await;
+                        });
+                    }
+                }
+            }
+        })
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn hold_supports_180s_clamp_extension_past_10s_and_fail_closed_expiry() {
+        let dir = tempfile::tempdir().unwrap();
+        let slots_dir = dir.path().join("slots");
+        let analyzer_sockets_dir = dir.path().join("analyzer-sockets");
+        let client_sockets_dir = dir.path().join("client-sockets");
+        for d in [&slots_dir, &analyzer_sockets_dir, &client_sockets_dir] {
+            ensure_private_dir(d).unwrap();
+        }
+        let tls = TestTls::generate();
+        let mut slots = BTreeMap::new();
+        for name in ["blue", "green"] {
+            let slot_dir = slots_dir.join(name);
+            ensure_private_dir(&slot_dir).unwrap();
+            slots.insert(
+                name.into(),
+                SlotEndpoints {
+                    lan: BackendTarget::Unix {
+                        path: slot_dir.join("backend-http.sock"),
+                    },
+                    platform_socket: slot_dir.join("analyzer-platform.sock"),
+                    management_socket: slot_dir.join("management.sock"),
+                    account_pull_issuer: None,
+                },
+            );
+        }
+        let cfg = IngressConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            account_pull_issuer_listen: None,
+            tls_cert_pem: tls.cert_pem,
+            tls_key_pem: tls.key_pem,
+            backend_tls_ca_pem: None,
+            slots_dir,
+            analyzer_sockets_dir,
+            client_sockets_dir,
+            slots,
+            initial_slot: "blue".into(),
+            default_hold_ms: 10_000,
+            drain_grace: Duration::from_secs(5),
+            control_socket: None,
+            handoff_socket: None,
+        };
+        let shared = build_shared_ingress(&cfg, "blue".into()).unwrap();
+
+        // 1. Engage a 15s hold (> 10s), advance 11s -> still held; renew for 30s -> generation-1
+        // timer at t=15s must NOT expire or fence the renewed hold!
+        assert!(shared.set_hold(15_000));
+        let waiter = tokio::spawn({
+            let shared = shared.clone();
+            async move { shared.wait_for_hold_release().await }
+        });
+        tokio::task::yield_now().await;
+
+        tokio::time::advance(Duration::from_secs(11)).await;
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        let st = shared.status();
+        assert!(st.held);
+        assert!(!st.expired_fenced);
+
+        // Renew active hold cleanly before t=15s.
+        assert!(shared.set_hold(30_000));
+        tokio::time::advance(Duration::from_secs(10)).await;
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished());
+        let st = shared.status();
+        assert!(st.held);
+        assert!(!st.expired_fenced);
+
+        // Switching slot releases the hold cleanly with Proceed.
+        shared.switch_slot("green", 0).await.unwrap();
+        assert_eq!(waiter.await.unwrap(), HoldWaitOutcome::Proceed);
+        let st = shared.status();
+        assert_eq!(st.active_slot, "green");
+        assert!(!st.held);
+        assert!(!st.expired_fenced);
+
+        // 2. Clamp check: requesting 300_000ms clamps to MAX_HOLD_MS (180_000ms),
+        // stays held at 179s, and transitions to fail-closed expired_fenced after 180s.
+        assert!(shared.set_hold(300_000));
+        let waiter2 = tokio::spawn({
+            let shared = shared.clone();
+            async move { shared.wait_for_hold_release().await }
+        });
+        tokio::task::yield_now().await;
+
+        tokio::time::advance(Duration::from_secs(179)).await;
+        tokio::task::yield_now().await;
+        assert!(!waiter2.is_finished());
+        assert!(shared.status().held);
+        assert!(!shared.status().expired_fenced);
+
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        assert_eq!(waiter2.await.unwrap(), HoldWaitOutcome::ExpiredFenced);
+        let st = shared.status();
+        assert!(!st.held);
+        assert!(st.expired_fenced);
+
+        // New requests while fenced fail closed immediately without blocking.
+        assert_eq!(
+            shared.wait_for_hold_release().await,
+            HoldWaitOutcome::ExpiredFenced
+        );
+
+        // ReleaseHold clears expired_fenced and restores normal serving.
+        shared.release_hold();
+        let st = shared.status();
+        assert!(!st.held);
+        assert!(!st.expired_fenced);
+        assert_eq!(
+            shared.wait_for_hold_release().await,
+            HoldWaitOutcome::Proceed
+        );
+    }
+
+    #[tokio::test]
+    async fn ingress_hold_renewal_queues_and_switches_zero_writes_to_old_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let slots_dir = dir.path().join("slots");
+        let analyzer_sockets_dir = dir.path().join("analyzer-sockets");
+        let client_sockets_dir = dir.path().join("client-sockets");
+        let blue_dir = slots_dir.join("blue");
+        let green_dir = slots_dir.join("green");
+        for d in [
+            &slots_dir,
+            &analyzer_sockets_dir,
+            &client_sockets_dir,
+            &blue_dir,
+            &green_dir,
+        ] {
+            ensure_private_dir(d).unwrap();
+        }
+
+        let tls = TestTls::generate();
+        let backend_stop = CancellationToken::new();
+        let blue_hits = Arc::new(AtomicUsize::new(0));
+        let green_hits = Arc::new(AtomicUsize::new(0));
+
+        let (blue_lan, blue_lan_task) =
+            spawn_counting_tcp_backend("blue", blue_hits.clone(), backend_stop.clone()).await;
+        let (green_lan, green_lan_task) =
+            spawn_counting_tcp_backend("green", green_hits.clone(), backend_stop.clone()).await;
+
+        let blue_plat = blue_dir.join("platform.sock");
+        let blue_mgmt = blue_dir.join("management.sock");
+        let green_plat = green_dir.join("platform.sock");
+        let green_mgmt = green_dir.join("management.sock");
+        let _bp = spawn_counting_unix_h2_backend(
+            blue_plat.clone(),
+            "blue-plat",
+            blue_hits.clone(),
+            backend_stop.clone(),
+        )
+        .await;
+        let _bm = spawn_counting_unix_h2_backend(
+            blue_mgmt.clone(),
+            "blue-mgmt",
+            blue_hits.clone(),
+            backend_stop.clone(),
+        )
+        .await;
+        let _gp = spawn_counting_unix_h2_backend(
+            green_plat.clone(),
+            "green-plat",
+            green_hits.clone(),
+            backend_stop.clone(),
+        )
+        .await;
+        let _gm = spawn_counting_unix_h2_backend(
+            green_mgmt.clone(),
+            "green-mgmt",
+            green_hits.clone(),
+            backend_stop.clone(),
+        )
+        .await;
+
+        let mut slots = BTreeMap::new();
+        slots.insert(
+            "blue".into(),
+            SlotEndpoints {
+                lan: BackendTarget::Tcp {
+                    addr: blue_lan.to_string(),
+                    use_tls: false,
+                    tls_server_name: None,
+                    protocol: BackendHttpProtocol::Auto,
+                },
+                platform_socket: blue_plat,
+                management_socket: blue_mgmt,
+                account_pull_issuer: None,
+            },
+        );
+        slots.insert(
+            "green".into(),
+            SlotEndpoints {
+                lan: BackendTarget::Tcp {
+                    addr: green_lan.to_string(),
+                    use_tls: false,
+                    tls_server_name: None,
+                    protocol: BackendHttpProtocol::Auto,
+                },
+                platform_socket: green_plat,
+                management_socket: green_mgmt,
+                account_pull_issuer: None,
+            },
+        );
+
+        let config = IngressConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            account_pull_issuer_listen: None,
+            tls_cert_pem: tls.cert_pem.clone(),
+            tls_key_pem: tls.key_pem.clone(),
+            backend_tls_ca_pem: None,
+            slots_dir,
+            analyzer_sockets_dir,
+            client_sockets_dir,
+            slots,
+            initial_slot: "blue".into(),
+            default_hold_ms: 10_000,
+            drain_grace: Duration::from_secs(5),
+            control_socket: None,
+            handoff_socket: None,
+        };
+
+        let ingress_stop = CancellationToken::new();
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let ingress_task = tokio::spawn(Ingress::serve_with_ready(
+            config,
+            Some(ready_tx),
+            ingress_stop.clone(),
+        ));
+        let bound = ready_rx.await.unwrap();
+
+        let mut h2_client = connect_tls_h2(bound.listen, &tls).await;
+        let mgmt_stream = UnixStream::connect(&bound.management_socket).await.unwrap();
+        let (mgmt_h2, mgmt_conn) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(mgmt_stream))
+                .await
+                .unwrap();
+        tokio::spawn(async move {
+            let _ = mgmt_conn.await;
+        });
+
+        // Baseline request hits blue.
+        let r0 = h2_client
+            .send_request(
+                Request::builder()
+                    .uri("https://localhost/baseline")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r0.status(), StatusCode::OK);
+        assert_eq!(
+            r0.into_body().collect().await.unwrap().to_bytes(),
+            "blue:/baseline"
+        );
+        assert_eq!(blue_hits.load(Ordering::Acquire), 1);
+
+        // Engage > 10s hold (15s), queue 8 TLS writes + 2 UDS writes, renew hold to 120s,
+        // and switch to green.
+        let mut ctrl = IngressClient::connect(&bound.control_socket).await.unwrap();
+        assert!(ctrl.hold(15_000).await.unwrap());
+
+        let mut tls_handles = Vec::new();
+        for i in 0..8 {
+            let mut client = h2_client.clone();
+            tls_handles.push(tokio::spawn(async move {
+                client.ready().await.unwrap();
+                let resp = client
+                    .send_request(
+                        Request::builder()
+                            .method("POST")
+                            .uri(format!("https://localhost/write/{i}"))
+                            .body(Full::new(Bytes::new()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                String::from_utf8(bytes.to_vec()).unwrap()
+            }));
+        }
+        let mut uds_handles = Vec::new();
+        for i in 0..2 {
+            let mut client = mgmt_h2.clone();
+            uds_handles.push(tokio::spawn(async move {
+                client.ready().await.unwrap();
+                let resp = client
+                    .send_request(
+                        Request::builder()
+                            .method("POST")
+                            .uri(format!("http://localhost/mgmt-write/{i}"))
+                            .body(Full::new(Bytes::new()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                String::from_utf8(bytes.to_vec()).unwrap()
+            }));
+        }
+
+        // Wait deterministically until all 10 requests are queued in proxy_request.
+        while ctrl.status().await.unwrap().inflight < 10 {
+            tokio::task::yield_now().await;
+        }
+        // Renew the active hold cleanly and verify zero writes reached old slot blue.
+        assert!(ctrl.hold(120_000).await.unwrap());
+        assert_eq!(blue_hits.load(Ordering::Acquire), 1);
+        assert_eq!(green_hits.load(Ordering::Acquire), 0);
+
+        let switched = ctrl.switch("green", 5_000).await.unwrap();
+        assert_eq!(switched.active_slot, "green");
+        assert!(switched.switched);
+
+        for (i, handle) in tls_handles.into_iter().enumerate() {
+            assert_eq!(handle.await.unwrap(), format!("green:/write/{i}"));
+        }
+        for (i, handle) in uds_handles.into_iter().enumerate() {
+            assert_eq!(handle.await.unwrap(), format!("green-mgmt:/mgmt-write/{i}"));
+        }
+        assert_eq!(
+            blue_hits.load(Ordering::Acquire),
+            1,
+            "zero queued writes may reach old slot A"
+        );
+        assert_eq!(green_hits.load(Ordering::Acquire), 10);
+
+        drop(h2_client);
+        drop(mgmt_h2);
+        drop(ctrl);
+        ingress_stop.cancel();
+        ingress_task.await.unwrap().unwrap();
+        backend_stop.cancel();
+        blue_lan_task.await.unwrap();
+        green_lan_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ingress_hold_expiry_fails_closed_and_recovers_on_release_or_switch() {
+        let dir = tempfile::tempdir().unwrap();
+        let slots_dir = dir.path().join("slots");
+        let analyzer_sockets_dir = dir.path().join("analyzer-sockets");
+        let client_sockets_dir = dir.path().join("client-sockets");
+        let blue_dir = slots_dir.join("blue");
+        let green_dir = slots_dir.join("green");
+        for d in [
+            &slots_dir,
+            &analyzer_sockets_dir,
+            &client_sockets_dir,
+            &blue_dir,
+            &green_dir,
+        ] {
+            ensure_private_dir(d).unwrap();
+        }
+
+        let tls = TestTls::generate();
+        let backend_stop = CancellationToken::new();
+        let blue_hits = Arc::new(AtomicUsize::new(0));
+        let green_hits = Arc::new(AtomicUsize::new(0));
+
+        let (blue_lan, blue_lan_task) =
+            spawn_counting_tcp_backend("blue", blue_hits.clone(), backend_stop.clone()).await;
+        let (green_lan, green_lan_task) =
+            spawn_counting_tcp_backend("green", green_hits.clone(), backend_stop.clone()).await;
+
+        let blue_plat = blue_dir.join("platform.sock");
+        let blue_mgmt = blue_dir.join("management.sock");
+        let green_plat = green_dir.join("platform.sock");
+        let green_mgmt = green_dir.join("management.sock");
+        let _bp = spawn_counting_unix_h2_backend(
+            blue_plat.clone(),
+            "blue-plat",
+            blue_hits.clone(),
+            backend_stop.clone(),
+        )
+        .await;
+        let _bm = spawn_counting_unix_h2_backend(
+            blue_mgmt.clone(),
+            "blue-mgmt",
+            blue_hits.clone(),
+            backend_stop.clone(),
+        )
+        .await;
+        let _gp = spawn_counting_unix_h2_backend(
+            green_plat.clone(),
+            "green-plat",
+            green_hits.clone(),
+            backend_stop.clone(),
+        )
+        .await;
+        let _gm = spawn_counting_unix_h2_backend(
+            green_mgmt.clone(),
+            "green-mgmt",
+            green_hits.clone(),
+            backend_stop.clone(),
+        )
+        .await;
+
+        let mut slots = BTreeMap::new();
+        slots.insert(
+            "blue".into(),
+            SlotEndpoints {
+                lan: BackendTarget::Tcp {
+                    addr: blue_lan.to_string(),
+                    use_tls: false,
+                    tls_server_name: None,
+                    protocol: BackendHttpProtocol::Auto,
+                },
+                platform_socket: blue_plat,
+                management_socket: blue_mgmt,
+                account_pull_issuer: None,
+            },
+        );
+        slots.insert(
+            "green".into(),
+            SlotEndpoints {
+                lan: BackendTarget::Tcp {
+                    addr: green_lan.to_string(),
+                    use_tls: false,
+                    tls_server_name: None,
+                    protocol: BackendHttpProtocol::Auto,
+                },
+                platform_socket: green_plat,
+                management_socket: green_mgmt,
+                account_pull_issuer: None,
+            },
+        );
+
+        let config = IngressConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            account_pull_issuer_listen: None,
+            tls_cert_pem: tls.cert_pem.clone(),
+            tls_key_pem: tls.key_pem.clone(),
+            backend_tls_ca_pem: None,
+            slots_dir,
+            analyzer_sockets_dir,
+            client_sockets_dir,
+            slots,
+            initial_slot: "blue".into(),
+            default_hold_ms: 10_000,
+            drain_grace: Duration::from_secs(5),
+            control_socket: None,
+            handoff_socket: None,
+        };
+
+        let ingress_stop = CancellationToken::new();
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let ingress_task = tokio::spawn(Ingress::serve_with_ready(
+            config,
+            Some(ready_tx),
+            ingress_stop.clone(),
+        ));
+        let bound = ready_rx.await.unwrap();
+
+        let h2_client = connect_tls_h2(bound.listen, &tls).await;
+        let mgmt_stream = UnixStream::connect(&bound.management_socket).await.unwrap();
+        let (mut mgmt_h2, mgmt_conn) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(mgmt_stream))
+                .await
+                .unwrap();
+        tokio::spawn(async move {
+            let _ = mgmt_conn.await;
+        });
+
+        // Baseline hits on blue before hold.
+        let (s0, b0) = send_tls_h1_get(bound.listen, &tls, "/ok0").await;
+        assert_eq!(s0, StatusCode::OK);
+        assert_eq!(b0, "blue:/ok0");
+        assert_eq!(blue_hits.load(Ordering::Acquire), 1);
+
+        // Engage long hold first so all 3 requests deterministically queue before expiry.
+        let mut ctrl = IngressClient::connect(&bound.control_socket).await.unwrap();
+        assert!(ctrl.hold(30_000).await.unwrap());
+
+        let q_h2 = tokio::spawn({
+            let mut client = h2_client.clone();
+            async move {
+                client.ready().await.unwrap();
+                let resp = client
+                    .send_request(
+                        Request::builder()
+                            .method("POST")
+                            .uri("https://localhost/queued-h2")
+                            .body(Full::new(Bytes::new()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = resp.status();
+                let body = resp.into_body().collect().await.unwrap().to_bytes();
+                (status, String::from_utf8(body.to_vec()).unwrap())
+            }
+        });
+        let q_h1 = tokio::spawn({
+            let addr = bound.listen;
+            let tls_copy = TestTls {
+                cert_pem: tls.cert_pem.clone(),
+                key_pem: tls.key_pem.clone(),
+            };
+            async move { send_tls_h1_get(addr, &tls_copy, "/queued-h1").await }
+        });
+        let q_uds = tokio::spawn({
+            let mut client = mgmt_h2.clone();
+            async move {
+                client.ready().await.unwrap();
+                let resp = client
+                    .send_request(
+                        Request::builder()
+                            .method("POST")
+                            .uri("http://localhost/trove.management.v1.Management/Create")
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .header("connect-protocol-version", "1")
+                            .body(Full::new(Bytes::from_static(b"{}")))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let status = resp.status();
+                let ct = resp
+                    .headers()
+                    .get(header::CONTENT_TYPE)
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_owned();
+                let body = resp.into_body().collect().await.unwrap().to_bytes();
+                (status, ct, String::from_utf8(body.to_vec()).unwrap())
+            }
+        });
+
+        while ctrl.status().await.unwrap().inflight < 3 {
+            tokio::task::yield_now().await;
+        }
+        // Shorten the hold to 1ms so expiry fires cleanly with zero race.
+        assert!(ctrl.hold(1).await.unwrap());
+
+        let (h2_status, h2_body) = q_h2.await.unwrap();
+        assert_eq!(h2_status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(h2_body.contains(HOLD_EXPIRED_FENCED_MESSAGE));
+
+        let (h1_status, h1_body) = q_h1.await.unwrap();
+        assert_eq!(h1_status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(h1_body.contains(HOLD_EXPIRED_FENCED_MESSAGE));
+
+        let (uds_status, uds_ct, uds_body) = q_uds.await.unwrap();
+        assert_eq!(uds_status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(uds_ct, "application/json");
+        let uds_json: serde_json::Value = serde_json::from_str(&uds_body).unwrap();
+        assert_eq!(uds_json["code"], "unavailable");
+        assert_eq!(uds_json["message"], HOLD_EXPIRED_FENCED_MESSAGE);
+
+        // ZERO queued requests may have reached demoted slot blue!
+        assert_eq!(blue_hits.load(Ordering::Acquire), 1);
+        let fenced_status = ctrl.status().await.unwrap();
+        assert!(!fenced_status.held);
+        assert!(fenced_status.expired_fenced);
+
+        // Fresh post-expiry requests while fenced must also fail closed immediately.
+        let (post_h1_status, post_h1_body) =
+            send_tls_h1_get(bound.listen, &tls, "/post-expiry").await;
+        assert_eq!(post_h1_status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(post_h1_body.contains(HOLD_EXPIRED_FENCED_MESSAGE));
+
+        mgmt_h2.ready().await.unwrap();
+        let post_uds = mgmt_h2
+            .send_request(
+                Request::builder()
+                    .method("POST")
+                    .uri("http://localhost/trove.management.v1.Management/AfterExpiry")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Full::new(Bytes::from_static(b"{}")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_uds.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let post_uds_json: serde_json::Value =
+            serde_json::from_slice(&post_uds.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(post_uds_json["code"], "unavailable");
+        assert_eq!(post_uds_json["message"], HOLD_EXPIRED_FENCED_MESSAGE);
+        assert_eq!(
+            blue_hits.load(Ordering::Acquire),
+            1,
+            "zero post-expiry requests may reach demoted slot A"
+        );
+
+        // 1) Recovery via ReleaseHold restores normal serving on blue.
+        assert!(!ctrl.release_hold().await.unwrap());
+        assert!(!ctrl.status().await.unwrap().expired_fenced);
+        let (rec_status, rec_body) = send_tls_h1_get(bound.listen, &tls, "/after-release").await;
+        assert_eq!(rec_status, StatusCode::OK);
+        assert_eq!(rec_body, "blue:/after-release");
+        assert_eq!(blue_hits.load(Ordering::Acquire), 2);
+
+        // 2) Re-trigger expiry fence, then recover via Switch to green.
+        assert!(ctrl.hold(1).await.unwrap());
+        while !ctrl.status().await.unwrap().expired_fenced {
+            tokio::task::yield_now().await;
+        }
+        let (fenced2_status, _) = send_tls_h1_get(bound.listen, &tls, "/fenced-again").await;
+        assert_eq!(fenced2_status, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(blue_hits.load(Ordering::Acquire), 2);
+
+        let sw = ctrl.switch("green", 5_000).await.unwrap();
+        assert_eq!(sw.active_slot, "green");
+        assert!(!ctrl.status().await.unwrap().expired_fenced);
+
+        let (green_status, green_body) = send_tls_h1_get(bound.listen, &tls, "/after-switch").await;
+        assert_eq!(green_status, StatusCode::OK);
+        assert_eq!(green_body, "green:/after-switch");
+        assert_eq!(blue_hits.load(Ordering::Acquire), 2);
+        assert_eq!(green_hits.load(Ordering::Acquire), 1);
+
+        drop(h2_client);
+        drop(mgmt_h2);
+        drop(ctrl);
+        ingress_stop.cancel();
+        ingress_task.await.unwrap().unwrap();
+        backend_stop.cancel();
+        blue_lan_task.await.unwrap();
+        green_lan_task.await.unwrap();
     }
 }

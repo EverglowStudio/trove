@@ -389,16 +389,56 @@ pub(crate) fn decode_base64(input: &str) -> io::Result<Vec<u8>> {
 }
 
 /// Environment variable naming an optional file where detached transfer workers
-/// append `<pid> <pgid>\n` so external harnesses can deterministically reap sessions.
+/// append `<pid> <pgid> <transfer_id> <started_ms>\n` so external harnesses can
+/// prove process ownership before reaping sessions.
 pub(crate) const WORKER_PIDFILE_ENV: &str = "TROVE_ROLLING_WORKER_PIDFILE";
 
-/// Atomically append `<pid> <pgid>\n` to `TROVE_ROLLING_WORKER_PIDFILE` when configured.
-pub(crate) fn record_detached_worker_pidfile(pid: u32, pgid: u32) {
-    let Some(path) = std::env::var_os(WORKER_PIDFILE_ENV).filter(|v| !v.is_empty()) else {
-        return;
-    };
-    let path = PathBuf::from(path);
-    if regular_or_missing(&path).is_err() {
+/// Extract `<transfer_id>` from CLI arguments containing `--spec-file <path>` or
+/// `--spec <path>` (or `=`-joined forms), returning `None` if absent or unsafe.
+pub(crate) fn extract_transfer_id_from_args<I, S>(args: I) -> Option<String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut iter = args.into_iter();
+    let mut spec_path: Option<String> = None;
+    while let Some(arg) = iter.next() {
+        let s = arg.as_ref();
+        if matches!(s, "--spec-file" | "--spec") {
+            if let Some(next) = iter.next() {
+                spec_path = Some(next.as_ref().to_owned());
+                break;
+            }
+        } else if let Some(rest) = s
+            .strip_prefix("--spec-file=")
+            .or_else(|| s.strip_prefix("--spec="))
+        {
+            spec_path = Some(rest.to_owned());
+            break;
+        }
+    }
+    let spec_path = spec_path?;
+    let file_name = Path::new(&spec_path).file_name()?.to_str()?;
+    let stem = file_name
+        .strip_suffix(".spec.json")
+        .or_else(|| file_name.strip_suffix(".json"))
+        .unwrap_or(file_name);
+    if validate_safe_id(stem, "transfer_id").is_ok() {
+        Some(stem.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Atomically append `<pid> <pgid> <transfer_id_or_dash> <started_ms>\n` to `path`.
+pub(crate) fn record_detached_worker_pidfile_to(
+    path: &Path,
+    pid: u32,
+    pgid: u32,
+    transfer_id: Option<&str>,
+    started_ms: i64,
+) {
+    if regular_or_missing(path).is_err() {
         return;
     }
     let Ok(mut file) = OpenOptions::new()
@@ -406,17 +446,42 @@ pub(crate) fn record_detached_worker_pidfile(pid: u32, pgid: u32) {
         .append(true)
         .mode(0o600)
         .custom_flags(nix::libc::O_NOFOLLOW)
-        .open(&path)
+        .open(path)
     else {
         return;
     };
     if file.lock().is_err() {
         return;
     }
-    let line = format!("{pid} {pgid}\n");
+    let tid = transfer_id
+        .filter(|id| validate_safe_id(id, "transfer_id").is_ok())
+        .unwrap_or("-");
+    let started_ms = started_ms.max(0);
+    let line = format!("{pid} {pgid} {tid} {started_ms}\n");
     let _ = file.write_all(line.as_bytes());
     let _ = file.flush();
     let _ = file.unlock();
+}
+
+/// Atomically append `<pid> <pgid> <transfer_id_or_dash> <started_ms>\n` to
+/// `TROVE_ROLLING_WORKER_PIDFILE` when configured.
+pub(crate) fn record_detached_worker_pidfile_with_id(
+    pid: u32,
+    pgid: u32,
+    transfer_id: Option<&str>,
+) {
+    let Some(path) = std::env::var_os(WORKER_PIDFILE_ENV).filter(|v| !v.is_empty()) else {
+        return;
+    };
+    record_detached_worker_pidfile_to(&PathBuf::from(path), pid, pgid, transfer_id, now_ms());
+}
+
+/// Atomically append `<pid> <pgid> <transfer_id_or_dash> <started_ms>\n` to
+/// `TROVE_ROLLING_WORKER_PIDFILE` when configured, inferring `<transfer_id>` from
+/// `--spec-file` / `--spec` in the current process arguments when present.
+pub(crate) fn record_detached_worker_pidfile(pid: u32, pgid: u32) {
+    let inferred = extract_transfer_id_from_args(std::env::args());
+    record_detached_worker_pidfile_with_id(pid, pgid, inferred.as_deref());
 }
 
 /// Unix socket path guard backed by [`weft_host::BoundSocket`] that can be disarmed on
@@ -490,5 +555,79 @@ mod tests {
         assert!(decode_base64("abc").is_err());
         assert!(decode_base64("ab=c").is_err());
         assert!(decode_base64("====").is_err());
+    }
+
+    #[test]
+    fn worker_pidfile_records_four_field_ownership_entries_and_extracts_transfer_id() {
+        assert_eq!(
+            extract_transfer_id_from_args([
+                "trove-nas",
+                "transfer-worker",
+                "--spec-file",
+                "/volume/library/transfers/xfer-abc_123.spec.json",
+            ]),
+            Some("xfer-abc_123".to_owned())
+        );
+        assert_eq!(
+            extract_transfer_id_from_args([
+                "trove-nas",
+                "transfer-worker",
+                "--spec-file=/tmp/t/xfer.99.spec.json",
+            ]),
+            Some("xfer.99".to_owned())
+        );
+        assert_eq!(
+            extract_transfer_id_from_args(["trove-nas", "transfer-worker", "--spec", "/tmp/id1.json"]),
+            Some("id1".to_owned())
+        );
+        assert_eq!(
+            extract_transfer_id_from_args(["trove-nas", "run", "--slot", "blue"]),
+            None
+        );
+        assert_eq!(
+            extract_transfer_id_from_args(["trove-nas", "--spec-file", "/tmp/bad space.spec.json"]),
+            None
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let pidfile = dir.path().join("workers.pids");
+        record_detached_worker_pidfile_to(&pidfile, 4242, 4242, Some("xfer-1"), 1_735_000_000_123);
+        record_detached_worker_pidfile_to(&pidfile, 5353, 5350, None, 1_735_000_000_456);
+        record_detached_worker_pidfile_to(
+            &pidfile,
+            6464,
+            6464,
+            Some("bad/transfer id"),
+            1_735_000_000_789,
+        );
+
+        let mode = fs::symlink_metadata(&pidfile).unwrap().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        let content = fs::read_to_string(&pidfile).unwrap();
+        let lines: Vec<&str> = content.lines().collect();
+        assert_eq!(
+            lines,
+            vec![
+                "4242 4242 xfer-1 1735000000123",
+                "5353 5350 - 1735000000456",
+                "6464 6464 - 1735000000789",
+            ]
+        );
+        for line in &lines {
+            let fields: Vec<&str> = line.split(' ').collect();
+            assert_eq!(fields.len(), 4);
+            assert!(fields[0].parse::<u32>().is_ok());
+            assert!(fields[1].parse::<u32>().is_ok());
+            assert!(!fields[2].is_empty());
+            assert!(fields[3].parse::<u64>().is_ok());
+        }
+
+        // Refuse symlink pidfiles without following them.
+        let target = dir.path().join("real-target");
+        fs::write(&target, b"untouched\n").unwrap();
+        let link = dir.path().join("link.pids");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        record_detached_worker_pidfile_to(&link, 9999, 9999, Some("xfer-link"), 1_735_000_001_000);
+        assert_eq!(fs::read_to_string(&target).unwrap(), "untouched\n");
     }
 }

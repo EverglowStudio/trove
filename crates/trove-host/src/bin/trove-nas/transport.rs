@@ -755,6 +755,7 @@ impl Drop for CounterGuard {
 
 struct TrackedFileHttpBody {
     inner: FileHttpBody,
+    progress: Arc<AtomicU64>,
     _guard: CounterGuard,
 }
 
@@ -766,7 +767,15 @@ impl Body for TrackedFileHttpBody {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
-        Pin::new(&mut self.inner).poll_frame(cx)
+        let poll = Pin::new(&mut self.inner).poll_frame(cx);
+        if let Poll::Ready(Some(Ok(ref frame))) = poll
+            && let Some(data) = frame.data_ref()
+            && !data.is_empty()
+        {
+            self.progress
+                .fetch_add(data.len() as u64, Ordering::AcqRel);
+        }
+        poll
     }
 
     fn is_end_stream(&self) -> bool {
@@ -787,6 +796,7 @@ async fn serve_authenticated_unix_http(
     stop: CancellationToken,
     grace: Duration,
 ) -> io::Result<()> {
+    let stream_progress = Arc::new(AtomicU64::new(0));
     let mut connections = JoinSet::new();
     let result = loop {
         tokio::select! {
@@ -799,6 +809,7 @@ async fn serve_authenticated_unix_http(
                 let token = token.clone();
                 let files = files.clone();
                 let attribution = attribution.clone();
+                let progress = stream_progress.clone();
                 let cancelled = stop.clone();
                 connections.spawn(async move {
                     attribution.active_connections.fetch_add(1, Ordering::AcqRel);
@@ -808,6 +819,7 @@ async fn serve_authenticated_unix_http(
                         let token = token.clone();
                         let files = files.clone();
                         let attribution = attribution.clone();
+                        let progress = progress.clone();
                         async move {
                             Ok::<_, Infallible>(
                                 handle_authenticated_backend_request(
@@ -816,6 +828,7 @@ async fn serve_authenticated_unix_http(
                                     &token,
                                     files.as_ref(),
                                     attribution,
+                                    progress,
                                 )
                                 .await,
                             )
@@ -837,7 +850,13 @@ async fn serve_authenticated_unix_http(
     };
     drop(listener);
     stop.cancel();
-    drain_join_set(&mut connections, grace).await;
+    drain_join_set_with_activity(
+        &mut connections,
+        grace,
+        &attribution.inflight_requests,
+        &stream_progress,
+    )
+    .await;
     result
 }
 
@@ -853,12 +872,42 @@ async fn drain_join_set(connections: &mut JoinSet<()>, grace: Duration) {
     }
 }
 
+async fn drain_join_set_with_activity(
+    connections: &mut JoinSet<()>,
+    grace: Duration,
+    inflight_requests: &AtomicU64,
+    stream_progress: &AtomicU64,
+) {
+    let mut last_progress = stream_progress.load(Ordering::Acquire);
+    loop {
+        if tokio::time::timeout(grace, async {
+            while connections.join_next().await.is_some() {}
+        })
+        .await
+        .is_ok()
+        {
+            return;
+        }
+        let now_progress = stream_progress.load(Ordering::Acquire);
+        if inflight_requests.load(Ordering::Acquire) > 0 && now_progress != last_progress {
+            // Active FileHttp or streaming RPC responses are still delivering bytes; extend
+            // graceful drain so long media streams complete without forced truncation.
+            last_progress = now_progress;
+            continue;
+        }
+        connections.abort_all();
+        while connections.join_next().await.is_some() {}
+        return;
+    }
+}
+
 async fn handle_authenticated_backend_request(
     request: Request<Incoming>,
     service: Arc<RwLock<weft_core::rpc::Service>>,
     token: &str,
     files: Option<&(FileStore, FileHttp)>,
     attribution: Arc<AttributionState>,
+    stream_progress: Arc<AtomicU64>,
 ) -> Response<TrackedFileHttpBody> {
     attribution.inflight_requests.fetch_add(1, Ordering::AcqRel);
     let inflight_guard = CounterGuard(attribution.inflight_requests.clone());
@@ -975,6 +1024,7 @@ async fn handle_authenticated_backend_request(
         parts,
         TrackedFileHttpBody {
             inner: body,
+            progress: stream_progress,
             _guard: inflight_guard,
         },
     )
@@ -1162,5 +1212,232 @@ mod tests {
         server.await.unwrap().unwrap();
         assert_eq!(attribution.inflight_requests(), 0);
         assert_eq!(attribution.active_connections(), 0);
+    }
+
+    #[tokio::test]
+    async fn rolling_file_http_stream_keeps_inflight_elevated_through_demotion_and_delivers_exact_bytes()
+    {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let cas_dir = dir.path().join("cas");
+        let store = FileStore::open(&cas_dir).unwrap();
+
+        // Write a 1 MiB deterministic payload so streaming spans multiple 64 KiB chunks and
+        // deterministically pauses on HTTP/2 flow control until the client drains frames.
+        let payload: Vec<u8> = (0..(1024 * 1024))
+            .map(|i: usize| ((i.wrapping_mul(31).wrapping_add(7)) & 0xff) as u8)
+            .collect();
+        let src = dir.path().join("media.bin");
+        fs::write(&src, &payload).unwrap();
+        let manifest = store.import_file(&src).unwrap();
+
+        let signing_key = [0x42u8; 32];
+        let file_http = FileHttp::with_signing_key(store.clone(), signing_key);
+        let ticket = file_http
+            .issue_read(&manifest.hash, Duration::from_secs(60))
+            .await
+            .unwrap();
+
+        let sock = dir.path().join("backend-http.sock");
+        let (bound, listener) = weft_host::BoundSocket::bind(&sock).unwrap();
+        let attribution = Arc::new(AttributionState {
+            instance_id: "inst-blue-stream".into(),
+            build_digest: "sha256:stream".into(),
+            writer_epoch: Arc::new(AtomicU64::new(5)),
+            inflight_requests: Arc::new(AtomicU64::new(0)),
+            active_connections: Arc::new(AtomicU64::new(0)),
+        });
+        let service = Arc::new(RwLock::new(weft_core::rpc::configured_service(
+            connectrpc::Router::new(),
+        )));
+        let token: Arc<str> = "b".repeat(48).into();
+        let stop = CancellationToken::new();
+
+        let server = tokio::spawn({
+            let service = service.clone();
+            let token = token.clone();
+            let store = store.clone();
+            let file_http = file_http.clone();
+            let attribution = attribution.clone();
+            let stop = stop.clone();
+            async move {
+                let _bound = bound;
+                serve_authenticated_unix_http(
+                    listener,
+                    service,
+                    token,
+                    Some((store, file_http)),
+                    attribution,
+                    stop,
+                    Duration::from_secs(5),
+                )
+                .await
+            }
+        });
+
+        let stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        let mut h2_builder = hyper::client::conn::http2::Builder::new(TokioExecutor::new());
+        h2_builder
+            .initial_stream_window_size(Some(65_535u32))
+            .initial_connection_window_size(Some(65_535u32));
+        let (mut sender, conn) = h2_builder
+            .handshake(TokioIo::new(stream))
+            .await
+            .unwrap();
+        let conn_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        let req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("http://localhost{}", ticket.path))
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let mut resp = sender.send_request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Read only the first frame; HTTP/2 flow control pauses the remaining ~960 KiB.
+        let mut received = Vec::with_capacity(payload.len());
+        let first = resp
+            .body_mut()
+            .frame()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap();
+        received.extend_from_slice(&first);
+        assert!(received.len() < payload.len());
+        assert_eq!(
+            attribution.inflight_requests(),
+            1,
+            "inflight_requests must remain elevated while FileHttp response body is streaming"
+        );
+        assert_eq!(attribution.active_connections(), 1);
+
+        // Simulate host demotion: CAS becomes strictly read-only, while active reads survive.
+        store.set_writer_fence(weft_core::files::FileWriterFence::ReadOnly);
+
+        while received.len() < 512 * 1024 {
+            let chunk = resp
+                .body_mut()
+                .frame()
+                .await
+                .unwrap()
+                .unwrap()
+                .into_data()
+                .unwrap();
+            received.extend_from_slice(&chunk);
+        }
+        assert_eq!(
+            attribution.inflight_requests(),
+            1,
+            "inflight_requests must stay elevated mid-stream after demotion"
+        );
+        assert_eq!(attribution.active_connections(), 1);
+
+        // Trigger graceful shutdown while stream is still mid-flight: must NOT abort stream.
+        stop.cancel();
+
+        while let Some(frame) = resp.body_mut().frame().await {
+            let frame = frame.unwrap();
+            if let Some(data) = frame.data_ref() {
+                received.extend_from_slice(data);
+            }
+        }
+        assert_eq!(received.len(), payload.len());
+        assert_eq!(received, payload);
+
+        drop(resp);
+        drop(sender);
+        let _ = conn_task.await;
+        server.await.unwrap().unwrap();
+        assert_eq!(attribution.inflight_requests(), 0);
+        assert_eq!(attribution.active_connections(), 0);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn drain_join_set_with_activity_survives_long_progressing_stream_and_aborts_stalled() {
+        let inflight = Arc::new(AtomicU64::new(0));
+        let progress = Arc::new(AtomicU64::new(0));
+        let (chunk_tx, mut chunk_rx) = tokio::sync::mpsc::channel::<u64>(4);
+        let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let mut connections = JoinSet::new();
+        {
+            let inflight = inflight.clone();
+            let progress = progress.clone();
+            let completed = completed.clone();
+            connections.spawn(async move {
+                inflight.fetch_add(1, Ordering::AcqRel);
+                let _guard = CounterGuard(inflight);
+                while let Some(bytes) = chunk_rx.recv().await {
+                    progress.fetch_add(bytes, Ordering::AcqRel);
+                }
+                completed.store(true, Ordering::Release);
+            });
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(inflight.load(Ordering::Acquire), 1);
+
+        let drain_task = tokio::spawn({
+            let inflight = inflight.clone();
+            let progress = progress.clone();
+            async move {
+                drain_join_set_with_activity(
+                    &mut connections,
+                    Duration::from_secs(30),
+                    &inflight,
+                    &progress,
+                )
+                .await;
+            }
+        });
+
+        // Stream chunks spaced 20s apart spanning > 60s total (> 2x grace of 30s).
+        for _ in 0..4 {
+            tokio::time::advance(Duration::from_secs(20)).await;
+            tokio::task::yield_now().await;
+            assert!(!drain_task.is_finished());
+            chunk_tx.send(65_536).await.unwrap();
+            tokio::task::yield_now().await;
+        }
+        drop(chunk_tx);
+        drain_task.await.unwrap();
+        assert!(completed.load(Ordering::Acquire));
+        assert_eq!(inflight.load(Ordering::Acquire), 0);
+
+        // Stalled stream (inflight = 1, zero byte progress for a full grace interval) IS aborted.
+        let mut stalled_connections = JoinSet::new();
+        let stalled_done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        {
+            let inflight = inflight.clone();
+            let stalled_done = stalled_done.clone();
+            stalled_connections.spawn(async move {
+                inflight.fetch_add(1, Ordering::AcqRel);
+                let _guard = CounterGuard(inflight);
+                std::future::pending::<()>().await;
+                stalled_done.store(true, Ordering::Release);
+            });
+        }
+        tokio::task::yield_now().await;
+        assert_eq!(inflight.load(Ordering::Acquire), 1);
+
+        let stall_drain = tokio::spawn({
+            let inflight = inflight.clone();
+            let progress = progress.clone();
+            async move {
+                drain_join_set_with_activity(
+                    &mut stalled_connections,
+                    Duration::from_secs(30),
+                    &inflight,
+                    &progress,
+                )
+                .await;
+            }
+        });
+        tokio::time::advance(Duration::from_secs(31)).await;
+        stall_drain.await.unwrap();
+        assert!(!stalled_done.load(Ordering::Acquire));
+        assert_eq!(inflight.load(Ordering::Acquire), 0);
     }
 }

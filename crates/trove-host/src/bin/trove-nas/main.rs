@@ -34,7 +34,8 @@ use {
     runtime::{NasHost, RollingOptions},
     std::{
         collections::BTreeMap,
-        path::{Path, PathBuf},
+        net::SocketAddr,
+        path::{Component, Path, PathBuf},
         sync::{
             Arc,
             atomic::{AtomicBool, Ordering},
@@ -71,6 +72,111 @@ fn parse_rolling_slot(value: &str) -> std::result::Result<String, &'static str> 
     } else {
         Err("slot must be 'blue', 'green', or 'primary'")
     }
+}
+
+#[cfg(unix)]
+fn parse_loopback_addr(value: &str) -> std::result::Result<SocketAddr, &'static str> {
+    let addr: SocketAddr = value
+        .parse()
+        .map_err(|_| "expected a loopback socket address (for example '127.0.0.1:8788')")?;
+    if !addr.ip().is_loopback() {
+        return Err("health listen address must be a loopback address");
+    }
+    Ok(addr)
+}
+
+#[cfg(unix)]
+fn resolve_ingress_health_listen(
+    cli: Option<SocketAddr>,
+    env_val: Option<&str>,
+    config_health_listen: SocketAddr,
+) -> Result<SocketAddr> {
+    let addr = if let Some(addr) = cli {
+        addr
+    } else if let Some(raw) = env_val.map(str::trim).filter(|s| !s.is_empty()) {
+        raw.parse::<SocketAddr>()
+            .map_err(|_| Error::Invalid("TROVE_INGRESS_HEALTH_LISTEN must be a valid SocketAddr"))?
+    } else {
+        config_health_listen
+    };
+    if !addr.ip().is_loopback() {
+        return Err(Error::Invalid(
+            "ingress health_listen must be a loopback address",
+        ));
+    }
+    Ok(addr)
+}
+
+#[cfg(unix)]
+fn read_committed_supervisor_socket(slots_dir: &Path) -> Option<PathBuf> {
+    #[derive(serde::Deserialize)]
+    struct CommittedSlot {
+        #[serde(default)]
+        active_supervisor_socket: Option<String>,
+    }
+    let committed_path = slots_dir.join("committed-slot.json");
+    let meta = std::fs::symlink_metadata(&committed_path).ok()?;
+    if !meta.is_file() || meta.file_type().is_symlink() {
+        return None;
+    }
+    let bytes = std::fs::read(&committed_path).ok()?;
+    let committed: CommittedSlot = serde_json::from_slice(&bytes).ok()?;
+    let raw = committed.active_supervisor_socket?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.contains(['\0', '\n', '\r']) {
+        return None;
+    }
+    let candidate = PathBuf::from(trimmed);
+    if !candidate.is_absolute()
+        || candidate
+            .components()
+            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+    {
+        return None;
+    }
+    let parent = candidate.parent()?;
+    let same_dir = parent == slots_dir
+        || std::fs::canonicalize(parent)
+            .ok()
+            .zip(std::fs::canonicalize(slots_dir).ok())
+            .is_some_and(|(a, b)| a == b);
+    if !same_dir {
+        return None;
+    }
+    let name = candidate.file_name()?.to_str()?;
+    if name.is_empty()
+        || name.len() > 128
+        || name.starts_with('.')
+        || name.contains("..")
+        || !name.ends_with(".sock")
+        || !name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return None;
+    }
+    if let Ok(sock_meta) = std::fs::symlink_metadata(&candidate)
+        && sock_meta.file_type().is_symlink()
+    {
+        return None;
+    }
+    Some(candidate)
+}
+
+#[cfg(unix)]
+fn resolve_run_worker_supervisor_socket(
+    slots_dir: &Path,
+    cli_socket: Option<PathBuf>,
+    env_socket: Option<&str>,
+) -> Option<PathBuf> {
+    read_committed_supervisor_socket(slots_dir)
+        .or(cli_socket)
+        .or_else(|| {
+            env_socket
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
 }
 
 #[cfg(unix)]
@@ -134,6 +240,9 @@ enum Command {
         /// Graceful drain budget in seconds after shutdown or handoff (default: 30).
         #[arg(long, default_value_t = DEFAULT_DRAIN_GRACE_SECS)]
         drain_grace_secs: u64,
+        /// Loopback HTTP health listen address (also respects TROVE_INGRESS_HEALTH_LISTEN).
+        #[arg(long, value_parser = parse_loopback_addr)]
+        health_listen: Option<SocketAddr>,
     },
     /// Run the decoupled UDS supervisor spawning and reaping detached transfer workers.
     #[command(name = "worker-supervisor")]
@@ -291,6 +400,41 @@ fn resolve_host_socket(
 }
 
 #[cfg(unix)]
+fn resolve_supervisor_control_socket(
+    data_root: &Path,
+    supervisor_socket: Option<PathBuf>,
+    rollout_socket: Option<PathBuf>,
+    slots_dir: Option<PathBuf>,
+    hints: &Pid1Hints,
+) -> PathBuf {
+    supervisor_socket
+        .or(rollout_socket)
+        .or_else(|| hints.supervisor_socket.clone())
+        .or_else(|| {
+            std::env::var("TROVE_NAS_WORKER_SUPERVISOR_SOCKET")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+        })
+        .unwrap_or_else(|| {
+            let resolved_slots = default_slots_dir(data_root, slots_dir, hints);
+            if let Some(committed) = read_committed_supervisor_socket(&resolved_slots) {
+                return committed;
+            }
+            let default_sock = resolved_slots.join("worker-supervisor.sock");
+            let next_sock = resolved_slots.join("worker-supervisor-next.sock");
+            if default_sock.exists() {
+                default_sock
+            } else if next_sock.exists() {
+                next_sock
+            } else {
+                default_sock
+            }
+        })
+}
+
+#[cfg(unix)]
 fn resolve_rollout_command(
     data_root: &Path,
     socket: Option<PathBuf>,
@@ -370,30 +514,30 @@ fn resolve_rollout_command(
             )
         }
         RolloutCmd::WorkerSupervisorDrain { supervisor_socket } => {
-            let resolved = supervisor_socket
-                .or(socket)
-                .or_else(|| hints.supervisor_socket.clone())
-                .or_else(|| {
-                    std::env::var("TROVE_NAS_WORKER_SUPERVISOR_SOCKET")
-                        .ok()
-                        .map(|s| s.trim().to_owned())
-                        .filter(|s| !s.is_empty())
-                        .map(PathBuf::from)
-                })
-                .unwrap_or_else(|| {
-                    let resolved_slots = default_slots_dir(data_root, slots_dir, hints);
-                    let default_sock = resolved_slots.join("worker-supervisor.sock");
-                    let next_sock = resolved_slots.join("worker-supervisor-next.sock");
-                    if default_sock.exists() {
-                        default_sock
-                    } else if next_sock.exists() {
-                        next_sock
-                    } else {
-                        default_sock
-                    }
-                });
+            let resolved = resolve_supervisor_control_socket(
+                data_root,
+                supervisor_socket,
+                socket,
+                slots_dir,
+                hints,
+            );
             (
                 RolloutCmd::WorkerSupervisorDrain {
+                    supervisor_socket: Some(resolved.clone()),
+                },
+                resolved,
+            )
+        }
+        RolloutCmd::WorkerSupervisorResume { supervisor_socket } => {
+            let resolved = resolve_supervisor_control_socket(
+                data_root,
+                supervisor_socket,
+                socket,
+                slots_dir,
+                hints,
+            );
+            (
+                RolloutCmd::WorkerSupervisorResume {
                     supervisor_socket: Some(resolved.clone()),
                 },
                 resolved,
@@ -533,6 +677,7 @@ async fn execute(args: Args) -> Result<()> {
             handoff_receive,
             initial_slot,
             drain_grace_secs,
+            health_listen,
         } => {
             return run_ingress(
                 config,
@@ -542,6 +687,7 @@ async fn execute(args: Args) -> Result<()> {
                 handoff_receive,
                 initial_slot,
                 Duration::from_secs(drain_grace_secs.max(1)),
+                health_listen,
                 signals,
             )
             .await;
@@ -618,27 +764,34 @@ async fn execute(args: Args) -> Result<()> {
 
             let host = if rolling_mode {
                 let effective_slot = resolved_slot.unwrap_or_else(|| "primary".to_owned());
-                let resolved_slots_dir = slots_dir.unwrap_or_else(|| {
-                    let container_slots = Path::new("/slots");
-                    if container_slots.is_dir() {
-                        container_slots.to_path_buf()
-                    } else {
-                        config.data_root.join("slots")
-                    }
-                });
+                let resolved_slots_dir = slots_dir
+                    .or_else(|| {
+                        std::env::var("TROVE_NAS_SLOTS_DIR")
+                            .ok()
+                            .map(|s| s.trim().to_owned())
+                            .filter(|s| !s.is_empty())
+                            .map(PathBuf::from)
+                    })
+                    .unwrap_or_else(|| {
+                        let container_slots = Path::new("/slots");
+                        if container_slots.is_dir() {
+                            container_slots.to_path_buf()
+                        } else {
+                            config.data_root.join("slots")
+                        }
+                    });
                 let resolved_digest = build_digest.or_else(|| {
                     std::env::var("TROVE_NAS_BUILD_DIGEST")
                         .ok()
                         .map(|s| s.trim().to_owned())
                         .filter(|s| !s.is_empty())
                 });
-                let resolved_supervisor = worker_supervisor_socket.or_else(|| {
-                    std::env::var("TROVE_NAS_WORKER_SUPERVISOR_SOCKET")
-                        .ok()
-                        .map(|s| s.trim().to_owned())
-                        .filter(|s| !s.is_empty())
-                        .map(PathBuf::from)
-                });
+                let env_supervisor = std::env::var("TROVE_NAS_WORKER_SUPERVISOR_SOCKET").ok();
+                let resolved_supervisor = resolve_run_worker_supervisor_socket(
+                    &resolved_slots_dir,
+                    worker_supervisor_socket,
+                    env_supervisor.as_deref(),
+                );
                 let options = RollingOptions {
                     slot: effective_slot,
                     standby,
@@ -717,8 +870,16 @@ async fn run_ingress(
     handoff_receive: bool,
     initial_slot: String,
     drain_grace: Duration,
+    health_listen: Option<SocketAddr>,
     mut signals: weft_host::Signals,
 ) -> Result<()> {
+    let env_health_listen = std::env::var("TROVE_INGRESS_HEALTH_LISTEN").ok();
+    let effective_health_listen = resolve_ingress_health_listen(
+        health_listen,
+        env_health_listen.as_deref(),
+        config.health_listen,
+    )?;
+
     let tls_cfg = config.clone();
     let (tls_cert_pem, tls_key_pem) =
         tokio::task::spawn_blocking(move || tls_cfg.read_tls_pem()).await??;
@@ -760,7 +921,7 @@ async fn run_ingress(
         handoff_socket: None,
     };
 
-    let health_listener = tokio::net::TcpListener::bind(config.health_listen)
+    let health_listener = tokio::net::TcpListener::bind(effective_health_listen)
         .await
         .map_err(|e| Error::io("bind ingress health listener", e))?;
     let health_addr = health_listener
@@ -1422,4 +1583,593 @@ fn pid1_hints_and_rollout_socket_resolution_disambiguate_shared_slots_containers
             supervisor_socket: Some(p)
         } if p == PathBuf::from("/slots/worker-supervisor-abc123.sock")
     ));
+
+    let (resume_cmd, resume_sock) = resolve_rollout_command(
+        data_root,
+        None,
+        Some(PathBuf::from("/slots")),
+        trove_host::nas_rollout::Command::WorkerSupervisorResume {
+            supervisor_socket: None,
+        },
+        &sup_hints,
+    );
+    assert_eq!(
+        resume_sock,
+        PathBuf::from("/slots/worker-supervisor-abc123.sock")
+    );
+    assert!(matches!(
+        resume_cmd,
+        trove_host::nas_rollout::Command::WorkerSupervisorResume {
+            supervisor_socket: Some(p)
+        } if p == PathBuf::from("/slots/worker-supervisor-abc123.sock")
+    ));
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn ingress_health_listen_and_supervisor_resume_cli_and_committed_socket_resolution() {
+    use trove_host::nas_rollout::Command as RC;
+
+    // 1. CLI parsing for `trove-nas ingress --health-listen` and loopback validation.
+    let parsed_ingress = Args::try_parse_from([
+        "trove-nas",
+        "--config",
+        "/config/nas.json",
+        "ingress",
+        "--slots-dir",
+        "/slots",
+        "--analyzer-sockets-dir",
+        "/analyzer-sockets",
+        "--client-sockets-dir",
+        "/client-sockets",
+        "--health-listen",
+        "127.0.0.1:18788",
+        "--handoff-receive",
+    ])
+    .unwrap();
+    let Command::Ingress { health_listen, .. } = parsed_ingress.command else {
+        panic!("expected Ingress");
+    };
+    assert_eq!(health_listen, Some("127.0.0.1:18788".parse().unwrap()));
+
+    assert!(
+        Args::try_parse_from([
+            "trove-nas",
+            "--config",
+            "/config/nas.json",
+            "ingress",
+            "--slots-dir",
+            "/slots",
+            "--analyzer-sockets-dir",
+            "/analyzer-sockets",
+            "--client-sockets-dir",
+            "/client-sockets",
+            "--health-listen",
+            "0.0.0.0:18788",
+        ])
+        .is_err(),
+        "non-loopback --health-listen must be rejected"
+    );
+
+    // Resolution precedence: CLI > TROVE_INGRESS_HEALTH_LISTEN > config.health_listen.
+    let cfg_addr: SocketAddr = "127.0.0.1:8788".parse().unwrap();
+    let cli_addr: SocketAddr = "127.0.0.1:18788".parse().unwrap();
+    assert_eq!(
+        resolve_ingress_health_listen(Some(cli_addr), Some("127.0.0.1:28788"), cfg_addr).unwrap(),
+        cli_addr
+    );
+    assert_eq!(
+        resolve_ingress_health_listen(None, Some("127.0.0.1:28788"), cfg_addr).unwrap(),
+        "127.0.0.1:28788".parse::<SocketAddr>().unwrap()
+    );
+    assert_eq!(
+        resolve_ingress_health_listen(None, None, cfg_addr).unwrap(),
+        cfg_addr
+    );
+    assert!(resolve_ingress_health_listen(None, Some("0.0.0.0:18788"), cfg_addr).is_err());
+    assert!(resolve_ingress_health_listen(None, Some("not-an-addr"), cfg_addr).is_err());
+
+    // 2. CLI parsing for `ingress-hold` up to 180_000ms and `worker-supervisor-resume`.
+    assert!(matches!(
+        parse_rollout(&["ingress-hold", "--max-ms", "180000"])
+            .unwrap()
+            .command,
+        Command::Rollout {
+            command: RC::IngressHold {
+                max_ms: 180_000,
+                control_socket: None
+            },
+            ..
+        }
+    ));
+    assert!(parse_rollout(&["ingress-hold", "--max-ms", "180001"]).is_err());
+
+    assert!(matches!(
+        parse_rollout(&["worker-supervisor-resume"]).unwrap().command,
+        Command::Rollout {
+            command: RC::WorkerSupervisorResume {
+                supervisor_socket: None
+            },
+            ..
+        }
+    ));
+    assert!(matches!(
+        parse_rollout(&[
+            "worker-supervisor-resume",
+            "--socket",
+            "/slots/worker-supervisor-next.sock",
+        ])
+        .unwrap()
+        .command,
+        Command::Rollout {
+            command: RC::WorkerSupervisorResume {
+                supervisor_socket: Some(p)
+            },
+            ..
+        } if p == PathBuf::from("/slots/worker-supervisor-next.sock")
+    ));
+    assert!(matches!(
+        parse_rollout(&[
+            "worker-supervisor-resume",
+            "--supervisor-socket",
+            "/slots/worker-supervisor-next.sock",
+        ])
+        .unwrap()
+        .command,
+        Command::Rollout {
+            command: RC::WorkerSupervisorResume {
+                supervisor_socket: Some(p)
+            },
+            ..
+        } if p == PathBuf::from("/slots/worker-supervisor-next.sock")
+    ));
+
+    // 3. `resolve_run_worker_supervisor_socket` prefers committed-slot.json over stale env/CLI
+    // and rejects unsafe paths outside slots_dir.
+    let dir = tempfile::tempdir().unwrap();
+    let slots_dir = dir.path().join("slots");
+    std::fs::create_dir_all(&slots_dir).unwrap();
+    let stale_env = slots_dir.join("worker-supervisor.sock");
+    let upgraded_sock = slots_dir.join("worker-supervisor-next.sock");
+
+    // Without committed-slot.json: falls back to CLI then env.
+    assert_eq!(
+        resolve_run_worker_supervisor_socket(
+            &slots_dir,
+            None,
+            Some(&stale_env.to_string_lossy()),
+        ),
+        Some(stale_env.clone())
+    );
+
+    // With valid committed-slot.json: prefers active_supervisor_socket over stale env/CLI.
+    std::fs::write(
+        slots_dir.join("committed-slot.json"),
+        serde_json::to_vec(&serde_json::json!({
+            "active_slot": "blue",
+            "active_supervisor_socket": upgraded_sock.to_string_lossy(),
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(
+        resolve_run_worker_supervisor_socket(
+            &slots_dir,
+            Some(stale_env.clone()),
+            Some(&stale_env.to_string_lossy()),
+        ),
+        Some(upgraded_sock)
+    );
+
+    // Unsafe active_supervisor_socket values are ignored and fall back safely.
+    for bad in [
+        "/etc/passwd",
+        &format!("{}/../escape.sock", slots_dir.display()),
+        &format!("{}/not-a-socket.txt", slots_dir.display()),
+        &format!("{}/sub/worker-supervisor.sock", slots_dir.display()),
+        "",
+    ] {
+        std::fs::write(
+            slots_dir.join("committed-slot.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "active_slot": "blue",
+                "active_supervisor_socket": bad,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            resolve_run_worker_supervisor_socket(
+                &slots_dir,
+                None,
+                Some(&stale_env.to_string_lossy()),
+            ),
+            Some(stale_env.clone()),
+            "unsafe active_supervisor_socket '{bad}' must not be accepted"
+        );
+    }
+}
+
+#[cfg(all(test, unix))]
+#[tokio::test]
+async fn ingress_coexists_with_distinct_health_ports_across_two_consecutive_handoffs() {
+    use bytes::Bytes;
+    use http::{Request, Response, StatusCode, header};
+    use http_body_util::{BodyExt as _, Full};
+    use hyper::body::Incoming;
+    use hyper_util::{
+        rt::{TokioExecutor, TokioIo},
+        server::conn::auto as hyper_auto,
+    };
+    use std::convert::Infallible;
+    use tokio::{
+        io::{AsyncReadExt as _, AsyncWriteExt as _},
+        net::{TcpListener, TcpStream, UnixListener, UnixStream},
+    };
+    use tokio_rustls::{
+        TlsConnector,
+        rustls::{
+            self,
+            pki_types::{CertificateDer, ServerName, pem::PemObject},
+        },
+    };
+    use trove_host::rolling::{BackendHttpProtocol, IngressClient};
+
+    async fn probe_healthz(addr: SocketAddr) -> u16 {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(b"GET /healthz HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        let text = String::from_utf8(buf).unwrap();
+        let first_line = text.lines().next().unwrap();
+        first_line.split_whitespace().nth(1).unwrap().parse().unwrap()
+    }
+
+    async fn tls_file_get(
+        addr: SocketAddr,
+        cert_pem: &[u8],
+        path: &str,
+    ) -> (StatusCode, String) {
+        let mut roots = rustls::RootCertStore::empty();
+        for cert in CertificateDer::pem_slice_iter(cert_pem) {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        #[allow(deprecated)]
+        let provider = rustls::crypto::ring::default_provider();
+        let mut cfg = rustls::ClientConfig::builder_with_provider(Arc::new(provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+        let connector = TlsConnector::from(Arc::new(cfg));
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let tls = connector
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+        let (mut sender, conn) = hyper::client::conn::http1::handshake(TokioIo::new(tls))
+            .await
+            .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        sender.ready().await.unwrap();
+        let resp = sender
+            .send_request(
+                Request::builder()
+                    .method("GET")
+                    .uri(path)
+                    .header(header::HOST, "localhost")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    async fn uds_mgmt_call(socket: &Path, path: &str) -> (StatusCode, String) {
+        let stream = UnixStream::connect(socket).await.unwrap();
+        let (mut sender, conn) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+                .await
+                .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        sender.ready().await.unwrap();
+        let resp = sender
+            .send_request(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("http://localhost{path}"))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, String::from_utf8(body.to_vec()).unwrap())
+    }
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let slots_dir = dir.path().join("slots");
+    let analyzer_sockets_dir = dir.path().join("analyzer-sockets");
+    let client_sockets_dir = dir.path().join("client-sockets");
+    let blue_dir = slots_dir.join("blue");
+    for d in [
+        &slots_dir,
+        &analyzer_sockets_dir,
+        &client_sockets_dir,
+        &blue_dir,
+    ] {
+        std::fs::create_dir_all(d).unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(d, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let certified = rcgen::generate_simple_self_signed(vec!["localhost".into()]).unwrap();
+    let cert_pem = certified.cert.pem().into_bytes();
+    let key_pem = certified.signing_key.serialize_pem().into_bytes();
+
+    // Start real LAN/file backend + management/platform UDS backends.
+    let backend_stop = CancellationToken::new();
+    let file_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let file_addr = file_listener.local_addr().unwrap();
+    let file_backend = tokio::spawn({
+        let stop = backend_stop.clone();
+        async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => break,
+                    accepted = file_listener.accept() => {
+                        let Ok((stream, _)) = accepted else { break };
+                        tokio::spawn(async move {
+                            let svc = hyper::service::service_fn(|req: Request<Incoming>| async move {
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .body(Full::new(Bytes::from(format!("file:{}", req.uri().path()))))
+                                        .unwrap(),
+                                )
+                            });
+                            let _ = hyper_auto::Builder::new(TokioExecutor::new())
+                                .serve_connection(TokioIo::new(stream), svc)
+                                .await;
+                        });
+                    }
+                }
+            }
+        }
+    });
+
+    let blue_plat = blue_dir.join("analyzer-platform.sock");
+    let blue_mgmt = blue_dir.join("management.sock");
+    let mgmt_listener = UnixListener::bind(&blue_mgmt).unwrap();
+    let mgmt_backend = tokio::spawn({
+        let stop = backend_stop.clone();
+        async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => break,
+                    accepted = mgmt_listener.accept() => {
+                        let Ok((stream, _)) = accepted else { break };
+                        tokio::spawn(async move {
+                            let svc = hyper::service::service_fn(|req: Request<Incoming>| async move {
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .body(Full::new(Bytes::from(format!("mgmt:{}", req.uri().path()))))
+                                        .unwrap(),
+                                )
+                            });
+                            let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                                .serve_connection(TokioIo::new(stream), svc)
+                                .await;
+                        });
+                    }
+                }
+            }
+        }
+    });
+    let plat_listener = UnixListener::bind(&blue_plat).unwrap();
+    let plat_backend = tokio::spawn({
+        let stop = backend_stop.clone();
+        async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    _ = stop.cancelled() => break,
+                    accepted = plat_listener.accept() => {
+                        if accepted.is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    });
+
+    let mut slots = BTreeMap::new();
+    slots.insert(
+        "blue".into(),
+        SlotEndpoints {
+            lan: BackendTarget::Tcp {
+                addr: file_addr.to_string(),
+                use_tls: false,
+                tls_server_name: None,
+                protocol: BackendHttpProtocol::Auto,
+            },
+            platform_socket: blue_plat,
+            management_socket: blue_mgmt,
+            account_pull_issuer: None,
+        },
+    );
+
+    let cfg = IngressConfig {
+        listen: "127.0.0.1:0".parse().unwrap(),
+        account_pull_issuer_listen: None,
+        tls_cert_pem: cert_pem.clone(),
+        tls_key_pem: key_pem,
+        backend_tls_ca_pem: None,
+        slots_dir,
+        analyzer_sockets_dir,
+        client_sockets_dir,
+        slots,
+        initial_slot: "blue".into(),
+        default_hold_ms: 5_000,
+        drain_grace: Duration::from_secs(5),
+        control_socket: None,
+        handoff_socket: None,
+    };
+
+    // 1. Start ingress-1 with loopback health port H1.
+    let h1_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h1_addr = h1_listener.local_addr().unwrap();
+    let h1_stop = CancellationToken::new();
+    let h1_ready = Arc::new(AtomicBool::new(false));
+    let h1_health_task = tokio::spawn(transport::health::serve_ready_flag(
+        h1_listener,
+        h1_ready.clone(),
+        h1_stop.clone(),
+    ));
+    let ing1_stop = CancellationToken::new();
+    let (ing1_tx, ing1_rx) = oneshot::channel();
+    let ing1_task = tokio::spawn(Ingress::serve_with_ready(
+        cfg.clone(),
+        Some(ing1_tx),
+        ing1_stop.clone(),
+    ));
+    let bound1 = ing1_rx.await.unwrap();
+    h1_ready.store(true, Ordering::Release);
+
+    assert_eq!(probe_healthz(h1_addr).await, 200);
+    assert_eq!(
+        tls_file_get(bound1.listen, &cert_pem, "/weft/files/step1").await,
+        (StatusCode::OK, "file:/weft/files/step1".to_owned())
+    );
+    assert_eq!(
+        uds_mgmt_call(&bound1.management_socket, "/mgmt/step1").await,
+        (StatusCode::OK, "mgmt:/mgmt/step1".to_owned())
+    );
+
+    // 2. Start ingress-next simultaneously on distinct loopback health port H2 (zero EADDRINUSE!).
+    let h2_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let h2_addr = h2_listener.local_addr().unwrap();
+    assert_ne!(h1_addr, h2_addr);
+    let h2_stop = CancellationToken::new();
+    let h2_ready = Arc::new(AtomicBool::new(false));
+    let h2_health_task = tokio::spawn(transport::health::serve_ready_flag(
+        h2_listener,
+        h2_ready.clone(),
+        h2_stop.clone(),
+    ));
+    let ing_next_stop = CancellationToken::new();
+    let (next_handoff_tx, next_handoff_rx) = oneshot::channel();
+    let (next_serving_tx, next_serving_rx) = oneshot::channel();
+    let ing_next_task = tokio::spawn(Ingress::serve_handoff_receive(
+        cfg.clone(),
+        Some(next_handoff_tx),
+        Some(next_serving_tx),
+        ing_next_stop.clone(),
+    ));
+    let _ = next_handoff_rx.await.unwrap();
+    h2_ready.store(true, Ordering::Release);
+
+    // Both health endpoints coexist cleanly on the same loopback host simultaneously!
+    assert_eq!(probe_healthz(h1_addr).await, 200);
+    assert_eq!(probe_healthz(h2_addr).await, 200);
+
+    // First SCM_RIGHTS handoff: ingress-1 -> ingress-next.
+    let mut ctrl1 = IngressClient::connect(&bound1.control_socket).await.unwrap();
+    let ho1 = ctrl1.handoff_fds(None).await.unwrap();
+    assert!(ho1.handed_off && ho1.fd_transferred);
+    drop(ctrl1);
+
+    let bound_next = next_serving_rx.await.unwrap();
+    assert_eq!(bound_next.listen, bound1.listen);
+    assert_eq!(bound_next.management_socket, bound1.management_socket);
+    ing1_task.await.unwrap().unwrap();
+    h1_stop.cancel();
+    h1_health_task.await.unwrap().unwrap();
+
+    // Uninterrupted file & management serving on ingress-next.
+    assert_eq!(probe_healthz(h2_addr).await, 200);
+    assert_eq!(
+        tls_file_get(bound_next.listen, &cert_pem, "/weft/files/step2").await,
+        (StatusCode::OK, "file:/weft/files/step2".to_owned())
+    );
+    assert_eq!(
+        uds_mgmt_call(&bound_next.management_socket, "/mgmt/step2").await,
+        (StatusCode::OK, "mgmt:/mgmt/step2".to_owned())
+    );
+
+    // 3. Start ingress-2 simultaneously on loopback health port H1 (rebinding H1 while H2 serves!).
+    let h3_listener = TcpListener::bind(h1_addr).await.unwrap();
+    let h3_stop = CancellationToken::new();
+    let h3_ready = Arc::new(AtomicBool::new(false));
+    let h3_health_task = tokio::spawn(transport::health::serve_ready_flag(
+        h3_listener,
+        h3_ready.clone(),
+        h3_stop.clone(),
+    ));
+    let ing2_stop = CancellationToken::new();
+    let (ing2_handoff_tx, ing2_handoff_rx) = oneshot::channel();
+    let (ing2_serving_tx, ing2_serving_rx) = oneshot::channel();
+    let ing2_task = tokio::spawn(Ingress::serve_handoff_receive(
+        cfg,
+        Some(ing2_handoff_tx),
+        Some(ing2_serving_tx),
+        ing2_stop.clone(),
+    ));
+    let _ = ing2_handoff_rx.await.unwrap();
+    h3_ready.store(true, Ordering::Release);
+
+    // Both health ports (H2 and rebound H1) coexist simultaneously with zero EADDRINUSE!
+    assert_eq!(probe_healthz(h2_addr).await, 200);
+    assert_eq!(probe_healthz(h1_addr).await, 200);
+
+    // Second consecutive SCM_RIGHTS handoff: ingress-next -> ingress-2.
+    let mut ctrl2 = IngressClient::connect(&bound_next.control_socket)
+        .await
+        .unwrap();
+    let ho2 = ctrl2.handoff_fds(None).await.unwrap();
+    assert!(ho2.handed_off && ho2.fd_transferred);
+    drop(ctrl2);
+
+    let bound2 = ing2_serving_rx.await.unwrap();
+    assert_eq!(bound2.listen, bound1.listen);
+    assert_eq!(bound2.management_socket, bound1.management_socket);
+    ing_next_task.await.unwrap().unwrap();
+    h2_stop.cancel();
+    h2_health_task.await.unwrap().unwrap();
+
+    // Uninterrupted file & management serving on ingress-2 after two consecutive handoffs.
+    assert_eq!(probe_healthz(h1_addr).await, 200);
+    assert_eq!(
+        tls_file_get(bound2.listen, &cert_pem, "/weft/files/step3").await,
+        (StatusCode::OK, "file:/weft/files/step3".to_owned())
+    );
+    assert_eq!(
+        uds_mgmt_call(&bound2.management_socket, "/mgmt/step3").await,
+        (StatusCode::OK, "mgmt:/mgmt/step3".to_owned())
+    );
+
+    ing2_stop.cancel();
+    ing2_task.await.unwrap().unwrap();
+    h3_stop.cancel();
+    h3_health_task.await.unwrap().unwrap();
+    backend_stop.cancel();
+    file_backend.await.unwrap();
+    mgmt_backend.await.unwrap();
+    plat_backend.await.unwrap();
 }

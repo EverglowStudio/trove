@@ -177,6 +177,9 @@ services:
     <<: *ingress-common
     image: ${INGRESS_IMAGE:-${NAS_IMAGE:?immutable Trove image required}}
     restart: unless-stopped
+    environment:
+      TROVE_HEALTH_PORT: "8788"
+      TROVE_INGRESS_HEALTH_LISTEN: "127.0.0.1:8788"
     command:
       - "--config"
       - "/config/nas.json"
@@ -187,12 +190,17 @@ services:
       - "/analyzer-sockets"
       - "--client-sockets-dir"
       - "/client-sockets"
+      - "--health-listen"
+      - "127.0.0.1:8788"
 
   ingress-next:
     <<: *ingress-common
     profiles: ["ingress-upgrade"]
     image: ${INGRESS_NEXT_IMAGE:-${INGRESS_IMAGE:-${NAS_IMAGE:?immutable Trove image required}}}
     restart: "no"
+    environment:
+      TROVE_HEALTH_PORT: "18788"
+      TROVE_INGRESS_HEALTH_LISTEN: "127.0.0.1:18788"
     command:
       - "--config"
       - "/config/nas.json"
@@ -203,6 +211,8 @@ services:
       - "/analyzer-sockets"
       - "--client-sockets-dir"
       - "/client-sockets"
+      - "--health-listen"
+      - "127.0.0.1:18788"
       - "--handoff-receive"
 
   worker-supervisor:

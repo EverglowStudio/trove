@@ -77,7 +77,7 @@ pub struct IngressHoldResult {
     pub max_ms: Option<u64>,
 }
 
-/// Result returned by `rollout worker-supervisor-drain`.
+/// Result returned by `rollout worker-supervisor-drain` and `rollout worker-supervisor-resume`.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct WorkerSupervisorDrainResult {
     pub active_transfers: u64,
@@ -751,7 +751,7 @@ pub enum Command {
     /// Engage a bounded L7 ingress request hold barrier before cutover.
     #[command(name = "ingress-hold")]
     IngressHold {
-        #[arg(long, default_value_t = 10_000, value_parser = clap::value_parser!(u64).range(1..=60_000))]
+        #[arg(long, default_value_t = 10_000, value_parser = clap::value_parser!(u64).range(1..=180_000))]
         max_ms: u64,
         #[arg(long)]
         control_socket: Option<PathBuf>,
@@ -776,7 +776,13 @@ pub enum Command {
     /// Put a worker-supervisor into drain mode (rejecting new spawns while existing transfers finish).
     #[command(name = "worker-supervisor-drain")]
     WorkerSupervisorDrain {
-        #[arg(long)]
+        #[arg(long, alias = "socket")]
+        supervisor_socket: Option<PathBuf>,
+    },
+    /// Clear drain mode on a worker-supervisor so it accepts new transfers again.
+    #[command(name = "worker-supervisor-resume")]
+    WorkerSupervisorResume {
+        #[arg(long, alias = "socket")]
         supervisor_socket: Option<PathBuf>,
     },
 }
@@ -875,6 +881,18 @@ impl Command {
                     .map_err(supervisor_error)?;
                 let (draining, active_transfers) =
                     client.begin_drain().await.map_err(supervisor_error)?;
+                return Ok(Output::WorkerSupervisorDrain(WorkerSupervisorDrainResult {
+                    active_transfers: active_transfers as u64,
+                    draining,
+                }));
+            }
+            Self::WorkerSupervisorResume { supervisor_socket } => {
+                let target = supervisor_socket.unwrap_or(socket);
+                let mut client = WorkerSupervisorClient::connect(&target)
+                    .await
+                    .map_err(supervisor_error)?;
+                let (draining, active_transfers) =
+                    client.cancel_drain().await.map_err(supervisor_error)?;
                 return Ok(Output::WorkerSupervisorDrain(WorkerSupervisorDrainResult {
                     active_transfers: active_transfers as u64,
                     draining,
@@ -1014,6 +1032,7 @@ impl Command {
             | Self::IngressReleaseHold { .. }
             | Self::IngressHandoff { .. }
             | Self::WorkerSupervisorDrain { .. }
+            | Self::WorkerSupervisorResume { .. }
             | Self::TransferStatus {
                 supervisor_socket: Some(_),
             } => unreachable!("handled before connecting to host platform socket"),
