@@ -467,7 +467,7 @@ checksum = "1d07550c9036bf2ae0c684c4297d503f838287c83c53686d05370d0e139ae570"
 [[package]]
 name = "connectrpc"
 version = "0.9.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=ee63af493084a4fd53d9d3d0fede2b80ac09a0b1#ee63af493084a4fd53d9d3d0fede2b80ac09a0b1"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=a243c2f7a8a0f82d5dfb8e845b2a9ff96338b4cd#a243c2f7a8a0f82d5dfb8e845b2a9ff96338b4cd"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -504,7 +504,7 @@ dependencies = [
 [[package]]
 name = "connectrpc-build"
 version = "0.9.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=ee63af493084a4fd53d9d3d0fede2b80ac09a0b1#ee63af493084a4fd53d9d3d0fede2b80ac09a0b1"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=a243c2f7a8a0f82d5dfb8e845b2a9ff96338b4cd#a243c2f7a8a0f82d5dfb8e845b2a9ff96338b4cd"
 dependencies = [
  "anyhow",
  "buffa",
@@ -516,7 +516,7 @@ dependencies = [
 [[package]]
 name = "connectrpc-codegen"
 version = "0.9.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=ee63af493084a4fd53d9d3d0fede2b80ac09a0b1#ee63af493084a4fd53d9d3d0fede2b80ac09a0b1"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=a243c2f7a8a0f82d5dfb8e845b2a9ff96338b4cd#a243c2f7a8a0f82d5dfb8e845b2a9ff96338b4cd"
 dependencies = [
  "anyhow",
  "buffa",
@@ -1042,7 +1042,7 @@ dependencies = [
 [[package]]
 name = "generic-btree"
 version = "0.10.8"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=ee63af493084a4fd53d9d3d0fede2b80ac09a0b1#ee63af493084a4fd53d9d3d0fede2b80ac09a0b1"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=a243c2f7a8a0f82d5dfb8e845b2a9ff96338b4cd#a243c2f7a8a0f82d5dfb8e845b2a9ff96338b4cd"
 dependencies = [
  "arref",
  "heapless 0.9.4",
@@ -1681,7 +1681,7 @@ dependencies = [
 [[package]]
 name = "loro"
 version = "1.18.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=ee63af493084a4fd53d9d3d0fede2b80ac09a0b1#ee63af493084a4fd53d9d3d0fede2b80ac09a0b1"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=a243c2f7a8a0f82d5dfb8e845b2a9ff96338b4cd#a243c2f7a8a0f82d5dfb8e845b2a9ff96338b4cd"
 dependencies = [
  "bytes",
  "enum-as-inner 0.6.1",
@@ -1697,7 +1697,7 @@ dependencies = [
 [[package]]
 name = "loro-common"
 version = "1.18.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=ee63af493084a4fd53d9d3d0fede2b80ac09a0b1#ee63af493084a4fd53d9d3d0fede2b80ac09a0b1"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=a243c2f7a8a0f82d5dfb8e845b2a9ff96338b4cd#a243c2f7a8a0f82d5dfb8e845b2a9ff96338b4cd"
 dependencies = [
  "arbitrary",
  "enum-as-inner 0.6.1",
@@ -1715,7 +1715,7 @@ dependencies = [
 [[package]]
 name = "loro-delta"
 version = "1.18.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=ee63af493084a4fd53d9d3d0fede2b80ac09a0b1#ee63af493084a4fd53d9d3d0fede2b80ac09a0b1"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=a243c2f7a8a0f82d5dfb8e845b2a9ff96338b4cd#a243c2f7a8a0f82d5dfb8e845b2a9ff96338b4cd"
 dependencies = [
  "arrayvec",
  "enum-as-inner 0.5.1",
@@ -1726,7 +1726,7 @@ dependencies = [
 [[package]]
 name = "loro-internal"
 version = "1.18.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=ee63af493084a4fd53d9d3d0fede2b80ac09a0b1#ee63af493084a4fd53d9d3d0fede2b80ac09a0b1"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=a243c2f7a8a0f82d5dfb8e845b2a9ff96338b4cd#a243c2f7a8a0f82d5dfb8e845b2a9ff96338b4cd"
 dependencies = [
  "append-only-bytes",
  "arref",
@@ -1770,7 +1770,7 @@ dependencies = [
 [[package]]
 name = "loro-kv-store"
 version = "1.18.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=ee63af493084a4fd53d9d3d0fede2b80ac09a0b1#ee63af493084a4fd53d9d3d0fede2b80ac09a0b1"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=a243c2f7a8a0f82d5dfb8e845b2a9ff96338b4cd#a243c2f7a8a0f82d5dfb8e845b2a9ff96338b4cd"
 dependencies = [
  "bytes",
  "ensure-cov",
@@ -1786,7 +1786,7 @@ dependencies = [
 [[package]]
 name = "loro-rle"
 version = "1.6.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=ee63af493084a4fd53d9d3d0fede2b80ac09a0b1#ee63af493084a4fd53d9d3d0fede2b80ac09a0b1"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=a243c2f7a8a0f82d5dfb8e845b2a9ff96338b4cd#a243c2f7a8a0f82d5dfb8e845b2a9ff96338b4cd"
 dependencies = [
  "append-only-bytes",
  "num",
@@ -1802,7 +1802,7 @@ checksum = "3f3d053a135388e6b1df14e8af1212af5064746e9b87a06a345a7a779ee9695a"
 [[package]]
 name = "loro_fractional_index"
 version = "1.18.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=ee63af493084a4fd53d9d3d0fede2b80ac09a0b1#ee63af493084a4fd53d9d3d0fede2b80ac09a0b1"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=a243c2f7a8a0f82d5dfb8e845b2a9ff96338b4cd#a243c2f7a8a0f82d5dfb8e845b2a9ff96338b4cd"
 dependencies = [
  "once_cell",
  "rand",
@@ -2928,7 +2928,7 @@ dependencies = [
 [[package]]
 name = "sqlite-wasm-vfs"
 version = "0.2.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=ee63af493084a4fd53d9d3d0fede2b80ac09a0b1#ee63af493084a4fd53d9d3d0fede2b80ac09a0b1"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=a243c2f7a8a0f82d5dfb8e845b2a9ff96338b4cd#a243c2f7a8a0f82d5dfb8e845b2a9ff96338b4cd"
 dependencies = [
  "indexed_db_futures",
  "js-sys",
@@ -3338,7 +3338,7 @@ dependencies = [
 [[package]]
 name = "tracing-core"
 version = "0.1.36"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=ee63af493084a4fd53d9d3d0fede2b80ac09a0b1#ee63af493084a4fd53d9d3d0fede2b80ac09a0b1"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=a243c2f7a8a0f82d5dfb8e845b2a9ff96338b4cd#a243c2f7a8a0f82d5dfb8e845b2a9ff96338b4cd"
 dependencies = [
  "once_cell",
  "valuable",
@@ -3637,7 +3637,7 @@ dependencies = [
 [[package]]
 name = "weft-core"
 version = "0.1.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=ee63af493084a4fd53d9d3d0fede2b80ac09a0b1#ee63af493084a4fd53d9d3d0fede2b80ac09a0b1"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=a243c2f7a8a0f82d5dfb8e845b2a9ff96338b4cd#a243c2f7a8a0f82d5dfb8e845b2a9ff96338b4cd"
 dependencies = [
  "async-stream",
  "blake3",
@@ -3678,7 +3678,7 @@ dependencies = [
 [[package]]
 name = "weft-storage"
 version = "0.1.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=ee63af493084a4fd53d9d3d0fede2b80ac09a0b1#ee63af493084a4fd53d9d3d0fede2b80ac09a0b1"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=a243c2f7a8a0f82d5dfb8e845b2a9ff96338b4cd#a243c2f7a8a0f82d5dfb8e845b2a9ff96338b4cd"
 dependencies = [
  "base64 0.22.1",
  "blake3",
@@ -3711,7 +3711,7 @@ dependencies = [
 [[package]]
 name = "weft-ui"
 version = "0.1.0"
-source = "git+https://github.com/EverglowStudio/weft.git?rev=ee63af493084a4fd53d9d3d0fede2b80ac09a0b1#ee63af493084a4fd53d9d3d0fede2b80ac09a0b1"
+source = "git+https://github.com/EverglowStudio/weft.git?rev=a243c2f7a8a0f82d5dfb8e845b2a9ff96338b4cd#a243c2f7a8a0f82d5dfb8e845b2a9ff96338b4cd"
 dependencies = [
  "async-stream",
  "futures",
