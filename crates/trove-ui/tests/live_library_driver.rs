@@ -8,6 +8,7 @@ use futures::StreamExt;
 use rust_state::{ActorError, BoxStream, Feature, Published};
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
+use trove_core::ItemPeerVersion;
 use trove_core::library::{
     ItemContentKind, ItemFile, ItemMutation, ItemOrderTarget, ItemProperties, ItemQueryScope,
     ItemRef, Library,
@@ -50,7 +51,8 @@ use trove_ui::{
         CANONICAL_BUILTIN_SIMILAR_SEED, LiveActionCenter, LiveConnectionSession,
         LiveInspectorSession, LiveViewEditorSession, LiveViewSession, SyncWatermarkSnapshot,
         builtin_view_external_id, check_commit_settled, classify_reconcile_connect_error,
-        execute_view_editor_work, execute_view_work, fulfill_media_stage_boundary_request,
+        confirm_remote_watermark_snapshot, execute_view_editor_work, execute_view_work,
+        fulfill_media_stage_boundary_request, item_version_dominates,
         propagate_rerandomize_to_sibling_views, propagate_work_rating_to_views,
         query_library_sync_watermark, query_view_page_prefer_store, read_consistent_view_record,
         resolve_media_sequence_for_source, resolve_view_reference,
@@ -4414,4 +4416,180 @@ async fn live_media_sequence_resolves_page_9_anchor_and_rejects_missing_deleted_
     .await
     .expect_err("missing Directory anchor must NOT fall back to item 0");
     assert_eq!(err_dir.code, UiErrorCode::NotFound);
+}
+
+#[tokio::test]
+async fn zero_counter_and_empty_versions_rejected_from_remote_watermark_confirmation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_owner, local_lib) = open_local_library(&dir, "zero-counter-ws").await;
+
+    let empty_ver = Vec::new();
+    let zero_only = vec![ItemPeerVersion {
+        peer_id: 1,
+        counter: 0,
+    }];
+    let mixed_zero = vec![
+        ItemPeerVersion {
+            peer_id: 1,
+            counter: 2,
+        },
+        ItemPeerVersion {
+            peer_id: 2,
+            counter: 0,
+        },
+    ];
+    let positive_wm = vec![
+        ItemPeerVersion {
+            peer_id: 1,
+            counter: 10,
+        },
+        ItemPeerVersion {
+            peer_id: 2,
+            counter: 10,
+        },
+    ];
+    let valid_target = vec![ItemPeerVersion {
+        peer_id: 1,
+        counter: 2,
+    }];
+
+    // 1) `item_version_dominates` MUST reject empty or any counter==0 target,
+    //    even against both empty and arbitrarily large watermarks!
+    assert!(!item_version_dominates(&empty_ver, &zero_only));
+    assert!(!item_version_dominates(&positive_wm, &zero_only));
+    assert!(!item_version_dominates(&empty_ver, &empty_ver));
+    assert!(!item_version_dominates(&positive_wm, &empty_ver));
+    assert!(!item_version_dominates(&positive_wm, &mixed_zero));
+    assert!(item_version_dominates(&positive_wm, &valid_target));
+
+    // 2) `confirm_remote_watermark_snapshot` MUST reject malformed zero-counter or empty
+    //    `local_version` commits even when present directly inside a `ConnectionSnapshot`!
+    let local_wm = SyncWatermarkSnapshot {
+        node_id: "node-local".into(),
+        workspace_id: "zero-counter-ws".into(),
+        epoch: "epoch-local".into(),
+        change_head: 1,
+        applied_version: positive_wm.clone(),
+    };
+    let remote_empty_wm = SyncWatermarkSnapshot {
+        node_id: "node-remote".into(),
+        workspace_id: "zero-counter-ws".into(),
+        epoch: "epoch-remote".into(),
+        change_head: 0,
+        applied_version: Vec::new(),
+    };
+    let remote_positive_wm = SyncWatermarkSnapshot {
+        node_id: "node-remote".into(),
+        workspace_id: "zero-counter-ws".into(),
+        epoch: "epoch-remote".into(),
+        change_head: 5,
+        applied_version: positive_wm.clone(),
+    };
+
+    let mut malformed_snap = ConnectionSnapshot {
+        node_id: "node-local".into(),
+        workspace_id: "zero-counter-ws".into(),
+        phase: ConnectionPhase::Connected,
+        route_generation: 1,
+        capabilities: Capabilities::none(),
+        reconciling_commands: Default::default(),
+        sync_commits: Default::default(),
+        remote_confirmed_watermark: None,
+        last_error: None,
+        closed: false,
+    };
+    malformed_snap.sync_commits.insert(
+        "cmd-zero-only".into(),
+        SyncCommitRecord {
+            commit_id: "cmd-zero-only".into(),
+            state: SyncCommitState::PendingSync {
+                local_version: zero_only.clone(),
+            },
+            updated_at_ms: 1,
+        },
+    );
+    malformed_snap.sync_commits.insert(
+        "cmd-mixed-zero".into(),
+        SyncCommitRecord {
+            commit_id: "cmd-mixed-zero".into(),
+            state: SyncCommitState::PendingSync {
+                local_version: mixed_zero.clone(),
+            },
+            updated_at_ms: 2,
+        },
+    );
+    malformed_snap.sync_commits.insert(
+        "cmd-empty".into(),
+        SyncCommitRecord {
+            commit_id: "cmd-empty".into(),
+            state: SyncCommitState::PendingSync {
+                local_version: Vec::new(),
+            },
+            updated_at_ms: 3,
+        },
+    );
+
+    assert_eq!(
+        confirm_remote_watermark_snapshot(&local_wm, &remote_empty_wm, &malformed_snap).unwrap(),
+        None,
+        "malformed zero-counter/empty commits must NEVER confirm against an empty remote watermark"
+    );
+    assert_eq!(
+        confirm_remote_watermark_snapshot(&local_wm, &remote_positive_wm, &malformed_snap).unwrap(),
+        None,
+        "malformed zero-counter/empty commits must NEVER confirm even against a positive remote watermark"
+    );
+
+    // 3) LiveConnectionSession / ConnectionSession reducer rejects `RecordLocalWrite` with
+    //    `[{peer_id: 1, counter: 0}]` and `[]` so they can never be tracked or promoted!
+    let conn = LiveConnectionSession::start(
+        "node-local",
+        "zero-counter-ws",
+        Capabilities {
+            local_library: true,
+            ..Capabilities::none()
+        },
+        local_lib,
+    )
+    .unwrap();
+    let mut updates = conn.updates();
+    conn.dispatch(ConnectionIntent::Connect).await.unwrap();
+    let _ = wait_until(&mut updates, |v| v.phase == ConnectionPhase::Connected).await;
+
+    conn.dispatch(ConnectionIntent::RecordLocalWrite {
+        commit_id: "cmd-malformed-zero".into(),
+        local_version: zero_only.clone(),
+        remote_sync_configured: true,
+    })
+    .await
+    .unwrap();
+    conn.dispatch(ConnectionIntent::RecordLocalWrite {
+        commit_id: "cmd-malformed-empty".into(),
+        local_version: Vec::new(),
+        remote_sync_configured: true,
+    })
+    .await
+    .unwrap();
+    let snap = conn.snapshot().unwrap().view;
+    assert!(
+        !snap.sync_commits.contains_key("cmd-malformed-zero"),
+        "zero-counter local_version must be rejected at RecordLocalWrite"
+    );
+    assert!(
+        !snap.sync_commits.contains_key("cmd-malformed-empty"),
+        "empty local_version must be rejected at RecordLocalWrite"
+    );
+    assert!(
+        conn.confirm_from_remote_watermark(&remote_empty_wm)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        conn.confirm_from_remote_watermark(&remote_positive_wm)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    conn.close().await.unwrap();
 }

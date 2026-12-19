@@ -4696,11 +4696,20 @@ pub struct CommitSettlementCheck {
     pub remote_version: Option<ItemVersion>,
 }
 
+/// Return true when `version` is non-empty and every peer entry carries a strictly positive
+/// causal counter (`counter > 0`).
+pub fn is_valid_commit_version(version: &ItemVersion) -> bool {
+    !version.is_empty() && version.iter().all(|pv| pv.counter > 0)
+}
+
 /// Return true when `watermark` causally dominates `target` across all CRDT peers
-/// (`∀ (peer_id, counter) ∈ target: watermark[peer_id] >= counter`).
+/// (`!target.is_empty() && ∀ (peer_id, counter) ∈ target: counter > 0 && watermark[peer_id] >= counter`).
+///
+/// Rejects empty versions and any entry with `counter == 0` so malformed zero-counter versions
+/// can never satisfy causal settlement or remote confirmation checks.
 pub fn item_version_dominates(watermark: &ItemVersion, target: &ItemVersion) -> bool {
-    if target.is_empty() {
-        return !watermark.is_empty();
+    if !is_valid_commit_version(target) {
+        return false;
     }
     let mut wm: BTreeMap<u64, u32> = BTreeMap::new();
     for entry in watermark {
@@ -4708,9 +4717,9 @@ pub fn item_version_dominates(watermark: &ItemVersion, target: &ItemVersion) -> 
             .and_modify(|cur| *cur = (*cur).max(entry.counter))
             .or_insert(entry.counter);
     }
-    target.iter().all(|req| {
-        req.counter == 0 || wm.get(&req.peer_id).copied().unwrap_or(0) >= req.counter
-    })
+    target
+        .iter()
+        .all(|req| wm.get(&req.peer_id).copied().unwrap_or(0) >= req.counter)
 }
 
 /// Query the live CRDT sync watermark (`node_id`, `workspace_id`, `epoch`, `change_head`,
@@ -4790,7 +4799,7 @@ pub fn confirm_remote_watermark_snapshot(
             continue;
         }
         let local_version = record.state.local_version();
-        if !local_version.is_empty()
+        if is_valid_commit_version(local_version)
             && item_version_dominates(&remote_watermark.applied_version, local_version)
         {
             confirmed_ids.push(commit_id.clone());
@@ -4844,6 +4853,9 @@ pub fn connection_intent_for_action_receipt(
     remote_sync_configured: bool,
 ) -> Option<ConnectionIntent> {
     let local_version = receipt.confirmed_version.clone()?;
+    if !is_valid_commit_version(&local_version) {
+        return None;
+    }
     Some(ConnectionIntent::RecordLocalWrite {
         commit_id: receipt.command_id.clone(),
         local_version,
@@ -5030,6 +5042,8 @@ impl LiveConnectionSession {
             ref local_version,
             ..
         } = intent
+            && !commit_id.trim().is_empty()
+            && is_valid_commit_version(local_version)
             && let Ok(mut guard) = self.tracked_versions.lock()
         {
             guard.insert(commit_id.clone(), local_version.clone());

@@ -563,6 +563,14 @@ impl Feature for ConnectionSession {
                     local_version,
                     remote_sync_configured,
                 } => {
+                    // Reject empty commit_id, empty versions, or malformed zero-counter entries so
+                    // commits without valid causal version evidence can never enter watermark tracking.
+                    if commit_id.trim().is_empty()
+                        || local_version.is_empty()
+                        || local_version.iter().any(|pv| pv.counter == 0)
+                    {
+                        return;
+                    }
                     // Strict rule: local write success NEVER implies `RemoteConfirmed`,
                     // even when `self.phase == ConnectionPhase::Connected`.
                     let state = if *remote_sync_configured {
@@ -624,7 +632,10 @@ impl Feature for ConnectionSession {
                                 }
                                 SyncCommitState::Conflict { .. } => None,
                             };
-                            if let Some(local_version) = local_version {
+                            if let Some(local_version) = local_version
+                                && !local_version.is_empty()
+                                && local_version.iter().all(|pv| pv.counter > 0)
+                            {
                                 record.state = SyncCommitState::RemoteConfirmed {
                                     local_version,
                                     confirmed_watermark: trimmed.to_owned(),
