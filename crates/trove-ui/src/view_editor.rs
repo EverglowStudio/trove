@@ -8,7 +8,8 @@ use crate::error::{UiError, UiErrorCode};
 use crate::view_session::{SectionSnapshot, ViewRow};
 use rust_state::{Context, Feature, Input, TaskId};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 use trove_core::library::{
     ItemVersion,
     views::{
@@ -307,6 +308,121 @@ pub fn canonical_item_version_digest(version: Option<&ItemVersion>) -> Option<St
             .collect::<Vec<_>>()
             .join(","),
     )
+}
+
+/// Stable lookup key scoping retained Save-As commands across full editor teardown/recreation (F03).
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingSaveAsKey {
+    pub workspace_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_item_id: Option<String>,
+}
+
+impl PendingSaveAsKey {
+    pub fn new(workspace_id: impl Into<String>, source_item_id: Option<String>) -> Self {
+        Self {
+            workspace_id: workspace_id.into(),
+            source_item_id,
+        }
+    }
+}
+
+/// Returns true when a Save-As failure has an uncertain/indeterminate server commit outcome
+/// (timeout, transport drop, cancellation) requiring preservation of the original `command_id` (F03).
+pub fn is_uncertain_save_as_error(error: &UiError) -> bool {
+    matches!(
+        error.code,
+        UiErrorCode::OutcomeUnknown
+            | UiErrorCode::DeadlineExceeded
+            | UiErrorCode::Unavailable
+            | UiErrorCode::Cancelled
+    )
+}
+
+/// Thread-safe, serializable ledger retaining unresolved/uncertain Save-As `command_id`s across
+/// full `LiveViewEditorSession` teardown, drop, and fresh recreation (F03).
+///
+/// Hosts (FFI / Catalyst / Web) hold one `PendingSaveAsLedger` per workspace or app runtime
+/// (optionally persisted via `to_json()` / `from_json()`) and pass a clone into every newly
+/// opened editor session so closing an editor after a Save-As timeout and reopening a brand-new
+/// session always reconciles the exact original `command_id` and creates strictly ONE view.
+#[derive(Clone, Debug, Default)]
+pub struct PendingSaveAsLedger {
+    inner: Arc<Mutex<BTreeMap<PendingSaveAsKey, PendingSaveAsCommand>>>,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct PendingSaveAsLedgerEntry {
+    key: PendingSaveAsKey,
+    command: PendingSaveAsCommand,
+}
+
+impl PendingSaveAsLedger {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn get(&self, key: &PendingSaveAsKey) -> Option<PendingSaveAsCommand> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(key)
+            .cloned()
+    }
+
+    pub fn record(&self, key: PendingSaveAsKey, command: PendingSaveAsCommand) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .insert(key, command);
+    }
+
+    pub fn clear(&self, key: &PendingSaveAsKey) -> Option<PendingSaveAsCommand> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .remove(key)
+    }
+
+    pub fn clear_command_id(&self, command_id: &str) {
+        self.inner
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .retain(|_, cmd| cmd.command_id != command_id);
+    }
+
+    pub fn all_pending(&self) -> Vec<(PendingSaveAsKey, PendingSaveAsCommand)> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    pub fn to_json(&self) -> Result<String, UiError> {
+        let entries: Vec<PendingSaveAsLedgerEntry> = self
+            .all_pending()
+            .into_iter()
+            .map(|(key, command)| PendingSaveAsLedgerEntry { key, command })
+            .collect();
+        serde_json::to_string(&entries)
+            .map_err(|err| UiError::new(UiErrorCode::Internal, err.to_string()))
+    }
+
+    pub fn from_json(json: &str) -> Result<Self, UiError> {
+        let entries: Vec<PendingSaveAsLedgerEntry> = serde_json::from_str(json)
+            .map_err(|err| UiError::invalid_argument(err.to_string()))?;
+        let mut map = BTreeMap::new();
+        for entry in entries {
+            map.insert(entry.key, entry.command);
+        }
+        Ok(Self {
+            inner: Arc::new(Mutex::new(map)),
+        })
+    }
 }
 
 /// Pending/uncertain Save-As command preserved across timeouts, cancel/close, and editor

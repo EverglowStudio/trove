@@ -113,6 +113,8 @@ fn sample_row(id: &str, work_id: Option<&str>, rating100: Option<i64>, is_dir: b
             disabled_reason: None,
             input: Some("stars".into()),
         }],
+        current_rating100: rating100,
+        work_version: work_id.map(|_| ver(1)),
     }
 }
 
@@ -128,6 +130,7 @@ fn sample_page(
         next_cursor: next_cursor.map(str::to_owned),
         has_previous: prev_cursor.is_some(),
         has_more: next_cursor.is_some(),
+        verified_definition_version: None,
     }
 }
 
@@ -2641,6 +2644,8 @@ fn management_subscription_ops_groups_run_now_and_paid_sync() {
                 observation_key: None,
                 last_settled_run: None,
                 settled_quarantine_count: 0,
+                settlement_reconciliation_pending_run_id: None,
+                settlement_reconciliation_lagging: false,
                 run_history: Vec::new(),
             }),
         },
@@ -4635,6 +4640,8 @@ fn subscriptions_run_now_failure_refresh_persistence_and_mismatched_receipt() {
         observation_key: None,
         last_settled_run: None,
         settled_quarantine_count: 0,
+        settlement_reconciliation_pending_run_id: None,
+        settlement_reconciliation_lagging: false,
         run_history: Vec::new(),
     };
     let gp = store.send(SubscriptionOpsIntent::LoadGroupPage {
@@ -5970,6 +5977,8 @@ fn management_ops_exposes_authoritative_eligibility_and_batch_counts() {
                 observation_key: None,
                 last_settled_run: None,
                 settled_quarantine_count: 0,
+                settlement_reconciliation_pending_run_id: None,
+                settlement_reconciliation_lagging: false,
                 run_history: Vec::new(),
             }],
             next_cursor: None,
@@ -7167,6 +7176,7 @@ fn subscriptions_settlement_refreshes_final_stats_in_place_and_surfaces_next_run
         failed: 0,
         skipped: 1,
         projection_quarantined: 0,
+        discovery_quarantined_skips: 0,
         diagnostic_label: None,
     };
 
@@ -7215,6 +7225,8 @@ fn subscriptions_settlement_refreshes_final_stats_in_place_and_surfaces_next_run
                 observation_key: None,
                 last_settled_run: Some(prior_settled.clone()),
                 settled_quarantine_count: 0,
+                settlement_reconciliation_pending_run_id: None,
+                settlement_reconciliation_lagging: false,
                 run_history: vec![prior_settled.clone()],
             }],
             next_cursor: None,
@@ -7265,6 +7277,7 @@ fn subscriptions_settlement_refreshes_final_stats_in_place_and_surfaces_next_run
         failed: 0,
         skipped: 2,
         projection_quarantined: 1,
+        discovery_quarantined_skips: 0,
         diagnostic_label: None,
     };
     let refreshed = store.receive(
@@ -7500,6 +7513,7 @@ fn view_session_rerandomize_enforces_read_only_write_auth_non_replaceable_comman
                 prev_cursor: None,
                 has_more: false,
                 has_previous: false,
+                verified_definition_version: None,
             }),
             total_rows: Some(0),
             refresh_error: None,
@@ -7612,6 +7626,8 @@ fn subscriptions_dirty_draft_pins_base_revision_flags_conflict_and_preserves_occ
                 observation_key: None,
                 last_settled_run: None,
                 settled_quarantine_count: 0,
+                settlement_reconciliation_pending_run_id: None,
+                settlement_reconciliation_lagging: false,
                 run_history: Vec::new(),
             }],
             next_cursor: None,
@@ -7670,6 +7686,7 @@ fn subscriptions_dirty_draft_pins_base_revision_flags_conflict_and_preserves_occ
                 failed: 0,
                 skipped: 0,
                 projection_quarantined: 0,
+                discovery_quarantined_skips: 0,
                 diagnostic_label: None,
             }),
             settled_quarantine_count: 0,
@@ -8224,6 +8241,8 @@ fn subscriptions_late_settlement_for_older_run_does_not_clear_newer_run_progress
                 observation_key: None,
                 last_settled_run: None,
                 settled_quarantine_count: 0,
+                settlement_reconciliation_pending_run_id: None,
+                settlement_reconciliation_lagging: false,
                 run_history: Vec::new(),
             }],
             next_cursor: None,
@@ -8894,17 +8913,69 @@ fn media_stage_and_workspace_protect_restored_83s_position_from_transient_zero_u
         .position_ms;
     assert_eq!(pos_after_second_restart, 83_000);
 
-    // 3. Complete restore seek, then perform an EXPLICIT user seek to 0 -> MUST update to 0!
-    let settled = stage.receive(
+    // 3. Syncing the restored 83_000 ms snapshot into WorkspaceSession MUST NOT disarm
+    //    workspace restore protection, AND SeekCompleted (ack of SeekMedia dispatch) MUST keep
+    //    `restore_pending_position_ms` armed against a transient 0 on the SAME generation!
+    let mut pending_stage_for_ws = stage.state().view();
+    pending_stage_for_ws.pane_id = media_pane_id.clone();
+    assert_eq!(pending_stage_for_ws.restore_pending_position_ms, Some(83_000));
+    let _ = ws_restarted.send(
+        pending_stage_for_ws
+            .to_workspace_stage_update(split_tab_id.clone(), false)
+            .expect("pending restore snapshot produces UpdateMediaStageState"),
+    );
+
+    let after_seek_ack = stage.receive(
         seek_tid,
         MediaStageReply::SeekCompleted {
             media_generation: gen_2,
             position_ms: 83_000,
         },
     );
+    assert_eq!(
+        after_seek_ack.view.restore_pending_position_ms,
+        Some(83_000),
+        "SeekCompleted must keep restore protection armed until actual playback confirms position"
+    );
+    assert_eq!(after_seek_ack.view.position_ms, 83_000);
+
+    // Transient 0 observation on the SAME generation right after SeekCompleted MUST be ignored!
+    let after_late_zero = stage.send(MediaStageIntent::ObservePosition {
+        media_generation: gen_2,
+        position_ms: 0,
+        duration_ms: Some(300_000),
+    });
+    assert_eq!(after_late_zero.view.position_ms, 83_000);
+    assert_eq!(after_late_zero.view.restore_pending_position_ms, Some(83_000));
+
+    // And a transient 0 synced to WorkspaceSession right after the 83_000 ms sync MUST ALSO stay 83_000!
+    let ws_after_late_zero = ws_restarted.send(WorkspaceIntent::UpdateMediaPlayback {
+        tab_id: split_tab_id.clone(),
+        pane_id: media_pane_id.clone(),
+        position_ms: 0,
+        is_playing: false,
+    });
+    assert_eq!(
+        ws_after_late_zero.view.tabs[&split_tab_id]
+            .root
+            .find_pane(&media_pane_id)
+            .unwrap()
+            .as_media()
+            .unwrap()
+            .position_ms,
+        83_000
+    );
+
+    // Once actual playback confirms reaching 83_000 ms, restore protection disarms cleanly!
+    let settled = stage.send(MediaStageIntent::ObservePosition {
+        media_generation: gen_2,
+        position_ms: 83_000,
+        duration_ms: Some(300_000),
+    });
     assert_eq!(settled.view.restore_pending_position_ms, None);
     assert_eq!(settled.view.position_ms, 83_000);
 
+    // Explicit user seek to 0 MUST update both stage & workspace to 0!
     let explicit_zero = stage.send(MediaStageIntent::Seek { target_ms: 0 });
     assert_eq!(explicit_zero.view.position_ms, 0);
     assert!(explicit_zero.view.position_is_explicit);
@@ -9323,5 +9394,465 @@ fn activity_active_run_inactive_unobserved_stays_visible_and_respects_server_can
             } if k == &key
         )),
         "InactiveUnobserved on active run must trigger durable state reconciliation"
+    );
+}
+
+#[test]
+fn view_session_column_layout_switches_preserve_evicted_window_and_prev_cursor() {
+    let dir_spec = preset_spec("native");
+    let mut store = Store::new(ViewSession::new("s-col-layout-prev", "native", dir_spec));
+    let _ = store.send(ViewIntent::SetLayout {
+        layout: ViewLayout::Column,
+    });
+
+    let make_rows = |page_num: usize| -> Vec<ViewRow> {
+        (0..VIEW_PAGE_SIZE as usize)
+            .map(|i| {
+                let idx = page_num * (VIEW_PAGE_SIZE as usize) + i;
+                sample_row(&format!("dir-p{page_num}-{idx}"), None, None, false)
+            })
+            .collect()
+    };
+
+    // Load page 0 (initial), then pages 1, 2, 3 via ColumnRequestPage -> resident pages [1, 2, 3],
+    // page 0 evicted (`window_start_index == 1`, `has_prev == true`)!
+    let init = store.send(ViewIntent::RequestPage {
+        direction: PageRequestDirection::Initial,
+    });
+    let init_tid = match &init.step.effects[0] {
+        Effect::Run { id, .. } => *id,
+        _ => panic!("expected initial QueryPage"),
+    };
+    let _ = store.receive(
+        init_tid,
+        ViewReply::PageLoaded {
+            generation: store.state().generation(),
+            direction: PageRequestDirection::Initial,
+            read_version: read_ver(1),
+            page: sample_page(make_rows(0), Some("cur-1"), None),
+            total_rows: 256,
+            anchor_row_id: None,
+            directory_mount: None,
+        },
+    );
+
+    for p in 1..=3usize {
+        let req = store.send(ViewIntent::ColumnRequestPage { column_index: 0 });
+        let (tid, col_gen) = req
+            .step
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::Run {
+                    id,
+                    work: ViewWork::LoadColumnPage { column_generation, .. },
+                } => Some((*id, *column_generation)),
+                _ => None,
+            })
+            .expect("expected LoadColumnPage Next");
+        let _ = store.receive(
+            tid,
+            ViewReply::ColumnPageLoaded {
+                column_index: 0,
+                column_generation: col_gen,
+                direction: Some(PageRequestDirection::Next),
+                rows: make_rows(p),
+                next_cursor: Some(format!("cur-{}", p + 1)),
+                has_more: true,
+                append: true,
+            },
+        );
+    }
+
+    let before_switch = store.state().view();
+    let col0_before = &before_switch.column_navigator.as_ref().unwrap().columns[0];
+    assert_eq!(col0_before.window_start_index, 1);
+    assert!(col0_before.has_prev);
+    assert_eq!(col0_before.resident_page_count, MAX_RESIDENT_PAGES);
+    assert_eq!(col0_before.rows[0].row_id, "dir-p1-64");
+
+    // Switch Column -> List -> Gallery -> Column: MUST preserve `window_start_index == 1` & `has_prev`!
+    let list_tr = store.send(ViewIntent::SetLayout {
+        layout: ViewLayout::List,
+    });
+    assert!(list_tr.view.has_previous);
+    assert_eq!(list_tr.view.rows[0].row_id, "dir-p1-64");
+
+    let gallery_tr = store.send(ViewIntent::SetLayout {
+        layout: ViewLayout::Gallery,
+    });
+    assert!(gallery_tr.view.has_previous);
+
+    let back_col = store.send(ViewIntent::SetLayout {
+        layout: ViewLayout::Column,
+    });
+    let col0_after = &back_col.view.column_navigator.as_ref().unwrap().columns[0];
+    assert_eq!(
+        col0_after.window_start_index, 1,
+        "switching Column -> List -> Gallery -> Column MUST NOT reset window_start_index"
+    );
+    assert!(
+        col0_after.has_prev,
+        "switching layouts MUST preserve has_prev for evicted page 0"
+    );
+
+    // Requesting prev page MUST reload evicted page 0 (`cursor: None`) cleanly!
+    let prev_req = store.send(ViewIntent::ColumnRequestPrevPage { column_index: 0 });
+    let (prev_tid, prev_gen, prev_cursor) = prev_req
+        .step
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Run {
+                id,
+                work:
+                    ViewWork::LoadColumnPage {
+                        column_generation,
+                        direction: PageRequestDirection::Prev,
+                        cursor,
+                        ..
+                    },
+            } => Some((*id, *column_generation, cursor.clone())),
+            _ => None,
+        })
+        .expect("ColumnRequestPrevPage MUST reload evicted page 0 after layout roundtrip");
+    assert_eq!(prev_cursor, None, "page 0 checkpoint cursor must be None");
+
+    let reloaded = store.receive(
+        prev_tid,
+        ViewReply::ColumnPageLoaded {
+            column_index: 0,
+            column_generation: prev_gen,
+            direction: Some(PageRequestDirection::Prev),
+            rows: make_rows(0),
+            next_cursor: Some("cur-1".into()),
+            has_more: true,
+            append: false,
+        },
+    );
+    let col0_reloaded = &reloaded.view.column_navigator.as_ref().unwrap().columns[0];
+    assert_eq!(col0_reloaded.window_start_index, 0);
+    assert!(!col0_reloaded.has_prev);
+    assert_eq!(col0_reloaded.rows[0].row_id, "dir-p0-0");
+    assert_eq!(col0_reloaded.rows.len(), MAX_RESIDENT_PAGES * (VIEW_PAGE_SIZE as usize));
+}
+
+#[test]
+fn view_session_column_concurrent_prev_and_next_never_creates_window_gap() {
+    let make_rows = |page_num: usize| -> Vec<ViewRow> {
+        (0..4usize)
+            .map(|i| sample_row(&format!("p{page_num}-{i}"), None, None, false))
+            .collect()
+    };
+
+    let build_at_pages_1_2_3 = || {
+        let dir_spec = preset_spec("native");
+        let mut store = Store::new(ViewSession::new("s-col-race", "native", dir_spec));
+        let _ = store.send(ViewIntent::SetLayout {
+            layout: ViewLayout::Column,
+        });
+        let init = store.send(ViewIntent::RequestPage {
+            direction: PageRequestDirection::Initial,
+        });
+        let init_tid = match &init.step.effects[0] {
+            Effect::Run { id, .. } => *id,
+            _ => panic!("expected initial QueryPage"),
+        };
+        let _ = store.receive(
+            init_tid,
+            ViewReply::PageLoaded {
+                generation: store.state().generation(),
+                direction: PageRequestDirection::Initial,
+                read_version: read_ver(1),
+                page: sample_page(make_rows(0), Some("c-1"), None),
+                total_rows: 24,
+                anchor_row_id: None,
+                directory_mount: None,
+            },
+        );
+        for p in 1..=3usize {
+            let req = store.send(ViewIntent::ColumnRequestPage { column_index: 0 });
+            let (tid, col_gen) = req
+                .step
+                .effects
+                .iter()
+                .find_map(|e| match e {
+                    Effect::Run {
+                        id,
+                        work: ViewWork::LoadColumnPage { column_generation, .. },
+                    } => Some((*id, *column_generation)),
+                    _ => None,
+                })
+                .unwrap();
+            let _ = store.receive(
+                tid,
+                ViewReply::ColumnPageLoaded {
+                    column_index: 0,
+                    column_generation: col_gen,
+                    direction: Some(PageRequestDirection::Next),
+                    rows: make_rows(p),
+                    next_cursor: Some(format!("c-{}", p + 1)),
+                    has_more: true,
+                    append: true,
+                },
+            );
+        }
+        store
+    };
+
+    // Case A: resident pages [1, 2, 3]. Fire concurrent Prev (page 0) + Next (page 4).
+    // Next arrives FIRST -> [2, 3, 4]. Late Prev (page 0) MUST be discarded (NEVER creating [0, 2, 3] gap!).
+    {
+        let mut store = build_at_pages_1_2_3();
+        let prev_tr = store.send(ViewIntent::ColumnRequestPrevPage { column_index: 0 });
+        let (prev_tid, col_gen) = prev_tr
+            .step
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::Run {
+                    id,
+                    work: ViewWork::LoadColumnPage { column_generation, .. },
+                } => Some((*id, *column_generation)),
+                _ => None,
+            })
+            .unwrap();
+        let next_tr = store.send(ViewIntent::ColumnRequestPage { column_index: 0 });
+        let next_tid = next_tr
+            .step
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::Run {
+                    id,
+                    work: ViewWork::LoadColumnPage { .. },
+                } => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+
+        let _ = store.receive(
+            next_tid,
+            ViewReply::ColumnPageLoaded {
+                column_index: 0,
+                column_generation: col_gen,
+                direction: Some(PageRequestDirection::Next),
+                rows: make_rows(4),
+                next_cursor: Some("c-5".into()),
+                has_more: true,
+                append: true,
+            },
+        );
+        let after_stale_prev = store.receive(
+            prev_tid,
+            ViewReply::ColumnPageLoaded {
+                column_index: 0,
+                column_generation: col_gen,
+                direction: Some(PageRequestDirection::Prev),
+                rows: make_rows(0),
+                next_cursor: Some("c-1".into()),
+                has_more: true,
+                append: false,
+            },
+        );
+        let col = &after_stale_prev.view.column_navigator.as_ref().unwrap().columns[0];
+        assert_eq!(col.window_start_index, 2);
+        let first_ids: Vec<&str> = col
+            .rows
+            .iter()
+            .step_by(4)
+            .map(|r| r.row_id.as_str())
+            .collect();
+        assert_eq!(
+            first_ids,
+            vec!["p2-0", "p3-0", "p4-0"],
+            "stale Prev reply MUST be discarded so window stays strictly contiguous [2, 3, 4]"
+        );
+        assert_eq!(col.prev_cursor.as_deref(), Some("c-1"));
+    }
+
+    // Case B: resident pages [1, 2, 3]. Fire concurrent Prev (page 0) + Next (page 4).
+    // Prev arrives FIRST -> [0, 1, 2]. Late Next (page 4) MUST be discarded (NEVER creating [1, 2, 4] gap!).
+    {
+        let mut store = build_at_pages_1_2_3();
+        let prev_tr = store.send(ViewIntent::ColumnRequestPrevPage { column_index: 0 });
+        let (prev_tid, col_gen) = prev_tr
+            .step
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::Run {
+                    id,
+                    work: ViewWork::LoadColumnPage { column_generation, .. },
+                } => Some((*id, *column_generation)),
+                _ => None,
+            })
+            .unwrap();
+        let next_tr = store.send(ViewIntent::ColumnRequestPage { column_index: 0 });
+        let next_tid = next_tr
+            .step
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::Run {
+                    id,
+                    work: ViewWork::LoadColumnPage { .. },
+                } => Some(*id),
+                _ => None,
+            })
+            .unwrap();
+
+        let _ = store.receive(
+            prev_tid,
+            ViewReply::ColumnPageLoaded {
+                column_index: 0,
+                column_generation: col_gen,
+                direction: Some(PageRequestDirection::Prev),
+                rows: make_rows(0),
+                next_cursor: Some("c-1".into()),
+                has_more: true,
+                append: false,
+            },
+        );
+        let after_stale_next = store.receive(
+            next_tid,
+            ViewReply::ColumnPageLoaded {
+                column_index: 0,
+                column_generation: col_gen,
+                direction: Some(PageRequestDirection::Next),
+                rows: make_rows(4),
+                next_cursor: Some("c-5".into()),
+                has_more: true,
+                append: true,
+            },
+        );
+        let col = &after_stale_next.view.column_navigator.as_ref().unwrap().columns[0];
+        assert_eq!(col.window_start_index, 0);
+        let first_ids: Vec<&str> = col
+            .rows
+            .iter()
+            .step_by(4)
+            .map(|r| r.row_id.as_str())
+            .collect();
+        assert_eq!(
+            first_ids,
+            vec!["p0-0", "p1-0", "p2-0"],
+            "stale Next reply MUST be discarded so window stays strictly contiguous [0, 1, 2]"
+        );
+        assert_eq!(col.cursor.as_deref(), Some("c-3"));
+    }
+}
+
+#[test]
+fn view_session_exit_search_never_resurrects_completed_column_pending_tasks() {
+    let dir_spec = preset_spec("native");
+    let mut store = Store::new(ViewSession::new("s-col-search-wedge", "native", dir_spec));
+    let _ = store.send(ViewIntent::SetLayout {
+        layout: ViewLayout::Column,
+    });
+    let init = store.send(ViewIntent::RequestPage {
+        direction: PageRequestDirection::Initial,
+    });
+    let init_tid = match &init.step.effects[0] {
+        Effect::Run { id, .. } => *id,
+        _ => panic!("expected initial QueryPage"),
+    };
+    let _ = store.receive(
+        init_tid,
+        ViewReply::PageLoaded {
+            generation: store.state().generation(),
+            direction: PageRequestDirection::Initial,
+            read_version: read_ver(1),
+            page: sample_page(vec![sample_row("r0", None, None, false)], Some("cur-1"), None),
+            total_rows: 128,
+            anchor_row_id: None,
+            directory_mount: None,
+        },
+    );
+
+    // Start a column page load (in-flight `pending_task`).
+    let req = store.send(ViewIntent::ColumnRequestPage { column_index: 0 });
+    let (in_flight_tid, in_flight_gen) = req
+        .step
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Run {
+                id,
+                work: ViewWork::LoadColumnPage { column_generation, .. },
+            } => Some((*id, *column_generation)),
+            _ => None,
+        })
+        .expect("expected LoadColumnPage");
+
+    // Enter search while column load is in flight -> cancels & clears pending_task!
+    let enter = store.send(ViewIntent::UpdateSearchText {
+        text: "query".into(),
+    });
+    assert!(
+        enter
+            .step
+            .effects
+            .iter()
+            .any(|e| matches!(e, Effect::Cancel { id } if *id == in_flight_tid)),
+        "entering search must cancel in-flight pre-search column page load"
+    );
+
+    // Even if the late column reply arrives during search, it is safely ignored.
+    let _ = store.receive(
+        in_flight_tid,
+        ViewReply::ColumnPageLoaded {
+            column_index: 0,
+            column_generation: in_flight_gen,
+            direction: Some(PageRequestDirection::Next),
+            rows: vec![sample_row("stale-late", None, None, false)],
+            next_cursor: Some("cur-2".into()),
+            has_more: true,
+            append: true,
+        },
+    );
+
+    // Exit search -> restores clean idle column with NO resurrected pending_task!
+    let exit = store.send(ViewIntent::ExitSearch);
+    let reload_tid = exit
+        .step
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Run {
+                id,
+                work: ViewWork::QueryPage { .. },
+            } => Some(*id),
+            _ => None,
+        })
+        .unwrap();
+    let _ = store.receive(
+        reload_tid,
+        ViewReply::PageLoaded {
+            generation: store.state().generation(),
+            direction: PageRequestDirection::Initial,
+            read_version: read_ver(2),
+            page: sample_page(vec![sample_row("r0", None, None, false)], Some("cur-1"), None),
+            total_rows: 128,
+            anchor_row_id: None,
+            directory_mount: None,
+        },
+    );
+
+    // Subsequent `ColumnRequestPage` MUST dispatch cleanly (NOT permanently wedged)!
+    let after_exit_req = store.send(ViewIntent::ColumnRequestPage { column_index: 0 });
+    assert!(
+        after_exit_req.step.effects.iter().any(|e| matches!(
+            e,
+            Effect::Run {
+                work: ViewWork::LoadColumnPage {
+                    column_index: 0,
+                    direction: PageRequestDirection::Next,
+                    ..
+                },
+                ..
+            }
+        )),
+        "ColumnRequestPage after exiting search MUST dispatch cleanly without wedged pending_task"
     );
 }

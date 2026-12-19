@@ -776,6 +776,12 @@ pub enum MediaStageIntent {
     ArmRestorePosition {
         position_ms: u64,
     },
+    /// Confirm that actual playback has reached/settled at the restored target position for
+    /// `media_generation`, disarming the transient-zero restore guard (B05).
+    RestorePositionSettled {
+        media_generation: u64,
+        position_ms: u64,
+    },
     /// Refresh underlying sequence (e.g. after re-randomize or rating filter shift) WITHOUT
     /// interrupting the currently playing item or losing playback position (§07, G02)!
     UpdateSequence {
@@ -1800,6 +1806,22 @@ impl Feature for MediaStageSession {
                         self.position_ms = ms;
                     }
                 }
+                MediaStageIntent::RestorePositionSettled {
+                    media_generation,
+                    position_ms,
+                } => {
+                    if *media_generation != self.media_generation {
+                        cx.fact(MediaStageFact::StaleObservationRejected {
+                            pane_id: self.pane_id.clone(),
+                            observed_generation: *media_generation,
+                            current_generation: self.media_generation,
+                        });
+                        return;
+                    }
+                    self.restore_pending_position_ms = None;
+                    self.restore_seek_dispatched_generation = None;
+                    self.position_ms = *position_ms;
+                }
                 MediaStageIntent::UpdateSequence { sequence } => {
                     // Retain current media, `media_generation`, `position_ms`, and `playback_state`!
                     // Re-resolve cursor indices by stable identity for future successor navigation.
@@ -2226,9 +2248,20 @@ impl Feature for MediaStageSession {
                             });
                             return;
                         }
-                        self.position_ms = *position_ms;
-                        self.restore_pending_position_ms = None;
-                        self.restore_seek_dispatched_generation = None;
+                        if let Some(restore_ms) = self.restore_pending_position_ms {
+                            // Keep `restore_pending_position_ms` armed across seek-command
+                            // acknowledgement until actual playback confirms the restored position
+                            // (via `ObservePosition`/`ObserveFrame` > 0 or `RestorePositionSettled`)
+                            // or the user issues an explicit `Seek` (B05).
+                            if *position_ms > 0 {
+                                self.position_ms = *position_ms;
+                            } else {
+                                self.position_ms = restore_ms;
+                            }
+                        } else {
+                            self.position_ms = *position_ms;
+                            self.restore_seek_dispatched_generation = None;
+                        }
                         self.playback_state = match self.playback_intent {
                             PlaybackIntent::Playing => PlaybackState::Playing,
                             PlaybackIntent::Paused => PlaybackState::Paused,

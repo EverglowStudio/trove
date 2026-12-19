@@ -22,8 +22,9 @@ use crate::{
         SimilarMediaEntry, WorkMediaGroup,
     },
     view_editor::{
-        EditorPermissions, ViewEditorIntent, ViewEditorReply, ViewEditorSession, ViewEditorSnapshot,
-        ViewEditorWork, ViewPreviewResult,
+        EditorPermissions, PendingSaveAsCommand, PendingSaveAsKey, PendingSaveAsLedger,
+        ViewEditorIntent, ViewEditorReply, ViewEditorSession, ViewEditorSnapshot, ViewEditorWork,
+        ViewPreviewResult, is_uncertain_save_as_error,
     },
     view_session::{
         AvailableAction, Badge, BadgeTone, BatchViewOpenContext, BuiltinViewAlias,
@@ -481,6 +482,24 @@ pub fn project_query_page_to_resident_with_context(
     extra_display_fields: &[String],
     batch_member_ids: &[String],
 ) -> ResidentPage {
+    project_query_page_to_resident_with_context_and_version(
+        spec,
+        page,
+        extra_display_fields,
+        batch_member_ids,
+        None,
+    )
+}
+
+/// Project a `ViewQueryPage` into a `ResidentPage`, stamping every Work-backed row with its
+/// authoritative persisted `current_rating100` and consistent snapshot `work_version` (A05/A06).
+pub fn project_query_page_to_resident_with_context_and_version(
+    spec: &ViewSpec,
+    page: &ViewQueryPage,
+    extra_display_fields: &[String],
+    batch_member_ids: &[String],
+    snapshot_version: Option<&ItemVersion>,
+) -> ResidentPage {
     let sections = page.sections.iter().map(project_section_header).collect();
     let rows = page
         .rows
@@ -494,10 +513,16 @@ pub fn project_query_page_to_resident_with_context(
                 work,
                 extra_display_fields,
                 batch_member_ids,
+                snapshot_version,
             ),
-            ViewRowPayload::SimilarMember(member) => {
-                project_similar_row(spec, row.row_id.clone(), &row.group_path, &row.sort_keys, member)
-            }
+            ViewRowPayload::SimilarMember(member) => project_similar_row(
+                spec,
+                row.row_id.clone(),
+                &row.group_path,
+                &row.sort_keys,
+                member,
+                snapshot_version,
+            ),
         })
         .collect();
     ResidentPage {
@@ -507,7 +532,50 @@ pub fn project_query_page_to_resident_with_context(
         prev_cursor: page.prev_cursor.clone(),
         has_more: page.has_more,
         has_previous: page.has_previous,
+        verified_definition_version: None,
     }
+}
+
+/// Capture the `ItemVersion` matching `expected_read_version` when the library's current
+/// `(epoch, change_head)` matches, returning `None` if a concurrent write already moved the head.
+async fn read_matching_item_version(
+    library: &Library,
+    expected: &ItemReadVersion,
+) -> Option<ItemVersion> {
+    let state = library.state().await.ok()?;
+    if state.epoch == expected.epoch && state.change_head == expected.change_head {
+        Some(state.applied_version)
+    } else {
+        None
+    }
+}
+
+/// Execute `query_view_page_prefer_store` while capturing the exact consistent `ItemVersion`
+/// matching `page.read_version` (never pairing a stale page with a fresher live head!).
+async fn query_view_page_with_consistent_version(
+    library: &Library,
+    spec: &ViewSpec,
+    req: ViewQueryRequest,
+    requested_fields: &[String],
+) -> Result<(ViewQueryPage, Option<ItemVersion>), ConnectError> {
+    let attempts = if req.expected_read_version.is_some() { 1 } else { 3 };
+    for attempt in 0..attempts {
+        let pre_state = library.state().await.ok();
+        let page = query_view_page_prefer_store(library, spec, req.clone(), requested_fields).await?;
+        if let Some(st) = pre_state
+            && st.epoch == page.read_version.epoch
+            && st.change_head == page.read_version.change_head
+        {
+            return Ok((page, Some(st.applied_version)));
+        }
+        if let Some(post_ver) = read_matching_item_version(library, &page.read_version).await {
+            return Ok((page, Some(post_ver)));
+        }
+        if attempt + 1 == attempts {
+            return Ok((page, None));
+        }
+    }
+    unreachable!("attempts >= 1")
 }
 
 fn project_section_header(sec: &ViewSectionHeader) -> SectionSnapshot {
@@ -537,6 +605,7 @@ fn default_field_format(key: &str) -> FieldFormat {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn project_work_row(
     spec: &ViewSpec,
     row_id: String,
@@ -545,6 +614,7 @@ fn project_work_row(
     work: &AggregatedWork,
     extra_display_fields: &[String],
     batch_member_ids: &[String],
+    snapshot_version: Option<&ItemVersion>,
 ) -> ViewRow {
     let mut fields: Vec<RowFieldValue> = spec
         .presentation
@@ -691,6 +761,8 @@ fn project_work_row(
         media_ref,
         highlighted_member_ids,
         available_actions,
+        current_rating100: work.rating100,
+        work_version: snapshot_version.cloned(),
     }
 }
 
@@ -775,6 +847,7 @@ fn project_similar_row(
     group_path: &[String],
     sort_keys: &[trove_core::library::views::CursorSortKey],
     member: &SimilarMemberRow,
+    snapshot_version: Option<&ItemVersion>,
 ) -> ViewRow {
     let single_work = (member.work_bindings.len() == 1).then(|| &member.work_bindings[0]);
     let fields: Vec<RowFieldValue> = spec
@@ -855,6 +928,8 @@ fn project_similar_row(
         media_ref,
         highlighted_member_ids: Vec::new(),
         available_actions,
+        current_rating100: single_work.and_then(|b| b.rating100),
+        work_version: single_work.and_then(|_| snapshot_version.cloned()),
     }
 }
 
@@ -1116,7 +1191,7 @@ async fn search_hits_to_work_groups(
     query_generation: u64,
     scope: &ItemQueryScope,
     page: &SearchPage,
-) -> Vec<WorkMediaGroup> {
+) -> Result<Vec<WorkMediaGroup>, UiError> {
     let mut groups = Vec::new();
     let mut seen_keys = BTreeSet::new();
     for hit in &page.hits {
@@ -1136,7 +1211,10 @@ async fn search_hits_to_work_groups(
                 .await
                 {
                     Ok(r) => Some(r),
-                    Err(_) => resolve_work_members_prefer_store(
+                    Err(err) if err.code == ErrorCode::Unimplemented => {
+                        return Err(UiError::unsupported(err.to_string()));
+                    }
+                    Err(_) => match resolve_work_members_prefer_store(
                         library,
                         &hit.item_id,
                         scope,
@@ -1144,7 +1222,13 @@ async fn search_hits_to_work_groups(
                         None,
                     )
                     .await
-                    .ok(),
+                    {
+                        Ok(r) => Some(r),
+                        Err(err) if err.code == ErrorCode::Unimplemented => {
+                            return Err(UiError::unsupported(err.to_string()));
+                        }
+                        Err(_) => None,
+                    },
                 };
                 if let Some(mut resolved) = resolved {
                     order_work_artifacts(&mut resolved.members, |m| {
@@ -1181,16 +1265,24 @@ async fn search_hits_to_work_groups(
                 if !seen_keys.insert(format!("file:{}", hit.item_id)) {
                     continue;
                 }
-                if let Ok(ResolvedSearchHit::File {
+                let hit_resolved = match library
+                    .catalog()
+                    .resolve_search_hit_checked(hit, scope, None, None)
+                    .await
+                {
+                    Ok(v) => Some(v),
+                    Err(err) if err.code == ErrorCode::Unimplemented => {
+                        return Err(UiError::unsupported(err.to_string()));
+                    }
+                    Err(_) => None,
+                };
+                if let Some(ResolvedSearchHit::File {
                     file_id,
                     title,
                     file,
                     work_bindings,
                     ..
-                }) = library
-                    .catalog()
-                    .resolve_search_hit_checked(hit, scope, None, None)
-                    .await
+                }) = hit_resolved
                 {
                     let single_work = (work_bindings.len() == 1).then(|| &work_bindings[0]);
                     // When a file-level search hit belongs to a unique owning Work, resolve the
@@ -1207,7 +1299,10 @@ async fn search_hits_to_work_groups(
                         .await
                         {
                             Ok(r) => Some(r),
-                            Err(_) => resolve_work_members_prefer_store(
+                            Err(err) if err.code == ErrorCode::Unimplemented => {
+                                return Err(UiError::unsupported(err.to_string()));
+                            }
+                            Err(_) => match resolve_work_members_prefer_store(
                                 library,
                                 &wb.work_id,
                                 scope,
@@ -1215,7 +1310,13 @@ async fn search_hits_to_work_groups(
                                 None,
                             )
                             .await
-                            .ok(),
+                            {
+                                Ok(r) => Some(r),
+                                Err(err) if err.code == ErrorCode::Unimplemented => {
+                                    return Err(UiError::unsupported(err.to_string()));
+                                }
+                                Err(_) => None,
+                            },
                         };
                         if let Some(mut resolved) = resolved_work
                             && !resolved.members.is_empty()
@@ -1351,7 +1452,7 @@ async fn search_hits_to_work_groups(
             _ => {}
         }
     }
-    groups
+    Ok(groups)
 }
 
 /// Merge `incoming` into `groups` by `work_id`, deduplicating sibling members by
@@ -1399,8 +1500,10 @@ fn locate_anchor_in_sequence(
         MediaSequence::Works { groups } => {
             if let Some(row_or_work) = anchor_row_id {
                 let implied_file_id = row_or_work.strip_prefix("search:File:");
+                let implied_work_id = row_or_work.strip_prefix("search:Work:");
                 let Some(g_idx) = groups.iter().position(|g| {
                     g.work_id == row_or_work
+                        || implied_work_id.is_some_and(|wid| g.work_id == wid)
                         || g.members.iter().any(|m| {
                             m.row_id == row_or_work
                                 || implied_file_id.is_some_and(|fid| m.file_id == fid)
@@ -1827,7 +1930,7 @@ pub async fn resolve_media_sequence_for_source(
                     &scope,
                     &page,
                 )
-                .await;
+                .await?;
                 for group in page_groups {
                     merge_work_media_group(&mut all_groups, group);
                 }
@@ -2116,7 +2219,7 @@ pub async fn fetch_media_sequence_boundary(
                 scope,
                 &page,
             )
-            .await;
+            .await?;
             let seq = if groups.is_empty() {
                 MediaSequence::Empty
             } else {
@@ -2234,15 +2337,16 @@ pub async fn fulfill_media_stage_boundary_request(
     )
 }
 
-/// Hydrate a `SearchPage` into a `ResidentPage` with populated `media_ref` and primary
-/// representation bindings for every `Work` and `File` hit (preserving thumbnails & fixed-version
-/// open targets on search result rows).
-pub async fn hydrate_search_page_to_resident(
+/// Hydrate a `SearchPage` into a `ResidentPage` with populated `media_ref`, primary
+/// representation bindings, authoritative `current_rating100`, and consistent `work_version`,
+/// failing closed on remote `Unimplemented` (`UiErrorCode::Unsupported`) without swallowing it (G04).
+pub async fn try_hydrate_search_page_to_resident(
     library: &Library,
     scope: &ItemQueryScope,
     page: &SearchPage,
     has_previous: bool,
-) -> ResidentPage {
+) -> Result<ResidentPage, UiError> {
+    let snapshot_version = read_matching_item_version(library, &page.version).await;
     let mut rows = Vec::with_capacity(page.hits.len());
     for hit in &page.hits {
         let mut row = project_search_hit_row(hit);
@@ -2258,7 +2362,10 @@ pub async fn hydrate_search_page_to_resident(
                 .await
                 {
                     Ok(r) => Some(r),
-                    Err(_) => resolve_work_members_prefer_store(
+                    Err(err) if err.code == ErrorCode::Unimplemented => {
+                        return Err(UiError::unsupported(err.to_string()));
+                    }
+                    Err(_) => match resolve_work_members_prefer_store(
                         library,
                         &hit.item_id,
                         scope,
@@ -2266,7 +2373,13 @@ pub async fn hydrate_search_page_to_resident(
                         None,
                     )
                     .await
-                    .ok(),
+                    {
+                        Ok(r) => Some(r),
+                        Err(err) if err.code == ErrorCode::Unimplemented => {
+                            return Err(UiError::unsupported(err.to_string()));
+                        }
+                        Err(_) => None,
+                    },
                 };
                 if let Some(resolved) = resolved {
                     let first = select_primary_work_member(&resolved.members);
@@ -2302,6 +2415,8 @@ pub async fn hydrate_search_page_to_resident(
                             is_directory: false,
                         });
                     }
+                    row.current_rating100 = resolved.rating100;
+                    row.work_version = snapshot_version.clone();
                     if let Some(rating) = resolved.rating100 {
                         row.fields.push(RowFieldValue {
                             key: "search.rating100".into(),
@@ -2312,15 +2427,23 @@ pub async fn hydrate_search_page_to_resident(
                 }
             }
             SearchKind::File => {
-                if let Ok(ResolvedSearchHit::File {
+                let hit_resolved = match library
+                    .catalog()
+                    .resolve_search_hit_checked(hit, scope, None, None)
+                    .await
+                {
+                    Ok(v) => Some(v),
+                    Err(err) if err.code == ErrorCode::Unimplemented => {
+                        return Err(UiError::unsupported(err.to_string()));
+                    }
+                    Err(_) => None,
+                };
+                if let Some(ResolvedSearchHit::File {
                     file_id,
                     file,
                     work_bindings,
                     ..
-                }) = library
-                    .catalog()
-                    .resolve_search_hit_checked(hit, scope, None, None)
-                    .await
+                }) = hit_resolved
                 {
                     let single_work = (work_bindings.len() == 1).then(|| &work_bindings[0]);
                     row.media_ref = Some(MediaRef {
@@ -2338,6 +2461,8 @@ pub async fn hydrate_search_page_to_resident(
                     });
                     if let Some(wb) = single_work {
                         row.work_id = Some(wb.work_id.clone());
+                        row.current_rating100 = wb.rating100;
+                        row.work_version = snapshot_version.clone();
                         if let Some(rating) = wb.rating100 {
                             row.fields.push(RowFieldValue {
                                 key: "search.rating100".into(),
@@ -2386,14 +2511,28 @@ pub async fn hydrate_search_page_to_resident(
         }
         rows.push(row);
     }
-    ResidentPage {
+    Ok(ResidentPage {
         sections: Vec::new(),
         rows,
         next_cursor: page.next.clone(),
         prev_cursor: None,
         has_more: page.next.is_some(),
         has_previous,
-    }
+        verified_definition_version: None,
+    })
+}
+
+/// Hydrate a `SearchPage` into a `ResidentPage` (prefer `try_hydrate_search_page_to_resident`
+/// to propagate remote `Unsupported` errors cleanly).
+pub async fn hydrate_search_page_to_resident(
+    library: &Library,
+    scope: &ItemQueryScope,
+    page: &SearchPage,
+    has_previous: bool,
+) -> ResidentPage {
+    try_hydrate_search_page_to_resident(library, scope, page, has_previous)
+        .await
+        .unwrap_or_else(|_| project_search_page_to_resident(page, has_previous))
 }
 
 /// Project a `SearchPage` into a `ResidentPage`.
@@ -2410,6 +2549,7 @@ pub fn project_search_page_to_resident(page: &SearchPage, has_previous: bool) ->
         prev_cursor: None,
         has_more: page.next.is_some(),
         has_previous,
+        verified_definition_version: None,
     }
 }
 
@@ -2500,6 +2640,8 @@ fn project_search_hit_row(hit: &SearchHit) -> ViewRow {
                 input: Some("stars".into()),
             },
         ],
+        current_rating100: None,
+        work_version: None,
     }
 }
 
@@ -2561,6 +2703,8 @@ fn project_directory_entry(entry: &ViewEntry) -> ViewRow {
                 disabled_reason: None,
                 input: None,
             }],
+            current_rating100: None,
+            work_version: None,
         },
         ViewTarget::File { item } => {
             let (work_id, artifact_id, binding_id, alias_occurrence) = match &entry.identity {
@@ -2668,6 +2812,8 @@ fn project_directory_entry(entry: &ViewEntry) -> ViewRow {
                         input: Some("stars".into()),
                     },
                 ],
+                current_rating100: None,
+                work_version: None,
             }
         }
     }
@@ -3168,6 +3314,109 @@ fn resolve_target_random_rule_index(
     Ok(order_index)
 }
 
+/// Seamlessly re-anchor a search continuation (`Next` or `Prev`) onto the fresh search index
+/// generation after an in-place mutation (such as rating a Work during active search) invalidated
+/// the previous cursor with `ErrorCode::Aborted`, without dropping hits or scrambling order (A06/F02).
+async fn reanchor_search_page(
+    library: &Library,
+    text: &str,
+    scope: &ItemQueryScope,
+    direction: &PageRequestDirection,
+    limit: u32,
+    reanchor_after_row_id: Option<&str>,
+    reanchor_page_index: Option<usize>,
+) -> Result<SearchPage, ConnectError> {
+    let mut after = String::new();
+    match direction {
+        PageRequestDirection::Next => {
+            let Some(anchor_row_id) = reanchor_after_row_id else {
+                return Err(ConnectError::aborted(
+                    "search cursor expired without re-anchor row",
+                ));
+            };
+            let mut return_next_page = false;
+            for _ in 0..MAX_SEQUENCE_DISCOVERY_PAGES {
+                let page = library
+                    .catalog()
+                    .search(SearchRequest {
+                        text: text.to_owned(),
+                        scope: scope.clone(),
+                        predicate: ItemPredicate::default(),
+                        after: after.clone(),
+                        limit,
+                    })
+                    .await?;
+                if return_next_page {
+                    return Ok(page);
+                }
+                if let Some(pos) = page
+                    .hits
+                    .iter()
+                    .position(|h| format!("search:{:?}:{}", h.kind, h.item_id) == anchor_row_id)
+                {
+                    if pos + 1 < page.hits.len() {
+                        return Ok(SearchPage {
+                            hits: page.hits[pos + 1..].to_vec(),
+                            ..page
+                        });
+                    }
+                    // Anchor was the exact trailing hit of this page -> fetch the very next page!
+                    let Some(next_cursor) = page.next.clone().filter(|c| !c.is_empty()) else {
+                        return Ok(SearchPage {
+                            hits: Vec::new(),
+                            next: None,
+                            ..page
+                        });
+                    };
+                    after = next_cursor;
+                    return_next_page = true;
+                    continue;
+                }
+                let Some(next_cursor) = page.next.clone().filter(|c| !c.is_empty()) else {
+                    return Err(ConnectError::aborted(
+                        "search continuation anchor not found on refreshed index",
+                    ));
+                };
+                if next_cursor == after {
+                    return Err(ConnectError::aborted(
+                        "search continuation cursor stalled during re-anchor",
+                    ));
+                }
+                after = next_cursor;
+            }
+            Err(ConnectError::aborted(
+                "search re-anchor exceeded discovery page budget",
+            ))
+        }
+        PageRequestDirection::Prev => {
+            let target_idx = reanchor_page_index.unwrap_or(0);
+            for idx in 0..=target_idx {
+                let page = library
+                    .catalog()
+                    .search(SearchRequest {
+                        text: text.to_owned(),
+                        scope: scope.clone(),
+                        predicate: ItemPredicate::default(),
+                        after: after.clone(),
+                        limit,
+                    })
+                    .await?;
+                if idx == target_idx {
+                    return Ok(page);
+                }
+                let Some(next_cursor) = page.next.clone().filter(|c| !c.is_empty()) else {
+                    return Ok(page);
+                };
+                after = next_cursor;
+            }
+            unreachable!("target_idx inclusive loop always returns")
+        }
+        _ => Err(ConnectError::aborted(
+            "unexpected direction for search re-anchor",
+        )),
+    }
+}
+
 /// Execute one `ViewWork` command against a live `trove_core::library::Library`.
 pub async fn execute_view_work(library: &Library, work: ViewWork) -> ViewReply {
     match work {
@@ -3187,11 +3436,16 @@ pub async fn execute_view_work(library: &Library, work: ViewWork) -> ViewReply {
             ..
         } => {
             if matches!(spec.source, ViewSource::Directory { .. }) {
-                let mount = match (&direction, directory_mount, directory_key.is_some()) {
-                    (_, Some(existing), true) => *existing,
-                    (PageRequestDirection::Initial | PageRequestDirection::Relocate { .. }, _, _)
-                    | (_, None, _) => match open_directory_mount_context(library, &view_id, &spec).await
-                    {
+                // Only reuse an existing mount generation for same-snapshot continuation (`Next`/`Prev`);
+                // ALWAYS open a fresh mount generation on `Initial`/`Relocate` refresh so deep
+                // directory refreshes & search exits never fail on a stale generation (A02/A06)!
+                let is_refresh = matches!(
+                    direction,
+                    PageRequestDirection::Initial | PageRequestDirection::Relocate { .. }
+                );
+                let mount = match (is_refresh, directory_mount) {
+                    (false, Some(existing)) => *existing,
+                    _ => match open_directory_mount_context(library, &view_id, &spec).await {
                         Ok(ctx) => ctx,
                         Err(err) => {
                             return ViewReply::Failed {
@@ -3205,7 +3459,6 @@ pub async fn execute_view_work(library: &Library, work: ViewWork) -> ViewReply {
                             };
                         }
                     },
-                    (_, Some(existing), false) => *existing,
                 };
                 let target_directory = directory_key.unwrap_or_else(|| mount.effective_root.clone());
                 let req = ViewPageRequest {
@@ -3234,6 +3487,7 @@ pub async fn execute_view_work(library: &Library, work: ViewWork) -> ViewReply {
                             prev_cursor: None,
                             has_more: page.has_more,
                             has_previous: false,
+                            verified_definition_version: None,
                         };
                         ViewReply::PageLoaded {
                             generation,
@@ -3269,18 +3523,36 @@ pub async fn execute_view_work(library: &Library, work: ViewWork) -> ViewReply {
                 limit,
             };
             let requested_fields = collect_requested_display_fields(&spec, &display_fields);
-            match query_view_page_prefer_store(library, &spec, req, &requested_fields).await {
-                Ok(page) => {
+            match query_view_page_with_consistent_version(library, &spec, req, &requested_fields)
+                .await
+            {
+                Ok((page, snapshot_version)) => {
                     let anchor_row_id = page
                         .anchor_index
                         .and_then(|idx| page.rows.get(idx))
                         .map(|r| r.row_id.clone());
-                    let resident = project_query_page_to_resident_with_context(
+                    let mut resident = project_query_page_to_resident_with_context_and_version(
                         &spec,
                         &page,
                         &requested_fields,
                         &batch_member_ids,
+                        snapshot_version.as_ref(),
                     );
+                    // On initial/relocate loads of a persisted `trove:view`, attach its
+                    // spec-verified OCC `definition_version` when the stored spec matches
+                    // verbatim so sessions opened via `start()` or `ViewSession::new()` ALSO
+                    // enforce real OCC on subsequent `ReRandomize` (G02/G03)!
+                    if matches!(
+                        direction,
+                        PageRequestDirection::Initial | PageRequestDirection::Relocate { .. }
+                    ) && let Ok(ViewReference::PersistedItem { item_id }) =
+                        ViewReference::parse(&view_id)
+                        && let Ok((rec, ver)) =
+                            read_consistent_view_record(library, &item_id).await
+                        && rec.spec == *spec
+                    {
+                        resident.verified_definition_version = Some(ver);
+                    }
                     ViewReply::PageLoaded {
                         generation,
                         direction,
@@ -3389,9 +3661,16 @@ pub async fn execute_view_work(library: &Library, work: ViewWork) -> ViewReply {
                                 };
                             }
                         };
-                    if let Some(req_version) = expected_version.as_ref()
-                        && *req_version != live_version
-                    {
+                    let Some(req_version) = expected_version.as_ref() else {
+                        return ViewReply::ReRandomizeFailed {
+                            generation,
+                            command_id,
+                            error: UiError::failed_precondition(
+                                "expected_version is required to re-randomize a persisted view; reload view definition first",
+                            ),
+                        };
+                    };
+                    if *req_version != live_version {
                         return ViewReply::ReRandomizeFailed {
                             generation,
                             command_id,
@@ -3527,13 +3806,21 @@ pub async fn execute_view_work(library: &Library, work: ViewWork) -> ViewReply {
                 expected_read_version: None,
                 limit,
             };
-            match query_view_page_prefer_store(library, &updated_spec, req, &requested_fields).await
+            match query_view_page_with_consistent_version(
+                library,
+                &updated_spec,
+                req,
+                &requested_fields,
+            )
+            .await
             {
-                Ok(page) => {
-                    let resident = project_query_page_to_resident_with_fields(
+                Ok((page, snapshot_version)) => {
+                    let resident = project_query_page_to_resident_with_context_and_version(
                         &updated_spec,
                         &page,
                         &requested_fields,
+                        &[],
+                        snapshot_version.as_ref(),
                     );
                     ViewReply::ReRandomized {
                         generation,
@@ -3571,6 +3858,8 @@ pub async fn execute_view_work(library: &Library, work: ViewWork) -> ViewReply {
             direction,
             cursor,
             limit,
+            reanchor_after_row_id,
+            reanchor_page_index,
             ..
         } => {
             let readiness = match library.catalog().search_readiness().await {
@@ -3584,13 +3873,39 @@ pub async fn execute_view_work(library: &Library, work: ViewWork) -> ViewReply {
             };
             let has_previous = cursor.is_some();
             let req = SearchRequest {
-                text,
+                text: text.clone(),
                 scope: scope.clone(),
                 predicate: ItemPredicate::default(),
-                after: cursor.unwrap_or_default(),
+                after: cursor.clone().unwrap_or_default(),
                 limit,
             };
-            match library.catalog().search(req).await {
+            let search_result = match library.catalog().search(req).await {
+                Ok(page) => Ok(page),
+                Err(err)
+                    if err.code == ErrorCode::Aborted
+                        && cursor.is_some()
+                        && matches!(
+                            direction,
+                            PageRequestDirection::Next | PageRequestDirection::Prev
+                        ) =>
+                {
+                    // Stale search continuation cursor (e.g. an in-place rating advanced the
+                    // search index head during active search): seamlessly re-anchor on the fresh
+                    // search generation without dropping hits or scrambling order (A06/F02)!
+                    reanchor_search_page(
+                        library,
+                        &text,
+                        &scope,
+                        &direction,
+                        limit,
+                        reanchor_after_row_id.as_deref(),
+                        reanchor_page_index,
+                    )
+                    .await
+                }
+                Err(err) => Err(err),
+            };
+            match search_result {
                 Ok(page) => {
                     let post_readiness = match library.catalog().search_readiness().await {
                         Ok(r) if r.building => SearchReadinessPhase::Preparing,
@@ -3598,21 +3913,32 @@ pub async fn execute_view_work(library: &Library, work: ViewWork) -> ViewReply {
                         Ok(_) => SearchReadinessPhase::Ready,
                         Err(_) => readiness,
                     };
-                    let resident =
-                        hydrate_search_page_to_resident(library, &scope, &page, has_previous).await;
-                    ViewReply::SearchLoaded {
-                        generation,
-                        direction,
-                        readiness: post_readiness,
-                        read_version: Some(page.version),
-                        page: resident,
-                        total_rows: page.total,
+                    match try_hydrate_search_page_to_resident(library, &scope, &page, has_previous)
+                        .await
+                    {
+                        Ok(resident) => ViewReply::SearchLoaded {
+                            generation,
+                            direction,
+                            readiness: post_readiness,
+                            read_version: Some(page.version),
+                            page: resident,
+                            total_rows: page.total,
+                        },
+                        Err(error) => ViewReply::Failed {
+                            generation,
+                            direction: Some(direction),
+                            error,
+                        },
                     }
                 }
                 Err(err) => ViewReply::Failed {
                     generation,
                     direction: Some(direction),
-                    error: UiError::from(err),
+                    error: if err.code == ErrorCode::Aborted {
+                        UiError::version_changed(err.to_string())
+                    } else {
+                        UiError::from(err)
+                    },
                 },
             }
         }
@@ -3796,20 +4122,15 @@ impl LiveViewSession {
     }
 
     /// Reload a persisted view definition and its consistent `ItemVersion` from the library,
-    /// updating this live session's `spec` and `definition_version` cleanly (G02/G03).
+    /// atomically updating this live session's `spec` and `definition_version` (G02/G03).
     pub async fn reload_definition(&self, view_ref: &str) -> Result<ResolvedViewReference, UiError> {
         let resolved = resolve_view_reference(&self.library, view_ref).await?;
         self.engine
-            .dispatch(ViewIntent::SetDefinitionVersion {
-                version: resolved.definition_version.clone(),
-            })
-            .await
-            .map_err(|err| UiError::new(UiErrorCode::Internal, err.to_string()))?;
-        self.engine
-            .dispatch(ViewIntent::DefinitionRefreshed {
+            .dispatch(ViewIntent::DefinitionVersionedRefreshed {
                 view_id: resolved.view_id.clone(),
                 spec: Box::new(resolved.spec.clone()),
                 rerandomized_scope: None,
+                definition_version: resolved.definition_version.clone(),
             })
             .await
             .map_err(|err| UiError::new(UiErrorCode::Internal, err.to_string()))?;
@@ -3923,11 +4244,23 @@ pub async fn propagate_work_rating_to_views(
     work_id: &str,
     new_rating100: Option<i64>,
 ) -> Result<(), ActorError> {
+    propagate_work_rating_with_version_to_views(sessions, work_id, new_rating100, None).await
+}
+
+/// Propagate a committed rating change AND its confirmed `ItemVersion` across all open
+/// `LiveViewSession`s so in-place search rows also advance `work_version` for subsequent OCC writes.
+pub async fn propagate_work_rating_with_version_to_views(
+    sessions: &[&LiveViewSession],
+    work_id: &str,
+    new_rating100: Option<i64>,
+    new_version: Option<ItemVersion>,
+) -> Result<(), ActorError> {
     for session in sessions {
         session
-            .dispatch(ViewIntent::TargetedWorkInvalidated {
+            .dispatch(ViewIntent::TargetedWorkInvalidatedVersioned {
                 work_id: work_id.to_owned(),
                 new_rating100,
+                new_version: new_version.clone(),
                 removed_from_filter: false,
             })
             .await?;
@@ -3936,13 +4269,43 @@ pub async fn propagate_work_rating_to_views(
 }
 
 /// Propagate a durable `view.rerandomize` update to all sibling `LiveViewSession`s bound to
-/// the same view so stale cursors are invalidated while active playback continues undisturbed.
+/// the same view, atomically propagating `definition_version` so siblings can re-randomize again
+/// cleanly without false OCC conflicts (G02/G03).
 pub async fn propagate_rerandomize_to_sibling_views(
     sessions: &[&LiveViewSession],
     source_session_id: &str,
     view_id: &str,
     updated_spec: &ViewSpec,
     rerandomized_scope: Vec<String>,
+) -> Result<(), ActorError> {
+    let resolved_version = if let Some(first) = sessions.first() {
+        resolve_view_reference(&first.library, view_id)
+            .await
+            .ok()
+            .and_then(|r| r.definition_version)
+    } else {
+        None
+    };
+    propagate_rerandomize_to_sibling_views_with_version(
+        sessions,
+        source_session_id,
+        view_id,
+        updated_spec,
+        rerandomized_scope,
+        resolved_version,
+    )
+    .await
+}
+
+/// Propagate a durable `view.rerandomize` update together with its explicit committed `ItemVersion`
+/// to all sibling `LiveViewSession`s bound to the same view (G02/G03).
+pub async fn propagate_rerandomize_to_sibling_views_with_version(
+    sessions: &[&LiveViewSession],
+    source_session_id: &str,
+    view_id: &str,
+    updated_spec: &ViewSpec,
+    rerandomized_scope: Vec<String>,
+    new_version: Option<ItemVersion>,
 ) -> Result<(), ActorError> {
     for session in sessions {
         let Some(snap) = session.snapshot() else {
@@ -3957,10 +4320,11 @@ pub async fn propagate_rerandomize_to_sibling_views(
                 && snap.view.title.eq_ignore_ascii_case(&updated_spec.name));
         if same_view {
             session
-                .dispatch(ViewIntent::DefinitionRefreshed {
+                .dispatch(ViewIntent::DefinitionVersionedRefreshed {
                     view_id: view_id.to_owned(),
                     spec: Box::new(updated_spec.clone()),
                     rerandomized_scope: Some(rerandomized_scope.clone()),
+                    definition_version: new_version.clone(),
                 })
                 .await?;
         }
@@ -4698,22 +5062,53 @@ impl LiveActionCenter {
 }
 
 /// Prepare an executable `ActionIntent` for a row-level `available_actions` entry declared on a
-/// `ViewSnapshot`, paired with the library's current `ItemVersion` for OCC enforcement (A05).
+/// `ViewSnapshot`, binding `previous_rating100` AND `expected_version` strictly from the row's
+/// consistent `(current_rating100, work_version)` snapshot pair (NEVER substituting live head, A05/A06).
 pub async fn prepare_view_row_action_intent(
-    library: &Library,
+    _library: &Library,
     snapshot: &ViewSnapshot,
     row_id: &str,
     action_key: &str,
     command_id: impl Into<String>,
     params: Value,
 ) -> Result<ActionIntent, UiError> {
-    let state = library.state().await.map_err(UiError::from)?;
+    let row = snapshot
+        .rows
+        .iter()
+        .find(|r| r.row_id == row_id)
+        .or_else(|| {
+            snapshot.column_navigator.as_ref().and_then(|nav| {
+                nav.inspector_file
+                    .as_deref()
+                    .filter(|r| r.row_id == row_id)
+                    .or_else(|| {
+                        nav.columns
+                            .iter()
+                            .find_map(|c| c.rows.iter().find(|r| r.row_id == row_id))
+                    })
+            })
+        })
+        .ok_or_else(|| {
+            UiError::not_found(format!(
+                "row `{row_id}` is not present in view snapshot `{}`",
+                snapshot.view_id
+            ))
+        })?;
+    if matches!(
+        action_key,
+        "work.rate" | "work.clearRating" | "work.clear_rating"
+    ) && row.work_version.is_none()
+    {
+        return Err(UiError::failed_precondition(format!(
+            "row `{row_id}` is missing authoritative snapshot work_version; refresh view before executing `{action_key}`"
+        )));
+    }
     snapshot.build_row_action_intent(
         row_id,
         action_key,
         command_id.into(),
         Some(params),
-        Some(state.applied_version),
+        row.work_version.clone(),
         false,
     )
 }
@@ -4975,10 +5370,89 @@ pub async fn execute_view_editor_work(
 
 /// Live `Engine`-backed `ViewEditorSession` bound to `Arc<Library>`.
 pub struct LiveViewEditorSession {
-    engine: Engine<ViewEditorSession>,
+    engine: SharedEngine<ViewEditorSession>,
+    ledger: Option<(PendingSaveAsLedger, PendingSaveAsKey)>,
 }
 
 impl LiveViewEditorSession {
+    fn start_inner(
+        mut initial: ViewEditorSession,
+        library: Arc<Library>,
+        ledger: Option<(PendingSaveAsLedger, PendingSaveAsKey)>,
+    ) -> Result<Self, ActorError> {
+        let should_auto_reconcile = if let Some((ref l, ref key)) = ledger {
+            if initial.pending_save_as().is_none()
+                && let Some(retained) = l.get(key)
+            {
+                let awaiting = retained.awaiting_reconcile;
+                initial = initial.with_pending_save_as(Some(retained));
+                awaiting
+            } else {
+                initial
+                    .pending_save_as()
+                    .is_some_and(|p| p.awaiting_reconcile)
+            }
+        } else {
+            false
+        };
+        let work_ledger = ledger.clone();
+        let engine = SharedEngine::new(Engine::start(initial, move |work| {
+            let lib = library.clone();
+            let ledger_ctx = work_ledger.clone();
+            async move {
+                if let ViewEditorWork::SaveAsView {
+                    ref command_id,
+                    ref source_item_id,
+                    ref new_name,
+                    ref spec,
+                } = work
+                    && let Some((ref l, ref key)) = ledger_ctx
+                {
+                    l.record(
+                        key.clone(),
+                        PendingSaveAsCommand {
+                            command_id: command_id.clone(),
+                            source_item_id: source_item_id.clone(),
+                            new_name: new_name.clone(),
+                            spec: (**spec).clone(),
+                            awaiting_reconcile: true,
+                            reason: Some("in_flight_save_as".into()),
+                        },
+                    );
+                }
+                let is_save_as = matches!(work, ViewEditorWork::SaveAsView { .. });
+                let reply = execute_view_editor_work(&lib, work).await;
+                if is_save_as && let Some((ref l, ref key)) = ledger_ctx {
+                    match &reply {
+                        ViewEditorReply::SavedAs { .. } => {
+                            l.clear(key);
+                        }
+                        ViewEditorReply::SaveFailed { error } => {
+                            if is_uncertain_save_as_error(error) {
+                                if let Some(mut cur) = l.get(key) {
+                                    cur.awaiting_reconcile = true;
+                                    cur.reason = Some(error.message.clone());
+                                    l.record(key.clone(), cur);
+                                }
+                            } else {
+                                l.clear(key);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                reply
+            }
+        })?);
+        if should_auto_reconcile {
+            let eng = engine.clone();
+            let _ = rust_runtime::spawn(async move {
+                let _ = eng.dispatch(ViewEditorIntent::ReconcilePendingSaveAs).await;
+            });
+        }
+        Ok(Self { engine, ledger })
+    }
+
     pub fn start_for_record(
         record: &ViewRecord,
         expected_version: Option<trove_core::library::ItemVersion>,
@@ -4986,11 +5460,34 @@ impl LiveViewEditorSession {
         library: Arc<Library>,
     ) -> Result<Self, ActorError> {
         let initial = ViewEditorSession::from_record(record, expected_version, permissions);
-        let engine = Engine::start(initial, move |work| {
-            let lib = library.clone();
-            async move { execute_view_editor_work(&lib, work).await }
-        })?;
-        Ok(Self { engine })
+        Self::start_inner(initial, library, None)
+    }
+
+    pub fn start_for_record_with_ledger(
+        record: &ViewRecord,
+        expected_version: Option<trove_core::library::ItemVersion>,
+        permissions: EditorPermissions,
+        library: Arc<Library>,
+        ledger: PendingSaveAsLedger,
+    ) -> Result<Self, ActorError> {
+        let key = PendingSaveAsKey::new(
+            library.space().workspace_id.clone(),
+            Some(record.item_id.clone()),
+        );
+        let initial = ViewEditorSession::from_record(record, expected_version, permissions);
+        Self::start_inner(initial, library, Some((ledger, key)))
+    }
+
+    pub fn start_for_record_with_pending_save_as(
+        record: &ViewRecord,
+        expected_version: Option<trove_core::library::ItemVersion>,
+        permissions: EditorPermissions,
+        library: Arc<Library>,
+        pending_save_as: Option<PendingSaveAsCommand>,
+    ) -> Result<Self, ActorError> {
+        let initial = ViewEditorSession::from_record(record, expected_version, permissions)
+            .with_pending_save_as(pending_save_as);
+        Self::start_inner(initial, library, None)
     }
 
     pub fn start_new(
@@ -4999,11 +5496,37 @@ impl LiveViewEditorSession {
         library: Arc<Library>,
     ) -> Result<Self, ActorError> {
         let initial = ViewEditorSession::for_new_spec(spec, permissions);
-        let engine = Engine::start(initial, move |work| {
-            let lib = library.clone();
-            async move { execute_view_editor_work(&lib, work).await }
-        })?;
-        Ok(Self { engine })
+        Self::start_inner(initial, library, None)
+    }
+
+    pub fn start_new_with_ledger(
+        spec: ViewSpec,
+        permissions: EditorPermissions,
+        library: Arc<Library>,
+        ledger: PendingSaveAsLedger,
+    ) -> Result<Self, ActorError> {
+        let key = PendingSaveAsKey::new(library.space().workspace_id.clone(), None);
+        let initial = ViewEditorSession::for_new_spec(spec, permissions);
+        Self::start_inner(initial, library, Some((ledger, key)))
+    }
+
+    pub fn start_new_with_pending_save_as(
+        spec: ViewSpec,
+        permissions: EditorPermissions,
+        library: Arc<Library>,
+        pending_save_as: Option<PendingSaveAsCommand>,
+    ) -> Result<Self, ActorError> {
+        let initial = ViewEditorSession::for_new_spec(spec, permissions)
+            .with_pending_save_as(pending_save_as);
+        Self::start_inner(initial, library, None)
+    }
+
+    /// Export any retained unresolved Save-As command before tearing down this editor session (F03).
+    pub fn export_pending_save_as(&self) -> Option<PendingSaveAsCommand> {
+        self.engine
+            .snapshot()
+            .and_then(|s| s.view.pending_save_as.clone())
+            .or_else(|| self.ledger.as_ref().and_then(|(l, k)| l.get(k)))
     }
 
     pub async fn dispatch(&self, intent: ViewEditorIntent) -> Result<(), ActorError> {
@@ -5020,6 +5543,14 @@ impl LiveViewEditorSession {
 
     pub async fn close(self) -> Result<(), ActorError> {
         let _ = self.engine.dispatch(ViewEditorIntent::Cancel).await;
+        if let Some((ref ledger, ref key)) = self.ledger
+            && let Some(pending) = self
+                .engine
+                .snapshot()
+                .and_then(|s| s.view.pending_save_as.clone())
+        {
+            ledger.record(key.clone(), pending);
+        }
         self.engine.shutdown().await
     }
 }

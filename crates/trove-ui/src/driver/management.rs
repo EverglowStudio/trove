@@ -880,6 +880,7 @@ fn wire_last_run(run: &SubscriptionLastRun) -> SettledRunSummary {
         failed: run.failed,
         skipped: run.skipped,
         projection_quarantined: run.projection_quarantined,
+        discovery_quarantined_skips: quarantined_from_skip_counts(&run.skip_counts),
         diagnostic_label: run.diagnostic_label.clone(),
     }
 }
@@ -953,6 +954,8 @@ fn wire_subscription_entry_to_row(entry: SubscriptionEntry) -> Result<Subscripti
         observation_key: None,
         last_settled_run,
         settled_quarantine_count: entry.settled_quarantine_count.unwrap_or(0),
+        settlement_reconciliation_pending_run_id: None,
+        settlement_reconciliation_lagging: false,
         run_history: Vec::new(),
     })
 }
@@ -1842,19 +1845,21 @@ pub async fn execute_subscription_work<B: ManagementBackend>(
                     let runs = hist
                         .runs
                         .into_iter()
-                        .map(|r| {
-                            let projection_quarantined = quarantined_from_skip_counts(&r.skip_counts);
-                            SettledRunSummary {
-                                command_id: r.command_id,
-                                started_at_ms: r.started_at_ms,
-                                finished_at_ms: r.finished_at_ms,
-                                state: r.state,
-                                published: r.published,
-                                failed: r.failed,
-                                skipped: r.skipped,
-                                projection_quarantined,
-                                diagnostic_label: r.diagnostic_label,
-                            }
+                        .map(|r| SettledRunSummary {
+                            command_id: r.command_id,
+                            started_at_ms: r.started_at_ms,
+                            finished_at_ms: r.finished_at_ms,
+                            state: r.state,
+                            published: r.published,
+                            failed: r.failed,
+                            skipped: r.skipped,
+                            // `SubscriptionRun` carries discovery skip counts, NOT per-run
+                            // projection quarantine rows; keep the two metrics strictly distinct.
+                            projection_quarantined: 0,
+                            discovery_quarantined_skips: quarantined_from_skip_counts(
+                                &r.skip_counts,
+                            ),
+                            diagnostic_label: r.diagnostic_label,
                         })
                         .collect();
                     SubscriptionOpsReply::SubscriptionRunsLoaded {
@@ -1907,11 +1912,8 @@ pub async fn execute_subscription_work<B: ManagementBackend>(
                                 .unwrap_or_default();
                             if id == subscription_id {
                                 if let Some(lr) = entry.last_run.as_option() {
-                                    last_run_quarantine = Some((
-                                        lr.command_id.clone(),
-                                        lr.projection_quarantined
-                                            .max(quarantined_from_skip_counts(&lr.skip_counts)),
-                                    ));
+                                    last_run_quarantine =
+                                        Some((lr.command_id.clone(), lr.projection_quarantined));
                                 }
                                 if let Ok(row) = wire_subscription_entry_to_row(entry) {
                                     matched_row = Some(row);
@@ -1957,18 +1959,22 @@ pub async fn execute_subscription_work<B: ManagementBackend>(
                     .runs
                     .into_iter()
                     .map(|r| {
-                        let mut projection_quarantined =
+                        let discovery_quarantined_skips =
                             quarantined_from_skip_counts(&r.skip_counts);
-                        if let Some((ref cmd, q)) = settled_run_quarantine
+                        // Preserve exact per-run `projection_quarantined` strictly from
+                        // authoritative summary records (NEVER conflate with discovery skips!).
+                        let projection_quarantined = if let Some((ref cmd, q)) =
+                            settled_run_quarantine
                             && *cmd == r.command_id
                         {
-                            projection_quarantined = projection_quarantined.max(q);
-                        }
-                        if let Some((ref cmd, q)) = last_run_quarantine
+                            q
+                        } else if let Some((ref cmd, q)) = last_run_quarantine
                             && *cmd == r.command_id
                         {
-                            projection_quarantined = projection_quarantined.max(q);
-                        }
+                            q
+                        } else {
+                            0
+                        };
                         SettledRunSummary {
                             command_id: r.command_id,
                             started_at_ms: r.started_at_ms,
@@ -1978,6 +1984,7 @@ pub async fn execute_subscription_work<B: ManagementBackend>(
                             failed: r.failed,
                             skipped: r.skipped,
                             projection_quarantined,
+                            discovery_quarantined_skips,
                             diagnostic_label: r.diagnostic_label,
                         }
                     })
@@ -1985,10 +1992,6 @@ pub async fn execute_subscription_work<B: ManagementBackend>(
                 Err(_) => Vec::new(),
             };
 
-            let fallback_settled = run_history
-                .iter()
-                .find(|r| r.finished_at_ms.is_some())
-                .cloned();
             let (
                 revision,
                 draft,
@@ -1998,27 +2001,18 @@ pub async fn execute_subscription_work<B: ManagementBackend>(
                 settled_quarantine_count,
                 active_run_command_id,
             ) = match matched_row {
-                Some(row) => {
-                    let settled = row.last_settled_run.or(fallback_settled);
-                    let settled_q = row
-                        .settled_quarantine_count
-                        .max(settled.as_ref().map_or(0, |r| r.projection_quarantined));
-                    (
-                        Some(row.revision),
-                        Some(Box::new(row.draft)),
-                        row.next_check_at_ms,
-                        row.blocked_reason,
-                        settled,
-                        settled_q,
-                        row.active_run_command_id,
-                    )
-                }
-                None => {
-                    let settled_q = fallback_settled
-                        .as_ref()
-                        .map_or(0, |r| r.projection_quarantined);
-                    (None, None, None, None, fallback_settled, settled_q, None)
-                }
+                Some(row) => (
+                    Some(row.revision),
+                    Some(Box::new(row.draft)),
+                    row.next_check_at_ms,
+                    row.blocked_reason,
+                    // Authoritative `summary.last_settled_run` ONLY — never substitute
+                    // `run_history` or conflate `settled_quarantine_count` with per-run counts!
+                    row.last_settled_run,
+                    row.settled_quarantine_count,
+                    row.active_run_command_id,
+                ),
+                None => (None, None, None, None, None, 0, None),
             };
 
             SubscriptionOpsReply::SubscriptionStatsRefreshed {
@@ -5528,6 +5522,7 @@ mod tests {
                         Some("run-q-2".into()),
                     )
                 } else {
+                    // Use 3 strictly distinct quarantine values so any conflation/max() fails immediately!
                     (
                         Some(SubscriptionLastRun {
                             command_id: "run-q-2".into(),
@@ -5536,11 +5531,17 @@ mod tests {
                             state: "completed".into(),
                             published: 4,
                             failed: 0,
-                            skipped: 2,
+                            skipped: 3,
+                            skip_counts: vec![api::DiscoverySkip {
+                                unit: Some(api::SkipUnit::Record.into()),
+                                reason: Some(api::SkipReason::Quarantined.into()),
+                                count: 3,
+                                ..Default::default()
+                            }],
                             projection_quarantined: 2,
                             ..Default::default()
                         }),
-                        Some(2),
+                        Some(5),
                         None,
                     )
                 };
@@ -5605,8 +5606,10 @@ mod tests {
                 &self,
                 _req: SubscriptionHistoryRequest,
             ) -> BoxFuture<'_, Result<api::SubscriptionHistory, ConnectError>> {
+                // History ALREADY shows `run-q-2` finished on call 2 while `summary.last_settled_run`
+                // STILL lags on `run-q-1`! The driver MUST keep polling until summary catches up!
                 let call = self.list_calls.load(std::sync::atomic::Ordering::SeqCst);
-                let runs = if call <= 2 {
+                let runs = if call <= 1 {
                     vec![api::SubscriptionRun {
                         command_id: "run-q-1".into(),
                         started_at_ms: 1000,
@@ -5622,11 +5625,11 @@ mod tests {
                         finished_at_ms: Some(2800),
                         state: "completed".into(),
                         published: 4,
-                        skipped: 2,
+                        skipped: 3,
                         skip_counts: vec![api::DiscoverySkip {
                             unit: Some(api::SkipUnit::Record.into()),
                             reason: Some(api::SkipReason::Quarantined.into()),
-                            count: 2,
+                            count: 3,
                             ..Default::default()
                         }],
                         ..Default::default()
@@ -5842,9 +5845,16 @@ mod tests {
         let last = row.last_settled_run.as_ref().unwrap();
         assert_eq!(last.command_id, "run-q-2");
         assert_eq!(last.published, 4);
-        assert_eq!(last.projection_quarantined, 2);
-        assert_eq!(row.settled_quarantine_count, 2);
+        assert_eq!(
+            last.projection_quarantined, 2,
+            "per-run projection_quarantined must stay strictly separate from discovery skips and subscription quarantine count"
+        );
+        assert_eq!(last.discovery_quarantined_skips, 3);
+        assert_eq!(row.settled_quarantine_count, 5);
         assert_eq!(row.run_history[0].projection_quarantined, 2);
+        assert_eq!(row.run_history[0].discovery_quarantined_skips, 3);
+        assert_eq!(row.settlement_reconciliation_pending_run_id, None);
+        assert!(!row.settlement_reconciliation_lagging);
         assert_eq!(row.active_run_command_id, None);
         // Dirty draft MUST remain 100% intact!
         assert!(row.draft_dirty);
@@ -5852,11 +5862,230 @@ mod tests {
         // Every list_subscriptions call MUST have passed `include_summary: true`!
         {
             let flags = backend.saw_include_summary.lock().unwrap();
-            assert!(flags.len() >= 3);
+            assert!(
+                flags.len() >= 3,
+                "must retry when history has run-q-2 but summary still lags on run-q-1"
+            );
             assert!(flags.iter().all(|&inc| inc));
         }
 
         driver.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn management_driver_settlement_retry_exhaustion_never_falsely_settles_old_batch() {
+        use rust_state::{Effect, Store};
+        use crate::management_ops::{SubscriptionOps, SubscriptionOpsFact};
+
+        // Deterministic verification that exhausting all follow-up attempts while
+        // `summary.last_settled_run` STILL lags on batch A (even when `run_history` has batch B!)
+        // NEVER emits `SubscriptionStatsSettled`, retains the pending target, and surfaces
+        // `settlement_reconciliation_lagging == true` + `SettlementReconciliationLagging` fact!
+        let mut store = Store::new(SubscriptionOps::new("node-1", "ws-1"));
+        let lg = store.send(SubscriptionOpsIntent::LoadProviderGroups);
+        let lg_tid = match &lg.step.effects[0] {
+            Effect::Run { id, .. } => *id,
+            _ => panic!("expected ListProviderGroups"),
+        };
+        let _ = store.receive(
+            lg_tid,
+            SubscriptionOpsReply::ProviderGroupsLoaded {
+                node_id: Some("node-1".into()),
+                groups: vec![ProviderGroupState {
+                    provider_id: "provider-a".into(),
+                    label: "Provider A".into(),
+                    plugin_available: true,
+                    authorized: true,
+                    unavailable_reason: None,
+                    total_subscription_count: 1,
+                    supports_paid_sync: false,
+                    provider_route_override: None,
+                    route_ready: true,
+                    route_unavailable_reason: None,
+                    accounts: Vec::new(),
+                    manifest_metadata: None,
+                    entries: Vec::new(),
+                    next_cursor: None,
+                    has_more: false,
+                    loading_page: false,
+                }],
+            },
+        );
+        let gp = store.send(SubscriptionOpsIntent::LoadGroupPage {
+            provider_id: "provider-a".into(),
+            reset: true,
+        });
+        let gp_tid = match &gp.step.effects[0] {
+            Effect::Run { id, .. } => *id,
+            _ => panic!("expected ListGroupSubscriptions"),
+        };
+        let batch_a = SettledRunSummary {
+            command_id: "run-batch-a".into(),
+            started_at_ms: 1000,
+            finished_at_ms: Some(1500),
+            state: "completed".into(),
+            published: 1,
+            failed: 0,
+            skipped: 0,
+            projection_quarantined: 0,
+            discovery_quarantined_skips: 0,
+            diagnostic_label: None,
+        };
+        let batch_b_history = SettledRunSummary {
+            command_id: "run-batch-b".into(),
+            started_at_ms: 2000,
+            finished_at_ms: Some(2500),
+            state: "completed".into(),
+            published: 9,
+            failed: 0,
+            skipped: 4,
+            projection_quarantined: 0,
+            discovery_quarantined_skips: 4,
+            diagnostic_label: None,
+        };
+        let draft = SubscriptionDraft {
+            kind: SubscriptionKind::PublicIdentity,
+            title: "Lagging Creator".into(),
+            external_id: ExternalId {
+                namespace: "creator".into(),
+                value: "lag-1".into(),
+            },
+            source_provider: "provider-a".into(),
+            config: SubscriptionConfig {
+                enabled: true,
+                interval_secs: 3600,
+                filters: SubscriptionFilters::default(),
+                route_policy: SubscriptionRoute::Direct,
+                execution_node_id: "node-1".into(),
+                parent_item_id: None,
+                account_ref: None,
+                initial_window: None,
+            },
+        };
+        let _ = store.receive(
+            gp_tid,
+            SubscriptionOpsReply::GroupPageLoaded {
+                provider_id: "provider-a".into(),
+                entries: vec![SubscriptionRowState {
+                    subscription_id: "sub-lag".into(),
+                    revision: 2,
+                    draft,
+                    draft_dirty: false,
+                    draft_base_revision: None,
+                    draft_conflict: false,
+                    server_revision: Some(2),
+                    next_check_at_ms: None,
+                    next_run_at_ms: None,
+                    blocked_reason: None,
+                    effective_route: EffectiveRouteDisplay {
+                        source: EffectiveRouteSource::SubscriptionConfig,
+                        choice: Some(RouteChoiceValue::Direct),
+                        ready: true,
+                        unavailable_reason: None,
+                    },
+                    active_run_command_id: Some("run-batch-b".into()),
+                    active_route_choice: Some(RouteChoiceValue::Direct),
+                    live_progress: None,
+                    run_now: None,
+                    can_withdraw_pending: false,
+                    can_cancel_active_job: true,
+                    observation_key: None,
+                    last_settled_run: Some(batch_a.clone()),
+                    settled_quarantine_count: 0,
+                    settlement_reconciliation_pending_run_id: None,
+                    settlement_reconciliation_lagging: false,
+                    run_history: vec![batch_a.clone()],
+                }],
+                next_cursor: None,
+                append: false,
+            },
+        );
+
+        // Settle batch B -> walk through EVERY bounded retry while summary ALWAYS lags on batch A
+        // even though `run_history` already contains finished batch B!
+        let mut cur_tid = store
+            .send(SubscriptionOpsIntent::SyncLiveProgress {
+                subscription_id: "sub-lag".into(),
+                run_command_id: Some("run-batch-b".into()),
+                progress: None,
+                settled: true,
+            })
+            .step
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::Run {
+                    id,
+                    work: SubscriptionOpsWork::RefreshSubscriptionStats { .. },
+                } => Some(*id),
+                _ => None,
+            })
+            .expect("settlement must trigger initial RefreshSubscriptionStats");
+
+        let mut saw_lagging_fact = false;
+        for _ in 0..12 {
+            let tr = store.receive(
+                cur_tid,
+                SubscriptionOpsReply::SubscriptionStatsRefreshed {
+                    subscription_id: "sub-lag".into(),
+                    revision: Some(2),
+                    draft: None,
+                    next_check_at_ms: None,
+                    blocked_reason: None,
+                    last_settled_run: Some(batch_a.clone()),
+                    settled_quarantine_count: 0,
+                    run_history: vec![batch_b_history.clone(), batch_a.clone()],
+                    active_run_command_id: Some("run-batch-b".into()),
+                },
+            );
+            assert!(
+                !tr.step
+                    .facts
+                    .iter()
+                    .any(|f| matches!(f, SubscriptionOpsFact::SubscriptionStatsSettled { .. })),
+                "MUST NEVER emit SubscriptionStatsSettled while summary still lags on batch A!"
+            );
+            if tr.step.facts.iter().any(|f| {
+                matches!(
+                    f,
+                    SubscriptionOpsFact::SettlementReconciliationLagging {
+                        expected_run_command_id,
+                        observed_settled_command_id,
+                        ..
+                    } if expected_run_command_id == "run-batch-b"
+                        && observed_settled_command_id.as_deref() == Some("run-batch-a")
+                )
+            }) {
+                saw_lagging_fact = true;
+                let row = &tr.view.groups[0].entries[0];
+                assert!(row.settlement_reconciliation_lagging);
+                assert_eq!(
+                    row.settlement_reconciliation_pending_run_id.as_deref(),
+                    Some("run-batch-b")
+                );
+                assert_eq!(
+                    row.last_settled_run.as_ref().map(|r| r.command_id.as_str()),
+                    Some("run-batch-a")
+                );
+                break;
+            }
+            cur_tid = tr
+                .step
+                .effects
+                .iter()
+                .find_map(|e| match e {
+                    Effect::Run {
+                        id,
+                        work: SubscriptionOpsWork::RefreshSubscriptionStats { .. },
+                    } => Some(*id),
+                    _ => None,
+                })
+                .expect("must keep retrying before exhaustion");
+        }
+        assert!(
+            saw_lagging_fact,
+            "retry exhaustion while summary lags must emit SettlementReconciliationLagging"
+        );
     }
 
     #[tokio::test]

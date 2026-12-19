@@ -53,10 +53,12 @@ use trove_ui::{
         builtin_view_external_id, check_commit_settled, classify_reconcile_connect_error,
         confirm_remote_watermark_snapshot, execute_view_editor_work, execute_view_work,
         fulfill_media_stage_boundary_request, item_version_dominates,
-        propagate_rerandomize_to_sibling_views, propagate_work_rating_to_views,
+        propagate_rerandomize_to_sibling_views, propagate_rerandomize_to_sibling_views_with_version,
+        propagate_work_rating_to_views, propagate_work_rating_with_version_to_views,
         query_library_sync_watermark, query_view_page_prefer_store, read_consistent_view_record,
         resolve_media_sequence_for_source, resolve_similar_cluster_members_prefer_store,
         resolve_view_reference, resolve_work_members_prefer_store, list_persisted_views,
+        try_hydrate_search_page_to_resident,
     },
     error::{MediaItemKind, UiError, UiErrorCode},
     inspector::*,
@@ -5652,8 +5654,12 @@ async fn live_remote_unimplemented_fails_closed_without_client_scan() {
     let server_paths = seen_paths.clone();
 
     let server_thread = std::thread::spawn(move || {
-        // Expect exactly 4 RPCs (QueryPage, ResolveWorkMembers, ResolveSimilarClusterMembers, execute_view_work).
-        for _ in 0..4 {
+        // Expect 5 RPCs:
+        // 1. query_view_page_prefer_store -> ViewQuery
+        // 2. resolve_work_members_prefer_store -> ViewQuery
+        // 3. resolve_similar_cluster_members_prefer_store -> ViewQuery
+        // 4. execute_view_work(QueryPage) -> 1 state probe + 1 ViewQuery
+        for _ in 0..5 {
             let Ok((mut stream, _)) = listener.accept() else {
                 break;
             };
@@ -5737,11 +5743,16 @@ async fn live_remote_unimplemented_fails_closed_without_client_scan() {
 
     // Assert ZERO full-library `ListItems` / `QueryItems` requests were ever sent!
     let recorded = seen_paths.lock().unwrap();
-    assert_eq!(recorded.len(), 4);
+    assert_eq!(recorded.len(), 5);
+    assert_eq!(
+        recorded.iter().filter(|p| p.contains("ViewQuery")).count(),
+        4,
+        "expected exactly 4 ViewQuery RPCs without fallback scans: {recorded:?}"
+    );
     for path in recorded.iter() {
         assert!(
-            path.contains("ViewQuery"),
-            "unexpected fallback RPC path `{path}` — remote client MUST NEVER scan library items!"
+            !path.contains("ListItems") && !path.contains("QueryItems"),
+            "unexpected fallback scan RPC path `{path}` — remote client MUST NEVER scan library items!"
         );
     }
 }
@@ -5998,4 +6009,1107 @@ async fn live_view_editor_save_as_timeout_close_reopen_reconciles_strictly_one_v
         "timeout + close + reopen + reconcile MUST create strictly ONE view"
     );
     assert_eq!(matching[0].item_id, first_created_id);
+}
+
+#[tokio::test]
+async fn live_row_rating_action_hidden_rating_column_preserves_undo_and_enforces_snapshot_occ() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_owner, library) = open_local_library(&dir, "live-p0-hidden-rating-occ").await;
+
+    fn mk_art<'a>(name: &'a str) -> Vec<SeededArtifactSpec<'a>> {
+        vec![SeededArtifactSpec {
+            title: name,
+            media_kind: "image",
+            media_mime: "image/jpeg",
+            page_ordinal: 1,
+            latest_import_ms: Some(DAY_TODAY_MS),
+            first_import_ms: Some(DAY_TODAY_MS),
+            representations: vec![(name, "image/jpeg", true, 4096)],
+        }]
+    }
+
+    let (work_id, _, _) =
+        seed_work_with_artifacts(&library, "Hidden Rating Work", Some(79), mk_art("hr.jpg")).await;
+
+    // Custom view HIDES `work.rating100` from BOTH `fields` and `inspector`, yet exposes row action `work.rate`!
+    let mut custom_spec = preset_spec("recent_imports");
+    custom_spec.name = "Hidden Rating Quick Rate".into();
+    custom_spec.presentation.fields = vec![
+        ViewFieldDisplay::new("work.title", FieldFormat::Text),
+        ViewFieldDisplay::new("work.mediaCount", FieldFormat::Number),
+    ];
+    custom_spec.presentation.inspector = vec!["work.latestImport".into()];
+    custom_spec.actions = vec![
+        trove_core::library::views::ViewActionSpec::new(
+            "work.rate",
+            trove_core::library::views::ActionScope::Row,
+        )
+        .with_input("stars"),
+    ];
+    custom_spec.validate().unwrap();
+    let view_id = library
+        .view_store()
+        .create(new_id(), None, custom_spec, true)
+        .await
+        .unwrap()
+        .created_items[CREATED_VIEW]
+        .clone();
+
+    let sess = LiveViewSession::start_by_ref("s-hidden-rating", &view_id, library.clone())
+        .await
+        .unwrap();
+    let mut updates = sess.updates();
+    sess.dispatch(ViewIntent::RequestPage {
+        direction: PageRequestDirection::Initial,
+    })
+    .await
+    .unwrap();
+    let snap = wait_until(&mut updates, |s| s.phase == ViewPhase::Ready && !s.rows.is_empty()).await;
+    let row = &snap.rows[0];
+    assert!(
+        !row.fields.iter().any(|f| f.key == "work.rating100"),
+        "visual fields MUST hide work.rating100"
+    );
+    assert_eq!(
+        row.current_rating100(),
+        Some(79),
+        "authoritative row metadata MUST preserve persisted rating 79 even when column is hidden"
+    );
+    assert!(
+        row.work_version.is_some(),
+        "row MUST carry authoritative snapshot work_version for OCC"
+    );
+
+    // Part 1: Rate 79 -> 100 via row action, then Undo -> MUST restore 79 (NOT delete to None)!
+    let ac = LiveActionCenter::start(library.clone()).unwrap();
+    let mut ac_updates = ac.updates();
+    ac.dispatch_view_row_action(
+        &library,
+        &snap,
+        &row.row_id,
+        "work.rate",
+        "cmd-hidden-rate-100",
+        json!({ "stars": 5 }),
+    )
+    .await
+    .unwrap();
+    let rated_snap = wait_until(&mut ac_updates, |s| {
+        s.commands
+            .get("cmd-hidden-rate-100")
+            .is_some_and(|r| matches!(r.status, CommandStatus::Succeeded { .. }))
+    })
+    .await;
+    let undo_tok = rated_snap
+        .latest_undo
+        .clone()
+        .expect("undo token must be minted");
+    assert_eq!(
+        undo_tok.restore_rating100,
+        Some(79),
+        "Undo token MUST record persisted rating 79 even though rating column was hidden!"
+    );
+
+    ac.dispatch(ActionIntent::DispatchUndo {
+        new_command_id: "cmd-hidden-undo".into(),
+        undo_token: undo_tok,
+    })
+    .await
+    .unwrap();
+    let _ = wait_until(&mut ac_updates, |s| {
+        s.commands
+            .get("cmd-hidden-undo")
+            .is_some_and(|r| matches!(r.status, CommandStatus::Succeeded { .. }))
+    })
+    .await;
+    let after_undo_item = library.get(work_id.clone()).await.unwrap();
+    assert_eq!(
+        after_undo_item.properties.get(RATING100).and_then(|v| v.as_i64()),
+        Some(79),
+        "Undo MUST restore 79, never clear to None!"
+    );
+
+    // Part 2: Refresh Peer A's snapshot at rating 79, then Peer B concurrently updates 79 -> 90.
+    // Peer A triggers row-level rate action from its STALE snapshot -> MUST fail with OCC Conflict!
+    sess.dispatch(ViewIntent::ApplyRefresh).await.unwrap();
+    let stale_peer_a_snap = wait_until(&mut updates, |s| {
+        s.phase == ViewPhase::Ready
+            && s.rows
+                .first()
+                .is_some_and(|r| r.work_version != row.work_version && r.current_rating100() == Some(79))
+    })
+    .await;
+    let stale_row_id = stale_peer_a_snap.rows[0].row_id.clone();
+
+    let peer_b_ver = library.state().await.unwrap().applied_version;
+    library
+        .catalog()
+        .patch_work_metadata_with_command_id(
+            &work_id,
+            &WorkMetadataPatch::for_rating(RatingPatch::Set { value: 90 }),
+            Some(peer_b_ver),
+            None,
+            Some(new_id()),
+        )
+        .await
+        .unwrap();
+
+    ac.dispatch_view_row_action(
+        &library,
+        &stale_peer_a_snap,
+        &stale_row_id,
+        "work.rate",
+        "cmd-stale-peer-a",
+        json!({ "stars": 2 }),
+    )
+    .await
+    .unwrap();
+    let conflict_snap = wait_until(&mut ac_updates, |s| {
+        s.commands
+            .get("cmd-stale-peer-a")
+            .is_some_and(|r| matches!(r.status, CommandStatus::Failed { .. }))
+    })
+    .await;
+    assert!(matches!(
+        &conflict_snap.commands["cmd-stale-peer-a"].status,
+        CommandStatus::Failed { error } if error.code == UiErrorCode::Conflict
+    ));
+    let final_item = library.get(work_id).await.unwrap();
+    assert_eq!(
+        final_item.properties.get(RATING100).and_then(|v| v.as_i64()),
+        Some(90),
+        "stale row snapshot MUST fail with OCC Conflict and NEVER overwrite Peer B's rating 90!"
+    );
+
+    ac.close().await.unwrap();
+    sess.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_view_editor_save_as_ledger_survives_full_session_teardown_and_recreation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_owner, library) = open_local_library(&dir, "live-editor-ledger").await;
+
+    let base_spec = preset_spec("rated");
+    let ledger = PendingSaveAsLedger::new();
+    let orig_cmd_id = new_id();
+
+    // 1. First LiveViewEditorSession commits Save-As on the server, simulates uncertain outcome /
+    //    timeout, then COMPLETELY closes & drops the session!
+    let editor1 = LiveViewEditorSession::start_new_with_ledger(
+        base_spec.clone(),
+        EditorPermissions::full_local(),
+        library.clone(),
+        ledger.clone(),
+    )
+    .unwrap();
+    let mut copy_spec = base_spec.clone();
+    copy_spec.name = "Ledger Reconciled Copy".into();
+    copy_spec.mount = None;
+    let first_reply = execute_view_editor_work(
+        &library,
+        ViewEditorWork::SaveAsView {
+            command_id: orig_cmd_id.clone(),
+            source_item_id: None,
+            new_name: "Ledger Reconciled Copy".into(),
+            spec: Box::new(copy_spec.clone()),
+        },
+    )
+    .await;
+    let first_created_id = match first_reply {
+        ViewEditorReply::SavedAs { record, .. } => record.item_id,
+        other => panic!("expected server SavedAs commit, got {other:?}"),
+    };
+    // Record the uncertain timed-out Save-As in the ledger, then shut down & drop editor1 completely!
+    let ledger_key = PendingSaveAsKey::new(library.space().workspace_id.clone(), None);
+    ledger.record(
+        ledger_key.clone(),
+        PendingSaveAsCommand {
+            command_id: orig_cmd_id.clone(),
+            source_item_id: None,
+            new_name: "Ledger Reconciled Copy".into(),
+            spec: copy_spec,
+            awaiting_reconcile: true,
+            reason: Some("timeout waiting for Save-As receipt".into()),
+        },
+    );
+    editor1.close().await.unwrap();
+    assert!(
+        ledger.get(&ledger_key).is_some(),
+        "ledger MUST retain uncertain Save-As command after full editor session teardown"
+    );
+
+    // Simulate process/runtime restart round-tripping the ledger through JSON persistence too!
+    let persisted_json = ledger.to_json().unwrap();
+    let restored_ledger = PendingSaveAsLedger::from_json(&persisted_json).unwrap();
+
+    // 2. Construct a BRAND-NEW LiveViewEditorSession backed by the restored ledger ->
+    //    auto-reconciles the exact original `command_id` upon open!
+    let editor2 = LiveViewEditorSession::start_new_with_ledger(
+        base_spec,
+        EditorPermissions::full_local(),
+        library.clone(),
+        restored_ledger.clone(),
+    )
+    .unwrap();
+    let mut updates2 = editor2.updates();
+    let reconciled_snap = wait_until(&mut updates2, |s| {
+        matches!(s.phase, ViewEditorPhase::Saved) && s.pending_save_as.is_none()
+    })
+    .await;
+    assert_eq!(reconciled_snap.phase, ViewEditorPhase::Saved);
+    assert!(
+        restored_ledger.get(&ledger_key).is_none(),
+        "confirmed reconciliation MUST clear ledger entry"
+    );
+
+    // Strictly ONE view exists in the library!
+    let matching: Vec<_> = list_persisted_views(&library)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|v| v.spec.name == "Ledger Reconciled Copy")
+        .collect();
+    assert_eq!(matching.len(), 1);
+    assert_eq!(matching[0].item_id, first_created_id);
+
+    editor2.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_sibling_views_rerandomize_propagates_definition_version_and_rejects_ambiguous_multilayer() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_owner, library) = open_local_library(&dir, "live-sibling-multilayer").await;
+
+    let mut two_layer_spec = preset_spec("recent_imports");
+    two_layer_spec.name = "Sibling Multi-Layer".into();
+    two_layer_spec.query.groups = vec!["work.importDay".into()];
+    two_layer_spec.query.orders = vec![
+        ScopedOrder::random(Vec::<String>::new(), "sib-seed-1"),
+        ScopedOrder::random(["work.importDay"], "sib-seed-2"),
+    ];
+    two_layer_spec.validate().unwrap();
+    let view_id = library
+        .view_store()
+        .create(new_id(), None, two_layer_spec.clone(), true)
+        .await
+        .unwrap()
+        .created_items[CREATED_VIEW]
+        .clone();
+
+    // 1. Direct persisted ReRandomizeView with `expected_version: None` MUST fail closed!
+    let no_ver_reply = execute_view_work(
+        &library,
+        ViewWork::ReRandomizeView {
+            session_id: "s-nover".into(),
+            view_id: view_id.clone(),
+            generation: 1,
+            command_id: new_id(),
+            spec: Box::new(two_layer_spec.clone()),
+            order_index: 0,
+            target_rule_key: None,
+            target_scope: None,
+            expected_seed: None,
+            expected_version: None,
+            new_seed: "must-not-write".into(),
+            scope: ItemQueryScope::All,
+            limit: 64,
+            display_fields: Vec::new(),
+        },
+    )
+    .await;
+    assert!(matches!(
+        no_ver_reply,
+        ViewReply::ReRandomizeFailed { error, .. } if error.code == UiErrorCode::FailedPrecondition
+    ));
+
+    // 2. Open TWO sibling instances via `start_by_ref`!
+    let inst_a = LiveViewSession::start_by_ref("sib-a", &view_id, library.clone())
+        .await
+        .unwrap();
+    let inst_b = LiveViewSession::start_by_ref("sib-b", &view_id, library.clone())
+        .await
+        .unwrap();
+    let mut upd_a = inst_a.updates();
+    let mut upd_b = inst_b.updates();
+    for s in [&inst_a, &inst_b] {
+        s.dispatch(ViewIntent::RequestPage {
+            direction: PageRequestDirection::Initial,
+        })
+        .await
+        .unwrap();
+    }
+    let snap_a0 = wait_until(&mut upd_a, |s| s.phase == ViewPhase::Empty || s.phase == ViewPhase::Ready).await;
+    let snap_b0 = wait_until(&mut upd_b, |s| s.phase == ViewPhase::Empty || s.phase == ViewPhase::Ready).await;
+    assert!(snap_a0.definition_version.is_some());
+    assert_eq!(snap_a0.definition_version, snap_b0.definition_version);
+
+    // 3. Un-targeted `ReRandomizeRule` on a 2-layer view MUST fail closed without mutating!
+    inst_a
+        .dispatch(ViewIntent::ReRandomizeRule {
+            command_id: "cmd-ambiguous".into(),
+            rule_key: None,
+            scope: None,
+            order_index: None,
+            new_seed: Some("ambiguous-seed".into()),
+            expected_version: None,
+        })
+        .await
+        .unwrap();
+    // Verify persisted seeds are unchanged!
+    let (still_rec, _) = read_consistent_view_record(&library, &view_id).await.unwrap();
+    assert_eq!(
+        still_rec.spec.query.orders[0],
+        ScopedOrder::random(Vec::<String>::new(), "sib-seed-1")
+    );
+    assert_eq!(
+        still_rec.spec.query.orders[1],
+        ScopedOrder::random(["work.importDay"], "sib-seed-2")
+    );
+
+    // 4. Instance A explicitly re-randomizes Layer 1 -> propagate to Instance B -> Instance B
+    //    receives updated `definition_version` and immediately re-randomizes Layer 2 cleanly!
+    let layer1 = snap_a0.random_order_rules[0].clone();
+    inst_a
+        .dispatch(ViewIntent::ReRandomizeRule {
+            command_id: "cmd-sib-l1".into(),
+            rule_key: Some(layer1.rule_key.clone()),
+            scope: Some(layer1.scope.clone()),
+            order_index: Some(layer1.order_index),
+            new_seed: Some("sib-seed-1-v2".into()),
+            expected_version: None,
+        })
+        .await
+        .unwrap();
+    let snap_a1 = wait_until(&mut upd_a, |s| {
+        s.pending_actions.is_empty()
+            && s.random_order_rules
+                .iter()
+                .any(|r| r.seed_fingerprint == random_seed_fingerprint("sib-seed-1-v2"))
+    })
+    .await;
+    assert_ne!(snap_a1.definition_version, snap_a0.definition_version);
+
+    let (rec_after_l1, ver_after_l1) = read_consistent_view_record(&library, &view_id).await.unwrap();
+    propagate_rerandomize_to_sibling_views_with_version(
+        &[&inst_a, &inst_b],
+        "sib-a",
+        &view_id,
+        &rec_after_l1.spec,
+        Vec::new(),
+        Some(ver_after_l1.clone()),
+    )
+    .await
+    .unwrap();
+
+    let snap_b1 = wait_until(&mut upd_b, |s| s.definition_version.as_ref() == Some(&ver_after_l1)).await;
+    let layer2 = snap_b1
+        .random_order_rules
+        .iter()
+        .find(|r| r.scope == vec!["work.importDay".to_owned()])
+        .unwrap()
+        .clone();
+
+    // Instance B re-randomizes Layer 2 WITHOUT false OCC conflict!
+    inst_b
+        .dispatch(ViewIntent::ReRandomizeRule {
+            command_id: "cmd-sib-l2".into(),
+            rule_key: Some(layer2.rule_key.clone()),
+            scope: Some(layer2.scope.clone()),
+            order_index: Some(layer2.order_index),
+            new_seed: Some("sib-seed-2-v2".into()),
+            expected_version: None,
+        })
+        .await
+        .unwrap();
+    let _ = wait_until(&mut upd_b, |s| {
+        s.pending_actions.is_empty()
+            && s.random_order_rules
+                .iter()
+                .any(|r| r.seed_fingerprint == random_seed_fingerprint("sib-seed-2-v2"))
+    })
+    .await;
+
+    let (final_rec, _) = read_consistent_view_record(&library, &view_id).await.unwrap();
+    assert_eq!(
+        final_rec.spec.query.orders[0],
+        ScopedOrder::random(Vec::<String>::new(), "sib-seed-1-v2")
+    );
+    assert_eq!(
+        final_rec.spec.query.orders[1],
+        ScopedOrder::random(["work.importDay"], "sib-seed-2-v2")
+    );
+
+    inst_a.close().await.unwrap();
+    inst_b.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_column_mode_search_paginates_beyond_64_hits() {
+    let dir = tempfile::tempdir().unwrap();
+    let (owner, library) = open_local_library(&dir, "live-col-search-page2").await;
+
+    // Seed 70 Works matching `"nebula"` (> 64 VIEW_PAGE_SIZE).
+    for i in 0..70u32 {
+        let mut muts = vec![ItemMutation::Create {
+            temp_id: "w".into(),
+            kind: ItemContentKind::Metadata,
+            types: vec![catalog::CATALOG_TYPE.into(), WORK_TYPE.into()],
+            title: format!("Nebula Entry {i:03}"),
+            properties: [(SOURCE_PROVIDER.into(), "fixture".into())].into(),
+            file: None,
+        }];
+        let fname = format!("neb-{i:03}.jpg");
+        let hash = blake3::hash(fname.as_bytes()).to_hex().to_string();
+        muts.push(ItemMutation::Create {
+            temp_id: "a".into(),
+            kind: ItemContentKind::Metadata,
+            types: vec![catalog::CATALOG_TYPE.into(), ARTIFACT_TYPE.into()],
+            title: fname.clone(),
+            properties: [
+                (MEDIA_KIND.into(), "image".into()),
+                (MEDIA_MIME.into(), "image/jpeg".into()),
+                (MEDIA_ROLE.into(), "primary".into()),
+                (TimeField::LatestImport.property().into(), (DAY_TODAY_MS + i64::from(i)).into()),
+            ]
+            .into(),
+            file: None,
+        });
+        muts.push(ItemMutation::Create {
+            temp_id: "f".into(),
+            kind: ItemContentKind::File,
+            types: vec![FILE_TYPE.into()],
+            title: fname,
+            properties: Default::default(),
+            file: Some(ItemFile {
+                hash,
+                size: 1024,
+                media_type: "image/jpeg".into(),
+            }),
+        });
+        muts.push(ItemMutation::Link {
+            temp_id: "wa".into(),
+            parent: ItemRef::Temp("w".into()),
+            child: ItemRef::Temp("a".into()),
+            relation: WORK_ARTIFACT_RELATION.into(),
+            types: Vec::new(),
+            name: String::new(),
+            properties: [(CONFIRMED_PROPERTY.into(), true.into())].into(),
+            order: ItemOrderTarget::End,
+        });
+        muts.push(ItemMutation::Link {
+            temp_id: "af".into(),
+            parent: ItemRef::Temp("a".into()),
+            child: ItemRef::Temp("f".into()),
+            relation: ARTIFACT_FILE_RELATION.into(),
+            types: Vec::new(),
+            name: String::new(),
+            properties: [
+                (CONFIRMED_PROPERTY.into(), true.into()),
+                (IS_PREFERRED.into(), true.into()),
+            ]
+            .into(),
+            order: ItemOrderTarget::End,
+        });
+        library.apply(new_id(), None, muts).await.unwrap();
+    }
+    warm_search_until_ready(&owner, library.space(), None).await.unwrap();
+
+    let (mount_def, mount_query) = similar_media_program().unwrap();
+    let dir_spec = ViewSpec::for_mount("Similar Dir", mount_def, mount_query, Vec::new(), false);
+    let session = LiveViewSession::start("s-col-search-p2", "similar-dir", dir_spec, library.clone()).unwrap();
+    let mut updates = session.updates();
+    session
+        .dispatch(ViewIntent::SetLayout {
+            layout: ViewLayout::Column,
+        })
+        .await
+        .unwrap();
+    session
+        .dispatch(ViewIntent::UpdateSearchText {
+            text: "Nebula".into(),
+        })
+        .await
+        .unwrap();
+
+    let page1 = wait_until(&mut updates, |s| {
+        s.search.is_active && s.phase == ViewPhase::Ready && s.rows.len() == 64 && s.has_next
+    })
+    .await;
+    assert_eq!(page1.layout, ViewLayout::Column);
+    assert!(page1.column_navigator.as_ref().unwrap().columns[0].has_more);
+
+    // Paginate search using `ColumnRequestPage` in Column mode -> page 2 MUST load all 70 hits!
+    session
+        .dispatch(ViewIntent::ColumnRequestPage { column_index: 0 })
+        .await
+        .unwrap();
+    let page2 = wait_until(&mut updates, |s| s.rows.len() == 70 && !s.has_next).await;
+    assert_eq!(
+        page2.column_navigator.as_ref().unwrap().columns[0].rows.len(),
+        70
+    );
+    assert!(!page2.column_navigator.as_ref().unwrap().columns[0].has_more);
+
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_rating_while_searching_keeps_hit_openable_and_page_2_paginatable() {
+    let dir = tempfile::tempdir().unwrap();
+    let (owner, library) = open_local_library(&dir, "live-rate-search-open-p2").await;
+
+    let mut work_ids = Vec::new();
+    for i in 0..70u32 {
+        let mut muts = vec![ItemMutation::Create {
+            temp_id: "w".into(),
+            kind: ItemContentKind::Metadata,
+            types: vec![catalog::CATALOG_TYPE.into(), WORK_TYPE.into()],
+            title: format!("Solstice Record {i:03}"),
+            properties: [(SOURCE_PROVIDER.into(), "fixture".into())].into(),
+            file: None,
+        }];
+        let fname = format!("sol-{i:03}.jpg");
+        let hash = blake3::hash(fname.as_bytes()).to_hex().to_string();
+        muts.push(ItemMutation::Create {
+            temp_id: "a".into(),
+            kind: ItemContentKind::Metadata,
+            types: vec![catalog::CATALOG_TYPE.into(), ARTIFACT_TYPE.into()],
+            title: fname.clone(),
+            properties: [
+                (MEDIA_KIND.into(), "image".into()),
+                (MEDIA_MIME.into(), "image/jpeg".into()),
+                (MEDIA_ROLE.into(), "primary".into()),
+                (TimeField::LatestImport.property().into(), (DAY_TODAY_MS + i64::from(i)).into()),
+            ]
+            .into(),
+            file: None,
+        });
+        muts.push(ItemMutation::Create {
+            temp_id: "f".into(),
+            kind: ItemContentKind::File,
+            types: vec![FILE_TYPE.into()],
+            title: fname,
+            properties: Default::default(),
+            file: Some(ItemFile {
+                hash,
+                size: 2048,
+                media_type: "image/jpeg".into(),
+            }),
+        });
+        muts.push(ItemMutation::Link {
+            temp_id: "wa".into(),
+            parent: ItemRef::Temp("w".into()),
+            child: ItemRef::Temp("a".into()),
+            relation: WORK_ARTIFACT_RELATION.into(),
+            types: Vec::new(),
+            name: String::new(),
+            properties: [(CONFIRMED_PROPERTY.into(), true.into())].into(),
+            order: ItemOrderTarget::End,
+        });
+        muts.push(ItemMutation::Link {
+            temp_id: "af".into(),
+            parent: ItemRef::Temp("a".into()),
+            child: ItemRef::Temp("f".into()),
+            relation: ARTIFACT_FILE_RELATION.into(),
+            types: Vec::new(),
+            name: String::new(),
+            properties: [
+                (CONFIRMED_PROPERTY.into(), true.into()),
+                (IS_PREFERRED.into(), true.into()),
+            ]
+            .into(),
+            order: ItemOrderTarget::End,
+        });
+        let res = library.apply(new_id(), None, muts).await.unwrap();
+        work_ids.push(res.created_items["w"].clone());
+    }
+    warm_search_until_ready(&owner, library.space(), None).await.unwrap();
+
+    let session = LiveViewSession::start("s-rate-search", "rated", preset_spec("rated"), library.clone()).unwrap();
+    let mut updates = session.updates();
+    session
+        .dispatch(ViewIntent::UpdateSearchText {
+            text: "Solstice".into(),
+        })
+        .await
+        .unwrap();
+    let page1 = wait_until(&mut updates, |s| {
+        s.search.is_active && s.phase == ViewPhase::Ready && s.rows.len() == 64 && s.has_next
+    })
+    .await;
+    let page1_order: Vec<String> = page1.rows.iter().map(|r| r.row_id.clone()).collect();
+    let target_row = page1
+        .rows
+        .iter()
+        .find(|r| r.work_id.is_some())
+        .unwrap()
+        .clone();
+    let target_work_id = target_row.work_id.clone().unwrap();
+    session
+        .dispatch(ViewIntent::Select {
+            row_id: Some(target_row.row_id.clone()),
+        })
+        .await
+        .unwrap();
+    let _ = wait_until(&mut updates, |s| s.selection.as_deref() == Some(target_row.row_id.as_str())).await;
+
+    // Rate hit W -> advances library head & search index version!
+    let ac = LiveActionCenter::start(library.clone()).unwrap();
+    let mut ac_updates = ac.updates();
+    ac.dispatch_view_row_action(
+        &library,
+        &page1,
+        &target_row.row_id,
+        "work.rate",
+        "cmd-search-rate",
+        json!({ "stars": 5 }),
+    )
+    .await
+    .unwrap();
+    let ac_snap = wait_until(&mut ac_updates, |s| {
+        s.commands
+            .get("cmd-search-rate")
+            .is_some_and(|r| matches!(r.status, CommandStatus::Succeeded { .. }))
+    })
+    .await;
+    let confirmed_ver = match &ac_snap.commands["cmd-search-rate"].status {
+        CommandStatus::Succeeded { receipt } => receipt.confirmed_version.clone(),
+        _ => None,
+    };
+    propagate_work_rating_with_version_to_views(
+        &[&session],
+        &target_work_id,
+        Some(100),
+        confirmed_ver,
+    )
+    .await
+    .unwrap();
+    let _ = wait_until(&mut updates, |s| {
+        s.rows
+            .iter()
+            .find(|r| r.row_id == target_row.row_id)
+            .and_then(ViewRow::current_rating100)
+            == Some(100)
+    })
+    .await;
+    // Let search index catch up to the post-rating change_head so the original page-1 cursor is now stale!
+    warm_search_until_ready(&owner, library.space(), None).await.unwrap();
+
+    // (a) Opening media on rated hit W MUST succeed cleanly (NO VersionChanged error!)
+    session
+        .dispatch(ViewIntent::OpenMedia {
+            row_id: target_row.row_id.clone(),
+            member_index: None,
+        })
+        .await
+        .unwrap();
+    let opened = wait_until(&mut updates, |s| s.resolved_media.is_some() || s.media_error.is_some()).await;
+    assert!(
+        opened.media_error.is_none(),
+        "opening search hit after in-place rating must NOT fail: {:?}",
+        opened.media_error
+    );
+    assert_eq!(
+        opened.resolved_media.as_ref().unwrap().work_id.as_deref(),
+        Some(target_work_id.as_str())
+    );
+
+    // (b) Requesting page 2 of search MUST seamlessly re-anchor & load the remaining 6 hits
+    //     while preserving page-1 order and focus!
+    session
+        .dispatch(ViewIntent::RequestPage {
+            direction: PageRequestDirection::Next,
+        })
+        .await
+        .unwrap();
+    let page2 = wait_until(&mut updates, |s| s.rows.len() == 70 && !s.has_next).await;
+    let first_64_after: Vec<String> = page2.rows.iter().take(64).map(|r| r.row_id.clone()).collect();
+    assert_eq!(
+        first_64_after, page1_order,
+        "page-1 search order must remain identical after loading page 2"
+    );
+    assert_eq!(page2.selection.as_deref(), Some(target_row.row_id.as_str()));
+
+    ac.close().await.unwrap();
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_deep_directory_refresh_and_search_exit_after_library_mutation_uses_fresh_mount_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (owner, library) = open_local_library(&dir, "live-deep-dir-fresh-gen").await;
+
+    let f1 = seed_sim_file(&library, "fresh-a.mp4", 900 * MIB, 95).await;
+    let f2 = seed_sim_file(&library, "fresh-b.mp4", 700 * MIB, 80).await;
+    let mut muts = vec![ItemMutation::Create {
+        temp_id: "c".into(),
+        kind: ItemContentKind::Metadata,
+        types: vec![SIMILARITY_CLUSTER_TYPE.into()],
+        title: "cluster-fresh-gen".into(),
+        properties: [
+            (SIM_TIER.into(), SIM_TIER_EXACT.into()),
+            (SIM_SAVINGS_BAND.into(), SIM_SAVINGS_500MB_2GB.into()),
+            (SIM_MEMBER_COUNT.into(), 2i64.into()),
+            (SIM_RECLAIMABLE_BYTES.into(), i64::try_from(700 * MIB).unwrap().into()),
+            (SIM_CLUSTER_KEY.into(), "cluster-fresh-gen".into()),
+            (SIM_CLUSTER_NUM.into(), 1i64.into()),
+            (SIM_ALGO_VERSION.into(), 3i64.into()),
+            (SIM_MEDIA_KIND.into(), "video".into()),
+        ]
+        .into(),
+        file: None,
+    }];
+    for (idx, fid) in [&f1, &f2].iter().enumerate() {
+        muts.push(ItemMutation::Link {
+            temp_id: format!("m{idx}"),
+            parent: ItemRef::Temp("c".into()),
+            child: ItemRef::Id((*fid).clone()),
+            relation: SIMILARITY_MEMBER_RELATION.into(),
+            types: Vec::new(),
+            name: String::new(),
+            properties: [
+                (SIM_RANK.into(), (idx as i64 + 1).into()),
+                (SIM_SORT_ORDINAL.into(), (idx as i64 + 1).into()),
+                (SIM_CLARITY_SCORE.into(), (95 - idx as i64 * 10).into()),
+                (SIM_CLARITY_GRADE.into(), "high".into()),
+                (SIM_EFFECTIVE_RESOLUTION.into(), (1920 * 1080).into()),
+            ]
+            .into(),
+            order: ItemOrderTarget::End,
+        });
+    }
+    library.apply(new_id(), None, muts).await.unwrap();
+
+    let (w_other, _, _) = seed_work_with_artifacts(
+        &library,
+        "External Mutation Target",
+        None,
+        vec![SeededArtifactSpec {
+            title: "ext.jpg",
+            media_kind: "image",
+            media_mime: "image/jpeg",
+            page_ordinal: 1,
+            latest_import_ms: Some(DAY_TODAY_MS),
+            first_import_ms: Some(DAY_TODAY_MS),
+            representations: vec![("ext.jpg", "image/jpeg", true, 4096)],
+        }],
+    )
+    .await;
+    warm_search_until_ready(&owner, library.space(), None).await.unwrap();
+
+    let (mount_def, mount_query) = similar_media_program().unwrap();
+    let dir_spec = ViewSpec::for_mount("Similar Root", mount_def, mount_query, Vec::new(), false);
+    let view_id = library
+        .view_store()
+        .create(new_id(), None, dir_spec.clone(), true)
+        .await
+        .unwrap()
+        .created_items[CREATED_VIEW]
+        .clone();
+
+    let session = LiveViewSession::start("s-fresh-gen", view_id, dir_spec, library.clone()).unwrap();
+    let mut updates = session.updates();
+    session
+        .dispatch(ViewIntent::RequestPage {
+            direction: PageRequestDirection::Initial,
+        })
+        .await
+        .unwrap();
+    let root = wait_until(&mut updates, |s| s.phase == ViewPhase::Ready && !s.rows.is_empty()).await;
+    session
+        .dispatch(ViewIntent::ColumnSelectEntry {
+            column_index: 0,
+            row_id: root.rows[0].row_id.clone(),
+        })
+        .await
+        .unwrap();
+    let col1 = wait_until(&mut updates, |s| {
+        s.column_navigator
+            .as_ref()
+            .is_some_and(|n| n.columns.len() == 2 && !n.columns[1].loading && !n.columns[1].rows.is_empty())
+    })
+    .await;
+    session
+        .dispatch(ViewIntent::ColumnSelectEntry {
+            column_index: 1,
+            row_id: col1.column_navigator.as_ref().unwrap().columns[1].rows[0].row_id.clone(),
+        })
+        .await
+        .unwrap();
+    let col2 = wait_until(&mut updates, |s| {
+        s.column_navigator
+            .as_ref()
+            .is_some_and(|n| n.columns.len() == 3 && !n.columns[2].loading && n.columns[2].rows.len() == 2)
+    })
+    .await;
+    let initial_read_head = col2.read_version.as_ref().unwrap().change_head;
+
+    // Enter search, perform a library mutation advancing change_head, then ExitSearch!
+    session
+        .dispatch(ViewIntent::UpdateSearchText {
+            text: "External Mutation".into(),
+        })
+        .await
+        .unwrap();
+    let _ = wait_until(&mut updates, |s| s.search.is_active && s.phase == ViewPhase::Ready).await;
+
+    let ver = library.state().await.unwrap().applied_version;
+    library
+        .catalog()
+        .patch_work_metadata_with_command_id(
+            &w_other,
+            &WorkMetadataPatch::for_rating(RatingPatch::Set { value: 100 }),
+            Some(ver),
+            None,
+            Some(new_id()),
+        )
+        .await
+        .unwrap();
+
+    // Exiting search MUST open a fresh mount generation (NOT fail on stale mount generation)!
+    session.dispatch(ViewIntent::ExitSearch).await.unwrap();
+    let exited = wait_until(&mut updates, |s| {
+        !s.search.is_active
+            && matches!(s.phase, ViewPhase::Ready | ViewPhase::Error { .. } | ViewPhase::Stale)
+    })
+    .await;
+    assert_eq!(
+        exited.phase,
+        ViewPhase::Ready,
+        "deep directory exit-search refresh after library mutation MUST succeed with fresh mount generation"
+    );
+    assert_eq!(exited.rows.len(), 2);
+    assert!(
+        exited.read_version.as_ref().unwrap().change_head > initial_read_head,
+        "mount generation must advance to post-mutation change_head"
+    );
+
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_search_sequence_opens_both_file_and_work_rows_when_file_hit_precedes_work_hit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (owner, library) = open_local_library(&dir, "live-file-before-work-anchor").await;
+
+    // Work title & 3rd member video filename BOTH match `"zephyr_anchor"` so search returns BOTH
+    // `SearchKind::File` (video) and `SearchKind::Work` (w1)!
+    let (w1, _, files) = seed_work_with_artifacts(
+        &library,
+        "zephyr_anchor collection",
+        Some(60),
+        vec![
+            SeededArtifactSpec {
+                title: "img_first.jpg",
+                media_kind: "image",
+                media_mime: "image/jpeg",
+                page_ordinal: 1,
+                latest_import_ms: Some(DAY_TODAY_MS),
+                first_import_ms: Some(DAY_TODAY_MS),
+                representations: vec![("img_first.jpg", "image/jpeg", true, 4096)],
+            },
+            SeededArtifactSpec {
+                title: "zephyr_anchor_exact.mp4",
+                media_kind: "video",
+                media_mime: "video/mp4",
+                page_ordinal: 2,
+                latest_import_ms: Some(DAY_TODAY_MS),
+                first_import_ms: Some(DAY_TODAY_MS),
+                representations: vec![("zephyr_anchor_exact.mp4", "video/mp4", true, 65536)],
+            },
+        ],
+    )
+    .await;
+    let img1_id = files[0].clone();
+    let vid_id = files[1].clone();
+    warm_search_until_ready(&owner, library.space(), None).await.unwrap();
+
+    // Open by `search:File:<vid_id>` -> anchors on member 1 (`vid_id`) with full Work sequence!
+    let file_anchor = resolve_media_sequence_for_source(
+        &library,
+        "s-both",
+        1,
+        MediaSequenceSource::Search {
+            query_text: "zephyr_anchor".into(),
+            scope: ItemQueryScope::All,
+        },
+        Some(&format!("search:File:{vid_id}")),
+        None,
+        None,
+        64,
+    )
+    .await
+    .expect("file hit row must resolve cleanly");
+    assert_eq!(file_anchor.member_index, 1);
+    assert_eq!(
+        file_anchor
+            .window
+            .sequence
+            .get(file_anchor.group_index, file_anchor.member_index)
+            .unwrap()
+            .file_id,
+        vid_id
+    );
+
+    // Open by `search:Work:<w1>` -> MUST ALSO resolve cleanly (even if File hit preceded Work hit)!
+    let work_anchor = resolve_media_sequence_for_source(
+        &library,
+        "s-both",
+        2,
+        MediaSequenceSource::Search {
+            query_text: "zephyr_anchor".into(),
+            scope: ItemQueryScope::All,
+        },
+        Some(&format!("search:Work:{w1}")),
+        None,
+        None,
+        64,
+    )
+    .await
+    .expect("search:Work:<id> anchor MUST resolve even when file hit preceded work hit");
+    assert_eq!(work_anchor.member_index, 0);
+    assert_eq!(
+        work_anchor
+            .window
+            .sequence
+            .get(work_anchor.group_index, work_anchor.member_index)
+            .unwrap()
+            .file_id,
+        img1_id
+    );
+}
+
+#[tokio::test]
+async fn live_remote_search_media_path_propagates_unsupported_without_swallowing() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Mutex;
+
+    fn encode_proto_bytes_field1(payload: &[u8]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(payload.len() + 8);
+        out.push(0x0a); // field 1, wire type 2 (length-delimited)
+        let mut len = payload.len();
+        loop {
+            let mut byte = (len & 0x7f) as u8;
+            len >>= 7;
+            if len != 0 {
+                byte |= 0x80;
+            }
+            out.push(byte);
+            if len == 0 {
+                break;
+            }
+        }
+        out.extend_from_slice(payload);
+        out
+    }
+
+    let synthetic_search_page = trove_core::library::catalog::search::SearchPage {
+        version: trove_core::library::ItemReadVersion {
+            epoch: "ep-1".into(),
+            change_head: 7,
+        },
+        total: 1,
+        hits: vec![SearchHit {
+            kind: SearchKind::Work,
+            item_id: "work-remote-1".into(),
+            title: "Remote Work".into(),
+            snippet: "Remote Work".into(),
+            field: SearchField::Title,
+            matched_as: SearchMatch::Exact,
+        }],
+        next: None,
+    };
+    let search_proto = encode_proto_bytes_field1(&serde_json::to_vec(&synthetic_search_page).unwrap());
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let server_paths = seen_paths.clone();
+
+    // Expect strictly 4 RPCs total:
+    // 1. try_hydrate_search_page_to_resident -> 1 state probe + 1 ResolveWorkMembers (unimplemented, NO retry!)
+    // 2. resolve_media_sequence_for_source(Search) -> 1 CatalogSearch/Search (200) + 1 ResolveWorkMembers (unimplemented, NO retry!)
+    let server_thread = std::thread::spawn(move || {
+        for _ in 0..4 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let path = req
+                .lines()
+                .next()
+                .and_then(|l| l.split_whitespace().nth(1))
+                .unwrap_or("")
+                .to_owned();
+            server_paths.lock().unwrap().push(path.clone());
+
+            if path.contains("CatalogSearch/Search") {
+                let header = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/proto\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    search_proto.len()
+                );
+                let _ = stream.write_all(header.as_bytes());
+                let _ = stream.write_all(&search_proto);
+            } else {
+                let body = r#"{"code":"unimplemented","message":"ViewQueryService not supported"}"#;
+                let resp = format!(
+                    "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            }
+            let _ = stream.flush();
+        }
+    });
+
+    let remote_client = weft_core::client::Client::http(&format!("http://{addr}")).unwrap();
+    let remote_lib = Library::new(remote_client, "ws-remote-search-g04");
+
+    // 1. `try_hydrate_search_page_to_resident` MUST fail closed immediately with Unsupported!
+    let hyd_err = try_hydrate_search_page_to_resident(
+        &remote_lib,
+        &ItemQueryScope::All,
+        &synthetic_search_page,
+        false,
+    )
+    .await
+    .expect_err("remote Unimplemented in search hydration must NOT be swallowed");
+    assert_eq!(hyd_err.code, UiErrorCode::Unsupported);
+
+    // 2. `resolve_media_sequence_for_source(Search)` MUST fail closed immediately with Unsupported!
+    let seq_err = resolve_media_sequence_for_source(
+        &remote_lib,
+        "s-remote-search",
+        1,
+        MediaSequenceSource::Search {
+            query_text: "Remote".into(),
+            scope: ItemQueryScope::All,
+        },
+        None,
+        None,
+        None,
+        64,
+    )
+    .await
+    .expect_err("remote Unimplemented in search media sequence must NOT be swallowed");
+    assert_eq!(seq_err.code, UiErrorCode::Unsupported);
+
+    server_thread.join().unwrap();
+
+    // Verify strictly 1 ResolveWorkMembers per call (ZERO retries, ZERO ListItems/QueryItems scans!).
+    let paths = seen_paths.lock().unwrap();
+    assert_eq!(paths.len(), 4, "expected strictly 4 RPCs (no retry on Unimplemented): {paths:?}");
+    assert!(
+        paths.iter().filter(|p| p.contains("ViewQuery")).count() == 2,
+        "must invoke ViewQuery strictly once per call without retrying Unimplemented: {paths:?}"
+    );
+    assert!(
+        !paths.iter().any(|p| p.contains("ListItems") || p.contains("QueryItems")),
+        "must never fall back to library scan RPCs: {paths:?}"
+    );
 }

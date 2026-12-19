@@ -190,6 +190,7 @@ impl MediaStageSnapshot {
             is_playing: matches!(self.playback_state, PlaybackState::Playing),
             activate_audio,
             position_is_explicit: self.position_is_explicit,
+            restore_pending: self.restore_pending_position_ms.is_some(),
         })
     }
 }
@@ -1235,6 +1236,10 @@ pub enum WorkspaceIntent {
         /// clearing any pending restart-restore zero-position guard (B05).
         #[serde(default)]
         position_is_explicit: bool,
+        /// True while the stage is still awaiting player confirmation of a restored pause
+        /// position, keeping workspace zero-position protection armed across snapshots (B05).
+        #[serde(default)]
+        restore_pending: bool,
     },
     /// Focus a pane. Focusing a list/view pane NEVER transfers `active_audio_pane_id`.
     FocusPane {
@@ -2306,9 +2311,13 @@ impl Feature for WorkspaceSession {
                     let effective_position_ms = if let Some(restored_pos) = guard_pos {
                         if *position_ms == 0 && !*is_playing {
                             restored_pos
-                        } else {
+                        } else if *is_playing || (*position_ms > 0 && *position_ms != restored_pos) {
                             self.restored_pending_positions.remove(pane_id);
                             *position_ms
+                        } else {
+                            // Identical paused restore-position echo keeps protection armed until
+                            // playback actually settles or resumes (B05).
+                            restored_pos
                         }
                     } else {
                         *position_ms
@@ -2380,6 +2389,7 @@ impl Feature for WorkspaceSession {
                     is_playing,
                     activate_audio,
                     position_is_explicit,
+                    restore_pending,
                 } => {
                     let mut found = false;
                     let mut should_persist = false;
@@ -2394,18 +2404,44 @@ impl Feature for WorkspaceSession {
                                 .is_none_or(|next| next.file_id == restored_file_id);
                             if !same_binding {
                                 self.restored_pending_positions.remove(pane_id);
+                                if *restore_pending
+                                    && *position_ms > 0
+                                    && let Some(next_binding) = binding
+                                {
+                                    self.restored_pending_positions.insert(
+                                        pane_id.clone(),
+                                        (next_binding.file_id.clone(), *position_ms),
+                                    );
+                                }
                                 *position_ms
-                            } else if *position_ms == 0
-                                && !*is_playing
-                                && !*position_is_explicit
-                            {
-                                // Protect restored pause position against transient `0` before seek settles (B05).
+                            } else if *position_is_explicit {
+                                self.restored_pending_positions.remove(pane_id);
+                                *position_ms
+                            } else if *position_ms == 0 && !*is_playing {
+                                // Protect restored pause position against transient `0` while restore
+                                // is still pending (B05).
                                 restored_pos
+                            } else if *restore_pending {
+                                // Syncing the restored snapshot itself MUST NOT disarm protection!
+                                let kept = (*position_ms).max(restored_pos);
+                                self.restored_pending_positions
+                                    .insert(pane_id.clone(), (restored_file_id, kept));
+                                kept
                             } else {
                                 self.restored_pending_positions.remove(pane_id);
                                 *position_ms
                             }
                         } else {
+                            if *restore_pending
+                                && *position_ms > 0
+                                && !*position_is_explicit
+                                && let Some(next_binding) = binding
+                            {
+                                self.restored_pending_positions.insert(
+                                    pane_id.clone(),
+                                    (next_binding.file_id.clone(), *position_ms),
+                                );
+                            }
                             *position_ms
                         };
                     if let Some(tab) = self.tabs.get_mut(tab_id) {

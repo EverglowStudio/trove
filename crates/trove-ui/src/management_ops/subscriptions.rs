@@ -43,7 +43,12 @@ pub struct SettledRunSummary {
     pub published: u64,
     pub failed: u64,
     pub skipped: u64,
+    /// Per-run projection quarantine count (`KIND_SUBSCRIPTION_PROJECTION_QUARANTINE`),
+    /// strictly distinct from discovery skips and subscription-level `settled_quarantine_count`.
     pub projection_quarantined: u64,
+    /// Per-run discovery targets skipped because they were already quarantined (`SkipReason::Quarantined`).
+    #[serde(default)]
+    pub discovery_quarantined_skips: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub diagnostic_label: Option<String>,
 }
@@ -204,6 +209,13 @@ pub struct SubscriptionRowState {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_settled_run: Option<SettledRunSummary>,
     pub settled_quarantine_count: u64,
+    /// Terminal run command ID still awaiting `summary.last_settled_run` catch-up (C01/F04).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub settlement_reconciliation_pending_run_id: Option<String>,
+    /// True when bounded settlement follow-up retries exhausted while `summary.last_settled_run`
+    /// still lagged behind `settlement_reconciliation_pending_run_id` (never falsely settles old batch).
+    #[serde(default)]
+    pub settlement_reconciliation_lagging: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub run_history: Vec<SettledRunSummary>,
 }
@@ -702,6 +714,14 @@ pub enum SubscriptionOpsFact {
         subscription_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         command_id: Option<String>,
+    },
+    /// Emitted when bounded follow-up retries exhaust while durable `summary.last_settled_run`
+    /// still lags behind `expected_run_command_id` so UI never falsely displays an older batch as settled.
+    SettlementReconciliationLagging {
+        subscription_id: String,
+        expected_run_command_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        observed_settled_command_id: Option<String>,
     },
     Closed,
 }
@@ -1400,6 +1420,9 @@ impl Feature for SubscriptionOps {
                             row.live_progress = None;
                             row.active_run_command_id = None;
                             row.active_route_choice = None;
+                            row.settlement_reconciliation_pending_run_id =
+                                target_run_command_id.clone();
+                            row.settlement_reconciliation_lagging = false;
                             if row.run_now.as_ref().is_some_and(|st| {
                                 st.run_command_id().is_some_and(|rid| {
                                     incoming_run_id.is_none_or(|sid| sid == rid)
@@ -1997,40 +2020,63 @@ impl Feature for SubscriptionOps {
                         }
                     }
 
-                    // If durable projection lagged behind the first settlement refresh (still
-                    // showing an older batch instead of `target_run_command_id`), schedule a bounded
-                    // follow-up refresh without overwriting dirty drafts (C01/F04)!
+                    // Require authoritative `summary.last_settled_run` (NOT just `run_history`)
+                    // to reflect `target_run_command_id` before declaring settled and emitting
+                    // `SubscriptionStatsSettled` (C01/F04)!
                     if let Some((target_cmd, attempt)) =
                         self.pending_settlement_targets.get(subscription_id).cloned()
                     {
                         let caught_up = last_settled_run
                             .as_ref()
-                            .is_some_and(|r| r.command_id == target_cmd)
-                            || run_history.iter().any(|r| {
-                                r.command_id == target_cmd && r.finished_at_ms.is_some()
-                            });
-                        if !caught_up
-                            && attempt < MAX_SETTLEMENT_REFRESH_ATTEMPTS
-                            && let Some(provider_id) = provider_id_for_retry
-                        {
-                            let next_attempt = attempt.saturating_add(1);
-                            self.pending_settlement_targets.insert(
-                                subscription_id.clone(),
-                                (target_cmd.clone(), next_attempt),
-                            );
-                            let task = cx.run(SubscriptionOpsWork::RefreshSubscriptionStats {
-                                node_id: self.node_id.clone(),
-                                workspace_id: self.workspace_id.clone(),
-                                provider_id,
+                            .is_some_and(|r| r.command_id == target_cmd);
+                        if !caught_up {
+                            if attempt < MAX_SETTLEMENT_REFRESH_ATTEMPTS
+                                && let Some(provider_id) = provider_id_for_retry
+                            {
+                                let next_attempt = attempt.saturating_add(1);
+                                self.pending_settlement_targets.insert(
+                                    subscription_id.clone(),
+                                    (target_cmd.clone(), next_attempt),
+                                );
+                                if let Some(row) = self.find_row_mut(subscription_id) {
+                                    row.settlement_reconciliation_pending_run_id =
+                                        Some(target_cmd.clone());
+                                    row.settlement_reconciliation_lagging = false;
+                                }
+                                let task = cx.run(SubscriptionOpsWork::RefreshSubscriptionStats {
+                                    node_id: self.node_id.clone(),
+                                    workspace_id: self.workspace_id.clone(),
+                                    provider_id,
+                                    subscription_id: subscription_id.clone(),
+                                    target_run_command_id: Some(target_cmd),
+                                    attempt: next_attempt,
+                                });
+                                self.settlement_refresh_slots
+                                    .insert(subscription_id.clone(), task);
+                                return;
+                            }
+                            // Bounded retries exhausted while summary STILL lags on an older batch:
+                            // retain the pending target, surface explicit lag state, and NEVER
+                            // emit `SubscriptionStatsSettled` for the stale batch!
+                            if let Some(row) = self.find_row_mut(subscription_id) {
+                                row.settlement_reconciliation_pending_run_id =
+                                    Some(target_cmd.clone());
+                                row.settlement_reconciliation_lagging = true;
+                            }
+                            cx.fact(SubscriptionOpsFact::SettlementReconciliationLagging {
                                 subscription_id: subscription_id.clone(),
-                                target_run_command_id: Some(target_cmd),
-                                attempt: next_attempt,
+                                expected_run_command_id: target_cmd,
+                                observed_settled_command_id: last_settled_run
+                                    .as_ref()
+                                    .map(|r| r.command_id.clone()),
                             });
-                            self.settlement_refresh_slots
-                                .insert(subscription_id.clone(), task);
                             return;
                         }
                         self.pending_settlement_targets.remove(subscription_id);
+                        if let Some(row) = self.find_row_mut(subscription_id) {
+                            row.settlement_reconciliation_pending_run_id = None;
+                            row.settlement_reconciliation_lagging = false;
+                        }
                     }
 
                     cx.fact(SubscriptionOpsFact::SubscriptionStatsSettled {

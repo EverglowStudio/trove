@@ -199,9 +199,10 @@ pub use thumbnails::{
 };
 pub use view_editor::{
     ConflictResolution, EditorCapabilities, EditorPermissions, OrderTargetDescription,
-    PendingSaveAsCommand, SourceChangeImpact, ViewEditorFact, ViewEditorIntent, ViewEditorMetric,
-    ViewEditorPhase, ViewEditorReply, ViewEditorSession, ViewEditorSnapshot, ViewEditorWork,
-    ViewPreviewResult, canonical_item_version_digest, describe_order_targets,
+    PendingSaveAsCommand, PendingSaveAsKey, PendingSaveAsLedger, SourceChangeImpact,
+    ViewEditorFact, ViewEditorIntent, ViewEditorMetric, ViewEditorPhase, ViewEditorReply,
+    ViewEditorSession, ViewEditorSnapshot, ViewEditorWork, ViewPreviewResult,
+    canonical_item_version_digest, describe_order_targets, is_uncertain_save_as_error,
 };
 pub use view_session::{
     AvailableAction, Badge, BadgeTone, BatchViewOpenContext, BuiltinViewAlias, ColumnNavigator,

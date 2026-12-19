@@ -19,11 +19,14 @@ pub use library::{
     hydrate_search_page_to_resident, item_version_dominates, list_persisted_views,
     persist_builtin_view, prepare_view_row_action_intent, project_directory_page_to_rows,
     project_query_page_to_resident, project_query_page_to_resident_with_context,
-    project_query_page_to_resident_with_fields, project_search_page_to_resident, propagate_rerandomize_to_sibling_views,
-    propagate_work_rating_to_views, query_library_sync_watermark,
-    query_remote_watermark_confirmation, query_view_page_prefer_store, read_consistent_view_record,
-    resolve_media_sequence_for_source, resolve_similar_cluster_members_prefer_store,
-    resolve_view_reference, resolve_work_members_prefer_store,
+    project_query_page_to_resident_with_context_and_version,
+    project_query_page_to_resident_with_fields, project_search_page_to_resident,
+    propagate_rerandomize_to_sibling_views, propagate_rerandomize_to_sibling_views_with_version,
+    propagate_work_rating_to_views, propagate_work_rating_with_version_to_views,
+    query_library_sync_watermark, query_remote_watermark_confirmation, query_view_page_prefer_store,
+    read_consistent_view_record, resolve_media_sequence_for_source,
+    resolve_similar_cluster_members_prefer_store, resolve_view_reference,
+    resolve_work_members_prefer_store, try_hydrate_search_page_to_resident,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use management::{
