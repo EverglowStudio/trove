@@ -356,11 +356,23 @@ impl BridgeHub {
             return Ok(());
         }
         self.inflight_requests.remove(&response.request_id);
+        let (response, limit) = if matches!(&response.result, BridgeResult::JobTargetsPage { .. }) {
+            if response.validate().is_ok() {
+                (response, MAX_CONTROL_BYTES)
+            } else {
+                (
+                    BridgeResponseFrame::error(&response.request_id, BridgeErrorCode::Failed, None),
+                    MAX_CONTROL_BYTES,
+                )
+            }
+        } else {
+            (response, MAX_FRAME_BYTES)
+        };
         outgoing
             .try_send(Outgoing {
                 message: NativeMessage::BridgeResponse(Box::new(response)),
                 delivered: None,
-                limit: MAX_FRAME_BYTES,
+                limit,
             })
             .map_err(|_| Error::Disconnected)
     }
@@ -744,6 +756,10 @@ impl BridgeHub {
             | BridgeAction::CheckCatalogDedup { target_node_id, .. }
             | BridgeAction::ExternalOperation { target_node_id, .. }
             | BridgeAction::GetJob {
+                node_id: target_node_id,
+                ..
+            }
+            | BridgeAction::LoadJobTargets {
                 node_id: target_node_id,
                 ..
             }

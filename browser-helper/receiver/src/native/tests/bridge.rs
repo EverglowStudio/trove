@@ -5,10 +5,11 @@ use crate::native::{
     BridgePluginCapability, BridgeProgress, BridgeReadyAccount, BridgeRequestFrame,
     BridgeRequestKind, BridgeResponseFrame, BridgeResponseKind, BridgeResult, BridgeStageMeter,
     BridgeStateFrame, BridgeStateSnapshot, BridgeSubscriptionEntry, BridgeTargetPreferences,
-    BridgeTotalKind, CatalogDedupResult, ExternalOperationAction, ExternalOperationResult,
-    ExternalOperationState, ExternalQuoteField, ExternalQuoteSummary, InitialWindow,
-    SubscriptionBlockReason, SubscriptionState, TagMatchMode, evaluate_subscription_eligibility,
-    validate_local_date_type_path,
+    BridgeTotalKind, CatalogDedupResult, DEFAULT_BRIDGE_JOB_TARGETS_LIMIT, ExternalOperationAction,
+    ExternalOperationResult, ExternalOperationState, ExternalQuoteField, ExternalQuoteSummary,
+    InitialWindow, MAX_BRIDGE_JOB_TARGETS, MAX_JOB_TARGETS_PAGE_BYTES, SubscriptionBlockReason,
+    SubscriptionState, TagMatchMode, evaluate_subscription_eligibility,
+    fit_job_targets_page_to_budget, validate_local_date_type_path,
 };
 use tokio::sync::watch;
 
@@ -2272,4 +2273,668 @@ async fn d01_three_target_job_progress_eta_and_targets_serialize_through_native_
     drop(browser_write);
     drop(browser_read);
     let _ = tokio::time::timeout(WAIT, host_task).await;
+}
+
+fn sample_bridge_target(index: usize, name_padding: usize) -> BridgeJobTarget {
+    let suffix = "x".repeat(name_padding);
+    BridgeJobTarget {
+        target_key: format!("target-{index:03}"),
+        name: format!("episode-{index:03}{suffix}.mp4"),
+        media_kind: "video".into(),
+        directory: false,
+        phase: "source_download".into(),
+        stage_instance: (index as u64) + 1,
+        unit: "bytes".into(),
+        completed: 1_048_576,
+        total: Some(10_485_760),
+        total_kind: BridgeTotalKind::Exact,
+        percent: Some(10.0),
+        rate_per_sec: Some(2_097_152.0),
+        eta_seconds: Some(4),
+        eta_kind: Some(BridgeEtaKind::Exact),
+        eta_basis: Some("source_download:bytes".into()),
+        status: BridgeJobState::Running,
+        waiting_reason: None,
+        bytes_retried: 0,
+        sealed: false,
+        projected: false,
+        excluded: false,
+        observation_stale: false,
+        failure_label: None,
+        watermark: Some(BridgeObservationWatermark {
+            attempt: 1,
+            generation: 1,
+            sequence: (index as u64) + 1,
+            stage_instance: (index as u64) + 1,
+            observation_id: format!("obs-{index:03}"),
+        }),
+        stage_meters: Vec::new(),
+    }
+}
+
+#[test]
+fn load_job_targets_wire_serialization_validation_and_budget_fitting() {
+    let now = wire::now().unwrap();
+    let req_id = Uuid::now_v7().to_string();
+
+    // Minimal request omits optional cursor and limit on the wire.
+    let minimal_req = BridgeRequestFrame {
+        version: 1,
+        kind: BridgeRequestKind::BridgeRequest,
+        request_id: req_id.clone(),
+        action: BridgeAction::LoadJobTargets {
+            node_id: "nas-remote-1".into(),
+            command_id: "job-1".into(),
+            cursor: None,
+            limit: None,
+        },
+    };
+    let minimal_val = serde_json::to_value(&minimal_req).unwrap();
+    assert_eq!(minimal_val["action"]["kind"], "load_job_targets");
+    assert_eq!(minimal_val["action"]["node_id"], "nas-remote-1");
+    assert_eq!(minimal_val["action"]["command_id"], "job-1");
+    assert!(minimal_val["action"].get("cursor").is_none());
+    assert!(minimal_val["action"].get("limit").is_none());
+    let decoded_minimal: BridgeRequestFrame = serde_json::from_value(minimal_val).unwrap();
+    decoded_minimal.validate(now).unwrap();
+
+    // Full request round-trips cursor and limit.
+    let full_json = json!({
+        "version": 1,
+        "type": "bridge_request",
+        "request_id": req_id,
+        "action": {
+            "kind": "load_job_targets",
+            "node_id": "nas-remote-1",
+            "command_id": Uuid::now_v7().to_string(),
+            "cursor": "target-031",
+            "limit": DEFAULT_BRIDGE_JOB_TARGETS_LIMIT
+        }
+    });
+    let full_frame: BridgeRequestFrame = serde_json::from_value(full_json).unwrap();
+    full_frame.validate(now).unwrap();
+
+    // Unknown fields are rejected by deny_unknown_fields.
+    let unknown_field = json!({
+        "version": 1,
+        "type": "bridge_request",
+        "request_id": Uuid::now_v7().to_string(),
+        "action": {
+            "kind": "load_job_targets",
+            "node_id": "nas-remote-1",
+            "command_id": "job-1",
+            "unexpected": true
+        }
+    });
+    assert!(serde_json::from_value::<BridgeRequestFrame>(unknown_field).is_err());
+
+    // Invalid cursor / limit / ID combinations fail validation.
+    let bad_actions = vec![
+        BridgeAction::LoadJobTargets {
+            node_id: String::new(),
+            command_id: "job-1".into(),
+            cursor: None,
+            limit: None,
+        },
+        BridgeAction::LoadJobTargets {
+            node_id: "nas-remote-1".into(),
+            command_id: "bad/command".into(),
+            cursor: None,
+            limit: None,
+        },
+        BridgeAction::LoadJobTargets {
+            node_id: "nas-remote-1".into(),
+            command_id: "job-1".into(),
+            cursor: Some(String::new()),
+            limit: None,
+        },
+        BridgeAction::LoadJobTargets {
+            node_id: "nas-remote-1".into(),
+            command_id: "job-1".into(),
+            cursor: Some("a".repeat(513)),
+            limit: None,
+        },
+        BridgeAction::LoadJobTargets {
+            node_id: "nas-remote-1".into(),
+            command_id: "job-1".into(),
+            cursor: Some("bad\ncursor".into()),
+            limit: None,
+        },
+        BridgeAction::LoadJobTargets {
+            node_id: "nas-remote-1".into(),
+            command_id: "job-1".into(),
+            cursor: None,
+            limit: Some(0),
+        },
+        BridgeAction::LoadJobTargets {
+            node_id: "nas-remote-1".into(),
+            command_id: "job-1".into(),
+            cursor: None,
+            limit: Some(MAX_BRIDGE_JOB_TARGETS as u32 + 1),
+        },
+    ];
+    for action in bad_actions {
+        let req = BridgeRequestFrame {
+            version: 1,
+            kind: BridgeRequestKind::BridgeRequest,
+            request_id: Uuid::now_v7().to_string(),
+            action,
+        };
+        assert!(req.validate(now).is_err());
+    }
+
+    // Response wire serialization & validation.
+    let page_resp = BridgeResponseFrame {
+        version: 1,
+        kind: BridgeResponseKind::BridgeResponse,
+        request_id: req_id.clone(),
+        result: BridgeResult::JobTargetsPage {
+            node_id: "nas-remote-1".into(),
+            command_id: "job-1".into(),
+            targets: vec![sample_bridge_target(0, 0), sample_bridge_target(1, 0)],
+            has_more_targets: true,
+            next_target_cursor: Some("target-001".into()),
+        },
+    };
+    page_resp.validate().unwrap();
+    let page_val = serde_json::to_value(&page_resp).unwrap();
+    assert_eq!(page_val["result"]["type"], "job_targets_page");
+    assert_eq!(page_val["result"]["node_id"], "nas-remote-1");
+    assert_eq!(page_val["result"]["command_id"], "job-1");
+    assert_eq!(page_val["result"]["has_more_targets"], true);
+    assert_eq!(page_val["result"]["next_target_cursor"], "target-001");
+    assert_eq!(page_val["result"]["targets"].as_array().unwrap().len(), 2);
+    let roundtrip: BridgeResponseFrame = serde_json::from_value(page_val).unwrap();
+    assert_eq!(roundtrip, page_resp);
+
+    // Reject stray next_target_cursor when has_more_targets is false.
+    let stray_cursor = BridgeResponseFrame {
+        version: 1,
+        kind: BridgeResponseKind::BridgeResponse,
+        request_id: req_id.clone(),
+        result: BridgeResult::JobTargetsPage {
+            node_id: "nas-remote-1".into(),
+            command_id: "job-1".into(),
+            targets: vec![sample_bridge_target(0, 0)],
+            has_more_targets: false,
+            next_target_cursor: Some("target-000".into()),
+        },
+    };
+    assert!(stray_cursor.validate().is_err());
+
+    // Reject duplicate target keys.
+    let mut dup_target = sample_bridge_target(0, 0);
+    dup_target.name = "duplicate.mp4".into();
+    let dup_resp = BridgeResponseFrame {
+        version: 1,
+        kind: BridgeResponseKind::BridgeResponse,
+        request_id: req_id.clone(),
+        result: BridgeResult::JobTargetsPage {
+            node_id: "nas-remote-1".into(),
+            command_id: "job-1".into(),
+            targets: vec![sample_bridge_target(0, 0), dup_target],
+            has_more_targets: false,
+            next_target_cursor: None,
+        },
+    };
+    assert!(dup_resp.validate().is_err());
+
+    // Reject oversized > 32 KiB page response frame, and verify fit_job_targets_page_to_budget trims cleanly.
+    let heavy_targets: Vec<BridgeJobTarget> = (0..MAX_BRIDGE_JOB_TARGETS)
+        .map(|idx| sample_bridge_target(idx, 360))
+        .collect();
+    let oversized = BridgeResponseFrame {
+        version: 1,
+        kind: BridgeResponseKind::BridgeResponse,
+        request_id: req_id.clone(),
+        result: BridgeResult::JobTargetsPage {
+            node_id: "nas-remote-1".into(),
+            command_id: "job-1".into(),
+            targets: heavy_targets.clone(),
+            has_more_targets: false,
+            next_target_cursor: None,
+        },
+    };
+    assert!(serde_json::to_vec(&oversized).unwrap().len() > MAX_JOB_TARGETS_PAGE_BYTES);
+    assert!(oversized.validate().is_err());
+
+    let fitted = fit_job_targets_page_to_budget(
+        &req_id,
+        "nas-remote-1".into(),
+        "job-1".into(),
+        heavy_targets,
+        false,
+        None,
+        MAX_JOB_TARGETS_PAGE_BYTES,
+    );
+    fitted.validate().unwrap();
+    assert!(serde_json::to_vec(&fitted).unwrap().len() <= MAX_JOB_TARGETS_PAGE_BYTES);
+    match fitted.result {
+        BridgeResult::JobTargetsPage {
+            targets,
+            has_more_targets,
+            next_target_cursor,
+            ..
+        } => {
+            assert!(!targets.is_empty());
+            assert!(targets.len() < MAX_BRIDGE_JOB_TARGETS);
+            assert!(has_more_targets);
+            assert_eq!(
+                next_target_cursor.as_deref(),
+                Some(targets.last().unwrap().target_key.as_str())
+            );
+        }
+        other => panic!("expected JobTargetsPage, got {other:?}"),
+    }
+
+    // Small target list that fits preserves original_has_more and original_next_cursor.
+    let fits_all = fit_job_targets_page_to_budget(
+        &req_id,
+        "nas-remote-1".into(),
+        "job-1".into(),
+        vec![sample_bridge_target(0, 0), sample_bridge_target(1, 0)],
+        true,
+        Some("durable-cursor-2".into()),
+        MAX_JOB_TARGETS_PAGE_BYTES,
+    );
+    fits_all.validate().unwrap();
+    assert!(matches!(
+        fits_all.result,
+        BridgeResult::JobTargetsPage {
+            ref targets,
+            has_more_targets: true,
+            ref next_target_cursor,
+            ..
+        } if targets.len() == 2 && next_target_cursor.as_deref() == Some("durable-cursor-2")
+    ));
+}
+
+#[tokio::test]
+async fn load_job_targets_forwards_over_native_bridge_and_enforces_gates_and_budget() {
+    let dir = Directory::new();
+    let config = dir.config();
+    let browser_id = Uuid::now_v7().to_string();
+    let (mut browser_read, host_write) = tokio::io::duplex(64 * 1024);
+    let (host_read, mut browser_write) = tokio::io::duplex(64 * 1024);
+    let host_config = config.clone();
+    let host = tokio::spawn(async move { run_host(host_config, host_read, host_write).await });
+
+    framing::write(
+        &mut browser_write,
+        &Hello {
+            version: 1,
+            kind: HelloKind::Hello,
+            browser_id: browser_id.clone(),
+        },
+        MAX_CONTROL_BYTES,
+    )
+    .await
+    .unwrap();
+    let _initial_status: Value = framing::read(&mut browser_read, MAX_CONTROL_BYTES)
+        .await
+        .unwrap()
+        .unwrap();
+    let socket = dir.0.join(format!("{browser_id}.sock"));
+    tokio::time::timeout(WAIT, async {
+        while !socket.exists() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let mut offline_remote = remote_node(false, true, 1);
+    offline_remote.node_id = "nas-offline".into();
+    let snapshot = BridgeStateSnapshot {
+        host_connected: true,
+        nodes: vec![local_node(), remote_node(true, true, 1), offline_remote],
+        preferences: BridgeTargetPreferences::default(),
+        jobs: Vec::new(),
+    };
+    let (state_tx, mut state_rx) = watch::channel(snapshot);
+    let state_stop = CancellationToken::new();
+    let state_client = Client::new(config.clone()).unwrap();
+    let state_bid = browser_id.clone();
+    let state_stop_task = state_stop.clone();
+    let publisher = tokio::spawn(async move {
+        state_client
+            .publish_bridge_state(&state_bid, &mut state_rx, &state_stop_task)
+            .await
+    });
+    let _pushed: BridgeStateFrame = framing::read(&mut browser_read, MAX_CONTROL_BYTES)
+        .await
+        .unwrap()
+        .unwrap();
+
+    let ctrl_stop = CancellationToken::new();
+    let ctrl_client = Client::new(config.clone()).unwrap();
+    let ctrl_bid = browser_id.clone();
+    let ctrl_stop_task = ctrl_stop.clone();
+    let controller = tokio::spawn(async move {
+        ctrl_client
+            .serve_bridge_requests(
+                &ctrl_bid,
+                |req| async move {
+                    match req.action {
+                        BridgeAction::LoadJobTargets {
+                            node_id,
+                            command_id,
+                            cursor,
+                            limit,
+                        } if command_id == "job-oversized" => {
+                            // Intentionally return an oversized page (> 32 KiB) so the receiver
+                            // proves fail-closed budget enforcement.
+                            let _ = (cursor, limit);
+                            let targets: Vec<BridgeJobTarget> = (0..MAX_BRIDGE_JOB_TARGETS)
+                                .map(|idx| sample_bridge_target(idx, 360))
+                                .collect();
+                            BridgeResponseFrame {
+                                version: 1,
+                                kind: BridgeResponseKind::BridgeResponse,
+                                request_id: req.request_id,
+                                result: BridgeResult::JobTargetsPage {
+                                    node_id,
+                                    command_id,
+                                    targets,
+                                    has_more_targets: false,
+                                    next_target_cursor: None,
+                                },
+                            }
+                        }
+                        BridgeAction::LoadJobTargets {
+                            node_id,
+                            command_id,
+                            cursor,
+                            limit,
+                        } => {
+                            let all = [
+                                sample_bridge_target(0, 0),
+                                sample_bridge_target(1, 0),
+                                sample_bridge_target(2, 0),
+                            ];
+                            let start = cursor
+                                .as_deref()
+                                .and_then(|c| {
+                                    all.iter()
+                                        .position(|t| t.target_key == c)
+                                        .map(|idx| idx + 1)
+                                })
+                                .unwrap_or(0);
+                            let page_size =
+                                limit.unwrap_or(DEFAULT_BRIDGE_JOB_TARGETS_LIMIT) as usize;
+                            let slice: Vec<BridgeJobTarget> =
+                                all.iter().skip(start).take(page_size).cloned().collect();
+                            let has_more = start + slice.len() < all.len();
+                            let next_cursor = has_more
+                                .then(|| slice.last().map(|t| t.target_key.clone()))
+                                .flatten();
+                            fit_job_targets_page_to_budget(
+                                &req.request_id,
+                                node_id,
+                                command_id,
+                                slice,
+                                has_more,
+                                next_cursor,
+                                MAX_JOB_TARGETS_PAGE_BYTES,
+                            )
+                        }
+                        _ => BridgeResponseFrame::error(
+                            &req.request_id,
+                            BridgeErrorCode::Failed,
+                            None,
+                        ),
+                    }
+                },
+                &ctrl_stop_task,
+            )
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // 1) Page 1 (limit = 2, cursor = None).
+    let req1_id = Uuid::now_v7().to_string();
+    framing::write(
+        &mut browser_write,
+        &BridgeRequestFrame {
+            version: 1,
+            kind: BridgeRequestKind::BridgeRequest,
+            request_id: req1_id.clone(),
+            action: BridgeAction::LoadJobTargets {
+                node_id: "nas-remote-1".into(),
+                command_id: "job-1".into(),
+                cursor: None,
+                limit: Some(2),
+            },
+        },
+        MAX_CONTROL_BYTES,
+    )
+    .await
+    .unwrap();
+    let resp1: BridgeResponseFrame = framing::read(&mut browser_read, MAX_CONTROL_BYTES)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resp1.request_id, req1_id);
+    resp1.validate().unwrap();
+    let cursor1 = match resp1.result {
+        BridgeResult::JobTargetsPage {
+            node_id,
+            command_id,
+            targets,
+            has_more_targets,
+            next_target_cursor,
+        } => {
+            assert_eq!(node_id, "nas-remote-1");
+            assert_eq!(command_id, "job-1");
+            assert_eq!(targets.len(), 2);
+            assert_eq!(targets[0].target_key, "target-000");
+            assert_eq!(targets[1].target_key, "target-001");
+            assert!(has_more_targets);
+            next_target_cursor.expect("page 1 must provide next_target_cursor")
+        }
+        other => panic!("expected page 1 JobTargetsPage, got {other:?}"),
+    };
+    assert_eq!(cursor1, "target-001");
+
+    // 2) Page 2 using cursor from page 1.
+    let req2_id = Uuid::now_v7().to_string();
+    framing::write(
+        &mut browser_write,
+        &BridgeRequestFrame {
+            version: 1,
+            kind: BridgeRequestKind::BridgeRequest,
+            request_id: req2_id.clone(),
+            action: BridgeAction::LoadJobTargets {
+                node_id: "nas-remote-1".into(),
+                command_id: "job-1".into(),
+                cursor: Some(cursor1),
+                limit: Some(2),
+            },
+        },
+        MAX_CONTROL_BYTES,
+    )
+    .await
+    .unwrap();
+    let resp2: BridgeResponseFrame = framing::read(&mut browser_read, MAX_CONTROL_BYTES)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(resp2.request_id, req2_id);
+    resp2.validate().unwrap();
+    assert!(matches!(
+        resp2.result,
+        BridgeResult::JobTargetsPage {
+            ref targets,
+            has_more_targets: false,
+            next_target_cursor: None,
+            ..
+        } if targets.len() == 1 && targets[0].target_key == "target-002"
+    ));
+
+    // 3) Invalid limit is rejected before forwarding.
+    let bad_req_id = Uuid::now_v7().to_string();
+    framing::write(
+        &mut browser_write,
+        &BridgeRequestFrame {
+            version: 1,
+            kind: BridgeRequestKind::BridgeRequest,
+            request_id: bad_req_id.clone(),
+            action: BridgeAction::LoadJobTargets {
+                node_id: "nas-remote-1".into(),
+                command_id: "job-1".into(),
+                cursor: None,
+                limit: Some(0),
+            },
+        },
+        MAX_CONTROL_BYTES,
+    )
+    .await
+    .unwrap();
+    let bad_resp: BridgeResponseFrame = framing::read(&mut browser_read, MAX_FRAME_BYTES)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(bad_resp.request_id, bad_req_id);
+    assert_eq!(
+        bad_resp.result,
+        BridgeResult::Error {
+            code: BridgeErrorCode::InvalidRequest,
+            block_reason: None,
+        }
+    );
+
+    // 4) Unknown node and offline node fail closed before forwarding.
+    let unknown_id = Uuid::now_v7().to_string();
+    framing::write(
+        &mut browser_write,
+        &BridgeRequestFrame {
+            version: 1,
+            kind: BridgeRequestKind::BridgeRequest,
+            request_id: unknown_id.clone(),
+            action: BridgeAction::LoadJobTargets {
+                node_id: "missing-node".into(),
+                command_id: "job-1".into(),
+                cursor: None,
+                limit: Some(10),
+            },
+        },
+        MAX_CONTROL_BYTES,
+    )
+    .await
+    .unwrap();
+    let unknown_resp: BridgeResponseFrame = framing::read(&mut browser_read, MAX_FRAME_BYTES)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        unknown_resp.result,
+        BridgeResult::Error {
+            code: BridgeErrorCode::NotFound,
+            block_reason: Some(SubscriptionBlockReason::UnknownNode),
+        }
+    );
+
+    let offline_id = Uuid::now_v7().to_string();
+    framing::write(
+        &mut browser_write,
+        &BridgeRequestFrame {
+            version: 1,
+            kind: BridgeRequestKind::BridgeRequest,
+            request_id: offline_id.clone(),
+            action: BridgeAction::LoadJobTargets {
+                node_id: "nas-offline".into(),
+                command_id: "job-1".into(),
+                cursor: None,
+                limit: Some(10),
+            },
+        },
+        MAX_CONTROL_BYTES,
+    )
+    .await
+    .unwrap();
+    let offline_resp: BridgeResponseFrame = framing::read(&mut browser_read, MAX_FRAME_BYTES)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        offline_resp.result,
+        BridgeResult::Error {
+            code: BridgeErrorCode::NodeOffline,
+            block_reason: Some(SubscriptionBlockReason::Offline),
+        }
+    );
+
+    // 5) Oversized controller JobTargetsPage (> 32 KiB) fails closed as Failed without breaking the pipe.
+    let oversized_id = Uuid::now_v7().to_string();
+    framing::write(
+        &mut browser_write,
+        &BridgeRequestFrame {
+            version: 1,
+            kind: BridgeRequestKind::BridgeRequest,
+            request_id: oversized_id.clone(),
+            action: BridgeAction::LoadJobTargets {
+                node_id: "nas-remote-1".into(),
+                command_id: "job-oversized".into(),
+                cursor: None,
+                limit: Some(64),
+            },
+        },
+        MAX_CONTROL_BYTES,
+    )
+    .await
+    .unwrap();
+    let oversized_resp: BridgeResponseFrame = framing::read(&mut browser_read, MAX_CONTROL_BYTES)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(oversized_resp.request_id, oversized_id);
+    assert_eq!(
+        oversized_resp.result,
+        BridgeResult::Error {
+            code: BridgeErrorCode::Failed,
+            block_reason: None,
+        }
+    );
+
+    // Pipe remains healthy for subsequent valid requests.
+    let after_id = Uuid::now_v7().to_string();
+    framing::write(
+        &mut browser_write,
+        &BridgeRequestFrame {
+            version: 1,
+            kind: BridgeRequestKind::BridgeRequest,
+            request_id: after_id.clone(),
+            action: BridgeAction::LoadJobTargets {
+                node_id: "nas-remote-1".into(),
+                command_id: "job-1".into(),
+                cursor: None,
+                limit: Some(1),
+            },
+        },
+        MAX_CONTROL_BYTES,
+    )
+    .await
+    .unwrap();
+    let after_resp: BridgeResponseFrame = framing::read(&mut browser_read, MAX_CONTROL_BYTES)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(after_resp.request_id, after_id);
+    assert!(matches!(
+        after_resp.result,
+        BridgeResult::JobTargetsPage {
+            ref targets,
+            has_more_targets: true,
+            ..
+        } if targets.len() == 1
+    ));
+
+    drop(state_tx);
+    state_stop.cancel();
+    ctrl_stop.cancel();
+    let _ = tokio::time::timeout(WAIT, publisher).await;
+    let _ = tokio::time::timeout(WAIT, controller).await;
+    drop(browser_write);
+    drop(browser_read);
+    let _ = tokio::time::timeout(WAIT, host).await;
 }

@@ -15,7 +15,284 @@ use weft_ingest::jobs::{
 };
 
 pub const LEASE_MS: u32 = 30_000;
+pub use super::progress::{DELEGATED_DISCONNECT_TIMEOUT, DELEGATED_REPORT_INTERVAL};
 const OPERATION: &str = "subscription_pull";
+const MAX_DELEGATED_REPORT_TARGETS: usize = 128;
+
+#[derive(Default)]
+struct ReporterInner {
+    sequence: u64,
+    dirty: bool,
+    focused_target_key: Option<String>,
+    run_stage: Option<TaskStage>,
+    targets: BTreeMap<(String, i32, i32), DelegatedTargetStageObservation>,
+    target_names: BTreeMap<String, String>,
+    targets_known: Option<u64>,
+    targets_done: Option<u64>,
+    targets_final: Option<bool>,
+    bytes_done_total: Option<u64>,
+    bytes_total: Option<u64>,
+    total_kind: TaskTotalKind,
+}
+
+/// Thread-safe, monotonic stage/target progress collector for a delegated pull worker.
+/// Target names stay strictly in memory for authorized progress projection and never enter logs.
+pub struct DelegatedProgressReporter {
+    command_id: String,
+    attempt: u64,
+    execution_node_id: String,
+    observation_id: String,
+    started_at: std::time::Instant,
+    inner: Mutex<ReporterInner>,
+}
+
+impl DelegatedProgressReporter {
+    pub fn new(
+        command_id: impl Into<String>,
+        attempt: u64,
+        execution_node_id: impl Into<String>,
+    ) -> Self {
+        Self {
+            command_id: command_id.into(),
+            attempt,
+            execution_node_id: execution_node_id.into(),
+            observation_id: uuid::Uuid::now_v7().to_string(),
+            started_at: std::time::Instant::now(),
+            inner: Mutex::new(ReporterInner {
+                total_kind: TaskTotalKind::Unknown,
+                ..Default::default()
+            }),
+        }
+    }
+
+    pub fn observation_id(&self) -> &str {
+        &self.observation_id
+    }
+
+    pub fn set_current_target(&self, target_key: Option<String>, target_name: Option<String>) {
+        let mut inner = self.inner.lock().expect("delegated progress reporter");
+        if let (Some(key), Some(name)) = (&target_key, target_name)
+            && !name.is_empty()
+        {
+            inner.target_names.insert(key.clone(), name);
+        }
+        inner.focused_target_key = target_key;
+        inner.dirty = true;
+    }
+
+    pub fn set_run_stage(&self, stage: TaskStage) {
+        let mut inner = self.inner.lock().expect("delegated progress reporter");
+        inner.run_stage = Some(stage);
+        inner.dirty = true;
+    }
+
+    pub fn clear_run_stage(&self) {
+        let mut inner = self.inner.lock().expect("delegated progress reporter");
+        if inner.run_stage.take().is_some() {
+            inner.dirty = true;
+        }
+    }
+
+    pub fn set_totals(
+        &self,
+        targets_known: Option<u64>,
+        targets_done: Option<u64>,
+        targets_final: Option<bool>,
+        bytes_done_total: Option<u64>,
+        bytes_total: Option<u64>,
+        total_kind: TaskTotalKind,
+    ) {
+        let mut inner = self.inner.lock().expect("delegated progress reporter");
+        inner.targets_known = targets_known;
+        inner.targets_done = targets_done;
+        inner.targets_final = targets_final;
+        inner.bytes_done_total = bytes_done_total;
+        inner.bytes_total = bytes_total;
+        inner.total_kind = total_kind;
+        inner.dirty = true;
+    }
+
+    pub fn observe_target_stage(&self, mut obs: DelegatedTargetStageObservation) {
+        let mut inner = self.inner.lock().expect("delegated progress reporter");
+        if let Some(name) = obs.target_name.as_ref().filter(|n| !n.is_empty()) {
+            inner
+                .target_names
+                .insert(obs.target_key.clone(), name.clone());
+        } else if let Some(known_name) = inner.target_names.get(&obs.target_key) {
+            obs.target_name = Some(known_name.clone());
+        }
+        if obs.duration_ms == 0 {
+            obs.duration_ms = self.started_at.elapsed().as_millis() as u64;
+        }
+        if obs.target_status == TaskState::Unspecified {
+            obs.target_status = if obs.stage_state == TaskStageState::Finished
+                && matches!(
+                    obs.phase.as_known(),
+                    Some(TaskPhase::Publish | TaskPhase::Cleanup | TaskPhase::Done)
+                ) {
+                TaskState::Succeeded
+            } else {
+                TaskState::Running
+            }
+            .into();
+        }
+        let key = (
+            obs.target_key.clone(),
+            obs.phase.to_i32(),
+            obs.unit.to_i32(),
+        );
+        if inner.targets.len() >= MAX_DELEGATED_REPORT_TARGETS
+            && !inner.targets.contains_key(&key)
+            && let Some(evict) = inner
+                .targets
+                .iter()
+                .find(|(_, v)| v.stage_state == TaskStageState::Finished)
+                .map(|(k, _)| k.clone())
+        {
+            inner.targets.remove(&evict);
+        }
+        inner.focused_target_key = Some(obs.target_key.clone());
+        if inner.targets.len() < MAX_DELEGATED_REPORT_TARGETS || inner.targets.contains_key(&key) {
+            inner.targets.insert(key, obs);
+        }
+        inner.dirty = true;
+    }
+
+    pub fn observe_provider_progress(
+        &self,
+        target_key: Option<&str>,
+        target_name: Option<&str>,
+        update: &weft_plugin_host::ProgressUpdate,
+    ) {
+        let Some(progress) = update.progress.as_ref() else {
+            return;
+        };
+        let duration_ms = self.started_at.elapsed().as_millis() as u64;
+        if let Some(key) = target_key {
+            self.observe_target_stage(DelegatedTargetStageObservation {
+                target_key: key.to_owned(),
+                target_name: target_name.map(str::to_owned),
+                phase: progress.phase.to_i32().into(),
+                unit: progress.unit.to_i32().into(),
+                stage_state: progress.stage_state.to_i32().into(),
+                stage_instance: progress.stage_instance,
+                completed: progress.completed,
+                total: progress.total,
+                total_kind: progress.total_kind.to_i32().into(),
+                waiting_reason: if progress.stage_state
+                    == weft_plugin_sdk::ProgressStageState::Reused
+                {
+                    ProgressWaitingReason::Reused
+                } else {
+                    ProgressWaitingReason::None
+                }
+                .into(),
+                duration_ms,
+                target_status: TaskState::Running.into(),
+                ..Default::default()
+            });
+        } else {
+            self.set_run_stage(TaskStage {
+                completed: progress.completed,
+                total: progress.total,
+                phase: progress.phase.to_i32().into(),
+                unit: progress.unit.to_i32().into(),
+                total_kind: progress.total_kind.to_i32().into(),
+                stage_state: progress.stage_state.to_i32().into(),
+                stage_instance: progress.stage_instance,
+                ..Default::default()
+            });
+        }
+    }
+
+    /// Build the next periodic report: emits full stage observations when anything changed,
+    /// or a lightweight `heartbeat_only` liveness sample when counters are flat (e.g. 0 B/s stall).
+    pub fn next_report(&self) -> DelegatedProgressReport {
+        let mut inner = self.inner.lock().expect("delegated progress reporter");
+        inner.sequence = inner.sequence.saturating_add(1);
+        let heartbeat_only = !inner.dirty;
+        inner.dirty = false;
+        self.build_report_locked(&inner, heartbeat_only)
+    }
+
+    /// Build a full snapshot report (e.g. to attach alongside a lease renewal heartbeat).
+    pub fn latest_report(&self) -> DelegatedProgressReport {
+        let mut inner = self.inner.lock().expect("delegated progress reporter");
+        inner.sequence = inner.sequence.saturating_add(1);
+        inner.dirty = false;
+        let has_data = !inner.targets.is_empty() || inner.run_stage.is_some();
+        self.build_report_locked(&inner, !has_data)
+    }
+
+    fn build_report_locked(
+        &self,
+        inner: &ReporterInner,
+        heartbeat_only: bool,
+    ) -> DelegatedProgressReport {
+        DelegatedProgressReport {
+            command_id: self.command_id.clone(),
+            attempt: self.attempt,
+            execution_node_id: self.execution_node_id.clone(),
+            observation_id: self.observation_id.clone(),
+            sequence: inner.sequence,
+            target_key: inner.focused_target_key.clone(),
+            run_stage: if heartbeat_only {
+                None
+            } else {
+                inner.run_stage.clone()
+            }
+            .into(),
+            targets: if heartbeat_only {
+                Vec::new()
+            } else {
+                inner.targets.values().cloned().collect()
+            },
+            targets_known: inner.targets_known,
+            targets_done: inner.targets_done,
+            targets_final: inner.targets_final,
+            bytes_done_total: inner.bytes_done_total,
+            bytes_total: inner.bytes_total,
+            total_kind: inner.total_kind.into(),
+            heartbeat_only,
+            sampled_at_ms: Some(scheduler::now_ms()),
+            ..Default::default()
+        }
+    }
+}
+
+fn validate_delegated_progress_report(
+    claim: &JobClaim,
+    report: &DelegatedProgressReport,
+) -> Result<()> {
+    let snapshot = claim.snapshot();
+    if report.command_id != snapshot.request.key.command_id
+        || report.attempt != snapshot.attempt
+        || report.attempt == 0
+    {
+        return Err(Error::Conflict);
+    }
+    if !report.execution_node_id.is_empty()
+        && snapshot.worker_id.as_deref() != Some(report.execution_node_id.as_str())
+    {
+        return Err(Error::Conflict);
+    }
+    if !report.observation_id.is_empty() {
+        store::text(&report.observation_id, 128)?;
+    }
+    if let Some(target_key) = &report.target_key {
+        store::text(target_key, 512)?;
+    }
+    if report.targets.len() > MAX_DELEGATED_REPORT_TARGETS {
+        return Err(Error::Capacity);
+    }
+    for obs in &report.targets {
+        store::text(&obs.target_key, 512)?;
+        if let Some(name) = &obs.target_name {
+            store::text(name, 512)?;
+        }
+    }
+    Ok(())
+}
 
 pub enum PullClaim<T> {
     Assigned(T),
@@ -445,11 +722,99 @@ impl Management {
                 return Err(Error::Conflict);
             }
         }
+        self.attach_delegated_progress(&claim, node).await?;
         Ok(PullClaim::Assigned((
             assignment.subscription_id,
             assignment.start,
             claim,
         )))
+    }
+
+    async fn attach_delegated_progress(
+        &self,
+        claim: &JobClaim,
+        worker_node_id: &str,
+    ) -> Result<progress::DelegatedExecution> {
+        let snapshot = claim.snapshot();
+        let command_id = &snapshot.request.key.command_id;
+        let (record, transfer) = self
+            .ingest
+            .jobs()
+            .query_with_transfer(&snapshot.request.key)
+            .await?;
+        let mut admission = self.admission.lock().expect("management admission");
+        if let Some(existing) = admission.delegated.get_mut(command_id)
+            && existing.done.completed().is_none()
+        {
+            if existing.attempt != snapshot.attempt || existing.worker_node_id != worker_node_id {
+                existing.rebind_attempt(worker_node_id, snapshot.attempt, &record, &transfer);
+            } else {
+                existing
+                    .progress
+                    .sync_delegated_durable(&record, &transfer, true);
+            }
+            return Ok(existing.clone());
+        }
+        let delegated = progress::DelegatedExecution::start(
+            &snapshot.request.key,
+            &snapshot.request.target_node,
+            worker_node_id,
+            &snapshot.request.space.workspace_id,
+            snapshot.attempt,
+            &record,
+            &transfer,
+            &self.stop,
+        );
+        if admission.delegated.len() >= 256 {
+            admission
+                .delegated
+                .retain(|k, d| k == command_id || d.done.completed().is_none());
+        }
+        admission
+            .delegated
+            .insert(command_id.clone(), delegated.clone());
+        Ok(delegated)
+    }
+
+    async fn refresh_delegated_durable(
+        &self,
+        key: &weft_ingest::JobKey,
+        touch_liveness: bool,
+    ) -> Result<()> {
+        let delegated = self
+            .admission
+            .lock()
+            .expect("management admission")
+            .delegated
+            .get(&key.command_id)
+            .filter(|d| d.done.completed().is_none())
+            .cloned();
+        let Some(delegated) = delegated else {
+            return Ok(());
+        };
+        if let Ok((record, transfer)) = self.ingest.jobs().query_with_transfer(key).await {
+            delegated
+                .progress
+                .sync_delegated_durable(&record, &transfer, touch_liveness);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn settle_delegated_progress(
+        &self,
+        command_id: &str,
+        result: std::result::Result<Job, Failure>,
+    ) {
+        let delegated = self
+            .admission
+            .lock()
+            .expect("management admission")
+            .delegated
+            .get(command_id)
+            .cloned();
+        if let Some(delegated) = delegated {
+            delegated.settle(result);
+        }
     }
 
     /// This lookup also authorizes ACK replay after job compaction. The
@@ -479,11 +844,58 @@ impl Management {
     }
 
     pub async fn heartbeat_subscription_pull(&self, proof: &JobLeaseProof) -> Result<()> {
+        self.heartbeat_subscription_pull_with_progress(proof, None)
+            .await
+    }
+
+    pub async fn heartbeat_subscription_pull_with_progress(
+        &self,
+        proof: &JobLeaseProof,
+        progress: Option<DelegatedProgressReport>,
+    ) -> Result<()> {
         let _work = self.continue_work()?;
         let jobs = self.ingest.jobs();
         let claim = jobs.bind_lease(proof).await?;
         jobs.heartbeat(&claim, LEASE_MS).await?;
+        let worker_node = claim
+            .snapshot()
+            .worker_id
+            .clone()
+            .unwrap_or_else(|| self.store.node_id.clone());
+        let delegated = self.attach_delegated_progress(&claim, &worker_node).await?;
+        if let Some(mut report) = progress {
+            if report.execution_node_id.is_empty() {
+                report.execution_node_id = worker_node;
+            }
+            validate_delegated_progress_report(&claim, &report)?;
+            let durable = jobs.query_with_transfer(&proof.key).await.ok();
+            let durable_ref = durable.as_ref().map(|(r, t)| (r, t));
+            delegated.progress.ingest_delegated(&report, durable_ref);
+        }
         Ok(())
+    }
+
+    pub async fn report_subscription_pull_progress(
+        &self,
+        proof: &JobLeaseProof,
+        mut report: DelegatedProgressReport,
+    ) -> Result<ReportDelegatedProgressResponse> {
+        let _work = self.continue_work()?;
+        let jobs = self.ingest.jobs();
+        let claim = jobs.bind_lease(proof).await?;
+        let worker_node = claim
+            .snapshot()
+            .worker_id
+            .clone()
+            .unwrap_or_else(|| self.store.node_id.clone());
+        if report.execution_node_id.is_empty() {
+            report.execution_node_id.clone_from(&worker_node);
+        }
+        validate_delegated_progress_report(&claim, &report)?;
+        let delegated = self.attach_delegated_progress(&claim, &worker_node).await?;
+        let durable = jobs.query_with_transfer(&proof.key).await.ok();
+        let durable_ref = durable.as_ref().map(|(r, t)| (r, t));
+        Ok(delegated.progress.ingest_delegated(&report, durable_ref))
     }
 
     pub async fn next_subscription_pull_work(&self, proof: &JobLeaseProof) -> Result<PullWork> {
@@ -586,6 +998,7 @@ impl Management {
         let (kind, credential_revision, wait_ms) = match update {
             PullUpdate::Root(source) => {
                 jobs.record_root(&claim, source).await?;
+                self.refresh_delegated_durable(&proof.key, true).await?;
                 return Ok(false);
             }
             PullUpdate::Page {
@@ -612,11 +1025,14 @@ impl Management {
                     },
                 )
                 .await?;
+                self.refresh_delegated_durable(&proof.key, true).await?;
                 return Ok(false);
             }
             PullUpdate::Resolved(source) => {
                 let target = jobs.resolved(&claim, &source.key(), source).await?;
-                return Ok(jobs.exclude_if_needed(&claim, &target).await?);
+                let excluded = jobs.exclude_if_needed(&claim, &target).await?;
+                self.refresh_delegated_durable(&proof.key, true).await?;
+                return Ok(excluded);
             }
             PullUpdate::TargetFailed { target_key, code } => {
                 let code = connectrpc::ErrorCode::from_grpc_code(code as u32)
@@ -633,6 +1049,7 @@ impl Management {
                     },
                 )
                 .await?;
+                self.refresh_delegated_durable(&proof.key, true).await?;
                 return Ok(false);
             }
             PullUpdate::Failed {
@@ -666,6 +1083,20 @@ impl Management {
         };
         let Some(kind) = kind else {
             jobs.pause(&claim).await?;
+            if let Some(delegated) = self
+                .admission
+                .lock()
+                .expect("management admission")
+                .delegated
+                .get(&proof.key.command_id)
+                .filter(|d| d.done.completed().is_none())
+                .cloned()
+            {
+                delegated.progress.mark_delegated_backoff();
+            }
+            if let Ok(job) = self.job(&proof.key.command_id).await {
+                self.settle_delegated_progress(&proof.key.command_id, Ok(job));
+            }
             self.wake_subscription_scheduler();
             return Ok(false);
         };
@@ -682,6 +1113,9 @@ impl Management {
         self.store
             .set_job_diagnostic(&proof.key.command_id, Some(label))
             .await?;
+        if let Ok(job) = self.job(&proof.key.command_id).await {
+            self.settle_delegated_progress(&proof.key.command_id, Ok(job));
+        }
         tracing::warn!(target: "trove::management", job_id = %proof.key.command_id,
             provider_id = %claim.snapshot().request.plugin_id, diagnostic_label = label,
             phase = crate::api::TaskPhase::Failed as i32, "subscription pull failed");
@@ -825,6 +1259,7 @@ impl Management {
             Some(crate::recently_deleted::SUBSCRIBED_MEMBER_EXCLUSION),
         )
         .await?;
+        self.refresh_delegated_durable(&proof.key, true).await?;
         self.wake_subscription_scheduler();
         Ok(receipt)
     }
@@ -846,6 +1281,9 @@ impl Management {
             .await?;
         }
         jobs.complete_pull(&claim).await?;
+        if let Ok(job) = self.job(&proof.key.command_id).await {
+            self.settle_delegated_progress(&proof.key.command_id, Ok(job));
+        }
         self.wake_subscription_scheduler();
         Ok(())
     }

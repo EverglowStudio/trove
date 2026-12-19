@@ -748,6 +748,12 @@ impl TargetState {
         self.stages.values().map(|s| s.bytes_retried).sum()
     }
 
+    fn clear_windows(&mut self) {
+        for stage in self.stages.values_mut() {
+            stage.window.samples.clear();
+        }
+    }
+
     fn reset_windows(&mut self, now: Duration) {
         for stage in self.stages.values_mut() {
             if stage.waiting == ProgressWaitingReason::Queued {
@@ -878,6 +884,11 @@ impl JobStageAccumulator {
         } else {
             self.window.record(now, self.cumulative_transferred);
         }
+    }
+
+    fn clear_baseline(&mut self) {
+        self.window.samples.clear();
+        self.has_active_sample = false;
     }
 
     fn reset_baseline(&mut self, now: Duration) {
@@ -1043,6 +1054,9 @@ impl ProgressMeter {
         };
 
         let mut active_in_frame = BTreeSet::new();
+        let mut frame_running_phase: Option<TaskPhase> = None;
+        let mut frame_fallback_phase: Option<TaskPhase> = None;
+        let mut target_running_in_frame: BTreeSet<String> = BTreeSet::new();
         for obs in observations {
             let eff_gen = if obs.meta.generation != 0 {
                 obs.meta.generation
@@ -1101,8 +1115,25 @@ impl ProgressMeter {
             target.attempt = eff_meta.attempt;
             target.observation_id.clone_from(&eff_meta.observation_id);
             target.sequence = eff_meta.sequence;
-            target.active_phase = obs.phase;
-            target.active_unit = obs.unit;
+            let obs_is_running = obs.stage_state == TaskStageState::Running
+                && obs.waiting != ProgressWaitingReason::Queued;
+            if obs_is_running {
+                target.active_phase = obs.phase;
+                target.active_unit = obs.unit;
+                target_running_in_frame.insert(obs.target_key.clone());
+            } else if !target_running_in_frame.contains(&obs.target_key) {
+                let current_stage_running = target
+                    .stages
+                    .get(&StageKey::new(target.active_phase, target.active_unit))
+                    .is_some_and(|s| {
+                        s.stage_state == TaskStageState::Running
+                            && s.waiting != ProgressWaitingReason::Queued
+                    });
+                if !current_stage_running {
+                    target.active_phase = obs.phase;
+                    target.active_unit = obs.unit;
+                }
+            }
             if target_reset {
                 target.reset_windows(now);
             }
@@ -1127,27 +1158,31 @@ impl ProgressMeter {
             {
                 target.completed_terminal = true;
             }
-            if obs.waiting != ProgressWaitingReason::Queued
-                && obs.stage_state == TaskStageState::Running
-                && !target.completed_terminal
-            {
+            if obs_is_running && !target.completed_terminal {
                 active_in_frame.insert(obs.target_key.clone());
             }
 
-            // Accumulate into job-level stage meter only when this is an active stage update.
+            // Accumulate into job-level stage meter only when this is an active stage update
+            // or delivers fresh/retried progress on transition into Finished.
             let job_stage = self
                 .job_stages
                 .entry(key)
                 .or_insert_with(|| JobStageAccumulator::new(obs.phase, obs.unit, now));
             if obs.waiting != ProgressWaitingReason::Queued
                 && obs.stage_state != TaskStageState::Reused
+                && (obs.stage_state == TaskStageState::Running || fresh > 0 || retried > 0)
             {
                 job_stage.record_delta(now, fresh, retried, eff_meta.stage_instance);
             }
 
-            if obs.waiting != ProgressWaitingReason::Queued {
-                self.phase = obs.phase;
+            if obs_is_running {
+                frame_running_phase = Some(obs.phase);
+            } else if obs.waiting != ProgressWaitingReason::Queued {
+                frame_fallback_phase = Some(obs.phase);
             }
+        }
+        if let Some(phase) = frame_running_phase.or(frame_fallback_phase) {
+            self.phase = phase;
         }
         self.last_active_targets = active_in_frame;
         if reset_baseline {
@@ -1253,7 +1288,7 @@ impl ProgressMeter {
                             | ProgressWaitingReason::Estimating
                             | ProgressWaitingReason::Stalled
                     )
-                    && !stage.window.samples.is_empty()
+                    && stage.initialized
                 {
                     stage.window.record(now, stage.high_water);
                     active_stage_keys.insert(stage_key);
@@ -1262,10 +1297,14 @@ impl ProgressMeter {
         }
         let no_targets = self.targets.is_empty();
         for (&stage_key, acc) in &mut self.job_stages {
-            if active_stage_keys.contains(&stage_key)
-                || (no_targets && acc.pre_target_initialized && acc.has_active_sample)
+            if active_stage_keys.contains(&stage_key) || (no_targets && acc.pre_target_initialized)
             {
-                acc.window.record(now, acc.cumulative_transferred);
+                if !acc.has_active_sample {
+                    acc.has_active_sample = true;
+                    acc.window.reset_baseline(now, acc.cumulative_transferred);
+                } else {
+                    acc.window.record(now, acc.cumulative_transferred);
+                }
             }
         }
     }
@@ -1319,8 +1358,7 @@ impl ProgressMeter {
         self.backoff = false;
         self.disconnected = false;
         self.state = TaskState::Running;
-        let now = self.clock.now();
-        self.reset_all_windows(now);
+        self.clear_all_windows();
     }
 
     /// Enter retry backoff: stops ETA countdown immediately and flags `Backoff`.
@@ -1503,6 +1541,15 @@ impl ProgressMeter {
             MetaAcceptance::ResetBaseline
         } else {
             MetaAcceptance::Accept
+        }
+    }
+
+    fn clear_all_windows(&mut self) {
+        for target in self.targets.values_mut() {
+            target.clear_windows();
+        }
+        for acc in self.job_stages.values_mut() {
+            acc.clear_baseline();
         }
     }
 
@@ -2042,6 +2089,9 @@ fn select_primary_stage(
     }) {
         return Some(active);
     }
+    if let Some(by_phase) = stages.iter().find(|s| s.phase == preferred_phase) {
+        return Some(by_phase);
+    }
     if let Some(with_rate) = stages.iter().find(|s| s.rate_per_sec.is_some()) {
         return Some(with_rate);
     }
@@ -2075,6 +2125,10 @@ fn critical_path_eta(
         }
     }
     match best {
+        Some((0, _)) if primary.is_some_and(|p| p.eta_seconds.is_none()) => (
+            None,
+            primary.map_or_else(String::new, |p| p.eta_basis.clone()),
+        ),
         Some((eta, basis)) => (Some(eta), basis.to_owned()),
         None => (
             None,

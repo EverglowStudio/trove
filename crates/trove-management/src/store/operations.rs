@@ -449,11 +449,13 @@ impl ManagementStore {
         let mut query = Query::select();
         query
             .column(("b", "source_id"))
+            .column(("b", "payload"))
             .columns(
                 [
                     "command_id",
                     "plugin_id",
                     "workspace_id",
+                    "paused_by_user",
                     "attempt",
                     "targets",
                     "published_files",
@@ -497,12 +499,17 @@ impl ManagementStore {
                         .try_into()
                         .map_err(|_| Error::Schema)
                 };
-                Ok(Job {
+                let payload: Vec<u8> = row.try_get("", "payload")?;
+                let restartable = decode_binding(&payload)
+                    .map(|binding| crate::runtime::binding_is_restartable(&binding))
+                    .unwrap_or(false);
+                let mut job = Job {
                     command_id: row.try_get("", "command_id")?,
                     provider_id: row.try_get("", "plugin_id")?,
                     workspace_id: row.try_get("", "workspace_id")?,
                     source_id: row.try_get("", "source_id")?,
                     state: state.to_owned(),
+                    paused_by_user: row.try_get("", "paused_by_user")?,
                     attempt: Some(count("attempt")?),
                     targets: count("targets")?,
                     published_files: count("published_files")?,
@@ -519,7 +526,9 @@ impl ManagementStore {
                     files_without_size: count("files_without_size")?,
                     directories_pending: count("directories_pending")?,
                     ..Default::default()
-                })
+                };
+                crate::runtime::apply_job_pause_resume_capabilities(&mut job, restartable);
+                Ok(job)
             })
             .collect::<Result<Vec<_>>>()?;
         Ok((jobs, more))

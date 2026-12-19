@@ -67,6 +67,7 @@ pub(crate) struct Admission {
     pub(crate) retentions: crate::placement::retention::admission::RetentionAdmission,
     external: external::ExternalAdmission,
     executions: BTreeMap<String, Execution>,
+    delegated: BTreeMap<String, progress::DelegatedExecution>,
 }
 pub(crate) type Completion<T> = Owned<std::result::Result<T, Failure>>;
 
@@ -500,6 +501,7 @@ impl Management {
                 retentions: Default::default(),
                 external: Default::default(),
                 executions: BTreeMap::new(),
+                delegated: BTreeMap::new(),
             }),
             stop,
             failures: Default::default(),
@@ -1011,6 +1013,22 @@ impl Management {
         Ok(binding)
     }
 
+    pub(crate) fn job_is_restartable(&self, binding: &Binding) -> bool {
+        if !binding_is_restartable(binding) {
+            return false;
+        }
+        if binding.placement.is_some()
+            && self
+                .placement_recovery
+                .lock()
+                .expect("placement recovery")
+                .is_none()
+        {
+            return false;
+        }
+        true
+    }
+
     pub async fn pause(&self, id: &str) -> Result<Job> {
         self.pause_in_workspace(id, None).await
     }
@@ -1018,6 +1036,17 @@ impl Management {
     pub async fn pause_in_workspace(&self, id: &str, workspace_id: Option<&str>) -> Result<Job> {
         let _work = self.continue_work()?;
         let binding = self.binding_in_workspace(id, workspace_id).await?;
+        if !self.job_is_restartable(&binding) {
+            return Err(Error::Catalog(Arc::new(
+                weft_core::ConnectError::failed_precondition(
+                    if binding.capture_writeback.is_some() {
+                        "one-shot browser capture job cannot be paused because it cannot be resumed"
+                    } else {
+                        "non-restartable job cannot be paused without restart parameters"
+                    },
+                ),
+            )));
+        }
         let _ = self.ingest.pause_by_user(&binding.request.key).await?;
         // Wake any active execution still waiting on scratch admission or pre-claim
         // backoff and let it finish cleanly as `Paused` so WaitJob unblocks and
@@ -1042,7 +1071,9 @@ impl Management {
             .jobs()
             .query_with_transfer(&binding.request.key)
             .await?;
-        job_wire(&binding, &record, Some(&transfer))
+        let job = self.job_receipt(&binding, &record, Some(&transfer)).await?;
+        self.settle_delegated_progress(id, Ok(job.clone()));
+        Ok(job)
     }
 
     pub async fn resume(&self, id: &str) -> Result<Job> {
@@ -1133,6 +1164,16 @@ impl Management {
                     )
                     .await?
             };
+            {
+                let mut admission = self.admission.lock().expect("management admission");
+                if admission
+                    .delegated
+                    .get(id)
+                    .is_some_and(|d| d.done.completed().is_some())
+                {
+                    admission.delegated.remove(id);
+                }
+            }
             if wake {
                 self.wake_subscription_scheduler();
             }
@@ -1401,6 +1442,7 @@ impl Management {
                 value.state = "pending".into();
             }
         }
+        apply_job_pause_resume_capabilities(&mut value, self.job_is_restartable(binding));
         Ok(value)
     }
     pub async fn jobs(&self, page: JobPage) -> Result<Jobs> {
@@ -1527,13 +1569,20 @@ impl Management {
                 self.store.has_catalog(),
             )
             .await?;
-        let live_meter = self
-            .admission
-            .lock()
-            .expect("management admission")
-            .executions
-            .get(&request.command_id)
-            .map(Execution::meter_snapshot);
+        let live_meter = {
+            let admission = self.admission.lock().expect("management admission");
+            admission
+                .executions
+                .get(&request.command_id)
+                .map(Execution::meter_snapshot)
+                .or_else(|| {
+                    admission
+                        .delegated
+                        .get(&request.command_id)
+                        .filter(|d| d.done.completed().is_none())
+                        .map(progress::DelegatedExecution::meter_snapshot)
+                })
+        };
         let durable_attempt = self
             .ingest
             .jobs()
@@ -1778,7 +1827,7 @@ impl Management {
     }
 
     async fn close_inner(&self, shutdown: bool) -> std::result::Result<(), Failure> {
-        let executions = {
+        let (executions, delegated_monitors) = {
             let mut admission = self.admission.lock().expect("management admission");
             admission.closed = true;
             for execution in admission.executions.values() {
@@ -1786,9 +1835,20 @@ impl Management {
                     execution.progress.draining();
                 }
             }
+            let monitors = admission
+                .delegated
+                .values()
+                .filter_map(progress::DelegatedExecution::stop_for_shutdown)
+                .collect::<Vec<_>>();
             self.stop.cancel();
-            admission.executions.values().cloned().collect::<Vec<_>>()
+            (
+                admission.executions.values().cloned().collect::<Vec<_>>(),
+                monitors,
+            )
         };
+        for monitor in delegated_monitors {
+            let _ = monitor.await;
+        }
         // Accepted integration workers first drain their original Action/weft-ingest
         // work and routes. Product ownership closes shared services afterwards.
         if let Some(dispatcher) = self.dispatcher_task.get() {
@@ -1978,7 +2038,19 @@ fn job_wire(
             });
         }
     }
+    apply_job_pause_resume_capabilities(&mut value, binding_is_restartable(binding));
     Ok(value)
+}
+
+pub(crate) fn binding_is_restartable(binding: &Binding) -> bool {
+    binding.request.incremental.is_some()
+        || (binding.capture_writeback.is_none() && binding.recovery_start.is_some())
+}
+
+pub(crate) fn apply_job_pause_resume_capabilities(job: &mut Job, restartable: bool) {
+    let active = matches!(job.state.as_str(), "pending" | "running");
+    job.can_pause = restartable && active && !job.paused_by_user;
+    job.can_resume = restartable && job.state == "paused";
 }
 
 #[cfg(test)]

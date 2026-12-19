@@ -9,8 +9,13 @@ use tokio::{io::AsyncWriteExt, net::TcpListener};
 use tokio_util::sync::CancellationToken;
 use trove_management::{
     Management,
+    api::{
+        DelegatedTargetStageObservation, ProgressWaitingReason, TaskPhase, TaskStage,
+        TaskStageState, TaskState, TaskTotalKind, TaskUnit,
+    },
     subscription_pull::{
-        CredentialReady, LEASE_MS, PullClaim, PullRetry, PullUpdate, PullWork, rpc_error,
+        CredentialReady, DELEGATED_REPORT_INTERVAL, DelegatedProgressReporter, LEASE_MS, PullClaim,
+        PullRetry, PullUpdate, PullWork, rpc_error,
     },
 };
 use weft_core::{
@@ -35,6 +40,7 @@ mod tests;
 /// subscriptions. The daemon's ordinary library and CAS are separate.
 pub struct Worker {
     management: Arc<Management>,
+    worker_node_id: String,
     peer: PeerService,
     client: PullClient,
     stage: FileStore,
@@ -59,6 +65,7 @@ impl Worker {
                 ));
             }
         }
+        let worker_node_id = owner.identity().to_owned();
         let peer = PeerService::new(
             owner,
             PeerScope {
@@ -74,6 +81,7 @@ impl Worker {
         let stage = FileStore::open(scratch.path().join("cas")).map_err(file_error)?;
         Ok(Self {
             management,
+            worker_node_id,
             peer,
             client,
             files: Arc::new(ManagedFiles::new(stage.clone())),
@@ -207,45 +215,102 @@ impl Worker {
             }
         }
         let retry = Arc::new(PullRetry::default());
+        let reporter = Arc::new(DelegatedProgressReporter::new(
+            assignment.proof.key.command_id.clone(),
+            assignment.proof.attempt,
+            self.worker_node_id.clone(),
+        ));
+        let assignment_ref = &assignment;
+        let work_retry = Arc::clone(&retry);
+        let work_reporter = Arc::clone(&reporter);
         let work = async {
             self.management
                 .with_subscription_pull_provider(
-                    &assignment.request,
-                    assignment.start.clone(),
-                    assignment.proof.attempt,
+                    &assignment_ref.request,
+                    assignment_ref.start.clone(),
+                    assignment_ref.proof.attempt,
                     stop.clone(),
-                    |plugin, attempt, context, cancel| async {
-                        attempt
-                            .bind_data_policy(retry.clone())
-                            .map_err(provider_error)?;
-                        let execution = Execution {
-                            worker: self,
-                            assignment: &assignment,
-                            plugin,
-                            attempt,
-                            context,
-                            cancel,
-                        };
-                        execution.run().await?;
-                        retry.admit()
+                    |plugin, attempt, context, cancel| {
+                        let work_retry = Arc::clone(&work_retry);
+                        let work_reporter = Arc::clone(&work_reporter);
+                        async move {
+                            attempt
+                                .bind_data_policy(work_retry.clone())
+                                .map_err(provider_error)?;
+                            let (sink, mut progress_rx) = weft_plugin_host::ProgressSink::channel();
+                            let attempt = attempt.with_progress(sink);
+                            let active_target =
+                                Arc::new(std::sync::Mutex::new(None::<(String, String)>));
+                            let obs_target = Arc::clone(&active_target);
+                            let obs_reporter = Arc::clone(&work_reporter);
+                            let observer = tokio::spawn(async move {
+                                while let Some(update) = progress_rx.changed().await {
+                                    let focused =
+                                        obs_target.lock().expect("delegated active target").clone();
+                                    match focused {
+                                        Some((ref key, ref name)) => obs_reporter
+                                            .observe_provider_progress(
+                                                Some(key),
+                                                Some(name),
+                                                &update,
+                                            ),
+                                        None => obs_reporter
+                                            .observe_provider_progress(None, None, &update),
+                                    }
+                                }
+                            });
+                            let execution = Execution {
+                                worker: self,
+                                assignment: assignment_ref,
+                                plugin,
+                                attempt,
+                                context,
+                                cancel,
+                                reporter: work_reporter,
+                                active_target,
+                            };
+                            let outcome = execution.run().await;
+                            drop(execution);
+                            let _ = observer.await;
+                            outcome?;
+                            work_retry.admit()
+                        }
                     },
                 )
                 .await?;
             self.client
-                .complete(&assignment.proof)
+                .complete(&assignment_ref.proof)
                 .await
                 .map_err(|e| (e, None))
         };
+        let hb_reporter = Arc::clone(&reporter);
         let heartbeat = async {
             let mut timer = tokio::time::interval(Duration::from_millis(u64::from(LEASE_MS) / 3));
             timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             timer.tick().await;
             loop {
                 timer.tick().await;
-                self.client.heartbeat(&assignment.proof).await?;
+                let report = hb_reporter.latest_report();
+                self.client
+                    .heartbeat_with_progress(&assignment.proof, Some(&report))
+                    .await?;
             }
         };
-        tokio::pin!(work, heartbeat);
+        let pump_reporter = Arc::clone(&reporter);
+        let progress_pump = async {
+            let mut timer = tokio::time::interval(DELEGATED_REPORT_INTERVAL);
+            timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            timer.tick().await;
+            loop {
+                timer.tick().await;
+                let report = pump_reporter.next_report();
+                let _ = self
+                    .client
+                    .report_progress(&assignment.proof, &report)
+                    .await;
+            }
+        };
+        tokio::pin!(work, heartbeat, progress_pump);
         let result = tokio::select! {
             biased;
             result = &mut work => result,
@@ -254,6 +319,7 @@ impl Worker {
                 let _ = work.await;
                 return error;
             }
+            _ = &mut progress_pump => unreachable!("progress pump runs until work completes"),
         };
         if let Err((error, revision)) = &result
             && let Some(update) = retry.failure(error.code, *revision)
@@ -272,6 +338,8 @@ struct Execution<'a> {
     attempt: Attempt,
     context: Vec<u8>,
     cancel: CancellationToken,
+    reporter: Arc<DelegatedProgressReporter>,
+    active_target: Arc<std::sync::Mutex<Option<(String, String)>>>,
 }
 impl Execution<'_> {
     async fn run(&self) -> Result<(), ConnectError> {
@@ -343,6 +411,7 @@ impl Execution<'_> {
             )
             .map_err(provider_error)?;
         let result = async {
+            let mut discovered = 0u64;
             loop {
                 let frame = frames
                     .message()
@@ -360,6 +429,27 @@ impl Execution<'_> {
                         "discovery continued after final page",
                     ));
                 }
+                discovered = discovered.saturating_add(frame.targets.len() as u64);
+                self.reporter.set_run_stage(TaskStage {
+                    completed: discovered,
+                    total: frame.r#final.then_some(discovered),
+                    phase: TaskPhase::Discover.into(),
+                    unit: TaskUnit::Items.into(),
+                    total_kind: if frame.r#final {
+                        TaskTotalKind::Exact
+                    } else {
+                        TaskTotalKind::Unknown
+                    }
+                    .into(),
+                    stage_state: if frame.r#final {
+                        TaskStageState::Finished
+                    } else {
+                        TaskStageState::Running
+                    }
+                    .into(),
+                    stage_instance: 1,
+                    ..Default::default()
+                });
                 let next_cursor = frame.cursor;
                 self.worker
                     .client
@@ -433,6 +523,12 @@ impl Execution<'_> {
         parent_item_id: Option<&str>,
         name: &str,
     ) -> Result<(), FileError> {
+        let target_key = target.key();
+        self.reporter.clear_run_stage();
+        self.reporter
+            .set_current_target(Some(target_key.clone()), Some(name.to_owned()));
+        *self.active_target.lock().expect("delegated active target") =
+            Some((target_key.clone(), name.to_owned()));
         let resolved = self
             .describe(&target.id)
             .await
@@ -443,16 +539,44 @@ impl Execution<'_> {
             .max_file_bytes
             .min(self.worker.max_file_bytes);
         let Some((pinned, scratch)) = resolved
-            .stage(target, limit, self.worker.scratch.path(), async |update| {
-                self.worker
-                    .client
-                    .record(&self.assignment.proof, &update)
-                    .await
-            })
+            .stage_with_reporter(
+                target,
+                limit,
+                self.worker.scratch.path(),
+                Some((self.reporter.as_ref(), name)),
+                async |update| {
+                    self.worker
+                        .client
+                        .record(&self.assignment.proof, &update)
+                        .await
+                },
+            )
             .await?
         else {
+            *self.active_target.lock().expect("delegated active target") = None;
             return Ok(());
         };
+        let pinned_key = pinned.key();
+        self.reporter
+            .observe_target_stage(DelegatedTargetStageObservation {
+                target_key: pinned_key.clone(),
+                target_name: Some(name.to_owned()),
+                phase: TaskPhase::Verify.into(),
+                unit: TaskUnit::Bytes.into(),
+                stage_state: TaskStageState::Running.into(),
+                stage_instance: 1,
+                completed: 0,
+                total: pinned.size,
+                total_kind: if pinned.size.is_some() {
+                    TaskTotalKind::Exact
+                } else {
+                    TaskTotalKind::Unknown
+                }
+                .into(),
+                waiting_reason: ProgressWaitingReason::None.into(),
+                target_status: TaskState::Running.into(),
+                ..Default::default()
+            });
         let stop = weft_core::CancellationToken::new();
         let manifest = {
             let import = self
@@ -465,12 +589,43 @@ impl Execution<'_> {
                 _ = self.cancel.cancelled() => {
                     stop.cancel();
                     let _ = import.await;
+                    *self.active_target.lock().expect("delegated active target") = None;
                     return Err(cancelled().into());
                 }
                 manifest = &mut import => manifest.map_err(cas_error)?,
             }
         };
         drop(scratch);
+        self.reporter
+            .observe_target_stage(DelegatedTargetStageObservation {
+                target_key: pinned_key.clone(),
+                target_name: Some(name.to_owned()),
+                phase: TaskPhase::Verify.into(),
+                unit: TaskUnit::Bytes.into(),
+                stage_state: TaskStageState::Finished.into(),
+                stage_instance: 1,
+                completed: manifest.size,
+                total: Some(manifest.size),
+                total_kind: TaskTotalKind::Exact.into(),
+                waiting_reason: ProgressWaitingReason::None.into(),
+                target_status: TaskState::Running.into(),
+                ..Default::default()
+            });
+        self.reporter
+            .observe_target_stage(DelegatedTargetStageObservation {
+                target_key: pinned_key.clone(),
+                target_name: Some(name.to_owned()),
+                phase: TaskPhase::Publish.into(),
+                unit: TaskUnit::Items.into(),
+                stage_state: TaskStageState::Running.into(),
+                stage_instance: 1,
+                completed: 0,
+                total: Some(1),
+                total_kind: TaskTotalKind::Exact.into(),
+                waiting_reason: ProgressWaitingReason::None.into(),
+                target_status: TaskState::Running.into(),
+                ..Default::default()
+            });
         let proof = &self.assignment.proof;
         let delivery = self.assignment.file_delivery(
             &pinned,
@@ -509,6 +664,24 @@ impl Execution<'_> {
             }
         }
         .await;
+        if result.is_ok() {
+            self.reporter
+                .observe_target_stage(DelegatedTargetStageObservation {
+                    target_key: pinned_key,
+                    target_name: Some(name.to_owned()),
+                    phase: TaskPhase::Publish.into(),
+                    unit: TaskUnit::Items.into(),
+                    stage_state: TaskStageState::Finished.into(),
+                    stage_instance: 1,
+                    completed: 1,
+                    total: Some(1),
+                    total_kind: TaskTotalKind::Exact.into(),
+                    waiting_reason: ProgressWaitingReason::None.into(),
+                    target_status: TaskState::Succeeded.into(),
+                    ..Default::default()
+                });
+        }
+        *self.active_target.lock().expect("delegated active target") = None;
         // Only this temporary staging CAS contains this copy. NAS owns the published file.
         let cleanup = remove_staged(&self.worker.files, manifest).await;
         cleanup?;
@@ -582,11 +755,24 @@ impl<'a> Description<'a> {
         Ok(root)
     }
 
+    #[cfg(test)]
     async fn stage(
+        self,
+        expected: &SourceTarget,
+        limit: u64,
+        directory: &Path,
+        record: impl AsyncFnOnce(PullUpdate) -> Result<bool, ConnectError>,
+    ) -> Result<Option<(SourceTarget, tempfile::NamedTempFile)>, FileError> {
+        self.stage_with_reporter(expected, limit, directory, None, record)
+            .await
+    }
+
+    async fn stage_with_reporter(
         mut self,
         expected: &SourceTarget,
         limit: u64,
         directory: &Path,
+        reporter: Option<(&DelegatedProgressReporter, &str)>,
         record: impl AsyncFnOnce(PullUpdate) -> Result<bool, ConnectError>,
     ) -> Result<Option<(SourceTarget, tempfile::NamedTempFile)>, FileError> {
         let prepared = async {
@@ -636,7 +822,15 @@ impl<'a> Description<'a> {
         .await;
         match prepared {
             Ok(Some((pinned, scratch, file, stream))) => {
-                write_stream(stream, file, pinned.size, limit).await?;
+                let key = pinned.key();
+                write_stream(
+                    stream,
+                    file,
+                    pinned.size,
+                    limit,
+                    reporter.map(|(rep, name)| (rep, key.as_str(), name)),
+                )
+                .await?;
                 Ok(Some((pinned, scratch)))
             }
             skipped => {
@@ -655,7 +849,13 @@ async fn write_stream(
     mut file: tokio::fs::File,
     size: Option<u64>,
     limit: u64,
+    reporter: Option<(&DelegatedProgressReporter, &str, &str)>,
 ) -> Result<(), FileError> {
+    let total_kind = if size.is_some() {
+        TaskTotalKind::Exact
+    } else {
+        TaskTotalKind::Unknown
+    };
     let result = async {
         let mut offset = 0u64;
         let mut complete = false;
@@ -674,6 +874,34 @@ async fn write_stream(
             }
             file.write_all(&frame.data).await.map_err(io_error)?;
             complete = frame.complete;
+            if let Some((rep, target_key, target_name)) = reporter {
+                rep.observe_target_stage(DelegatedTargetStageObservation {
+                    target_key: target_key.to_owned(),
+                    target_name: Some(target_name.to_owned()),
+                    phase: TaskPhase::Transfer.into(),
+                    unit: TaskUnit::Bytes.into(),
+                    stage_state: if complete {
+                        TaskStageState::Finished
+                    } else {
+                        TaskStageState::Running
+                    }
+                    .into(),
+                    stage_instance: 1,
+                    completed: offset,
+                    total: size.or_else(|| complete.then_some(offset)),
+                    total_kind: if complete {
+                        TaskTotalKind::Exact
+                    } else {
+                        total_kind
+                    }
+                    .into(),
+                    waiting_reason: ProgressWaitingReason::None.into(),
+                    received_bytes: offset,
+                    received_total: size.or_else(|| complete.then_some(offset)),
+                    target_status: TaskState::Running.into(),
+                    ..Default::default()
+                });
+            }
         }
         if !complete || size.is_some_and(|n| offset != n) {
             return Err(FileError::Target(ErrorCode::DataLoss));

@@ -225,11 +225,49 @@ impl wire::SubscriptionPull for Receiver {
     async fn heartbeat(
         &self,
         ctx: RequestContext,
-        input: ServiceRequest<'_, wire::Lease>,
+        input: ServiceRequest<'_, wire::HeartbeatRequest>,
     ) -> ServiceResult<wire::Empty> {
-        let (proof, _) = self.binding(&ctx, &input.to_owned_message()).await?;
+        self.authorize(&ctx)?;
+        let req = input.to_owned_message();
+        let (proof, _) = self
+            .binding(
+                &ctx,
+                req.lease
+                    .as_option()
+                    .ok_or_else(|| ConnectError::invalid_argument("missing lease"))?,
+            )
+            .await?;
+        let progress = if req.progress_json.is_empty() {
+            None
+        } else {
+            Some(decode::<trove_management::api::DelegatedProgressReport>(
+                &req.progress_json,
+            )?)
+        };
         self.management
-            .heartbeat_subscription_pull(&proof)
+            .heartbeat_subscription_pull_with_progress(&proof, progress)
+            .await
+            .map_err(rpc_error)?;
+        Ok(Response::new(wire::Empty::default()))
+    }
+    async fn report_progress(
+        &self,
+        ctx: RequestContext,
+        input: ServiceRequest<'_, wire::Update>,
+    ) -> ServiceResult<wire::Empty> {
+        self.authorize(&ctx)?;
+        let op = input.to_owned_message();
+        let (proof, _) = self
+            .binding(
+                &ctx,
+                op.lease
+                    .as_option()
+                    .ok_or_else(|| ConnectError::invalid_argument("missing lease"))?,
+            )
+            .await?;
+        let report: trove_management::api::DelegatedProgressReport = decode(&op.value_json)?;
+        self.management
+            .report_subscription_pull_progress(&proof, report)
             .await
             .map_err(rpc_error)?;
         Ok(Response::new(wire::Empty::default()))

@@ -1,7 +1,7 @@
 use super::*;
 use connectrpc::client::CallOptions;
 use trove_management::{
-    api::Start,
+    api::{DelegatedProgressReport, Start},
     subscription_pull::{CredentialReady, CredentialWait, PullClaim, PullUpdate, PullWork},
 };
 use weft_ingest::jobs::{FileDelivery, JobLeaseProof, PublicationReceipt, SubmitJob};
@@ -157,8 +157,39 @@ impl PullClient {
         }))
     }
     pub async fn heartbeat(&self, proof: &JobLeaseProof) -> Result<(), ConnectError> {
+        self.heartbeat_with_progress(proof, None).await
+    }
+    pub async fn heartbeat_with_progress(
+        &self,
+        proof: &JobLeaseProof,
+        progress: Option<&DelegatedProgressReport>,
+    ) -> Result<(), ConnectError> {
+        let progress_json = match progress {
+            Some(report) => encode(report)?,
+            None => Vec::new(),
+        };
         self.rpc
-            .heartbeat_with_options(lease(proof), options(proof)?.with_timeout(RPC_TIMEOUT))
+            .heartbeat_with_options(
+                wire::HeartbeatRequest {
+                    lease: Some(lease(proof)).into(),
+                    progress_json,
+                    ..Default::default()
+                },
+                options(proof)?.with_timeout(RPC_TIMEOUT),
+            )
+            .await?;
+        Ok(())
+    }
+    pub async fn report_progress(
+        &self,
+        proof: &JobLeaseProof,
+        report: &DelegatedProgressReport,
+    ) -> Result<(), ConnectError> {
+        self.rpc
+            .report_progress_with_options(
+                message(proof, report)?,
+                options(proof)?.with_timeout(RPC_TIMEOUT),
+            )
             .await?;
         Ok(())
     }

@@ -23,6 +23,8 @@ pub const MAX_BRIDGE_PLUGINS: usize = 64;
 pub const MAX_BRIDGE_ACCOUNTS: usize = 64;
 pub const MAX_BRIDGE_JOBS: usize = 64;
 pub const MAX_BRIDGE_JOB_TARGETS: usize = 64;
+pub const DEFAULT_BRIDGE_JOB_TARGETS_LIMIT: u32 = 32;
+pub const MAX_JOB_TARGETS_PAGE_BYTES: usize = MAX_CONTROL_BYTES;
 pub const MAX_BRIDGE_STAGE_METERS: usize = 8;
 pub const MAX_BRIDGE_DEDUP_IDS: usize = 128;
 pub const MAX_SUBSCRIPTION_TAGS: usize = 64;
@@ -776,6 +778,14 @@ pub enum BridgeAction {
         node_id: String,
         command_id: String,
     },
+    LoadJobTargets {
+        node_id: String,
+        command_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        limit: Option<u32>,
+    },
     SubmitCapture {
         command_ids: Vec<String>,
         target_node_id: String,
@@ -904,6 +914,16 @@ pub enum BridgeResult {
     },
     JobUpdated {
         job: BridgeJobStatus,
+    },
+    JobTargetsPage {
+        node_id: String,
+        command_id: String,
+        #[serde(default)]
+        targets: Vec<BridgeJobTarget>,
+        #[serde(default)]
+        has_more_targets: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_target_cursor: Option<String>,
     },
     Located {
         path: String,
@@ -1138,6 +1158,99 @@ impl BridgeResponseFrame {
             result: BridgeResult::Error { code, block_reason },
         }
     }
+
+    pub fn validate(&self) -> Result<(), Error> {
+        if self.version != 1 {
+            return Err(Error::InvalidRequest);
+        }
+        wire::uuid(&self.request_id)?;
+        match &self.result {
+            BridgeResult::JobTargetsPage {
+                node_id,
+                command_id,
+                targets,
+                has_more_targets,
+                next_target_cursor,
+            } => {
+                validate_job_targets_page(
+                    node_id,
+                    command_id,
+                    targets,
+                    *has_more_targets,
+                    next_target_cursor.as_deref(),
+                )?;
+                if serde_json::to_vec(self)
+                    .map_err(|_| Error::InvalidRequest)?
+                    .len()
+                    > MAX_JOB_TARGETS_PAGE_BYTES
+                {
+                    return Err(Error::ResourceExhausted);
+                }
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Fit a paginated target list into a single native-messaging response frame
+/// bounded by `byte_budget` (clamped to `MAX_JOB_TARGETS_PAGE_BYTES`).
+///
+/// When `targets` exceeds the frame budget or `MAX_BRIDGE_JOB_TARGETS`, the
+/// largest prefix that fits is returned with `has_more_targets = true` and
+/// `next_target_cursor` set to the last kept target's `target_key` (or `None`
+/// if even the first target cannot fit).
+pub fn fit_job_targets_page_to_budget(
+    request_id: &str,
+    node_id: String,
+    command_id: String,
+    targets: Vec<BridgeJobTarget>,
+    original_has_more: bool,
+    original_next_cursor: Option<String>,
+    byte_budget: usize,
+) -> BridgeResponseFrame {
+    let budget = byte_budget.min(MAX_JOB_TARGETS_PAGE_BYTES);
+    let max_count = targets.len().min(MAX_BRIDGE_JOB_TARGETS);
+    let build = |keep: usize| {
+        let truncated = keep < targets.len();
+        let kept = targets[..keep].to_vec();
+        let has_more_targets = truncated || original_has_more;
+        let next_target_cursor = if truncated {
+            kept.last()
+                .filter(|t| text(&t.target_key, 512).is_ok())
+                .map(|t| t.target_key.clone())
+        } else if original_has_more {
+            original_next_cursor.clone()
+        } else {
+            None
+        };
+        BridgeResponseFrame {
+            version: 1,
+            kind: BridgeResponseKind::BridgeResponse,
+            request_id: request_id.to_owned(),
+            result: BridgeResult::JobTargetsPage {
+                node_id: node_id.clone(),
+                command_id: command_id.clone(),
+                targets: kept,
+                has_more_targets,
+                next_target_cursor,
+            },
+        }
+    };
+
+    let mut lo = 0usize;
+    let mut hi = max_count;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let candidate = build(mid);
+        let fits = serde_json::to_vec(&candidate).is_ok_and(|bytes| bytes.len() <= budget);
+        if fits {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    build(lo)
 }
 
 impl BridgeStateSnapshot {
@@ -1295,6 +1408,24 @@ impl BridgeRequestFrame {
             } => {
                 validate_id(node_id)?;
                 wire::uuid(command_id)
+            }
+            BridgeAction::LoadJobTargets {
+                node_id,
+                command_id,
+                cursor,
+                limit,
+            } => {
+                validate_id(node_id)?;
+                validate_id(command_id)?;
+                if let Some(cursor) = cursor {
+                    text(cursor, 512).map_err(|_| Error::InvalidRequest)?;
+                }
+                if let Some(limit) = limit
+                    && (*limit == 0 || *limit > MAX_BRIDGE_JOB_TARGETS as u32)
+                {
+                    return Err(Error::InvalidRequest);
+                }
+                Ok(())
             }
             BridgeAction::SubmitCapture {
                 target_node_id,
@@ -1981,6 +2112,34 @@ fn validate_bridge_target(target: &BridgeJobTarget) -> Result<(), Error> {
     }
     for meter in &target.stage_meters {
         validate_bridge_stage_meter(meter)?;
+    }
+    Ok(())
+}
+
+fn validate_job_targets_page(
+    node_id: &str,
+    command_id: &str,
+    targets: &[BridgeJobTarget],
+    has_more_targets: bool,
+    next_target_cursor: Option<&str>,
+) -> Result<(), Error> {
+    validate_id(node_id)?;
+    validate_id(command_id)?;
+    if targets.len() > MAX_BRIDGE_JOB_TARGETS {
+        return Err(Error::ResourceExhausted);
+    }
+    if let Some(cursor) = next_target_cursor {
+        if !has_more_targets {
+            return Err(Error::InvalidRequest);
+        }
+        text(cursor, 512).map_err(|_| Error::InvalidRequest)?;
+    }
+    let mut target_keys = HashSet::with_capacity(targets.len());
+    for target in targets {
+        if !target_keys.insert(target.target_key.as_str()) {
+            return Err(Error::InvalidRequest);
+        }
+        validate_bridge_target(target)?;
     }
     Ok(())
 }

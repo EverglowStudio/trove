@@ -1200,6 +1200,45 @@ impl ManagementService for Rpc {
             },
         ))
     }
+    async fn report_delegated_progress<'a>(
+        &'a self,
+        context: RequestContext,
+        request: ServiceRequest<'_, ReportDelegatedProgressRequest>,
+    ) -> ServiceResult<impl Encodable<ReportDelegatedProgressResponse> + Send + use<'a>> {
+        (self.authorize)(&context)?;
+        let request = request.to_owned_message();
+        let workspace = self.resolve_workspace_filter(request.workspace_id.as_deref())?;
+        self.finish("report_delegated_progress", async move {
+            crate::store::known_fields(&request)?;
+            let report = request
+                .report
+                .into_option()
+                .ok_or(Error::Invalid("delegated progress report required"))?;
+            crate::store::uuid(&report.command_id)?;
+            if report.attempt == 0 {
+                return Err(Error::Invalid("delegated progress attempt required"));
+            }
+            if request.claim_token.len() != 64
+                || !request.claim_token.bytes().all(|b| b.is_ascii_hexdigit())
+            {
+                return Err(Error::Invalid("delegated claim token required"));
+            }
+            if workspace.is_some() {
+                self.management
+                    .binding_in_workspace(&report.command_id, workspace.as_deref())
+                    .await?;
+            }
+            let proof = weft_ingest::jobs::JobLeaseProof {
+                key: crate::store::job_key(&report.command_id)?,
+                attempt: report.attempt,
+                token: request.claim_token,
+            };
+            self.management
+                .report_subscription_pull_progress(&proof, report)
+                .await
+        })
+        .await
+    }
     async fn list_jobs<'a>(
         &'a self,
         context: RequestContext,

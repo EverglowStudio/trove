@@ -257,15 +257,23 @@ impl Management {
         };
         let paths = self.store.operations.clone();
         let mut storage = tokio::task::spawn_blocking(move || host_storage(paths)).await??;
-        let executions: Vec<_> = self
-            .admission
-            .lock()
-            .expect("management admission")
-            .executions
-            .values()
-            .filter(|run| run.done.completed().is_none())
-            .cloned()
-            .collect();
+        let (executions, delegated): (Vec<_>, Vec<_>) = {
+            let admission = self.admission.lock().expect("management admission");
+            (
+                admission
+                    .executions
+                    .values()
+                    .filter(|run| run.done.completed().is_none())
+                    .cloned()
+                    .collect(),
+                admission
+                    .delegated
+                    .values()
+                    .filter(|run| run.done.completed().is_none())
+                    .cloned()
+                    .collect(),
+            )
+        };
         let mut live = BTreeMap::new();
         for run in executions {
             let snapshot = run.progress().latest();
@@ -280,6 +288,15 @@ impl Management {
                 }
             }
             live.insert(snapshot.command_id.clone(), snapshot);
+        }
+        for run in delegated {
+            if let Some(expected_workspace) = workspace
+                && run.workspace_id != expected_workspace
+            {
+                continue;
+            }
+            let snapshot = run.progress().latest();
+            live.entry(snapshot.command_id.clone()).or_insert(snapshot);
         }
         let received_bytes_per_second = if workspace.is_some() && live.is_empty() {
             0.0

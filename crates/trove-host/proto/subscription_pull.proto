@@ -31,6 +31,11 @@ message Lease {
   string command_id = 1;
   uint64 attempt = 2;
 }
+message HeartbeatRequest {
+  Lease lease = 1;
+  // Optional JSON-encoded trove.management.v1.DelegatedProgressReport.
+  bytes progress_json = 2;
+}
 message Update {
   Lease lease = 1;
   bytes value_json = 2;
@@ -40,7 +45,8 @@ message UpdateReceipt { bool excluded = 1; }
 
 service SubscriptionPull {
   rpc Claim(ClaimRequest) returns (Assignment);
-  rpc Heartbeat(Lease) returns (Empty);
+  rpc Heartbeat(HeartbeatRequest) returns (Empty);
+  rpc ReportProgress(Update) returns (Empty);
   rpc Next(Lease) returns (Value);
   rpc Record(Update) returns (UpdateReceipt);
   rpc Deliver(Update) returns (Value);

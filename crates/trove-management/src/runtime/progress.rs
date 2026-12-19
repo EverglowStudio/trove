@@ -15,6 +15,11 @@ use weft_ingest::{ProgressOutcome, ProgressSnapshot};
 /// genuine stream silence/disconnect is still detected within 1s.
 pub(super) const LIVE_HEARTBEAT_INTERVAL: Duration = Duration::from_millis(500);
 const LIVE_HEARTBEAT_MIN_GAP: Duration = Duration::from_millis(250);
+/// Cadence at which a delegated executor emits live progress or stall liveness heartbeats.
+pub const DELEGATED_REPORT_INTERVAL: Duration = LIVE_HEARTBEAT_INTERVAL;
+/// Silence threshold after which NAS marks a delegated run's live observation as disconnected
+/// (distinct from normal completion and distinct from `InactiveUnobserved`).
+pub const DELEGATED_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 
 struct Projection {
     value: JobProgress,
@@ -25,6 +30,13 @@ struct Projection {
     stages: super::operations::StageLog,
     meter: ProgressMeter,
     last_meter_snapshot: Option<JobMeterSnapshot>,
+    delegated_last_report_at: Option<tokio::time::Instant>,
+    delegated_disconnected: bool,
+    delegated_attempt: Option<u64>,
+    delegated_worker_node_id: Option<String>,
+    delegated_last_sequence: u64,
+    delegated_observation_id: String,
+    delegated_target_names: BTreeMap<String, String>,
 }
 
 fn percent(completed: u64, total: Option<u64>) -> Option<f64> {
@@ -145,6 +157,19 @@ impl Projection {
         }
         let meter_snap = self.meter.snapshot();
         apply_meter_to_progress(&mut value, &meter_snap);
+        if meter_snap.observation_stale {
+            if let Some(sd) = value.source_download.as_option_mut() {
+                sd.bytes_per_second = None;
+            }
+            if let Some(st) = value.stage.as_option_mut() {
+                st.source_bytes_per_second = None;
+            }
+            for active in &mut value.active_targets {
+                if let Some(st) = active.stage.as_option_mut() {
+                    st.source_bytes_per_second = None;
+                }
+            }
+        }
         value
     }
 }
@@ -337,6 +362,14 @@ impl ProgressState {
     }
 
     pub(super) fn new(key: &weft_ingest::JobKey, node: &str) -> Self {
+        Self::new_with_path(key, node, ExecutionPath::LocalImport)
+    }
+
+    pub(super) fn new_with_path(
+        key: &weft_ingest::JobKey,
+        node: &str,
+        path: ExecutionPath,
+    ) -> Self {
         Self(
             watch::channel(Projection {
                 value: JobProgress {
@@ -359,11 +392,701 @@ impl ProgressState {
                 last_emitted_at: tokio::time::Instant::now(),
 
                 stages: Default::default(),
-                meter: ProgressMeter::tokio(ExecutionPath::LocalImport),
+                meter: ProgressMeter::tokio(path),
                 last_meter_snapshot: None,
+                delegated_last_report_at: None,
+                delegated_disconnected: false,
+                delegated_attempt: None,
+                delegated_worker_node_id: None,
+                delegated_last_sequence: 0,
+                delegated_observation_id: String::new(),
+                delegated_target_names: BTreeMap::new(),
             })
             .0,
         )
+    }
+
+    pub(super) fn new_delegated(
+        key: &weft_ingest::JobKey,
+        target_node: &str,
+        worker_node_id: &str,
+        attempt: u64,
+        record: &JobRecord,
+        transfer: &JobTransfer,
+    ) -> Self {
+        let state = Self::new_with_path(key, target_node, ExecutionPath::MacProxy);
+        state.rebind_delegated_attempt(worker_node_id, attempt, record, transfer, false);
+        state
+    }
+
+    pub(super) fn rebind_delegated_attempt(
+        &self,
+        worker_node_id: &str,
+        attempt: u64,
+        record: &JobRecord,
+        transfer: &JobTransfer,
+        bump_generation: bool,
+    ) {
+        self.0.send_modify(|projection| {
+            let now = tokio::time::Instant::now();
+            projection.delegated_last_report_at = Some(now);
+            projection.delegated_disconnected = false;
+            projection.delegated_attempt = Some(attempt);
+            projection.delegated_worker_node_id = Some(worker_node_id.to_owned());
+            projection.delegated_last_sequence = 0;
+            projection.delegated_observation_id.clear();
+            projection.observed_at = Instant::now();
+            projection.focused_since = projection.observed_at;
+            projection.last_emitted_at = now;
+            if bump_generation {
+                projection.stages.interrupt();
+                let next_gen = projection.meter.snapshot().generation.saturating_add(1);
+                projection.meter.mark_resumed(Some(next_gen));
+                projection.value.active_targets.clear();
+                projection.value.stage = Default::default();
+            }
+            let restored = ProgressSnapshot::restored(
+                record,
+                projection.value.execution_node_id.clone(),
+                transfer,
+            );
+            transfer_fields(&mut projection.value, &restored);
+            projection.value.restored = false;
+            projection.value.attempt = Some(attempt);
+            projection.value.durable_state = Some(DurableJobState::Running.into());
+            projection.value.p12_state = IngestState::Running.into();
+            projection.value.state = TaskState::Running.into();
+            projection.value.observation_status = ProgressObservationStatus::Live.into();
+            projection.value.sequence += 1;
+            let wall_ms = scheduler::now_ms();
+            projection.value.sampled_at_ms = Some(match projection.value.sampled_at_ms {
+                Some(prev) => wall_ms.max(prev.saturating_add(1)),
+                None => wall_ms,
+            });
+            projection
+                .meter
+                .sync_durable_totals(durable_totals_from_snapshot(&restored));
+            let meter_snap = projection.meter.snapshot();
+            apply_meter_to_progress(&mut projection.value, &meter_snap);
+            if let Some(p) = meter_snap.percent {
+                projection.value.percent = Some(p);
+            }
+            projection.last_meter_snapshot = Some(meter_snap);
+        });
+    }
+
+    pub(super) fn sync_delegated_durable(
+        &self,
+        record: &JobRecord,
+        transfer: &JobTransfer,
+        touch_liveness: bool,
+    ) {
+        self.0.send_if_modified(|projection| {
+            let state = projection.value.state.as_known();
+            if !matches!(state, Some(TaskState::Running | TaskState::Draining)) {
+                return false;
+            }
+            let now = tokio::time::Instant::now();
+            if touch_liveness {
+                projection.delegated_last_report_at = Some(now);
+                if projection.delegated_disconnected {
+                    projection.delegated_disconnected = false;
+                    projection.meter.mark_resumed(None);
+                }
+            }
+            let restored = ProgressSnapshot::restored(
+                record,
+                projection.value.execution_node_id.clone(),
+                transfer,
+            );
+            let prev_done = projection.value.bytes_done_total;
+            let prev_retried = projection.value.bytes_retried;
+            let prev_known = projection.value.targets_known;
+            let prev_targets_done = projection.value.targets_done;
+            transfer_fields(&mut projection.value, &restored);
+            projection.value.restored = false;
+            projection.value.bytes_done_total = projection.value.bytes_done_total.max(prev_done);
+            projection.value.bytes_retried = projection.value.bytes_retried.max(prev_retried);
+            projection.value.targets_known = projection.value.targets_known.max(prev_known);
+            projection.value.targets_done = projection.value.targets_done.max(prev_targets_done);
+            projection.value.durable_state = Some(durable(record.state()).into());
+            projection
+                .meter
+                .sync_durable_totals(durable_totals_from_snapshot(&restored));
+            let meter_snap = projection.meter.snapshot();
+            apply_meter_to_progress(&mut projection.value, &meter_snap);
+            if let Some(p) = meter_snap.percent {
+                projection.value.percent = Some(p);
+            }
+            projection.value.sequence += 1;
+            let wall_ms = scheduler::now_ms();
+            projection.value.sampled_at_ms = Some(match projection.value.sampled_at_ms {
+                Some(prev) => wall_ms.max(prev.saturating_add(1)),
+                None => wall_ms,
+            });
+            projection.last_emitted_at = now;
+            projection.last_meter_snapshot = Some(meter_snap);
+            true
+        });
+    }
+
+    pub(super) fn ingest_delegated(
+        &self,
+        report: &DelegatedProgressReport,
+        durable_state: Option<(&JobRecord, &JobTransfer)>,
+    ) -> ReportDelegatedProgressResponse {
+        let mut response = ReportDelegatedProgressResponse {
+            accepted: false,
+            sequence: 0,
+            generation: 0,
+            ..Default::default()
+        };
+        self.0.send_if_modified(|projection| {
+            let state = projection.value.state.as_known();
+            if !matches!(state, Some(TaskState::Running | TaskState::Draining)) {
+                response.sequence = projection.value.sequence;
+                response.generation = projection.meter.snapshot().generation;
+                return false;
+            }
+            if projection.value.command_id != report.command_id
+                || projection
+                    .delegated_attempt
+                    .is_some_and(|a| report.attempt < a)
+                || projection
+                    .delegated_worker_node_id
+                    .as_deref()
+                    .is_some_and(|w| {
+                        !report.execution_node_id.is_empty() && w != report.execution_node_id
+                    })
+            {
+                response.sequence = projection.value.sequence;
+                response.generation = projection.meter.snapshot().generation;
+                return false;
+            }
+            let incoming_obs = report.observation_id.as_str();
+            if !incoming_obs.is_empty() && projection.meter.is_observation_retired(incoming_obs) {
+                response.sequence = projection.value.sequence;
+                response.generation = projection.meter.snapshot().generation;
+                return false;
+            }
+            let new_attempt = projection
+                .delegated_attempt
+                .is_none_or(|a| report.attempt > a);
+            let new_obs = !incoming_obs.is_empty()
+                && !projection.delegated_observation_id.is_empty()
+                && incoming_obs != projection.delegated_observation_id;
+            if !new_attempt
+                && !new_obs
+                && report.sequence != 0
+                && report.sequence <= projection.delegated_last_sequence
+            {
+                response.sequence = projection.value.sequence;
+                response.generation = projection.meter.snapshot().generation;
+                return false;
+            }
+
+            let now = tokio::time::Instant::now();
+            let was_disconnected = projection.delegated_disconnected;
+            projection.delegated_last_report_at = Some(now);
+            projection.delegated_disconnected = false;
+            projection.observed_at = Instant::now();
+            if was_disconnected {
+                projection.meter.mark_resumed(None);
+            }
+
+            let mut totals = if let Some((record, transfer)) = durable_state {
+                let restored = ProgressSnapshot::restored(
+                    record,
+                    projection.value.execution_node_id.clone(),
+                    transfer,
+                );
+                let dt = durable_totals_from_snapshot(&restored);
+                projection.value.bytes_done_total =
+                    projection.value.bytes_done_total.max(dt.bytes_done_total);
+                projection.value.bytes_retried =
+                    projection.value.bytes_retried.max(restored.bytes_retried);
+                if dt.bytes_total.is_some() {
+                    projection.value.bytes_total = dt.bytes_total;
+                    projection.value.total_kind = dt.total_kind.into();
+                }
+                projection.value.targets_known =
+                    projection.value.targets_known.max(dt.targets_known);
+                projection.value.targets_done = projection.value.targets_done.max(dt.targets_done);
+                projection.value.targets_final = projection.value.targets_final || dt.targets_final;
+                Some(dt)
+            } else {
+                None
+            };
+
+            let report_total_kind = report
+                .total_kind
+                .as_known()
+                .filter(|k| *k != TaskTotalKind::Unspecified);
+            if report.targets_known.is_some()
+                || report.targets_done.is_some()
+                || report.targets_final.is_some()
+                || report.bytes_done_total.is_some()
+                || report.bytes_total.is_some()
+                || report_total_kind.is_some()
+            {
+                let mut merged = totals.unwrap_or(DurableJobTotals {
+                    bytes_done_total: projection.value.bytes_done_total,
+                    bytes_total: projection.value.bytes_total,
+                    total_kind: projection
+                        .value
+                        .total_kind
+                        .as_known()
+                        .unwrap_or(TaskTotalKind::Unknown),
+                    targets_known: projection.value.targets_known,
+                    targets_done: projection.value.targets_done,
+                    targets_final: projection.value.targets_final,
+                });
+                if let Some(done) = report.bytes_done_total {
+                    merged.bytes_done_total = merged.bytes_done_total.max(done);
+                }
+                if let Some(total) = report.bytes_total {
+                    merged.bytes_total = Some(total);
+                }
+                if let Some(kind) = report_total_kind {
+                    merged.total_kind = kind;
+                }
+                if let Some(known) = report.targets_known {
+                    merged.targets_known = merged.targets_known.max(known);
+                }
+                if let Some(done) = report.targets_done {
+                    merged.targets_done = merged.targets_done.max(done);
+                }
+                if let Some(final_) = report.targets_final {
+                    merged.targets_final = final_;
+                }
+                projection.value.bytes_done_total = merged.bytes_done_total;
+                projection.value.bytes_total = merged.bytes_total;
+                projection.value.total_kind = merged.total_kind.into();
+                projection.value.targets_known = merged.targets_known;
+                projection.value.targets_done = merged.targets_done;
+                projection.value.targets_final = merged.targets_final;
+                totals = Some(merged);
+            }
+            if let Some(dt) = totals {
+                projection.meter.sync_durable_totals(dt);
+            }
+
+            let obs_id = if !incoming_obs.is_empty() {
+                incoming_obs.to_owned()
+            } else if !projection.delegated_observation_id.is_empty() {
+                projection.delegated_observation_id.clone()
+            } else {
+                projection.stages.observation_id.to_string()
+            };
+
+            let heartbeat_only =
+                report.heartbeat_only || (report.targets.is_empty() && report.run_stage.is_unset());
+            if heartbeat_only {
+                projection.delegated_attempt = Some(report.attempt);
+                projection.delegated_observation_id.clone_from(&obs_id);
+                if new_attempt || new_obs || report.sequence != 0 {
+                    projection.delegated_last_sequence = report.sequence;
+                }
+                projection.meter.sample_tick();
+                let meter_snap = projection.meter.snapshot();
+                let current = &mut projection.value;
+                current.attempt = Some(report.attempt);
+                current.observation_id = Some(obs_id);
+                current.durable_state = Some(DurableJobState::Running.into());
+                current.p12_state = IngestState::Running.into();
+                current.state = TaskState::Running.into();
+                current.observation_status = ProgressObservationStatus::Live.into();
+                current.restored = false;
+                current.sequence += 1;
+                let elapsed = now.saturating_duration_since(projection.last_emitted_at);
+                let wall_ms = scheduler::now_ms();
+                let elapsed_ms = i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX);
+                current.sampled_at_ms = Some(match current.sampled_at_ms {
+                    Some(prev) => wall_ms.max(prev.saturating_add(elapsed_ms.max(1))),
+                    None => wall_ms,
+                });
+                projection.last_emitted_at = now;
+                apply_meter_to_progress(current, &meter_snap);
+                if let Some(p) = meter_snap.percent {
+                    current.percent = Some(p);
+                }
+                response.accepted = true;
+                response.sequence = current.sequence;
+                response.generation = meter_snap.generation;
+                projection.last_meter_snapshot = Some(meter_snap);
+                return true;
+            }
+
+            let generation = projection.meter.snapshot().generation;
+            let attempt_u32 = u32::try_from(report.attempt).unwrap_or(u32::MAX);
+            let meter_seq = if report.sequence != 0 {
+                report.sequence
+            } else {
+                projection.meter.snapshot().sequence.saturating_add(1)
+            };
+
+            let accepted = if !report.targets.is_empty() {
+                let explicit_transfer_targets: std::collections::BTreeSet<&str> = report
+                    .targets
+                    .iter()
+                    .filter(|obs| {
+                        obs.phase.as_known() == Some(TaskPhase::Transfer)
+                            && obs.unit.as_known() == Some(TaskUnit::Bytes)
+                    })
+                    .map(|obs| obs.target_key.as_str())
+                    .collect();
+                let focused_stage_instance = report
+                    .run_stage
+                    .as_option()
+                    .map(|s| s.stage_instance)
+                    .filter(|&inst| inst != 0)
+                    .or_else(|| {
+                        report.target_key.as_deref().and_then(|key| {
+                            report
+                                .targets
+                                .iter()
+                                .rev()
+                                .find(|obs| obs.target_key == key)
+                                .map(|obs| obs.stage_instance)
+                        })
+                    })
+                    .or_else(|| report.targets.last().map(|obs| obs.stage_instance))
+                    .unwrap_or(0);
+                let frame_meta = ObservationMeta {
+                    attempt: attempt_u32,
+                    stage_instance: focused_stage_instance,
+                    observation_id: obs_id.clone(),
+                    sequence: meter_seq,
+                    generation,
+                };
+                let mut observations = Vec::with_capacity(report.targets.len() * 2);
+                for obs in &report.targets {
+                    let phase = task_phase_from_proto(obs.phase.to_i32());
+                    let unit = task_unit_from_proto(obs.unit.to_i32());
+                    let total_kind = task_total_kind_from_proto(obs.total_kind.to_i32());
+                    let stage_state = task_stage_state_from_proto(obs.stage_state.to_i32());
+                    let waiting = match obs.waiting_reason.as_known() {
+                        Some(ProgressWaitingReason::Unspecified) | None => {
+                            if stage_state == TaskStageState::Reused {
+                                ProgressWaitingReason::Reused
+                            } else {
+                                ProgressWaitingReason::None
+                            }
+                        }
+                        Some(reason) => reason,
+                    };
+                    let stage_instance = if obs.stage_instance != 0 {
+                        obs.stage_instance
+                    } else {
+                        projection
+                            .meter
+                            .target_stage_instance(&obs.target_key, phase, unit)
+                    };
+                    observations.push(TargetObservation {
+                        target_key: obs.target_key.clone(),
+                        phase,
+                        unit,
+                        stage_state,
+                        completed: obs.completed,
+                        total: obs.total,
+                        total_kind,
+                        meta: ObservationMeta {
+                            stage_instance,
+                            ..frame_meta.clone()
+                        },
+                        waiting,
+                    });
+                    if obs.received_bytes > 0
+                        && phase != TaskPhase::Transfer
+                        && !explicit_transfer_targets.contains(obs.target_key.as_str())
+                    {
+                        let recv_kind = if obs.received_total.is_some() {
+                            TaskTotalKind::Exact
+                        } else {
+                            TaskTotalKind::Unknown
+                        };
+                        let transfer_stage_instance = projection.meter.target_stage_instance(
+                            &obs.target_key,
+                            TaskPhase::Transfer,
+                            TaskUnit::Bytes,
+                        );
+                        observations.push(TargetObservation {
+                            target_key: obs.target_key.clone(),
+                            phase: TaskPhase::Transfer,
+                            unit: TaskUnit::Bytes,
+                            stage_state: TaskStageState::Running,
+                            completed: obs.received_bytes,
+                            total: obs.received_total,
+                            total_kind: recv_kind,
+                            meta: ObservationMeta {
+                                stage_instance: transfer_stage_instance,
+                                ..frame_meta.clone()
+                            },
+                            waiting: ProgressWaitingReason::None,
+                        });
+                    }
+                }
+                projection.meter.observe_frame(frame_meta, observations)
+            } else if let Some(run_stage) = report.run_stage.as_option() {
+                let phase = task_phase_from_proto(run_stage.phase.to_i32());
+                let unit = task_unit_from_proto(run_stage.unit.to_i32());
+                let total_kind = task_total_kind_from_proto(run_stage.total_kind.to_i32());
+                let stage_state = task_stage_state_from_proto(run_stage.stage_state.to_i32());
+                let meta = ObservationMeta {
+                    attempt: attempt_u32,
+                    stage_instance: run_stage.stage_instance,
+                    observation_id: obs_id.clone(),
+                    sequence: meter_seq,
+                    generation,
+                };
+                projection.meter.observe_pre_target_stage(
+                    phase,
+                    unit,
+                    stage_state,
+                    run_stage.completed,
+                    run_stage.total,
+                    total_kind,
+                    meta,
+                )
+            } else {
+                false
+            };
+
+            if !accepted {
+                response.sequence = projection.value.sequence;
+                response.generation = projection.meter.snapshot().generation;
+                return false;
+            }
+
+            projection.delegated_attempt = Some(report.attempt);
+            projection.delegated_observation_id.clone_from(&obs_id);
+            if new_attempt || new_obs || report.sequence != 0 {
+                projection.delegated_last_sequence = report.sequence;
+            }
+
+            // Record non-logged target display names and project deduplicated active_targets.
+            let mut active_order: Vec<String> = Vec::new();
+            let mut active_by_key: BTreeMap<String, ActiveTargetProgress> = BTreeMap::new();
+            for obs in &report.targets {
+                if let Some(name) = obs.target_name.as_deref()
+                    && !name.is_empty()
+                {
+                    projection
+                        .delegated_target_names
+                        .insert(obs.target_key.clone(), name.to_owned());
+                }
+                let stage = TaskStage {
+                    completed: obs.completed,
+                    total: obs.total,
+                    phase: obs.phase,
+                    unit: obs.unit,
+                    total_kind: obs.total_kind,
+                    stage_state: obs.stage_state,
+                    stage_instance: obs.stage_instance,
+                    ..Default::default()
+                }
+                .project_percent();
+                let should_replace = match active_by_key.get(&obs.target_key) {
+                    None => {
+                        active_order.push(obs.target_key.clone());
+                        true
+                    }
+                    Some(existing) => {
+                        let existing_running = existing
+                            .stage
+                            .as_option()
+                            .is_some_and(|s| s.stage_state == TaskStageState::Running);
+                        let incoming_running = obs.stage_state == TaskStageState::Running
+                            && obs.waiting_reason != ProgressWaitingReason::Queued;
+                        incoming_running || !existing_running
+                    }
+                };
+                if should_replace {
+                    let prev_recv = active_by_key
+                        .get(&obs.target_key)
+                        .map_or(0, |a| a.received_bytes);
+                    let prev_recv_total = active_by_key
+                        .get(&obs.target_key)
+                        .and_then(|a| a.received_total);
+                    let prev_dur = active_by_key
+                        .get(&obs.target_key)
+                        .map_or(0, |a| a.duration_ms);
+                    active_by_key.insert(
+                        obs.target_key.clone(),
+                        ActiveTargetProgress {
+                            target_key: obs.target_key.clone(),
+                            stage: Some(stage).into(),
+                            provider: None.into(),
+                            received_bytes: obs.received_bytes.max(prev_recv),
+                            received_total: obs.received_total.or(prev_recv_total),
+                            duration_ms: obs.duration_ms.max(prev_dur),
+                            stage_instance: obs.stage_instance,
+                            ..Default::default()
+                        },
+                    );
+                } else if let Some(existing) = active_by_key.get_mut(&obs.target_key) {
+                    existing.received_bytes = existing.received_bytes.max(obs.received_bytes);
+                    if existing.received_total.is_none() {
+                        existing.received_total = obs.received_total;
+                    }
+                    existing.duration_ms = existing.duration_ms.max(obs.duration_ms);
+                }
+            }
+
+            let active_targets: Vec<ActiveTargetProgress> = active_order
+                .into_iter()
+                .filter_map(|key| active_by_key.remove(&key))
+                .collect();
+
+            let focused_target_key = report
+                .target_key
+                .clone()
+                .or_else(|| {
+                    active_targets
+                        .iter()
+                        .find(|t| {
+                            t.stage
+                                .as_option()
+                                .is_some_and(|s| s.stage_state == TaskStageState::Running)
+                        })
+                        .map(|t| t.target_key.clone())
+                })
+                .or_else(|| active_targets.first().map(|t| t.target_key.clone()));
+
+            let focused_stage = if let Some(run_stage) = report.run_stage.as_option() {
+                Some(run_stage.clone().project_percent())
+            } else {
+                focused_target_key
+                    .as_deref()
+                    .and_then(|key| active_targets.iter().find(|t| t.target_key == key))
+                    .and_then(|t| t.stage.as_option().cloned())
+            };
+            let (focused_recv, focused_recv_total) = focused_target_key
+                .as_deref()
+                .and_then(|key| active_targets.iter().find(|t| t.target_key == key))
+                .map_or((0, None), |t| (t.received_bytes, t.received_total));
+
+            let current = &mut projection.value;
+            if current.attempt != Some(report.attempt)
+                || current.target_key != focused_target_key
+                || current
+                    .stage
+                    .as_option()
+                    .map(|s| (s.phase.to_i32(), s.stage_instance))
+                    != focused_stage
+                        .as_ref()
+                        .map(|s| (s.phase.to_i32(), s.stage_instance))
+            {
+                projection.focused_since = projection.observed_at;
+            }
+            current.attempt = Some(report.attempt);
+            current.observation_id = Some(obs_id);
+            current.target_key = focused_target_key;
+            current.stage = focused_stage.into();
+            current.active_targets = active_targets;
+            current.received_bytes = focused_recv;
+            current.received_total = focused_recv_total;
+            current.durable_state = Some(DurableJobState::Running.into());
+            current.p12_state = IngestState::Running.into();
+            current.state = TaskState::Running.into();
+            current.observation_status = ProgressObservationStatus::Live.into();
+            current.restored = false;
+            current.sequence += 1;
+            let elapsed = now.saturating_duration_since(projection.last_emitted_at);
+            let wall_ms = scheduler::now_ms();
+            let elapsed_ms = i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX);
+            current.sampled_at_ms = Some(match current.sampled_at_ms {
+                Some(prev) => wall_ms.max(prev.saturating_add(elapsed_ms.max(1))),
+                None => wall_ms,
+            });
+            projection.last_emitted_at = now;
+
+            let meter_snap = projection.meter.snapshot();
+            apply_meter_to_progress(current, &meter_snap);
+            if let Some(p) = meter_snap.percent {
+                current.percent = Some(p);
+            }
+            current.targets_known = current.targets_known.max(meter_snap.targets_known);
+            current.targets_done = current.targets_done.max(meter_snap.targets_done);
+            response.accepted = true;
+            response.sequence = current.sequence;
+            response.generation = meter_snap.generation;
+            projection.last_meter_snapshot = Some(meter_snap);
+            true
+        });
+        response
+    }
+
+    pub(super) fn delegated_tick(&self, disconnect_timeout: Duration) {
+        self.0.send_if_modified(|projection| {
+            let state = projection.value.state.as_known();
+            if !matches!(state, Some(TaskState::Running | TaskState::Draining)) {
+                return false;
+            }
+            let now = tokio::time::Instant::now();
+            let timed_out = projection
+                .delegated_last_report_at
+                .is_some_and(|last| now.saturating_duration_since(last) >= disconnect_timeout);
+            let newly_disconnected = if timed_out && !projection.delegated_disconnected {
+                projection.delegated_disconnected = true;
+                projection.meter.mark_disconnected();
+                true
+            } else {
+                false
+            };
+            if !projection.delegated_disconnected && state == Some(TaskState::Running) {
+                projection.meter.sample_tick();
+            }
+            let after = projection.meter.snapshot();
+            let elapsed = now.saturating_duration_since(projection.last_emitted_at);
+            let meter_changed = projection.last_meter_snapshot.as_ref() != Some(&after);
+            let heartbeat_due = elapsed >= LIVE_HEARTBEAT_MIN_GAP;
+            if !newly_disconnected
+                && (projection.delegated_disconnected || (!meter_changed && !heartbeat_due))
+            {
+                return false;
+            }
+            projection.value.sequence += 1;
+            let wall_ms = scheduler::now_ms();
+            let elapsed_ms = i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX);
+            projection.value.sampled_at_ms = Some(match projection.value.sampled_at_ms {
+                Some(prev) => wall_ms.max(prev.saturating_add(elapsed_ms.max(1))),
+                None => wall_ms,
+            });
+            projection.last_emitted_at = now;
+            apply_meter_to_progress(&mut projection.value, &after);
+            if let Some(p) = after.percent {
+                projection.value.percent = Some(p);
+            }
+            projection.last_meter_snapshot = Some(after);
+            true
+        });
+    }
+
+    pub(super) fn mark_delegated_terminal(&self, state: TaskState) {
+        self.0.send_modify(|projection| {
+            projection.delegated_disconnected = false;
+            projection.meter.mark_terminal(state);
+            let meter_snap = projection.meter.snapshot();
+            apply_meter_to_progress(&mut projection.value, &meter_snap);
+            if let Some(p) = meter_snap.percent {
+                projection.value.percent = Some(p);
+            }
+            projection.last_meter_snapshot = Some(meter_snap);
+        });
+    }
+
+    pub(super) fn mark_delegated_backoff(&self) {
+        self.0.send_modify(|projection| {
+            projection.delegated_disconnected = false;
+            projection.delegated_last_report_at = Some(tokio::time::Instant::now());
+            projection.meter.mark_backoff();
+            let meter_snap = projection.meter.snapshot();
+            apply_meter_to_progress(&mut projection.value, &meter_snap);
+            projection.value.sequence += 1;
+            projection.last_emitted_at = tokio::time::Instant::now();
+            projection.last_meter_snapshot = Some(meter_snap);
+        });
     }
 
     pub(super) fn durable(&self, record: &JobRecord) {
@@ -761,7 +1484,139 @@ impl Execution {
     }
 }
 
+type DelegatedFinish =
+    Arc<Mutex<Option<weft_core::task::Completion<std::result::Result<Job, Failure>>>>>;
+
+/// Live NAS-side observation registry entry for an active delegated subscription pull run.
+#[derive(Clone)]
+pub(crate) struct DelegatedExecution {
+    pub(crate) attempt: u64,
+    pub(crate) worker_node_id: String,
+    pub(crate) workspace_id: String,
+    pub(crate) done: Completion<Job>,
+    finish: DelegatedFinish,
+    pub(crate) progress: ProgressState,
+    stop_monitor: CancellationToken,
+    monitor: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+}
+
+impl DelegatedExecution {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start(
+        key: &weft_ingest::JobKey,
+        target_node: &str,
+        worker_node_id: &str,
+        workspace_id: &str,
+        attempt: u64,
+        record: &JobRecord,
+        transfer: &JobTransfer,
+        parent_stop: &CancellationToken,
+    ) -> Self {
+        let progress = ProgressState::new_delegated(
+            key,
+            target_node,
+            worker_node_id,
+            attempt,
+            record,
+            transfer,
+        );
+        let (finish, done) =
+            Owned::channel(weft_core::CancellationToken::new(), super::completion_lost);
+        let stop_monitor = parent_stop.child_token();
+        let monitor_stop = stop_monitor.clone();
+        let monitor_progress = progress.clone();
+        let monitor = tokio::spawn(async move {
+            let mut sampler = tokio::time::interval(LIVE_HEARTBEAT_INTERVAL);
+            sampler.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            sampler.tick().await;
+            loop {
+                tokio::select! { biased;
+                    _ = monitor_stop.cancelled() => break,
+                    _ = sampler.tick() => {
+                        monitor_progress.delegated_tick(DELEGATED_DISCONNECT_TIMEOUT);
+                    }
+                }
+            }
+        });
+        Self {
+            attempt,
+            worker_node_id: worker_node_id.to_owned(),
+            workspace_id: workspace_id.to_owned(),
+            done,
+            finish: Arc::new(Mutex::new(Some(finish))),
+            progress,
+            stop_monitor,
+            monitor: Arc::new(Mutex::new(Some(monitor))),
+        }
+    }
+
+    pub(crate) fn progress(&self) -> JobProgressStream {
+        JobProgressStream {
+            latest: self.progress.0.subscribe(),
+            done: Some(self.done.clone()),
+            initial: true,
+            terminal: false,
+        }
+    }
+
+    pub(crate) fn meter_snapshot(&self) -> JobMeterSnapshot {
+        self.progress.meter_snapshot()
+    }
+
+    pub(crate) fn rebind_attempt(
+        &mut self,
+        worker_node_id: &str,
+        attempt: u64,
+        record: &JobRecord,
+        transfer: &JobTransfer,
+    ) {
+        self.attempt = attempt;
+        self.worker_node_id = worker_node_id.to_owned();
+        self.progress
+            .rebind_delegated_attempt(worker_node_id, attempt, record, transfer, true);
+    }
+
+    pub(crate) fn settle(&self, result: std::result::Result<Job, Failure>) {
+        self.stop_monitor.cancel();
+        let task_state = match &result {
+            Ok(job) => match job.state.as_str() {
+                "completed" => TaskState::Succeeded,
+                "cancelled" => TaskState::Cancelled,
+                "paused" | "pending" => TaskState::Paused,
+                "failed" => TaskState::Failed,
+                _ => TaskState::Unobserved,
+            },
+            Err(_) => TaskState::Failed,
+        };
+        if task_state != TaskState::Unobserved {
+            self.progress.mark_delegated_terminal(task_state);
+        }
+        if let Some(finish) = self.finish.lock().expect("delegated finish").take() {
+            finish.finish(result);
+        }
+    }
+
+    pub(crate) fn stop_for_shutdown(&self) -> Option<tokio::task::JoinHandle<()>> {
+        self.stop_monitor.cancel();
+        if self.done.completed().is_none() {
+            self.progress.draining();
+        }
+        self.monitor.lock().expect("delegated monitor").take()
+    }
+}
+
 impl Management {
+    fn active_progress_stream(&self, command_id: &str) -> Option<JobProgressStream> {
+        let admission = self.admission.lock().expect("management admission");
+        if let Some(execution) = admission.executions.get(command_id) {
+            return Some(execution.progress());
+        }
+        if let Some(delegated) = admission.delegated.get(command_id) {
+            return Some(delegated.progress());
+        }
+        None
+    }
+
     pub async fn progress(&self, command_id: &str) -> Result<JobProgress> {
         Ok(self.watch_progress(command_id).await?.latest())
     }
@@ -790,15 +1645,8 @@ impl Management {
         if space.is_some_and(|expected| expected != &binding.request.space) {
             return Err(Error::NotFound);
         }
-        let execution = self
-            .admission
-            .lock()
-            .expect("management admission")
-            .executions
-            .get(command_id)
-            .cloned();
-        if let Some(execution) = execution {
-            return Ok(execution.progress());
+        if let Some(stream) = self.active_progress_stream(command_id) {
+            return Ok(stream);
         }
         let state = ProgressState::new(&binding.request.key, &binding.request.target_node);
         match self
@@ -814,16 +1662,9 @@ impl Management {
             Err(weft_ingest::jobs::JobError::NotFound) => {}
             Err(error) => return Err(error.into()),
         }
-        // A start may have been admitted while the durable query was pending.
-        let execution = self
-            .admission
-            .lock()
-            .expect("management admission")
-            .executions
-            .get(command_id)
-            .cloned();
-        if let Some(execution) = execution {
-            return Ok(execution.progress());
+        // A start or delegated claim may have been admitted while the durable query was pending.
+        if let Some(stream) = self.active_progress_stream(command_id) {
+            return Ok(stream);
         }
         state.0.send_modify(|projection| {
             projection.value.state = TaskState::Unobserved.into();

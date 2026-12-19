@@ -426,6 +426,7 @@ impl Management {
         admission.execution_capacity(id)?;
         let store = self.store.clone();
         let ingest = self.ingest.clone();
+        let delegated_to_settle = admission.delegated.remove(id);
         let command_id = id.to_owned();
         let cancel = CancellationToken::new();
         cancel.cancel();
@@ -446,7 +447,11 @@ impl Management {
                         .jobs()
                         .query_with_transfer(&binding.request.key)
                         .await?;
-                    job_wire(&binding, &record, Some(&transfer))
+                    let job = job_wire(&binding, &record, Some(&transfer))?;
+                    if let Some(delegated) = delegated_to_settle {
+                        delegated.settle(Ok(job.clone()));
+                    }
+                    Ok(job)
                 },
                 "cancel_job",
                 &self.logging,
