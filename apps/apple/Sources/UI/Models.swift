@@ -1807,7 +1807,9 @@ enum WorkspaceIntent: Sendable, Encodable, Equatable {
         mediaKind: MediaItemKind,
         positionMs: UInt64,
         isPlaying: Bool,
-        activateAudio: Bool
+        activateAudio: Bool,
+        positionIsExplicit: Bool = false,
+        restorePending: Bool = false
     )
     case focusPane(tabId: String, paneId: String)
     case activateAudioPane(tabId: String, paneId: String)
@@ -1834,6 +1836,8 @@ enum WorkspaceIntent: Sendable, Encodable, Equatable {
         case isPlaying = "is_playing"
         case mediaKind = "media_kind"
         case activateAudio = "activate_audio"
+        case positionIsExplicit = "position_is_explicit"
+        case restorePending = "restore_pending"
         case sourceTabId = "source_tab_id"
         case sourcePaneId = "source_pane_id"
         case targetTabId = "target_tab_id"
@@ -1900,7 +1904,7 @@ enum WorkspaceIntent: Sendable, Encodable, Equatable {
             try c.encode(tabId, forKey: .tabId)
             try c.encode(paneId, forKey: .paneId)
             try c.encode(mediaKind, forKey: .mediaKind)
-        case let .updateMediaStageState(tabId, paneId, binding, mediaKind, positionMs, isPlaying, activateAudio):
+        case let .updateMediaStageState(tabId, paneId, binding, mediaKind, positionMs, isPlaying, activateAudio, positionIsExplicit, restorePending):
             try c.encode("update_media_stage_state", forKey: .kind)
             try c.encode(tabId, forKey: .tabId)
             try c.encode(paneId, forKey: .paneId)
@@ -1909,6 +1913,12 @@ enum WorkspaceIntent: Sendable, Encodable, Equatable {
             try c.encode(positionMs, forKey: .positionMs)
             try c.encode(isPlaying, forKey: .isPlaying)
             try c.encode(activateAudio, forKey: .activateAudio)
+            if positionIsExplicit {
+                try c.encode(true, forKey: .positionIsExplicit)
+            }
+            if restorePending {
+                try c.encode(true, forKey: .restorePending)
+            }
         case let .focusPane(tabId, paneId):
             try c.encode("focus_pane", forKey: .kind)
             try c.encode(tabId, forKey: .tabId)
@@ -2468,6 +2478,8 @@ struct ViewRow: Sendable, Codable, Equatable, Hashable {
     let mediaRef: MediaRef?
     let availableActions: [AvailableAction]
     let highlightedMemberIds: [String]
+    let currentRating100: Int64?
+    let workVersion: ItemVersion?
 
     enum CodingKeys: String, CodingKey {
         case rowId = "row_id"
@@ -2480,6 +2492,8 @@ struct ViewRow: Sendable, Codable, Equatable, Hashable {
         case mediaRef = "media_ref"
         case availableActions = "available_actions"
         case highlightedMemberIds = "highlighted_member_ids"
+        case currentRating100 = "current_rating100"
+        case workVersion = "work_version"
     }
 
     init(
@@ -2495,7 +2509,9 @@ struct ViewRow: Sendable, Codable, Equatable, Hashable {
         badges: [Badge] = [],
         mediaRef: MediaRef? = nil,
         availableActions: [AvailableAction] = [],
-        highlightedMemberIds: [String] = []
+        highlightedMemberIds: [String] = [],
+        currentRating100: Int64? = nil,
+        workVersion: ItemVersion? = nil
     ) {
         self.rowId = rowId
         self.itemId = itemId
@@ -2510,6 +2526,8 @@ struct ViewRow: Sendable, Codable, Equatable, Hashable {
         self.mediaRef = mediaRef
         self.availableActions = availableActions
         self.highlightedMemberIds = highlightedMemberIds
+        self.currentRating100 = currentRating100
+        self.workVersion = workVersion
     }
 
     init(from decoder: Decoder) throws {
@@ -2527,6 +2545,8 @@ struct ViewRow: Sendable, Codable, Equatable, Hashable {
         mediaRef = try c.decodeIfPresent(MediaRef.self, forKey: .mediaRef)
         availableActions = try c.decodeIfPresent([AvailableAction].self, forKey: .availableActions) ?? []
         highlightedMemberIds = try c.decodeIfPresent([String].self, forKey: .highlightedMemberIds) ?? []
+        currentRating100 = try c.decodeIfPresent(Int64.self, forKey: .currentRating100)
+        workVersion = try c.decodeIfPresent(ItemVersion.self, forKey: .workVersion)
     }
 
     func fieldValue(for key: String) -> RowFieldValue? {
@@ -2620,6 +2640,54 @@ struct ListColumnPreferences: Sendable, Codable, Equatable, Hashable {
     }
 }
 
+/// Persisted viewport anchor (`first_visible_row_id` + `pixel_offset`) reported by List & Gallery views.
+struct ViewportAnchorState: Sendable, Codable, Equatable, Hashable {
+    let firstVisibleRowId: String
+    let pixelOffset: Double
+
+    enum CodingKeys: String, CodingKey {
+        case firstVisibleRowId = "first_visible_row_id"
+        case pixelOffset = "pixel_offset"
+    }
+}
+
+/// Stable descriptor identifying one persistent random order layer in a `ViewSpec` (G02/G03).
+struct RandomOrderRuleDescriptor: Sendable, Codable, Equatable, Hashable {
+    let ruleKey: String
+    let orderIndex: Int
+    let scope: [String]
+    let seedFingerprint: String
+
+    enum CodingKeys: String, CodingKey {
+        case ruleKey = "rule_key"
+        case orderIndex = "order_index"
+        case scope
+        case seedFingerprint = "seed_fingerprint"
+    }
+
+    var displayLabel: String {
+        if scope.isEmpty {
+            return "Top-Level Order (Layer \(orderIndex + 1))"
+        }
+        return "\(scope.joined(separator: " / ")) (Layer \(orderIndex + 1))"
+    }
+}
+
+/// Wire payload returned by Rust `TroveUiApp.resolve_view_reference_json` (G02/G03).
+struct ResolvedViewReference: Sendable, Codable, Equatable, Hashable {
+    let viewId: String
+    let persistedItemId: String?
+    let definitionVersion: ItemVersion?
+    let spec: ViewSpec
+
+    enum CodingKeys: String, CodingKey {
+        case viewId = "view_id"
+        case persistedItemId = "persisted_item_id"
+        case definitionVersion = "definition_version"
+        case spec
+    }
+}
+
 /// Wire payload accepted by Rust `TroveUiApp.open_view_with_context(..., context_json:)`.
 struct ViewOpenContextPayload: Sendable, Codable, Equatable, Hashable {
     let layout: ViewLayout?
@@ -2630,6 +2698,7 @@ struct ViewOpenContextPayload: Sendable, Codable, Equatable, Hashable {
     let selection: String?
     let anchor: ViewAnchor?
     let anchorRowId: String?
+    let pixelOffset: Double?
     let searchQuery: String?
     let listColumnPrefs: ListColumnPreferences?
 
@@ -2638,6 +2707,7 @@ struct ViewOpenContextPayload: Sendable, Codable, Equatable, Hashable {
         case columnPath = "column_path"
         case queryOverride = "query_override"
         case queryOverrideJson = "query_override_json"
+        case pixelOffset = "pixel_offset"
         case searchQuery = "search_query"
         case listColumnPrefs = "list_column_prefs"
     }
@@ -2651,6 +2721,7 @@ struct ViewOpenContextPayload: Sendable, Codable, Equatable, Hashable {
         selection: String? = nil,
         anchor: ViewAnchor? = nil,
         anchorRowId: String? = nil,
+        pixelOffset: Double? = nil,
         searchQuery: String? = nil,
         listColumnPrefs: ListColumnPreferences? = nil
     ) {
@@ -2662,6 +2733,7 @@ struct ViewOpenContextPayload: Sendable, Codable, Equatable, Hashable {
         self.selection = selection
         self.anchor = anchor
         self.anchorRowId = anchorRowId ?? anchor?.rowId
+        self.pixelOffset = pixelOffset
         self.searchQuery = searchQuery
         self.listColumnPrefs = listColumnPrefs
     }
@@ -2684,6 +2756,7 @@ struct ViewOpenContextPayload: Sendable, Codable, Equatable, Hashable {
             anchor = nil
             anchorRowId = nil
         }
+        pixelOffset = try c.decodeIfPresent(Double.self, forKey: .pixelOffset)
         searchQuery = try c.decodeIfPresent(String.self, forKey: .searchQuery)
         listColumnPrefs = try c.decodeIfPresent(ListColumnPreferences.self, forKey: .listColumnPrefs)
     }
@@ -2701,6 +2774,7 @@ struct ViewOpenContextPayload: Sendable, Codable, Equatable, Hashable {
         } else if let anchorRowId {
             try c.encode(anchorRowId, forKey: .anchor)
         }
+        try c.encodeIfPresent(pixelOffset, forKey: .pixelOffset)
         try c.encodeIfPresent(searchQuery, forKey: .searchQuery)
         try c.encodeIfPresent(listColumnPrefs, forKey: .listColumnPrefs)
     }
@@ -2762,6 +2836,10 @@ struct ColumnState: Sendable, Codable, Equatable, Hashable {
     let selection: String?
     let cursor: String?
     let hasMore: Bool
+    let prevCursor: String?
+    let hasPrev: Bool
+    let windowStartIndex: Int
+    let residentPageCount: Int
     let anchor: ViewAnchor?
     let loading: Bool
 
@@ -2771,6 +2849,10 @@ struct ColumnState: Sendable, Codable, Equatable, Hashable {
         case directoryKey = "directory_key"
         case generation, rows, selection, cursor
         case hasMore = "has_more"
+        case prevCursor = "prev_cursor"
+        case hasPrev = "has_prev"
+        case windowStartIndex = "window_start_index"
+        case residentPageCount = "resident_page_count"
         case anchor, loading
     }
 
@@ -2784,6 +2866,10 @@ struct ColumnState: Sendable, Codable, Equatable, Hashable {
         selection: String? = nil,
         cursor: String? = nil,
         hasMore: Bool = false,
+        prevCursor: String? = nil,
+        hasPrev: Bool = false,
+        windowStartIndex: Int = 0,
+        residentPageCount: Int = 1,
         anchor: ViewAnchor? = nil,
         loading: Bool = false
     ) {
@@ -2796,6 +2882,10 @@ struct ColumnState: Sendable, Codable, Equatable, Hashable {
         self.selection = selection
         self.cursor = cursor
         self.hasMore = hasMore
+        self.prevCursor = prevCursor
+        self.hasPrev = hasPrev
+        self.windowStartIndex = windowStartIndex
+        self.residentPageCount = residentPageCount
         self.anchor = anchor
         self.loading = loading
     }
@@ -2811,6 +2901,10 @@ struct ColumnState: Sendable, Codable, Equatable, Hashable {
         selection = try c.decodeIfPresent(String.self, forKey: .selection)
         cursor = try c.decodeIfPresent(String.self, forKey: .cursor)
         hasMore = try c.decodeIfPresent(Bool.self, forKey: .hasMore) ?? false
+        prevCursor = try c.decodeIfPresent(String.self, forKey: .prevCursor)
+        hasPrev = try c.decodeIfPresent(Bool.self, forKey: .hasPrev) ?? false
+        windowStartIndex = try c.decodeIfPresent(Int.self, forKey: .windowStartIndex) ?? 0
+        residentPageCount = try c.decodeIfPresent(Int.self, forKey: .residentPageCount) ?? 0
         anchor = try c.decodeIfPresent(ViewAnchor.self, forKey: .anchor)
         loading = try c.decodeIfPresent(Bool.self, forKey: .loading) ?? false
     }
@@ -2858,6 +2952,7 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
     let generation: UInt64
     let revision: UInt64
     let readVersion: ItemReadVersion?
+    let definitionVersion: ItemVersion?
     let phase: ViewPhase
     let capabilities: ViewCapabilities
     let readOnlyCeiling: Bool
@@ -2882,6 +2977,7 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
     let mediaError: UiError?
     let lastRefreshError: UiError?
     let batchContext: BatchViewOpenContext?
+    let randomOrderRules: [RandomOrderRuleDescriptor]
 
     enum CodingKeys: String, CodingKey {
         case sessionId = "session_id"
@@ -2890,6 +2986,7 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
         case sourceKind = "source_kind"
         case generation, revision
         case readVersion = "read_version"
+        case definitionVersion = "definition_version"
         case phase, capabilities, layout, path, sections, rows, selection, anchor
         case readOnlyCeiling = "read_only_ceiling"
         case activeSortField = "active_sort_field"
@@ -2907,6 +3004,7 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
         case mediaError = "media_error"
         case lastRefreshError = "last_refresh_error"
         case batchContext = "batch_context"
+        case randomOrderRules = "random_order_rules"
     }
 
     init(
@@ -2917,6 +3015,7 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
         generation: UInt64 = 1,
         revision: UInt64 = 1,
         readVersion: ItemReadVersion? = nil,
+        definitionVersion: ItemVersion? = nil,
         phase: ViewPhase = .ready,
         capabilities: ViewCapabilities = .init(),
         readOnlyCeiling: Bool = false,
@@ -2940,7 +3039,8 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
         resolvedMedia: MediaOpenTarget? = nil,
         mediaError: UiError? = nil,
         lastRefreshError: UiError? = nil,
-        batchContext: BatchViewOpenContext? = nil
+        batchContext: BatchViewOpenContext? = nil,
+        randomOrderRules: [RandomOrderRuleDescriptor] = []
     ) {
         self.sessionId = sessionId
         self.viewId = viewId
@@ -2949,6 +3049,7 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
         self.generation = generation
         self.revision = revision
         self.readVersion = readVersion
+        self.definitionVersion = definitionVersion
         self.phase = phase
         self.capabilities = capabilities
         self.readOnlyCeiling = readOnlyCeiling
@@ -2973,6 +3074,7 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
         self.mediaError = mediaError
         self.lastRefreshError = lastRefreshError
         self.batchContext = batchContext
+        self.randomOrderRules = randomOrderRules
     }
 
     init(from decoder: Decoder) throws {
@@ -2984,6 +3086,7 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
         generation = try c.decode(UInt64.self, forKey: .generation)
         revision = try c.decode(UInt64.self, forKey: .revision)
         readVersion = try c.decodeIfPresent(ItemReadVersion.self, forKey: .readVersion)
+        definitionVersion = try c.decodeIfPresent(ItemVersion.self, forKey: .definitionVersion)
         phase = try c.decode(ViewPhase.self, forKey: .phase)
         capabilities = try c.decode(ViewCapabilities.self, forKey: .capabilities)
         readOnlyCeiling = try c.decodeIfPresent(Bool.self, forKey: .readOnlyCeiling) ?? false
@@ -3008,6 +3111,7 @@ struct ViewSnapshot: Sendable, Codable, Equatable, Hashable {
         mediaError = try c.decodeIfPresent(UiError.self, forKey: .mediaError)
         lastRefreshError = try c.decodeIfPresent(UiError.self, forKey: .lastRefreshError)
         batchContext = try c.decodeIfPresent(BatchViewOpenContext.self, forKey: .batchContext)
+        randomOrderRules = try c.decodeIfPresent([RandomOrderRuleDescriptor].self, forKey: .randomOrderRules) ?? []
     }
 }
 
@@ -3155,12 +3259,27 @@ enum ViewIntent: Sendable, Encodable, Equatable {
     case columnSelectEntry(columnIndex: Int, rowId: String)
     case columnBack
     case columnRequestPage(columnIndex: Int)
+    case columnRequestPrevPage(columnIndex: Int)
     case setAvailableWidth(width: Double)
     case reorderListColumn(fromIndex: Int, toIndex: Int)
     case resizeListColumn(fieldKey: String, width: Double)
     case targetedWorkInvalidated(workId: String, newRating100: Int64?, removedFromFilter: Bool)
     case applyRefresh
     case saveDefinition(spec: ViewSpec)
+    case definitionVersionedRefreshed(
+        viewId: String,
+        spec: ViewSpec,
+        rerandomizedScope: [String]?,
+        definitionVersion: ItemVersion?
+    )
+    case reRandomizeRule(
+        commandId: String,
+        ruleKey: String?,
+        scope: [String]?,
+        orderIndex: Int?,
+        newSeed: String?,
+        expectedVersion: ItemVersion?
+    )
     case setReadOnlyCeiling(readOnly: Bool)
     case setWriteAuthorization(canWriteViews: Bool)
     case runAction(actionKey: String, rowId: String?, commandId: String, payload: JSONValue)
@@ -3170,7 +3289,7 @@ enum ViewIntent: Sendable, Encodable, Equatable {
     case close
 
     enum CodingKeys: String, CodingKey {
-        case kind, spec, direction, layout, path, selection, anchor, prefs, text, width, payload, reason
+        case kind, spec, direction, layout, path, selection, anchor, prefs, text, width, payload, reason, scope
         case queryOverride = "query_override"
         case listColumnPrefs = "list_column_prefs"
         case rowId = "row_id"
@@ -3186,6 +3305,13 @@ enum ViewIntent: Sendable, Encodable, Equatable {
         case removedFromFilter = "removed_from_filter"
         case actionKey = "action_key"
         case commandId = "command_id"
+        case ruleKey = "rule_key"
+        case orderIndex = "order_index"
+        case newSeed = "new_seed"
+        case expectedVersion = "expected_version"
+        case viewId = "view_id"
+        case rerandomizedScope = "rerandomized_scope"
+        case definitionVersion = "definition_version"
         case readOnly = "read_only"
         case canWriteViews = "can_write_views"
     }
@@ -3249,6 +3375,9 @@ enum ViewIntent: Sendable, Encodable, Equatable {
         case let .columnRequestPage(columnIndex):
             try c.encode("column_request_page", forKey: .kind)
             try c.encode(columnIndex, forKey: .columnIndex)
+        case let .columnRequestPrevPage(columnIndex):
+            try c.encode("column_request_prev_page", forKey: .kind)
+            try c.encode(columnIndex, forKey: .columnIndex)
         case let .setAvailableWidth(width):
             try c.encode("set_available_width", forKey: .kind)
             try c.encode(width, forKey: .width)
@@ -3270,6 +3399,20 @@ enum ViewIntent: Sendable, Encodable, Equatable {
         case let .saveDefinition(spec):
             try c.encode("save_definition", forKey: .kind)
             try c.encode(spec, forKey: .spec)
+        case let .definitionVersionedRefreshed(viewId, spec, rerandomizedScope, definitionVersion):
+            try c.encode("definition_versioned_refreshed", forKey: .kind)
+            try c.encode(viewId, forKey: .viewId)
+            try c.encode(spec, forKey: .spec)
+            try c.encodeIfPresent(rerandomizedScope, forKey: .rerandomizedScope)
+            try c.encodeIfPresent(definitionVersion, forKey: .definitionVersion)
+        case let .reRandomizeRule(commandId, ruleKey, scope, orderIndex, newSeed, expectedVersion):
+            try c.encode("re_randomize_rule", forKey: .kind)
+            try c.encode(commandId, forKey: .commandId)
+            try c.encodeIfPresent(ruleKey, forKey: .ruleKey)
+            try c.encodeIfPresent(scope, forKey: .scope)
+            try c.encodeIfPresent(orderIndex, forKey: .orderIndex)
+            try c.encodeIfPresent(newSeed, forKey: .newSeed)
+            try c.encodeIfPresent(expectedVersion, forKey: .expectedVersion)
         case let .setReadOnlyCeiling(readOnly):
             try c.encode("set_read_only_ceiling", forKey: .kind)
             try c.encode(readOnly, forKey: .readOnly)
@@ -3817,6 +3960,15 @@ enum CommandStatus: Sendable, Codable, Equatable, Hashable {
     case failed(error: UiError)
     case unknownAwaitingReconcile(reason: String)
 
+    var isTerminal: Bool {
+        switch self {
+        case .succeeded, .failed:
+            return true
+        case .queued, .pending, .unknownAwaitingReconcile:
+            return false
+        }
+    }
+
     enum CodingKeys: String, CodingKey { case status, receipt, error, reason }
 
     init(from decoder: Decoder) throws {
@@ -4000,6 +4152,18 @@ struct ConflictRequiresReloadFact: Sendable, Decodable, Equatable {
         case commandId = "command_id"
         case targetEntityId = "target_entity_id"
         case reason
+    }
+}
+
+struct ActionCommandRejectedFact: Sendable, Decodable, Equatable {
+    let commandId: String
+    let actionKey: String
+    let error: UiError
+
+    enum CodingKeys: String, CodingKey {
+        case commandId = "command_id"
+        case actionKey = "action_key"
+        case error
     }
 }
 
@@ -4451,6 +4615,8 @@ struct MediaStageSnapshot: Sendable, Codable, Equatable, Hashable {
     let playbackState: PlaybackState
     let playbackIntent: PlaybackIntent
     let positionMs: UInt64
+    let restorePendingPositionMs: UInt64?
+    let positionIsExplicit: Bool
     let durationMs: UInt64?
     let volume: Float
     let userMuted: Bool
@@ -4472,6 +4638,8 @@ struct MediaStageSnapshot: Sendable, Codable, Equatable, Hashable {
         case playbackState = "playback_state"
         case playbackIntent = "playback_intent"
         case positionMs = "position_ms"
+        case restorePendingPositionMs = "restore_pending_position_ms"
+        case positionIsExplicit = "position_is_explicit"
         case durationMs = "duration_ms"
         case volume
         case userMuted = "user_muted"
@@ -4494,6 +4662,8 @@ struct MediaStageSnapshot: Sendable, Codable, Equatable, Hashable {
         playbackState: PlaybackState = .paused,
         playbackIntent: PlaybackIntent = .paused,
         positionMs: UInt64 = 0,
+        restorePendingPositionMs: UInt64? = nil,
+        positionIsExplicit: Bool = false,
         durationMs: UInt64? = nil,
         volume: Float = 1.0,
         userMuted: Bool = false,
@@ -4514,6 +4684,8 @@ struct MediaStageSnapshot: Sendable, Codable, Equatable, Hashable {
         self.playbackState = playbackState
         self.playbackIntent = playbackIntent
         self.positionMs = positionMs
+        self.restorePendingPositionMs = restorePendingPositionMs
+        self.positionIsExplicit = positionIsExplicit
         self.durationMs = durationMs
         self.volume = volume
         self.userMuted = userMuted
@@ -4537,6 +4709,8 @@ struct MediaStageSnapshot: Sendable, Codable, Equatable, Hashable {
         playbackState = try c.decode(PlaybackState.self, forKey: .playbackState)
         playbackIntent = try c.decode(PlaybackIntent.self, forKey: .playbackIntent)
         positionMs = try c.decodeIfPresent(UInt64.self, forKey: .positionMs) ?? 0
+        restorePendingPositionMs = try c.decodeIfPresent(UInt64.self, forKey: .restorePendingPositionMs)
+        positionIsExplicit = try c.decodeIfPresent(Bool.self, forKey: .positionIsExplicit) ?? false
         durationMs = try c.decodeIfPresent(UInt64.self, forKey: .durationMs)
         volume = try c.decodeIfPresent(Float.self, forKey: .volume) ?? 1.0
         userMuted = try c.decodeIfPresent(Bool.self, forKey: .userMuted) ?? false
@@ -4554,6 +4728,10 @@ struct MediaStageSnapshot: Sendable, Codable, Equatable, Hashable {
 enum MediaStageIntent: Sendable, Encodable, Equatable {
     case openSequence(sequence: MediaSequence, groupIndex: Int, memberIndex: Int)
     case openTarget(target: MediaOpenTarget)
+    case restoreTarget(target: MediaOpenTarget, positionMs: UInt64)
+    case restoreSequence(sequence: MediaSequence, groupIndex: Int, memberIndex: Int, positionMs: UInt64)
+    case armRestorePosition(positionMs: UInt64)
+    case restorePositionSettled(mediaGeneration: UInt64, positionMs: UInt64)
     case updateSequence(sequence: MediaSequence)
     case navigatePrevWork
     case navigateNextWork
@@ -4592,6 +4770,23 @@ enum MediaStageIntent: Sendable, Encodable, Equatable {
         case let .openTarget(target):
             try c.encode("open_target", forKey: .kind)
             try c.encode(target, forKey: .target)
+        case let .restoreTarget(target, positionMs):
+            try c.encode("restore_target", forKey: .kind)
+            try c.encode(target, forKey: .target)
+            try c.encode(positionMs, forKey: .positionMs)
+        case let .restoreSequence(sequence, groupIndex, memberIndex, positionMs):
+            try c.encode("restore_sequence", forKey: .kind)
+            try c.encode(sequence, forKey: .sequence)
+            try c.encode(groupIndex, forKey: .groupIndex)
+            try c.encode(memberIndex, forKey: .memberIndex)
+            try c.encode(positionMs, forKey: .positionMs)
+        case let .armRestorePosition(positionMs):
+            try c.encode("arm_restore_position", forKey: .kind)
+            try c.encode(positionMs, forKey: .positionMs)
+        case let .restorePositionSettled(mediaGeneration, positionMs):
+            try c.encode("restore_position_settled", forKey: .kind)
+            try c.encode(mediaGeneration, forKey: .mediaGeneration)
+            try c.encode(positionMs, forKey: .positionMs)
         case let .updateSequence(sequence):
             try c.encode("update_sequence", forKey: .kind)
             try c.encode(sequence, forKey: .sequence)
@@ -5477,6 +5672,51 @@ enum ViewEditorPhase: Sendable, Codable, Equatable, Hashable {
     }
 }
 
+/// Retained uncertain Save-As command preserved across timeouts, cancel/close, and reopen (F03).
+struct PendingSaveAsCommand: Sendable, Codable, Equatable, Hashable {
+    let commandId: String
+    let sourceItemId: String?
+    let newName: String
+    let spec: ViewSpec
+    let awaitingReconcile: Bool
+    let reason: String?
+
+    enum CodingKeys: String, CodingKey {
+        case commandId = "command_id"
+        case sourceItemId = "source_item_id"
+        case newName = "new_name"
+        case spec
+        case awaitingReconcile = "awaiting_reconcile"
+        case reason
+    }
+
+    init(
+        commandId: String,
+        sourceItemId: String? = nil,
+        newName: String,
+        spec: ViewSpec,
+        awaitingReconcile: Bool = true,
+        reason: String? = nil
+    ) {
+        self.commandId = commandId
+        self.sourceItemId = sourceItemId
+        self.newName = newName
+        self.spec = spec
+        self.awaitingReconcile = awaitingReconcile
+        self.reason = reason
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        commandId = try c.decode(String.self, forKey: .commandId)
+        sourceItemId = try c.decodeIfPresent(String.self, forKey: .sourceItemId)
+        newName = try c.decode(String.self, forKey: .newName)
+        spec = try c.decode(ViewSpec.self, forKey: .spec)
+        awaitingReconcile = try c.decodeIfPresent(Bool.self, forKey: .awaitingReconcile) ?? false
+        reason = try c.decodeIfPresent(String.self, forKey: .reason)
+    }
+}
+
 struct ViewEditorSnapshot: Sendable, Codable, Equatable, Hashable {
     let originalItemId: String?
     let phase: ViewEditorPhase
@@ -5494,6 +5734,7 @@ struct ViewEditorSnapshot: Sendable, Codable, Equatable, Hashable {
     let previewProposedMountDigest: String?
     let preview: ViewPreviewResult?
     let lastRerandomizedScope: [String]?
+    let pendingSaveAs: PendingSaveAsCommand?
 
     enum CodingKeys: String, CodingKey {
         case originalItemId = "original_item_id"
@@ -5509,6 +5750,7 @@ struct ViewEditorSnapshot: Sendable, Codable, Equatable, Hashable {
         case previewProposedMountDigest = "preview_proposed_mount_digest"
         case preview
         case lastRerandomizedScope = "last_rerandomized_scope"
+        case pendingSaveAs = "pending_save_as"
     }
 
     init(
@@ -5527,7 +5769,8 @@ struct ViewEditorSnapshot: Sendable, Codable, Equatable, Hashable {
         baseVersionDigest: String? = nil,
         previewProposedMountDigest: String? = nil,
         preview: ViewPreviewResult? = nil,
-        lastRerandomizedScope: [String]? = nil
+        lastRerandomizedScope: [String]? = nil,
+        pendingSaveAs: PendingSaveAsCommand? = nil
     ) {
         self.originalItemId = originalItemId
         self.phase = phase
@@ -5545,6 +5788,7 @@ struct ViewEditorSnapshot: Sendable, Codable, Equatable, Hashable {
         self.previewProposedMountDigest = previewProposedMountDigest
         self.preview = preview
         self.lastRerandomizedScope = lastRerandomizedScope
+        self.pendingSaveAs = pendingSaveAs
     }
 
     init(from decoder: Decoder) throws {
@@ -5565,6 +5809,7 @@ struct ViewEditorSnapshot: Sendable, Codable, Equatable, Hashable {
         previewProposedMountDigest = try c.decodeIfPresent(String.self, forKey: .previewProposedMountDigest)
         preview = try c.decodeIfPresent(ViewPreviewResult.self, forKey: .preview)
         lastRerandomizedScope = try c.decodeIfPresent([String].self, forKey: .lastRerandomizedScope)
+        pendingSaveAs = try c.decodeIfPresent(PendingSaveAsCommand.self, forKey: .pendingSaveAs)
     }
 }
 
@@ -5598,6 +5843,7 @@ enum ViewEditorIntent: Sendable, Encodable, Equatable {
     case save(commandId: String)
     case resolveConflictRebaseRetry(commandId: String, resolvedSpec: ViewSpec)
     case saveAs(newName: String)
+    case reconcilePendingSaveAs
     case cancel
 
     enum CodingKeys: String, CodingKey {
@@ -5709,6 +5955,8 @@ enum ViewEditorIntent: Sendable, Encodable, Equatable {
         case let .saveAs(newName):
             try c.encode("save_as", forKey: .kind)
             try c.encode(newName, forKey: .newName)
+        case .reconcilePendingSaveAs:
+            try c.encode("reconcile_pending_save_as", forKey: .kind)
         case .cancel:
             try c.encode("cancel", forKey: .kind)
         }

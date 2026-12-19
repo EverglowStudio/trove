@@ -1,8 +1,34 @@
 import CoreGraphics
+import CryptoKit
 import Foundation
 import Security
 import TroveFfiApple
 import UIKit
+
+/// FIFO non-barging `@MainActor` async mutex serializing per-role endpoint attach/reconnect transitions (E01 / P1-1).
+@MainActor
+private final class MainActorAsyncLock {
+    private var isLocked = false
+    private var waiters: [CheckedContinuation<Void, Never>] = []
+
+    func withLock<T>(_ operation: () async throws -> T) async rethrows -> T {
+        if isLocked {
+            await withCheckedContinuation { cont in
+                waiters.append(cont)
+            }
+        }
+        isLocked = true
+        defer {
+            if !waiters.isEmpty {
+                let next = waiters.removeFirst()
+                next.resume()
+            } else {
+                isLocked = false
+            }
+        }
+        return try await operation()
+    }
+}
 
 /// Pluggable secret storage used for sensitive credentials (e.g. remote management tokens).
 /// Production uses Apple Keychain (`KeychainSecretStore`); tests inject `InMemorySecretStore`
@@ -249,6 +275,13 @@ enum LocalLibraryBootstrapMode: Sendable, Equatable {
     case initializeLocal(root: String)
 }
 
+/// Connection role isolating `weft-file-cache` exclusive disk locks under `mediaCacheRoot` (E01).
+enum TroveMediaCacheRole: Sendable, Equatable, Hashable {
+    case primary
+    case pairedManagement(identifier: String)
+    case remoteSync(identifier: String)
+}
+
 /// Launch configuration parsed from process arguments and persisted local synced library profile.
 struct TroveLaunchConfiguration: Sendable, Equatable {
     let platformSock: String?
@@ -412,6 +445,109 @@ struct TroveLaunchConfiguration: Sendable, Equatable {
             .appendingPathComponent("commands-\(workspaceId).json")
             .path
     }
+
+    var pendingSaveAsLedgerPath: String {
+        URL(fileURLWithPath: storeDir, isDirectory: true)
+            .appendingPathComponent("pending-save-as-ledger.json")
+            .path
+    }
+
+    /// Sanitizes a node or pairing identifier strictly into `[A-Za-z0-9._-]` (preventing path traversal)
+    /// and appends a deterministic 64-bit FNV-1a hex suffix whenever sanitization or truncation occurs.
+    static func sanitizedCachePathSegment(_ raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let source = trimmed.isEmpty ? "default" : trimmed
+        var cleaned = ""
+        cleaned.reserveCapacity(min(source.count, 48))
+        var modified = trimmed.isEmpty
+        for scalar in source.unicodeScalars {
+            let allowed = (scalar.value >= 0x30 && scalar.value <= 0x39)
+                || (scalar.value >= 0x41 && scalar.value <= 0x5A)
+                || (scalar.value >= 0x61 && scalar.value <= 0x7A)
+                || scalar == "." || scalar == "_" || scalar == "-"
+            if allowed {
+                cleaned.unicodeScalars.append(scalar)
+            } else {
+                cleaned.append("_")
+                modified = true
+            }
+        }
+        while cleaned.hasPrefix(".") {
+            cleaned.removeFirst()
+            modified = true
+        }
+        if cleaned.contains("..") {
+            cleaned = cleaned.replacingOccurrences(of: "..", with: "_")
+            modified = true
+        }
+        if cleaned.isEmpty {
+            cleaned = "node"
+            modified = true
+        }
+        if cleaned.count > 48 {
+            cleaned = String(cleaned.prefix(48))
+            modified = true
+        }
+        if modified {
+            let hashHex = Self.fnv1a64Hex(source)
+            return "\(cleaned)-\(hashHex)"
+        }
+        return cleaned
+    }
+
+    private static func fnv1a64Hex(_ input: String) -> String {
+        var hash: UInt64 = 0xcbf2_9ce4_8422_2325
+        for byte in input.utf8 {
+            hash ^= UInt64(byte)
+            hash &*= 0x0000_0100_0000_01b3
+        }
+        return String(format: "%016llx", hash)
+    }
+
+    /// Derives a deterministic isolated `weft-file-cache` directory under `baseRoot` for `role` (E01):
+    /// - `.primary`: `<baseRoot>/primary`
+    /// - `.pairedManagement(id)`: `<baseRoot>/paired-management/<sanitizedId>`
+    /// - `.remoteSync(id)`: `<baseRoot>/remote-sync/<sanitizedId>`
+    static func isolatedMediaCacheDirectory(baseRoot: String, role: TroveMediaCacheRole) -> String {
+        let baseURL = URL(fileURLWithPath: baseRoot, isDirectory: true)
+        switch role {
+        case .primary:
+            return baseURL.appendingPathComponent("primary", isDirectory: true).path
+        case let .pairedManagement(identifier):
+            let segment = sanitizedCachePathSegment(identifier)
+            return baseURL
+                .appendingPathComponent("paired-management", isDirectory: true)
+                .appendingPathComponent(segment, isDirectory: true)
+                .path
+        case let .remoteSync(identifier):
+            let segment = sanitizedCachePathSegment(identifier)
+            return baseURL
+                .appendingPathComponent("remote-sync", isDirectory: true)
+                .appendingPathComponent(segment, isDirectory: true)
+                .path
+        }
+    }
+
+    static func ensureIsolatedMediaCacheDirectory(
+        baseRoot: String,
+        role: TroveMediaCacheRole,
+        fileManager: FileManager = .default
+    ) throws -> String {
+        let path = isolatedMediaCacheDirectory(baseRoot: baseRoot, role: role)
+        try fileManager.createDirectory(atPath: path, withIntermediateDirectories: true)
+        return path
+    }
+
+    func isolatedMediaCacheDirectory(for role: TroveMediaCacheRole) -> String {
+        Self.isolatedMediaCacheDirectory(baseRoot: mediaCacheRoot, role: role)
+    }
+
+    func ensureIsolatedMediaCacheDirectory(
+        for role: TroveMediaCacheRole,
+        fileManager: FileManager = .default
+    ) throws -> String {
+        try Self.ensureIsolatedMediaCacheDirectory(baseRoot: mediaCacheRoot, role: role, fileManager: fileManager)
+    }
 }
 
 /// Ordered audio/playback directive recorded strictly in the sequence executed by `UiHostController`.
@@ -548,7 +684,7 @@ final class UiHostController {
     private var managementTasks: [Task<Void, Never>] = []
     private var lastSyncedJobsBadge: JobsBadge?
 
-    /// Injectable connector for independent paired remote management libraries (P1-2).
+    /// Injectable connector for independent paired remote management libraries (P1-2 / E01).
     /// Production defaults to `TroveLibrary.connectDaemon(..., location: .pair(pairingId:))`.
     var pairedManagementLibraryConnector: ((
         _ platformSock: String,
@@ -559,8 +695,67 @@ final class UiHostController {
         _ pairingId: String
     ) async throws -> TroveLibrary)?
 
+    /// Injectable connector for independent paired remote sync libraries (E01).
+    /// Production defaults to `TroveLibrary.connectDaemon(..., location: .pair(pairingId:))`.
+    var remoteSyncLibraryConnector: ((
+        _ platformSock: String,
+        _ managementSock: String?,
+        _ workspaceId: String,
+        _ fileGrantToken: String?,
+        _ mediaCacheRoot: String,
+        _ pairingId: String
+    ) async throws -> TroveLibrary)?
+
     /// Optional injectable factory for `UiViewEditorDriver` (production defaults to `appDriver.openViewEditorDriver`).
     var viewEditorDriverFactory: ((String?, Bool) async throws -> any UiViewEditorDriver)?
+
+    /// Timeout used by toolbar `saveViewAsNew` before pausing to preserve the pending Save-As ledger (F03).
+    var toolbarSaveAsTimeout: Duration = .seconds(5)
+
+    /// Atomic file path for persisting `PendingSaveAsLedger` JSON across restarts (F03 / P1-2).
+    let pendingSaveAsLedgerPath: String?
+    /// True if loading/restoring an existing ledger file failed (mismatch/corruption) so we NEVER overwrite it (P1-2).
+    private(set) var pendingSaveAsLedgerRestoreFailed: Bool = false
+    /// Source view IDs (openable view refs) with an unresolved toolbar Save-As awaiting reconciliation (F03).
+    private(set) var pendingToolbarSaveAsSourceViewIds: Set<String> = []
+    /// Tracks an unresolved Save-As originating from an unsaved new-view editor (`source_item_id == nil`).
+    private(set) var hasPendingNewViewSaveAs: Bool = false
+    /// Gate ensuring launch read-only / management permissions are enforced on Rust BEFORE any stream/reconcile write runs (P0-1).
+    private(set) var permissionsInitialized: Bool = false
+    private var coreStreamsStarted: Bool = false
+    /// Payloads recorded for in-flight `runViewAction` row actions until `action_requested` executes them (A05).
+    private var pendingRowActionPayloads: [String: String] = [:]
+    private var isReconcilingPendingSaveAs = false
+
+    /// Identifies an attached auxiliary daemon endpoint so repeated Apply reuses unchanged live connections
+    /// and endpoint changes cleanly drain/close the previous handle before reopening `weft-file-cache` (E01 / P1-1).
+    private struct AttachedEndpointKey: Equatable {
+        let role: TroveMediaCacheRole
+        let platformSock: String
+        let managementSock: String?
+        let workspaceId: String
+        let pairingId: String
+        let nodeId: String
+        let token: String?
+        let fileGrantToken: String?
+        let isolatedCacheRoot: String
+    }
+
+    private var attachedRemoteSyncEndpointKey: AttachedEndpointKey?
+    private var attachedManagementPairedEndpointKey: AttachedEndpointKey?
+    private let remoteSyncAttachLock = MainActorAsyncLock()
+    private let managementPairedAttachLock = MainActorAsyncLock()
+
+    /// True whenever a read-only ceiling or write-view restriction blocks mutating view writes (P0-1).
+    var isReadOnlyEnforced: Bool {
+        (launchConfiguration?.readOnlyCeiling == true)
+            || (targetStatus?.readOnlyCeiling == true)
+            || (targetStatus?.canWriteViews == false)
+    }
+
+    private var hasAnyPendingSaveAsSources: Bool {
+        !pendingToolbarSaveAsSourceViewIds.isEmpty || hasPendingNewViewSaveAs
+    }
 
     /// Optional injectable thumbnail decoder for tests (production decodes via `TroveLibrary.openMediaTarget` + `AppleImagePipeline`).
     var thumbnailDecoder: (@Sendable (ThumbnailRequest) async throws -> (CGImage, UInt64))?
@@ -638,6 +833,7 @@ final class UiHostController {
     private var targetStatusObservers: [UUID: (TargetStatusSnapshot) -> Void] = [:]
     private var viewsCatalogObservers: [UUID: (ViewListEnvelope) -> Void] = [:]
     private var viewActionRequestedObservers: [UUID: (ViewActionRequestedFact) -> Void] = [:]
+    private var viewActionFailedObservers: [String: [UUID: (ViewActionFailedFact) -> Void]] = [:]
     private var viewRerandomizedObservers: [UUID: (ViewReRandomizedFact) -> Void] = [:]
     private var conflictObservers: [UUID: (ConflictRequiresReloadFact) -> Void] = [:]
     private var authRevokedObservers: [UUID: (String) -> Void] = [:]
@@ -675,12 +871,49 @@ final class UiHostController {
         uiApp: TroveUiApp? = nil,
         launchConfiguration: TroveLaunchConfiguration? = nil,
         persistedWorkspaceJson: String? = nil,
-        workspaceStorePath: String? = nil
+        workspaceStorePath: String? = nil,
+        pendingSaveAsLedgerPath: String? = nil,
+        deferConnectionBootstrap: Bool = false
     ) throws {
         self.appDriver = appDriver
         self.library = library
         self.uiApp = uiApp
         self.launchConfiguration = launchConfiguration
+        if let explicitLedgerPath = pendingSaveAsLedgerPath {
+            self.pendingSaveAsLedgerPath = explicitLedgerPath
+        } else if let cfg = launchConfiguration {
+            self.pendingSaveAsLedgerPath = Self.scopedPendingSaveAsLedgerPath(
+                storeDir: cfg.storeDir,
+                appDriver: appDriver,
+                fallbackWorkspaceId: cfg.workspaceId
+            )
+        } else {
+            self.pendingSaveAsLedgerPath = nil
+        }
+
+        var initialLedgerRestoreError: UiError?
+        if let ledgerPath = self.pendingSaveAsLedgerPath,
+           FileManager.default.fileExists(atPath: ledgerPath)
+        {
+            do {
+                let savedLedgerJson = try String(contentsOfFile: ledgerPath, encoding: .utf8)
+                try appDriver.restorePendingSaveAsLedgerJson(ledgerJson: savedLedgerJson)
+                let extracted = Self.extractPendingSaveAsSources(fromLedgerJson: savedLedgerJson)
+                for openableId in extracted.viewIds {
+                    pendingToolbarSaveAsSourceViewIds.insert(openableId)
+                }
+                if extracted.hasNewViewEntry {
+                    hasPendingNewViewSaveAs = true
+                }
+            } catch {
+                // P1-2: Never silently swallow restore mismatch/corruption or overwrite the foreign/corrupted file!
+                pendingSaveAsLedgerRestoreFailed = true
+                initialLedgerRestoreError = UiError(
+                    code: .failedPrecondition,
+                    message: "Failed to restore pending Save-As ledger at \(ledgerPath): \(error.localizedDescription)"
+                )
+            }
+        }
 
         let storePath = workspaceStorePath ?? launchConfiguration?.workspaceStorePath
         let persisted = persistedWorkspaceJson ?? Self.loadPersistedWorkspace(at: storePath)
@@ -691,10 +924,64 @@ final class UiHostController {
         self.thumbnailsDriver = try appDriver.openThumbnailsDriver()
 
         bootstrapInitialSnapshots()
+        if let initialLedgerRestoreError {
+            recordError(initialLedgerRestoreError)
+        }
+
+        if deferConnectionBootstrap {
+            // Async factories (`initializeLocal`, `connectDaemon`, `openExisting`, `openDefaultOrConfigured`)
+            // explicitly await `completeInitialBootstrap()` so `readOnlyCeiling` and management auth are
+            // enforced on Rust BEFORE starting connection streams or running any reconciliation (P0-1)!
+            permissionsInitialized = false
+        } else if launchConfiguration?.readOnlyCeiling == true {
+            // Direct `init` under read-only launch configuration: enforce read-only ceiling on Rust FIRST
+            // inside one ordered bootstrap task before starting streams / connection verification (P0-1)!
+            permissionsInitialized = false
+            coreTasks.append(Task { @MainActor [weak self] in
+                await self?.completeInitialBootstrap(reloadCatalog: false)
+            })
+        } else {
+            permissionsInitialized = true
+            startCoreStreamsOnce()
+            coreTasks.append(Task { @MainActor [weak self] in
+                await self?.verifyInitialConnectionIfNeeded()
+            })
+        }
+    }
+
+    private func startCoreStreamsOnce() {
+        guard !coreStreamsStarted else { return }
+        coreStreamsStarted = true
         startCoreStreams()
-        coreTasks.append(Task { @MainActor [weak self] in
-            await self?.verifyInitialConnectionIfNeeded()
-        })
+    }
+
+    /// Applies launch-time read-only & management authorization ceilings on Rust BEFORE starting
+    /// connection streams, verifying connection, or triggering any pending Save-As reconciliation (P0-1).
+    func completeInitialBootstrap(reloadCatalog: Bool = true) async {
+        guard !isClosed, !isAuthorizationRevoked else { return }
+        if let cfg = launchConfiguration {
+            if cfg.readOnlyCeiling {
+                _ = await setReadOnlyCeiling(true)
+            }
+            if let localMgmt = cfg.localManagementAuthorized,
+               let remoteMgmt = cfg.remoteManagementAuthorized
+            {
+                _ = await setManagementAuthorization(
+                    localManagement: localMgmt,
+                    remoteManagement: remoteMgmt,
+                    managementNodeId: cfg.managementNodeId
+                )
+            }
+        }
+        permissionsInitialized = true
+        startCoreStreamsOnce()
+        await verifyInitialConnectionIfNeeded()
+        if reloadCatalog {
+            await reloadViewsCatalog()
+        }
+        if !isReadOnlyEnforced && connectionSnapshot?.phase == .connected && hasAnyPendingSaveAsSources {
+            await reconcileAllPendingSaveAs()
+        }
     }
 
     /// Dispatches `ConnectionIntent.connect` when the Rust connection session initializes in `.connecting`
@@ -763,15 +1050,25 @@ final class UiHostController {
             appDriver: uiApp,
             library: library,
             uiApp: uiApp,
-            launchConfiguration: configuration
+            launchConfiguration: configuration,
+            deferConnectionBootstrap: true
         )
-        await controller.verifyInitialConnectionIfNeeded()
-        await controller.reloadViewsCatalog()
+        await controller.completeInitialBootstrap(reloadCatalog: true)
         return controller
     }
 
     /// Connects to a running local/remote Trove daemon over Unix sockets and initializes `TroveUiApp`.
-    static func connectDaemon(configuration: TroveLaunchConfiguration) async throws -> UiHostController {
+    static func connectDaemon(
+        configuration: TroveLaunchConfiguration,
+        libraryConnector: ((
+            _ platformSock: String,
+            _ managementSock: String?,
+            _ workspaceId: String,
+            _ fileGrantToken: String?,
+            _ mediaCacheRoot: String,
+            _ location: LibraryLocation
+        ) async throws -> TroveLibrary)? = nil
+    ) async throws -> UiHostController {
         guard let platformSock = configuration.platformSock else {
             throw UiError(code: .invalidArgument, message: "Missing -trove-platform-sock argument")
         }
@@ -779,19 +1076,28 @@ final class UiHostController {
             atPath: configuration.storeDir,
             withIntermediateDirectories: true
         )
-        try FileManager.default.createDirectory(
-            atPath: configuration.mediaCacheRoot,
-            withIntermediateDirectories: true
-        )
+        let primaryCacheRoot = try configuration.ensureIsolatedMediaCacheDirectory(for: .primary)
         let location: LibraryLocation = configuration.pairingId.map { .pair(pairingId: $0) } ?? .local
-        let library = try await TroveLibrary.connectDaemon(
-            platformSock: platformSock,
-            managementSock: configuration.managementSock,
-            workspaceId: configuration.workspaceId,
-            fileGrantToken: configuration.fileGrantToken,
-            mediaCacheRoot: configuration.mediaCacheRoot,
-            location: location
-        )
+        let library: TroveLibrary
+        if let libraryConnector {
+            library = try await libraryConnector(
+                platformSock,
+                configuration.managementSock,
+                configuration.workspaceId,
+                configuration.fileGrantToken,
+                primaryCacheRoot,
+                location
+            )
+        } else {
+            library = try await TroveLibrary.connectDaemon(
+                platformSock: platformSock,
+                managementSock: configuration.managementSock,
+                workspaceId: configuration.workspaceId,
+                fileGrantToken: configuration.fileGrantToken,
+                mediaCacheRoot: primaryCacheRoot,
+                location: location
+            )
+        }
         let uiApp = try TroveUiApp.fromLibrary(
             library: library,
             nodeId: configuration.nodeId,
@@ -801,10 +1107,10 @@ final class UiHostController {
             appDriver: uiApp,
             library: library,
             uiApp: uiApp,
-            launchConfiguration: configuration
+            launchConfiguration: configuration,
+            deferConnectionBootstrap: true
         )
-        await controller.verifyInitialConnectionIfNeeded()
-        await controller.reloadViewsCatalog()
+        await controller.completeInitialBootstrap(reloadCatalog: true)
         return controller
     }
 
@@ -832,10 +1138,10 @@ final class UiHostController {
             appDriver: uiApp,
             library: library,
             uiApp: uiApp,
-            launchConfiguration: configuration
+            launchConfiguration: configuration,
+            deferConnectionBootstrap: true
         )
-        await controller.verifyInitialConnectionIfNeeded()
-        await controller.reloadViewsCatalog()
+        await controller.completeInitialBootstrap(reloadCatalog: true)
         return controller
     }
 
@@ -855,17 +1161,12 @@ final class UiHostController {
             controller = try await initializeLocal(configuration: effectiveConfig)
         }
 
-        if configuration.readOnlyCeiling {
-            _ = await controller.setReadOnlyCeiling(true)
-        }
+        // Permissions (`readOnlyCeiling` & `setManagementAuthorization`) were already applied by
+        // `completeInitialBootstrap()` before connection streams or Save-As reconciliation started (P0-1).
         if let localMgmt = configuration.localManagementAuthorized,
            let remoteMgmt = configuration.remoteManagementAuthorized
         {
-            _ = await controller.setManagementAuthorization(
-                localManagement: localMgmt,
-                remoteManagement: remoteMgmt,
-                managementNodeId: configuration.managementNodeId
-            )
+            _ = localMgmt
             // P1-2: Auto-attach configured independent paired remote management library when authorized!
             if remoteMgmt,
                let token = configuration.managementToken?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -901,15 +1202,15 @@ final class UiHostController {
            let syncPairing = configuration.remoteSyncPairingId
         {
             do {
-                let remoteLib = try await TroveLibrary.connectDaemon(
+                _ = try await controller.attachRemoteSyncEndpoint(
+                    remoteNodeId: syncNode,
+                    remotePairingId: syncPairing,
                     platformSock: syncSock,
                     managementSock: configuration.managementSock,
                     workspaceId: configuration.workspaceId,
                     fileGrantToken: configuration.fileGrantToken,
-                    mediaCacheRoot: configuration.mediaCacheRoot,
-                    location: .pair(pairingId: syncPairing)
+                    mediaCacheRoot: configuration.mediaCacheRoot
                 )
-                _ = try await controller.attachRemoteSyncLibrary(remoteNodeId: syncNode, remoteLibrary: remoteLib)
             } catch {
                 // Keep local synced library usable even when remote NAS is disconnected!
                 _ = await controller.dispatchConnection(.disconnect(reason: "Remote sync peer unreachable: \(error.localizedDescription)"))
@@ -948,8 +1249,101 @@ final class UiHostController {
     }
 
     private static func loadPersistedWorkspace(at path: String?) -> String? {
+        loadPersistedFile(at: path)
+    }
+
+    private static func loadPersistedFile(at path: String?) -> String? {
         guard let path, FileManager.default.fileExists(atPath: path) else { return nil }
         return try? String(contentsOfFile: path, encoding: .utf8)
+    }
+
+    /// Derives a per-(library_identity, workspace_id) ledger file inside `storeDir` using SHA-256
+    /// so switching libraries or workspaces NEVER collides with or overwrites another library's pending ledger (P1-2).
+    static func scopedPendingSaveAsLedgerPath(
+        storeDir: String,
+        appDriver: any UiAppDriver,
+        fallbackWorkspaceId: String
+    ) -> String {
+        var libraryIdentity = "unknown-library"
+        var workspaceId = fallbackWorkspaceId
+        if let exported = try? appDriver.exportPendingSaveAsLedgerJson(),
+           let data = exported.data(using: .utf8),
+           let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        {
+            if let lib = root["library_identity"] as? String, !lib.isEmpty {
+                libraryIdentity = lib
+            }
+            if let ws = root["workspace_id"] as? String, !ws.isEmpty {
+                workspaceId = ws
+            }
+        }
+        let digest = SHA256.hash(data: Data("\(libraryIdentity)\0\(workspaceId)".utf8))
+        let hexPrefix = digest.prefix(12).map { String(format: "%02x", $0) }.joined()
+        return URL(fileURLWithPath: storeDir, isDirectory: true)
+            .appendingPathComponent("pending-save-as-ledger-\(hexPrefix).json")
+            .path
+    }
+
+    /// Converts a Rust ledger `source_item_id` (which uses `"builtin:<alias>"` for unpersisted built-in views)
+    /// into the canonical openable view reference accepted by `ViewReference::parse` (P1-3).
+    static func openableViewReference(fromLedgerSourceKey raw: String) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.hasPrefix("builtin:") {
+            return String(trimmed.dropFirst("builtin:".count))
+        }
+        return trimmed
+    }
+
+    /// Parses pending Save-As source references from an exported Rust `PendingSaveAsLedger` wire JSON
+    /// so auto-reconcile on reconnect / foreground works cleanly for both persisted AND built-in views (F03 / P1-3).
+    private static func extractPendingSaveAsSources(fromLedgerJson json: String) -> (viewIds: [String], hasNewViewEntry: Bool) {
+        guard let data = json.data(using: .utf8),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let entries = root["entries"] as? [[String: Any]]
+        else { return ([], false) }
+        var ids: [String] = []
+        var hasNew = false
+        for entry in entries {
+            let keySrc = (entry["key"] as? [String: Any])?["source_item_id"] as? String
+            let cmdSrc = (entry["command"] as? [String: Any])?["source_item_id"] as? String
+            if let raw = keySrc ?? cmdSrc, !raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                let openable = openableViewReference(fromLedgerSourceKey: raw)
+                if !openable.isEmpty {
+                    ids.append(openable)
+                }
+            } else {
+                hasNew = true
+            }
+        }
+        return (ids, hasNew)
+    }
+
+    /// Exports unresolved Save-As command entries from Rust's shared ledger and persists them atomically (F03 / P1-2).
+    /// Never overwrites a file whose restore failed (mismatch/corruption), and surfaces write errors explicitly!
+    @discardableResult
+    func persistPendingSaveAsLedger() -> Bool {
+        guard let path = pendingSaveAsLedgerPath else { return true }
+        if pendingSaveAsLedgerRestoreFailed {
+            recordError(UiError(
+                code: .failedPrecondition,
+                message: "Refusing to overwrite pending Save-As ledger at \(path) after restore mismatch/corruption."
+            ))
+            return false
+        }
+        do {
+            let json = try appDriver.exportPendingSaveAsLedgerJson()
+            let fileURL = URL(fileURLWithPath: path, isDirectory: false)
+            let parentURL = fileURL.deletingLastPathComponent()
+            try FileManager.default.createDirectory(at: parentURL, withIntermediateDirectories: true)
+            try Data(json.utf8).write(to: fileURL, options: .atomic)
+            return true
+        } catch {
+            recordError(UiError(
+                code: .internal,
+                message: "Failed to persist pending Save-As ledger: \(error.localizedDescription)"
+            ))
+            return false
+        }
     }
 
     // MARK: - Initial Snapshot Bootstrap & Core Stream Loops
@@ -1087,12 +1481,23 @@ final class UiHostController {
         guard let decoded = try? UiJson.decode(ConnectionSnapshot.self, from: envelope.json) else {
             return
         }
+        let previousPhase = connectionSnapshot?.phase
         connectionSnapshot = decoded
         if decoded.phase == .connected {
             isAuthorizationRevoked = false
         }
         for observer in connectionObservers.values {
             observer(decoded)
+        }
+        if permissionsInitialized
+            && !isReadOnlyEnforced
+            && decoded.phase == .connected
+            && previousPhase != .connected
+            && hasAnyPendingSaveAsSources
+        {
+            Task { @MainActor [weak self] in
+                await self?.reconcileAllPendingSaveAs()
+            }
         }
         if decoded.phase == .unauthorized && !isAuthorizationRevoked {
             let reason = decoded.lastError?.message ?? "Authorization revoked"
@@ -1239,6 +1644,17 @@ final class UiHostController {
 
     func removeViewActionRequestedObserver(_ token: UUID) {
         viewActionRequestedObservers.removeValue(forKey: token)
+    }
+
+    @discardableResult
+    func observeViewActionFailed(sessionId: String, _ handler: @escaping (ViewActionFailedFact) -> Void) -> UUID {
+        let token = UUID()
+        viewActionFailedObservers[sessionId, default: [:]][token] = handler
+        return token
+    }
+
+    func removeViewActionFailedObserver(sessionId: String, token: UUID) {
+        viewActionFailedObservers[sessionId]?.removeValue(forKey: token)
     }
 
     @discardableResult
@@ -1900,6 +2316,71 @@ final class UiHostController {
         }
     }
 
+    /// Reports List/Gallery visible rows AND pixel offset to Rust `TroveUiView.setViewportAnchor` (A03/A07).
+    @discardableResult
+    func setViewViewportAnchor(
+        sessionId: String,
+        firstVisibleRowId: String?,
+        visibleRowIds: [String],
+        pixelOffset: Double?
+    ) async -> ViewSnapshot? {
+        guard !isClosed, !isAuthorizationRevoked else { return viewSnapshots[sessionId] }
+        guard let driver = viewDrivers[sessionId] else { return viewSnapshots[sessionId] }
+        let safeOffset = pixelOffset.flatMap { $0.isFinite ? $0 : nil }
+        do {
+            let envelope = try await driver.setViewportAnchor(
+                firstVisibleRowId: firstVisibleRowId,
+                visibleRowIds: visibleRowIds,
+                pixelOffset: safeOffset
+            )
+            applyViewEnvelope(sessionId: sessionId, envelope: envelope)
+            return viewSnapshots[sessionId]
+        } catch {
+            recordError(error)
+            return viewSnapshots[sessionId]
+        }
+    }
+
+    /// Reads the most recently persisted viewport anchor `(first_visible_row_id, pixel_offset)` from Rust (A03/A07).
+    func viewViewportAnchor(sessionId: String) -> ViewportAnchorState? {
+        guard let driver = viewDrivers[sessionId],
+              let json = try? driver.viewportAnchorJson(),
+              let decoded = try? UiJson.decode(ViewportAnchorState.self, from: json)
+        else { return nil }
+        return decoded
+    }
+
+    /// Executes a row-level `availableActions` command directly through Rust `TroveUiApp.dispatchViewRowAction`
+    /// -> `ActionCenter`, binding OCC `expected_version` and `previous_rating100` from the view snapshot (A05).
+    @discardableResult
+    func dispatchViewRowAction(
+        sessionId: String,
+        rowId: String,
+        actionKey: String,
+        commandId: String = UUIDv7.generate(),
+        payloadJson: String? = nil
+    ) async -> ActionCenterSnapshot? {
+        guard !isClosed, !isAuthorizationRevoked else { return actionCenterSnapshot }
+        guard let driver = viewDrivers[sessionId] else {
+            recordError(UiError(code: .notFound, message: "View session \(sessionId) is not active."))
+            return actionCenterSnapshot
+        }
+        do {
+            let envelope = try await appDriver.dispatchViewRowActionDriver(
+                view: driver,
+                rowId: rowId,
+                actionKey: actionKey,
+                commandId: commandId,
+                payloadJson: payloadJson
+            )
+            applyActionCenterEnvelope(envelope)
+            return actionCenterSnapshot
+        } catch {
+            recordError(error)
+            return actionCenterSnapshot
+        }
+    }
+
     /// Executes a view toolbar/row action (e.g. `"view.rerandomize"`) via Rust `TroveUiView.runActionJson`,
     /// persisting new seeds with OCC, refreshing sibling instances, and enforcing read-only ceilings (G02/E05).
     @discardableResult
@@ -1912,6 +2393,9 @@ final class UiHostController {
     ) async -> ViewSnapshot? {
         guard !isClosed, !isAuthorizationRevoked else { return viewSnapshots[sessionId] }
         guard let driver = viewDrivers[sessionId] else { return viewSnapshots[sessionId] }
+        if let rowId, !rowId.isEmpty, let payloadJson {
+            pendingRowActionPayloads[commandId] = payloadJson
+        }
         do {
             let envelope = try await driver.runActionJson(
                 actionKey: actionKey,
@@ -1922,14 +2406,48 @@ final class UiHostController {
             applyViewEnvelope(sessionId: sessionId, envelope: envelope)
             return viewSnapshots[sessionId]
         } catch {
+            pendingRowActionPayloads.removeValue(forKey: commandId)
             recordError(error)
             return viewSnapshots[sessionId]
         }
     }
 
+    /// Reloads the authoritative persisted view definition (`spec` + OCC `definition_version`) from Rust
+    /// via `resolveViewReferenceJson`, refreshes the view catalog, pushes `DefinitionVersionedRefreshed`
+    /// into the active `TroveUiView` session, and triggers `.applyRefresh` (G02/G03 / P1-8).
+    @discardableResult
+    func reloadViewDefinition(sessionId: String, viewId: String) async -> ViewSnapshot? {
+        guard !isClosed, !isAuthorizationRevoked else { return nil }
+        guard let driver = viewDrivers[sessionId] else {
+            recordError(UiError(code: .notFound, message: "View session \(sessionId) is not active."))
+            return nil
+        }
+        do {
+            let resolvedJson = try await appDriver.resolveViewReferenceJson(viewRef: viewId)
+            let resolved = try UiJson.decode(ResolvedViewReference.self, from: resolvedJson)
+            await reloadViewsCatalog()
+            let refreshDefIntent = ViewIntent.definitionVersionedRefreshed(
+                viewId: resolved.viewId,
+                spec: resolved.spec,
+                rerandomizedScope: nil,
+                definitionVersion: resolved.definitionVersion
+            )
+            let env1 = try await driver.dispatchJson(intentJson: try UiJson.encode(refreshDefIntent))
+            applyViewEnvelope(sessionId: sessionId, envelope: env1)
+            let env2 = try await driver.dispatchJson(intentJson: try UiJson.encode(ViewIntent.applyRefresh))
+            applyViewEnvelope(sessionId: sessionId, envelope: env2)
+            return viewSnapshots[sessionId]
+        } catch {
+            recordError(error)
+            return nil
+        }
+    }
+
     /// Saves a copy of an existing view as a brand-new `trove:view` ID via Rust `ViewEditorSession.saveAs`
-    /// (matching `ViewEditorViewController`'s Save-As flow), reloads the views catalog, and opens an
-    /// unpinned tab bound to the new view ID (A05).
+    /// backed by the shared `PendingSaveAsLedger` (A05 / F03).
+    /// On timeout, preserves the original `command_id` atomically in the library-scoped ledger file so
+    /// subsequent Save-As retries, editor reopens, reconnects, or controller restarts reconcile the EXACT
+    /// original `command_id` and create strictly ONE view!
     @discardableResult
     func saveViewAsNew(
         sourceViewId: String,
@@ -1938,75 +2456,372 @@ final class UiHostController {
     ) async -> ViewRecord? {
         let trimmedName = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmedName.isEmpty, !isClosed, !isAuthorizationRevoked else { return nil }
-        if targetStatus?.readOnlyCeiling == true || targetStatus?.canWriteViews == false {
+        if isReadOnlyEnforced {
             recordError(UiError(code: .permissionDenied, message: "Cannot save a new view while read-only ceiling is active."))
             return nil
         }
+        let openableSourceId = Self.openableViewReference(fromLedgerSourceKey: sourceViewId)
         do {
-            let driver = try await openViewEditorDriver(existingViewId: sourceViewId, canPublishMounts: false)
-            defer {
-                Task { @MainActor in
-                    _ = try? await driver.close()
+            let driver = try await openViewEditorDriver(existingViewId: openableSourceId, canPublishMounts: false)
+            let hasPendingBeforeDispatch = Self.editorHasPendingSaveAs(driver)
+            let result = await runSaveAsOrReconcile(
+                driver: driver,
+                sourceViewId: openableSourceId,
+                newName: trimmedName,
+                reconcileExisting: hasPendingBeforeDispatch,
+                preferredLayout: preferredLayout
+            )
+            return result
+        } catch {
+            recordError(error)
+            return nil
+        }
+    }
+
+    /// Reconciles an unresolved Save-As for `sourceViewId` (or `nil` for a new-view editor) using the
+    /// preserved `PendingSaveAsLedger` `command_id` (F03 / P0-1 / P1-3).
+    @discardableResult
+    func reconcilePendingSaveAs(
+        sourceViewId: String?,
+        preferredLayout: ViewLayout? = nil
+    ) async -> ViewRecord? {
+        guard !isClosed, !isAuthorizationRevoked else { return nil }
+        // P0-1: Never replay any mutating Save-As reconciliation before permissions initialize or while read-only!
+        guard permissionsInitialized, !isReadOnlyEnforced else { return nil }
+        let openableSourceId = sourceViewId.map { Self.openableViewReference(fromLedgerSourceKey: $0) }
+        do {
+            let driver = try await openViewEditorDriver(existingViewId: openableSourceId, canPublishMounts: false)
+            guard Self.editorHasPendingSaveAs(driver) else {
+                _ = try? await driver.close()
+                if let openableSourceId {
+                    pendingToolbarSaveAsSourceViewIds.remove(openableSourceId)
+                } else {
+                    hasPendingNewViewSaveAs = false
                 }
-            }
-            let factsStream = driver.facts()
-            let factTask = Task<ViewRecord?, Never> {
-                do {
-                    for try await fact in factsStream {
-                        guard let decoded = try? UiJson.decode(ViewEditorFactEvent.self, from: fact.json) else {
-                            continue
-                        }
-                        switch decoded {
-                        case let .savedAsNewView(_, record, _):
-                            return record
-                        case let .validationBlocked(errors):
-                            await MainActor.run {
-                                self.recordError(UiError(code: .invalidArgument, message: errors.joined(separator: "; ")))
-                            }
-                            return nil
-                        case .cancelled:
-                            return nil
-                        default:
-                            continue
-                        }
-                    }
-                } catch {}
+                _ = persistPendingSaveAsLedger()
                 return nil
             }
-            let saveAsJson = try UiJson.encode(ViewEditorIntent.saveAs(newName: trimmedName))
-            let env = try await driver.dispatchJson(intentJson: saveAsJson)
+            return await runSaveAsOrReconcile(
+                driver: driver,
+                sourceViewId: openableSourceId,
+                newName: nil,
+                reconcileExisting: true,
+                preferredLayout: preferredLayout
+            )
+        } catch {
+            recordError(error)
+            return nil
+        }
+    }
+
+    /// Reconciles all pending toolbar Save-As entries tracked across timeout/reconnect (F03 / P0-1).
+    func reconcileAllPendingSaveAs() async {
+        guard !isClosed, !isAuthorizationRevoked, !isReconcilingPendingSaveAs else { return }
+        guard permissionsInitialized, !isReadOnlyEnforced else { return }
+        let sources = Array(pendingToolbarSaveAsSourceViewIds)
+        let includeNewView = hasPendingNewViewSaveAs
+        guard !sources.isEmpty || includeNewView else { return }
+        isReconcilingPendingSaveAs = true
+        defer { isReconcilingPendingSaveAs = false }
+        for sourceId in sources {
+            guard !isClosed, !isAuthorizationRevoked, !isReadOnlyEnforced else { break }
+            _ = await reconcilePendingSaveAs(sourceViewId: sourceId)
+        }
+        if includeNewView, !isClosed, !isAuthorizationRevoked, !isReadOnlyEnforced {
+            _ = await reconcilePendingSaveAs(sourceViewId: nil)
+        }
+    }
+
+    private static func editorHasPendingSaveAs(_ driver: any UiViewEditorDriver) -> Bool {
+        if let pendingJson = try? driver.pendingSaveAsJson(),
+           !pendingJson.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            return true
+        }
+        if let env = try? driver.snapshot(),
+           let snap = try? UiJson.decode(ViewEditorSnapshot.self, from: env.json),
+           snap.pendingSaveAs != nil
+        {
+            return true
+        }
+        return false
+    }
+
+    private static func decodedPendingSaveAs(_ driver: any UiViewEditorDriver) -> PendingSaveAsCommand? {
+        if let pendingJson = try? driver.pendingSaveAsJson(),
+           !pendingJson.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+           let decoded = try? UiJson.decode(PendingSaveAsCommand.self, from: pendingJson)
+        {
+            return decoded
+        }
+        if let env = try? driver.snapshot(),
+           let snap = try? UiJson.decode(ViewEditorSnapshot.self, from: env.json)
+        {
+            return snap.pendingSaveAs
+        }
+        return nil
+    }
+
+    private enum SaveAsWaitOutcome: Sendable {
+        case saved(ViewRecord)
+        case blocked(String)
+        case failed(UiError)
+        case cancelled
+        case timedOut
+    }
+
+    private func markPendingSaveAsSource(_ sourceViewId: String?) {
+        if let sourceViewId {
+            pendingToolbarSaveAsSourceViewIds.insert(sourceViewId)
+        } else {
+            hasPendingNewViewSaveAs = true
+        }
+    }
+
+    private func clearPendingSaveAsSource(_ sourceViewId: String?) {
+        if let sourceViewId {
+            pendingToolbarSaveAsSourceViewIds.remove(sourceViewId)
+        } else {
+            hasPendingNewViewSaveAs = false
+        }
+    }
+
+    private func finalizeSavedAsViewRecord(
+        _ record: ViewRecord,
+        sourceViewId: String?,
+        preferredLayout: ViewLayout?
+    ) async -> ViewRecord {
+        clearPendingSaveAsSource(sourceViewId)
+        _ = persistPendingSaveAsLedger()
+        await reloadViewsCatalog()
+        let newTabId = "tab-saveas-\(record.itemId)-\(UUIDv7.generate().prefix(8))"
+        _ = await dispatchWorkspace(.addViewTab(
+            tabId: newTabId,
+            viewId: record.itemId,
+            title: record.spec.name,
+            layout: preferredLayout ?? record.spec.presentation.layout,
+            select: true
+        ))
+        return record
+    }
+
+    private func runSaveAsOrReconcile(
+        driver: any UiViewEditorDriver,
+        sourceViewId: String?,
+        newName: String?,
+        reconcileExisting: Bool,
+        preferredLayout: ViewLayout?
+    ) async -> ViewRecord? {
+        let knownViewIdsBefore = Set(viewsCatalog.persisted.map(\.itemId))
+        let factsStream = driver.facts()
+        let statesStream = driver.states()
+
+        let factTask = Task<SaveAsWaitOutcome, Never> {
+            do {
+                for try await fact in factsStream {
+                    guard let decoded = try? UiJson.decode(ViewEditorFactEvent.self, from: fact.json) else {
+                        continue
+                    }
+                    switch decoded {
+                    case let .savedAsNewView(_, record, _):
+                        return .saved(record)
+                    case let .validationBlocked(errors):
+                        return .blocked(errors.joined(separator: "; "))
+                    case .cancelled:
+                        return .cancelled
+                    default:
+                        continue
+                    }
+                }
+            } catch {}
+            return .cancelled
+        }
+
+        // P1-4: Observe `ViewEditorSnapshot.phase == .error` immediately so deterministic `SaveFailed`
+        // NEVER hangs for 5s and gets misclassified as a timeout!
+        let stateErrorTask = Task<SaveAsWaitOutcome?, Never> {
+            do {
+                for try await envelope in statesStream {
+                    if let snap = try? UiJson.decode(ViewEditorSnapshot.self, from: envelope.json),
+                       case let .error(err) = snap.phase
+                    {
+                        return .failed(err)
+                    }
+                }
+            } catch {}
+            return nil
+        }
+
+        var expectedSavedName = newName
+        do {
+            let env: UiSnapshotEnvelope
+            if reconcileExisting {
+                if let pendingCmd = Self.decodedPendingSaveAs(driver) {
+                    expectedSavedName = pendingCmd.newName
+                }
+                env = try await driver.reconcilePendingSaveAs()
+            } else {
+                let targetName = newName ?? "View Copy"
+                expectedSavedName = targetName
+                let saveAsJson = try UiJson.encode(ViewEditorIntent.saveAs(newName: targetName))
+                env = try await driver.dispatchJson(intentJson: saveAsJson)
+            }
+            if expectedSavedName == nil, let pendingCmd = Self.decodedPendingSaveAs(driver) {
+                expectedSavedName = pendingCmd.newName
+            }
+            // Persist immediately after dispatch so an abrupt termination never drops the in-flight command_id!
+            _ = persistPendingSaveAsLedger()
+
             if let snap = try? UiJson.decode(ViewEditorSnapshot.self, from: env.json),
                case let .error(err) = snap.phase
             {
                 factTask.cancel()
+                stateErrorTask.cancel()
+                let stillPending = Self.editorHasPendingSaveAs(driver)
+                _ = try? await driver.close()
+                if stillPending {
+                    markPendingSaveAsSource(sourceViewId)
+                } else {
+                    clearPendingSaveAsSource(sourceViewId)
+                }
+                _ = persistPendingSaveAsLedger()
                 recordError(err)
                 return nil
             }
-            let record: ViewRecord? = await withTaskGroup(of: ViewRecord?.self) { group in
-                group.addTask { await factTask.value }
-                group.addTask {
-                    try? await Task.sleep(for: .seconds(5))
+        } catch {
+            factTask.cancel()
+            stateErrorTask.cancel()
+            let stillPending = Self.editorHasPendingSaveAs(driver)
+            _ = try? await driver.close()
+            if stillPending {
+                markPendingSaveAsSource(sourceViewId)
+            }
+            _ = persistPendingSaveAsLedger()
+            recordError(error)
+            return nil
+        }
+
+        let timeoutDuration = toolbarSaveAsTimeout
+        let outcome: SaveAsWaitOutcome = await withTaskGroup(of: SaveAsWaitOutcome?.self) { group in
+            group.addTask { await factTask.value }
+            group.addTask { await stateErrorTask.value }
+            group.addTask {
+                try? await Task.sleep(for: timeoutDuration)
+                return .timedOut
+            }
+            var resolved: SaveAsWaitOutcome = .timedOut
+            while let next = await group.next() {
+                if let value = next {
+                    resolved = value
+                    break
+                }
+            }
+            factTask.cancel()
+            stateErrorTask.cancel()
+            group.cancelAll()
+            return resolved
+        }
+
+        // P1-4: Inspect live editor snapshot + pending ledger BEFORE closing so a last-millisecond
+        // `SavedAs` commit or deterministic `.error` is NEVER misclassified as a timeout!
+        let snapshotBeforeClose: ViewEditorSnapshot? = (try? driver.snapshot())
+            .flatMap { try? UiJson.decode(ViewEditorSnapshot.self, from: $0.json) }
+        let pendingBeforeClose = Self.editorHasPendingSaveAs(driver)
+
+        // Explicitly close the editor BEFORE exporting the ledger so Rust's `retain_on_close`
+        // atomically commits any unresolved Save-As `command_id` into `SaveAsLedgerStore`!
+        _ = try? await driver.close()
+
+        switch outcome {
+        case let .saved(record):
+            return await finalizeSavedAsViewRecord(
+                record,
+                sourceViewId: sourceViewId,
+                preferredLayout: preferredLayout
+            )
+
+        case let .blocked(message):
+            clearPendingSaveAsSource(sourceViewId)
+            _ = persistPendingSaveAsLedger()
+            recordError(UiError(code: .invalidArgument, message: message))
+            return nil
+
+        case let .failed(err):
+            if pendingBeforeClose {
+                markPendingSaveAsSource(sourceViewId)
+            } else {
+                clearPendingSaveAsSource(sourceViewId)
+            }
+            _ = persistPendingSaveAsLedger()
+            recordError(err)
+            return nil
+
+        case .timedOut:
+            // P1-4: Check whether Save-As actually failed deterministically or committed right as timeout fired!
+            if case let .error(err) = snapshotBeforeClose?.phase {
+                if pendingBeforeClose {
+                    markPendingSaveAsSource(sourceViewId)
+                } else {
+                    clearPendingSaveAsSource(sourceViewId)
+                }
+                _ = persistPendingSaveAsLedger()
+                recordError(err)
+                return nil
+            }
+            if !pendingBeforeClose {
+                // Pending command already settled in Rust (e.g. `SavedAs` committed right as timeout fired!).
+                // Reload catalog and recognize the newly committed ViewRecord so the user never creates a duplicate!
+                clearPendingSaveAsSource(sourceViewId)
+                _ = persistPendingSaveAsLedger()
+                await reloadViewsCatalog()
+                let persistedNow = viewsCatalog.persisted
+                let newlyAdded = persistedNow.filter { !knownViewIdsBefore.contains($0.itemId) }
+                let matchedByName: ViewRecord? = newlyAdded.first { record in
+                    guard let expectedSavedName else { return true }
+                    return record.spec.name == expectedSavedName
+                }
+                let matchedFallback: ViewRecord?
+                if let matchedByName {
+                    matchedFallback = matchedByName
+                } else if let lastAdded = newlyAdded.last {
+                    matchedFallback = lastAdded
+                } else if snapshotBeforeClose?.phase == .saved, let expectedSavedName {
+                    matchedFallback = persistedNow.last { $0.spec.name == expectedSavedName }
+                } else {
+                    matchedFallback = nil
+                }
+                if let matched = matchedFallback {
+                    return await finalizeSavedAsViewRecord(
+                        matched,
+                        sourceViewId: sourceViewId,
+                        preferredLayout: preferredLayout
+                    )
+                }
+                if snapshotBeforeClose?.phase == .saved {
                     return nil
                 }
-                let first = await group.next() ?? nil
-                factTask.cancel()
-                group.cancelAll()
-                return first
             }
-            if let record {
-                await reloadViewsCatalog()
-                let newTabId = "tab-saveas-\(record.itemId)-\(UUIDv7.generate().prefix(8))"
-                _ = await dispatchWorkspace(.addViewTab(
-                    tabId: newTabId,
-                    viewId: record.itemId,
-                    title: record.spec.name,
-                    layout: preferredLayout ?? record.spec.presentation.layout,
-                    select: true
+            // Preserve the exact pending `command_id` in the ledger for reconnect/retry reconciliation (F03)!
+            markPendingSaveAsSource(sourceViewId)
+            let persistedOk = persistPendingSaveAsLedger()
+            if persistedOk {
+                recordError(UiError(
+                    code: .deadlineExceeded,
+                    message: "Save As timed out — pending command preserved for reconciliation."
+                ))
+            } else {
+                recordError(UiError(
+                    code: .internal,
+                    message: "Save As timed out and failed to persist pending Save-As ledger to disk."
                 ))
             }
-            return record
-        } catch {
-            recordError(error)
+            return nil
+
+        case .cancelled:
+            if pendingBeforeClose {
+                markPendingSaveAsSource(sourceViewId)
+            }
+            _ = persistPendingSaveAsLedger()
             return nil
         }
     }
@@ -2075,6 +2890,55 @@ final class UiHostController {
         do {
             let json = try UiJson.encode(intent)
             let envelope = try await driver.dispatchJson(intentJson: json)
+            applyMediaStageEnvelope(paneId: paneId, envelope: envelope)
+            return mediaStageSnapshots[paneId]
+        } catch {
+            recordError(error)
+            return mediaStageSnapshots[paneId]
+        }
+    }
+
+    /// Arms a pending restored pause position on Rust `TroveUiMediaStage` so transient `0` cannot clobber it (B05).
+    @discardableResult
+    func armMediaStageRestorePosition(paneId: String, positionMs: UInt64) async -> MediaStageSnapshot? {
+        guard !isClosed, !isAuthorizationRevoked else { return mediaStageSnapshots[paneId] }
+        let driver: any UiMediaStageDriver
+        if let existing = mediaStageDrivers[paneId] {
+            driver = existing
+        } else {
+            do {
+                _ = try ensureMediaStageSession(paneId: paneId)
+                guard let opened = mediaStageDrivers[paneId] else { return nil }
+                driver = opened
+            } catch {
+                recordError(error)
+                return nil
+            }
+        }
+        do {
+            let envelope = try await driver.armRestorePosition(positionMs: positionMs)
+            applyMediaStageEnvelope(paneId: paneId, envelope: envelope)
+            return mediaStageSnapshots[paneId]
+        } catch {
+            recordError(error)
+            return mediaStageSnapshots[paneId]
+        }
+    }
+
+    /// Confirms that real playback reached/settled at the restored position for `mediaGeneration` (B05 / P1-5).
+    @discardableResult
+    func notifyMediaStageRestorePositionSettled(
+        paneId: String,
+        mediaGeneration: UInt64,
+        positionMs: UInt64
+    ) async -> MediaStageSnapshot? {
+        guard !isClosed, !isAuthorizationRevoked else { return mediaStageSnapshots[paneId] }
+        guard let driver = mediaStageDrivers[paneId] else { return mediaStageSnapshots[paneId] }
+        do {
+            let envelope = try await driver.restorePositionSettled(
+                mediaGeneration: mediaGeneration,
+                positionMs: positionMs
+            )
             applyMediaStageEnvelope(paneId: paneId, envelope: envelope)
             return mediaStageSnapshots[paneId]
         } catch {
@@ -2454,6 +3318,89 @@ final class UiHostController {
         }
     }
 
+    /// Connects a dedicated paired `TroveLibrary` for an independent remote sync peer using an
+    /// isolated `<mediaCacheRoot>/remote-sync/<sanitizedId>` cache directory and attaches it (E01 / P1-1).
+    /// Serialized per role: reuses an identical live connection without reopening, and drains/closes
+    /// any previous remote sync handle BEFORE opening a replacement so `weft-file-cache` never hits `Busy`.
+    @discardableResult
+    func attachRemoteSyncEndpoint(
+        remoteNodeId: String,
+        remotePairingId: String,
+        platformSock: String,
+        managementSock: String?,
+        workspaceId: String,
+        fileGrantToken: String? = nil,
+        mediaCacheRoot: String? = nil
+    ) async throws -> TargetStatusSnapshot {
+        try await remoteSyncAttachLock.withLock {
+            guard !isClosed, !isAuthorizationRevoked else { throw UiHostError.alreadyClosed }
+            let baseCacheRoot = mediaCacheRoot
+                ?? launchConfiguration?.mediaCacheRoot
+                ?? FileManager.default.temporaryDirectory.appendingPathComponent("TroveMediaCache").path
+            let trimmedPairing = remotePairingId.trimmingCharacters(in: .whitespacesAndNewlines)
+            let roleId = trimmedPairing.isEmpty ? remoteNodeId : trimmedPairing
+            let role = TroveMediaCacheRole.remoteSync(identifier: roleId)
+            let isolatedCacheRoot = try TroveLaunchConfiguration.ensureIsolatedMediaCacheDirectory(
+                baseRoot: baseCacheRoot,
+                role: role
+            )
+            let effectiveGrant = fileGrantToken ?? launchConfiguration?.fileGrantToken
+            let key = AttachedEndpointKey(
+                role: role,
+                platformSock: platformSock,
+                managementSock: managementSock,
+                workspaceId: workspaceId,
+                pairingId: remotePairingId,
+                nodeId: remoteNodeId,
+                token: nil,
+                fileGrantToken: effectiveGrant,
+                isolatedCacheRoot: isolatedCacheRoot
+            )
+
+            // P1-1: Identical endpoint already live -> reuse without reopening `weft-file-cache`!
+            if attachedRemoteSyncEndpointKey == key, remoteSyncLibrary != nil {
+                return refreshTargetStatus() ?? targetStatus ?? TargetStatusSnapshot()
+            }
+
+            // P1-1: Endpoint changed -> drain & close old remote sync library BEFORE opening new cache lock!
+            if remoteSyncLibrary != nil || auxiliaryRemoteSyncCloser != nil {
+                _ = await detachRemoteSyncLibrary()
+            }
+
+            let remoteLib: TroveLibrary
+            if let connector = remoteSyncLibraryConnector {
+                remoteLib = try await connector(
+                    platformSock,
+                    managementSock,
+                    workspaceId,
+                    effectiveGrant,
+                    isolatedCacheRoot,
+                    remotePairingId
+                )
+            } else {
+                remoteLib = try await TroveLibrary.connectDaemon(
+                    platformSock: platformSock,
+                    managementSock: managementSock,
+                    workspaceId: workspaceId,
+                    fileGrantToken: effectiveGrant,
+                    mediaCacheRoot: isolatedCacheRoot,
+                    location: .pair(pairingId: remotePairingId)
+                )
+            }
+            do {
+                let status = try await attachRemoteSyncLibrary(
+                    remoteNodeId: remoteNodeId,
+                    remoteLibrary: remoteLib
+                )
+                attachedRemoteSyncEndpointKey = key
+                return status
+            } catch {
+                _ = try? await remoteLib.close()
+                throw error
+            }
+        }
+    }
+
     @discardableResult
     func attachRemoteSyncLibrary(
         remoteNodeId: String,
@@ -2495,6 +3442,7 @@ final class UiHostController {
         do {
             let json = try await appDriver.detachRemoteSyncLibrary()
             remoteSyncLibrary = nil
+            attachedRemoteSyncEndpointKey = nil
             if let closer = auxiliaryRemoteSyncCloser {
                 auxiliaryRemoteSyncCloser = nil
                 let outcome = try await closer.closeAuxiliaryLibrary()
@@ -2650,7 +3598,9 @@ final class UiHostController {
     }
 
     /// Connects a dedicated paired `TroveLibrary` for an independent remote management execution node
-    /// and attaches it via `attachManagementPairedLibrary` (P1-2).
+    /// and attaches it via `attachManagementPairedLibrary` (E01 / P1-1 / P1-2).
+    /// Serialized per role: reuses an identical live connection without reopening, and drains/closes
+    /// any previous paired management handle BEFORE opening a replacement so `weft-file-cache` never hits `Busy`.
     @discardableResult
     func attachManagementPairedEndpoint(
         managementNodeId: String,
@@ -2662,43 +3612,82 @@ final class UiHostController {
         fileGrantToken: String? = nil,
         mediaCacheRoot: String? = nil
     ) async throws -> any UiManagementDriver {
-        guard !isClosed, !isAuthorizationRevoked else { throw UiHostError.managementUnavailable }
-        if let status = targetStatus, !status.remoteManagementAuthorized {
-            throw UiError(code: .permissionDenied, message: "Remote management authorization is disabled.")
-        }
-        let cacheRoot = mediaCacheRoot
-            ?? launchConfiguration?.mediaCacheRoot
-            ?? FileManager.default.temporaryDirectory.appendingPathComponent("TroveMediaCache").path
-        let pairedLib: TroveLibrary
-        if let connector = pairedManagementLibraryConnector {
-            pairedLib = try await connector(
-                platformSock,
-                managementSock,
-                workspaceId,
-                fileGrantToken ?? launchConfiguration?.fileGrantToken,
-                cacheRoot,
-                managementPairingId
+        try await managementPairedAttachLock.withLock {
+            guard !isClosed, !isAuthorizationRevoked else { throw UiHostError.managementUnavailable }
+            if let status = targetStatus, !status.remoteManagementAuthorized {
+                throw UiError(code: .permissionDenied, message: "Remote management authorization is disabled.")
+            }
+            let baseCacheRoot = mediaCacheRoot
+                ?? launchConfiguration?.mediaCacheRoot
+                ?? FileManager.default.temporaryDirectory.appendingPathComponent("TroveMediaCache").path
+            let trimmedPairing = managementPairingId.trimmingCharacters(in: .whitespacesAndNewlines)
+            let roleId = trimmedPairing.isEmpty ? managementNodeId : trimmedPairing
+            let role = TroveMediaCacheRole.pairedManagement(identifier: roleId)
+            let isolatedCacheRoot = try TroveLaunchConfiguration.ensureIsolatedMediaCacheDirectory(
+                baseRoot: baseCacheRoot,
+                role: role
             )
-        } else {
-            pairedLib = try await TroveLibrary.connectDaemon(
+            let effectiveGrant = fileGrantToken ?? launchConfiguration?.fileGrantToken
+            let key = AttachedEndpointKey(
+                role: role,
                 platformSock: platformSock,
                 managementSock: managementSock,
                 workspaceId: workspaceId,
-                fileGrantToken: fileGrantToken ?? launchConfiguration?.fileGrantToken,
-                mediaCacheRoot: cacheRoot,
-                location: .pair(pairingId: managementPairingId)
+                pairingId: managementPairingId,
+                nodeId: managementNodeId,
+                token: managementToken,
+                fileGrantToken: effectiveGrant,
+                isolatedCacheRoot: isolatedCacheRoot
             )
-        }
-        do {
-            return try await attachManagementPairedLibrary(
-                managementNodeId: managementNodeId,
-                pairedLibrary: pairedLib,
-                managementToken: managementToken,
-                workspaceId: workspaceId
-            )
-        } catch {
-            _ = try? await pairedLib.close()
-            throw error
+
+            // P1-1: Identical paired management endpoint already live -> reuse without reopening `weft-file-cache`!
+            if attachedManagementPairedEndpointKey == key,
+               attachedManagementMode == .remotePaired,
+               managementPairedLibrary != nil,
+               let existingDriver = managementDriver
+            {
+                _ = refreshTargetStatus()
+                return existingDriver
+            }
+
+            // P1-1: Endpoint changed -> drain & close old paired management library BEFORE opening new cache lock!
+            if managementPairedLibrary != nil || auxiliaryManagementPairedCloser != nil || attachedManagementMode == .remotePaired {
+                await detachManagementSession()
+            }
+
+            let pairedLib: TroveLibrary
+            if let connector = pairedManagementLibraryConnector {
+                pairedLib = try await connector(
+                    platformSock,
+                    managementSock,
+                    workspaceId,
+                    effectiveGrant,
+                    isolatedCacheRoot,
+                    managementPairingId
+                )
+            } else {
+                pairedLib = try await TroveLibrary.connectDaemon(
+                    platformSock: platformSock,
+                    managementSock: managementSock,
+                    workspaceId: workspaceId,
+                    fileGrantToken: effectiveGrant,
+                    mediaCacheRoot: isolatedCacheRoot,
+                    location: .pair(pairingId: managementPairingId)
+                )
+            }
+            do {
+                let driver = try await attachManagementPairedLibrary(
+                    managementNodeId: managementNodeId,
+                    pairedLibrary: pairedLib,
+                    managementToken: managementToken,
+                    workspaceId: workspaceId
+                )
+                attachedManagementPairedEndpointKey = key
+                return driver
+            } catch {
+                _ = try? await pairedLib.close()
+                throw error
+            }
         }
     }
 
@@ -2796,6 +3785,7 @@ final class UiHostController {
         attachedManagementMode = .none
         managementPairedLibrary = nil
         auxiliaryManagementPairedCloser = nil
+        attachedManagementPairedEndpointKey = nil
         managementSnapshot = nil
         lastSyncedJobsBadge = nil
         for observer in managementClearedObservers.values {
@@ -3277,6 +4267,27 @@ final class UiHostController {
                 for observer in viewActionRequestedObservers.values {
                     observer(requested)
                 }
+                // A05: Execute row-level actions (e.g. `work.rate`, `work.clearRating`) through `ActionCenter`
+                // and settle the view's pending command token once dispatched!
+                if let rowId = requested.rowId,
+                   !rowId.isEmpty,
+                   requested.actionKey != "view.rerandomize",
+                   requested.actionKey != "rerandomize"
+                {
+                    let payloadJson = pendingRowActionPayloads.removeValue(forKey: requested.commandId)
+                    if requested.actionKey == "item.open" || requested.actionKey == "item.preview" {
+                        _ = await dispatchView(sessionId: sessionId, .openMedia(rowId: rowId, memberIndex: nil))
+                    } else {
+                        _ = await dispatchViewRowAction(
+                            sessionId: sessionId,
+                            rowId: rowId,
+                            actionKey: requested.actionKey,
+                            commandId: requested.commandId,
+                            payloadJson: payloadJson
+                        )
+                    }
+                    _ = await dispatchView(sessionId: sessionId, .actionSettled(commandId: requested.commandId))
+                }
             }
 
         case "view_re_randomized":
@@ -3290,6 +4301,9 @@ final class UiHostController {
         case "action_failed":
             if let failed = try? UiJson.decode(ViewActionFailedFact.self, from: fact.json) {
                 recordError(failed.error)
+                for observer in viewActionFailedObservers[sessionId, default: [:]].values {
+                    observer(failed)
+                }
             }
 
         case "work_excluded_by_filter":
@@ -3395,6 +4409,11 @@ final class UiHostController {
             guard let conflict = try? UiJson.decode(ConflictRequiresReloadFact.self, from: fact.json) else { return }
             for observer in conflictObservers.values {
                 observer(conflict)
+            }
+
+        case "command_rejected":
+            if let rejected = try? UiJson.decode(ActionCommandRejectedFact.self, from: fact.json) {
+                recordError(rejected.error)
             }
 
         default:
@@ -3580,6 +4599,9 @@ final class UiHostController {
             participant.value?.pauseMediaFromWorkspace()
         }
         _ = await dispatchAction(.reconcilePending)
+        if permissionsInitialized && !isReadOnlyEnforced {
+            await reconcileAllPendingSaveAs()
+        }
     }
 
     // MARK: - Cooperative Resource Drain & Close
@@ -3758,6 +4780,9 @@ final class UiHostController {
         coreTasks.forEach { $0.cancel() }
         coreTasks.removeAll()
 
+        // Persist any unresolved Save-As ledger entries atomically before closing TroveUiApp (F03).
+        _ = persistPendingSaveAsLedger()
+
         // 4. Close TroveUiApp and all owned / auxiliary TroveLibrary handles (reporting ALL close errors, P1-10!).
         do {
             let appReport = try await appDriver.close()
@@ -3767,6 +4792,8 @@ final class UiHostController {
         }
 
         remoteSyncLibrary = nil
+        attachedRemoteSyncEndpointKey = nil
+        attachedManagementPairedEndpointKey = nil
         if let remoteCloser = auxiliaryRemoteSyncCloser {
             auxiliaryRemoteSyncCloser = nil
             do {

@@ -21,6 +21,9 @@ final class InspectorViewController: UIViewController {
     private(set) var currentSnapshot: InspectorSnapshot = .init()
     private(set) var currentActionCenter: ActionCenterSnapshot = .init()
     private(set) var activeConflict: ConflictRequiresReloadFact?
+    private(set) var inFlightUndoOriginalCommandId: String?
+    private(set) var inFlightUndoNewCommandId: String?
+    private var consumedUndoOriginalCommandIds: Set<String> = []
     /// Exact newly added/updated member/file IDs highlighted when inspecting a D06 batch view row.
     var highlightedMemberIds: Set<String> = [] {
         didSet {
@@ -167,6 +170,10 @@ final class InspectorViewController: UIViewController {
         !undoRow.isHidden
     }
 
+    var isUndoButtonEnabled: Bool {
+        undoButton.isEnabled && !undoRow.isHidden
+    }
+
     var isConflictPromptVisible: Bool {
         !conflictRow.isHidden
     }
@@ -192,12 +199,66 @@ final class InspectorViewController: UIViewController {
 
     @discardableResult
     func triggerUndo() -> Bool {
-        guard let token = currentActionCenter.latestUndo else { return false }
+        guard let token = currentActionCenter.latestUndo,
+              inFlightUndoOriginalCommandId == nil,
+              !consumedUndoOriginalCommandIds.contains(token.originalCommandId)
+        else { return false }
         let cmdId = UUIDv7.generate()
-        Task { @MainActor in
-            _ = await host.dispatchAction(.dispatchUndo(newCommandId: cmdId, undoToken: token))
+        inFlightUndoOriginalCommandId = token.originalCommandId
+        inFlightUndoNewCommandId = cmdId
+        undoButton.isEnabled = false
+        undoButton.alpha = 0.45
+        Task { @MainActor [weak self] in
+            await self?.executeUndo(token: token, newCommandId: cmdId)
         }
         return true
+    }
+
+    /// Awaited Undo trigger ensuring the token stays disabled while Pending/Queued and is consumed once terminal (A06 / P1-7).
+    @discardableResult
+    func triggerUndoAndAwait() async -> Bool {
+        guard let token = currentActionCenter.latestUndo,
+              inFlightUndoOriginalCommandId == nil,
+              !consumedUndoOriginalCommandIds.contains(token.originalCommandId)
+        else { return false }
+        let cmdId = UUIDv7.generate()
+        inFlightUndoOriginalCommandId = token.originalCommandId
+        inFlightUndoNewCommandId = cmdId
+        undoButton.isEnabled = false
+        undoButton.alpha = 0.45
+        return await executeUndo(token: token, newCommandId: cmdId)
+    }
+
+    @discardableResult
+    private func executeUndo(token: UndoToken, newCommandId: String) async -> Bool {
+        let updated = await host.dispatchAction(.dispatchUndo(newCommandId: newCommandId, undoToken: token))
+        let snap = updated ?? currentActionCenter
+        applyActionCenterSnapshot(snap)
+
+        // P1-7: Real Rust `ActionCenter.dispatchUndo` enqueues async work and returns a Pending/Queued snapshot
+        // while keeping `latestUndo` populated until terminal receipt! Keep `inFlightUndoOriginalCommandId` armed
+        // (and `undoButton` disabled!) until a subsequent terminal snapshot clears/settles the Undo command.
+        if let record = snap.commands[newCommandId], !record.status.isTerminal {
+            return true
+        }
+
+        let stillHasSameToken = snap.latestUndo?.originalCommandId == token.originalCommandId
+        if inFlightUndoOriginalCommandId == token.originalCommandId {
+            inFlightUndoOriginalCommandId = nil
+            inFlightUndoNewCommandId = nil
+        }
+        if !stillHasSameToken {
+            consumedUndoOriginalCommandIds.insert(token.originalCommandId)
+            applyActionCenterSnapshot(snap)
+            return true
+        }
+        if let record = snap.commands[newCommandId], case .succeeded = record.status {
+            consumedUndoOriginalCommandIds.insert(token.originalCommandId)
+            applyActionCenterSnapshot(snap)
+            return true
+        }
+        applyActionCenterSnapshot(snap)
+        return false
     }
 
     // MARK: - UI Construction
@@ -682,15 +743,48 @@ final class InspectorViewController: UIViewController {
 
     private func applyActionCenterSnapshot(_ snapshot: ActionCenterSnapshot) {
         currentActionCenter = snapshot
-        if let undo = snapshot.latestUndo {
+
+        // P1-7: Track in-flight Undo command strictly until terminal state or cleared/replaced `latestUndo`!
+        if let origId = inFlightUndoOriginalCommandId {
+            let tokenClearedOrReplaced = snapshot.latestUndo?.originalCommandId != origId
+            let cmdRecord = inFlightUndoNewCommandId.flatMap { snapshot.commands[$0] }
+            if tokenClearedOrReplaced {
+                consumedUndoOriginalCommandIds.insert(origId)
+                inFlightUndoOriginalCommandId = nil
+                inFlightUndoNewCommandId = nil
+            } else if let cmdRecord, cmdRecord.status.isTerminal {
+                if case .succeeded = cmdRecord.status {
+                    consumedUndoOriginalCommandIds.insert(origId)
+                }
+                inFlightUndoOriginalCommandId = nil
+                inFlightUndoNewCommandId = nil
+            }
+        }
+
+        if let undo = snapshot.latestUndo,
+           !consumedUndoOriginalCommandIds.contains(undo.originalCommandId)
+        {
             undoRow.isHidden = false
             undoLabel.text = "Updated rating (\(undo.workId))"
+            let inFlight = (inFlightUndoOriginalCommandId == undo.originalCommandId)
+            undoButton.isEnabled = !inFlight
+            undoButton.alpha = inFlight ? 0.45 : 1.0
         } else {
+            if snapshot.latestUndo == nil {
+                inFlightUndoOriginalCommandId = nil
+                inFlightUndoNewCommandId = nil
+            }
             undoRow.isHidden = true
+            undoButton.isEnabled = false
+            undoButton.alpha = 0.45
         }
     }
 
     private func applyConflict(_ fact: ConflictRequiresReloadFact) {
+        if let newCmdId = inFlightUndoNewCommandId, fact.commandId == newCmdId {
+            inFlightUndoOriginalCommandId = nil
+            inFlightUndoNewCommandId = nil
+        }
         activeConflict = fact
         conflictRow.isHidden = false
         conflictLabel.text = "Conflict on \(fact.targetEntityId): \(fact.reason)"

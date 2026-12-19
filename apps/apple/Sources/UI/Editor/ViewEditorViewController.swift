@@ -220,10 +220,48 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
         _ = await dispatch(.save(commandId: commandId))
     }
 
+    private func hasPendingSaveAs() -> Bool {
+        if currentSnapshot?.pendingSaveAs != nil {
+            return true
+        }
+        if let json = try? driver.pendingSaveAsJson(),
+           !json.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        {
+            return true
+        }
+        return false
+    }
+
     func triggerSaveAs(newName: String) async {
         let trimmed = newName.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
+        guard !host.isReadOnlyEnforced else { return }
+        // F03: If an unresolved Save-As is already tracked in the shared ledger, reconcile the original
+        // `command_id` instead of minting a duplicate view!
+        if hasPendingSaveAs() {
+            await triggerReconcilePendingSaveAs()
+            return
+        }
         _ = await dispatch(.saveAs(newName: trimmed))
+        _ = host.persistPendingSaveAsLedger()
+    }
+
+    /// Reconciles an unresolved Save-As command retained across timeout/cancel/reopen (F03 / P0-1).
+    func triggerReconcilePendingSaveAs() async {
+        guard !isClosed else { return }
+        // P0-1: Never replay a pending Save-As write while read-only ceiling or write-views restriction is active!
+        guard host.permissionsInitialized,
+              !host.isReadOnlyEnforced,
+              currentSnapshot?.permissions.canWriteViews != false
+        else { return }
+        do {
+            let envelope = try await driver.reconcilePendingSaveAs()
+            applyEnvelope(envelope)
+            _ = host.persistPendingSaveAsLedger()
+        } catch {
+            validationBannerView.isHidden = false
+            validationBannerLabel.text = "Pending Save-As reconcile error: \(error.localizedDescription)"
+        }
     }
 
     /// Explicit "Overwrite Remote with Local" resolution (3B-P1-10).
@@ -259,6 +297,7 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
             host.unregisterActiveViewEditorInvalidator(invToken)
         }
         _ = try? await driver.close()
+        host.persistPendingSaveAsLedger()
         // 3B-P1-19: Invoke and clear callbacks to guarantee zero retained references after close.
         let dismissed = onDismissed
         onDismissed = nil
@@ -296,6 +335,17 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
                 }
             } catch {}
         })
+        // F03 / P0-1: If reopening an editor whose shared ledger holds an unresolved Save-As awaiting reconcile,
+        // automatically reconcile using the original preserved `command_id` ONLY when writes are permitted!
+        if host.permissionsInitialized,
+           !host.isReadOnlyEnforced,
+           currentSnapshot?.permissions.canWriteViews != false,
+           (currentSnapshot?.pendingSaveAs?.awaitingReconcile == true || hasPendingSaveAs())
+        {
+            streamTasks.append(Task { @MainActor [weak self] in
+                await self?.triggerReconcilePendingSaveAs()
+            })
+        }
     }
 
     private func applyEnvelope(_ envelope: UiSnapshotEnvelope) {
@@ -341,6 +391,7 @@ final class ViewEditorViewController: UIViewController, UIAdaptivePresentationCo
             await closeEditorAndDismiss()
 
         case let .savedAsNewView(_, record, openUnpinnedTab):
+            host.persistPendingSaveAsLedger()
             await host.reloadViewsCatalog()
             if openUnpinnedTab {
                 let tabId = "tab-saveas-\(record.itemId)-\(UUIDv7.generate().prefix(8))"

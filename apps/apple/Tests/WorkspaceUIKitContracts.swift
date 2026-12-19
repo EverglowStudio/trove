@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import TroveFfiApple
 import UIKit
@@ -407,6 +408,8 @@ private final class ContractWorkspaceDriver: UiWorkspaceDriver, @unchecked Senda
                     let posMs = (obj["position_ms"] as? UInt64) ?? UInt64((obj["position_ms"] as? Int) ?? 0)
                     let isPlaying = (obj["is_playing"] as? Bool) ?? false
                     let activateAudio = (obj["activate_audio"] as? Bool) ?? false
+                    let positionIsExplicit = (obj["position_is_explicit"] as? Bool) ?? false
+                    let restorePending = (obj["restore_pending"] as? Bool) ?? false
                     let decodedBinding: MediaPaneBinding?
                     if let bObj = obj["binding"], !(bObj is NSNull),
                        let bData = try? JSONSerialization.data(withJSONObject: bObj)
@@ -420,9 +423,15 @@ private final class ContractWorkspaceDriver: UiWorkspaceDriver, @unchecked Senda
                     let updatedRoot = Self.updateMediaPane(in: tab.root, paneId: paneId) { media in
                         updatedUserMuted = media.userMuted
                         updatedVolume = media.volume
+                        let effectivePosition: UInt64
+                        if posMs == 0 && media.positionMs > 0 && (restorePending || !positionIsExplicit) && (decodedBinding?.fileId == media.binding?.fileId || decodedBinding == nil) {
+                            effectivePosition = media.positionMs
+                        } else {
+                            effectivePosition = posMs
+                        }
                         return MediaPaneState(
                             binding: decodedBinding ?? media.binding,
-                            positionMs: posMs,
+                            positionMs: effectivePosition,
                             isPlaying: isPlaying,
                             wasPlayingBeforeLeave: media.wasPlayingBeforeLeave,
                             playerPinned: media.playerPinned,
@@ -742,14 +751,27 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
         var preSearchSelection: String?
         var preSearchAnchor: ViewAnchor?
         var preSearchLayout: ViewLayout = .list
+        var preSearchColumnNavigator: ColumnNavigatorSnapshot?
+        var preSearchRows: [ViewRow] = []
         var receivedIntents: [String] = []
         var receivedRemovedFromFilterPatches: [Bool] = []
         var rerandomizeCount: Int = 0
         var pagedDataset: [ViewRow] = []
+        var searchPagedDataset: [ViewRow] = []
+        var columnPagedDatasets: [Int: [ViewRow]] = [:]
+        var columnWindowStartPage: [Int: Int] = [:]
+        var columnWindowPageCount: [Int: Int] = [:]
         var pageSize: Int = 64
         var maxResidentPages: Int = 3
         var windowStartPage: Int = 0
         var windowPageCount: Int = 1
+        var searchWindowStartPage: Int = 0
+        var searchWindowPageCount: Int = 1
+        var reportedViewportAnchors: [(firstVisibleRowId: String?, visibleCount: Int, pixelOffset: Double?)] = []
+        var latestViewportAnchor: ViewportAnchorState?
+        var reRandomizeRuleRequests: [(commandId: String, ruleKey: String?, scope: [String]?, orderIndex: Int?, expectedVersion: ItemVersion?)] = []
+        var nextReRandomizeConflictMessage: String?
+        var resetColumnToPage1OnExitSearch: Bool = false
         var onRerandomized: (@Sendable (Int) -> Void)?
     }
 
@@ -760,19 +782,75 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
     init(
         initial: ViewSnapshot,
         pagedDataset: [ViewRow] = [],
+        searchPagedDataset: [ViewRow] = [],
+        columnPagedDatasets: [Int: [ViewRow]] = [:],
         pageSize: Int = 64,
         maxResidentPages: Int = 3
     ) {
+        var colStart: [Int: Int] = [:]
+        var colCount: [Int: Int] = [:]
+        if let nav = initial.columnNavigator {
+            for col in nav.columns {
+                colStart[col.columnIndex] = col.windowStartIndex
+                colCount[col.columnIndex] = max(1, (col.rows.count + pageSize - 1) / pageSize)
+            }
+        }
         self.box = LockedBox(State(
             revision: 1,
             snapshot: initial,
             persistedWideColumns: initial.listColumns.visibleColumns,
             pagedDataset: pagedDataset,
+            searchPagedDataset: searchPagedDataset,
+            columnPagedDatasets: columnPagedDatasets,
+            columnWindowStartPage: colStart,
+            columnWindowPageCount: colCount,
             pageSize: pageSize,
             maxResidentPages: maxResidentPages,
             windowStartPage: 0,
             windowPageCount: pagedDataset.isEmpty ? 1 : max(1, (initial.rows.count + pageSize - 1) / pageSize)
         ))
+    }
+
+    var reportedViewportAnchors: [(firstVisibleRowId: String?, visibleCount: Int, pixelOffset: Double?)] {
+        box.withLock { $0.reportedViewportAnchors }
+    }
+
+    var reRandomizeRuleRequests: [(commandId: String, ruleKey: String?, scope: [String]?, orderIndex: Int?, expectedVersion: ItemVersion?)] {
+        box.withLock { $0.reRandomizeRuleRequests }
+    }
+
+    func setNextReRandomizeConflictMessage(_ message: String?) {
+        box.withLock { $0.nextReRandomizeConflictMessage = message }
+    }
+
+    func setResetColumnToPage1OnExitSearch(_ reset: Bool) {
+        box.withLock { $0.resetColumnToPage1OnExitSearch = reset }
+    }
+
+    func setViewportAnchor(
+        firstVisibleRowId: String?,
+        visibleRowIds: [String],
+        pixelOffset: Double?
+    ) async throws -> UiSnapshotEnvelope {
+        let env: UiSnapshotEnvelope = try box.withLock { s in
+            s.receivedIntents.append("set_viewport_anchor")
+            s.reportedViewportAnchors.append((firstVisibleRowId, visibleRowIds.count, pixelOffset))
+            if let first = firstVisibleRowId, !first.isEmpty {
+                let px = pixelOffset ?? s.latestViewportAnchor?.pixelOffset ?? 0.0
+                s.latestViewportAnchor = ViewportAnchorState(firstVisibleRowId: first, pixelOffset: px)
+            }
+            s.revision += 1
+            return UiSnapshotEnvelope(revision: s.revision, generation: s.snapshot.generation, json: try UiJson.encode(s.snapshot))
+        }
+        stateChannel.yield(env)
+        return env
+    }
+
+    func viewportAnchorJson() throws -> String? {
+        try box.withLock { s in
+            guard let anchor = s.latestViewportAnchor else { return nil }
+            return try UiJson.encode(anchor)
+        }
     }
 
     var persistedWideColumns: [ListColumnSpec] {
@@ -834,6 +912,10 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
             var residentPageCount = snap.residentPageCount
             var activeSortField = snap.activeSortField
             var activeSortDirection = snap.activeSortDirection
+            var readOnlyCeiling = snap.readOnlyCeiling
+            var definitionVersion = snap.definitionVersion
+            var randomOrderRules = snap.randomOrderRules
+            var title = snap.title
 
             switch kind {
             case "request_page":
@@ -882,6 +964,38 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
                     readiness: .ready,
                     restoreContext: search.restoreContext
                 )
+                if search.isActive && !s.searchPagedDataset.isEmpty {
+                    s.searchWindowStartPage = 0
+                    s.searchWindowPageCount = 1
+                    let endIdx = min(s.searchPagedDataset.count, s.pageSize)
+                    rows = Array(s.searchPagedDataset[0..<endIdx])
+                    hasPrevious = false
+                    hasNext = endIdx < s.searchPagedDataset.count
+                    residentPageCount = 1
+                    phase = rows.isEmpty ? .empty : .ready
+                    if layout == .column {
+                        let searchCol = ColumnState(
+                            columnIndex: 0,
+                            title: "Search: \(search.queryText)",
+                            path: [],
+                            generation: snap.generation,
+                            rows: rows,
+                            selection: selection,
+                            hasMore: hasNext,
+                            hasPrev: hasPrevious,
+                            windowStartIndex: 0,
+                            residentPageCount: 1,
+                            anchor: anchor,
+                            loading: false
+                        )
+                        colNav = ColumnNavigatorSnapshot(
+                            breadcrumbCollapsedAncestors: [],
+                            visibleColumnIndices: [0],
+                            columns: [searchCol],
+                            inspectorFile: nil
+                        )
+                    }
+                }
 
             case "open_media":
                 if let rowId = obj["row_id"] as? String,
@@ -1017,6 +1131,8 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
                     s.preSearchSelection = selection
                     s.preSearchAnchor = anchor
                     s.preSearchLayout = layout
+                    s.preSearchColumnNavigator = colNav
+                    s.preSearchRows = rows
                 }
                 search = SearchUiState(isActive: search.isActive, inputExpanded: true, queryText: search.queryText, readiness: search.readiness, restoreContext: nil)
 
@@ -1032,6 +1148,41 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
                 selection = s.preSearchSelection
                 anchor = s.preSearchAnchor
                 layout = s.preSearchLayout
+                if let savedCols = s.preSearchColumnNavigator {
+                    if s.resetColumnToPage1OnExitSearch {
+                        // Simulate real Rust ExitSearch resetting deep active column back to Page 1 (rows 0..<pageSize)!
+                        let resetCols: [ColumnState] = savedCols.columns.map { col in
+                            if let dataset = s.columnPagedDatasets[col.columnIndex], !dataset.isEmpty {
+                                s.columnWindowStartPage[col.columnIndex] = 0
+                                s.columnWindowPageCount[col.columnIndex] = 1
+                                let firstEnd = min(dataset.count, s.pageSize)
+                                return ColumnState(
+                                    columnIndex: col.columnIndex, title: col.title, path: col.path,
+                                    directoryKey: col.directoryKey, generation: col.generation + 1,
+                                    rows: Array(dataset[0..<firstEnd]),
+                                    selection: col.selection,
+                                    cursor: firstEnd < dataset.count ? "cursor-\(firstEnd)" : nil,
+                                    hasMore: firstEnd < dataset.count,
+                                    prevCursor: nil, hasPrev: false,
+                                    windowStartIndex: 0, residentPageCount: 1,
+                                    anchor: col.anchor, loading: false
+                                )
+                            }
+                            return col
+                        }
+                        colNav = ColumnNavigatorSnapshot(
+                            breadcrumbCollapsedAncestors: savedCols.breadcrumbCollapsedAncestors,
+                            visibleColumnIndices: savedCols.visibleColumnIndices,
+                            columns: resetCols,
+                            inspectorFile: savedCols.inspectorFile
+                        )
+                    } else {
+                        colNav = savedCols
+                    }
+                }
+                if !s.preSearchRows.isEmpty {
+                    rows = s.preSearchRows
+                }
                 phase = .ready
 
             case "column_select_entry":
@@ -1070,14 +1221,190 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
                     )
                 }
 
+            case "column_request_page", "column_request_prev_page":
+                let colIdx = (obj["column_index"] as? Int) ?? 0
+                let isPrev = (kind == "column_request_prev_page")
+                if search.isActive && colIdx == 0 && !s.searchPagedDataset.isEmpty {
+                    let totalPages = max(1, (s.searchPagedDataset.count + s.pageSize - 1) / s.pageSize)
+                    if isPrev {
+                        if s.searchWindowStartPage > 0 {
+                            s.searchWindowStartPage -= 1
+                            s.searchWindowPageCount = min(s.maxResidentPages, totalPages - s.searchWindowStartPage)
+                        }
+                    } else {
+                        let nextEnd = min(totalPages, s.searchWindowStartPage + s.searchWindowPageCount + 1)
+                        if nextEnd > s.searchWindowStartPage + s.searchWindowPageCount {
+                            if nextEnd - s.searchWindowStartPage > s.maxResidentPages {
+                                s.searchWindowStartPage = nextEnd - s.maxResidentPages
+                                s.searchWindowPageCount = s.maxResidentPages
+                            } else {
+                                s.searchWindowPageCount = nextEnd - s.searchWindowStartPage
+                            }
+                        }
+                    }
+                    let startIdx = s.searchWindowStartPage * s.pageSize
+                    let endIdx = min(s.searchPagedDataset.count, (s.searchWindowStartPage + s.searchWindowPageCount) * s.pageSize)
+                    rows = Array(s.searchPagedDataset[startIdx..<endIdx])
+                    hasPrevious = s.searchWindowStartPage > 0
+                    hasNext = endIdx < s.searchPagedDataset.count
+                    residentPageCount = s.searchWindowPageCount
+                    let searchCol = ColumnState(
+                        columnIndex: 0,
+                        title: "Search: \(search.queryText)",
+                        path: [],
+                        generation: snap.generation,
+                        rows: rows,
+                        selection: selection,
+                        hasMore: hasNext,
+                        hasPrev: hasPrevious,
+                        windowStartIndex: s.searchWindowStartPage,
+                        residentPageCount: s.searchWindowPageCount,
+                        anchor: anchor,
+                        loading: false
+                    )
+                    colNav = ColumnNavigatorSnapshot(
+                        breadcrumbCollapsedAncestors: [],
+                        visibleColumnIndices: [0],
+                        columns: [searchCol],
+                        inspectorFile: nil
+                    )
+                } else if let nav = colNav,
+                          let dataset = s.columnPagedDatasets[colIdx],
+                          !dataset.isEmpty,
+                          let pos = nav.columns.firstIndex(where: { $0.columnIndex == colIdx })
+                {
+                    let totalPages = max(1, (dataset.count + s.pageSize - 1) / s.pageSize)
+                    var startPage = s.columnWindowStartPage[colIdx] ?? 0
+                    var pageCount = s.columnWindowPageCount[colIdx] ?? 1
+                    if isPrev {
+                        if startPage > 0 {
+                            startPage -= 1
+                            pageCount = min(s.maxResidentPages, totalPages - startPage)
+                        }
+                    } else {
+                        let nextEnd = min(totalPages, startPage + pageCount + 1)
+                        if nextEnd > startPage + pageCount {
+                            if nextEnd - startPage > s.maxResidentPages {
+                                startPage = nextEnd - s.maxResidentPages
+                                pageCount = s.maxResidentPages
+                            } else {
+                                pageCount = nextEnd - startPage
+                            }
+                        }
+                    }
+                    s.columnWindowStartPage[colIdx] = startPage
+                    s.columnWindowPageCount[colIdx] = pageCount
+                    let startIdx = startPage * s.pageSize
+                    let endIdx = min(dataset.count, (startPage + pageCount) * s.pageSize)
+                    let oldCol = nav.columns[pos]
+                    let updatedCol = ColumnState(
+                        columnIndex: oldCol.columnIndex,
+                        title: oldCol.title,
+                        path: oldCol.path,
+                        directoryKey: oldCol.directoryKey,
+                        generation: oldCol.generation,
+                        rows: Array(dataset[startIdx..<endIdx]),
+                        selection: oldCol.selection,
+                        cursor: endIdx < dataset.count ? "cursor-\(endIdx)" : nil,
+                        hasMore: endIdx < dataset.count,
+                        prevCursor: startPage > 0 ? "prev-\(startPage)" : nil,
+                        hasPrev: startPage > 0,
+                        windowStartIndex: startPage,
+                        residentPageCount: pageCount,
+                        anchor: oldCol.anchor,
+                        loading: false
+                    )
+                    var updatedCols = nav.columns
+                    updatedCols[pos] = updatedCol
+                    colNav = ColumnNavigatorSnapshot(
+                        breadcrumbCollapsedAncestors: nav.breadcrumbCollapsedAncestors,
+                        visibleColumnIndices: nav.visibleColumnIndices,
+                        columns: updatedCols,
+                        inspectorFile: nav.inspectorFile
+                    )
+                }
+
+            case "re_randomize_rule":
+                let commandId = (obj["command_id"] as? String) ?? "cmd-rerand"
+                let ruleKey = obj["rule_key"] as? String
+                let scope = obj["scope"] as? [String]
+                let orderIndex = obj["order_index"] as? Int
+                let expectedVersion: ItemVersion?
+                if let verObj = obj["expected_version"],
+                   !(verObj is NSNull),
+                   let data = try? JSONSerialization.data(withJSONObject: verObj)
+                {
+                    expectedVersion = try? JSONDecoder().decode(ItemVersion.self, from: data)
+                } else {
+                    expectedVersion = nil
+                }
+                s.reRandomizeRuleRequests.append((commandId, ruleKey, scope, orderIndex, expectedVersion))
+                if let conflictMsg = s.nextReRandomizeConflictMessage {
+                    s.nextReRandomizeConflictMessage = nil
+                    let errJson = try UiJson.encode(UiError(code: .conflict, message: conflictMsg))
+                    emittedFacts.append(UiFactEvent(
+                        kind: "action_failed",
+                        json: #"{"session_id":"\#(snap.sessionId)","command_id":"\#(commandId)","action_key":"view.rerandomize","error":\#(errJson)}"#
+                    ))
+                } else if snap.readOnlyCeiling {
+                    let errJson = try UiJson.encode(UiError(code: .permissionDenied, message: "Read-only ceiling blocks re-randomize"))
+                    emittedFacts.append(UiFactEvent(
+                        kind: "action_failed",
+                        json: #"{"session_id":"\#(snap.sessionId)","command_id":"\#(commandId)","action_key":"view.rerandomize","error":\#(errJson)}"#
+                    ))
+                } else {
+                    s.rerandomizeCount += 1
+                    rows = Array(rows.reversed())
+                    emittedFacts.append(UiFactEvent(
+                        kind: "view_re_randomized",
+                        json: #"{"session_id":"\#(snap.sessionId)","view_id":"\#(snap.viewId)","command_id":"\#(commandId)","scope":\#(try UiJson.encode(scope ?? [])),"new_seed":"seed-\#(s.rerandomizeCount)","new_version":[]}"#
+                    ))
+                }
+
+            case "set_read_only_ceiling":
+                readOnlyCeiling = (obj["read_only"] as? Bool) ?? false
+
+            case "definition_versioned_refreshed":
+                if let verObj = obj["definition_version"],
+                   !(verObj is NSNull),
+                   let data = try? JSONSerialization.data(withJSONObject: verObj),
+                   let decodedVer = try? JSONDecoder().decode(ItemVersion.self, from: data)
+                {
+                    definitionVersion = decodedVer
+                }
+                if let specObj = obj["spec"],
+                   !(specObj is NSNull),
+                   let data = try? JSONSerialization.data(withJSONObject: specObj),
+                   let decodedSpec = try? UiJson.decode(ViewSpec.self, from: String(decoding: data, as: UTF8.self))
+                {
+                    title = decodedSpec.name
+                    var extractedRules: [RandomOrderRuleDescriptor] = []
+                    for (idx, order) in decodedSpec.query.orders.enumerated() {
+                        if case let .random(seed) = order.kind {
+                            let scope = order.scope
+                            let fp = String(seed.prefix(16))
+                            extractedRules.append(RandomOrderRuleDescriptor(
+                                ruleKey: "scope:\(scope.joined(separator: "/")):seed:\(fp)",
+                                orderIndex: idx,
+                                scope: scope,
+                                seedFingerprint: fp
+                            ))
+                        }
+                    }
+                    if !extractedRules.isEmpty {
+                        randomOrderRules = extractedRules
+                    }
+                }
+
             default:
                 break
             }
 
             snap = ViewSnapshot(
-                sessionId: snap.sessionId, viewId: snap.viewId, title: snap.title, sourceKind: snap.sourceKind,
+                sessionId: snap.sessionId, viewId: snap.viewId, title: title, sourceKind: snap.sourceKind,
                 generation: snap.generation, revision: s.revision + 1, readVersion: snap.readVersion,
-                phase: phase, capabilities: snap.capabilities, readOnlyCeiling: snap.readOnlyCeiling,
+                definitionVersion: definitionVersion,
+                phase: phase, capabilities: snap.capabilities, readOnlyCeiling: readOnlyCeiling,
                 layout: layout, path: snap.path,
                 activeSortField: activeSortField, activeSortDirection: activeSortDirection,
                 sections: snap.sections, rows: rows, selection: selection, anchor: anchor,
@@ -1087,7 +1414,8 @@ private final class ContractViewDriver: UiViewDriver, @unchecked Sendable {
                 search: search, columnNavigator: colNav, listColumns: cols,
                 resolvedMedia: snap.resolvedMedia, mediaError: snap.mediaError,
                 lastRefreshError: snap.lastRefreshError,
-                batchContext: snap.batchContext
+                batchContext: snap.batchContext,
+                randomOrderRules: randomOrderRules
             )
             s.revision += 1
             s.snapshot = snap
@@ -1289,7 +1617,8 @@ private final class ContractInspectorDriver: UiInspectorDriver, @unchecked Senda
 
             case "work_rating_updated":
                 if let workId = obj["work_id"] as? String, let detail = cur.detail {
-                    let newRating = obj["new_rating100"] as? Int64
+                    let newRating: Int64? = (obj["new_rating100"] as? Int64)
+                        ?? (obj["new_rating100"] as? Int).map(Int64.init)
                     let newVerData = obj["new_version"].flatMap { try? JSONSerialization.data(withJSONObject: $0) }
                     let newVer = newVerData.flatMap { try? JSONDecoder().decode(ItemVersion.self, from: $0) }
                     if detail.disambiguation.resolvedWorkId == workId || cur.resolvedWorkId == workId || cur.target?.workId == workId {
@@ -1330,11 +1659,28 @@ private final class ContractInspectorDriver: UiInspectorDriver, @unchecked Senda
 }
 
 private final class ContractActionCenterDriver: UiActionCenterDriver, @unchecked Sendable {
+    struct CommittedReceipt: Sendable, Equatable {
+        let commandId: String
+        let workId: String
+        let previousRating100: Int64?
+        let newRating100: Int64?
+        let confirmedVersion: ItemVersion
+    }
+
     struct State {
         var revision: UInt64 = 1
         var snapshot: ActionCenterSnapshot = .init()
         var dispatchedRateCount: Int = 0
         var lastUndoVersion: ItemVersion?
+        var consumedUndoOriginalCommandIds: Set<String> = []
+        var rejectedUndoCount: Int = 0
+        var workRatings: [String: Int64?] = [:]
+        var workVersionCounters: [String: UInt32] = [:]
+        var enforceOccVersions: Bool = false
+        var deferNextUndoCompletion: Bool = false
+        var deferredUndo: (cmdId: String, token: UndoToken)?
+        var committedReceipts: [CommittedReceipt] = []
+        var rowActionDispatches: [(rowId: String, actionKey: String, commandId: String, payloadJson: String?)] = []
         var onRatingCommitted: (@Sendable (String, Int64?) -> Void)?
     }
 
@@ -1344,8 +1690,81 @@ private final class ContractActionCenterDriver: UiActionCenterDriver, @unchecked
 
     var dispatchedRateCount: Int { box.withLock { $0.dispatchedRateCount } }
     var lastUndoVersion: ItemVersion? { box.withLock { $0.lastUndoVersion } }
+    var rejectedUndoCount: Int { box.withLock { $0.rejectedUndoCount } }
+    var committedReceipts: [CommittedReceipt] { box.withLock { $0.committedReceipts } }
+    var rowActionDispatches: [(rowId: String, actionKey: String, commandId: String, payloadJson: String?)] {
+        box.withLock { $0.rowActionDispatches }
+    }
+
+    func setWorkState(workId: String, rating100: Int64?, versionCounter: UInt32, enforceOcc: Bool = true) {
+        box.withLock { s in
+            s.workRatings[workId] = rating100
+            s.workVersionCounters[workId] = versionCounter
+            s.enforceOccVersions = enforceOcc
+        }
+    }
+
+    func currentRating(for workId: String) -> Int64? {
+        box.withLock { $0.workRatings[workId] ?? nil }
+    }
+
+    func currentVersion(for workId: String) -> ItemVersion {
+        let counter = box.withLock { $0.workVersionCounters[workId] ?? 1 }
+        return [ItemPeerVersion(peerId: "18446744073709551615", counter: counter)]
+    }
+
     func setOnRatingCommitted(_ handler: (@Sendable (String, Int64?) -> Void)?) {
         box.withLock { $0.onRatingCommitted = handler }
+    }
+
+    func setDeferNextUndoCompletion(_ deferCompletion: Bool) {
+        box.withLock { $0.deferNextUndoCompletion = deferCompletion }
+    }
+
+    /// Completes a previously deferred Pending Undo command, transitioning it to Succeeded & clearing `latestUndo` (P1-7).
+    func completeDeferredUndo() throws {
+        var factsToEmit: [UiFactEvent] = []
+        var ratingCommitEvent: (String, Int64?)?
+        var ratingCallback: (@Sendable (String, Int64?) -> Void)?
+        let env: UiSnapshotEnvelope? = try box.withLock { s -> UiSnapshotEnvelope? in
+            guard let pending = s.deferredUndo else { return nil }
+            s.deferredUndo = nil
+            ratingCallback = s.onRatingCommitted
+            let token = pending.token
+            let cmdId = pending.cmdId
+            s.consumedUndoOriginalCommandIds.insert(token.originalCommandId)
+            s.lastUndoVersion = token.confirmedVersion
+            let prevRating = s.workRatings[token.workId] ?? nil
+            s.workRatings[token.workId] = token.restoreRating100
+            let nextCounter = (s.workVersionCounters[token.workId] ?? 1) + 1
+            s.workVersionCounters[token.workId] = nextCounter
+            let confirmedVer: ItemVersion = [ItemPeerVersion(peerId: "18446744073709551615", counter: nextCounter)]
+            ratingCommitEvent = (token.workId, token.restoreRating100)
+            let verJson = try UiJson.encode(confirmedVer)
+            let restoreJson = token.restoreRating100.map { "\($0)" } ?? "null"
+            let receipt = try UiJson.decode(
+                CommandReceipt.self,
+                from: #"{"command_id":"\#(cmdId)","confirmed_version":\#(verJson),"new_rating100":\#(restoreJson),"rating_cleared":\#(token.restoreRating100 == nil ? "true" : "false")}"#
+            )
+            var cmds = s.snapshot.commands
+            cmds[cmdId] = ActionRecord(
+                commandId: cmdId, category: .workWrite, actionKey: "work.undoRating",
+                targetEntityId: token.workId, idempotentReconcilable: true,
+                status: .succeeded(receipt: receipt),
+                createdAtMs: 1_000, updatedAtMs: 1_010
+            )
+            s.snapshot = ActionCenterSnapshot(commands: cmds, latestUndo: nil)
+            let prevJson = prevRating.map { "\($0)" } ?? "null"
+            factsToEmit.append(UiFactEvent(
+                kind: "work_rating_committed",
+                json: #"{"command_id":"\#(cmdId)","work_id":"\#(token.workId)","previous_rating100":\#(prevJson),"new_rating100":\#(restoreJson),"confirmed_version":\#(verJson),"retain_playback":true}"#
+            ))
+            s.revision += 1
+            return UiSnapshotEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(s.snapshot))
+        }
+        if let ev = ratingCommitEvent { ratingCallback?(ev.0, ev.1) }
+        if let env { stateChannel.yield(env) }
+        for f in factsToEmit { factChannel.yield(f) }
     }
 
     func snapshot() throws -> UiSnapshotEnvelope {
@@ -1355,6 +1774,64 @@ private final class ContractActionCenterDriver: UiActionCenterDriver, @unchecked
     }
     func states() -> UniFfiStream<UiSnapshotEnvelope> { stateChannel.stream() }
     func facts() -> UniFfiStream<UiFactEvent> { factChannel.stream() }
+
+    func dispatchViewRowActionDriver(
+        view: any UiViewDriver,
+        rowId: String,
+        actionKey: String,
+        commandId: String,
+        payloadJson: String?
+    ) async throws -> UiSnapshotEnvelope {
+        let viewSnap = try UiJson.decode(ViewSnapshot.self, from: try view.snapshot().json)
+        if viewSnap.readOnlyCeiling {
+            throw UiError(code: .permissionDenied, message: "Cannot execute row action \(actionKey) while read-only")
+        }
+        guard let row = viewSnap.rows.first(where: { $0.rowId == rowId }) else {
+            throw UiError(code: .notFound, message: "Row \(rowId) not found")
+        }
+        guard let action = row.availableActions.first(where: { $0.key == actionKey && $0.enabled }) else {
+            throw UiError(code: .permissionDenied, message: "Action \(actionKey) is not enabled on row \(rowId)")
+        }
+        box.withLock { $0.rowActionDispatches.append((rowId, actionKey, commandId, payloadJson)) }
+
+        guard let workId = row.workId else {
+            throw UiError(code: .invalidArgument, message: "Row \(rowId) has no bound Work")
+        }
+
+        let input: WorkRatingInput
+        if actionKey == "work.clearRating" || actionKey == "work.clear_rating" {
+            input = .clear
+        } else if let payloadJson, !payloadJson.isEmpty,
+                  let obj = try? JSONSerialization.jsonObject(with: Data(payloadJson.utf8)) as? [String: Any]
+        {
+            if (obj["clear"] as? Bool) == true {
+                input = .clear
+            } else if let stars = obj["stars"] as? Int, stars >= 1 && stars <= 5 {
+                input = .stars(UInt8(stars))
+            } else if let exact = obj["rating100"] as? Int64 {
+                input = .exact(exact)
+            } else if let exact = obj["rating100"] as? Int {
+                input = .exact(Int64(exact))
+            } else {
+                input = .stars(5)
+            }
+        } else if let preset = action.input, let stars = UInt8(preset.trimmingCharacters(in: .whitespacesAndNewlines)), (1...5).contains(stars) {
+            input = .stars(stars)
+        } else {
+            throw UiError(code: .invalidArgument, message: "rating action requires explicit stars or clear input")
+        }
+
+        let rateIntent = ActionIntent.rateWork(
+            commandId: commandId,
+            workId: workId,
+            bindingId: row.binding?.bindingId,
+            expectedVersion: row.workVersion,
+            previousRating100: row.currentRating100,
+            input: input,
+            activeFilterMayExclude: false
+        )
+        return try await dispatchJson(intentJson: try UiJson.encode(rateIntent))
+    }
 
     func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope {
         let obj = try JSONSerialization.jsonObject(with: Data(intentJson.utf8)) as? [String: Any] ?? [:]
@@ -1367,19 +1844,57 @@ private final class ContractActionCenterDriver: UiActionCenterDriver, @unchecked
             ratingCallback = s.onRatingCommitted
             switch kind {
             case "rate_work":
-                s.dispatchedRateCount += 1
                 let cmdId = obj["command_id"] as? String ?? "cmd"
                 let workId = obj["work_id"] as? String ?? ""
-                let prevRating = obj["previous_rating100"] as? Int64
+                let prevRating: Int64?
+                if let explicitPrev = obj["previous_rating100"] as? Int64 {
+                    prevRating = explicitPrev
+                } else if let explicitPrevInt = obj["previous_rating100"] as? Int {
+                    prevRating = Int64(explicitPrevInt)
+                } else {
+                    prevRating = s.workRatings[workId] ?? nil
+                }
+
+                // OCC check when enabled and expected_version is provided.
+                if s.enforceOccVersions,
+                   let verObj = obj["expected_version"],
+                   !(verObj is NSNull),
+                   let vData = try? JSONSerialization.data(withJSONObject: verObj),
+                   let expectedVer = try? JSONDecoder().decode(ItemVersion.self, from: vData),
+                   let expectedCounter = expectedVer.first?.counter,
+                   let liveCounter = s.workVersionCounters[workId],
+                   expectedCounter != liveCounter
+                {
+                    factsToEmit.append(UiFactEvent(
+                        kind: "conflict_requires_reload",
+                        json: #"{"command_id":"\#(cmdId)","target_entity_id":"\#(workId)","reason":"Concurrent update changed Work version (expected \#(expectedCounter), live \#(liveCounter)); reload required"}"#
+                    ))
+                    s.revision += 1
+                    return UiSnapshotEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(s.snapshot))
+                }
+
+                s.dispatchedRateCount += 1
                 let inputObj = obj["input"] as? [String: Any] ?? [:]
                 let newRating: Int64?
                 if (inputObj["kind"] as? String) == "stars", let stars = inputObj["stars"] as? Int {
                     newRating = Int64(stars * 20)
+                } else if (inputObj["kind"] as? String) == "exact", let exact = inputObj["rating100"] as? Int {
+                    newRating = Int64(exact)
                 } else {
                     newRating = nil
                 }
+                s.workRatings[workId] = newRating
+                let nextCounter = (s.workVersionCounters[workId] ?? UInt32(s.dispatchedRateCount - 1)) + 1
+                s.workVersionCounters[workId] = nextCounter
                 ratingCommitEvent = (workId, newRating)
-                let confirmedVer: ItemVersion = [ItemPeerVersion(peerId: "18446744073709551615", counter: UInt32(s.dispatchedRateCount))]
+                let confirmedVer: ItemVersion = [ItemPeerVersion(peerId: "18446744073709551615", counter: nextCounter)]
+                s.committedReceipts.append(CommittedReceipt(
+                    commandId: cmdId,
+                    workId: workId,
+                    previousRating100: prevRating,
+                    newRating100: newRating,
+                    confirmedVersion: confirmedVer
+                ))
                 let undo = UndoToken(
                     workId: workId,
                     restoreRating100: prevRating,
@@ -1402,14 +1917,68 @@ private final class ContractActionCenterDriver: UiActionCenterDriver, @unchecked
                    let data = try? JSONSerialization.data(withJSONObject: tokenDict),
                    let token = try? JSONDecoder().decode(UndoToken.self, from: data)
                 {
+                    if s.consumedUndoOriginalCommandIds.contains(token.originalCommandId) {
+                        s.rejectedUndoCount += 1
+                        let errJson = try UiJson.encode(UiError(
+                            code: .conflict,
+                            message: "Undo token for \(token.originalCommandId) was already consumed"
+                        ))
+                        factsToEmit.append(UiFactEvent(
+                            kind: "command_rejected",
+                            json: #"{"command_id":"\#(cmdId)","action_key":"work.undoRating","error":\#(errJson)}"#
+                        ))
+                        s.revision += 1
+                        return UiSnapshotEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(s.snapshot))
+                    }
+                    if s.enforceOccVersions,
+                       let tokenCounter = token.confirmedVersion.first?.counter,
+                       let liveCounter = s.workVersionCounters[token.workId],
+                       tokenCounter != liveCounter
+                    {
+                        s.snapshot = ActionCenterSnapshot(latestUndo: nil)
+                        factsToEmit.append(UiFactEvent(
+                            kind: "conflict_requires_reload",
+                            json: #"{"command_id":"\#(cmdId)","target_entity_id":"\#(token.workId)","reason":"Work version changed before Undo (expected \#(tokenCounter), live \#(liveCounter)); reload required"}"#
+                        ))
+                        s.revision += 1
+                        return UiSnapshotEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(s.snapshot))
+                    }
+                    if s.deferNextUndoCompletion {
+                        // P1-7: Simulate real Rust async Undo enqueue — command is `.pending` and `latestUndo`
+                        // remains populated until terminal receipt arrives!
+                        s.deferNextUndoCompletion = false
+                        s.deferredUndo = (cmdId, token)
+                        var cmds = s.snapshot.commands
+                        cmds[cmdId] = ActionRecord(
+                            commandId: cmdId, category: .workWrite, actionKey: "work.undoRating",
+                            targetEntityId: token.workId, idempotentReconcilable: true,
+                            status: .pending, createdAtMs: 1_000, updatedAtMs: 1_000
+                        )
+                        s.snapshot = ActionCenterSnapshot(
+                            commands: cmds,
+                            activeByEntity: [token.workId: cmdId],
+                            unresolvedCount: 1,
+                            latestUndo: s.snapshot.latestUndo
+                        )
+                        s.revision += 1
+                        return UiSnapshotEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(s.snapshot))
+                    }
+                    s.consumedUndoOriginalCommandIds.insert(token.originalCommandId)
                     s.lastUndoVersion = token.confirmedVersion
+                    let prevRating = s.workRatings[token.workId] ?? nil
+                    s.workRatings[token.workId] = token.restoreRating100
+                    let nextCounter = (s.workVersionCounters[token.workId] ?? 1) + 1
+                    s.workVersionCounters[token.workId] = nextCounter
+                    let confirmedVer: ItemVersion = [ItemPeerVersion(peerId: "18446744073709551615", counter: nextCounter)]
                     ratingCommitEvent = (token.workId, token.restoreRating100)
+                    // Consuming undo clears `latestUndo` and NEVER mints an undo-of-undo token (A06)!
                     s.snapshot = ActionCenterSnapshot(latestUndo: nil)
                     let restoreJson = token.restoreRating100.map { "\($0)" } ?? "null"
-                    let verJson = try UiJson.encode(token.confirmedVersion)
+                    let prevJson = prevRating.map { "\($0)" } ?? "null"
+                    let verJson = try UiJson.encode(confirmedVer)
                     factsToEmit.append(UiFactEvent(
                         kind: "work_rating_committed",
-                        json: #"{"command_id":"\#(cmdId)","work_id":"\#(token.workId)","previous_rating100":null,"new_rating100":\#(restoreJson),"confirmed_version":\#(verJson),"retain_playback":true}"#
+                        json: #"{"command_id":"\#(cmdId)","work_id":"\#(token.workId)","previous_rating100":\#(prevJson),"new_rating100":\#(restoreJson),"confirmed_version":\#(verJson),"retain_playback":true}"#
                     ))
                 }
 
@@ -1449,6 +2018,8 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
         var memberIndex: Int = 0
         var deferActiveMediaOpen: Bool = false
         var seekTargets: [UInt64] = []
+        var restoreTargetPositions: [UInt64] = []
+        var restoreSettledCalls: [(generation: UInt64, positionMs: UInt64)] = []
         var onObservePositionHook: (@Sendable () async -> Void)?
     }
 
@@ -1470,6 +2041,8 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
     var lastBackendClosedAcknowledged: Bool? { box.withLock { $0.lastBackendClosedAcknowledged } }
     var skippedRustReaderClose: Bool { box.withLock { $0.skippedRustReaderClose } }
     var seekTargets: [UInt64] { box.withLock { $0.seekTargets } }
+    var restoreTargetPositions: [UInt64] { box.withLock { $0.restoreTargetPositions } }
+    var restoreSettledCalls: [(generation: UInt64, positionMs: UInt64)] { box.withLock { $0.restoreSettledCalls } }
 
     func setDeferActiveMediaOpen(_ deferOpen: Bool) {
         box.withLock { $0.deferActiveMediaOpen = deferOpen }
@@ -1479,7 +2052,8 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
         box.withLock { $0.onObservePositionHook = hook }
     }
 
-    /// Simulates Rust finishing async media open and publishing `active_media_generation == media_generation` (P1-6).
+    /// Simulates Rust finishing async media open (`MediaOpened` + `SeekCompleted`) while KEEPING
+    /// `restorePendingPositionMs` armed until real playback settles via `restorePositionSettled` (B05 / S3A P1-5)!
     func completeDeferredMediaOpen() throws {
         let env: UiSnapshotEnvelope = try box.withLock { s in
             let cur = s.snapshot
@@ -1491,7 +2065,9 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
                 memberIndex: cur.memberIndex,
                 playbackState: cur.playbackState,
                 playbackIntent: cur.playbackIntent,
-                positionMs: cur.positionMs,
+                positionMs: cur.restorePendingPositionMs ?? cur.positionMs,
+                restorePendingPositionMs: cur.restorePendingPositionMs,
+                positionIsExplicit: cur.positionIsExplicit,
                 durationMs: cur.durationMs,
                 volume: cur.volume,
                 userMuted: cur.userMuted,
@@ -1502,6 +2078,35 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
             s.revision += 1
             s.snapshot = ready
             return UiSnapshotEnvelope(revision: s.revision, generation: ready.mediaGeneration, json: try UiJson.encode(ready))
+        }
+        stateChannel.yield(env)
+    }
+
+    /// Simulates Rust `MediaOpenFailed` while preserving `restorePendingPositionMs` (B05)!
+    func simulateMediaOpenFailed(message: String = "Simulated open failure") throws {
+        let env: UiSnapshotEnvelope = try box.withLock { s in
+            let cur = s.snapshot
+            let failed = MediaStageSnapshot(
+                paneId: cur.paneId,
+                mediaGeneration: cur.mediaGeneration,
+                currentTarget: cur.currentTarget,
+                groupIndex: cur.groupIndex,
+                memberIndex: cur.memberIndex,
+                playbackState: .error(MediaStageError(kind: .unavailable, message: message, errorId: nil, canRetryInPlace: true)),
+                playbackIntent: cur.playbackIntent,
+                positionMs: cur.restorePendingPositionMs ?? cur.positionMs,
+                restorePendingPositionMs: cur.restorePendingPositionMs,
+                positionIsExplicit: cur.positionIsExplicit,
+                durationMs: cur.durationMs,
+                volume: cur.volume,
+                userMuted: cur.userMuted,
+                closePhase: cur.closePhase,
+                activeMediaGeneration: nil,
+                pendingWork: cur.pendingWork
+            )
+            s.revision += 1
+            s.snapshot = failed
+            return UiSnapshotEnvelope(revision: s.revision, generation: failed.mediaGeneration, json: try UiJson.encode(failed))
         }
         stateChannel.yield(env)
     }
@@ -1601,6 +2206,61 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
                         positionMs: 0, durationMs: cur.durationMs,
                         volume: cur.volume, userMuted: cur.userMuted, closePhase: cur.closePhase,
                         activeMediaGeneration: s.deferActiveMediaOpen ? nil : nextGen,
+                        pendingWork: cur.pendingWork
+                    )
+                }
+            case "restore_target":
+                if let targetObj = obj["target"],
+                   let data = try? JSONSerialization.data(withJSONObject: targetObj),
+                   let target = try? UiJson.decode(MediaOpenTarget.self, from: String(decoding: data, as: UTF8.self))
+                {
+                    let posMs = (obj["position_ms"] as? UInt64) ?? UInt64((obj["position_ms"] as? Int) ?? 0)
+                    s.restoreTargetPositions.append(posMs)
+                    s.sequence = .flat(items: [target])
+                    s.groupIndex = 0
+                    s.memberIndex = 0
+                    let nextGen = cur.mediaGeneration + 1
+                    cur = MediaStageSnapshot(
+                        paneId: cur.paneId, mediaGeneration: nextGen, currentTarget: target,
+                        playbackState: .paused, playbackIntent: .paused,
+                        positionMs: posMs,
+                        restorePendingPositionMs: posMs > 0 ? posMs : nil,
+                        positionIsExplicit: false,
+                        durationMs: cur.durationMs,
+                        volume: cur.volume, userMuted: cur.userMuted, closePhase: cur.closePhase,
+                        activeMediaGeneration: s.deferActiveMediaOpen ? nil : nextGen,
+                        pendingWork: cur.pendingWork
+                    )
+                }
+            case "arm_restore_position":
+                let posMs = (obj["position_ms"] as? UInt64) ?? UInt64((obj["position_ms"] as? Int) ?? 0)
+                cur = MediaStageSnapshot(
+                    paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
+                    playbackState: cur.playbackState, playbackIntent: cur.playbackIntent,
+                    positionMs: posMs > 0 ? posMs : cur.positionMs,
+                    restorePendingPositionMs: posMs > 0 ? posMs : nil,
+                    positionIsExplicit: false,
+                    durationMs: cur.durationMs,
+                    volume: cur.volume, userMuted: cur.userMuted, closePhase: cur.closePhase,
+                    activeMediaGeneration: cur.activeMediaGeneration,
+                    pendingWork: cur.pendingWork
+                )
+            case "restore_position_settled":
+                let obsGen = (obj["media_generation"] as? UInt64) ?? UInt64((obj["media_generation"] as? Int) ?? 0)
+                let posMs = (obj["position_ms"] as? UInt64) ?? UInt64((obj["position_ms"] as? Int) ?? 0)
+                s.restoreSettledCalls.append((obsGen, posMs))
+                // Match Rust MediaStageSession exactly: ignore late RestorePositionSettled once restore guard
+                // was already disarmed (e.g. by explicit user Seek(0))!
+                if obsGen == cur.mediaGeneration && cur.restorePendingPositionMs != nil {
+                    cur = MediaStageSnapshot(
+                        paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
+                        playbackState: cur.playbackState, playbackIntent: cur.playbackIntent,
+                        positionMs: posMs,
+                        restorePendingPositionMs: nil,
+                        positionIsExplicit: cur.positionIsExplicit,
+                        durationMs: cur.durationMs,
+                        volume: cur.volume, userMuted: cur.userMuted, closePhase: cur.closePhase,
+                        activeMediaGeneration: cur.activeMediaGeneration,
                         pendingWork: cur.pendingWork
                     )
                 }
@@ -1728,7 +2388,10 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
                 cur = MediaStageSnapshot(
                     paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
                     playbackState: cur.playbackState, playbackIntent: cur.playbackIntent,
-                    positionMs: targetMs, durationMs: cur.durationMs,
+                    positionMs: targetMs,
+                    restorePendingPositionMs: nil,
+                    positionIsExplicit: true,
+                    durationMs: cur.durationMs,
                     volume: cur.volume, userMuted: cur.userMuted, closePhase: cur.closePhase,
                     activeMediaGeneration: cur.activeMediaGeneration,
                     pendingWork: cur.pendingWork
@@ -1737,10 +2400,14 @@ private final class ContractMediaStageDriver: UiMediaStageDriver, @unchecked Sen
                 let obsGen = (obj["media_generation"] as? UInt64) ?? UInt64((obj["media_generation"] as? Int) ?? 0)
                 if obsGen == cur.mediaGeneration {
                     let posMs = (obj["position_ms"] as? UInt64) ?? UInt64((obj["position_ms"] as? Int) ?? 0)
+                    let keepPending = cur.restorePendingPositionMs != nil && posMs == 0
                     cur = MediaStageSnapshot(
                         paneId: cur.paneId, mediaGeneration: cur.mediaGeneration, currentTarget: cur.currentTarget,
                         playbackState: cur.playbackState, playbackIntent: cur.playbackIntent,
-                        positionMs: posMs, durationMs: cur.durationMs,
+                        positionMs: keepPending ? (cur.restorePendingPositionMs ?? cur.positionMs) : posMs,
+                        restorePendingPositionMs: keepPending ? cur.restorePendingPositionMs : nil,
+                        positionIsExplicit: cur.positionIsExplicit,
+                        durationMs: cur.durationMs,
                         volume: cur.volume, userMuted: cur.userMuted, closePhase: cur.closePhase,
                         activeMediaGeneration: cur.activeMediaGeneration,
                         pendingWork: cur.pendingWork
@@ -2030,6 +2697,63 @@ private final class ContractConnectionDriver: UiConnectionDriver, @unchecked Sen
         return env
     }
 
+    func recordLocalWriteJson(
+        commitId: String,
+        localVersionJson: String,
+        remoteSyncConfigured: Bool?
+    ) async throws -> UiSnapshotEnvelope {
+        let env: UiSnapshotEnvelope = try box.withLock { s in
+            let cur = s.snapshot
+            let ver = (try? UiJson.decode(ItemVersion.self, from: localVersionJson)) ?? [ItemPeerVersion(peerId: "1", counter: 1)]
+            var commits = cur.syncCommits
+            let state: SyncCommitState = (remoteSyncConfigured ?? (cur.phase != .connected)) ? .pendingSync(localVersion: ver) : .localSaved(localVersion: ver)
+            commits[commitId] = SyncCommitRecord(commitId: commitId, state: state, updatedAtMs: 1_000)
+            s.snapshot = ConnectionSnapshot(
+                nodeId: cur.nodeId, workspaceId: cur.workspaceId, routeGeneration: cur.routeGeneration,
+                phase: cur.phase, capabilities: cur.capabilities,
+                remoteConfirmedWatermark: cur.remoteConfirmedWatermark,
+                syncCommits: commits, reconcilingCommands: cur.reconcilingCommands,
+                lastError: cur.lastError, closed: false
+            )
+            s.revision += 1
+            return UiSnapshotEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(s.snapshot))
+        }
+        stateChannel.yield(env)
+        return env
+    }
+
+    func pollRemoteWatermarks() async throws -> [String] {
+        var promoted: [String] = []
+        let env: UiSnapshotEnvelope = try box.withLock { s in
+            let cur = s.snapshot
+            guard cur.phase == .connected else {
+                return UiSnapshotEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(cur))
+            }
+            var commits = cur.syncCommits
+            for (cid, rec) in commits {
+                if case let .pendingSync(localVer) = rec.state {
+                    commits[cid] = SyncCommitRecord(
+                        commitId: cid,
+                        state: .remoteConfirmed(localVersion: localVer, confirmedWatermark: "wm-confirmed-1"),
+                        updatedAtMs: rec.updatedAtMs + 1
+                    )
+                    promoted.append(cid)
+                }
+            }
+            s.snapshot = ConnectionSnapshot(
+                nodeId: cur.nodeId, workspaceId: cur.workspaceId, routeGeneration: cur.routeGeneration,
+                phase: cur.phase, capabilities: cur.capabilities,
+                remoteConfirmedWatermark: "wm-confirmed-1",
+                syncCommits: commits, reconcilingCommands: cur.reconcilingCommands,
+                lastError: nil, closed: false
+            )
+            s.revision += 1
+            return UiSnapshotEnvelope(revision: s.revision, generation: 1, json: try UiJson.encode(s.snapshot))
+        }
+        if !promoted.isEmpty { stateChannel.yield(env) }
+        return promoted
+    }
+
     func close() async throws -> UiCloseReport { stateChannel.finish(); factChannel.finish(); return UiCloseReport(clean: true, errors: []) }
 }
 
@@ -2078,46 +2802,266 @@ private final class SpyAuxiliaryLibraryHandle: CloseableLibraryHandle, @unchecke
     }
 }
 
+/// Shared in-memory Save-As ledger mirroring Rust `SaveAsLedgerStore`'s exact wire format (`ExportedSaveAsLedgerWire`)
+/// for F03 timeout/reopen/restart tests.
+private final class ContractSaveAsLedgerStore: @unchecked Sendable {
+    struct KeyWire: Codable {
+        let workspace_id: String
+        let source_item_id: String?
+    }
+
+    struct RecordWire: Codable {
+        let key: KeyWire
+        let command: PendingSaveAsCommand
+        let seq: UInt64
+    }
+
+    struct ExportedLedgerWire: Codable {
+        let version: UInt32
+        let library_identity: String
+        let workspace_id: String
+        let entries: [RecordWire]
+    }
+
+    struct State {
+        var libraryIdentity: String = "contract-test"
+        var workspaceId: String = "default"
+        var entriesBySource: [String: PendingSaveAsCommand] = [:]
+        var createdByCommandId: [String: ViewRecord] = [:]
+        var simulateTimeoutOnce: Bool = false
+        var simulateSaveFailedOnceMessage: String?
+        var simulateLateCommitOnTimeoutOnce: Bool = false
+        var useBuiltinKeyPrefix: Bool = false
+        var reconcileCallCount: Int = 0
+        var saveAsCallCount: Int = 0
+        var recordedCommandIds: [String] = []
+    }
+
+    let box: LockedBox<State>
+
+    init(libraryIdentity: String = "contract-test", workspaceId: String = "default") {
+        var initial = State()
+        initial.libraryIdentity = libraryIdentity
+        initial.workspaceId = workspaceId
+        self.box = LockedBox(initial)
+    }
+
+    func exportJson() throws -> String {
+        try box.withLock { s in
+            let records = s.entriesBySource.enumerated().map { idx, pair in
+                let rawKey = s.useBuiltinKeyPrefix && !pair.key.hasPrefix("builtin:") ? "builtin:\(pair.key)" : pair.key
+                return RecordWire(
+                    key: KeyWire(workspace_id: s.workspaceId, source_item_id: rawKey),
+                    command: pair.value,
+                    seq: UInt64(idx + 1)
+                )
+            }
+            let wire = ExportedLedgerWire(
+                version: 1,
+                library_identity: s.libraryIdentity,
+                workspace_id: s.workspaceId,
+                entries: records
+            )
+            return try UiJson.encode(wire)
+        }
+    }
+
+    func restoreJson(_ json: String) throws {
+        let decoded = try UiJson.decode(ExportedLedgerWire.self, from: json)
+        try box.withLock { s in
+            if decoded.library_identity != s.libraryIdentity || decoded.workspace_id != s.workspaceId {
+                throw UiError(code: .permissionDenied, message: "pending save-as ledger belongs to a different library or workspace")
+            }
+            for rec in decoded.entries {
+                if let rawSource = rec.key.source_item_id ?? rec.command.sourceItemId {
+                    let normalized = rawSource.hasPrefix("builtin:") ? String(rawSource.dropFirst("builtin:".count)) : rawSource
+                    s.entriesBySource[normalized] = rec.command
+                }
+            }
+        }
+    }
+
+    var createdViews: [ViewRecord] {
+        box.withLock { Array($0.createdByCommandId.values) }
+    }
+}
+
 private final class ContractSaveAsEditorDriver: UiViewEditorDriver, @unchecked Sendable {
     private let sourceViewId: String
+    private let ledger: ContractSaveAsLedgerStore
     private let factChannel = StreamChannel<UiFactEvent>()
     private let stateChannel = StreamChannel<UiSnapshotEnvelope>()
-    private let savedCounter = LockedBox(0)
+    private let localPending = LockedBox<PendingSaveAsCommand?>(nil)
+    private let currentPhase = LockedBox<ViewEditorPhase>(.editing)
 
-    init(sourceViewId: String) {
+    init(sourceViewId: String, ledger: ContractSaveAsLedgerStore = ContractSaveAsLedgerStore()) {
         self.sourceViewId = sourceViewId
+        self.ledger = ledger
+        let existing = ledger.box.withLock { $0.entriesBySource[sourceViewId] }
+        self.localPending.withLock { $0 = existing }
     }
 
     func snapshot() throws -> UiSnapshotEnvelope {
+        let pending = localPending.withLock { $0 }
+        let phase = currentPhase.withLock { $0 }
         let snap = ViewEditorSnapshot(
             originalItemId: sourceViewId,
-            draft: ViewSpec(name: "Editor Draft", source: .works, presentation: ViewPresentation(layout: .list)),
-            permissions: EditorPermissions(canWriteViews: true, canPublishMounts: false)
+            phase: phase,
+            draft: ViewSpec(name: pending?.newName ?? "Editor Draft", source: .works, presentation: ViewPresentation(layout: .list)),
+            permissions: EditorPermissions(canWriteViews: true, canPublishMounts: false),
+            pendingSaveAs: pending
         )
-        return UiSnapshotEnvelope(revision: 1, generation: 1, json: try UiJson.encode(snap))
+        return UiSnapshotEnvelope(revision: 2, generation: 1, json: try UiJson.encode(snap))
     }
     func states() -> UniFfiStream<UiSnapshotEnvelope> { stateChannel.stream() }
     func facts() -> UniFfiStream<UiFactEvent> { factChannel.stream() }
 
+    func pendingSaveAsJson() throws -> String? {
+        let pending = localPending.withLock { $0 } ?? ledger.box.withLock { $0.entriesBySource[sourceViewId] }
+        guard let pending else { return nil }
+        return try UiJson.encode(pending)
+    }
+
+    func reconcilePendingSaveAs() async throws -> UiSnapshotEnvelope {
+        let pendingOpt = localPending.withLock { $0 } ?? ledger.box.withLock { $0.entriesBySource[sourceViewId] }
+        guard let pending = pendingOpt else {
+            return try snapshot()
+        }
+        let record: ViewRecord = ledger.box.withLock { s in
+            s.reconcileCallCount += 1
+            s.recordedCommandIds.append(pending.commandId)
+            let rec: ViewRecord
+            if let existing = s.createdByCommandId[pending.commandId] {
+                rec = existing
+            } else {
+                rec = ViewRecord(
+                    itemId: "view-new-\(sourceViewId)-\(pending.commandId.prefix(8))",
+                    spec: pending.spec,
+                    enabled: true
+                )
+                s.createdByCommandId[pending.commandId] = rec
+            }
+            s.entriesBySource.removeValue(forKey: sourceViewId)
+            return rec
+        }
+        localPending.withLock { $0 = nil }
+        let recordJson = try UiJson.encode(record)
+        let factJson = #"{"kind":"saved_as_new_view","item_id":"\#(record.itemId)","record":\#(recordJson),"open_unpinned_tab":true}"#
+        factChannel.yield(UiFactEvent(kind: "saved_as_new_view", json: factJson))
+        return try snapshot()
+    }
+
     func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope {
         let obj = try JSONSerialization.jsonObject(with: Data(intentJson.utf8)) as? [String: Any] ?? [:]
-        if (obj["kind"] as? String) == "save_as" {
+        let kind = obj["kind"] as? String ?? ""
+        if kind == "reconcile_pending_save_as" {
+            return try await reconcilePendingSaveAs()
+        }
+        if kind == "save_as" {
             let newName = (obj["new_name"] as? String) ?? "Copy"
-            let num = savedCounter.withLock { c -> Int in c += 1; return c }
-            let newId = "view-new-\(sourceViewId)-\(num)"
-            let record = ViewRecord(
-                itemId: newId,
-                spec: ViewSpec(name: newName, source: .works, presentation: ViewPresentation(layout: .list)),
-                enabled: true
-            )
+            let spec = ViewSpec(name: newName, source: .works, presentation: ViewPresentation(layout: .list))
+            let (shouldTimeout, saveFailedMsg, lateCommit, cmd) = ledger.box.withLock { s -> (Bool, String?, Bool, PendingSaveAsCommand) in
+                s.saveAsCallCount += 1
+                let existingOrNew = s.entriesBySource[sourceViewId] ?? PendingSaveAsCommand(
+                    commandId: "saveas-cmd-\(UUIDv7.generate())",
+                    sourceItemId: s.useBuiltinKeyPrefix ? nil : sourceViewId,
+                    newName: newName,
+                    spec: spec,
+                    awaitingReconcile: true,
+                    reason: "in_flight_save_as"
+                )
+                s.entriesBySource[sourceViewId] = existingOrNew
+                s.recordedCommandIds.append(existingOrNew.commandId)
+                if let failMsg = s.simulateSaveFailedOnceMessage {
+                    s.simulateSaveFailedOnceMessage = nil
+                    s.entriesBySource.removeValue(forKey: sourceViewId)
+                    return (false, failMsg, false, existingOrNew)
+                }
+                if s.simulateLateCommitOnTimeoutOnce {
+                    s.simulateLateCommitOnTimeoutOnce = false
+                    return (false, nil, true, existingOrNew)
+                }
+                if s.simulateTimeoutOnce {
+                    s.simulateTimeoutOnce = false
+                    return (true, nil, false, existingOrNew)
+                }
+                return (false, nil, false, existingOrNew)
+            }
+            if let failMsg = saveFailedMsg {
+                // P1-4: Simulate async `SaveFailed` updating `phase == .error` via states stream (no fact emitted)!
+                localPending.withLock { $0 = nil }
+                currentPhase.withLock { $0 = .saving }
+                let initialEnv = try snapshot()
+                let errPhase = ViewEditorPhase.error(error: UiError(code: .permissionDenied, message: failMsg))
+                Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(15))
+                    guard let self else { return }
+                    self.currentPhase.withLock { $0 = errPhase }
+                    if let errEnv = try? self.snapshot() {
+                        self.stateChannel.yield(errEnv)
+                    }
+                }
+                return initialEnv
+            }
+            if lateCommit {
+                // P1-4: Simulate `SavedAs` committing on Rust right before timeout fires (settling ledger &
+                // moving phase to `.saved`, WITHOUT delivering the fact before timeout expires)!
+                localPending.withLock { $0 = cmd }
+                currentPhase.withLock { $0 = .saving }
+                let initialEnv = try snapshot()
+                Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(20))
+                    guard let self else { return }
+                    self.ledger.box.withLock { s in
+                        let rec = ViewRecord(
+                            itemId: "view-late-\(self.sourceViewId)-\(cmd.commandId.prefix(8))",
+                            spec: spec,
+                            enabled: true
+                        )
+                        s.createdByCommandId[cmd.commandId] = rec
+                        s.entriesBySource.removeValue(forKey: self.sourceViewId)
+                    }
+                    self.localPending.withLock { $0 = nil }
+                    self.currentPhase.withLock { $0 = .saved }
+                }
+                return initialEnv
+            }
+            localPending.withLock { $0 = cmd }
+            if shouldTimeout {
+                // Simulate dropped/delayed response: leave pending command in ledger without emitting fact!
+                return try snapshot()
+            }
+            let record: ViewRecord = ledger.box.withLock { s in
+                let rec = s.createdByCommandId[cmd.commandId] ?? ViewRecord(
+                    itemId: "view-new-\(sourceViewId)-\(s.createdByCommandId.count + 1)",
+                    spec: spec,
+                    enabled: true
+                )
+                s.createdByCommandId[cmd.commandId] = rec
+                s.entriesBySource.removeValue(forKey: sourceViewId)
+                return rec
+            }
+            localPending.withLock { $0 = nil }
             let recordJson = try UiJson.encode(record)
-            let factJson = #"{"kind":"saved_as_new_view","item_id":"\#(newId)","record":\#(recordJson),"open_unpinned_tab":true}"#
+            let factJson = #"{"kind":"saved_as_new_view","item_id":"\#(record.itemId)","record":\#(recordJson),"open_unpinned_tab":true}"#
             factChannel.yield(UiFactEvent(kind: "saved_as_new_view", json: factJson))
         }
         return try snapshot()
     }
 
     func close() async throws -> UiCloseReport {
+        if let pending = localPending.withLock({ $0 }) {
+            ledger.box.withLock { s in
+                s.entriesBySource[sourceViewId] = PendingSaveAsCommand(
+                    commandId: pending.commandId,
+                    sourceItemId: pending.sourceItemId,
+                    newName: pending.newName,
+                    spec: pending.spec,
+                    awaitingReconcile: true,
+                    reason: pending.reason ?? "retained_on_close"
+                )
+            }
+        }
         stateChannel.finish()
         factChannel.finish()
         return UiCloseReport(clean: true, errors: [])
@@ -2129,6 +3073,7 @@ private final class ContractAppDriver: UiAppDriver, @unchecked Sendable {
     let actionCenter = ContractActionCenterDriver()
     let connection: ContractConnectionDriver
     let thumbnails = ContractThumbnailsDriver()
+    let saveAsLedger: ContractSaveAsLedgerStore
     let viewDrivers: LockedBox<[String: ContractViewDriver]>
     let inspectorDrivers = LockedBox<[ContractInspectorDriver]>([])
     let mediaDrivers = LockedBox<[String: ContractMediaStageDriver]>([:])
@@ -2142,12 +3087,15 @@ private final class ContractAppDriver: UiAppDriver, @unchecked Sendable {
     let deferMediaOpenForNewStages = LockedBox(false)
     let attachedManagementDrivers = LockedBox<[SpyManagementDriver]>([])
     let pairedLibraryAttachments = LockedBox<[(nodeId: String, token: String, workspaceId: String)]>([])
+    let remoteSyncAttachments = LockedBox<[String]>([])
     let nextManagementAttachError = LockedBox<Error?>(nil)
+    let resolvedViewReferences = LockedBox<[String: ResolvedViewReference]>([:])
 
     init(
         workspace: ContractWorkspaceDriver,
         views: [String: ContractViewDriver] = [:],
         connection: ContractConnectionDriver = ContractConnectionDriver(),
+        saveAsLedger: ContractSaveAsLedgerStore = ContractSaveAsLedgerStore(),
         targetStatus: TargetStatusSnapshot = TargetStatusSnapshot(
             libraryNodeId: "apple-local",
             workspaceId: "default",
@@ -2168,6 +3116,7 @@ private final class ContractAppDriver: UiAppDriver, @unchecked Sendable {
     ) {
         self.workspace = workspace
         self.connection = connection
+        self.saveAsLedger = saveAsLedger
         self.viewDrivers = LockedBox(views)
         self.targetStatusBox = LockedBox(targetStatus)
     }
@@ -2236,7 +3185,42 @@ private final class ContractAppDriver: UiAppDriver, @unchecked Sendable {
     }
 
     func openViewEditorDriver(existingViewId: String?, canPublishMounts: Bool) async throws -> any UiViewEditorDriver {
-        ContractSaveAsEditorDriver(sourceViewId: existingViewId ?? "new")
+        if let existingViewId, existingViewId.hasPrefix("builtin:") {
+            throw UiError(code: .invalidArgument, message: "ViewReference::parse rejects raw builtin: prefix (\(existingViewId))")
+        }
+        return ContractSaveAsEditorDriver(sourceViewId: existingViewId ?? "new", ledger: saveAsLedger)
+    }
+
+    func exportPendingSaveAsLedgerJson() throws -> String {
+        try saveAsLedger.exportJson()
+    }
+
+    func restorePendingSaveAsLedgerJson(ledgerJson: String) throws {
+        try saveAsLedger.restoreJson(ledgerJson)
+    }
+
+    func attachRemoteSyncLibrary(remoteNodeId: String, remoteLibrary: TroveLibrary) async throws -> String {
+        remoteSyncAttachments.withLock { $0.append(remoteNodeId) }
+        return try targetStatusBox.withLock { cur in
+            cur = TargetStatusSnapshot(
+                libraryNodeId: cur.libraryNodeId,
+                workspaceId: cur.workspaceId,
+                libraryIsRemote: cur.libraryIsRemote,
+                remoteSyncConfigured: true,
+                remoteSyncNodeId: remoteNodeId,
+                managementNodeId: cur.managementNodeId,
+                capabilities: Capabilities(
+                    localLibrary: cur.capabilities.localLibrary,
+                    localManagement: cur.capabilities.localManagement,
+                    remoteMedia: true,
+                    remoteManagement: cur.capabilities.remoteManagement,
+                    searchReady: cur.capabilities.searchReady
+                ),
+                readOnlyCeiling: cur.readOnlyCeiling,
+                canWriteViews: cur.canWriteViews
+            )
+            return try UiJson.encode(cur)
+        }
     }
 
     func attachManagementUnixDriver(managementSock: String, workspaceId: String) throws -> any UiManagementDriver {
@@ -2350,8 +3334,15 @@ private final class ContractAppDriver: UiAppDriver, @unchecked Sendable {
         }
     }
 
+    func resolveViewReferenceJson(viewRef: String) async throws -> String {
+        if let resolved = resolvedViewReferences.withLock({ $0[viewRef] }) {
+            return try UiJson.encode(resolved)
+        }
+        throw UiError(code: .notFound, message: "No resolved view reference for \(viewRef)")
+    }
+
     func listViewsJson() async throws -> String {
-        try UiJson.encode(ViewListEnvelope())
+        try UiJson.encode(ViewListEnvelope(builtin: [], persisted: saveAsLedger.createdViews))
     }
     func searchReadinessJson() async throws -> String { #"{"phase":"ready"}"# }
     func close() async throws -> UiCloseReport { UiCloseReport(clean: true, errors: []) }
@@ -4049,13 +5040,19 @@ final class WorkspaceUIKitContracts: XCTestCase {
         XCTAssertTrue(sheet2.managementTokenField.placeholder?.contains("Configured") == true)
         XCTAssertFalse(sheet2.clearManagementTokenButton.isHidden)
 
-        // P0-2 error surfacing assertion: attachment failures MUST surface explicitly (never swallowed with try?)!
+        // P0-2 error surfacing assertion: switching to an unreachable execution node MUST surface attachment failure explicitly!
+        sheet2.managementPairingField.text = "pair-remote-unreachable"
         appDriver.nextManagementAttachError.withLock { $0 = UiError(code: .unavailable, message: "Paired execution node unreachable") }
         let failedApply = await sheet2.applyChanges()
         XCTAssertFalse(failedApply, "P0-2: applyChanges must return false when attachment fails")
         XCTAssertTrue(sheet2.lastApplyErrorMessage?.contains("Paired execution node unreachable") == true)
         XCTAssertTrue(sheet2.statusFeedbackLabel.text?.contains("Paired execution node unreachable") == true)
         appDriver.nextManagementAttachError.withLock { $0 = nil }
+
+        // Restore reachable pairing & re-apply so activeSpy is live again before verifying disable-and-detach!
+        sheet2.managementPairingField.text = "pair-remote-01"
+        let recoveredApply = await sheet2.applyChanges()
+        XCTAssertTrue(recoveredApply)
 
         // P0-2 disable & detach assertion: turning OFF both management switches MUST close existing driver,
         // detach paired library, and make ensureManagementSession() throw!
@@ -4291,26 +5288,48 @@ final class WorkspaceUIKitContracts: XCTestCase {
         let mediaVC = try XCTUnwrap(tree.mediaStageController(for: "pane-p1-6"))
         let stageDriver = try XCTUnwrap(appDriver.mediaDrivers.withLock { $0["pane-p1-6"] })
 
-        // 1. P1-6: While async media open is STILL pending (`activeMediaGeneration == nil`),
-        //    `pendingInitialSeekMs` stays armed, no premature seek fires, and workspace position MUST stay 83_000 (NOT 0)!
+        // 1. P1-6 / B05 / S3A P1-5: Restore dispatches `restore_target(83_000)` (NEVER explicit user `.seek`).
+        //    While async media open is STILL pending (`activeMediaGeneration == nil`), `pendingInitialSeekMs`
+        //    stays armed, zero explicit seeks fire, and workspace position MUST stay 83_000 (NOT 0)!
         try await eventually { mediaVC.currentSnapshot?.currentTarget?.fileId == "f-movie-1" }
         try await Task.sleep(for: .milliseconds(50))
-        XCTAssertEqual(mediaVC.pendingInitialSeekMs, 83_000, "P1-6: pendingInitialSeekMs must stay armed until media open finishes")
-        XCTAssertTrue(stageDriver.seekTargets.isEmpty, "P1-6: seek must NOT dispatch before activeMediaGeneration is confirmed ready")
+        XCTAssertEqual(stageDriver.restoreTargetPositions, [83_000], "B05: restore MUST use RestoreTarget(83_000)")
+        XCTAssertEqual(mediaVC.pendingInitialSeekMs, 83_000, "P1-6: pendingInitialSeekMs must stay armed until real playback settles")
+        XCTAssertTrue(stageDriver.seekTargets.isEmpty, "B05: restore MUST NOT dispatch explicit user seek")
         XCTAssertEqual(
             host.workspaceSnapshot?.tabs["tab-p1-6"]?.root.findPane("pane-p1-6")?.mediaState?.positionMs,
             83_000,
             "P1-6: persisted 01:23 position MUST NOT be overwritten with 0 while open is in flight"
         )
 
-        // Complete async media open -> seek(83_000) fires, pendingInitialSeekMs clears, final position is 83_000 paused!
+        // Complete async media open -> S3A P1-5: `pendingInitialSeekMs` STILL stays armed across SeekCompleted
+        // until the REAL player observes 83_000 ms and invokes `restorePositionSettled`!
         try stageDriver.completeDeferredMediaOpen()
+        try await eventually { mediaVC.currentSnapshot?.activeMediaGeneration != nil }
+        XCTAssertEqual(mediaVC.pendingInitialSeekMs, 83_000, "S3A P1-5: pendingInitialSeekMs must NOT clear on snapshot arrival before real player settles")
+        let genAfterOpen = try XCTUnwrap(mediaVC.currentSnapshot?.mediaGeneration)
+
+        // Transient 0ms observation from player before seek settles -> ignored, 83_000 preserved!
+        await mediaVC.processPlaybackObservation(
+            mediaGeneration: genAfterOpen, expectedFileId: "f-movie-1",
+            positionMs: 0, durationMs: 120_000, isPlaying: false
+        )
+        XCTAssertEqual(mediaVC.pendingInitialSeekMs, 83_000)
+        XCTAssertEqual(host.workspaceSnapshot?.tabs["tab-p1-6"]?.root.findPane("pane-p1-6")?.mediaState?.positionMs, 83_000)
+
+        // Real player reaches 83_000 ms -> calls `restorePositionSettled`, disarms pendingInitialSeekMs cleanly!
+        await mediaVC.processPlaybackObservation(
+            mediaGeneration: genAfterOpen, expectedFileId: "f-movie-1",
+            positionMs: 83_000, durationMs: 120_000, isPlaying: false
+        )
         try await eventually {
             mediaVC.currentSnapshot?.positionMs == 83_000
                 && mediaVC.pendingInitialSeekMs == nil
+                && mediaVC.currentSnapshot?.restorePendingPositionMs == nil
                 && host.workspaceSnapshot?.tabs["tab-p1-6"]?.root.findPane("pane-p1-6")?.mediaState?.positionMs == 83_000
         }
-        XCTAssertEqual(stageDriver.seekTargets, [83_000])
+        XCTAssertEqual(stageDriver.restoreSettledCalls.last?.positionMs, 83_000)
+        XCTAssertTrue(stageDriver.seekTargets.isEmpty)
         XCTAssertEqual(mediaVC.currentSnapshot?.playbackState, .paused)
 
         // 2. P1-7: Simulate late playback observation suspended across `await` while navigation advances to `f-next-2`!
@@ -4394,6 +5413,1184 @@ final class WorkspaceUIKitContracts: XCTestCase {
         XCTAssertFalse(report.clean, "P1-10: auxiliary library close errors MUST surface in UiCloseReport")
         XCTAssertTrue(report.errors.contains(where: { $0.contains("remote sync flush interrupted") }))
         XCTAssertTrue(report.errors.contains(where: { $0.contains("paired management socket timeout") }))
+    }
+
+    // MARK: Wave S4A-1 (E01): Isolated `weft-file-cache` Subdirectories per Role & Offline Sync Recovery
+
+    func testS4AE01IsolatedCacheSubdirectoriesPerRoleZeroBusyCollisionAndOfflineSyncRecovery() async throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("trove-s4a-e01-\(UUID().uuidString)", isDirectory: true)
+        tempURLs.append(tempBase)
+        try FileManager.default.createDirectory(at: tempBase, withIntermediateDirectories: true)
+        let sharedCacheRoot = tempBase.appendingPathComponent("shared-cache", isDirectory: true).path
+        let storeDir = tempBase.appendingPathComponent("store", isDirectory: true).path
+
+        let cfg = TroveLaunchConfiguration(
+            platformSock: "/tmp/local-daemon.sock",
+            managementSock: "/tmp/local-mgmt.sock",
+            managementToken: "mgmt-token-e01",
+            managementNodeId: "nas-mgmt",
+            managementPairingId: "pair-mgmt-01",
+            remoteSyncNodeId: "nas-sync",
+            remoteSyncPlatformSock: "/tmp/local-daemon.sock",
+            remoteSyncPairingId: "pair-sync-02",
+            workspaceId: "default",
+            mediaCacheRoot: sharedCacheRoot,
+            storeDir: storeDir,
+            nodeId: "apple-e01",
+            localManagementAuthorized: false,
+            remoteManagementAuthorized: true
+        )
+
+        // Path traversal sanitization guard: `../escape/node` MUST remain strictly inside `<root>/paired-management/`.
+        let escapedPath = TroveLaunchConfiguration.isolatedMediaCacheDirectory(
+            baseRoot: sharedCacheRoot,
+            role: .pairedManagement(identifier: "../escape/node")
+        )
+        let expectedMgmtParent = URL(fileURLWithPath: sharedCacheRoot, isDirectory: true)
+            .appendingPathComponent("paired-management", isDirectory: true).standardizedFileURL.path
+        XCTAssertTrue(
+            URL(fileURLWithPath: escapedPath).standardizedFileURL.path.hasPrefix(expectedMgmtParent + "/"),
+            "Sanitized cache subdirectory must never allow path traversal outside its role directory"
+        )
+        XCTAssertFalse(escapedPath.contains(".."))
+
+        // Simultaneously connect Primary + Paired Management + Remote Sync from ONE `TroveLaunchConfiguration`!
+        let libRootPrimary = tempBase.appendingPathComponent("lib-primary", isDirectory: true)
+        let libRootMgmt = tempBase.appendingPathComponent("lib-mgmt", isDirectory: true)
+        let libRootSync = tempBase.appendingPathComponent("lib-sync", isDirectory: true)
+        let libRootSync2 = tempBase.appendingPathComponent("lib-sync-2", isDirectory: true)
+        let capturedCachePaths = LockedBox<[String: String]>([:])
+        let remoteSyncOpenCount = LockedBox<Int>(0)
+        let remoteSyncLockFd = LockedBox<Int32>(-1)
+
+        let primaryHost = try await UiHostController.connectDaemon(configuration: cfg) { _, _, workspaceId, _, mediaCacheRoot, _ in
+            capturedCachePaths.withLock { $0["primary"] = mediaCacheRoot }
+            return try await TroveLibrary.initializeLocal(root: libRootPrimary.path, workspaceId: workspaceId)
+        }
+
+        // Authorize remote management on the live host and attach BOTH paired management AND remote sync from the SAME config!
+        _ = await primaryHost.setManagementAuthorization(
+            localManagement: false,
+            remoteManagement: true,
+            managementNodeId: cfg.managementNodeId
+        )
+        primaryHost.pairedManagementLibraryConnector = { _, _, workspaceId, _, mediaCacheRoot, _ in
+            capturedCachePaths.withLock { $0["paired-management"] = mediaCacheRoot }
+            return try await TroveLibrary.initializeLocal(root: libRootMgmt.path, workspaceId: workspaceId)
+        }
+        primaryHost.remoteSyncLibraryConnector = { _, _, workspaceId, _, mediaCacheRoot, pairingId in
+            let count = remoteSyncOpenCount.withLock { c -> Int in c += 1; return c }
+            capturedCachePaths.withLock { $0["remote-sync-\(pairingId)"] = mediaCacheRoot; $0["remote-sync"] = mediaCacheRoot }
+            let targetRoot = (count == 1) ? libRootSync : libRootSync2
+            return try await TroveLibrary.initializeLocal(root: targetRoot.path, workspaceId: workspaceId)
+        }
+
+        // Attach paired management endpoint (may fail remote RPC against mock local lib, so verify connector path regardless!).
+        _ = try? await primaryHost.attachManagementPairedEndpoint(
+            managementNodeId: "nas-mgmt",
+            managementPairingId: "pair-mgmt-01",
+            platformSock: "/tmp/local-daemon.sock",
+            managementSock: cfg.managementSock,
+            managementToken: "mgmt-token-e01",
+            workspaceId: cfg.workspaceId,
+            mediaCacheRoot: cfg.mediaCacheRoot
+        )
+        _ = try await primaryHost.attachRemoteSyncEndpoint(
+            remoteNodeId: "nas-sync",
+            remotePairingId: "pair-sync-02",
+            platformSock: "/tmp/local-daemon.sock",
+            managementSock: cfg.managementSock,
+            workspaceId: cfg.workspaceId,
+            mediaCacheRoot: cfg.mediaCacheRoot
+        )
+        XCTAssertEqual(remoteSyncOpenCount.withLock { $0 }, 1)
+
+        // P1-1: Repeated Apply with the EXACT same remote sync endpoint MUST reuse the live connection (zero reopen, zero `Busy`!)
+        _ = try await primaryHost.attachRemoteSyncEndpoint(
+            remoteNodeId: "nas-sync",
+            remotePairingId: "pair-sync-02",
+            platformSock: "/tmp/local-daemon.sock",
+            managementSock: cfg.managementSock,
+            workspaceId: cfg.workspaceId,
+            mediaCacheRoot: cfg.mediaCacheRoot
+        )
+        XCTAssertEqual(remoteSyncOpenCount.withLock { $0 }, 1, "P1-1: Re-applying identical endpoint must reuse live connection without reopening")
+
+        // P1-1: Switching remote sync endpoint MUST close/drain previous library BEFORE opening the replacement!
+        let previousClosedBeforeNewOpen = LockedBox<Bool>(false)
+        let spyCloser = SpyAuxiliaryLibraryHandle()
+        primaryHost.registerAuxiliaryCloseableLibrariesForTesting(remoteSync: spyCloser)
+        let prevConnector = primaryHost.remoteSyncLibraryConnector
+        primaryHost.remoteSyncLibraryConnector = { pSock, mSock, wsId, grant, cacheRoot, pairingId in
+            previousClosedBeforeNewOpen.withLock { $0 = spyCloser.isClosed }
+            return try await prevConnector!(pSock, mSock, wsId, grant, cacheRoot, pairingId)
+        }
+        _ = try await primaryHost.attachRemoteSyncEndpoint(
+            remoteNodeId: "nas-sync-b",
+            remotePairingId: "pair-sync-03",
+            platformSock: "/tmp/local-daemon.sock",
+            managementSock: cfg.managementSock,
+            workspaceId: cfg.workspaceId,
+            mediaCacheRoot: cfg.mediaCacheRoot
+        )
+        XCTAssertTrue(previousClosedBeforeNewOpen.withLock { $0 }, "P1-1: Old remote sync library must be closed BEFORE opening replacement")
+        XCTAssertEqual(remoteSyncOpenCount.withLock { $0 }, 2)
+        _ = remoteSyncLockFd
+
+        let pPrimary = try XCTUnwrap(capturedCachePaths.withLock { $0["primary"] })
+        let pMgmt = try XCTUnwrap(capturedCachePaths.withLock { $0["paired-management"] })
+        let pSync = try XCTUnwrap(capturedCachePaths.withLock { $0["remote-sync-pair-sync-02"] })
+
+        // 3 distinct existing directories -> ZERO exclusive lock collisions!
+        XCTAssertEqual(Set([pPrimary, pMgmt, pSync]).count, 3, "E01: Primary, Paired Management, and Remote Sync MUST use 3 distinct cache paths")
+        XCTAssertTrue(pPrimary.hasSuffix("/primary"))
+        XCTAssertTrue(pMgmt.contains("/paired-management/pair-mgmt-01"))
+        XCTAssertTrue(pSync.contains("/remote-sync/pair-sync-02"))
+        for dir in [pPrimary, pMgmt, pSync] {
+            var isDir: ObjCBool = false
+            XCTAssertTrue(FileManager.default.fileExists(atPath: dir, isDirectory: &isDir) && isDir.boolValue,
+                          "E01: Cache directory must be created before connectDaemon: \(dir)")
+        }
+
+        // Acquire simultaneous non-blocking exclusive OS locks (`O_EXLOCK | O_NONBLOCK`, identical to `weft-file-cache`'s exclusive lock) across all 3 paths!
+        var lockFds: [Int32] = []
+        defer { for fd in lockFds { _ = Darwin.close(fd) } }
+        for dir in [pPrimary, pMgmt, pSync] {
+            let lockFile = URL(fileURLWithPath: dir, isDirectory: true).appendingPathComponent(".cache.lock").path
+            let fd = Darwin.open(lockFile, O_CREAT | O_RDWR | O_EXLOCK | O_NONBLOCK, 0o600)
+            XCTAssertGreaterThanOrEqual(fd, 0, "E01: Exclusive cache lock on \(dir) MUST NOT collide (Busy)")
+            lockFds.append(fd)
+        }
+
+        _ = await primaryHost.closeAll()
+
+        // Offline rating + Save-As -> pendingSync -> reconnect -> remoteConfirmed cleanly!
+        let ws = WorkspaceSnapshot(
+            workspaceId: "default", activeTabId: "tab-e01", activeFixedEntry: nil, focusedPaneId: "pane-e01",
+            activeAudioPaneId: nil, iconOnlyTabs: [], normalTabs: ["tab-e01"], unpinnedTabs: [], fixedBottom: [],
+            tabs: ["tab-e01": WorkspaceTab(
+                tabId: "tab-e01", title: "Recent", pinState: .normal, kind: .independent(viewId: "recent_imports"),
+                root: .leaf(Pane(paneId: "pane-e01", kind: .view(ViewPaneState(
+                    sessionId: "sess-e01", context: ViewPaneContext(viewId: "recent_imports", layout: .list)
+                ))))
+            )],
+            closed: false
+        )
+        let connDriver = ContractConnectionDriver(initial: ConnectionSnapshot(phase: .offline))
+        let appDriver = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws), connection: connDriver)
+        let offlineHost = try UiHostController(appDriver: appDriver, launchConfiguration: cfg)
+
+        // While offline: rate work + save view as new -> commits enter `pendingSync`!
+        _ = await offlineHost.dispatchAction(.rateWork(
+            commandId: "cmd-rate-e01", workId: "work-e01", bindingId: nil,
+            expectedVersion: nil, previousRating100: nil, input: .stars(5), activeFilterMayExclude: false
+        ))
+        _ = try await connDriver.recordLocalWriteJson(
+            commitId: "cmd-rate-e01",
+            localVersionJson: #"[{"peer_id":"1","counter":1}]"#,
+            remoteSyncConfigured: true
+        )
+        let savedOffline = await offlineHost.saveViewAsNew(sourceViewId: "recent_imports", newName: "Offline Copy")
+        XCTAssertNotNil(savedOffline)
+        _ = try await connDriver.recordLocalWriteJson(
+            commitId: "save-as-e01",
+            localVersionJson: #"[{"peer_id":"1","counter":2}]"#,
+            remoteSyncConfigured: true
+        )
+        try await eventually {
+            offlineHost.connectionSnapshot?.pendingSyncCount == 2
+        }
+
+        // Reconnect + poll watermarks -> pending transitions to remoteConfirmed!
+        _ = await offlineHost.dispatchConnection(.connect)
+        let confirmed = await offlineHost.pollRemoteWatermarks()
+        XCTAssertEqual(Set(confirmed), Set(["cmd-rate-e01", "save-as-e01"]))
+        try await eventually {
+            offlineHost.connectionSnapshot?.phase == .connected
+                && offlineHost.connectionSnapshot?.pendingSyncCount == 0
+                && offlineHost.connectionSnapshot?.syncCommits.values.allSatisfy {
+                    if case .remoteConfirmed = $0.state { return true }
+                    return false
+                } == true
+        }
+        _ = await offlineHost.closeAll()
+    }
+
+    // MARK: Wave S4A-2 (F03): Toolbar Save-As Timeout Preserves `command_id` via `PendingSaveAsLedger`
+
+    func testS4AF03ToolbarSaveAsTimeoutPreservesCommandIdAcrossReopenAndRestart() async throws {
+        let tempBase = FileManager.default.temporaryDirectory
+            .appendingPathComponent("trove-s4a-f03-\(UUID().uuidString)", isDirectory: true)
+        tempURLs.append(tempBase)
+        try FileManager.default.createDirectory(at: tempBase, withIntermediateDirectories: true)
+        let storeDir = tempBase.appendingPathComponent("store", isDirectory: true).path
+        let ledgerPath = URL(fileURLWithPath: storeDir, isDirectory: true)
+            .appendingPathComponent("pending-save-as-ledger.json").path
+
+        let ws = WorkspaceSnapshot(
+            workspaceId: "default", activeTabId: "tab-f03", activeFixedEntry: nil, focusedPaneId: "pane-f03",
+            activeAudioPaneId: nil, iconOnlyTabs: [], normalTabs: ["tab-f03"], unpinnedTabs: [], fixedBottom: [],
+            tabs: ["tab-f03": WorkspaceTab(
+                tabId: "tab-f03", title: "Recent", pinState: .normal, kind: .independent(viewId: "recent_imports"),
+                root: .leaf(Pane(paneId: "pane-f03", kind: .view(ViewPaneState(
+                    sessionId: "sess-f03", context: ViewPaneContext(viewId: "recent_imports", layout: .list)
+                ))))
+            )],
+            closed: false
+        )
+
+        // 1. First controller: Save-As times out -> original `command_id` MUST be preserved atomically in `pending-save-as-ledger.json`!
+        let ledger1 = ContractSaveAsLedgerStore()
+        ledger1.box.withLock { $0.simulateTimeoutOnce = true }
+        let app1 = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws), saveAsLedger: ledger1)
+        let host1 = try UiHostController(appDriver: app1, pendingSaveAsLedgerPath: ledgerPath)
+        host1.toolbarSaveAsTimeout = .milliseconds(80)
+
+        let timedOutResult = await host1.saveViewAsNew(sourceViewId: "recent_imports", newName: "My Saved Copy")
+        XCTAssertNil(timedOutResult, "Timed-out Save-As returns nil while preserving pending command")
+        XCTAssertTrue(host1.pendingToolbarSaveAsSourceViewIds.contains("recent_imports"))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: ledgerPath), "F03: pending-save-as-ledger.json must be persisted atomically on timeout")
+
+        let persistedRaw = try String(contentsOfFile: ledgerPath, encoding: .utf8)
+        let persistedWire = try UiJson.decode(ContractSaveAsLedgerStore.ExportedLedgerWire.self, from: persistedRaw)
+        let originalCmdId = try XCTUnwrap(persistedWire.entries.first(where: { $0.key.source_item_id == "recent_imports" })?.command.commandId)
+        XCTAssertFalse(originalCmdId.isEmpty)
+        _ = await host1.closeAll()
+
+        // 2. Simulate full controller restart (brand-new `ContractSaveAsLedgerStore` + `UiHostController` loading the persisted ledger)!
+        let ledger2 = ContractSaveAsLedgerStore()
+        let app2 = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws), saveAsLedger: ledger2)
+        let host2 = try UiHostController(appDriver: app2, pendingSaveAsLedgerPath: ledgerPath)
+        XCTAssertTrue(host2.pendingToolbarSaveAsSourceViewIds.contains("recent_imports"),
+                      "F03: restarted host must restore pendingToolbarSaveAsSourceViewIds from persisted ledger JSON")
+
+        // Retrying toolbar Save-As on restarted host MUST reconcile using the EXACT original `command_id` (NOT minting a second view)!
+        let reconciledRecord = await host2.saveViewAsNew(sourceViewId: "recent_imports", newName: "My Saved Copy")
+        let created = try XCTUnwrap(reconciledRecord, "F03: retry after restart must reconcile pending Save-As cleanly")
+        XCTAssertEqual(created.spec.name, "My Saved Copy")
+        XCTAssertEqual(ledger2.box.withLock { $0.reconcileCallCount }, 1, "F03: must invoke reconcilePendingSaveAs instead of fresh Save-As")
+        XCTAssertEqual(ledger2.box.withLock { $0.saveAsCallCount }, 0, "F03: must NOT dispatch a duplicate saveAs intent")
+        XCTAssertEqual(ledger2.box.withLock { $0.recordedCommandIds }, [originalCmdId], "F03: reconciled command_id MUST match original preserved command_id")
+        XCTAssertEqual(ledger2.createdViews.count, 1, "F03: strictly ONE saved view may be created")
+
+        // Verify persisted ledger is now empty after settlement!
+        let clearedRaw = try String(contentsOfFile: ledgerPath, encoding: .utf8)
+        let clearedWire = try UiJson.decode(ContractSaveAsLedgerStore.ExportedLedgerWire.self, from: clearedRaw)
+        XCTAssertTrue(clearedWire.entries.isEmpty, "F03: settled Save-As must be cleared from persisted ledger")
+        _ = await host2.closeAll()
+
+        // 3. P0-1: Restarting with a pending Save-As ledger entry under `readOnlyCeiling = true` MUST NOT
+        //    auto-replay or create any view while keeping the pending entry preserved intact!
+        let roLedgerPath = URL(fileURLWithPath: storeDir, isDirectory: true)
+            .appendingPathComponent("pending-save-as-ro.json").path
+        let roSeedStore = ContractSaveAsLedgerStore(libraryIdentity: "lib-ro-p01", workspaceId: "default")
+        roSeedStore.box.withLock {
+            $0.useBuiltinKeyPrefix = true
+            $0.entriesBySource["recent_imports"] = PendingSaveAsCommand(
+                commandId: "cmd-ro-preserved-1",
+                sourceItemId: nil,
+                newName: "ReadOnly Pending Copy",
+                spec: ViewSpec(name: "ReadOnly Pending Copy", source: .works, presentation: ViewPresentation(layout: .list)),
+                awaitingReconcile: true,
+                reason: "timeout_before_restart"
+            )
+        }
+        try FileManager.default.createDirectory(atPath: storeDir, withIntermediateDirectories: true)
+        try Data(try roSeedStore.exportJson().utf8).write(to: URL(fileURLWithPath: roLedgerPath), options: .atomic)
+
+        let roLedgerLive = ContractSaveAsLedgerStore(libraryIdentity: "lib-ro-p01", workspaceId: "default")
+        let roConn = ContractConnectionDriver(initial: ConnectionSnapshot(phase: .connecting))
+        let roCfg = TroveLaunchConfiguration(workspaceId: "default", storeDir: storeDir, readOnlyCeiling: true)
+        let roApp = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws), connection: roConn, saveAsLedger: roLedgerLive)
+        let roHost = try UiHostController(
+            appDriver: roApp,
+            launchConfiguration: roCfg,
+            pendingSaveAsLedgerPath: roLedgerPath,
+            deferConnectionBootstrap: true
+        )
+        // P1-3: `"builtin:recent_imports"` ledger key normalized cleanly to `"recent_imports"`!
+        XCTAssertTrue(roHost.pendingToolbarSaveAsSourceViewIds.contains("recent_imports"),
+                      "P1-3: builtin:recent_imports ledger key must normalize to openable recent_imports")
+        await roHost.completeInitialBootstrap(reloadCatalog: false)
+        await roHost.restoreFromBackgroundPaused()
+        XCTAssertTrue(roHost.isReadOnlyEnforced)
+        XCTAssertEqual(roLedgerLive.box.withLock { $0.reconcileCallCount }, 0, "P0-1: Read-only startup MUST NOT replay pending Save-As writes")
+        XCTAssertTrue(roLedgerLive.createdViews.isEmpty, "P0-1: Zero views may be created under readOnlyCeiling")
+        XCTAssertTrue(roHost.pendingToolbarSaveAsSourceViewIds.contains("recent_imports"),
+                      "P0-1: Pending Save-As entry must remain preserved intact while read-only")
+        _ = await roHost.closeAll()
+
+        // 4. P1-2: Multi-library isolation under the SAME `storeDir`: Library A saves pending ledger ->
+        //    Library B opens & closes cleanly in the SAME `storeDir` -> Library A reopens and STILL recovers its command_id!
+        let sharedStoreDir = tempBase.appendingPathComponent("shared-multi-lib-store", isDirectory: true).path
+        let sharedCfg = TroveLaunchConfiguration(workspaceId: "default", storeDir: sharedStoreDir)
+
+        let libALedger1 = ContractSaveAsLedgerStore(libraryIdentity: "lib-identity-A", workspaceId: "default")
+        libALedger1.box.withLock { $0.simulateTimeoutOnce = true }
+        let libAHost1 = try UiHostController(
+            appDriver: ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws), saveAsLedger: libALedger1),
+            launchConfiguration: sharedCfg
+        )
+        libAHost1.toolbarSaveAsTimeout = .milliseconds(50)
+        let libATimedOut = await libAHost1.saveViewAsNew(sourceViewId: "recent_imports", newName: "Lib A Copy")
+        XCTAssertNil(libATimedOut)
+        let libALedgerPath = try XCTUnwrap(libAHost1.pendingSaveAsLedgerPath)
+        let libAOriginalCmd = try XCTUnwrap(libALedger1.box.withLock { $0.recordedCommandIds.first })
+        _ = await libAHost1.closeAll()
+
+        let libBLedger = ContractSaveAsLedgerStore(libraryIdentity: "lib-identity-B", workspaceId: "default")
+        let libBHost = try UiHostController(
+            appDriver: ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws), saveAsLedger: libBLedger),
+            launchConfiguration: sharedCfg
+        )
+        let libBLedgerPath = try XCTUnwrap(libBHost.pendingSaveAsLedgerPath)
+        XCTAssertNotEqual(libALedgerPath, libBLedgerPath, "P1-2: Distinct libraries in same storeDir must use distinct scoped ledger files")
+        _ = await libBHost.closeAll()
+
+        let libALedger2 = ContractSaveAsLedgerStore(libraryIdentity: "lib-identity-A", workspaceId: "default")
+        let libAHost2 = try UiHostController(
+            appDriver: ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws), saveAsLedger: libALedger2),
+            launchConfiguration: sharedCfg
+        )
+        let recoveredA = await libAHost2.saveViewAsNew(sourceViewId: "recent_imports", newName: "Lib A Copy")
+        XCTAssertNotNil(recoveredA, "P1-2: Library A must still recover its pending Save-As after Library B ran in the same storeDir")
+        XCTAssertEqual(libALedger2.box.withLock { $0.recordedCommandIds }, [libAOriginalCmd])
+        _ = await libAHost2.closeAll()
+
+        // P1-2: Write failure must surface an explicit error via `lastErrorMessage` (never silent `false`)!
+        let blockingFile = tempBase.appendingPathComponent("not-a-directory", isDirectory: false)
+        try Data("block".utf8).write(to: blockingFile)
+        let unwritablePath = blockingFile.appendingPathComponent("cannot-write.json").path
+        let failWriteHost = try UiHostController(
+            appDriver: ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws)),
+            pendingSaveAsLedgerPath: unwritablePath
+        )
+        XCTAssertFalse(failWriteHost.persistPendingSaveAsLedger())
+        XCTAssertTrue(failWriteHost.lastErrorMessage?.contains("Failed to persist pending Save-As ledger") == true,
+                      "P1-2: Ledger persistence failure must surface an explicit error")
+        _ = await failWriteHost.closeAll()
+
+        // 5. P1-4: Deterministic `SaveFailed` returns immediately with exact error (NO false timeout!), AND
+        //    timeout-vs-late-commit race recognizes the committed view from catalog without creating a duplicate!
+        let failLedger = ContractSaveAsLedgerStore(libraryIdentity: "lib-p14-fail", workspaceId: "default")
+        failLedger.box.withLock { $0.simulateSaveFailedOnceMessage = "Deterministic SaveFailed from view store" }
+        let failHost = try UiHostController(
+            appDriver: ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws), saveAsLedger: failLedger)
+        )
+        failHost.toolbarSaveAsTimeout = .seconds(5)
+        let failStart = ContinuousClock.now
+        let failedResult = await failHost.saveViewAsNew(sourceViewId: "recent_imports", newName: "Should Fail Fast")
+        let failElapsed = ContinuousClock.now - failStart
+        XCTAssertNil(failedResult)
+        XCTAssertLessThan(failElapsed, .seconds(2), "P1-4: Deterministic SaveFailed must return immediately instead of waiting for 5s timeout")
+        XCTAssertTrue(failHost.lastErrorMessage?.contains("Deterministic SaveFailed") == true)
+        XCTAssertFalse(failHost.pendingToolbarSaveAsSourceViewIds.contains("recent_imports"))
+        _ = await failHost.closeAll()
+
+        let raceLedger = ContractSaveAsLedgerStore(libraryIdentity: "lib-p14-race", workspaceId: "default")
+        raceLedger.box.withLock { $0.simulateLateCommitOnTimeoutOnce = true }
+        let raceHost = try UiHostController(
+            appDriver: ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws), saveAsLedger: raceLedger)
+        )
+        raceHost.toolbarSaveAsTimeout = .milliseconds(60)
+        let raceResult = await raceHost.saveViewAsNew(sourceViewId: "recent_imports", newName: "Late Commit Copy")
+        XCTAssertEqual(raceResult?.spec.name, "Late Commit Copy", "P1-4: Late SaveAs commit right as timeout fires must be recognized as succeeded")
+        XCTAssertFalse(raceHost.pendingToolbarSaveAsSourceViewIds.contains("recent_imports"))
+        XCTAssertEqual(raceLedger.createdViews.count, 1)
+        _ = await raceHost.closeAll()
+
+        // 6. P1-3: REAL non-empty Rust built-in view (`builtin:recent_imports`) Save-As ledger round-trip across restart!
+        let realRoot = tempBase.appendingPathComponent("real-lib", isDirectory: true)
+        let realLib = try await TroveLibrary.initializeLocal(root: realRoot.path, workspaceId: "default")
+        let realApp1 = try TroveUiApp.fromLibrary(library: realLib, nodeId: "apple-f03", commandStorePath: nil)
+        let emptyExport = try realApp1.exportPendingSaveAsLedgerJson()
+        let emptyObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(emptyExport.utf8)) as? [String: Any])
+        let realLibIdentity = try XCTUnwrap(emptyObj["library_identity"] as? String)
+        let builtinSpec = ViewSpec(name: "Builtin Copy Restart", source: .works, presentation: ViewPresentation(layout: .list))
+        let realBuiltinWire = ContractSaveAsLedgerStore.ExportedLedgerWire(
+            version: 1,
+            library_identity: realLibIdentity,
+            workspace_id: "default",
+            entries: [
+                ContractSaveAsLedgerStore.RecordWire(
+                    key: ContractSaveAsLedgerStore.KeyWire(workspace_id: "default", source_item_id: "builtin:recent_imports"),
+                    command: PendingSaveAsCommand(
+                        commandId: "real-rust-builtin-cmd-01",
+                        sourceItemId: nil,
+                        newName: "Builtin Copy Restart",
+                        spec: builtinSpec,
+                        awaitingReconcile: true,
+                        reason: "timeout"
+                    ),
+                    seq: 1
+                ),
+            ]
+        )
+        let realBuiltinLedgerPath = tempBase.appendingPathComponent("real-builtin-ledger.json").path
+        try Data(try UiJson.encode(realBuiltinWire).utf8).write(to: URL(fileURLWithPath: realBuiltinLedgerPath), options: .atomic)
+
+        let realApp2 = try TroveUiApp.fromLibrary(library: realLib, nodeId: "apple-f03", commandStorePath: nil)
+        let realHost2 = try UiHostController(
+            appDriver: realApp2,
+            uiApp: realApp2,
+            pendingSaveAsLedgerPath: realBuiltinLedgerPath,
+            deferConnectionBootstrap: true
+        )
+        XCTAssertTrue(realHost2.pendingToolbarSaveAsSourceViewIds.contains("recent_imports"),
+                      "P1-3: Real Rust builtin:recent_imports entry must map to openable recent_imports")
+        let reExportedJson = try realApp2.exportPendingSaveAsLedgerJson()
+        let reExportedWire = try UiJson.decode(ContractSaveAsLedgerStore.ExportedLedgerWire.self, from: reExportedJson)
+        XCTAssertEqual(reExportedWire.entries.count, 1, "P1-3: Real Rust TroveUiApp must retain restored non-empty builtin Save-As ledger entry")
+        XCTAssertEqual(reExportedWire.entries.first?.key.source_item_id, "builtin:recent_imports")
+        XCTAssertEqual(reExportedWire.entries.first?.command.commandId, "real-rust-builtin-cmd-01")
+        _ = await realHost2.closeAll()
+        _ = try await realApp1.close()
+        _ = try await realLib.close()
+
+        // Also verify full UiHostController restart + reconcile on a `"builtin:recent_imports"` ledger entry
+        // (ContractAppDriver enforces ViewReference::parse rejecting raw `"builtin:"` prefix!)
+        let builtinReconcileLedger = ContractSaveAsLedgerStore(libraryIdentity: "lib-ro-p01", workspaceId: "default")
+        let builtinReconcileApp = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws), saveAsLedger: builtinReconcileLedger)
+        let builtinReconcileHost = try UiHostController(
+            appDriver: builtinReconcileApp,
+            pendingSaveAsLedgerPath: roLedgerPath
+        )
+        let builtinReconciled = await builtinReconcileHost.reconcilePendingSaveAs(sourceViewId: "builtin:recent_imports")
+        XCTAssertEqual(builtinReconciled?.spec.name, "ReadOnly Pending Copy", "P1-3: Reconcile must normalize builtin:recent_imports -> recent_imports cleanly")
+        XCTAssertEqual(builtinReconcileLedger.box.withLock { $0.recordedCommandIds }, ["cmd-ro-preserved-1"])
+        _ = await builtinReconcileHost.closeAll()
+    }
+
+    // MARK: Wave S4A-3 (B05 + S3A P1-5): True Restore Flow, Open Failure Guard & Explicit Seek(0) Precedence
+
+    func testS4AB05AndP15TrueRestoreFlowPreserves83sAcrossOpenFailureAndExplicitSeekZeroOverrides() async throws {
+        let vidBinding = MediaPaneBinding(
+            title: "Restored Feature", rowId: "r-b05", workId: "w-b05", artifactId: nil, bindingId: nil,
+            fileId: "f-b05-1", expectedHash: "hb05", expectedSize: 2048, aliasOccurrence: nil, mediaKind: .video
+        )
+        let mediaPane = Pane(
+            paneId: "pane-b05",
+            kind: .media(MediaPaneState(
+                binding: vidBinding, positionMs: 83_000, isPlaying: false,
+                wasPlayingBeforeLeave: false, playerPinned: true, volume: 1.0, userMuted: false
+            ))
+        )
+        let ws = WorkspaceSnapshot(
+            workspaceId: "ws-b05", activeTabId: "tab-b05", activeFixedEntry: nil, focusedPaneId: "pane-b05",
+            activeAudioPaneId: nil, iconOnlyTabs: [], normalTabs: ["tab-b05"], unpinnedTabs: [], fixedBottom: [],
+            tabs: ["tab-b05": WorkspaceTab(
+                tabId: "tab-b05", title: "Clip", pinState: .normal,
+                kind: .independent(viewId: "recent_imports"), root: .leaf(mediaPane)
+            )],
+            closed: false
+        )
+        let appDriver = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws))
+        appDriver.deferMediaOpenForNewStages.withLock { $0 = true }
+
+        let host = try UiHostController(appDriver: appDriver)
+        self.host = host
+        let tree = PaneTreeContainerViewController(host: host, layoutChrome: .zeroDividerNet)
+        _ = try mountInWindow(tree, size: CGSize(width: 960, height: 600))
+        let mediaVC = try XCTUnwrap(tree.mediaStageController(for: "pane-b05"))
+        let stageDriver = try XCTUnwrap(appDriver.mediaDrivers.withLock { $0["pane-b05"] })
+
+        // 1. Restore dispatches `RestoreTarget(83_000)` -> `restorePendingPositionMs == 83_000`, `positionIsExplicit == false`.
+        try await eventually { mediaVC.currentSnapshot?.currentTarget?.fileId == "f-b05-1" }
+        XCTAssertEqual(stageDriver.restoreTargetPositions, [83_000])
+        XCTAssertTrue(stageDriver.seekTargets.isEmpty)
+        XCTAssertEqual(mediaVC.pendingInitialSeekMs, 83_000)
+        XCTAssertEqual(mediaVC.currentSnapshot?.restorePendingPositionMs, 83_000)
+        XCTAssertEqual(mediaVC.currentSnapshot?.positionIsExplicit, false)
+
+        // 2. Transient 0ms + open failure BEFORE player ready -> `83_000` MUST stay preserved everywhere!
+        let gen = try XCTUnwrap(mediaVC.currentSnapshot?.mediaGeneration)
+        await mediaVC.processPlaybackObservation(
+            mediaGeneration: gen, expectedFileId: "f-b05-1", positionMs: 0, durationMs: 240_000, isPlaying: false
+        )
+        try stageDriver.simulateMediaOpenFailed(message: "Temporary read timeout")
+        try await eventually {
+            if case .error = mediaVC.currentSnapshot?.playbackState { return true }
+            return false
+        }
+        XCTAssertEqual(mediaVC.pendingInitialSeekMs, 83_000, "B05: open failure must NOT disarm restore guard")
+        XCTAssertEqual(mediaVC.currentSnapshot?.restorePendingPositionMs, 83_000)
+        XCTAssertEqual(host.workspaceSnapshot?.tabs["tab-b05"]?.root.findPane("pane-b05")?.mediaState?.positionMs, 83_000)
+
+        // 3. Complete open -> real player observes 83_000 ms -> calls `restorePositionSettled` -> clears restore guard!
+        try stageDriver.completeDeferredMediaOpen()
+        await mediaVC.processPlaybackObservation(
+            mediaGeneration: gen, expectedFileId: "f-b05-1", positionMs: 83_000, durationMs: 240_000, isPlaying: false
+        )
+        try await eventually {
+            mediaVC.pendingInitialSeekMs == nil
+                && mediaVC.currentSnapshot?.restorePendingPositionMs == nil
+                && mediaVC.currentSnapshot?.positionMs == 83_000
+        }
+        XCTAssertEqual(stageDriver.restoreSettledCalls.count, 1)
+        XCTAssertEqual(stageDriver.restoreSettledCalls.first?.positionMs, 83_000)
+
+        // 4. Re-arm restore guard, then user explicitly seeks to `0` -> explicit seek wins (`positionIsExplicit == true, positionMs == 0`),
+        //    and a late `restorePositionSettled(gen, 83_000)` MUST NOT overwrite explicit user seek `0`!
+        _ = await host.armMediaStageRestorePosition(paneId: "pane-b05", positionMs: 83_000)
+        try await eventually { mediaVC.currentSnapshot?.restorePendingPositionMs == 83_000 && mediaVC.pendingInitialSeekMs == 83_000 }
+
+        _ = await mediaVC.performExplicitUserSeek(targetMs: 0)
+        try await eventually {
+            mediaVC.currentSnapshot?.positionMs == 0
+                && mediaVC.currentSnapshot?.positionIsExplicit == true
+                && mediaVC.currentSnapshot?.restorePendingPositionMs == nil
+                && mediaVC.pendingInitialSeekMs == nil
+                && host.workspaceSnapshot?.tabs["tab-b05"]?.root.findPane("pane-b05")?.mediaState?.positionMs == 0
+        }
+
+        // Late `restorePositionSettled(gen, 83_000)` after explicit Seek(0) must be a no-op!
+        _ = await host.notifyMediaStageRestorePositionSettled(paneId: "pane-b05", mediaGeneration: gen, positionMs: 83_000)
+        XCTAssertEqual(mediaVC.currentSnapshot?.positionMs, 0, "S3A P1-5: late restorePositionSettled MUST NOT overwrite explicit user seek to 0")
+        XCTAssertEqual(mediaVC.currentSnapshot?.positionIsExplicit, true)
+
+        // P1-5: Real late `processPlaybackObservation(positionMs: 83_000)` arriving AFTER `performExplicitUserSeek(0)`
+        // on the SAME `mediaGeneration` MUST be discarded — position stays `0` in BOTH MediaStage AND Workspace!
+        await mediaVC.processPlaybackObservation(
+            mediaGeneration: gen, expectedFileId: "f-b05-1", positionMs: 83_000, durationMs: 240_000, isPlaying: false
+        )
+        XCTAssertEqual(mediaVC.currentSnapshot?.positionMs, 0, "P1-5: stale pre-seek 83_000 ms observation MUST NOT overwrite explicit Seek(0) on MediaStage")
+        XCTAssertEqual(
+            host.workspaceSnapshot?.tabs["tab-b05"]?.root.findPane("pane-b05")?.mediaState?.positionMs,
+            0,
+            "P1-5: stale pre-seek 83_000 ms observation MUST NOT overwrite explicit Seek(0) in Workspace"
+        )
+
+        // 5. Real Rust `TroveUiMediaStage` verification of `armRestorePosition` -> `Seek(0)` -> late `restorePositionSettled(83_000)`!
+        let tempBase = FileManager.default.temporaryDirectory.appendingPathComponent("trove-s4a-b05-rust-\(UUID().uuidString)", isDirectory: true)
+        tempURLs.append(tempBase)
+        let realLib = try await TroveLibrary.initializeLocal(root: tempBase.path, workspaceId: "default")
+        let realApp = try TroveUiApp.fromLibrary(library: realLib, nodeId: "apple-b05", commandStorePath: nil)
+        let realStage = try realApp.openMediaStage(paneId: "rust-b05-pane")
+        let target = MediaOpenTarget(
+            sessionId: "ws", queryGeneration: 1, rowId: "r-b05", title: "Clip", workId: "w-b05",
+            artifactId: nil, bindingId: nil, fileId: "f-missing-b05", expectedHash: "hb05", expectedSize: 2048,
+            aliasOccurrence: nil, mediaKind: .video
+        )
+        let restoreEnv = try await realStage.dispatchJson(intentJson: try UiJson.encode(MediaStageIntent.restoreTarget(target: target, positionMs: 83_000)))
+        let restoreSnap = try UiJson.decode(MediaStageSnapshot.self, from: restoreEnv.json)
+        XCTAssertEqual(restoreSnap.restorePendingPositionMs, 83_000)
+        XCTAssertEqual(restoreSnap.positionIsExplicit, false)
+        let seekZeroEnv = try await realStage.dispatchJson(intentJson: try UiJson.encode(MediaStageIntent.seek(targetMs: 0)))
+        let seekZeroSnap = try UiJson.decode(MediaStageSnapshot.self, from: seekZeroEnv.json)
+        XCTAssertEqual(seekZeroSnap.positionMs, 0)
+        XCTAssertEqual(seekZeroSnap.positionIsExplicit, true)
+        XCTAssertNil(seekZeroSnap.restorePendingPositionMs)
+        let lateSettledEnv = try await realStage.restorePositionSettled(mediaGeneration: seekZeroSnap.mediaGeneration, positionMs: 83_000)
+        let lateSettledSnap = try UiJson.decode(MediaStageSnapshot.self, from: lateSettledEnv.json)
+        XCTAssertEqual(lateSettledSnap.positionMs, 0, "Real Rust TroveUiMediaStage must ignore late restorePositionSettled after explicit Seek(0)")
+        XCTAssertEqual(lateSettledSnap.positionIsExplicit, true)
+        _ = try await realApp.close()
+        _ = try await realLib.close()
+    }
+
+    // MARK: Wave S4A-4 (A02/A03/A04/A07/E02): Gallery Anchor, Page-4 Eviction Compensation & Column Search/Bidirectional Paging
+
+    func testS4AA02A03A04A07E02GalleryViewportAnchorPage4EvictionCompensationAndColumnSearchBidirectionalPaging() async throws {
+        // Part 1: Gallery scroll reports firstVisibleRowId + pixelOffset to Rust, AND Page-4 sliding-window eviction
+        // in List preserves exact visible row screen Y (ZERO visual jump!) for an unselected user!
+        let allRows: [ViewRow] = (1...256).map { idx in
+            ViewRow(rowId: String(format: "row-%03d", idx), workId: "work-\(idx)", title: "Work #\(idx)")
+        }
+        let initialListSnap = ViewSnapshot(
+            sessionId: "sess-evict", viewId: "recent_imports", title: "Recent Imports",
+            generation: 1, phase: .ready, layout: .list,
+            rows: Array(allRows[0..<192]),
+            selection: nil, // Explicitly UNSELECTED user!
+            anchor: nil,
+            hasPrevious: false, hasNext: true, residentPageCount: 3, totalRows: 256
+        )
+        let paneList = Pane(paneId: "pane-evict", kind: .view(ViewPaneState(
+            sessionId: "sess-evict", context: ViewPaneContext(viewId: "recent_imports", layout: .list)
+        )))
+        let wsList = WorkspaceSnapshot(
+            workspaceId: "ws-evict", activeTabId: "tab-evict", activeFixedEntry: nil, focusedPaneId: "pane-evict",
+            activeAudioPaneId: nil, iconOnlyTabs: [], normalTabs: ["tab-evict"], unpinnedTabs: [], fixedBottom: [],
+            tabs: ["tab-evict": WorkspaceTab(
+                tabId: "tab-evict", title: "Recent", pinState: .normal,
+                kind: .independent(viewId: "recent_imports"), root: .leaf(paneList)
+            )],
+            closed: false
+        )
+        let listDriver = ContractViewDriver(initial: initialListSnap, pagedDataset: allRows, pageSize: 64, maxResidentPages: 3)
+        let host = try UiHostController(appDriver: ContractAppDriver(workspace: ContractWorkspaceDriver(initial: wsList), views: ["sess-evict": listDriver]))
+        self.host = host
+        let root = WorkspaceRootViewController(host: host, layoutChrome: .zeroDividerNet)
+        _ = try mountInWindow(root, size: CGSize(width: 960, height: 600))
+        try await eventually { root.paneTreeController.viewPaneController(for: "pane-evict")?.currentSnapshot?.rows.count == 192 }
+        let vp = try XCTUnwrap(root.paneTreeController.viewPaneController(for: "pane-evict"))
+
+        // Scroll unselected List down near bottom of Page 3 so `row-170` (index 169) is visibly positioned with a sub-row offset!
+        vp.compactListCollectionView.layoutIfNeeded()
+        let anchorIndexBefore = IndexPath(item: 169, section: 0) // row-170
+        let cellTopBefore = try XCTUnwrap(vp.compactListCollectionView.layoutAttributesForItem(at: anchorIndexBefore)?.frame.minY)
+        let desiredOffsetY = cellTopBefore + 14.0 // 14pt scrolled into row-170 -> savedDelta = -14.0
+        vp.compactListCollectionView.setContentOffset(CGPoint(x: 0, y: desiredOffsetY), animated: false)
+        vp.compactListCollectionView.layoutIfNeeded()
+        let savedVisualDelta = cellTopBefore - vp.compactListCollectionView.contentOffset.y
+
+        // Trigger Page 4 load -> Page 1 (`row-001..row-064`) evicts, window shifts to `row-065..row-256`!
+        _ = await host.dispatchView(sessionId: "sess-evict", .requestPage(direction: .next))
+        try await eventually { vp.currentSnapshot?.rows.first?.rowId == "row-065" && vp.currentSnapshot?.rows.last?.rowId == "row-256" }
+        vp.compactListCollectionView.layoutIfNeeded()
+
+        // Locate `row-170` in the post-eviction window (now at index 169 - 64 = 105) and verify ZERO visual jump!
+        let newIdx = try XCTUnwrap(vp.currentSnapshot?.rows.firstIndex(where: { $0.rowId == "row-170" }))
+        let cellTopAfter = try XCTUnwrap(vp.compactListCollectionView.layoutAttributesForItem(at: IndexPath(item: newIdx, section: 0))?.frame.minY)
+        let visualDeltaAfter = cellTopAfter - vp.compactListCollectionView.contentOffset.y
+        XCTAssertEqual(visualDeltaAfter, savedVisualDelta, accuracy: 1.0,
+                       "A03/E02: Page-4 eviction MUST compensate contentOffset so visible row-170 stays at the exact same screen Y (zero jump)")
+
+        // Switch to Gallery mode -> scroll -> verify Gallery reports BOTH `firstVisibleRowId` AND finite `pixelOffset` to Rust!
+        _ = await host.dispatchView(sessionId: "sess-evict", .setLayout(layout: .gallery))
+        try await eventually { vp.currentSnapshot?.layout == .gallery }
+        vp.galleryGridCollectionView.layoutIfNeeded()
+        let galleryTargetY: CGFloat = 240.0
+        vp.galleryGridCollectionView.setContentOffset(CGPoint(x: 0, y: galleryTargetY), animated: false)
+        vp.galleryGridCollectionView.layoutIfNeeded()
+        vp.scrollViewDidScroll(vp.galleryGridCollectionView)
+        try await eventually {
+            listDriver.reportedViewportAnchors.contains(where: { $0.firstVisibleRowId != nil && $0.pixelOffset != nil })
+        }
+        let galleryAnchor = try XCTUnwrap(host.viewViewportAnchor(sessionId: "sess-evict"))
+        XCTAssertFalse(galleryAnchor.firstVisibleRowId.isEmpty, "A07: Gallery scroll must report firstVisibleRowId to Rust")
+        XCTAssertTrue(galleryAnchor.pixelOffset.isFinite, "A07: Gallery scroll must report finite pixelOffset to Rust")
+
+        // Part 2: Column mode active search rendering, search pagination (`ColumnRequestPage` / `ColumnRequestPrevPage`),
+        // directory column bidirectional paging, and restoring deep directory columns + scroll anchor on search exit!
+        let dirCol0Rows: [ViewRow] = (1...256).map { i in
+            ViewRow(rowId: String(format: "dir-%03d", i), binding: RowBinding(isDirectory: true), title: "Dir \(i)")
+        }
+        let dirCol1Rows: [ViewRow] = (1...30).map { i in
+            ViewRow(rowId: "sub-\(i)", binding: RowBinding(isDirectory: false), title: "SubFile \(i)")
+        }
+        let searchHits: [ViewRow] = (1...140).map { i in
+            ViewRow(rowId: String(format: "hit-%03d", i), workId: "w-hit-\(i)", title: "UniqueHit \(i)")
+        }
+        let deepNav = ColumnNavigatorSnapshot(
+            breadcrumbCollapsedAncestors: [],
+            visibleColumnIndices: [0, 1],
+            columns: [
+                ColumnState(
+                    columnIndex: 0, title: "Root", path: [], rows: Array(dirCol0Rows[0..<192]),
+                    selection: "dir-010", hasMore: true, hasPrev: false, windowStartIndex: 0, residentPageCount: 3
+                ),
+                ColumnState(
+                    columnIndex: 1, title: "Dir 10", path: ["Dir 10"], rows: dirCol1Rows,
+                    selection: "sub-5", hasMore: false, hasPrev: false, windowStartIndex: 0, residentPageCount: 1
+                ),
+            ],
+            inspectorFile: nil
+        )
+        let colSnap = ViewSnapshot(
+            sessionId: "sess-col-s4a", viewId: "native", title: "Native",
+            sourceKind: .directory, layout: .column, columnNavigator: deepNav
+        )
+        let paneCol = Pane(paneId: "pane-col-s4a", kind: .view(ViewPaneState(
+            sessionId: "sess-col-s4a", context: ViewPaneContext(viewId: "native", layout: .column)
+        )))
+        let wsCol = WorkspaceSnapshot(
+            workspaceId: "ws-col-s4a", activeTabId: "tab-col-s4a", activeFixedEntry: nil, focusedPaneId: "pane-col-s4a",
+            activeAudioPaneId: nil, iconOnlyTabs: [], normalTabs: ["tab-col-s4a"], unpinnedTabs: [], fixedBottom: [],
+            tabs: ["tab-col-s4a": WorkspaceTab(
+                tabId: "tab-col-s4a", title: "Native", pinState: .normal,
+                kind: .independent(viewId: "native"), root: .leaf(paneCol)
+            )],
+            closed: false
+        )
+        let colDriver = ContractViewDriver(
+            initial: colSnap,
+            searchPagedDataset: searchHits,
+            columnPagedDatasets: [0: dirCol0Rows],
+            pageSize: 64,
+            maxResidentPages: 3
+        )
+        let colHost = try UiHostController(appDriver: ContractAppDriver(workspace: ContractWorkspaceDriver(initial: wsCol), views: ["sess-col-s4a": colDriver]))
+        let colRoot = WorkspaceRootViewController(host: colHost, layoutChrome: .zeroDividerNet)
+        _ = try mountInWindow(colRoot, size: CGSize(width: 1200, height: 600))
+        try await eventually { colRoot.paneTreeController.viewPaneController(for: "pane-col-s4a")?.renderedColumnCount == 2 }
+        let colVP = try XCTUnwrap(colRoot.paneTreeController.viewPaneController(for: "pane-col-s4a"))
+        colVP.view.layoutIfNeeded()
+
+        // Directory column 0: scroll to bottom -> triggers `ColumnRequestPage` (Page 4 -> window shifts to dir-065..dir-256)!
+        let dir0Table = try XCTUnwrap(colVP.columnTableView(at: 0))
+        dir0Table.layoutIfNeeded()
+        dir0Table.setContentOffset(CGPoint(x: 0, y: max(0, dir0Table.contentSize.height - dir0Table.bounds.height)), animated: false)
+        colVP.evaluateColumnPagination(at: 0)
+        try await eventually {
+            colVP.currentSnapshot?.columnNavigator?.columns.first?.rows.first?.rowId == "dir-065"
+                && colVP.currentSnapshot?.columnNavigator?.columns.first?.hasPrev == true
+        }
+
+        // Scroll back to top of directory column 0 -> triggers `ColumnRequestPrevPage` (window returns to dir-001..dir-192)!
+        dir0Table.layoutIfNeeded()
+        dir0Table.setContentOffset(.zero, animated: false)
+        colVP.evaluateColumnPagination(at: 0)
+        try await eventually {
+            colVP.currentSnapshot?.columnNavigator?.columns.first?.rows.first?.rowId == "dir-001"
+                && colDriver.receivedIntents.contains("column_request_prev_page")
+        }
+
+        // Set a distinct scroll anchor on Column 0 (`y = 220`) before entering search!
+        dir0Table.layoutIfNeeded()
+        dir0Table.setContentOffset(CGPoint(x: 0, y: 220), animated: false)
+
+        // Enter & submit search while in Column mode -> renders active search column (`Search: UniqueHit`) with 64 hits!
+        _ = await colHost.dispatchView(sessionId: "sess-col-s4a", .enterSearch)
+        _ = await colHost.dispatchView(sessionId: "sess-col-s4a", .updateSearchText(text: "UniqueHit"))
+        _ = await colHost.dispatchView(sessionId: "sess-col-s4a", .submitSearch)
+        try await eventually {
+            colVP.renderedColumnCount == 1
+                && colVP.columnTableView(at: 0)?.numberOfRows(inSection: 0) == 64
+                && colVP.visibleBreadcrumbText?.contains("Search: UniqueHit") == true
+        }
+
+        // Paginate search results in Column mode via bottom scroll -> `ColumnRequestPage` loads Page 2 (128 hits)!
+        let searchTable = try XCTUnwrap(colVP.columnTableView(at: 0))
+        searchTable.layoutIfNeeded()
+        searchTable.setContentOffset(CGPoint(x: 0, y: max(0, searchTable.contentSize.height - searchTable.bounds.height)), animated: false)
+        colVP.evaluateColumnPagination(at: 0)
+        try await eventually {
+            colVP.columnTableView(at: 0)?.numberOfRows(inSection: 0) == 128
+        }
+
+        // Exit search -> restores exact prior 2 deep directory columns, selection, AND scroll anchor (`y ≈ 220`)!
+        colVP.exitSearch()
+        try await eventually {
+            colVP.renderedColumnCount == 2
+                && colVP.currentSnapshot?.columnNavigator?.columns.last?.title == "Dir 10"
+                && colVP.currentSnapshot?.columnNavigator?.columns.last?.selection == "sub-5"
+        }
+        let restoredDir0Table = try XCTUnwrap(colVP.columnTableView(at: 0))
+        XCTAssertEqual(restoredDir0Table.contentOffset.y, 220, accuracy: 2.0,
+                       "A04/A07: Exiting Column search MUST restore prior directory column scroll anchor")
+
+        // P1-6: Deep active column on Page 4+ (`dir-210`), enter search, exit search while post-search refresh
+        // resets column 0 back to Page 1 (`dir-001..dir-064`, `hasMore: true`) -> Swift MUST retain anchor,
+        // automatically page forward via `ColumnRequestPage` until `dir-210` enters window, and restore exact offset!
+        restoredDir0Table.layoutIfNeeded()
+        restoredDir0Table.setContentOffset(CGPoint(x: 0, y: max(0, restoredDir0Table.contentSize.height - restoredDir0Table.bounds.height)), animated: false)
+        colVP.evaluateColumnPagination(at: 0)
+        try await eventually {
+            colVP.currentSnapshot?.columnNavigator?.columns.first?.rows.first?.rowId == "dir-065"
+                && colVP.currentSnapshot?.columnNavigator?.columns.first?.rows.contains(where: { $0.rowId == "dir-210" }) == true
+        }
+        let page4Rows = try XCTUnwrap(colVP.currentSnapshot?.columnNavigator?.columns.first?.rows)
+        let dir210IdxBefore = try XCTUnwrap(page4Rows.firstIndex(where: { $0.rowId == "dir-210" }))
+        let dir210RectBefore = restoredDir0Table.rectForRow(at: IndexPath(row: dir210IdxBefore, section: 0))
+        let targetPage4OffsetY = dir210RectBefore.minY + 6.0
+        restoredDir0Table.setContentOffset(CGPoint(x: 0, y: targetPage4OffsetY), animated: false)
+        restoredDir0Table.layoutIfNeeded()
+        let expectedDir210DeltaY = dir210RectBefore.minY - restoredDir0Table.contentOffset.y
+
+        colDriver.setResetColumnToPage1OnExitSearch(true)
+        _ = await colHost.dispatchView(sessionId: "sess-col-s4a", .enterSearch)
+        _ = await colHost.dispatchView(sessionId: "sess-col-s4a", .updateSearchText(text: "UniqueHit"))
+        _ = await colHost.dispatchView(sessionId: "sess-col-s4a", .submitSearch)
+        try await eventually { colVP.renderedColumnCount == 1 }
+
+        colVP.exitSearch()
+        try await eventually {
+            colVP.renderedColumnCount == 2
+                && colVP.currentSnapshot?.columnNavigator?.columns.first?.rows.contains(where: { $0.rowId == "dir-210" }) == true
+        }
+        let finalDir0Table = try XCTUnwrap(colVP.columnTableView(at: 0))
+        finalDir0Table.layoutIfNeeded()
+        let finalRows = try XCTUnwrap(colVP.currentSnapshot?.columnNavigator?.columns.first?.rows)
+        let dir210IdxAfter = try XCTUnwrap(finalRows.firstIndex(where: { $0.rowId == "dir-210" }))
+        let dir210RectAfter = finalDir0Table.rectForRow(at: IndexPath(row: dir210IdxAfter, section: 0))
+        let actualDir210DeltaY = dir210RectAfter.minY - finalDir0Table.contentOffset.y
+        XCTAssertEqual(actualDir210DeltaY, expectedDir210DeltaY, accuracy: 2.0,
+                       "P1-6: Exiting Column search when post-search refresh resets to Page 1 MUST page forward and restore deep Page-4+ row dir-210")
+        _ = await colHost.closeAll()
+    }
+
+    // MARK: Wave S4A-5 (A05): Custom View `presentation.columns` (Wide & Compact) & Row `availableActions` Execution
+
+    func testS4AA05CustomViewPresentationColumnsWideCompactAndRowAvailableActionsExecution() async throws {
+        let defaultWideCols = [
+            ListColumnSpec(fieldKey: "work.title", label: "Title", width: 220, minWidth: 140, sortable: true, compactPriority: 0),
+            ListColumnSpec(fieldKey: "work.source", label: "Source", width: 110, minWidth: 80, sortable: true, compactPriority: 1),
+            ListColumnSpec(fieldKey: "work.rating100", label: "Rating", width: 100, minWidth: 80, sortable: true, compactPriority: 1),
+        ]
+        let customWideCols = [
+            ListColumnSpec(fieldKey: "work.title", label: "Title", width: 240, minWidth: 140, sortable: true, compactPriority: 0),
+            ListColumnSpec(fieldKey: "work.rating100", label: "Rating", width: 100, minWidth: 80, sortable: true, compactPriority: 1),
+        ]
+        let workVer: ItemVersion = [ItemPeerVersion(peerId: "18446744073709551615", counter: 1)]
+
+        let defaultRow = ViewRow(
+            rowId: "w-row-1", workId: "work-a05", title: "Sunset Artwork", subtitle: "StudioSource",
+            fields: [
+                RowFieldValue(key: "work.source", format: .badge, value: .text("StudioSource")),
+                RowFieldValue(key: "work.rating100", format: .rating, value: .rating100(60)),
+            ],
+            availableActions: [],
+            currentRating100: 60,
+            workVersion: workVer
+        )
+        // Custom view hides `work.source` (even if `subtitle` still carries `"StudioSource"`!) AND adds row-level `work.rate`!
+        let customRow = ViewRow(
+            rowId: "w-row-1", workId: "work-a05", title: "Sunset Artwork", subtitle: "StudioSource",
+            fields: [
+                RowFieldValue(key: "work.rating100", format: .rating, value: .rating100(60)),
+            ],
+            availableActions: [
+                AvailableAction(key: "work.rate", scope: .row, enabled: true, disabledReason: nil, input: "5"),
+            ],
+            currentRating100: 60,
+            workVersion: workVer
+        )
+
+        let defaultSnap = ViewSnapshot(
+            sessionId: "sess-a05-default", viewId: "view-default", title: "Default Works", sourceKind: .works,
+            layout: .list, rows: [defaultRow],
+            listColumns: ListColumnsLayoutSnapshot(isCompact: false, showStickyHeader: true, availableWidth: 700, minWideWidth: 320, visibleColumns: defaultWideCols)
+        )
+        let customSnap = ViewSnapshot(
+            sessionId: "sess-a05-custom", viewId: "view-custom", title: "Custom No-Source Works", sourceKind: .works,
+            layout: .list, rows: [customRow],
+            listColumns: ListColumnsLayoutSnapshot(isCompact: false, showStickyHeader: true, availableWidth: 700, minWideWidth: 260, visibleColumns: customWideCols)
+        )
+
+        let paneDefault = Pane(paneId: "pane-a05-def", kind: .view(ViewPaneState(sessionId: "sess-a05-default", context: ViewPaneContext(viewId: "view-default", layout: .list))))
+        let paneCustom = Pane(paneId: "pane-a05-cus", kind: .view(ViewPaneState(sessionId: "sess-a05-custom", context: ViewPaneContext(viewId: "view-custom", layout: .list))))
+        let ws = WorkspaceSnapshot(
+            workspaceId: "ws-a05", activeTabId: "tab-a05", activeFixedEntry: nil, focusedPaneId: "pane-a05-cus",
+            activeAudioPaneId: nil, iconOnlyTabs: [], normalTabs: ["tab-a05"], unpinnedTabs: [], fixedBottom: [],
+            tabs: ["tab-a05": WorkspaceTab(
+                tabId: "tab-a05", title: "Compare", pinState: .normal, kind: .independent(viewId: "view-custom"),
+                root: .split(id: "s-a05", axis: .horizontal, ratio: 0.5, first: .leaf(paneDefault), second: .leaf(paneCustom))
+            )],
+            closed: false
+        )
+
+        let defDriver = ContractViewDriver(initial: defaultSnap)
+        let cusDriver = ContractViewDriver(initial: customSnap)
+        let appDriver = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws), views: ["sess-a05-default": defDriver, "sess-a05-custom": cusDriver])
+        appDriver.actionCenter.setWorkState(workId: "work-a05", rating100: 60, versionCounter: 1, enforceOcc: true)
+
+        let host = try UiHostController(appDriver: appDriver)
+        self.host = host
+        let root = WorkspaceRootViewController(host: host, layoutChrome: .zeroDividerNet)
+        _ = try mountInWindow(root, size: CGSize(width: 1400, height: 600))
+        try await eventually {
+            root.paneTreeController.viewPaneController(for: "pane-a05-def")?.currentSnapshot?.rows.count == 1
+                && root.paneTreeController.viewPaneController(for: "pane-a05-cus")?.currentSnapshot?.rows.count == 1
+        }
+        let vpDef = try XCTUnwrap(root.paneTreeController.viewPaneController(for: "pane-a05-def"))
+        let vpCus = try XCTUnwrap(root.paneTreeController.viewPaneController(for: "pane-a05-cus"))
+
+        func allLabelTexts(in view: UIView) -> [String] {
+            var texts: [String] = []
+            if let lbl = view as? UILabel, let t = lbl.text { texts.append(t) }
+            for sub in view.subviews { texts.append(contentsOf: allLabelTexts(in: sub)) }
+            return texts
+        }
+
+        // 1. WIDE layout comparison: Default shows `"StudioSource"` + `work.source` column; Custom HIDES `"StudioSource"` AND shows row action button!
+        vpDef.compactListCollectionView.layoutIfNeeded()
+        vpCus.compactListCollectionView.layoutIfNeeded()
+        let defWideCell = try XCTUnwrap(vpDef.compactListCollectionView.cellForItem(at: IndexPath(item: 0, section: 0)))
+        let cusWideCell = try XCTUnwrap(vpCus.compactListCollectionView.cellForItem(at: IndexPath(item: 0, section: 0)))
+        XCTAssertTrue(allLabelTexts(in: defWideCell).joined(separator: " ").contains("StudioSource"), "Default wide row must display work.source")
+        XCTAssertFalse(allLabelTexts(in: cusWideCell).joined(separator: " ").contains("StudioSource"), "A05: Custom wide row MUST hide work.source")
+        let wideActionBtn = try XCTUnwrap(findView(withAccessibilityId: "trove.row.action.w-row-1.work.rate", in: cusWideCell) as? UIButton)
+        XCTAssertTrue(wideActionBtn.isEnabled)
+        XCTAssertNil(findView(withAccessibilityId: "trove.row.action.w-row-1.work.rate", in: defWideCell))
+
+        // 2. Tap the custom view's row action button -> executes through ActionCenter & receives a real confirmed write receipt!
+        wideActionBtn.sendActions(for: .touchUpInside)
+        try await eventually {
+            appDriver.actionCenter.committedReceipts.contains(where: { $0.workId == "work-a05" && $0.newRating100 == 100 })
+        }
+        XCTAssertEqual(appDriver.actionCenter.rowActionDispatches.first?.actionKey, "work.rate")
+        XCTAssertEqual(appDriver.actionCenter.currentRating(for: "work-a05"), 100)
+
+        // 3. COMPACT layout comparison: force both views into compact mode -> Default shows `"StudioSource"`, Custom STILL HIDES `"StudioSource"` AND keeps row action button!
+        try defDriver.pushCustomSnapshot { old in
+            ViewSnapshot(
+                sessionId: old.sessionId, viewId: old.viewId, title: old.title, sourceKind: old.sourceKind,
+                layout: .list, rows: old.rows,
+                listColumns: ListColumnsLayoutSnapshot(isCompact: true, showStickyHeader: false, availableWidth: 300, minWideWidth: 320, visibleColumns: defaultWideCols)
+            )
+        }
+        try cusDriver.pushCustomSnapshot { old in
+            ViewSnapshot(
+                sessionId: old.sessionId, viewId: old.viewId, title: old.title, sourceKind: old.sourceKind,
+                layout: .list, rows: old.rows,
+                listColumns: ListColumnsLayoutSnapshot(isCompact: true, showStickyHeader: false, availableWidth: 300, minWideWidth: 260, visibleColumns: customWideCols)
+            )
+        }
+        try await eventually {
+            vpDef.currentSnapshot?.listColumns.isCompact == true
+                && vpCus.currentSnapshot?.listColumns.isCompact == true
+        }
+        vpDef.compactListCollectionView.layoutIfNeeded()
+        vpCus.compactListCollectionView.layoutIfNeeded()
+        let defCompactCell = try XCTUnwrap(vpDef.compactListCollectionView.cellForItem(at: IndexPath(item: 0, section: 0)))
+        let cusCompactCell = try XCTUnwrap(vpCus.compactListCollectionView.cellForItem(at: IndexPath(item: 0, section: 0)))
+        XCTAssertTrue(allLabelTexts(in: defCompactCell).joined(separator: " ").contains("StudioSource"), "Default compact row shows work.source when in visibleColumns")
+        XCTAssertFalse(allLabelTexts(in: cusCompactCell).joined(separator: " ").contains("StudioSource"), "A05: Custom compact row MUST hide work.source even when subtitle is populated")
+        XCTAssertNotNil(findView(withAccessibilityId: "trove.row.action.w-row-1.work.rate", in: cusCompactCell), "A05: Custom compact row must render interactive row action button")
+
+        // 4. Read-only ceiling disables the row action button!
+        _ = await host.setReadOnlyCeiling(true)
+        try await eventually { vpCus.currentSnapshot?.readOnlyCeiling == true }
+        vpCus.compactListCollectionView.layoutIfNeeded()
+        let roCell = try XCTUnwrap(vpCus.compactListCollectionView.cellForItem(at: IndexPath(item: 0, section: 0)))
+        let roBtn = try XCTUnwrap(findView(withAccessibilityId: "trove.row.action.w-row-1.work.rate", in: roCell) as? UIButton)
+        XCTAssertFalse(roBtn.isEnabled, "A05: Row action button MUST be disabled when read-only ceiling is active")
+    }
+
+    // MARK: Wave S4A-6 (A06): Inspector Undo Consumes Token Cleanly (79, 0, Unrated) & OCC Conflict Banner
+
+    func testS4AA06InspectorUndoConsumesTokenFor79And0AndUnratedAndConflictBanner() async throws {
+        let pane = Pane(paneId: "pane-a06", kind: .view(ViewPaneState(
+            sessionId: "sess-a06", context: ViewPaneContext(viewId: "rated", layout: .list)
+        )))
+        let ws = WorkspaceSnapshot(
+            workspaceId: "ws-a06", activeTabId: "tab-a06", activeFixedEntry: nil, focusedPaneId: "pane-a06",
+            activeAudioPaneId: nil, iconOnlyTabs: [], normalTabs: ["tab-a06"], unpinnedTabs: [], fixedBottom: [],
+            tabs: ["tab-a06": WorkspaceTab(
+                tabId: "tab-a06", title: "Rated", pinState: .normal, kind: .independent(viewId: "rated"), root: .leaf(pane)
+            )],
+            closed: false
+        )
+        let appDriver = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws))
+        let host = try UiHostController(appDriver: appDriver)
+        self.host = host
+
+        let inspectorVC = InspectorViewController(host: host, paneId: "pane-a06")
+        _ = try mountInWindow(inspectorVC, size: CGSize(width: 320, height: 600))
+        let inspDriver = try XCTUnwrap(appDriver.inspectorDrivers.withLock { $0.first })
+
+        func selectWork(id: String, title: String, rating: Int64?, versionCounter: UInt32, gen: UInt64) throws {
+            let nextGen = max(gen, inspectorVC.currentSnapshot.generation + 1)
+            appDriver.actionCenter.setWorkState(workId: id, rating100: rating, versionCounter: versionCounter, enforceOcc: true)
+            let ver = appDriver.actionCenter.currentVersion(for: id)
+            try inspDriver.setSnapshot(InspectorSnapshot(
+                generation: nextGen, phase: .ready,
+                target: InspectorTarget(rowId: "row-\(id)", itemId: id, workId: id, artifactId: nil, bindingId: nil, fileId: nil, expectedHash: nil, expectedSize: nil),
+                detail: InspectorDetail(
+                    title: title, rating100: rating,
+                    disambiguation: .singleWork(workId: id, workTitle: title, rating100: rating),
+                    expectedVersion: ver
+                ),
+                canPreview: true, canRate: true, ratingDisabledReason: nil,
+                resolvedWorkId: id
+            ))
+        }
+
+        // Case 1: Historical 79 -> 100 (5★) -> Undo restores 79 -> undoRow hidden & second Undo rejected (no deletion)!
+        try selectWork(id: "w-79", title: "Work 79", rating: 79, versionCounter: 1, gen: 1)
+        try await eventually { inspectorVC.displayedRatingStatusText == "79/100" }
+        XCTAssertTrue(inspectorVC.dispatchRating(stars: 5))
+        try await eventually {
+            inspectorVC.isUndoToastVisible
+                && inspectorVC.currentSnapshot.detail?.rating100 == 100
+                && appDriver.actionCenter.currentRating(for: "w-79") == 100
+        }
+        let undoToken79 = try XCTUnwrap(inspectorVC.currentActionCenter.latestUndo)
+        let firstUndo = await inspectorVC.triggerUndoAndAwait()
+        XCTAssertTrue(firstUndo)
+        try await eventually {
+            !inspectorVC.isUndoToastVisible
+                && !inspectorVC.isUndoButtonEnabled
+                && inspectorVC.currentSnapshot.detail?.rating100 == 79
+                && appDriver.actionCenter.currentRating(for: "w-79") == 79
+        }
+        // Second Undo attempt via UI MUST be rejected immediately; direct replay to ActionCenter MUST also reject without deleting 79!
+        XCTAssertFalse(inspectorVC.triggerUndo(), "A06: consumed Undo token MUST reject second tap")
+        _ = await host.dispatchAction(.dispatchUndo(newCommandId: "cmd-dup-undo", undoToken: undoToken79))
+        XCTAssertEqual(appDriver.actionCenter.rejectedUndoCount, 1, "A06: ActionCenter must reject duplicate Undo replay")
+        XCTAssertEqual(appDriver.actionCenter.currentRating(for: "w-79"), 79, "A06: Duplicate Undo must NEVER delete rating 79")
+
+        // Case 2: Historical 0 -> 80 (4★) -> P1-7 async Pending Undo keeps button DISABLED until terminal receipt restores 0!
+        try selectWork(id: "w-0", title: "Work Zero", rating: 0, versionCounter: 1, gen: 2)
+        try await eventually { inspectorVC.displayedRatingStatusText == "0 (Historical)" }
+        XCTAssertTrue(inspectorVC.dispatchRating(stars: 4))
+        try await eventually { inspectorVC.isUndoToastVisible && appDriver.actionCenter.currentRating(for: "w-0") == 80 }
+        appDriver.actionCenter.setDeferNextUndoCompletion(true)
+        let zeroUndoStarted = await inspectorVC.triggerUndoAndAwait()
+        XCTAssertTrue(zeroUndoStarted)
+        // While real ActionCenter Undo is still Pending (latestUndo still present), button MUST stay DISABLED and duplicate tap rejected!
+        XCTAssertTrue(inspectorVC.isUndoToastVisible, "P1-7: Undo toast stays visible while Pending")
+        XCTAssertFalse(inspectorVC.isUndoButtonEnabled, "P1-7: Undo button MUST remain disabled while ActionCenter Undo is Pending")
+        XCTAssertFalse(inspectorVC.triggerUndo(), "P1-7: Duplicate Undo tap MUST be blocked while Undo is Pending")
+        try appDriver.actionCenter.completeDeferredUndo()
+        try await eventually {
+            !inspectorVC.isUndoToastVisible
+                && !inspectorVC.isUndoButtonEnabled
+                && inspectorVC.currentSnapshot.detail?.rating100 == 0
+                && inspectorVC.displayedRatingStatusText == "0 (Historical)"
+                && appDriver.actionCenter.currentRating(for: "w-0") == 0
+        }
+
+        // Case 3: Unrated (nil) -> 60 (3★) -> Undo clears back to nil ("Unrated")!
+        try selectWork(id: "w-nil", title: "Work Unrated", rating: nil, versionCounter: 1, gen: 3)
+        try await eventually { inspectorVC.displayedRatingStatusText == "Unrated" }
+        XCTAssertTrue(inspectorVC.dispatchRating(stars: 3))
+        try await eventually { inspectorVC.isUndoToastVisible && appDriver.actionCenter.currentRating(for: "w-nil") == 60 }
+        let unratedUndoOk = await inspectorVC.triggerUndoAndAwait()
+        XCTAssertTrue(unratedUndoOk)
+        try await eventually {
+            !inspectorVC.isUndoToastVisible
+                && inspectorVC.currentSnapshot.detail?.rating100 == nil
+                && inspectorVC.displayedRatingStatusText == "Unrated"
+                && appDriver.actionCenter.currentRating(for: "w-nil") == nil
+        }
+
+        // Case 4: Concurrent OCC version bump -> Undo emits `ConflictRequiresReloadFact` -> conflict banner displayed cleanly!
+        try selectWork(id: "w-occ", title: "Work OCC", rating: 40, versionCounter: 1, gen: 4)
+        try await eventually { inspectorVC.currentSnapshot.detail?.rating100 == 40 }
+        XCTAssertTrue(inspectorVC.dispatchRating(stars: 5))
+        try await eventually { inspectorVC.isUndoToastVisible && appDriver.actionCenter.currentRating(for: "w-occ") == 100 }
+        // Simulate concurrent external write bumping version counter from 2 -> 9!
+        appDriver.actionCenter.setWorkState(workId: "w-occ", rating100: 20, versionCounter: 9, enforceOcc: true)
+        _ = await inspectorVC.triggerUndoAndAwait()
+        try await eventually {
+            inspectorVC.isConflictPromptVisible
+                && inspectorVC.activeConflict?.targetEntityId == "w-occ"
+        }
+
+        // Case 5: Real Rust `TroveUiActionCenter` smoke verification (ensure real FFI ActionCenter opens & handles Undo rejection cleanly).
+        let tempBase = FileManager.default.temporaryDirectory.appendingPathComponent("trove-s4a-a06-rust-\(UUID().uuidString)", isDirectory: true)
+        tempURLs.append(tempBase)
+        let realLib = try await TroveLibrary.initializeLocal(root: tempBase.path, workspaceId: "default")
+        let realApp = try TroveUiApp.fromLibrary(library: realLib, nodeId: "apple-a06", commandStorePath: nil)
+        let realAC = try realApp.openActionCenter()
+        let acSnap = try UiJson.decode(ActionCenterSnapshot.self, from: try realAC.snapshot().json)
+        XCTAssertNil(acSnap.latestUndo)
+        _ = try await realApp.close()
+        _ = try await realLib.close()
+    }
+
+    // MARK: Wave S4A-7 (G02/G03): Multi-Layer Re-Randomize Rule Selection Menu & OCC Conflict Banner
+
+    func testS4AG02G03MultiLayerReRandomizeMenuTargetedRuleAndConflictBanner() async throws {
+        let layer1 = RandomOrderRuleDescriptor(
+            ruleKey: "scope::seed:aaaa1111aaaa1111",
+            orderIndex: 0,
+            scope: [],
+            seedFingerprint: "aaaa1111aaaa1111"
+        )
+        let layer2 = RandomOrderRuleDescriptor(
+            ruleKey: "scope:similar.band:seed:bbbb2222bbbb2222",
+            orderIndex: 1,
+            scope: ["similar.band"],
+            seedFingerprint: "bbbb2222bbbb2222"
+        )
+        let defVer: ItemVersion = [ItemPeerVersion(peerId: "42", counter: 3)]
+        let caps = ViewCapabilities(canSearch: true, canRate: true, canEditView: true, canRerandomize: true)
+        let snap = ViewSnapshot(
+            sessionId: "sess-g02", viewId: "view-two-layer-rand", title: "Two-Layer Random",
+            definitionVersion: defVer, phase: .ready, capabilities: caps, layout: .list,
+            rows: [
+                ViewRow(rowId: "r-1", workId: "w-1", title: "One"),
+                ViewRow(rowId: "r-2", workId: "w-2", title: "Two"),
+            ],
+            randomOrderRules: [layer1, layer2]
+        )
+        let pane = Pane(paneId: "pane-g02", kind: .view(ViewPaneState(
+            sessionId: "sess-g02", context: ViewPaneContext(viewId: "view-two-layer-rand", layout: .list)
+        )))
+        let ws = WorkspaceSnapshot(
+            workspaceId: "ws-g02", activeTabId: "tab-g02", activeFixedEntry: nil, focusedPaneId: "pane-g02",
+            activeAudioPaneId: nil, iconOnlyTabs: [], normalTabs: ["tab-g02"], unpinnedTabs: [], fixedBottom: [],
+            tabs: ["tab-g02": WorkspaceTab(
+                tabId: "tab-g02", title: "Two-Layer Random", pinState: .normal,
+                kind: .independent(viewId: "view-two-layer-rand"), root: .leaf(pane)
+            )],
+            closed: false
+        )
+
+        let viewDriver = ContractViewDriver(initial: snap)
+        let appDriver = ContractAppDriver(workspace: ContractWorkspaceDriver(initial: ws), views: ["sess-g02": viewDriver])
+        let host = try UiHostController(appDriver: appDriver)
+        self.host = host
+        let root = WorkspaceRootViewController(host: host, layoutChrome: .zeroDividerNet)
+        _ = try mountInWindow(root, size: CGSize(width: 960, height: 600))
+        try await eventually {
+            root.paneTreeController.viewPaneController(for: "pane-g02")?.currentSnapshot?.randomOrderRules.count == 2
+        }
+        let vp = try XCTUnwrap(root.paneTreeController.viewPaneController(for: "pane-g02"))
+
+        // 1. Multi-layer random view MUST expose BOTH layers in `rerandomizeButton.menu` (`showsMenuAsPrimaryAction == true`)!
+        XCTAssertTrue(vp.toolbarRerandomizeButton.showsMenuAsPrimaryAction, "G02/G03: multi-layer random view must show UIMenu")
+        let menu = try XCTUnwrap(vp.toolbarRerandomizeButton.menu)
+        let menuActions = menu.children.compactMap { $0 as? UIAction }
+        XCTAssertEqual(menuActions.count, 2, "G02/G03: UIMenu must list both random order layers")
+        XCTAssertEqual(menuActions[0].identifier.rawValue, "trove.view.rerandomize.rule.\(layer1.ruleKey)")
+        XCTAssertEqual(menuActions[1].identifier.rawValue, "trove.view.rerandomize.rule.\(layer2.ruleKey)")
+
+        // Untargeted call on multi-layer view MUST NOT mutate either layer!
+        _ = await vp.triggerRerandomize()
+        XCTAssertTrue(viewDriver.reRandomizeRuleRequests.isEmpty, "G02/G03: ambiguous untargeted re-randomize must be blocked on multi-layer views")
+
+        // 2. Targeting Layer 2 dispatches `ReRandomizeRule` with Layer 2's exact `ruleKey` + `scope` + `expectedVersion`!
+        _ = await vp.triggerReRandomize(ruleKey: layer2.ruleKey)
+        try await eventually { viewDriver.reRandomizeRuleRequests.count == 1 }
+        let req = try XCTUnwrap(viewDriver.reRandomizeRuleRequests.first)
+        XCTAssertEqual(req.ruleKey, layer2.ruleKey)
+        XCTAssertEqual(req.scope, ["similar.band"])
+        XCTAssertEqual(req.orderIndex, 1)
+        XCTAssertEqual(req.expectedVersion, defVer)
+
+        // 3. Concurrent reorder conflict -> surfaces `conflictBannerView` prompting reload without mutating wrong layer!
+        viewDriver.setNextReRandomizeConflictMessage("Order rules were reordered concurrently; reload view before re-randomizing")
+        let countBeforeConflict = viewDriver.rerandomizeCount
+        _ = await vp.triggerReRandomize(ruleKey: layer2.ruleKey)
+        try await eventually {
+            vp.isViewConflictBannerVisible
+                && vp.visibleViewConflictText?.contains("reordered concurrently") == true
+        }
+        XCTAssertEqual(viewDriver.rerandomizeCount, countBeforeConflict, "G02/G03: conflict must NOT mutate the wrong layer")
+
+        // 4. P1-8: Tapping Conflict banner Reload MUST reload the persisted view definition + OCC `definitionVersion`,
+        //    update the Re-randomize menu rules to the new server order, hide the banner, and allow targeting Layer 2 cleanly!
+        let bumpedVer: ItemVersion = [ItemPeerVersion(peerId: "42", counter: 4)]
+        let reorderedSpec = ViewSpec(
+            name: "Two-Layer Random (Reordered)",
+            source: .works,
+            query: AppViewQuery(orders: [
+                ScopedOrder(scope: ["similar.band"], kind: .random(seed: "cccc3333cccc3333")),
+                ScopedOrder(scope: [], kind: .random(seed: "dddd4444dddd4444")),
+            ]),
+            presentation: ViewPresentation(layout: .list)
+        )
+        appDriver.resolvedViewReferences.withLock {
+            $0["view-two-layer-rand"] = ResolvedViewReference(
+                viewId: "view-two-layer-rand",
+                persistedItemId: "view-two-layer-rand",
+                definitionVersion: bumpedVer,
+                spec: reorderedSpec
+            )
+        }
+        let reloaded = await vp.triggerConflictReload()
+        XCTAssertTrue(reloaded, "P1-8: Conflict banner Reload must succeed via resolveViewReferenceJson + DefinitionVersionedRefreshed")
+        XCTAssertFalse(vp.isViewConflictBannerVisible, "P1-8: Conflict banner must hide once definition reload succeeds")
+        XCTAssertEqual(vp.currentSnapshot?.definitionVersion, bumpedVer)
+        let reloadedRules = try XCTUnwrap(vp.currentSnapshot?.randomOrderRules)
+        XCTAssertEqual(reloadedRules.count, 2)
+        XCTAssertEqual(reloadedRules[0].scope, ["similar.band"])
+        XCTAssertEqual(reloadedRules[1].scope, [])
+
+        let reloadedMenu = try XCTUnwrap(vp.toolbarRerandomizeButton.menu)
+        let reloadedActions = reloadedMenu.children.compactMap { $0 as? UIAction }
+        XCTAssertEqual(reloadedActions.map(\.identifier.rawValue), reloadedRules.map { "trove.view.rerandomize.rule.\($0.ruleKey)" })
+
+        // Targeting the reloaded second rule MUST now dispatch with the updated OCC `bumpedVer` and succeed!
+        _ = await vp.triggerReRandomize(ruleKey: reloadedRules[1].ruleKey)
+        try await eventually { viewDriver.rerandomizeCount == countBeforeConflict + 1 }
+        let postReloadReq = try XCTUnwrap(viewDriver.reRandomizeRuleRequests.last)
+        XCTAssertEqual(postReloadReq.ruleKey, reloadedRules[1].ruleKey)
+        XCTAssertEqual(postReloadReq.expectedVersion, bumpedVer, "P1-8: Post-reload re-randomize MUST send refreshed OCC definitionVersion")
     }
 
     private func findView(withAccessibilityId id: String, in root: UIView) -> UIView? {

@@ -39,6 +39,12 @@ protocol UiViewDriver: AnyObject, Sendable {
     func states() -> UniFfiStream<UiSnapshotEnvelope>
     func facts() -> UniFfiStream<UiFactEvent>
     func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope
+    func setViewportAnchor(
+        firstVisibleRowId: String?,
+        visibleRowIds: [String],
+        pixelOffset: Double?
+    ) async throws -> UiSnapshotEnvelope
+    func viewportAnchorJson() throws -> String?
     func runActionJson(
         actionKey: String,
         rowId: String?,
@@ -51,7 +57,31 @@ protocol UiViewDriver: AnyObject, Sendable {
     func close() async throws -> UiCloseReport
 }
 
+private struct SetViewportAnchorWire: Encodable {
+    let kind = "set_viewport_anchor"
+    let first_visible_row_id: String?
+    let visible_row_ids: [String]
+    let pixel_offset: Double?
+}
+
 extension UiViewDriver {
+    func setViewportAnchor(
+        firstVisibleRowId: String?,
+        visibleRowIds: [String],
+        pixelOffset: Double?
+    ) async throws -> UiSnapshotEnvelope {
+        let wire = SetViewportAnchorWire(
+            first_visible_row_id: firstVisibleRowId,
+            visible_row_ids: visibleRowIds,
+            pixel_offset: pixelOffset
+        )
+        return try await dispatchJson(intentJson: try UiJson.encode(wire))
+    }
+
+    func viewportAnchorJson() throws -> String? {
+        nil
+    }
+
     func runActionJson(
         actionKey: String,
         rowId: String?,
@@ -103,7 +133,26 @@ protocol UiActionCenterDriver: AnyObject, Sendable {
     func states() -> UniFfiStream<UiSnapshotEnvelope>
     func facts() -> UniFfiStream<UiFactEvent>
     func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope
+    func dispatchViewRowActionDriver(
+        view: any UiViewDriver,
+        rowId: String,
+        actionKey: String,
+        commandId: String,
+        payloadJson: String?
+    ) async throws -> UiSnapshotEnvelope
     func close() async throws -> UiCloseReport
+}
+
+extension UiActionCenterDriver {
+    func dispatchViewRowActionDriver(
+        view: any UiViewDriver,
+        rowId: String,
+        actionKey: String,
+        commandId: String,
+        payloadJson: String?
+    ) async throws -> UiSnapshotEnvelope {
+        throw UiError(code: .unsupported, message: "dispatchViewRowAction requires a live TroveUiActionCenter or row-action-aware test driver")
+    }
 }
 
 protocol UiMediaStageDriver: AnyObject, Sendable {
@@ -111,6 +160,8 @@ protocol UiMediaStageDriver: AnyObject, Sendable {
     func states() -> UniFfiStream<UiSnapshotEnvelope>
     func facts() -> UniFfiStream<UiFactEvent>
     func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope
+    func armRestorePosition(positionMs: UInt64) async throws -> UiSnapshotEnvelope
+    func restorePositionSettled(mediaGeneration: UInt64, positionMs: UInt64) async throws -> UiSnapshotEnvelope
     func openMediaSequence(
         sessionId: String,
         queryGeneration: UInt64,
@@ -139,6 +190,16 @@ protocol UiMediaStageDriver: AnyObject, Sendable {
 }
 
 extension UiMediaStageDriver {
+    func armRestorePosition(positionMs: UInt64) async throws -> UiSnapshotEnvelope {
+        try await dispatchJson(intentJson: try UiJson.encode(MediaStageIntent.armRestorePosition(positionMs: positionMs)))
+    }
+
+    func restorePositionSettled(mediaGeneration: UInt64, positionMs: UInt64) async throws -> UiSnapshotEnvelope {
+        try await dispatchJson(intentJson: try UiJson.encode(
+            MediaStageIntent.restorePositionSettled(mediaGeneration: mediaGeneration, positionMs: positionMs)
+        ))
+    }
+
     func openMediaSequence(
         sessionId: String,
         queryGeneration: UInt64,
@@ -163,14 +224,17 @@ extension UiMediaStageDriver {
         let env = try snapshot()
         let snap = try UiJson.decode(MediaStageSnapshot.self, from: env.json)
         guard let target = snap.currentTarget else { return nil }
+        let effectivePositionMs = snap.restorePendingPositionMs ?? snap.positionMs
         let intent = WorkspaceIntent.updateMediaStageState(
             tabId: tabId,
             paneId: snap.paneId,
             binding: target.asPaneBinding,
             mediaKind: target.mediaKind,
-            positionMs: snap.positionMs,
+            positionMs: effectivePositionMs,
             isPlaying: snap.playbackState == .playing,
-            activateAudio: activateAudio
+            activateAudio: activateAudio,
+            positionIsExplicit: snap.positionIsExplicit,
+            restorePending: snap.restorePendingPositionMs != nil
         )
         return try UiJson.encode(intent)
     }
@@ -256,7 +320,22 @@ protocol UiViewEditorDriver: AnyObject, Sendable {
     func states() -> UniFfiStream<UiSnapshotEnvelope>
     func facts() -> UniFfiStream<UiFactEvent>
     func dispatchJson(intentJson: String) async throws -> UiSnapshotEnvelope
+    func reconcilePendingSaveAs() async throws -> UiSnapshotEnvelope
+    func pendingSaveAsJson() throws -> String?
     func close() async throws -> UiCloseReport
+}
+
+extension UiViewEditorDriver {
+    func reconcilePendingSaveAs() async throws -> UiSnapshotEnvelope {
+        try await dispatchJson(intentJson: try UiJson.encode(ViewEditorIntent.reconcilePendingSaveAs))
+    }
+
+    func pendingSaveAsJson() throws -> String? {
+        let env = try snapshot()
+        let snap = try UiJson.decode(ViewEditorSnapshot.self, from: env.json)
+        guard let pending = snap.pendingSaveAs else { return nil }
+        return try UiJson.encode(pending)
+    }
 }
 
 protocol UiManagementDriver: AnyObject, Sendable {
@@ -416,6 +495,15 @@ protocol UiAppDriver: AnyObject, Sendable {
     func setWriteAuthorization(canWriteViews: Bool) async throws -> String
     func resumeJob(runCommandId: String) async throws -> UiSnapshotEnvelope
     func openViewEditorDriver(existingViewId: String?, canPublishMounts: Bool) async throws -> any UiViewEditorDriver
+    func dispatchViewRowActionDriver(
+        view: any UiViewDriver,
+        rowId: String,
+        actionKey: String,
+        commandId: String,
+        payloadJson: String?
+    ) async throws -> UiSnapshotEnvelope
+    func exportPendingSaveAsLedgerJson() throws -> String
+    func restorePendingSaveAsLedgerJson(ledgerJson: String) throws
     func attachManagementUnixDriver(managementSock: String, workspaceId: String) throws -> any UiManagementDriver
     func attachManagementPairedDriver(managementToken: String, workspaceId: String) throws -> any UiManagementDriver
     func attachManagementPairedLibraryDriver(
@@ -621,6 +709,29 @@ extension UiAppDriver {
         throw UiHostError.viewEditorUnavailable
     }
 
+    func dispatchViewRowActionDriver(
+        view: any UiViewDriver,
+        rowId: String,
+        actionKey: String,
+        commandId: String,
+        payloadJson: String?
+    ) async throws -> UiSnapshotEnvelope {
+        let ac = try openActionCenterDriver()
+        return try await ac.dispatchViewRowActionDriver(
+            view: view,
+            rowId: rowId,
+            actionKey: actionKey,
+            commandId: commandId,
+            payloadJson: payloadJson
+        )
+    }
+
+    func exportPendingSaveAsLedgerJson() throws -> String {
+        #"{"version":1,"library_identity":"mock","workspace_id":"default","entries":[]}"#
+    }
+
+    func restorePendingSaveAsLedgerJson(ledgerJson: String) throws {}
+
     func attachManagementUnixDriver(managementSock: String, workspaceId: String) throws -> any UiManagementDriver {
         throw UiHostError.managementUnavailable
     }
@@ -663,7 +774,26 @@ extension TroveUiWorkspace: UiWorkspaceDriver {
 
 extension TroveUiView: UiViewDriver {}
 extension TroveUiInspector: UiInspectorDriver {}
-extension TroveUiActionCenter: UiActionCenterDriver {}
+extension TroveUiActionCenter: UiActionCenterDriver {
+    func dispatchViewRowActionDriver(
+        view: any UiViewDriver,
+        rowId: String,
+        actionKey: String,
+        commandId: String,
+        payloadJson: String?
+    ) async throws -> UiSnapshotEnvelope {
+        guard let rustView = view as? TroveUiView else {
+            throw UiError(code: .unsupported, message: "dispatchViewRowAction requires a live TroveUiView")
+        }
+        return try await dispatchViewRowAction(
+            view: rustView,
+            rowId: rowId,
+            actionKey: actionKey,
+            commandId: commandId,
+            payloadJson: payloadJson
+        )
+    }
+}
 
 extension TroveUiMediaStage: UiMediaStageDriver {
     func bindWorkspaceDriver(
@@ -845,6 +975,31 @@ extension TroveUiApp: UiAppDriver {
 
     func openViewEditorDriver(existingViewId: String?, canPublishMounts: Bool) async throws -> any UiViewEditorDriver {
         try await openViewEditor(existingViewId: existingViewId, canPublishMounts: canPublishMounts)
+    }
+
+    func dispatchViewRowActionDriver(
+        view: any UiViewDriver,
+        rowId: String,
+        actionKey: String,
+        commandId: String,
+        payloadJson: String?
+    ) async throws -> UiSnapshotEnvelope {
+        guard let rustView = view as? TroveUiView else {
+            return try await openActionCenterDriver().dispatchViewRowActionDriver(
+                view: view,
+                rowId: rowId,
+                actionKey: actionKey,
+                commandId: commandId,
+                payloadJson: payloadJson
+            )
+        }
+        return try await dispatchViewRowAction(
+            view: rustView,
+            rowId: rowId,
+            actionKey: actionKey,
+            commandId: commandId,
+            payloadJson: payloadJson
+        )
     }
 
     func attachManagementUnixDriver(managementSock: String, workspaceId: String) throws -> any UiManagementDriver {

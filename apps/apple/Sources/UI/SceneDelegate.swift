@@ -560,15 +560,15 @@ final class TargetConfigurationViewController: UIViewController {
             {
                 let cfg = initialConfiguration ?? TroveLaunchConfiguration.fromProcessArguments([], secretStore: secretStore)
                 do {
-                    let remoteLib = try await TroveLibrary.connectDaemon(
+                    _ = try await host.attachRemoteSyncEndpoint(
+                        remoteNodeId: remoteNode,
+                        remotePairingId: remotePairing,
                         platformSock: remoteSock,
                         managementSock: captured.managementSock,
                         workspaceId: captured.workspaceId,
                         fileGrantToken: cfg.fileGrantToken,
-                        mediaCacheRoot: cfg.mediaCacheRoot,
-                        location: .pair(pairingId: remotePairing)
+                        mediaCacheRoot: cfg.mediaCacheRoot
                     )
-                    _ = try await host.attachRemoteSyncLibrary(remoteNodeId: remoteNode, remoteLibrary: remoteLib)
                 } catch {
                     applyErrors.append("Remote sync attach failed: \(error.localizedDescription)")
                     host.presentExternalError(error)
