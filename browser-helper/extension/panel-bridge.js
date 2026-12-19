@@ -1568,6 +1568,12 @@ export function projectBridgeJobToJobRowState(
     if (hasSupports) return supportsFlag;
     return false;
   };
+  const replacedByCommandId = typeof rawJob.replaced_by_command_id === "string" && rawJob.replaced_by_command_id
+    ? rawJob.replaced_by_command_id
+    : null;
+  const replacesCommandId = typeof rawJob.replaces_command_id === "string" && rawJob.replaces_command_id
+    ? rawJob.replaces_command_id
+    : null;
   const supportsPause = !terminal
     && (state === "pending" || state === "running" || state === "draining")
     && resolveCapability(rawJob.can_pause, rawJob.supports_pause);
@@ -1576,7 +1582,8 @@ export function projectBridgeJobToJobRowState(
     && resolveCapability(rawJob.can_resume, rawJob.supports_resume);
   const supportsCancel = !terminal
     && resolveCapability(rawJob.can_cancel, rawJob.supports_cancel);
-  const supportsRetry = resolveCapability(rawJob.can_retry, rawJob.supports_retry);
+  const supportsRetry = !replacedByCommandId
+    && resolveCapability(rawJob.can_retry, rawJob.supports_retry);
 
   const phase = typeof rawProgress.phase === "string" && rawProgress.phase
     ? rawProgress.phase
@@ -1630,6 +1637,8 @@ export function projectBridgeJobToJobRowState(
     can_resume: supportsResume,
     can_cancel: supportsCancel,
     can_retry: supportsRetry,
+    replaced_by_command_id: replacedByCommandId,
+    replaces_command_id: replacesCommandId,
     local_date_type_path: typeof rawJob.local_date_type_path === "string" ? rawJob.local_date_type_path : null,
     error_code: typeof rawJob.error_code === "string" ? rawJob.error_code : null,
     error_id: typeof rawProgress.error_id === "string"
@@ -4266,10 +4275,16 @@ export function createExtensionPanelBridge({
   }
 
   async function controlJob(jobAction, jobIdentity, { commandId } = {}) {
-    if (!["pause", "resume", "cancel"].includes(jobAction)) {
+    if (!["pause", "resume", "cancel", "retry"].includes(jobAction)) {
       return { ok: false, error: { code: "invalid_argument", message: `Unsupported job action "${jobAction}"`, retryable: false } };
     }
-    const kind = jobAction === "pause" ? "pause_job" : jobAction === "resume" ? "resume_job" : "cancel_job";
+    const kind = jobAction === "pause"
+      ? "pause_job"
+      : jobAction === "resume"
+        ? "resume_job"
+        : jobAction === "retry"
+          ? "retry_job"
+          : "cancel_job";
     return handleActivityIntent({
       kind,
       ...(typeof jobIdentity === "string" ? { run_command_id: jobIdentity } : (jobIdentity ?? {})),
@@ -4555,7 +4570,8 @@ export function createExtensionPanelBridge({
       }
       case "pause_job":
       case "resume_job":
-      case "cancel_job": {
+      case "cancel_job":
+      case "retry_job": {
         const caps = describeHostCapabilities(connectionStore.getSnapshot(), { readOnly: libraryReadOnly });
         if (!caps.canControlJobs) {
           return { ok: false, error: "capability_disabled", reason: caps.controlDisabledReason };
@@ -4566,7 +4582,13 @@ export function createExtensionPanelBridge({
           return { ok: false, error: resolved.error };
         }
         const targetJob = resolved.job;
-        const jobAction = intent.kind === "pause_job" ? "pause" : intent.kind === "resume_job" ? "resume" : "cancel";
+        const jobAction = intent.kind === "pause_job"
+          ? "pause"
+          : intent.kind === "resume_job"
+            ? "resume"
+            : intent.kind === "retry_job"
+              ? "retry"
+              : "cancel";
         if (resolved.matchedRow) {
           if (jobAction === "pause" && !resolved.matchedRow.supports_pause) {
             return {
@@ -4587,6 +4609,13 @@ export function createExtensionPanelBridge({
               ok: false,
               error: "capability_disabled",
               reason: "Cancel is not supported for this job",
+            };
+          }
+          if (jobAction === "retry" && !resolved.matchedRow.supports_retry) {
+            return {
+              ok: false,
+              error: "capability_disabled",
+              reason: "Retry is not supported for this job",
             };
           }
         }

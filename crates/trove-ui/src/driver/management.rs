@@ -1264,7 +1264,7 @@ fn wire_job_to_row(node_id: &str, job: Job) -> JobRowState {
         supports_pause: job.can_pause,
         supports_resume: job.can_resume,
         supports_cancel: !state.is_terminal(),
-        supports_retry: state == ObservedJobState::Failed,
+        supports_retry: job.can_retry && job.replaced_by_command_id.is_none(),
         server_can_pause: Some(job.can_pause),
         server_can_resume: Some(job.can_resume),
         error_id: job.error_id,

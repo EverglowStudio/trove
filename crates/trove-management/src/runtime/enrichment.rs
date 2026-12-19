@@ -576,6 +576,11 @@ impl Management {
         store::known_fields(&request)?;
         store::text(&request.workspace_id, 256)?;
         require_scope(scope, &request.workspace_id)?;
+        let gen_guard = if request.dry_run {
+            None
+        } else {
+            Some(self.acquire_owner_generation_guard()?)
+        };
         store::uuid(&request.item_id)?;
         if (request.force_locked || !request.unlock_fields.is_empty()) && !allow_lock_override {
             return Err(catalog_err(connectrpc::ConnectError::permission_denied(
@@ -974,7 +979,10 @@ impl Management {
             && matches!(patch.body, WorkBodyPatch::Unchanged)
             && patch.summary.is_none();
         let unlock_summary_requested = patch.unlock_fields.iter().any(|f| f == "summary");
-        let patch_result = catalog
+        if let Some(guard) = gen_guard.as_ref() {
+            guard.verify_local_active(&self.store.writer_fence)?;
+        }
+        let patch_result = match catalog
             .patch_work_metadata_with_extra_mutations(
                 &request.item_id,
                 &patch,
@@ -983,7 +991,17 @@ impl Management {
                 expected_body_version.as_ref(),
             )
             .await
-            .map_err(catalog_err)?;
+        {
+            Ok(result) => result,
+            Err(err) => {
+                if err.code == connectrpc::ErrorCode::FailedPrecondition
+                    && self.store.verify_sidecar_writable().await.is_err()
+                {
+                    return Err(Error::Fenced);
+                }
+                return Err(catalog_err(err));
+            }
+        };
 
         if lock_fields_requested || unlock_body_requested {
             let item_work_key = item

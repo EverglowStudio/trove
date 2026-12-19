@@ -9,8 +9,14 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 const EXT_DIR = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolve(EXT_DIR, "../..");
 const WORKSPACE_ROOT = resolve(REPO_ROOT, "..");
-const ALT_TROVE_ROOT = resolve(WORKSPACE_ROOT, "../trove");
-const ALT_WEFT_DEMO_ROOT = resolve(WORKSPACE_ROOT, "../weft-demo");
+const ALT_TROVE_ROOTS = [
+  resolve(WORKSPACE_ROOT, "../trove"),
+  resolve(WORKSPACE_ROOT, "../../trove"),
+];
+const ALT_WEFT_DEMO_ROOTS = [
+  resolve(WORKSPACE_ROOT, "../weft-demo"),
+  resolve(WORKSPACE_ROOT, "../../weft-demo"),
+];
 
 const ENTRY_PATH = join(EXT_DIR, "panel-app.tsx");
 const OUT_BUNDLE_JS = join(EXT_DIR, "shared-panels-bundle.js");
@@ -31,16 +37,18 @@ function findPackageDir(pkgName) {
     join(REPO_ROOT, "packages/panels/node_modules", pkgName),
     join(REPO_ROOT, "packages/components/node_modules", pkgName),
     join(REPO_ROOT, "node_modules", pkgName),
-    join(ALT_TROVE_ROOT, "apps/web/node_modules", pkgName),
-    join(ALT_TROVE_ROOT, "packages/media-ui/node_modules", pkgName),
-    join(ALT_TROVE_ROOT, "node_modules", pkgName),
-    join(ALT_WEFT_DEMO_ROOT, "node_modules", pkgName),
+    ...ALT_TROVE_ROOTS.flatMap((root) => [
+      join(root, "apps/web/node_modules", pkgName),
+      join(root, "packages/media-ui/node_modules", pkgName),
+      join(root, "node_modules", pkgName),
+    ]),
+    ...ALT_WEFT_DEMO_ROOTS.map((root) => join(root, "node_modules", pkgName)),
   ];
   for (const dir of candidates) {
     if (existsSync(join(dir, "package.json"))) return dir;
   }
 
-  for (const root of [REPO_ROOT, ALT_TROVE_ROOT, ALT_WEFT_DEMO_ROOT]) {
+  for (const root of [REPO_ROOT, ...ALT_TROVE_ROOTS, ...ALT_WEFT_DEMO_ROOTS]) {
     const bunStore = join(root, "node_modules/.bun");
     if (!existsSync(bunStore)) continue;
     const prefix = `${pkgName.replace("/", "+")}@`;

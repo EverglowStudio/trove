@@ -848,6 +848,18 @@ async function handlePanelCommand(message) {
           }
         };
       }
+      if (nativeAction.job_action === "retry" && (!(mj.can_retry ?? mj.supports_retry) || mj.replaced_by_command_id)) {
+        return {
+          ok: false,
+          command_id: commandId,
+          status: "failed",
+          error: {
+            code: "capability_disabled",
+            message: "Retry is not supported for this job",
+            retryable: false
+          }
+        };
+      }
     }
     jobIdentity = resolved.identity;
   }

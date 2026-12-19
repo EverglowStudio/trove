@@ -473,6 +473,16 @@ function ExtensionJobsActivityPanel({
                       },
                     }
                     : {})}
+                  {...((job.supports_retry && (job.can_retry ?? true))
+                    ? {
+                      onRetry: () => {
+                        void bridge.handleActivityIntent({
+                          kind: "retry_job",
+                          ...identity,
+                        });
+                      },
+                    }
+                    : {})}
                   onViewBatch={() => {
                     void bridge.handleActivityIntent({
                       kind: "open_view_this_batch",

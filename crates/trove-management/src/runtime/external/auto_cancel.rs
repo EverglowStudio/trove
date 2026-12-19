@@ -50,7 +50,7 @@ impl Management {
             registry: self.registry.clone(),
             routes: self.routes_runtime().cloned(),
             projection_locks: self.projection_locks.clone(),
-            shutdown: self.stop.clone(),
+            shutdown: self.current_active_token(),
             cancel: self.stop.child_token(),
         };
         worker.run_due_auto_cancels(account_id).await
@@ -71,7 +71,7 @@ impl Management {
             registry: self.registry.clone(),
             routes: self.routes_runtime().cloned(),
             projection_locks: self.projection_locks.clone(),
-            shutdown: self.stop.clone(),
+            shutdown: self.current_active_token(),
             cancel: self.stop.child_token(),
         };
         worker.drain_pending_inventory_effects(account_id).await

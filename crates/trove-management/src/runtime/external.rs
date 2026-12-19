@@ -183,7 +183,7 @@ impl Management {
             registry: self.registry.clone(),
             routes: self.routes_runtime().cloned(),
             projection_locks: self.projection_locks.clone(),
-            shutdown: self.stop.clone(),
+            shutdown: self.current_active_token(),
             cancel: cancel.clone(),
         };
         // No pool wait, descriptor call, route acquisition or credential read

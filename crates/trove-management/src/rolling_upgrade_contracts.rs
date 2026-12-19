@@ -1665,6 +1665,10 @@ async fn adopted_history_slot_allows_concurrent_ordinary_across_executor_change_
         view: None,
         placement: None,
         capture_writeback: None,
+        capture_replay: None,
+        view_frozen: true,
+        replaced_by_command_id: None,
+        replaces_command_id: None,
         request: binding_req,
     };
     {

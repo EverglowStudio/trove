@@ -83,12 +83,13 @@ pub(crate) struct Admission {
     retry_in_flight: BTreeSet<String>,
 }
 
-/// Join handles for the 5 background owner loops so `demote_owner()` and
-/// `prepare_handoff()` can stop and await all 5 to full quiescence without
+/// Join handles for the 6 background owner loops so `demote_owner()` and
+/// `prepare_handoff()` can stop and await all 6 to full quiescence without
 /// setting `admission.closed` or cancelling `process_stop`.
 #[derive(Default)]
 pub(crate) struct ActiveLoops {
     pub(crate) dispatcher: Option<Completion<()>>,
+    pub(crate) projection_repairs: Option<Completion<()>>,
     pub(crate) inventory: Option<Completion<()>>,
     pub(crate) maintenance: Option<Completion<()>>,
     pub(crate) residency: Option<Completion<()>>,
@@ -381,6 +382,26 @@ async fn run_projection_repairs(
     queue: Arc<Mutex<BTreeMap<String, (u8, tokio::time::Instant)>>>,
     wake: Arc<tokio::sync::Notify>,
 ) -> Result<()> {
+    let _active_loop_guard = {
+        #[cfg(test)]
+        {
+            struct ActiveLoopGuard(Arc<std::sync::atomic::AtomicUsize>);
+            impl Drop for ActiveLoopGuard {
+                fn drop(&mut self) {
+                    self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
+                }
+            }
+            manager.upgrade().map(|m| {
+                m.active_projection_repair_loops
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                ActiveLoopGuard(m.active_projection_repair_loops.clone())
+            })
+        }
+        #[cfg(not(test))]
+        {
+            ()
+        }
+    };
     loop {
         if stop.is_cancelled() {
             return Ok(());
@@ -408,17 +429,33 @@ async fn run_projection_repairs(
                 let Some(manager) = manager.upgrade() else {
                     return Ok(());
                 };
+                if stop.is_cancelled() || !manager.is_owner_active() {
+                    return Ok(());
+                }
                 match Box::pin(manager.repair_pending_projections_detailed(Some(&id), None)).await {
                     Ok((_, false)) => {}
-                    Ok((_, true)) if attempts + 1 < MAX_BACKGROUND_PROJECTION_REPAIRS => {
-                        let delay = Duration::from_secs((2u64 << attempts.min(4)).min(30));
-                        queue
-                            .lock()
-                            .expect("projection repair queue")
-                            .entry(id)
-                            .or_insert((attempts + 1, tokio::time::Instant::now() + delay));
+                    Ok((_, true)) => {
+                        if stop.is_cancelled() || !manager.is_owner_active() {
+                            return Ok(());
+                        }
+                        if attempts + 1 < MAX_BACKGROUND_PROJECTION_REPAIRS {
+                            let delay = Duration::from_secs((2u64 << attempts.min(4)).min(30));
+                            queue
+                                .lock()
+                                .expect("projection repair queue")
+                                .entry(id)
+                                .or_insert((attempts + 1, tokio::time::Instant::now() + delay));
+                        }
                     }
-                    Ok(_) | Err(Error::NotFound | Error::Closed) => {}
+                    Err(error)
+                        if error.is_fenced()
+                            || matches!(error, Error::Closed)
+                            || stop.is_cancelled()
+                            || !manager.is_owner_active() =>
+                    {
+                        return Ok(());
+                    }
+                    Err(Error::NotFound) => {}
                     Err(error) => {
                         Failure::record(error, "repair_projections");
                         if attempts + 1 < MAX_BACKGROUND_PROJECTION_REPAIRS {
@@ -497,9 +534,9 @@ pub struct Management {
     adopted_claims: Mutex<BTreeMap<String, weft_ingest::jobs::JobClaim>>,
     projection_repair_queue: Arc<Mutex<BTreeMap<String, (u8, tokio::time::Instant)>>>,
     projection_repair_wake: Arc<tokio::sync::Notify>,
-    projection_repair_task: std::sync::OnceLock<Completion<()>>,
     projection_repair_locks: Arc<Mutex<BTreeMap<String, Weak<tokio::sync::Mutex<()>>>>>,
-    retry_handoffs: TaskTracker,
+    #[cfg(test)]
+    pub(crate) active_projection_repair_loops: Arc<std::sync::atomic::AtomicUsize>,
     #[cfg(test)]
     pub(crate) retry_after_bind_hook: Arc<Mutex<Option<AsyncTestHook>>>,
     #[cfg(test)]
@@ -1133,9 +1170,9 @@ impl Management {
             adopted_claims: Mutex::new(BTreeMap::new()),
             projection_repair_queue: Arc::new(Mutex::new(BTreeMap::new())),
             projection_repair_wake: Arc::new(tokio::sync::Notify::new()),
-            projection_repair_task: Default::default(),
             projection_repair_locks: Arc::new(Mutex::new(BTreeMap::new())),
-            retry_handoffs: TaskTracker::new(),
+            #[cfg(test)]
+            active_projection_repair_loops: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             #[cfg(test)]
             retry_after_bind_hook: Default::default(),
             #[cfg(test)]
@@ -1185,21 +1222,11 @@ impl Management {
             enrichment: Default::default(),
         });
         let _ = this.self_weak.set(Arc::downgrade(&this));
-        let _ = this.projection_repair_task.set(owned(
-            run_projection_repairs(
-                Arc::downgrade(&this),
-                this.stop.clone(),
-                this.projection_repair_queue.clone(),
-                this.projection_repair_wake.clone(),
-            ),
-            "repair_projections",
-            &this.logging,
-            this.failures.clone(),
-        ));
         this.residency.attach(&this);
         if let Some(epoch_stop) = initial_epoch_stop {
             *this.active_token.lock().expect("management active token") = Some(epoch_stop.clone());
             this.start_dispatcher_loop(&epoch_stop);
+            this.start_projection_repairs_loop(&epoch_stop);
             let mut loops = this.active_loops.lock().expect("management active loops");
             loops.inventory = Some(this.spawn_account_inventory_schedule(epoch_stop.clone()));
             loops.maintenance = Some(this.spawn_maintenance(epoch_stop));
@@ -1222,6 +1249,24 @@ impl Management {
             .dispatcher = Some(task);
     }
 
+    fn start_projection_repairs_loop(self: &Arc<Self>, stop: &CancellationToken) {
+        let task = owned(
+            run_projection_repairs(
+                Arc::downgrade(self),
+                stop.clone(),
+                self.projection_repair_queue.clone(),
+                self.projection_repair_wake.clone(),
+            ),
+            "repair_projections",
+            &self.logging,
+            self.failures.clone(),
+        );
+        self.active_loops
+            .lock()
+            .expect("management active loops")
+            .projection_repairs = Some(task);
+    }
+
     async fn stop_active_loops(&self, deadline: Option<tokio::time::Instant>) -> bool {
         if let Some(token) = self
             .active_token
@@ -1240,6 +1285,7 @@ impl Management {
         );
         let tasks = [
             loops.dispatcher,
+            loops.projection_repairs,
             loops.residency,
             loops.inventory,
             loops.maintenance,
@@ -1286,7 +1332,12 @@ impl Management {
             }
             admission.paused = false;
         }
+        self.projection_repair_queue
+            .lock()
+            .expect("projection repair queue")
+            .clear();
         owner.start_dispatcher_loop(&epoch_stop);
+        owner.start_projection_repairs_loop(&epoch_stop);
         {
             let mut loops = self.active_loops.lock().expect("management active loops");
             loops.inventory = Some(owner.spawn_account_inventory_schedule(epoch_stop.clone()));
@@ -1385,6 +1436,7 @@ impl Management {
         if !reclaimed_claims.is_empty() {
             self.install_adopted_claims(reclaimed_claims);
         }
+        let _ = self.stop_active_loops(None).await;
         if self
             .restore_active_owner_loops(epoch, saved_workspace)
             .is_err()
@@ -1716,6 +1768,10 @@ impl Management {
 
         // Clear stale in-memory caches and hydrate persisted SQL provider holds
         // so 429 / Retry-After deadlines from previous generations stay enforced.
+        self.projection_repair_queue
+            .lock()
+            .expect("projection repair queue")
+            .clear();
         self.store.paid_inventory.clear();
         self.store.hydrate_active_holds().await?;
         let mut all_adopted = adopted_command_ids.clone();
@@ -1797,6 +1853,7 @@ impl Management {
                 loops.residency = Some(self.residency.spawn_loop(self, epoch_stop.clone()));
             }
         }
+        owner.start_projection_repairs_loop(&epoch_stop);
         owner.start_scheduler(workspace_id);
         self.store.schedule_changed.notify_one();
         self.store.inventory_wake.notify_one();
@@ -1865,6 +1922,10 @@ impl Management {
             let _ = monitor.await;
         }
         let _ = self.stop_active_loops(None).await;
+        self.projection_repair_queue
+            .lock()
+            .expect("projection repair queue")
+            .clear();
         if let Some(generation) = draining_gen {
             generation.drain().await;
         }
@@ -2798,7 +2859,9 @@ impl Management {
     ) -> Result<Vec<String>> {
         use trove_core::library::catalog::{EXTERNAL_ID_PROPERTY, WORK_TYPE, facts};
 
+        let gen_guard = self.acquire_owner_generation_guard()?;
         let _work = self.admit_work()?;
+        gen_guard.verify_before_commit(&self.store).await?;
         store::text(workspace_id, 256)?;
         store::text(work_key, 4096)?;
         if let Some(conflict_id) = expected_conflict_id {
@@ -2847,7 +2910,8 @@ impl Management {
                 {
                     return Err(Error::Conflict);
                 }
-                catalog
+                gen_guard.verify_local_active(&self.store.writer_fence)?;
+                if let Err(err) = catalog
                     .patch_work_metadata(
                         &work_item_id,
                         &trove_core::library::catalog::projection::WorkMetadataPatch {
@@ -2858,7 +2922,14 @@ impl Management {
                         None,
                     )
                     .await
-                    .map_err(subscriptions::catalog_error)?;
+                {
+                    if err.code == connectrpc::ErrorCode::FailedPrecondition
+                        && self.store.verify_sidecar_writable().await.is_err()
+                    {
+                        return Err(Error::Fenced);
+                    }
+                    return Err(subscriptions::catalog_error(err));
+                }
             }
             WorkBodyConflictResolution::AcceptProviderBody {
                 unlock_locked_fields,
@@ -2883,7 +2954,8 @@ impl Management {
                             if summary_locked {
                                 to_unlock.push("summary".into());
                             }
-                            catalog
+                            gen_guard.verify_local_active(&self.store.writer_fence)?;
+                            if let Err(err) = catalog
                                 .patch_work_metadata(
                                     &work_id,
                                     &trove_core::library::catalog::projection::WorkMetadataPatch {
@@ -2894,13 +2966,21 @@ impl Management {
                                     None,
                                 )
                                 .await
-                                .map_err(subscriptions::catalog_error)?;
+                            {
+                                if err.code == connectrpc::ErrorCode::FailedPrecondition
+                                    && self.store.verify_sidecar_writable().await.is_err()
+                                {
+                                    return Err(Error::Fenced);
+                                }
+                                return Err(subscriptions::catalog_error(err));
+                            }
                         }
                     }
                 }
             }
         }
 
+        gen_guard.verify_local_active(&self.store.writer_fence)?;
         let affected = self
             .store
             .clear_work_body_conflict_atomically(workspace_id, work_key, &fence.conflict_id)
@@ -2911,6 +2991,9 @@ impl Management {
     }
 
     pub(crate) async fn wake_after_body_conflict_resolution(&self, affected_commands: &[String]) {
+        if !self.is_owner_active() {
+            return;
+        }
         for command_id in affected_commands {
             if let Ok(binding) = self.store.binding(command_id).await
                 && binding.request.incremental.is_none()
@@ -2931,7 +3014,20 @@ impl Management {
         command_id: Option<&str>,
         workspace_id: Option<&str>,
     ) -> Result<(RepairProjectionsResponse, bool)> {
+        let gen_guard = self.acquire_owner_generation_guard()?;
         let _work = self.admit_work()?;
+        gen_guard.verify_before_commit(&self.store).await?;
+        let epoch_stop = gen_guard.cancel_token();
+        Box::pin(self.repair_pending_projections_with_cancel(command_id, workspace_id, &epoch_stop))
+            .await
+    }
+
+    async fn repair_pending_projections_with_cancel(
+        &self,
+        command_id: Option<&str>,
+        workspace_id: Option<&str>,
+        epoch_stop: &CancellationToken,
+    ) -> Result<(RepairProjectionsResponse, bool)> {
         if let Some(id) = command_id {
             store::uuid(id)?;
         }
@@ -2961,6 +3057,13 @@ impl Management {
             let mut all = Vec::new();
             let mut after = String::new();
             loop {
+                if epoch_stop.is_cancelled() {
+                    return Err(if self.stop.is_cancelled() {
+                        Error::Closed
+                    } else {
+                        Error::Fenced
+                    });
+                }
                 let (page, has_more) = if workspace_id.is_some() {
                     self.store
                         .filtered_binding_ids(&after, store::MAX_PAGE, None, None, workspace_id)
@@ -2983,8 +3086,12 @@ impl Management {
         };
 
         for id in ids {
-            if self.stop.is_cancelled() {
-                return Err(Error::Closed);
+            if epoch_stop.is_cancelled() {
+                return Err(if self.stop.is_cancelled() {
+                    Error::Closed
+                } else {
+                    Error::Fenced
+                });
             }
             let binding = match self.store.binding(&id).await {
                 Ok(binding) => binding,
@@ -3001,8 +3108,12 @@ impl Management {
             }
             let repair_lock = self.projection_repair_lock(&id);
             let _repair_guard = repair_lock.lock().await;
-            if self.stop.is_cancelled() {
-                return Err(Error::Closed);
+            if epoch_stop.is_cancelled() {
+                return Err(if self.stop.is_cancelled() {
+                    Error::Closed
+                } else {
+                    Error::Fenced
+                });
             }
             let active = self
                 .admission
@@ -3010,7 +3121,8 @@ impl Management {
                 .expect("management admission")
                 .executions
                 .get(&id)
-                .is_some_and(|e| e.done.completed().is_none());
+                .is_some_and(|e| e.done.completed().is_none())
+                || self.store.is_command_adopted(&id);
             if active {
                 response.skipped_active += 1;
                 has_retryable_failure = true;
@@ -3057,9 +3169,14 @@ impl Management {
                 &library,
                 jobs,
                 &binding.request,
-                &self.stop,
+                epoch_stop,
             ))
             .await;
+            if let Err(scheduler::ProjectionFailure::Retry(ref err)) = drain_result
+                && err.is_fenced()
+            {
+                return Err(Error::Fenced);
+            }
             let projected_now = publications.confirmed_projected();
             let after_pending = count_pending_projections(jobs, &binding.request.key).await?;
             response.targets_projected += projected_now;
@@ -3085,6 +3202,9 @@ impl Management {
                     .index_job_results(jobs, &binding.request.key)
                     .await
                 {
+                    if error.is_fenced() {
+                        return Err(Error::Fenced);
+                    }
                     retain_shutdown_failure(&self.failures, error, "index_job_results");
                 }
                 let _ = self.store.set_job_diagnostic(&id, None).await;
@@ -3098,15 +3218,24 @@ impl Management {
     /// when the plugin artifact and source revision match; atomically binds and
     /// hands off a replacement `command_id` on the same `source_id` when the
     /// plugin artifact has been upgraded. Binding-to-admission ownership lives
-    /// in a host-owned task so caller disconnects cannot leave orphaned pending
-    /// jobs or duplicate replacements.
+    /// in a host-owned task tracked by the active `OwnerGenerationGuard` so
+    /// caller disconnects cannot leave orphaned pending jobs or duplicate
+    /// replacements, and handoff/demote drains in-flight retries cleanly.
     pub async fn retry_job(&self, request: RetryJobRequest) -> Result<(String, Execution)> {
-        let work_token = self.admit_work()?;
         store::uuid(&request.command_id)?;
         if let Some(ws) = request.workspace_id.as_deref() {
             store::text(ws, 256)?;
         }
         let manager = self.self_weak().upgrade().ok_or(Error::Closed)?;
+
+        // Fail closed on Standby/PreparingHandoff/Demoted/Closed before waking
+        // any plugin or reserving retry state, and acquire the generation guard
+        // + admission work token under the SAME admission mutex so `prepare_handoff`
+        // / `demote_owner` / `close` deterministically drain every admitted retry.
+        {
+            let _probe_guard = self.acquire_owner_generation_guard()?;
+            let _probe_work = self.admit_work()?;
+        }
 
         // Check workspace authorization & basic eligibility BEFORE acquiring
         // host-owned retry resources or waking any plugin.
@@ -3120,15 +3249,13 @@ impl Management {
             return Err(Error::Conflict);
         }
 
-        // Reserve per-command in-flight exclusivity AND acquire the shutdown-drained
-        // handoff tracker token under the SAME admission mutex that `close_inner` uses
-        // to close admission, so shutdown can never finish `retry_handoffs.wait()` before
-        // an accepted handoff is tracked.
-        let handoff_token = {
+        let (gen_guard, work_token) = {
             let mut admission = self.admission.lock().expect("management admission");
-            if admission.closed {
+            if admission.closed || self.stop.is_cancelled() {
                 return Err(Error::Closed);
             }
+            let gen_guard = self.owner_gate.acquire(&self.store.writer_fence)?;
+            admission.require_open()?;
             if admission
                 .executions
                 .get(&request.command_id)
@@ -3139,7 +3266,7 @@ impl Management {
             if !admission.retry_in_flight.insert(request.command_id.clone()) {
                 return Err(Error::Conflict);
             }
-            self.retry_handoffs.token()
+            (gen_guard, admission.work.token())
         };
         let in_flight_guard = RetryInFlightGuard {
             management: manager.clone(),
@@ -3148,16 +3275,21 @@ impl Management {
 
         let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
-            let _handoff = handoff_token;
             let _work = work_token;
             let _in_flight = in_flight_guard;
-            let outcome = manager.retry_job_owned(request).await;
+            let outcome = manager.retry_job_owned(request, gen_guard).await;
             let _ = reply_tx.send(outcome);
         });
         reply_rx.await.map_err(|_| Error::Closed)?
     }
 
-    async fn retry_job_owned(&self, request: RetryJobRequest) -> Result<(String, Execution)> {
+    async fn retry_job_owned(
+        &self,
+        request: RetryJobRequest,
+        gen_guard: lifecycle::OwnerGenerationGuard,
+    ) -> Result<(String, Execution)> {
+        let cancel_token = gen_guard.cancel_token();
+        gen_guard.verify_local_active(&self.store.writer_fence)?;
         let binding = self.store.binding(&request.command_id).await?;
         if let Some(ws) = request.workspace_id.as_deref()
             && binding.request.space.workspace_id != ws
@@ -3178,6 +3310,7 @@ impl Management {
                     existing_replacement,
                     request.workspace_id.as_deref(),
                     request.route.as_option(),
+                    &gen_guard,
                 )
                 .await;
         }
@@ -3185,13 +3318,21 @@ impl Management {
         // First drain any already-downloaded unprojected targets on the failed job
         // so already-published work is visible before attempting a retry.
         if self.store.has_catalog() {
-            let _ = self
-                .repair_pending_projections_in_workspace(
-                    Some(&request.command_id),
-                    request.workspace_id.as_deref(),
-                )
-                .await;
+            match Box::pin(self.repair_pending_projections_with_cancel(
+                Some(&request.command_id),
+                request.workspace_id.as_deref(),
+                &cancel_token,
+            ))
+            .await
+            {
+                Ok(_) => {}
+                Err(error) if error.is_fenced() || matches!(error, Error::Closed) => {
+                    return Err(error);
+                }
+                Err(_) => {}
+            }
         }
+        gen_guard.verify_local_active(&self.store.writer_fence)?;
         let (record, _) = self
             .ingest
             .jobs()
@@ -3218,7 +3359,16 @@ impl Management {
             return Err(Error::Disabled);
         }
         let (current_artifact, current_view) = {
-            let plugins = self.plugins.lock().await;
+            let plugins = tokio::select! {
+                _ = cancel_token.cancelled() => {
+                    return Err(if self.stop.is_cancelled() {
+                        Error::Closed
+                    } else {
+                        Error::Fenced
+                    });
+                }
+                guard = self.plugins.lock() => guard,
+            };
             let registered = plugins
                 .current
                 .get(&binding.request.plugin_id)
@@ -3228,6 +3378,7 @@ impl Management {
                 registered.metadata.view.clone(),
             )
         };
+        gen_guard.verify_local_active(&self.store.writer_fence)?;
         let reuse_command = current_artifact == binding.request.artifact
             && source_record.revision == binding.source_revision;
 
@@ -3244,6 +3395,7 @@ impl Management {
             admission.execution_capacity(&candidate_command_id)?;
         }
 
+        gen_guard.verify_local_active(&self.store.writer_fence)?;
         let (target_command_id, target_binding, newly_bound) = if reuse_command {
             (
                 binding.request.key.command_id.clone(),
@@ -3289,6 +3441,7 @@ impl Management {
                             &existing_id,
                             request.workspace_id.as_deref(),
                             request.route.as_option(),
+                            &gen_guard,
                         )
                         .await;
                 }
@@ -3307,13 +3460,30 @@ impl Management {
             }
         }
 
+        // Verify active epoch immediately before starting `target_command_id`.
+        // CRITICAL: if the host is now fenced, handing off, or shutting down,
+        // do NOT compensate `B` — leave the single atomically bound
+        // `Pending (attempt == 0)` replacement `B` in SQL so the incoming host
+        // adopts `B` without ever creating a 3rd command `C`.
+        if let Err(err) = gen_guard.verify_local_active(&self.store.writer_fence) {
+            return Err(if self.stop.is_cancelled() {
+                Error::Closed
+            } else {
+                err
+            });
+        }
         let start_result = self
             .start_prepared_retry(&target_command_id, &target_binding, prepared)
             .await;
         match start_result {
             Ok(execution) => Ok((target_command_id.clone(), execution)),
             Err(error) => {
-                if newly_bound {
+                let handoff_or_fenced = error.is_fenced()
+                    || matches!(&error, Error::Ingest(weft_ingest::Error::HandedOff))
+                    || self.is_epoch_stopped()
+                    || self.stop.is_cancelled()
+                    || self.admission.lock().expect("management admission").paused;
+                if newly_bound && !handoff_or_fenced {
                     self.compensate_unstarted_replacement(&request.command_id, &target_binding)
                         .await;
                 }
@@ -3327,7 +3497,9 @@ impl Management {
         replacement_id: &str,
         workspace_id: Option<&str>,
         route_override: Option<&RouteChoice>,
+        gen_guard: &lifecycle::OwnerGenerationGuard,
     ) -> Result<(String, Execution)> {
+        gen_guard.verify_local_active(&self.store.writer_fence)?;
         let replacement = self.store.binding(replacement_id).await?;
         if let Some(ws) = workspace_id
             && replacement.request.space.workspace_id != ws
@@ -3363,6 +3535,7 @@ impl Management {
             let admission = self.admission.lock().expect("management admission");
             admission.execution_capacity(replacement_id)?;
         }
+        gen_guard.verify_local_active(&self.store.writer_fence)?;
         let execution = self
             .start_prepared_retry(replacement_id, &replacement, prepared)
             .await?;
@@ -3955,16 +4128,15 @@ impl Management {
         // Accepted integration workers first drain their original Action/weft-ingest
         // work and routes. Product ownership closes shared services afterwards.
         let _ = self.stop_active_loops(None).await;
-        if let Some(repair_task) = self.projection_repair_task.get() {
-            self.join_owned(repair_task.clone()).await;
-        }
+        self.projection_repair_queue
+            .lock()
+            .expect("projection repair queue")
+            .clear();
         if let Some(generation) = draining_gen {
             generation.drain().await;
         }
         self.discovery_queries.close();
         self.discovery_queries.wait().await;
-        self.retry_handoffs.close();
-        self.retry_handoffs.wait().await;
         let executions = {
             let admission = self.admission.lock().expect("management admission");
             admission.executions.values().cloned().collect::<Vec<_>>()

@@ -1977,6 +1977,8 @@ async fn d01_three_target_job_progress_eta_and_targets_serialize_through_native_
         can_cancel: true,
         can_pause: true,
         can_resume: false,
+        replaced_by_command_id: None,
+        replaces_command_id: None,
         local_date_type_path: None,
         updated_at_ms: now,
         progress: BridgeProgress {

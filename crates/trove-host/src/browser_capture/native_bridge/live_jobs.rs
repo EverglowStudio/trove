@@ -1786,19 +1786,42 @@ mod tests {
         assert!(!projected.can_retry);
         assert_eq!(projected.replaces_command_id.as_deref(), Some("cmd-old"));
 
-        // Verify proto binary & JSON wire round-trip (fields 25/26/27 keep field 24 free for main).
-        let encoded_bin = buffa::Message::encode_to_vec(&superseded_failed);
+        // Verify proto binary & JSON wire round-trip across Job fields 24..=29
+        // (workspace_id=24, can_pause=25, can_resume=26, can_retry=27,
+        // replaced_by_command_id=28, replaces_command_id=29) never alias.
+        let full_job = Job {
+            workspace_id: "ws-wire-check".into(),
+            can_pause: true,
+            can_resume: false,
+            can_retry: true,
+            replaced_by_command_id: Some("cmd-new".into()),
+            replaces_command_id: Some("cmd-prev".into()),
+            ..superseded_failed.clone()
+        };
+        let encoded_bin = buffa::Message::encode_to_vec(&full_job);
         let decoded_bin: Job = buffa::Message::decode_from_slice(&encoded_bin).unwrap();
-        assert_eq!(decoded_bin.can_retry, superseded_failed.can_retry);
+        assert_eq!(decoded_bin.workspace_id, full_job.workspace_id);
+        assert_eq!(decoded_bin.can_pause, full_job.can_pause);
+        assert_eq!(decoded_bin.can_resume, full_job.can_resume);
+        assert_eq!(decoded_bin.can_retry, full_job.can_retry);
         assert_eq!(
             decoded_bin.replaced_by_command_id,
-            superseded_failed.replaced_by_command_id
+            full_job.replaced_by_command_id
         );
-        let encoded_json = serde_json::to_string(&replacement).unwrap();
+        assert_eq!(decoded_bin.replaces_command_id, full_job.replaces_command_id);
+        let encoded_json = serde_json::to_string(&full_job).unwrap();
         let decoded_json: Job = serde_json::from_str(&encoded_json).unwrap();
+        assert_eq!(decoded_json.workspace_id, full_job.workspace_id);
+        assert_eq!(decoded_json.can_pause, full_job.can_pause);
+        assert_eq!(decoded_json.can_resume, full_job.can_resume);
+        assert_eq!(decoded_json.can_retry, full_job.can_retry);
+        assert_eq!(
+            decoded_json.replaced_by_command_id,
+            full_job.replaced_by_command_id
+        );
         assert_eq!(
             decoded_json.replaces_command_id,
-            replacement.replaces_command_id
+            full_job.replaces_command_id
         );
     }
 

@@ -2334,3 +2334,653 @@ async fn pg_review_findings_cross_command_backfill_and_sibling_summary_regressio
     Owner::migrate(&url).await.unwrap();
     Box::pin(exercise_cross_command_backfill_and_sibling_summary_regressions(&url)).await;
 }
+
+/// Rolling-lifecycle body-conflict & projection-repair fencing contract (runs on
+/// BOTH SQLite and real PostgreSQL 18):
+/// 1. Standby executes zero projection repairs (`active_projection_repair_loops == 0`)
+///    and rejects `repair_pending_projections`, `resolve_work_body_conflict`, and
+///    non-dry-run `rpc_patch_catalog_metadata` with `Error::Fenced`.
+/// 2. Fenced Host A late writes in `save_target_body_conflict_atomically`,
+///    `Publications::drain_with_retry`, `repair_pending_projections`,
+///    `resolve_work_body_conflict`, and background `run_projection_repairs` abort
+///    with `Error::Fenced` without altering user body, summary, or fence.
+/// 3. Host B promotes and repairs only missing targets: unrelated Work C completes,
+///    while conflicted Work A/B stays fenced until explicit resolution.
+/// 4. `prepare_handoff` -> `resume_from_handoff` spawns EXACTLY ONE
+///    `run_projection_repairs` loop and preserves live conflict-resolution wakeup,
+///    which advances A & B once while keeping user body/summary intact.
+async fn exercise_rolling_lifecycle_body_conflict_fencing(url: &str) {
+    use sea_orm::{ActiveValue::Set, EntityTrait};
+    use std::sync::atomic::Ordering;
+    use weft_storage::WriterFence;
+
+    let dir = tempfile::tempdir().unwrap();
+    let fix = setup_scenario_fixture(
+        url,
+        dir.path(),
+        ProjectionMode::OrdinaryFile,
+        FaultScenario::AfterCommitInterrupt,
+    )
+    .await;
+
+    async fn set_owner_fence(owner: &Owner, fence: WriterFence) {
+        owner
+            .storage(move |store| {
+                Box::pin(async move {
+                    store.set_writer_fence(fence);
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap();
+    }
+
+    // Open Host A and promote it to epoch 2.
+    let platform_a = Arc::new(weft_storage::Store::open(url).await.unwrap());
+    let epoch_a = platform_a
+        .promote_writer_epoch(None, "host-a-body-fence")
+        .await
+        .unwrap();
+    let owner_a = Owner::open(url).await.unwrap();
+    set_owner_fence(
+        &owner_a,
+        WriterFence::Active {
+            epoch: epoch_a,
+            holder_id: "host-a-body-fence".into(),
+        },
+    )
+    .await;
+    let mut store_a = ManagementStore::open(&platform_a).await.unwrap();
+    store_a.attach_owner(&owner_a);
+    let files_a = Arc::new(ManagedFiles::new(
+        FileStore::open(dir.path().join("cas-a")).unwrap(),
+    ));
+    let host_a = Arc::new(weft_plugin_host::Host::new());
+    let ingest_a = Arc::new(
+        IngestRuntime::open(
+            platform_a.clone(),
+            files_a.clone(),
+            dir.path().join("staging-a"),
+            Config {
+                provider_capacity: host_a.capacity(),
+                lease_ms: 3000,
+                call_timeout: Duration::from_secs(15),
+                max_staging_bytes: 4 * 1024 * 1024,
+            },
+        )
+        .await
+        .unwrap(),
+    );
+    let logging_a = Arc::new(Logging::open(dir.path().join("logs-a"), "info").unwrap());
+    let mgmt_a = Management::new(
+        store_a.clone(),
+        platform_a.clone(),
+        ingest_a.clone(),
+        host_a.clone(),
+        None,
+        logging_a.clone(),
+    );
+
+    // Insert Source + frozen ManagementStore binding for `fix.req` so
+    // `repair_pending_projections` and `wake_after_body_conflict_resolution`
+    // drive the real command lifecycle.
+    let source_id = new_id();
+    let node_id = platform_a.identity().await.unwrap();
+    store_a
+        .mutate(Mutation {
+            command_id: new_id(),
+            expected_revision: 0,
+            record: Some(Record {
+                value: Some(record::Value::Source(
+                    Source {
+                        id: source_id.clone(),
+                        workspace_id: fix.workspace.clone(),
+                        provider: fix.req.plugin_id.clone(),
+                        remote_id: fix.req.source.clone(),
+                        label: "Rolling Body Fence Source".into(),
+                        entry_name: fix.req.name.clone(),
+                        execution_node_id: node_id,
+                        enabled: true,
+                        ..Default::default()
+                    }
+                    .into(),
+                )),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let binding = crate::store::Binding {
+        source_id: source_id.clone(),
+        source_revision: 1,
+        executor: "test-exec".into(),
+        start_on_submit: false,
+        recovery_start: None,
+        view: None,
+        view_frozen: true,
+        placement: None,
+        capture_writeback: None,
+        capture_replay: None,
+        replaced_by_command_id: None,
+        replaces_command_id: None,
+        request: fix.req.clone(),
+    };
+    let submit_for_digest = Submit {
+        command_id: fix.req.key.command_id.clone(),
+        source_id: source_id.clone(),
+        artifact: fix.req.artifact.clone(),
+        max_file_bytes: fix.req.max_file_bytes,
+        start: Some(false),
+        ..Default::default()
+    };
+    let submit_digest = blake3::hash(&serde_json::to_vec(&submit_for_digest).unwrap())
+        .to_hex()
+        .to_string();
+    {
+        let tx = store_a.begin().await.unwrap();
+        ManagementStore::lock(&tx).await.unwrap();
+        let mut row = crate::store::entities::binding::ActiveModel {
+            command_id: Set(fix.req.key.command_id.clone()),
+            digest: Set(submit_digest),
+            source_id: Set(source_id),
+            ..Default::default()
+        };
+        crate::store::binding_projection::set(&mut row, &binding).unwrap();
+        crate::store::entities::binding::Entity::insert(row)
+            .exec_without_returning(&tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    store_a
+        .binding(&fix.req.key.command_id)
+        .await
+        .expect("inserted test binding must decode cleanly");
+
+    // Trigger initial body conflict on Host A: A & B stay pending + fenced, C projects.
+    // Then reset C back to `projected = false` so Host B has a real missing target C
+    // to repair upon promotion!
+    let jobs_a = JobStore::new(&platform_a);
+    let lib_a = store_a.library(&fix.workspace).unwrap();
+    let stop_a = CancellationToken::new();
+    let err_a = Box::pin(
+        Publications::new(&store_a, &platform_a, None)
+            .drain_with_retry(&lib_a, &jobs_a, &fix.req, &stop_a),
+    )
+    .await
+    .unwrap_err();
+    assert!(matches!(err_a, ProjectionFailure::BodyConflict(_)));
+    let initial_fence = store_a
+        .work_body_conflict_fence(&fix.workspace, &fix.work_key)
+        .await
+        .unwrap()
+        .expect("durable WorkBodyConflictFence must exist");
+    let state_a = store_a
+        .target_projection_body_state(&fix.workspace, &fix.req.key.command_id, &fix.key_a)
+        .await
+        .unwrap()
+        .expect("conflicted state for A must exist");
+
+    // Reset target C back to unprojected so Host B has a missing unrelated target to repair.
+    {
+        use sea_orm::{
+            ConnectionTrait,
+            sea_query::{Alias, Expr, ExprTrait, Query},
+        };
+        let tx = store_a.begin().await.unwrap();
+        tx.execute(
+            Query::update()
+                .table(Alias::new("weft_ingest_target"))
+                .value(Alias::new("projected"), false)
+                .and_where(Expr::col(Alias::new("command_id")).eq(&fix.req.key.command_id))
+                .and_where(Expr::col(Alias::new("target_key")).eq(&fix.key_c)),
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    assert!(
+        !jobs_a
+            .target(&fix.req.key, &fix.key_c)
+            .await
+            .unwrap()
+            .projected
+    );
+
+    // 1. Open Host B in Standby: ZERO projection repair loops, and standby MUST reject
+    //    `repair_pending_projections`, `resolve_work_body_conflict`, and non-dry-run
+    //    `rpc_patch_catalog_metadata` with `Error::Fenced`.
+    let platform_b = Arc::new(weft_storage::Store::open(url).await.unwrap());
+    platform_b.set_writer_fence(WriterFence::ReadOnly);
+    let owner_b = Owner::open(url).await.unwrap();
+    set_owner_fence(&owner_b, WriterFence::ReadOnly).await;
+    let mut store_b = ManagementStore::open_standby(platform_b.clone(), 64)
+        .await
+        .unwrap();
+    store_b.attach_owner(&owner_b);
+    let files_b = Arc::new(ManagedFiles::new(
+        FileStore::open(dir.path().join("cas-b")).unwrap(),
+    ));
+    let host_b = Arc::new(weft_plugin_host::Host::new());
+    let ingest_b = Arc::new(
+        IngestRuntime::open_standby(
+            platform_b.clone(),
+            files_b.clone(),
+            dir.path().join("staging-b"),
+            Config {
+                provider_capacity: host_b.capacity(),
+                lease_ms: 3000,
+                call_timeout: Duration::from_secs(15),
+                max_staging_bytes: 4 * 1024 * 1024,
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    let logging_b = Arc::new(Logging::open(dir.path().join("logs-b"), "info").unwrap());
+    let mgmt_b = Management::new_standby(
+        store_b.clone(),
+        platform_b.clone(),
+        ingest_b.clone(),
+        host_b.clone(),
+        None,
+        logging_b.clone(),
+        None,
+        None,
+    );
+
+    assert_eq!(
+        mgmt_b
+            .active_projection_repair_loops
+            .load(Ordering::SeqCst),
+        0,
+        "standby must spawn zero run_projection_repairs loops"
+    );
+    assert!(matches!(
+        mgmt_b
+            .repair_pending_projections(Some(&fix.req.key.command_id))
+            .await,
+        Err(Error::Fenced)
+    ));
+    assert!(matches!(
+        mgmt_b
+            .resolve_work_body_conflict(
+                &fix.workspace,
+                &fix.work_key,
+                Some(&initial_fence.conflict_id),
+                WorkBodyConflictResolution::KeepUserBody {
+                    work_item_id: fix.work_id.clone(),
+                },
+            )
+            .await,
+        Err(Error::Fenced)
+    ));
+    let scope = TrashScope::library_owner(&fix.workspace).unwrap();
+    assert!(matches!(
+        mgmt_b
+            .rpc_patch_catalog_metadata(
+                Some(&scope),
+                PatchCatalogMetadataRequest {
+                    workspace_id: fix.workspace.clone(),
+                    item_id: fix.work_id.clone(),
+                    lock_fields: vec!["body".into(), "summary".into()],
+                    dry_run: false,
+                    ..Default::default()
+                },
+                false,
+            )
+            .await,
+        Err(Error::Fenced)
+    ));
+    // Standby executed ZERO repairs (target C is still unprojected).
+    assert!(
+        !jobs_a
+            .target(&fix.req.key, &fix.key_c)
+            .await
+            .unwrap()
+            .projected
+    );
+
+    // 2. Promote Host B to epoch 3, fencing Host A (still holding stale epoch 2 in memory!).
+    let epoch_b = platform_b
+        .promote_writer_epoch(Some(epoch_a), "host-b-body-fence")
+        .await
+        .unwrap();
+    set_owner_fence(
+        &owner_b,
+        WriterFence::Active {
+            epoch: epoch_b,
+            holder_id: "host-b-body-fence".into(),
+        },
+    )
+    .await;
+    ingest_b
+        .activate_writer(&BTreeSet::new(), &BTreeSet::new())
+        .await
+        .unwrap();
+    mgmt_b
+        .activate_owner(
+            &fix.workspace,
+            u64::try_from(epoch_b).unwrap(),
+            &BTreeSet::new(),
+        )
+        .await
+        .unwrap();
+
+    // Wait briefly for Host B's single run_projection_repairs loop to register.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while mgmt_b
+            .active_projection_repair_loops
+            .load(Ordering::SeqCst)
+            != 1
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("promoted Host B must run exactly one run_projection_repairs loop");
+
+    // 3. Fenced Host A late writes MUST fail with `Error::Fenced` without altering
+    //    user body, summary, or fence!
+    let mut forged_fence = initial_fence.clone();
+    forged_fence.conflict_id = new_id();
+    assert!(
+        matches!(
+            store_a
+                .save_target_body_conflict_atomically(&state_a, &forged_fence)
+                .await,
+            Err(Error::Fenced)
+        ),
+        "fenced Host A save_target_body_conflict_atomically must return Error::Fenced"
+    );
+    let drain_started = std::time::Instant::now();
+    let fenced_drain = Box::pin(
+        Publications::new(&store_a, &platform_a, None)
+            .drain_with_retry(&lib_a, &jobs_a, &fix.req, &stop_a),
+    )
+    .await;
+    assert!(
+        matches!(fenced_drain, Err(ProjectionFailure::Retry(ref e)) if e.is_fenced()),
+        "fenced Host A Publications::drain_with_retry must abort immediately with Fenced, got {fenced_drain:?}"
+    );
+    assert!(
+        drain_started.elapsed() < Duration::from_secs(2),
+        "fenced Host A drain_with_retry must NOT sleep through exponential backoff"
+    );
+    assert!(matches!(
+        mgmt_a
+            .repair_pending_projections(Some(&fix.req.key.command_id))
+            .await,
+        Err(Error::Fenced)
+    ));
+    assert!(matches!(
+        mgmt_a
+            .resolve_work_body_conflict(
+                &fix.workspace,
+                &fix.work_key,
+                Some(&initial_fence.conflict_id),
+                WorkBodyConflictResolution::KeepUserBody {
+                    work_item_id: fix.work_id.clone(),
+                },
+            )
+            .await,
+        Err(Error::Fenced)
+    ));
+
+    // Trigger Host A's background `run_projection_repairs` loop: it must observe Fenced
+    // and exit cleanly WITHOUT recording a failure or mutating SQL!
+    super::enqueue_projection_repair_after(
+        &mgmt_a.projection_repair_queue,
+        &mgmt_a.projection_repair_wake,
+        fix.req.key.command_id.clone(),
+        Duration::ZERO,
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while mgmt_a
+            .active_projection_repair_loops
+            .load(Ordering::SeqCst)
+            != 0
+        {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    })
+    .await
+    .expect("fenced Host A background run_projection_repairs must exit cleanly without requeuing");
+    assert!(
+        mgmt_a
+            .failures
+            .lock()
+            .expect("failures")
+            .first
+            .is_none(),
+        "fenced background projection repair must not record failure"
+    );
+
+    // Verify user body, summary, and original fence are untouched on Host B!
+    let lib_b = store_b.library(&fix.workspace).unwrap();
+    let jobs_b = JobStore::new(&platform_b);
+    assert_user_content_intact(&lib_b, &fix).await;
+    assert_eq!(
+        store_b
+            .work_body_conflict_fence(&fix.workspace, &fix.work_key)
+            .await
+            .unwrap()
+            .expect("original fence intact")
+            .conflict_id,
+        initial_fence.conflict_id
+    );
+
+    // 4. Promoted Host B repairs ONLY missing target C (unrelated Work completes),
+    //    while conflicted Work A/B stays fenced!
+    let repair_resp = mgmt_b
+        .repair_pending_projections(Some(&fix.req.key.command_id))
+        .await
+        .unwrap();
+    assert_eq!(repair_resp.targets_projected, 1);
+    assert_eq!(repair_resp.targets_remaining, 2);
+    assert!(
+        jobs_b
+            .target(&fix.req.key, &fix.key_c)
+            .await
+            .unwrap()
+            .projected,
+        "Host B must repair missing unrelated Work C"
+    );
+    assert!(
+        !jobs_b
+            .target(&fix.req.key, &fix.key_a)
+            .await
+            .unwrap()
+            .projected
+    );
+    assert!(
+        !jobs_b
+            .target(&fix.req.key, &fix.key_b)
+            .await
+            .unwrap()
+            .projected
+    );
+    assert_user_content_intact(&lib_b, &fix).await;
+
+    // 5. `prepare_handoff` -> `resume_from_handoff` on Host B:
+    //    - During PreparingHandoff: 0 active repair loops, `resolve_work_body_conflict` fenced.
+    //    - After `resume_from_handoff`: EXACTLY ONE `run_projection_repairs` loop active!
+    let handoff = mgmt_b.prepare_handoff(5_000).await.unwrap();
+    assert!(handoff.drained_cleanly);
+    assert_eq!(
+        mgmt_b
+            .active_projection_repair_loops
+            .load(Ordering::SeqCst),
+        0,
+        "prepare_handoff must stop run_projection_repairs cleanly"
+    );
+    assert!(matches!(
+        mgmt_b
+            .resolve_work_body_conflict(
+                &fix.workspace,
+                &fix.work_key,
+                Some(&initial_fence.conflict_id),
+                WorkBodyConflictResolution::KeepUserBody {
+                    work_item_id: fix.work_id.clone(),
+                },
+            )
+            .await,
+        Err(Error::Fenced)
+    ));
+
+    mgmt_b.resume_from_handoff(&fix.workspace).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while mgmt_b
+            .active_projection_repair_loops
+            .load(Ordering::SeqCst)
+            != 1
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("resume_from_handoff must spawn exactly one run_projection_repairs loop");
+    // Give any accidental duplicate spawn a moment to appear and assert strictly == 1.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(
+        mgmt_b
+            .active_projection_repair_loops
+            .load(Ordering::SeqCst),
+        1,
+        "resume_from_handoff must never spawn duplicate run_projection_repairs loops"
+    );
+
+    // 6. Explicit active resolution on Host B advances A & B automatically via the
+    //    resumed single `run_projection_repairs` loop (live wakeup!) and succeeds exactly once!
+    let resolved_cmds = mgmt_b
+        .resolve_work_body_conflict(
+            &fix.workspace,
+            &fix.work_key,
+            Some(&initial_fence.conflict_id),
+            WorkBodyConflictResolution::KeepUserBody {
+                work_item_id: fix.work_id.clone(),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(resolved_cmds.contains(&fix.req.key.command_id));
+    // Second resolution of the same conflict must fail (advances exactly once).
+    assert!(matches!(
+        mgmt_b
+            .resolve_work_body_conflict(
+                &fix.workspace,
+                &fix.work_key,
+                Some(&initial_fence.conflict_id),
+                WorkBodyConflictResolution::KeepUserBody {
+                    work_item_id: fix.work_id.clone(),
+                },
+            )
+            .await,
+        Err(Error::NotFound)
+    ));
+
+    // Wait for Host B's live background `run_projection_repairs` loop to project A & B!
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let a_done = jobs_b
+                .target(&fix.req.key, &fix.key_a)
+                .await
+                .unwrap()
+                .projected;
+            let b_done = jobs_b
+                .target(&fix.req.key, &fix.key_b)
+                .await
+                .unwrap()
+                .projected;
+            if a_done && b_done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("resumed Host B background run_projection_repairs must project A and B after conflict resolution");
+    assert_user_content_intact(&lib_b, &fix).await;
+    assert!(
+        store_b
+            .work_body_conflict_fence(&fix.workspace, &fix.work_key)
+            .await
+            .unwrap()
+            .is_none()
+    );
+
+    let _ = mgmt_a.demote_owner().await;
+    let _ = mgmt_a.close().await;
+    let _ = mgmt_b.close().await;
+    drop((mgmt_a, mgmt_b, jobs_a, jobs_b, store_a, store_b, ingest_a, ingest_b));
+    let _ = host_a.close().await;
+    let _ = host_b.close().await;
+    let _ = logging_a.close().await;
+    let _ = logging_b.close().await;
+    let _ = Arc::try_unwrap(files_a).ok().unwrap().close().await;
+    let _ = Arc::try_unwrap(files_b).ok().unwrap().close().await;
+    let _ = owner_a.close().await;
+    let _ = owner_b.close().await;
+    let _ = Arc::try_unwrap(platform_a).ok().unwrap().close().await;
+    let _ = Arc::try_unwrap(platform_b).ok().unwrap().close().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn sqlite_rolling_lifecycle_body_conflict_fencing() {
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("sqlite:{}", dir.path().join("rolling-body-fence.db").display());
+    Box::pin(exercise_rolling_lifecycle_body_conflict_fencing(&url)).await;
+}
+
+#[cfg(feature = "postgres")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+#[ignore = "requires a fresh isolated PostgreSQL database"]
+async fn pg_rolling_lifecycle_body_conflict_fencing() {
+    use futures::FutureExt as _;
+    use sea_orm::{ConnectionTrait as _, Database};
+
+    let base_url =
+        std::env::var("TROVE_TEST_DATABASE_URL").expect("isolated PostgreSQL database required");
+    assert!(base_url.starts_with("postgres:") || base_url.starts_with("postgresql:"));
+
+    // Create a dedicated ephemeral database on the same server so promoting `weft_metadata`
+    // writer epochs during this rolling-lifecycle test never mutates the shared PG database
+    // used by sibling `body_conflict_recovery_tests` tests.
+    let db_name = format!("trove_rolling_body_{}", uuid::Uuid::now_v7().simple());
+    let mut parsed = url::Url::parse(&base_url).expect("valid PostgreSQL URL");
+    parsed.set_path(&format!("/{db_name}"));
+    let isolated_url = parsed.to_string();
+
+    let admin = Database::connect(&base_url)
+        .await
+        .expect("connect to PostgreSQL admin database");
+    admin
+        .execute_unprepared(&format!(r#"CREATE DATABASE "{db_name}""#))
+        .await
+        .expect("create isolated rolling-lifecycle database");
+
+    let run = std::panic::AssertUnwindSafe(async {
+        Owner::migrate(&isolated_url).await.unwrap();
+        Box::pin(exercise_rolling_lifecycle_body_conflict_fencing(
+            &isolated_url,
+        ))
+        .await;
+    })
+    .catch_unwind()
+    .await;
+
+    let _ = admin
+        .execute_unprepared(&format!(
+            r#"DROP DATABASE IF EXISTS "{db_name}" WITH (FORCE)"#
+        ))
+        .await;
+    let _ = admin.close().await;
+
+    if let Err(payload) = run {
+        std::panic::resume_unwind(payload);
+    }
+}

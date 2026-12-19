@@ -225,12 +225,13 @@ async fn dispatch(
             let library = manager.store.library(&binding.request.space.workspace_id)?;
             match manager.publication_consumer_checked(binding).await {
                 Ok(mut publications) => {
+                    let active_stop = manager.current_active_token();
                     if let Err(failure) = publications
                         .drain_with_retry(
                             &library,
                             manager.ingest.jobs(),
                             &binding.request,
-                            &manager.stop,
+                            &active_stop,
                         )
                         .await
                         && !matches!(failure, ProjectionFailure::BodyConflict(_))
@@ -281,11 +282,21 @@ async fn dispatch(
         let Some(spec) = replay_capture else {
             return Ok(did_work);
         };
-        if restored {
-            if !manager.binding_resident(binding).await {
-                return Ok(did_work);
+        let gen_key = (
+            binding.executor.clone(),
+            binding.request.plugin_id.clone(),
+            binding.request.artifact.clone(),
+        );
+        if failed_generations
+            .as_ref()
+            .is_some_and(|failed| failed.contains(&gen_key))
+        {
+            return Ok(did_work);
+        }
+        if manager.ensure_binding_generation(binding).await.is_err() {
+            if let Some(failed) = failed_generations {
+                failed.insert(gen_key);
             }
-        } else if manager.ensure_binding_generation(binding).await.is_err() {
             return Ok(did_work);
         }
         let (captured, resolved_route) = super::capture::Input::from_replay_spec(spec, None)?;

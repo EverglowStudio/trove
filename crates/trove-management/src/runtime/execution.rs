@@ -299,6 +299,8 @@ impl Management {
         let is_replay_retry = captured.as_ref().is_some_and(|c| c.replay_retry);
         let repair_queue = self.projection_repair_queue.clone();
         let repair_wake = self.projection_repair_wake.clone();
+        let repair_owner = self.self_weak();
+        let projection_stop = self.current_active_token();
         #[cfg(test)]
         let before_remember_hook = self
             .start_before_remember_hook
@@ -481,6 +483,15 @@ impl Management {
                                     } else {
                                         if let Err(ref err) = result
                                             && !err.is_fenced()
+                                            && !matches!(
+                                                err,
+                                                Error::Ingest(weft_ingest::Error::HandedOff)
+                                            )
+                                            && !processing_shutdown.is_cancelled()
+                                            && !projection_stop.is_cancelled()
+                                            && repair_owner
+                                                .upgrade()
+                                                .is_some_and(|m| m.is_owner_active())
                                             && let Some(original_id) =
                                                 binding.replaces_command_id.as_deref()
                                         {
@@ -503,17 +514,25 @@ impl Management {
                                                 &library,
                                                 jobs,
                                                 submission,
-                                                &processing_shutdown,
+                                                &projection_stop,
                                             ),
                                         )
                                         .await;
                                         if let Err(ProjectionFailure::Retry(ref error)) =
                                             projection_raw
                                             && !error.is_fenced()
+                                            && !matches!(
+                                                &result,
+                                                Err(Error::Ingest(weft_ingest::Error::HandedOff))
+                                            )
                                             && !super::scheduler::publications::is_body_conflict_error(
                                                 error,
                                             )
                                             && !processing_shutdown.is_cancelled()
+                                            && !projection_stop.is_cancelled()
+                                            && repair_owner
+                                                .upgrade()
+                                                .is_some_and(|m| m.is_owner_active())
                                         {
                                             enqueue_projection_repair(
                                                 &repair_queue,
@@ -529,6 +548,15 @@ impl Management {
                                     let result = running.await;
                                     if let Err(ref err) = result
                                         && !err.is_fenced()
+                                        && !matches!(
+                                            err,
+                                            Error::Ingest(weft_ingest::Error::HandedOff)
+                                        )
+                                        && !processing_shutdown.is_cancelled()
+                                        && !projection_stop.is_cancelled()
+                                        && repair_owner
+                                            .upgrade()
+                                            .is_some_and(|m| m.is_owner_active())
                                         && let Some(original_id) =
                                             binding.replaces_command_id.as_deref()
                                     {

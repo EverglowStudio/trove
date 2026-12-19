@@ -1439,3 +1439,1003 @@ async fn p1_8_body_conflict_does_not_suppress_retryable_repair_of_unrelated_tran
 
     h.finish().await;
 }
+
+#[test]
+fn job_proto_fields_24_to_29_binary_and_json_roundtrip_never_alias() {
+    use buffa::Message;
+
+    let cases = [
+        Job {
+            command_id: "cmd-pause-only".into(),
+            source_id: "src-1".into(),
+            state: "running".into(),
+            workspace_id: "ws-alpha".into(),
+            can_pause: true,
+            can_resume: false,
+            can_retry: false,
+            replaced_by_command_id: None,
+            replaces_command_id: None,
+            ..Default::default()
+        },
+        Job {
+            command_id: "cmd-resume-only".into(),
+            source_id: "src-2".into(),
+            state: "paused".into(),
+            workspace_id: "ws-beta".into(),
+            can_pause: false,
+            can_resume: true,
+            can_retry: false,
+            replaced_by_command_id: Some("cmd-successor".into()),
+            replaces_command_id: Some("cmd-predecessor".into()),
+            ..Default::default()
+        },
+        Job {
+            command_id: "cmd-retry-only".into(),
+            source_id: "src-3".into(),
+            state: "failed".into(),
+            workspace_id: "ws-gamma".into(),
+            can_pause: false,
+            can_resume: false,
+            can_retry: true,
+            replaced_by_command_id: None,
+            replaces_command_id: Some("cmd-prev-failed".into()),
+            ..Default::default()
+        },
+        Job {
+            command_id: "cmd-all-set".into(),
+            source_id: "src-4".into(),
+            state: "failed".into(),
+            workspace_id: "ws-all".into(),
+            can_pause: true,
+            can_resume: true,
+            can_retry: true,
+            replaced_by_command_id: Some("cmd-next-28".into()),
+            replaces_command_id: Some("cmd-prev-29".into()),
+            ..Default::default()
+        },
+    ];
+
+    for original in &cases {
+        // Binary wire round-trip
+        let wire = original.encode_to_vec();
+        let decoded = Job::decode_from_slice(&wire).expect("binary decode Job");
+        assert_eq!(decoded.workspace_id, original.workspace_id);
+        assert_eq!(decoded.can_pause, original.can_pause);
+        assert_eq!(decoded.can_resume, original.can_resume);
+        assert_eq!(decoded.can_retry, original.can_retry);
+        assert_eq!(
+            decoded.replaced_by_command_id,
+            original.replaced_by_command_id
+        );
+        assert_eq!(decoded.replaces_command_id, original.replaces_command_id);
+
+        // JSON wire round-trip
+        let json = serde_json::to_string(original).expect("json encode Job");
+        let parsed: serde_json::Value = serde_json::from_str(&json).expect("json value");
+        assert_eq!(parsed["workspaceId"], original.workspace_id);
+        assert_eq!(
+            parsed
+                .get("canPause")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            original.can_pause
+        );
+        assert_eq!(
+            parsed
+                .get("canResume")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            original.can_resume
+        );
+        assert_eq!(
+            parsed
+                .get("canRetry")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false),
+            original.can_retry
+        );
+        match &original.replaced_by_command_id {
+            Some(v) => assert_eq!(parsed["replacedByCommandId"], *v),
+            None => assert!(parsed.get("replacedByCommandId").is_none()),
+        }
+        match &original.replaces_command_id {
+            Some(v) => assert_eq!(parsed["replacesCommandId"], *v),
+            None => assert!(parsed.get("replacesCommandId").is_none()),
+        }
+        let from_json: Job = serde_json::from_str(&json).expect("json decode Job");
+        assert_eq!(from_json.workspace_id, original.workspace_id);
+        assert_eq!(from_json.can_pause, original.can_pause);
+        assert_eq!(from_json.can_resume, original.can_resume);
+        assert_eq!(from_json.can_retry, original.can_retry);
+        assert_eq!(
+            from_json.replaced_by_command_id,
+            original.replaced_by_command_id
+        );
+        assert_eq!(from_json.replaces_command_id, original.replaces_command_id);
+    }
+
+    // Verify exact protobuf field tags 24..=29 on the all-set binary payload so
+    // `can_pause` (25), `can_resume` (26), `can_retry` (27), `replaced_by_command_id` (28),
+    // and `replaces_command_id` (29) can never silently shift or alias.
+    let all_wire = cases[3].encode_to_vec();
+    let expected_tags: &[(&str, [u8; 2])] = &[
+        ("workspace_id=24 (len-delim)", [0xC2, 0x01]),
+        ("can_pause=25 (varint)", [0xC8, 0x01]),
+        ("can_resume=26 (varint)", [0xD0, 0x01]),
+        ("can_retry=27 (varint)", [0xD8, 0x01]),
+        ("replaced_by_command_id=28 (len-delim)", [0xE2, 0x01]),
+        ("replaces_command_id=29 (len-delim)", [0xEA, 0x01]),
+    ];
+    for (label, tag) in expected_tags {
+        assert!(
+            all_wire.windows(2).any(|w| w == tag),
+            "missing expected protobuf tag for {label}"
+        );
+    }
+
+    // Verify `deny_unknown_fields` on RetryJobRequest and RepairProjectionsRequest.
+    let valid_retry: RetryJobRequest = serde_json::from_str(
+        r#"{"commandId":"01950000-0000-7000-8000-000000000001","returnOnAdmission":true,"workspaceId":"ws-a"}"#,
+    )
+    .expect("valid RetryJobRequest JSON");
+    assert_eq!(valid_retry.workspace_id.as_deref(), Some("ws-a"));
+    assert!(
+        serde_json::from_str::<RetryJobRequest>(
+            r#"{"commandId":"01950000-0000-7000-8000-000000000001","unexpectedField":true}"#
+        )
+        .is_err(),
+        "RetryJobRequest must reject unknown JSON fields"
+    );
+
+    let valid_repair: RepairProjectionsRequest =
+        serde_json::from_str(r#"{"workspaceId":"ws-a"}"#).expect("valid RepairProjectionsRequest");
+    assert_eq!(valid_repair.workspace_id.as_deref(), Some("ws-a"));
+    assert!(
+        serde_json::from_str::<RepairProjectionsRequest>(
+            r#"{"workspaceId":"ws-a","unknownExtra":123}"#
+        )
+        .is_err(),
+        "RepairProjectionsRequest must reject unknown JSON fields"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cross_workspace_rpc_pause_resume_cancel_retry_repair_have_zero_side_effects() {
+    use crate::api::ManagementService;
+    use buffa::Message;
+    use connectrpc::{ErrorCode, HasMessageView, RequestContext, ServiceRequest};
+    use tokio_util::bytes::Bytes;
+
+    let dir = tempfile::Builder::new()
+        .prefix("xws-rpc-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let db_url = format!("sqlite:{}", dir.path().join("data.db").display());
+    let cas_dir = dir.path().join("cas");
+    let h = MiniHarness::open_with_db(db_url, cas_dir).await;
+
+    let attempts_v1 = Arc::new(AtomicUsize::new(0));
+    let srv_v1 = RegisteredPluginServer::start(
+        &h,
+        "trove.browser",
+        "v1",
+        TogglePlugin {
+            artifact: "v1".into(),
+            fail_reads: Arc::new(AtomicBool::new(true)),
+            read_attempts: attempts_v1.clone(),
+        },
+    )
+    .await;
+
+    // 1. Failed retryable capture job in workspace `ws-a`.
+    let cap = public_capture("xws-cap");
+    let (_src_fail, cmd_failed_a) = submit_and_fail_capture(&h, "ws-a", &cap, "v1").await;
+
+    // 2. Paused restartable job in workspace `ws-a` (can_resume == true).
+    let src_paused_id = new_id();
+    let node_id = h.platform.identity().await.unwrap();
+    h.management
+        .store
+        .mutate(Mutation {
+            command_id: new_id(),
+            expected_revision: 0,
+            record: Some(Record {
+                value: Some(record::Value::Source(
+                    Source {
+                        id: src_paused_id.clone(),
+                        workspace_id: "ws-a".into(),
+                        provider: "trove.browser".into(),
+                        remote_id: "xws-paused-src".into(),
+                        label: "Paused Source".into(),
+                        entry_name: "paused.bin".into(),
+                        execution_node_id: node_id,
+                        enabled: true,
+                        ..Default::default()
+                    }
+                    .into(),
+                )),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let cmd_paused_a = new_id();
+    h.management
+        .submit(Submit {
+            command_id: cmd_paused_a.clone(),
+            source_id: src_paused_id,
+            artifact: "v1".into(),
+            max_file_bytes: 1024 * 1024,
+            start: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let start_paused = Start {
+        command_id: cmd_paused_a.clone(),
+        anonymous: true,
+        route: Some(RouteChoice {
+            selection: Some(route_choice::Selection::Local(true)),
+            ..Default::default()
+        })
+        .into(),
+        ..Default::default()
+    };
+    h.management
+        .store
+        .remember_start(&start_paused, false, false, None, None)
+        .await
+        .unwrap();
+    let paused_binding = h.management.store.binding(&cmd_paused_a).await.unwrap();
+    let _ = h.ingest.pause_by_user(&paused_binding.request.key).await.unwrap();
+
+    // Upgrade plugin to `v2` so an unauthorized RetryJob would otherwise create replacement B.
+    srv_v1.stop(&h, "trove.browser").await;
+    let attempts_v2 = Arc::new(AtomicUsize::new(0));
+    let srv_v2 = RegisteredPluginServer::start(
+        &h,
+        "trove.browser",
+        "v2",
+        TogglePlugin {
+            artifact: "v2".into(),
+            fail_reads: Arc::new(AtomicBool::new(false)),
+            read_attempts: attempts_v2.clone(),
+        },
+    )
+    .await;
+
+    let before_failed = h.management.job(&cmd_failed_a).await.unwrap();
+    assert_eq!(before_failed.workspace_id, "ws-a");
+    assert!(before_failed.can_retry);
+    assert!(before_failed.replaced_by_command_id.is_none());
+    let before_paused = h.management.job(&cmd_paused_a).await.unwrap();
+    assert_eq!(before_paused.workspace_id, "ws-a");
+    assert_eq!(before_paused.state, "paused");
+    assert!(before_paused.can_resume);
+    let initial_binding_count = h.management.store.binding_ids("", 100).await.unwrap().len();
+
+    let allow: crate::rpc::Authorizer = Arc::new(|_| Ok(()));
+    let routers = [
+        crate::rpc::Rpc::new(h.management.clone(), allow.clone()).with_workspace_scope("ws-b"),
+        crate::rpc::Rpc::new(h.management.clone(), allow.clone())
+            .with_trash_scope(crate::recently_deleted::TrashScope::library_owner("ws-b").unwrap()),
+    ];
+
+    for rpc in &routers {
+        for (requested_ws, expected_code) in [
+            (Some("ws-a".to_owned()), ErrorCode::PermissionDenied),
+            (None, ErrorCode::NotFound),
+            (Some("ws-b".to_owned()), ErrorCode::NotFound),
+        ] {
+            let key_paused = JobKey {
+                command_id: cmd_paused_a.clone(),
+                workspace_id: requested_ws.clone(),
+                ..Default::default()
+            };
+            let key_paused_bytes = Bytes::from(key_paused.encode_to_vec());
+            let key_paused_view = JobKey::decode_view(&key_paused_bytes).unwrap();
+
+            let err = rpc
+                .pause_job(
+                    RequestContext::new(Default::default()),
+                    ServiceRequest::from_parts(&key_paused_view, &key_paused_bytes),
+                )
+                .await
+                .err()
+                .expect("cross-workspace pause_job must fail closed");
+            assert_eq!(err.code, expected_code);
+
+            let err = rpc
+                .resume_job(
+                    RequestContext::new(Default::default()),
+                    ServiceRequest::from_parts(&key_paused_view, &key_paused_bytes),
+                )
+                .await
+                .err()
+                .expect("cross-workspace resume_job must fail closed");
+            assert_eq!(err.code, expected_code);
+
+            let err = rpc
+                .cancel_job(
+                    RequestContext::new(Default::default()),
+                    ServiceRequest::from_parts(&key_paused_view, &key_paused_bytes),
+                )
+                .await
+                .err()
+                .expect("cross-workspace cancel_job must fail closed");
+            assert_eq!(err.code, expected_code);
+
+            let retry_req = RetryJobRequest {
+                command_id: cmd_failed_a.clone(),
+                return_on_admission: true,
+                workspace_id: requested_ws.clone(),
+                ..Default::default()
+            };
+            let retry_bytes = Bytes::from(retry_req.encode_to_vec());
+            let retry_view = RetryJobRequest::decode_view(&retry_bytes).unwrap();
+            let err = rpc
+                .retry_job(
+                    RequestContext::new(Default::default()),
+                    ServiceRequest::from_parts(&retry_view, &retry_bytes),
+                )
+                .await
+                .err()
+                .expect("cross-workspace retry_job must fail closed");
+            assert_eq!(err.code, expected_code);
+
+            let repair_req = RepairProjectionsRequest {
+                command_id: Some(cmd_failed_a.clone()),
+                workspace_id: requested_ws.clone(),
+                ..Default::default()
+            };
+            let repair_bytes = Bytes::from(repair_req.encode_to_vec());
+            let repair_view = RepairProjectionsRequest::decode_view(&repair_bytes).unwrap();
+            let err = rpc
+                .repair_projections(
+                    RequestContext::new(Default::default()),
+                    ServiceRequest::from_parts(&repair_view, &repair_bytes),
+                )
+                .await
+                .err()
+                .expect("cross-workspace repair_projections must fail closed");
+            assert_eq!(err.code, expected_code);
+
+            let key_failed = JobKey {
+                command_id: cmd_failed_a.clone(),
+                workspace_id: requested_ws,
+                ..Default::default()
+            };
+            let key_failed_bytes = Bytes::from(key_failed.encode_to_vec());
+            let key_failed_view = JobKey::decode_view(&key_failed_bytes).unwrap();
+            let err = rpc
+                .get_job(
+                    RequestContext::new(Default::default()),
+                    ServiceRequest::from_parts(&key_failed_view, &key_failed_bytes),
+                )
+                .await
+                .err()
+                .expect("cross-workspace get_job must fail closed");
+            assert_eq!(err.code, expected_code);
+
+            let err = rpc
+                .get_job_progress(
+                    RequestContext::new(Default::default()),
+                    ServiceRequest::from_parts(&key_failed_view, &key_failed_bytes),
+                )
+                .await
+                .err()
+                .expect("cross-workspace get_job_progress must fail closed");
+            assert_eq!(err.code, expected_code);
+        }
+    }
+
+    // Verify ZERO side effects on workspace `ws-a`!
+    let after_failed = h.management.job(&cmd_failed_a).await.unwrap();
+    assert_eq!(after_failed.state, "failed");
+    assert!(after_failed.can_retry);
+    assert!(after_failed.replaced_by_command_id.is_none());
+    let after_paused = h.management.job(&cmd_paused_a).await.unwrap();
+    assert_eq!(after_paused.state, "paused");
+    assert!(after_paused.paused_by_user);
+    assert!(after_paused.can_resume);
+    assert_eq!(
+        h.management.store.binding_ids("", 100).await.unwrap().len(),
+        initial_binding_count,
+        "cross-workspace requests must never bind replacement jobs"
+    );
+    assert_eq!(
+        attempts_v2.load(Ordering::SeqCst),
+        0,
+        "cross-workspace requests must never wake or invoke plugins"
+    );
+
+    drop(routers);
+    srv_v2.stop(&h, "trove.browser").await;
+    h.finish().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn rolling_fencing_retry_standby_handoff_no_third_command_and_secret_free() {
+    use trove_browser_contract::CapturedHeader;
+    use weft_storage::WriterFence;
+
+    async fn set_owner_fence(owner: &Owner, fence: WriterFence) {
+        owner
+            .storage(move |store| {
+                Box::pin(async move {
+                    store.set_writer_fence(fence);
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap();
+    }
+
+    let dir = tempfile::Builder::new()
+        .prefix("rolling-retry-fence-")
+        .tempdir_in("/tmp")
+        .unwrap();
+    let db_url = format!("sqlite:{}", dir.path().join("data.db").display());
+    let cas_dir = dir.path().join("cas");
+    let logs_a = dir.path().join("logs-a");
+    let logs_b = dir.path().join("logs-b");
+
+    // 1. Open Host A at epoch 2.
+    let platform_a = Arc::new(Store::open(&db_url).await.unwrap());
+    let epoch_a = platform_a
+        .promote_writer_epoch(None, "host-a")
+        .await
+        .unwrap();
+    let owner_a = Owner::open(&db_url).await.unwrap();
+    set_owner_fence(
+        &owner_a,
+        WriterFence::Active {
+            epoch: epoch_a,
+            holder_id: "host-a".into(),
+        },
+    )
+    .await;
+    let mut store_a = ManagementStore::open(&platform_a).await.unwrap();
+    store_a.attach_owner(&owner_a);
+    store_a.attach_host_operations(logs_a.clone(), cas_dir.clone());
+    let host_a = Arc::new(Host::new());
+    let routes_a = weft_route::attach_routes(&owner_a, None, host_a.capacity())
+        .await
+        .unwrap();
+    let files_a = Arc::new(ManagedFiles::new(FileStore::open(&cas_dir).unwrap()));
+    let ingest_a = Arc::new(
+        IngestRuntime::open(
+            platform_a.clone(),
+            files_a.clone(),
+            dir.path().join("staging-a"),
+            Config {
+                provider_capacity: host_a.capacity(),
+                lease_ms: 30_000,
+                call_timeout: Duration::from_secs(15),
+                max_staging_bytes: 4 * 1024 * 1024,
+            },
+        )
+        .await
+        .unwrap(),
+    );
+    let logging_a = Arc::new(Logging::open(logs_a.clone(), "info").unwrap());
+    let mgmt_a = Management::new(
+        store_a.clone(),
+        platform_a.clone(),
+        ingest_a.clone(),
+        host_a.clone(),
+        Some(routes_a.clone()),
+        logging_a.clone(),
+    );
+    let ws = "ws-rolling-retry";
+
+    // Register v1 plugin on Host A.
+    let sock_v1 = dir.path().join("v1.sock");
+    let listener_v1 = UnixListener::bind(&sock_v1).unwrap();
+    let stop_v1 = CancellationToken::new();
+    let stop_v1_bg = stop_v1.clone();
+    let attempts_v1 = Arc::new(AtomicUsize::new(0));
+    let server_v1 = Server::new(TogglePlugin {
+        artifact: "v1".into(),
+        fail_reads: Arc::new(AtomicBool::new(true)),
+        read_attempts: attempts_v1.clone(),
+    })
+    .unwrap();
+    let task_v1 = tokio::spawn(async move { server_v1.serve(listener_v1, stop_v1_bg).await });
+    mgmt_a
+        .register(
+            Registration {
+                plugin_id: "trove.browser".into(),
+                artifact: "v1".into(),
+                endpoint: Endpoint::DevelopmentSocket(sock_v1),
+                startup_timeout: Duration::from_secs(10),
+                shutdown_timeout: Duration::from_secs(5),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Part 1a: a capture carrying secret auth/cookie/tokenized URL fails without
+    // persisting ANY replay spec or secret material into SQL or logs.
+    let secret_token = "SECRET_RETRY_BEARER_TOKEN_XYZ987";
+    let secret_cookie = "SECRET_RETRY_COOKIE_ABC654";
+    let private_media_url =
+        "https://origin-a.invalid/media/private.bin?access_token=PRIVATE_TOK_111";
+    let mut secret_cap = public_capture("rolling-secret-item");
+    secret_cap.media[0].url = private_media_url.into();
+    secret_cap.media[0].headers = ScopedHeaders {
+        origin: "https://origin-a.invalid".into(),
+        values: vec![
+            CapturedHeader {
+                name: "authorization".into(),
+                value: format!("Bearer {secret_token}"),
+            },
+            CapturedHeader {
+                name: "cookie".into(),
+                value: format!("sid={secret_cookie}"),
+            },
+        ],
+    };
+    let secret_src = Source {
+        id: new_id(),
+        workspace_id: ws.into(),
+        provider: "trove.browser".into(),
+        remote_id: media_id(&secret_cap, &secret_cap.media[0]).unwrap(),
+        label: "Private Capture".into(),
+        entry_name: secret_cap.media[0].display_name.clone(),
+        execution_node_id: platform_a.identity().await.unwrap(),
+        enabled: true,
+        ..Default::default()
+    };
+    mgmt_a
+        .store
+        .mutate(Mutation {
+            command_id: new_id(),
+            record: Some(Record {
+                value: Some(record::Value::Source(secret_src.clone().into())),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let cmd_secret = new_id();
+    mgmt_a
+        .submit(Submit {
+            command_id: cmd_secret.clone(),
+            source_id: secret_src.id.clone(),
+            artifact: "v1".into(),
+            max_file_bytes: 1024 * 1024,
+            start: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let exec_secret = mgmt_a
+        .start(Start {
+            command_id: cmd_secret.clone(),
+            anonymous: true,
+            route: Some(RouteChoice {
+                selection: Some(route_choice::Selection::Direct(true)),
+                ..Default::default()
+            })
+            .into(),
+            captured_file: Some(CapturedFileInput {
+                capture_v1_json: serde_json::to_vec(&secret_cap).unwrap(),
+                media_id: media_id(&secret_cap, &secret_cap.media[0]).unwrap(),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(exec_secret.wait().await.is_err());
+    let secret_job = mgmt_a.job(&cmd_secret).await.unwrap();
+    assert_eq!(secret_job.state, "failed");
+    assert!(
+        !secret_job.can_retry,
+        "capture carrying secret token/headers must NOT be marked retryable"
+    );
+    assert!(
+        mgmt_a
+            .store
+            .binding(&cmd_secret)
+            .await
+            .unwrap()
+            .capture_replay
+            .is_none()
+    );
+
+    // Part 1b: a public retryable capture fails on v1 and retains secret-free replay spec.
+    let cap = public_capture("rolling-retry-item");
+    let src = Source {
+        id: new_id(),
+        workspace_id: ws.into(),
+        provider: "trove.browser".into(),
+        remote_id: media_id(&cap, &cap.media[0]).unwrap(),
+        label: "Rolling Retry Source".into(),
+        entry_name: cap.media[0].display_name.clone(),
+        execution_node_id: platform_a.identity().await.unwrap(),
+        enabled: true,
+        ..Default::default()
+    };
+    mgmt_a
+        .store
+        .mutate(Mutation {
+            command_id: new_id(),
+            record: Some(Record {
+                value: Some(record::Value::Source(src.clone().into())),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let cmd_a = new_id();
+    mgmt_a
+        .submit(Submit {
+            command_id: cmd_a.clone(),
+            source_id: src.id.clone(),
+            artifact: "v1".into(),
+            max_file_bytes: 1024 * 1024,
+            start: Some(false),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let capture_bytes = serde_json::to_vec(&cap).unwrap();
+    let exec_a = mgmt_a
+        .start(Start {
+            command_id: cmd_a.clone(),
+            anonymous: true,
+            route: Some(RouteChoice {
+                selection: Some(route_choice::Selection::Direct(true)),
+                ..Default::default()
+            })
+            .into(),
+            captured_file: Some(CapturedFileInput {
+                capture_v1_json: capture_bytes,
+                media_id: media_id(&cap, &cap.media[0]).unwrap(),
+                ..Default::default()
+            })
+            .into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    assert!(exec_a.wait().await.is_err());
+    assert_eq!(mgmt_a.job(&cmd_a).await.unwrap().state, "failed");
+    assert!(mgmt_a.job(&cmd_a).await.unwrap().can_retry);
+
+    // 2. Open Host B in Standby: must spawn 0 projection repair loops and reject
+    //    `retry_job` + `repair_pending_projections` with `Error::Fenced`.
+    let platform_b = Arc::new(Store::open(&db_url).await.unwrap());
+    platform_b.set_writer_fence(WriterFence::ReadOnly);
+    let owner_b = Owner::open(&db_url).await.unwrap();
+    set_owner_fence(&owner_b, WriterFence::ReadOnly).await;
+    let mut store_b = ManagementStore::open_standby(platform_b.clone(), 64)
+        .await
+        .unwrap();
+    store_b.attach_owner(&owner_b);
+    store_b.attach_host_operations(logs_b.clone(), cas_dir.clone());
+    let host_b = Arc::new(Host::new());
+    let files_b = Arc::new(ManagedFiles::new(FileStore::open(&cas_dir).unwrap()));
+    let ingest_b = Arc::new(
+        IngestRuntime::open_standby(
+            platform_b.clone(),
+            files_b.clone(),
+            dir.path().join("staging-b"),
+            Config {
+                provider_capacity: host_b.capacity(),
+                lease_ms: 30_000,
+                call_timeout: Duration::from_secs(15),
+                max_staging_bytes: 4 * 1024 * 1024,
+            },
+            None,
+            None,
+        )
+        .await
+        .unwrap(),
+    );
+    let logging_b = Arc::new(Logging::open(logs_b.clone(), "info").unwrap());
+    let mgmt_b = Management::new_standby(
+        store_b.clone(),
+        platform_b.clone(),
+        ingest_b.clone(),
+        host_b.clone(),
+        None,
+        logging_b.clone(),
+        None,
+        None,
+    );
+    assert_eq!(
+        mgmt_b
+            .active_projection_repair_loops
+            .load(Ordering::SeqCst),
+        0,
+        "standby must spawn zero run_projection_repairs loops"
+    );
+    assert!(
+        matches!(
+            mgmt_b
+                .retry_job(RetryJobRequest {
+                    command_id: cmd_a.clone(),
+                    return_on_admission: true,
+                    ..Default::default()
+                })
+                .await,
+            Err(Error::Fenced)
+        ),
+        "standby must reject retry_job with Error::Fenced"
+    );
+    assert!(
+        matches!(
+            mgmt_b.repair_pending_projections(Some(&cmd_a)).await,
+            Err(Error::Fenced)
+        ),
+        "standby must reject repair_pending_projections with Error::Fenced"
+    );
+
+    // 3. Upgrade Host A to v2, install `retry_after_bind_hook`, start `retry_job(cmd_a)`
+    //    so `bind_replacement_retry_job` atomically binds B, THEN trigger `prepare_handoff`
+    //    and promote Host B to epoch 3 BEFORE Host A reaches `start_prepared_retry`!
+    let _ = mgmt_a.remove_plugin("trove.browser").await;
+    stop_v1.cancel();
+    let _ = task_v1.await;
+
+    let sock_v2 = dir.path().join("v2.sock");
+    let listener_v2 = UnixListener::bind(&sock_v2).unwrap();
+    let stop_v2 = CancellationToken::new();
+    let stop_v2_bg = stop_v2.clone();
+    let attempts_v2 = Arc::new(AtomicUsize::new(0));
+    let server_v2 = Server::new(TogglePlugin {
+        artifact: "v2".into(),
+        fail_reads: Arc::new(AtomicBool::new(false)),
+        read_attempts: attempts_v2.clone(),
+    })
+    .unwrap();
+    let task_v2 = tokio::spawn(async move { server_v2.serve(listener_v2, stop_v2_bg).await });
+    mgmt_a
+        .register(
+            Registration {
+                plugin_id: "trove.browser".into(),
+                artifact: "v2".into(),
+                endpoint: Endpoint::DevelopmentSocket(sock_v2.clone()),
+                startup_timeout: Duration::from_secs(10),
+                shutdown_timeout: Duration::from_secs(5),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    *mgmt_a
+        .retry_after_bind_hook
+        .lock()
+        .expect("retry_after_bind_hook") = Some({
+        let entered = entered.clone();
+        let release = release.clone();
+        Arc::new(move || {
+            let entered = entered.clone();
+            let release = release.clone();
+            Box::pin(async move {
+                entered.notify_one();
+                release.notified().await;
+            })
+        })
+    });
+
+    let mgmt_a_retry = mgmt_a.clone();
+    let cmd_a_retry = cmd_a.clone();
+    let retry_task = tokio::spawn(async move {
+        mgmt_a_retry
+            .retry_job(RetryJobRequest {
+                command_id: cmd_a_retry,
+                return_on_admission: true,
+                ..Default::default()
+            })
+            .await
+    });
+    entered.notified().await;
+
+    // Confirm replacement B is bound in SQL (`Pending, attempt == 0`) while Host A is paused.
+    let cmd_b = mgmt_a
+        .store
+        .binding(&cmd_a)
+        .await
+        .unwrap()
+        .replaced_by_command_id
+        .expect("replacement B must be atomically bound");
+
+    // Start `prepare_handoff` on Host A — it MUST wait in `generation.drain()` until
+    // the in-flight `retry_job_owned` finishes!
+    let mgmt_a_handoff = mgmt_a.clone();
+    let mut handoff_task = tokio::spawn(async move { mgmt_a_handoff.prepare_handoff(5_000).await });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut handoff_task)
+            .await
+            .is_err(),
+        "prepare_handoff must drain in-flight retry_job_owned via OwnerGenerationGuard"
+    );
+
+    // Release the hook: Host A is now PreparingHandoff -> MUST abort with Error::Fenced
+    // WITHOUT compensating B (leaving B cleanly Pending attempt == 0 for Host B)!
+    release.notify_one();
+    let retry_res = retry_task.await.unwrap();
+    assert!(
+        matches!(retry_res, Err(Error::Fenced)),
+        "in-flight retry_job_owned interrupted by prepare_handoff must return Error::Fenced, got {:?}",
+        retry_res.err()
+    );
+    let summary = handoff_task.await.unwrap().unwrap();
+    assert!(summary.drained_cleanly);
+
+    // Verify B was NOT compensated and remains single Pending (attempt == 0)!
+    let binding_a_after_handoff = mgmt_a.store.binding(&cmd_a).await.unwrap();
+    assert_eq!(
+        binding_a_after_handoff.replaced_by_command_id.as_deref(),
+        Some(cmd_b.as_str()),
+        "fenced/handed-off Host A must preserve single replacement link A -> B"
+    );
+    let binding_b_after_handoff = mgmt_a.store.binding(&cmd_b).await.unwrap();
+    assert_eq!(
+        binding_b_after_handoff.replaces_command_id.as_deref(),
+        Some(cmd_a.as_str())
+    );
+    let (rec_b, _) = ingest_a
+        .jobs()
+        .query_with_transfer(&binding_b_after_handoff.request.key)
+        .await
+        .unwrap();
+    let JobRecord::Full(snap_b) = rec_b else {
+        panic!("expected Full snapshot for replacement B");
+    };
+    assert_eq!(snap_b.state, JobState::Pending);
+    assert_eq!(snap_b.attempt, 0);
+
+    // 4. Promote Host B to epoch 3, fencing Host A cleanly.
+    let epoch_b = platform_b
+        .promote_writer_epoch(Some(epoch_a), "host-b")
+        .await
+        .unwrap();
+    set_owner_fence(
+        &owner_b,
+        WriterFence::Active {
+            epoch: epoch_b,
+            holder_id: "host-b".into(),
+        },
+    )
+    .await;
+    let routes_b = weft_route::attach_routes(&owner_b, None, host_b.capacity())
+        .await
+        .unwrap();
+    mgmt_b.attach_routes(routes_b.clone()).unwrap();
+    ingest_b
+        .activate_writer(&BTreeSet::new(), &BTreeSet::new())
+        .await
+        .unwrap();
+    mgmt_b
+        .activate_owner(ws, u64::try_from(epoch_b).unwrap(), &BTreeSet::new())
+        .await
+        .unwrap();
+    mgmt_b
+        .register(
+            Registration {
+                plugin_id: "trove.browser".into(),
+                artifact: "v2".into(),
+                endpoint: Endpoint::DevelopmentSocket(sock_v2),
+                startup_timeout: Duration::from_secs(10),
+                shutdown_timeout: Duration::from_secs(5),
+            },
+            None,
+        )
+        .await
+        .unwrap();
+
+    // Fenced Host A late `retry_job` MUST fail with Error::Fenced and NEVER create a 3rd command C!
+    assert!(matches!(
+        mgmt_a
+            .retry_job(RetryJobRequest {
+                command_id: cmd_a.clone(),
+                return_on_admission: true,
+                ..Default::default()
+            })
+            .await,
+        Err(Error::Fenced)
+    ));
+
+    // Wait for Host B's promoted recovery (or explicit adopt) to complete replacement B!
+    let done_b = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let job = mgmt_b.job(&cmd_b).await.unwrap();
+            if job.state == "completed" {
+                return job;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("Host B must adopt and complete replacement B");
+    assert_eq!(done_b.published_files, 1);
+    assert_eq!(done_b.replaces_command_id.as_deref(), Some(cmd_a.as_str()));
+
+    // Total bindings across the DB MUST be exactly 3 (`cmd_secret`, `cmd_a`, `cmd_b`) — NEVER a 3rd command C!
+    let all_ids = mgmt_b.store.binding_ids("", 100).await.unwrap();
+    assert_eq!(
+        all_ids.len(),
+        3,
+        "rolling failover must NEVER create a 3rd command C; got {all_ids:?}"
+    );
+    assert!(all_ids.contains(&cmd_secret) && all_ids.contains(&cmd_a) && all_ids.contains(&cmd_b));
+
+    // Re-calling `retry_job(cmd_a)` on Host B after B completed must reject with Conflict (no C).
+    assert!(matches!(
+        mgmt_b
+            .retry_job(RetryJobRequest {
+                command_id: cmd_a.clone(),
+                return_on_admission: true,
+                ..Default::default()
+            })
+            .await,
+        Err(Error::Conflict)
+    ));
+
+    // 5. Verify ZERO secret tokens or private URLs were persisted in SQLite OR written to logs!
+    let forbidden = [
+        secret_token,
+        secret_cookie,
+        private_media_url,
+        "PRIVATE_TOK_111",
+    ];
+    let db_bytes = std::fs::read(dir.path().join("data.db")).unwrap();
+    for secret in forbidden {
+        assert!(
+            !db_bytes
+                .windows(secret.len())
+                .any(|w| w == secret.as_bytes()),
+            "SQLite database must never persist secret `{secret}` during retry/replacement"
+        );
+    }
+    for log_dir in [&logs_a, &logs_b] {
+        if let Ok(entries) = std::fs::read_dir(log_dir) {
+            for entry in entries.flatten() {
+                if let Ok(bytes) = std::fs::read(entry.path()) {
+                    for secret in forbidden {
+                        assert!(
+                            !bytes.windows(secret.len()).any(|w| w == secret.as_bytes()),
+                            "log file {} must never contain secret `{secret}`",
+                            entry.path().display()
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let _ = mgmt_a.demote_owner().await;
+    let _ = mgmt_a.close().await;
+    let _ = mgmt_b.close().await;
+    stop_v2.cancel();
+    let _ = task_v2.await;
+    let _ = host_a.close().await;
+    let _ = host_b.close().await;
+    let _ = routes_a.close().await;
+    let _ = routes_b.close().await;
+    let _ = owner_a.close().await;
+    let _ = owner_b.close().await;
+    let _ = files_a.close().await;
+    let _ = files_b.close().await;
+    let _ = logging_a.close().await;
+    let _ = logging_b.close().await;
+    drop((mgmt_a, mgmt_b, ingest_a, ingest_b, store_a, store_b));
+    let _ = Arc::try_unwrap(platform_a).ok().unwrap().close().await;
+    let _ = Arc::try_unwrap(platform_b).ok().unwrap().close().await;
+}

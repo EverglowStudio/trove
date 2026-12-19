@@ -180,7 +180,8 @@ impl Publications {
             match Box::pin(self.drain(library, jobs, request)).await {
                 Ok(()) => return Ok(()),
                 Err(ProjectionFailure::Retry(error))
-                    if !is_body_conflict_error(&error)
+                    if !error.is_fenced()
+                        && !is_body_conflict_error(&error)
                         && attempt < MAX_DRAIN_RETRIES
                         && !shutdown.is_cancelled() =>
                 {
@@ -320,7 +321,11 @@ impl Publications {
                         Ok(fresh) => fresh,
                         Err(weft_ingest::jobs::JobError::NotFound) => continue,
                         Err(error) => {
-                            retry.get_or_insert_with(|| error.into());
+                            let mapped: Error = error.into();
+                            if mapped.is_fenced() {
+                                return Err(ProjectionFailure::Retry(Error::Fenced));
+                            }
+                            retry.get_or_insert(mapped);
                             continue;
                         }
                     };
@@ -379,6 +384,15 @@ impl Publications {
         Ok(())
     }
 
+    async fn is_fenced_projection_error(&self, error: &Error) -> bool {
+        error.is_fenced()
+            || (matches!(
+                error,
+                Error::Catalog(connect)
+                    if connect.code == connectrpc::ErrorCode::FailedPrecondition
+            ) && self.management.verify_sidecar_writable().await.is_err())
+    }
+
     async fn handle_target_failure(
         &mut self,
         request: &SubmitJob,
@@ -387,13 +401,7 @@ impl Publications {
         retry: &mut Option<Error>,
         force_terminal: bool,
     ) -> std::result::Result<Option<Option<String>>, ProjectionFailure> {
-        if error.is_fenced()
-            || (matches!(
-                &error,
-                Error::Catalog(connect)
-                    if connect.code == connectrpc::ErrorCode::FailedPrecondition
-            ) && self.management.verify_sidecar_writable().await.is_err())
-        {
+        if self.is_fenced_projection_error(&error).await {
             return Err(ProjectionFailure::Retry(Error::Fenced));
         }
         if is_body_conflict_error(&error) {
@@ -494,8 +502,12 @@ impl Publications {
                     None => match catalog.lookup_work_id_by_key(&state.work_key).await {
                         Ok(id) => id,
                         Err(err) => {
+                            let mapped = super::super::subscriptions::catalog_error(err);
+                            if self.is_fenced_projection_error(&mapped).await {
+                                return Err(ProjectionFailure::Retry(Error::Fenced));
+                            }
                             self.fenced_works.insert(state.work_key.clone());
-                            retry.get_or_insert(super::super::subscriptions::catalog_error(err));
+                            retry.get_or_insert(mapped);
                             continue;
                         }
                     },
@@ -514,6 +526,9 @@ impl Publications {
                                 )
                                 .await
                             {
+                                if clear_err.is_fenced() {
+                                    return Err(ProjectionFailure::Retry(Error::Fenced));
+                                }
                                 self.fenced_works.insert(state.work_key.clone());
                                 retry.get_or_insert(clear_err);
                             }
@@ -521,8 +536,12 @@ impl Publications {
                         }
                         Ok(false) => {}
                         Err(err) => {
+                            let mapped = super::super::subscriptions::catalog_error(err);
+                            if self.is_fenced_projection_error(&mapped).await {
+                                return Err(ProjectionFailure::Retry(Error::Fenced));
+                            }
                             self.fenced_works.insert(state.work_key.clone());
-                            retry.get_or_insert(super::super::subscriptions::catalog_error(err));
+                            retry.get_or_insert(mapped);
                             continue;
                         }
                     }
@@ -535,6 +554,9 @@ impl Publications {
                 {
                     Ok(fence) => fence,
                     Err(err) => {
+                        if err.is_fenced() {
+                            return Err(ProjectionFailure::Retry(Error::Fenced));
+                        }
                         retry.get_or_insert(err);
                         continue;
                     }
@@ -555,6 +577,9 @@ impl Publications {
                         .save_target_body_conflict_atomically(&state, &healed)
                         .await
                     {
+                        if save_err.is_fenced() {
+                            return Err(ProjectionFailure::Retry(Error::Fenced));
+                        }
                         retry.get_or_insert(save_err);
                     }
                 }
@@ -588,10 +613,14 @@ impl Publications {
         Box::pin(async move {
             if self.fenced_works.contains(work_key) {
                 if retry.is_none() {
-                    let _ = self
+                    if let Err(err) = self
                         .management
                         .record_blocked_command_on_work_fence(workspace_id, work_key, command_id)
-                        .await;
+                        .await
+                        && err.is_fenced()
+                    {
+                        return Err(ProjectionFailure::Retry(Error::Fenced));
+                    }
                     self.body_conflicts
                         .insert(target_key.to_owned(), Self::body_conflict_error());
                 }
@@ -614,6 +643,9 @@ impl Publications {
                     {
                         Ok(state) => state,
                         Err(error) => {
+                            if error.is_fenced() {
+                                return Err(ProjectionFailure::Retry(Error::Fenced));
+                            }
                             self.fenced_works.insert(work_key.to_owned());
                             retry.get_or_insert(error);
                             return Ok(true);
@@ -628,10 +660,12 @@ impl Publications {
                         None => match catalog.lookup_work_id_by_key(work_key).await {
                             Ok(id) => id,
                             Err(error) => {
+                                let mapped = super::super::subscriptions::catalog_error(error);
+                                if self.is_fenced_projection_error(&mapped).await {
+                                    return Err(ProjectionFailure::Retry(Error::Fenced));
+                                }
                                 self.fenced_works.insert(work_key.to_owned());
-                                retry.get_or_insert(super::super::subscriptions::catalog_error(
-                                    error,
-                                ));
+                                retry.get_or_insert(mapped);
                                 return Ok(true);
                             }
                         },
@@ -656,6 +690,9 @@ impl Publications {
                                 {
                                     Ok(_) => return Ok(false),
                                     Err(clear_err) => {
+                                        if clear_err.is_fenced() {
+                                            return Err(ProjectionFailure::Retry(Error::Fenced));
+                                        }
                                         self.fenced_works.insert(work_key.to_owned());
                                         retry.get_or_insert(clear_err);
                                         return Ok(true);
@@ -664,10 +701,12 @@ impl Publications {
                             }
                             Ok(false) => {}
                             Err(error) => {
+                                let mapped = super::super::subscriptions::catalog_error(error);
+                                if self.is_fenced_projection_error(&mapped).await {
+                                    return Err(ProjectionFailure::Retry(Error::Fenced));
+                                }
                                 self.fenced_works.insert(work_key.to_owned());
-                                retry.get_or_insert(super::super::subscriptions::catalog_error(
-                                    error,
-                                ));
+                                retry.get_or_insert(mapped);
                                 return Ok(true);
                             }
                         }
@@ -683,6 +722,9 @@ impl Publications {
                             )
                             .await
                     {
+                        if record_err.is_fenced() {
+                            return Err(ProjectionFailure::Retry(Error::Fenced));
+                        }
                         self.fenced_works.insert(work_key.to_owned());
                         retry.get_or_insert(record_err);
                         return Ok(true);
@@ -704,6 +746,9 @@ impl Publications {
                     {
                         Ok(states) => states,
                         Err(error) => {
+                            if error.is_fenced() {
+                                return Err(ProjectionFailure::Retry(Error::Fenced));
+                            }
                             self.fenced_works.insert(work_key.to_owned());
                             retry.get_or_insert(error);
                             return Ok(true);
@@ -716,10 +761,13 @@ impl Publications {
                                 None => match catalog.lookup_work_id_by_key(work_key).await {
                                     Ok(id) => id,
                                     Err(error) => {
+                                        let mapped =
+                                            super::super::subscriptions::catalog_error(error);
+                                        if self.is_fenced_projection_error(&mapped).await {
+                                            return Err(ProjectionFailure::Retry(Error::Fenced));
+                                        }
                                         self.fenced_works.insert(work_key.to_owned());
-                                        retry.get_or_insert(
-                                            super::super::subscriptions::catalog_error(error),
-                                        );
+                                        retry.get_or_insert(mapped);
                                         return Ok(true);
                                     }
                                 },
@@ -741,6 +789,11 @@ impl Publications {
                                             )
                                             .await
                                         {
+                                            if clear_err.is_fenced() {
+                                                return Err(ProjectionFailure::Retry(
+                                                    Error::Fenced,
+                                                ));
+                                            }
                                             self.fenced_works.insert(work_key.to_owned());
                                             retry.get_or_insert(clear_err);
                                             return Ok(true);
@@ -749,10 +802,13 @@ impl Publications {
                                     }
                                     Ok(false) => {}
                                     Err(error) => {
+                                        let mapped =
+                                            super::super::subscriptions::catalog_error(error);
+                                        if self.is_fenced_projection_error(&mapped).await {
+                                            return Err(ProjectionFailure::Retry(Error::Fenced));
+                                        }
                                         self.fenced_works.insert(work_key.to_owned());
-                                        retry.get_or_insert(
-                                            super::super::subscriptions::catalog_error(error),
-                                        );
+                                        retry.get_or_insert(mapped);
                                         return Ok(true);
                                     }
                                 }
@@ -778,6 +834,9 @@ impl Publications {
                                 .save_target_body_conflict_atomically(&other_state, &healed)
                                 .await
                             {
+                                if save_err.is_fenced() {
+                                    return Err(ProjectionFailure::Retry(Error::Fenced));
+                                }
                                 retry.get_or_insert(save_err);
                                 return Ok(true);
                             }
@@ -792,6 +851,9 @@ impl Publications {
                     Ok(false)
                 }
                 Err(error) => {
+                    if error.is_fenced() {
+                        return Err(ProjectionFailure::Retry(Error::Fenced));
+                    }
                     self.fenced_works.insert(work_key.to_owned());
                     retry.get_or_insert(error);
                     Ok(true)
@@ -817,7 +879,13 @@ impl Publications {
         baseline: Option<trove_core::library::catalog::projection::ObservedWorkBodyBaseline>,
         is_conflict: bool,
         retry: &'a mut Option<Error>,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = std::result::Result<bool, ProjectionFailure>>
+                + Send
+                + 'a,
+        >,
+    > {
         Box::pin(async move {
             if is_conflict {
                 if let Some(work_key) = scoped_work_key.as_ref() {
@@ -849,11 +917,14 @@ impl Publications {
                         .save_target_body_conflict_atomically(&state, &fence)
                         .await
                     {
+                        if save_err.is_fenced() {
+                            return Err(ProjectionFailure::Retry(Error::Fenced));
+                        }
                         retry.get_or_insert(save_err);
-                        return false;
+                        return Ok(false);
                     }
                 }
-                return true;
+                return Ok(true);
             }
             if let (Some(observed), Some(work_key)) = (baseline, scoped_work_key) {
                 let state = TargetProjectionBodyState {
@@ -870,12 +941,15 @@ impl Publications {
                     .save_target_projection_body_state(&state)
                     .await
                 {
+                    if save_err.is_fenced() {
+                        return Err(ProjectionFailure::Retry(Error::Fenced));
+                    }
                     self.fenced_works.insert(work_key);
                     retry.get_or_insert(save_err);
-                    return false;
+                    return Ok(false);
                 }
             }
-            true
+            Ok(true)
         })
     }
 
@@ -903,8 +977,12 @@ impl Publications {
                 None => match catalog.lookup_work_id_by_key(&state.work_key).await {
                     Ok(id) => id,
                     Err(error) => {
+                        let mapped = super::super::subscriptions::catalog_error(error);
+                        if self.is_fenced_projection_error(&mapped).await {
+                            return Err(ProjectionFailure::Retry(Error::Fenced));
+                        }
                         self.fenced_works.insert(state.work_key.clone());
-                        retry.get_or_insert(super::super::subscriptions::catalog_error(error));
+                        retry.get_or_insert(mapped);
                         return Ok(true);
                     }
                 },
@@ -916,8 +994,12 @@ impl Publications {
                 {
                     Ok(resolved) => resolved,
                     Err(error) => {
+                        let mapped = super::super::subscriptions::catalog_error(error);
+                        if self.is_fenced_projection_error(&mapped).await {
+                            return Err(ProjectionFailure::Retry(Error::Fenced));
+                        }
                         self.fenced_works.insert(state.work_key.clone());
-                        retry.get_or_insert(super::super::subscriptions::catalog_error(error));
+                        retry.get_or_insert(mapped);
                         return Ok(true);
                     }
                 }
@@ -930,6 +1012,9 @@ impl Publications {
                     .clear_lock_resolved_work_body_conflict(workspace_id, &state.work_key)
                     .await
                 {
+                    if clear_err.is_fenced() {
+                        return Err(ProjectionFailure::Retry(Error::Fenced));
+                    }
                     self.fenced_works.insert(state.work_key.clone());
                     retry.get_or_insert(clear_err);
                     return Ok(true);
@@ -959,11 +1044,17 @@ impl Publications {
                         .save_target_body_conflict_atomically(state, &healed)
                         .await
                     {
+                        if save_err.is_fenced() {
+                            return Err(ProjectionFailure::Retry(Error::Fenced));
+                        }
                         retry.get_or_insert(save_err);
                         return Ok(true);
                     }
                 }
                 Err(error) => {
+                    if error.is_fenced() {
+                        return Err(ProjectionFailure::Retry(Error::Fenced));
+                    }
                     retry.get_or_insert(error);
                     return Ok(true);
                 }
@@ -1136,6 +1227,9 @@ impl Publications {
                             .save_target_projection_body_state(&initial_state)
                             .await
                         {
+                            if save_err.is_fenced() {
+                                return Err(ProjectionFailure::Retry(Error::Fenced));
+                            }
                             self.fenced_works.insert(work_key.to_owned());
                             retry.get_or_insert(save_err);
                             return Ok(None);
@@ -1178,6 +1272,9 @@ impl Publications {
                 .map_err(super::super::subscriptions::catalog_error)
             };
             if let Err(error) = result {
+                if self.is_fenced_projection_error(&error).await {
+                    return Err(ProjectionFailure::Retry(Error::Fenced));
+                }
                 let is_conflict = is_body_conflict_error(&error);
                 if !self
                     .persist_body_projection_failure(
@@ -1188,7 +1285,7 @@ impl Publications {
                         is_conflict,
                         retry,
                     )
-                    .await
+                    .await?
                 {
                     return Ok(None);
                 }
@@ -1391,6 +1488,9 @@ impl Publications {
                         .save_target_projection_body_state(&initial_state)
                         .await
                     {
+                        if save_err.is_fenced() {
+                            return Err(ProjectionFailure::Retry(Error::Fenced));
+                        }
                         self.fenced_works.insert(work_key.to_owned());
                         retry.get_or_insert(save_err);
                         return Ok(None);
@@ -1448,6 +1548,9 @@ impl Publications {
             .map_err(super::super::subscriptions::catalog_error)
         };
         if let Err(error) = result {
+            if self.is_fenced_projection_error(&error).await {
+                return Err(ProjectionFailure::Retry(Error::Fenced));
+            }
             let is_conflict = is_body_conflict_error(&error);
             if !self
                 .persist_body_projection_failure(
@@ -1458,7 +1561,7 @@ impl Publications {
                     is_conflict,
                     retry,
                 )
-                .await
+                .await?
             {
                 return Ok(None);
             }

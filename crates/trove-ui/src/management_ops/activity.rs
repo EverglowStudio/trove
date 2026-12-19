@@ -329,7 +329,7 @@ fn apply_job_control_capabilities(job: &mut JobRowState, can_control_jobs: bool)
         Some(can_resume) => can_resume && state == ObservedJobState::Paused,
         None => false,
     };
-    job.supports_retry = matches!(state, ObservedJobState::Failed | ObservedJobState::Cancelled);
+    job.supports_retry = job.supports_retry && state == ObservedJobState::Failed;
 }
 
 /// Target-level row inside an expanded Job, keyed strictly by `target_key` (D02).
