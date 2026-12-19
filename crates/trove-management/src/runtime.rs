@@ -382,25 +382,19 @@ async fn run_projection_repairs(
     queue: Arc<Mutex<BTreeMap<String, (u8, tokio::time::Instant)>>>,
     wake: Arc<tokio::sync::Notify>,
 ) -> Result<()> {
+    #[cfg(test)]
     let _active_loop_guard = {
-        #[cfg(test)]
-        {
-            struct ActiveLoopGuard(Arc<std::sync::atomic::AtomicUsize>);
-            impl Drop for ActiveLoopGuard {
-                fn drop(&mut self) {
-                    self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
-                }
+        struct ActiveLoopGuard(Arc<std::sync::atomic::AtomicUsize>);
+        impl Drop for ActiveLoopGuard {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, std::sync::atomic::Ordering::SeqCst);
             }
-            manager.upgrade().map(|m| {
-                m.active_projection_repair_loops
-                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                ActiveLoopGuard(m.active_projection_repair_loops.clone())
-            })
         }
-        #[cfg(not(test))]
-        {
-            ()
-        }
+        manager.upgrade().map(|m| {
+            m.active_projection_repair_loops
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            ActiveLoopGuard(m.active_projection_repair_loops.clone())
+        })
     };
     loop {
         if stop.is_cancelled() {
@@ -505,6 +499,13 @@ impl Drop for RetryInFlightGuard {
 #[cfg(test)]
 type AsyncTestHook = Arc<dyn Fn() -> futures::future::BoxFuture<'static, ()> + Send + Sync>;
 
+#[cfg(test)]
+type VersionCommitHook = Arc<
+    dyn Fn(versions::VersionCommitHookPoint) -> futures::future::BoxFuture<'static, ()>
+        + Send
+        + Sync,
+>;
+
 /// The native product coordinator borrows shared services. `close` pauses and
 /// joins ingest and releases every route; host then closes Host/routes/files/DB
 /// and finally its single logging owner.
@@ -542,15 +543,7 @@ pub struct Management {
     #[cfg(test)]
     pub(crate) start_before_remember_hook: Arc<Mutex<Option<AsyncTestHook>>>,
     #[cfg(test)]
-    pub(crate) version_commit_hook: Mutex<
-        Option<
-            Arc<
-                dyn Fn(versions::VersionCommitHookPoint) -> futures::future::BoxFuture<'static, ()>
-                    + Send
-                    + Sync,
-            >,
-        >,
-    >,
+    pub(crate) version_commit_hook: Mutex<Option<VersionCommitHook>>,
     #[cfg(test)]
     prepare_handoff_fail_once: Mutex<Option<Error>>,
     residency: versions::Residency,
@@ -904,16 +897,7 @@ impl Management {
     }
 
     #[cfg(test)]
-    pub(crate) fn set_version_commit_hook(
-        &self,
-        hook: Option<
-            Arc<
-                dyn Fn(versions::VersionCommitHookPoint) -> futures::future::BoxFuture<'static, ()>
-                    + Send
-                    + Sync,
-            >,
-        >,
-    ) {
+    pub(crate) fn set_version_commit_hook(&self, hook: Option<VersionCommitHook>) {
         *self
             .version_commit_hook
             .lock()

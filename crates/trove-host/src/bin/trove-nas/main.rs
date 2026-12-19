@@ -1301,7 +1301,7 @@ fn rolling_subcommands_parse_all_compose_and_deploy_flags() {
     .unwrap();
     assert!(matches!(
         sup.command,
-        Command::WorkerSupervisor { socket } if socket == PathBuf::from("/slots/worker-supervisor.sock")
+        Command::WorkerSupervisor { socket } if socket == Path::new("/slots/worker-supervisor.sock")
     ));
 
     // transfer-worker (both with and without --config; requires --transfer-id + --spec-stdin)
@@ -1529,7 +1529,7 @@ fn rollout_host_transfer_and_ingress_subcommands_parse_exact_deploy_cli() {
                 ..
             },
             ..
-        } if p == PathBuf::from("/slots/ingress-handoff.sock")
+        } if p == Path::new("/slots/ingress-handoff.sock")
     ));
     assert!(matches!(
         parse_rollout(&[
@@ -1541,7 +1541,7 @@ fn rollout_host_transfer_and_ingress_subcommands_parse_exact_deploy_cli() {
         Command::Rollout {
             command: RC::WorkerSupervisorSwitch { socket },
             ..
-        } if socket == PathBuf::from("/slots/worker-supervisor-next.sock")
+        } if socket == Path::new("/slots/worker-supervisor-next.sock")
     ));
 
     // Rollout-level --socket and --slots-dir options work before subcommands.
@@ -1623,7 +1623,7 @@ fn pid1_hints_and_rollout_socket_resolution_disambiguate_shared_slots_containers
         cmd,
         trove_host::nas_rollout::Command::TransferStatus {
             supervisor_socket: Some(p)
-        } if p == PathBuf::from("/slots/worker-supervisor-abc123.sock")
+        } if p == Path::new("/slots/worker-supervisor-abc123.sock")
     ));
 
     let (_, ingress_sock) = resolve_rollout_command(
@@ -1666,7 +1666,7 @@ fn pid1_hints_and_rollout_socket_resolution_disambiguate_shared_slots_containers
         drain_cmd,
         trove_host::nas_rollout::Command::WorkerSupervisorDrain {
             supervisor_socket: Some(p)
-        } if p == PathBuf::from("/slots/worker-supervisor-abc123.sock")
+        } if p == Path::new("/slots/worker-supervisor-abc123.sock")
     ));
 
     let (resume_cmd, resume_sock) = resolve_rollout_command(
@@ -1686,7 +1686,7 @@ fn pid1_hints_and_rollout_socket_resolution_disambiguate_shared_slots_containers
         resume_cmd,
         trove_host::nas_rollout::Command::WorkerSupervisorResume {
             supervisor_socket: Some(p)
-        } if p == PathBuf::from("/slots/worker-supervisor-abc123.sock")
+        } if p == Path::new("/slots/worker-supervisor-abc123.sock")
     ));
 }
 
@@ -1791,7 +1791,7 @@ fn ingress_health_listen_and_supervisor_resume_cli_and_committed_socket_resoluti
                 supervisor_socket: Some(p)
             },
             ..
-        } if p == PathBuf::from("/slots/worker-supervisor-next.sock")
+        } if p == Path::new("/slots/worker-supervisor-next.sock")
     ));
     assert!(matches!(
         parse_rollout(&[
@@ -1806,7 +1806,7 @@ fn ingress_health_listen_and_supervisor_resume_cli_and_committed_socket_resoluti
                 supervisor_socket: Some(p)
             },
             ..
-        } if p == PathBuf::from("/slots/worker-supervisor-next.sock")
+        } if p == Path::new("/slots/worker-supervisor-next.sock")
     ));
 
     // 3. `resolve_run_worker_supervisor_socket` prefers committed-slot.json over stale env/CLI

@@ -116,7 +116,7 @@ fn management(error: &trove_management::Error, out: &mut Vec<CaptureFailure>) {
         E::LogCorrupt => push(out, Kind::DataLoss),
         E::Evidence(_) | E::Conflict => push(out, Kind::Conflict),
         E::NotFound => push(out, Kind::NotFound),
-        E::Disabled | E::TrashExpired => push(out, Kind::FailedPrecondition),
+        E::Disabled | E::TrashExpired | E::Fenced => push(out, Kind::FailedPrecondition),
         E::Schema => push(out, Kind::Schema),
         E::Capacity => push(out, Kind::ResourceExhausted),
         E::Closed => push(out, Kind::Closed),
@@ -169,7 +169,9 @@ fn ingest(error: &weft_ingest::Error, out: &mut Vec<CaptureFailure>) {
             rpc(error, out)
         }
         E::Closed => push(out, Kind::Closed),
+        E::Fenced => push(out, Kind::FailedPrecondition),
         E::Cancelled => push(out, Kind::Canceled),
+        E::HandedOff => push(out, Kind::Aborted),
         E::Capacity => push(out, Kind::ResourceExhausted),
         E::Invalid(_) => push(out, Kind::InvalidInput),
         E::SourceChanged => push(out, Kind::Conflict),
@@ -265,4 +267,34 @@ fn provider_loss_reports_a_worker_failure_before_cleanup() {
     assert_eq!(first_error.error_id, None);
     assert_eq!(cleanup_errors.len(), 1);
     assert_eq!(cleanup_errors[0].kind, Kind::Closed);
+}
+
+#[test]
+fn fenced_and_handed_off_errors_match_management_wire_codes() {
+    let CaptureError::Failed {
+        first_error,
+        cleanup_errors,
+    } = CaptureError::from(trove_host::Error::Management(
+        trove_management::Error::Fenced,
+    ));
+    assert_eq!(first_error.kind, Kind::FailedPrecondition);
+    assert!(cleanup_errors.is_empty());
+
+    let CaptureError::Failed {
+        first_error,
+        cleanup_errors,
+    } = CaptureError::from(trove_host::Error::Management(
+        trove_management::Error::Ingest(weft_ingest::Error::Fenced),
+    ));
+    assert_eq!(first_error.kind, Kind::FailedPrecondition);
+    assert!(cleanup_errors.is_empty());
+
+    let CaptureError::Failed {
+        first_error,
+        cleanup_errors,
+    } = CaptureError::from(trove_host::Error::Management(
+        trove_management::Error::Ingest(weft_ingest::Error::HandedOff),
+    ));
+    assert_eq!(first_error.kind, Kind::Aborted);
+    assert!(cleanup_errors.is_empty());
 }

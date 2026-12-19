@@ -1,13 +1,20 @@
 import { isUniffiCancelled, releaseReference } from "../bindings.ts";
 import { CloseErrors } from "../close-result.ts";
 import type {
-  Api, ComicCursor, ComicDirection, ComicFormat, ComicMode, ComicReaderState,
-  ComicTurn, MediaError, TroveComicPage, TroveComicSession, TroveMediaSession,
+  Api, ComicCursor, ComicDirection, ComicError, ComicFormat, ComicIndexPage, ComicInfo,
+  ComicMode, ComicReaderState, ComicTurn, ImageState, MediaError, TroveComicPage,
+  TroveComicSession, TroveMediaSession,
 } from "../bindings.ts";
 import { BrowserImageView } from "./image-view.ts";
 
-import type { ComicViewState } from "@trove/media-ui";
-export type { ComicViewState } from "@trove/media-ui";
+import type { ComicViewState as MediaUiComicViewState } from "@trove/media-ui";
+export interface ComicViewState extends MediaUiComicViewState {
+  info: ComicInfo | null;
+  error: ComicError | null;
+  reader: ComicReaderState | null;
+  index: ComicIndexPage | null;
+  pages: ReadonlyArray<{ rank: number; name: string; image: ImageState | null; error: string | null }>;
+}
 interface PageSurface { page: TroveComicPage; media: TroveMediaSession; image: BrowserImageView; }
 
 /** Materializes only the visible page window. It never extracts or caches a book. */

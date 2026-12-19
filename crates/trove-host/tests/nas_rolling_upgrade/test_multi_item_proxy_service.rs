@@ -81,7 +81,7 @@ use weft_route::{
     CancellationToken as RouteCancellationToken, DetachedRouteLease, LaunchEngineRequest,
     RouteEndpoint, RouteEngineLauncher, RouteLease,
 };
-use weft_storage::Store;
+use weft_storage::{Store, WriterFence};
 
 const MP_ITEM_BYTES: u64 = 512 * 1024;
 const PROXY_BYTES: u64 = 2 * 1024 * 1024;
@@ -610,6 +610,10 @@ pub async fn run() {
         .expect("publish long stream and MP4 catalog items");
     let long_item_id = seeded.created_items["long-media"].clone();
     let mp4_item_id = seeded.created_items["sample-mp4"].clone();
+    pg_store.set_writer_fence(WriterFence::Active {
+        epoch: current_epoch as i64,
+        holder_id: current_holder.clone(),
+    });
     for (item_id, manifest) in [
         (&long_item_id, &long_manifest),
         (&mp4_item_id, &mp4_manifest),
@@ -629,6 +633,7 @@ pub async fn run() {
             .await
             .expect("mark seeded media item local ready");
     }
+    pg_store.set_writer_fence(WriterFence::ReadOnly);
 
     let mgmt = rpc::connect(&ingress_ep.management_socket)
         .await

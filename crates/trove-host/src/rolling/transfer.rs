@@ -2854,6 +2854,7 @@ mod tests {
         .key()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn detached_read_spec(
         transfer_id: &str,
         command_id: &str,
@@ -3509,10 +3510,12 @@ mod tests {
         plugin_task.await.unwrap().unwrap();
     }
 
+    type ObservedReadRequests = Arc<Mutex<Vec<(u64, Option<u64>)>>>;
+
     struct InterruptingResumePlugin {
         payload: Vec<u8>,
         fail_after_bytes: Option<usize>,
-        observed_requests: Arc<Mutex<Vec<(u64, Option<u64>)>>>,
+        observed_requests: ObservedReadRequests,
     }
 
     impl Plugin for InterruptingResumePlugin {
@@ -4291,9 +4294,11 @@ mod tests {
         };
         use futures::future::BoxFuture;
 
+        type AdmittedReadRecord = (u64, Option<String>, String, String, String);
+
         struct RecordingPolicyBridge {
             deny_admit: AtomicBool,
-            admitted: Mutex<Vec<(u64, Option<String>, String, String, String)>>,
+            admitted: Mutex<Vec<AdmittedReadRecord>>,
             observed: Mutex<Vec<(u64, String, Vec<String>)>>,
         }
 

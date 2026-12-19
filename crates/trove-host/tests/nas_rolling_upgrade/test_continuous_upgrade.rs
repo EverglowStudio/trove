@@ -223,6 +223,10 @@ pub async fn run() {
         .await
         .expect("publish prepublished media item on Host A");
     let media_item_id = applied.created_items["media-1"].clone();
+    pg_store.set_writer_fence(WriterFence::Active {
+        epoch: epoch_a as i64,
+        holder_id: host_a_status.instance_id.clone(),
+    });
     pg_store
         .item_set_local_file(
             &space(),
@@ -237,6 +241,7 @@ pub async fn run() {
         )
         .await
         .expect("mark prepublished media item local ready");
+    pg_store.set_writer_fence(WriterFence::ReadOnly);
 
     // Obtain a real `FileHttp` `OpenRead` capability ticket FROM HOST A BEFORE CUTOVER via Ingress TLS!
     let tls_url = format!("https://{}", ingress_ep.listen);

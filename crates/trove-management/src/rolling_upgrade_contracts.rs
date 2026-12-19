@@ -3171,6 +3171,7 @@ fn rolling_plugin_metadata() -> ProviderManifestMetadata {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn media_target(
     provider: &str,
     author: &str,
