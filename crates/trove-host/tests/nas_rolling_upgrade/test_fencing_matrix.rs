@@ -784,7 +784,37 @@ pub async fn run() {
         lost_job_after.published_files, 1,
         "P0 #1: adopted lost-notify job must durably publish its target in PG"
     );
-    let rev_after_first = lost_job_after.revision;
+    // Wait deterministically for Host B's post-completion projection to release
+    // `full_retained` (which bumps `weft_ingest_job.revision` by +1) before
+    // capturing the baseline revision for the duplicate-settlement no-op check.
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let row = store_b
+                .connection()
+                .query_one_raw(weft_storage::sea_orm::Statement::from_sql_and_values(
+                    weft_storage::sea_orm::DatabaseBackend::Postgres,
+                    "SELECT details FROM weft_ingest_job WHERE namespace = $1 AND command_id = $2",
+                    ["trove".into(), cmd_lost.clone().into()],
+                ))
+                .await
+                .expect("query lost job details")
+                .expect("lost job row");
+            let details: String = row.try_get("", "details").expect("details column");
+            if details != "full_retained" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("Host B must finish post-completion projection and release details retention");
+    let lost_job_settled = JobStore::new(&store_b)
+        .query(&lost_job_key)
+        .await
+        .expect("query settled lost job")
+        .into_full()
+        .expect("full settled lost job");
+    let rev_after_first = lost_job_settled.revision;
 
     let lost_cas_path = cas_object_path(&cas_root, &lost_blake3);
     assert!(lost_cas_path.is_file(), "Host B must seal lost-notify into CAS");
@@ -800,7 +830,7 @@ pub async fn run() {
         epoch: epoch_live_b as i64,
         holder_id: host_b_instance.clone(),
     });
-    assert!(
+    assert!(matches!(
         JobStore::new(&store_b)
             .adopt_lease_for_handoff(
                 &lost_job_key,
@@ -812,9 +842,9 @@ pub async fn run() {
                 "duplicate-settle",
                 30_000,
             )
-            .await
-            .is_err()
-    );
+            .await,
+        Err(JobError::LeaseLost)
+    ));
     store_b.set_writer_fence(WriterFence::ReadOnly);
     let lost_job_dup = JobStore::new(&store_b)
         .query(&lost_job_key)
@@ -823,6 +853,7 @@ pub async fn run() {
         .into_full()
         .expect("full lost job dup");
     assert_eq!(lost_job_dup.state, JobState::Completed);
+    assert_eq!(lost_job_dup.published_files, 1);
     assert_eq!(lost_job_dup.revision, rev_after_first);
 
     // P0 #1 verification: `unack_preserve` MUST STILL be alive in ReadyToPublish with its
