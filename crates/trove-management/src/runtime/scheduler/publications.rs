@@ -27,6 +27,9 @@ use weft_ingest::jobs::{
 /// settle cleanly) versus transient/repairable errors (storage/IO/lock/CAS conflicts
 /// or temporarily tombstoned live `trove:file` items, which remain retryable).
 pub(crate) fn is_terminal_projection_error(error: &Error) -> bool {
+    if error.is_fenced() {
+        return false;
+    }
     match error {
         Error::Invalid(_)
         | Error::Evidence(_)
@@ -143,6 +146,12 @@ impl Publications {
         jobs: &JobStore,
         request: &SubmitJob,
     ) -> std::result::Result<(), ProjectionFailure> {
+        if matches!(
+            self.management.writer_fence(),
+            weft_storage::WriterFence::ReadOnly
+        ) {
+            return Err(ProjectionFailure::Retry(Error::Fenced));
+        }
         let key = &request.key;
         let catalog = library.catalog();
         let mut after = String::new();
@@ -163,10 +172,14 @@ impl Publications {
                     self.local_root_scope = parse_local_import_root_scope(&root.source.id)
                         .map_err(ProjectionFailure::InvalidEnvelope)?;
                 }
-                catalog
-                    .initialize()
-                    .await
-                    .map_err(super::super::subscriptions::catalog_error)?;
+                if let Err(connect) = catalog.initialize().await {
+                    if connect.code == connectrpc::ErrorCode::FailedPrecondition
+                        && self.management.verify_sidecar_writable().await.is_err()
+                    {
+                        return Err(ProjectionFailure::Retry(Error::Fenced));
+                    }
+                    return Err(super::super::subscriptions::catalog_error(connect).into());
+                }
                 self.initialized = true;
             }
             let full = page.len() == store::MAX_PAGE as usize;
@@ -182,7 +195,11 @@ impl Publications {
                 .await?
                     && let Err(error) = jobs.mark_projected(key, &after).await
                 {
-                    retry.get_or_insert_with(|| error.into());
+                    let mapped: Error = error.into();
+                    if mapped.is_fenced() {
+                        return Err(ProjectionFailure::Retry(Error::Fenced));
+                    }
+                    retry.get_or_insert(mapped);
                 }
             }
             if !full {
@@ -206,6 +223,15 @@ impl Publications {
         retry: &mut Option<Error>,
         force_terminal: bool,
     ) -> std::result::Result<bool, ProjectionFailure> {
+        if error.is_fenced()
+            || (matches!(
+                &error,
+                Error::Catalog(connect)
+                    if connect.code == connectrpc::ErrorCode::FailedPrecondition
+            ) && self.management.verify_sidecar_writable().await.is_err())
+        {
+            return Err(ProjectionFailure::Retry(Error::Fenced));
+        }
         let terminal = force_terminal || is_terminal_projection_error(&error);
         if request.incremental.is_some() && terminal {
             let (event, label) = crate::error::Failure::record_for(
@@ -227,6 +253,9 @@ impl Publications {
             };
             if let Err(persist_error) = self.management.record_projection_quarantine(&record).await
             {
+                if persist_error.is_fenced() {
+                    return Err(ProjectionFailure::Retry(Error::Fenced));
+                }
                 retry.get_or_insert(persist_error);
                 return Ok(false);
             }

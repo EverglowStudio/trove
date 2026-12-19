@@ -23,6 +23,19 @@ use weft_plugin_host::ProcessReservation;
 pub type PluginInput = (Registration, Option<Declaration>);
 type Key = (String, String);
 
+/// Disaggregated cold-start and activation phase timings emitted by plugin
+/// restoration and owner activation.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StartupTimings {
+    pub artifact_verify_ms: u64,
+    pub binding_recover_ms: u64,
+    pub ready_ms: u64,
+    pub current_plugins: u64,
+    pub stored_versions: u64,
+    pub recovery_bindings: u64,
+    pub resident_slots: u64,
+}
+
 /// Process classes are disjoint. Replicas are a subset, not extra slots.
 #[derive(Default, Serialize, Deserialize)]
 pub struct PluginCapacity {
@@ -79,6 +92,7 @@ struct Index {
 
 pub(super) struct Catalog {
     load_executor: executors::Loader,
+    executor_paths: Arc<Mutex<BTreeMap<String, executors::CachedExecutorPath>>>,
     sources: source::Sources,
     unavailable: BTreeMap<Key, &'static str>,
     idle: BTreeMap<(String, Key), tokio::time::Instant>,
@@ -262,11 +276,17 @@ impl Management {
         load: impl Fn(&str) -> Result<PluginInput> + Send + Sync + 'static,
         load_executor: impl Fn(&str) -> Result<PathBuf> + Send + Sync + 'static,
     ) -> Result<()> {
-        let _work = self.admit_work()?;
+        let total_started = std::time::Instant::now();
+        let _work = if self.is_owner_active() {
+            self.admit_work()?
+        } else {
+            self.continue_work()?
+        };
         let mut guard = self.registration_lock.lock().await;
         if guard.is_some() || !self.plugins.lock().await.current.is_empty() {
             return Err(Error::Conflict);
         }
+        let verify_started = std::time::Instant::now();
         let usage = self.plugin_usage().await?;
         let mut catalog = tokio::task::spawn_blocking(move || {
             let sources = source::Sources::new(base, load)?;
@@ -288,25 +308,22 @@ impl Management {
                 idle: Default::default(),
                 exiting: Default::default(),
                 load_executor: Arc::new(load_executor),
+                executor_paths: Arc::new(Mutex::new(BTreeMap::new())),
             })
         })
         .await??;
         let mut table = plugins::PluginTable::default();
-        // An unselected release is allowed to be broken. Never let it take
-        // the last slot needed for an active default, or substitute a default
-        // for a missing pin.
-        for current in [true, false] {
-            let inputs = catalog
-                .index
-                .entries
-                .iter()
-                .filter(|entry| {
-                    entry.current == current && (current || usage.plugins.contains_key(&entry.key))
-                })
-                .cloned()
-                .collect::<Vec<_>>();
+        // Pass 1: launch current default plugins in parallel.
+        let current_entries = catalog
+            .index
+            .entries
+            .iter()
+            .filter(|entry| entry.current)
+            .cloned()
+            .collect::<Vec<_>>();
+        {
             let sources = &catalog.sources;
-            let tasks: Vec<_> = inputs
+            let tasks: Vec<_> = current_entries
                 .into_iter()
                 .map(|entry| async move {
                     let result = async {
@@ -319,40 +336,65 @@ impl Management {
                 .collect();
             let mut launches = futures::stream::iter(tasks).buffer_unordered(8);
             while let Some((entry, result)) = launches.next().await {
-                match result {
-                    Ok(plugin) => {
-                        if let Err(error) = validate_view(&table, &plugin) {
-                            let _ = self.registry.unload(&entry.key.0, &entry.key.1).await;
-                            if current {
-                                return Err(error);
-                            }
-                            catalog.unavailable.insert(entry.key, "failed");
-                        } else if current {
-                            table.current.insert(entry.key.0, plugin);
-                        } else {
-                            table.retained.insert(entry.key, plugin);
-                        }
-                    }
-                    Err(error) if !current => {
-                        catalog
-                            .unavailable
-                            .insert(entry.key, source::failure(&error));
-                    }
-                    Err(error) => return Err(error),
+                let plugin = result?;
+                if let Err(error) = validate_view(&table, &plugin) {
+                    let _ = self.registry.unload(&entry.key.0, &entry.key.1).await;
+                    return Err(error);
                 }
-            }
-            if current {
-                self.restore_executors(&catalog, &mut table, &usage).await?;
+                table.current.insert(entry.key.0, plugin);
             }
         }
+        self.restore_executors(&catalog, &mut table, &usage).await?;
+
+        // Pass 2: verify pinned historical recovery bindings in parallel without
+        // eagerly spawning idle old plugin processes. They remain `"stored"` in
+        // `table.catalogued` and load on demand via `ensure_binding_generation`.
+        let recovery_entries = catalog
+            .index
+            .entries
+            .iter()
+            .filter(|entry| !entry.current && usage.plugins.contains_key(&entry.key))
+            .cloned()
+            .collect::<Vec<_>>();
+        let recovery_bindings = recovery_entries.len() as u64;
+        {
+            let sources = &catalog.sources;
+            let tasks: Vec<_> = recovery_entries
+                .into_iter()
+                .map(|entry| async move {
+                    let result = sources.verify_metadata(&entry).await;
+                    (entry, result)
+                })
+                .collect();
+            let mut checks = futures::stream::iter(tasks).buffer_unordered(8);
+            while let Some((entry, result)) = checks.next().await {
+                if let Err(error) = result {
+                    catalog
+                        .unavailable
+                        .insert(entry.key, source::failure(&error));
+                }
+            }
+        }
+
         for (id, plugin) in &table.current {
             self.diagnostics
                 .register(id, plugin.metadata.diagnostics.clone());
         }
         self.restore_pinned_replicas(&catalog, &mut table, &usage)
             .await;
+        let current_plugins = table.current.len() as u64;
+        let stored_versions = catalog
+            .index
+            .entries
+            .iter()
+            .filter(|entry| !entry.current)
+            .count() as u64;
+        let mut resident_slots = (table.current.len() + table.retained.len()) as u64;
+        for group in table.executors.values() {
+            resident_slots += group.plugins.lock().await.retained.len() as u64;
+        }
         let defaults = catalog.index.selection(&table);
-        let ids = defaults.plugins.keys().cloned().collect();
+        let ids: BTreeSet<String> = defaults.plugins.keys().cloned().collect();
         table.catalogued = catalog
             .index
             .entries
@@ -362,12 +404,46 @@ impl Management {
         *self.store.plugin_defaults.write().await = Some(defaults);
         *self.plugins.lock().await = table;
         *guard = Some(catalog);
+        let artifact_verify_ms = verify_started.elapsed().as_millis() as u64;
         self.residency.start(self);
         drop(guard);
-        self.dispatch_restored(dispatch::Recovery::Restored(ids))
-            .await?;
-        self.wake_subscription_scheduler();
-        self.store.notify_storage_changed().await
+
+        let mut binding_recover_ms = 0u64;
+        if self.is_owner_active() {
+            let recover_started = std::time::Instant::now();
+            let _ = self
+                .dispatch_restored(dispatch::Recovery::Restored(ids))
+                .await?;
+            binding_recover_ms = recover_started.elapsed().as_millis() as u64;
+            self.wake_subscription_scheduler();
+            self.store.notify_storage_changed().await?;
+        }
+        let ready_ms = total_started.elapsed().as_millis() as u64;
+        let timings = StartupTimings {
+            artifact_verify_ms,
+            binding_recover_ms,
+            ready_ms,
+            current_plugins,
+            stored_versions,
+            recovery_bindings,
+            resident_slots,
+        };
+        *self
+            .startup_timings
+            .lock()
+            .expect("management startup timings") = Some(timings);
+        tracing::info!(
+            target: "trove::management",
+            artifact_verify_ms = timings.artifact_verify_ms,
+            binding_recover_ms = timings.binding_recover_ms,
+            ready_ms = timings.ready_ms,
+            current_plugins = timings.current_plugins,
+            stored_versions = timings.stored_versions,
+            recovery_bindings = timings.recovery_bindings,
+            resident_slots = timings.resident_slots,
+            "management plugin restoration complete"
+        );
+        Ok(())
     }
 
     pub async fn plugin_versions(&self) -> Result<PluginVersions> {

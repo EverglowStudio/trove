@@ -89,12 +89,13 @@ pub use runtime::subscription_pull;
 #[cfg(unix)]
 pub use runtime::versions::{
     DiscoverySourceStats, DiscoveryStats, DiscoveryStatsRow, ExecutorVersion, ExecutorVersions,
-    PluginCapacity, PluginInput, PluginVersion, PluginVersions,
+    PluginCapacity, PluginInput, PluginVersion, PluginVersions, StartupTimings,
 };
 #[cfg(unix)]
 pub use runtime::{
-    CaptureWritebackPage, DrainStatus, Execution, JobProgressStream, Management,
-    PluginCacheSnapshot, PluginHealth, PluginObserver, provider_views_from_plugins,
+    ActivationReport, AdoptedAccountGuard, AdoptedRunKind, CaptureWritebackPage, DrainStatus,
+    Execution, HandoffQuiesceSummary, JobProgressStream, Management, PluginCacheSnapshot,
+    PluginHealth, PluginObserver, provider_views_from_plugins,
 };
 #[cfg(unix)]
 pub use store::ManagementStore;
@@ -110,6 +111,8 @@ pub use store::records::{
 };
 #[cfg(unix)]
 pub use store::subscriptions::{PullSubscriptionAssignment, SubscriptionDigestRow};
+#[cfg(all(test, unix))]
+mod rolling_upgrade_contracts;
 #[cfg(all(test, unix))]
 mod w2s_contracts;
 #[cfg(all(test, unix))]

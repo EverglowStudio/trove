@@ -145,6 +145,33 @@ pub(crate) async fn save_provider_window(
     }
 }
 
+pub(crate) async fn list_active_provider_holds(
+    db: &impl ConnectionTrait,
+    now_ms: i64,
+) -> Result<Vec<(String, i64)>> {
+    let mut active = Vec::new();
+    let mut after = String::new();
+    loop {
+        let page = rows::Entity::find()
+            .filter(rows::Column::Kind.eq(KIND_PROVIDER_HOLD))
+            .filter(rows::Column::Id.gt(&after))
+            .order_by_asc(rows::Column::Id)
+            .limit(u64::from(MAX_PAGE))
+            .all(db)
+            .await?;
+        if page.is_empty() {
+            return Ok(active);
+        }
+        for row in page {
+            after = row.id;
+            let until = decode_ext::<ProviderHold>(&row.payload)?.checked_until()?;
+            if until > now_ms {
+                active.push((row.remote_key, until));
+            }
+        }
+    }
+}
+
 pub(crate) async fn provider_hold_until(
     db: &impl ConnectionTrait,
     workspace: &str,

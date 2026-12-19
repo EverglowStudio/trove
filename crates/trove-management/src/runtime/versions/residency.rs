@@ -1,7 +1,10 @@
 //! Process eviction is reversible. It never changes the durable selection,
 //! authorizes release deletion or fabricates a replacement for a pinned job.
 use super::*;
-use std::sync::{OnceLock, Weak};
+use std::sync::{
+    OnceLock, Weak,
+    atomic::{AtomicBool, Ordering},
+};
 use tokio::{
     sync::{Notify, OwnedMutexGuard},
     time::Instant,
@@ -16,7 +19,7 @@ const SWEEP: Duration = Duration::from_secs(60);
 pub(in crate::runtime) struct Residency {
     owner: OnceLock<Weak<Management>>,
     wake: Arc<Notify>,
-    pub(in crate::runtime) task: OnceLock<Completion<()>>,
+    catalog_installed: AtomicBool,
 }
 
 /// The job future can finish through any error or cancellation branch.
@@ -32,8 +35,17 @@ impl Residency {
         let _ = self.owner.set(Arc::downgrade(owner));
     }
 
+    pub(in crate::runtime) fn mark_catalog_installed(&self) {
+        self.catalog_installed.store(true, Ordering::Release);
+    }
+
+    pub(in crate::runtime) fn is_catalog_installed(&self) -> bool {
+        self.catalog_installed.load(Ordering::Acquire)
+    }
+
     pub(in crate::runtime) fn release(&self) -> Option<Release> {
-        self.task.get().map(|_| Release(self.wake.clone()))
+        self.is_catalog_installed()
+            .then(|| Release(self.wake.clone()))
     }
 
     pub(super) fn manager(&self) -> Result<Arc<Management>> {
@@ -47,11 +59,14 @@ impl Residency {
         self.wake.notify_one();
     }
 
-    pub(super) fn start(&self, management: &Management) {
+    pub(in crate::runtime) fn spawn_loop(
+        &self,
+        management: &Management,
+        stop: CancellationToken,
+    ) -> Completion<()> {
         let manager = self.owner.get().expect("attached management").clone();
-        let stop = management.stop.clone();
         let wake = self.wake.clone();
-        let task = owned(
+        owned(
             async move {
                 let mut delay = SWEEP;
                 loop {
@@ -89,8 +104,22 @@ impl Residency {
             "plugin_residency",
             &management.logging,
             management.failures.clone(),
-        );
-        let _ = self.task.set(task);
+        )
+    }
+
+    pub(super) fn start(&self, management: &Management) {
+        self.mark_catalog_installed();
+        if !management.is_owner_active() {
+            return;
+        }
+        let stop = management.current_active_token();
+        let mut loops = management
+            .active_loops
+            .lock()
+            .expect("management active loops");
+        if loops.residency.is_none() {
+            loops.residency = Some(self.spawn_loop(management, stop));
+        }
     }
 }
 

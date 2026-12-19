@@ -136,6 +136,35 @@ impl From<tokio::task::JoinError> for Error {
     }
 }
 impl Error {
+    /// True when the operation was rejected by the database or storage writer fence.
+    pub fn is_fenced(&self) -> bool {
+        match self {
+            Self::Fenced
+            | Self::Store(weft_storage::StoreError::Fenced)
+            | Self::Job(weft_ingest::jobs::JobError::Fenced)
+            | Self::Ingest(
+                weft_ingest::Error::Fenced
+                | weft_ingest::Error::Job(weft_ingest::jobs::JobError::Fenced)
+                | weft_ingest::Error::Storage(weft_storage::StoreError::Fenced),
+            ) => true,
+            Self::Cleanup { cause, cleanup } => cause.is_fenced() || cleanup.is_fenced(),
+            Self::Ingest(weft_ingest::Error::Cleanup { cause, cleanup }) => {
+                matches!(
+                    cause.as_ref(),
+                    weft_ingest::Error::Fenced
+                        | weft_ingest::Error::Job(weft_ingest::jobs::JobError::Fenced)
+                        | weft_ingest::Error::Storage(weft_storage::StoreError::Fenced)
+                ) || matches!(
+                    cleanup.as_ref(),
+                    weft_ingest::Error::Fenced
+                        | weft_ingest::Error::Job(weft_ingest::jobs::JobError::Fenced)
+                        | weft_ingest::Error::Storage(weft_storage::StoreError::Fenced)
+                )
+            }
+            _ => false,
+        }
+    }
+
     /// Bounded diagnostic categories without provider messages or source payloads.
     pub fn diagnostic(&self) -> weft_host_logging::diagnostic::Diagnostic {
         diagnostic::project(self)
@@ -259,7 +288,10 @@ impl Error {
                 C::FailedPrecondition
             }
             Self::Store(weft_storage::StoreError::Fenced)
-            | Self::Ingest(weft_ingest::Error::Fenced) => C::FailedPrecondition,
+            | Self::Ingest(
+                weft_ingest::Error::Fenced
+                | weft_ingest::Error::Storage(weft_storage::StoreError::Fenced),
+            ) => C::FailedPrecondition,
             Self::Capacity => C::ResourceExhausted,
             Self::Closed => C::Unavailable,
             Self::Ingest(weft_ingest::Error::Cancelled)

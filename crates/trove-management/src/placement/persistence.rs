@@ -6,9 +6,17 @@ use weft_ingest::jobs::{JobRecord, JobState, JobStore};
 
 impl Management {
     pub async fn set_placement_recovery(&self, processor: PlacementRecovery) -> Result<()> {
-        let _work = self.admit_work()?;
+        let _work = if self.is_owner_active() {
+            self.admit_work()?
+        } else {
+            self.continue_work()?
+        };
         *self.placement_recovery.lock().expect("placement recovery") = Some(processor);
-        self.dispatch_recovery(None).await
+        if self.is_owner_active() {
+            self.dispatch_recovery(None).await
+        } else {
+            Ok(())
+        }
     }
 
     pub async fn cancel_placement(

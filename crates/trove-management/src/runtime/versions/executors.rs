@@ -2,8 +2,75 @@
 //! A released executor can only serve the leased discovery and read streams.
 use super::super::plugin_usage::Counts;
 use super::*;
+use std::os::unix::fs::MetadataExt;
 
 pub(super) type Loader = Arc<dyn Fn(&str) -> Result<PathBuf> + Send + Sync>;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FileFingerprint {
+    len: u64,
+    modified_ns: Option<i128>,
+    ino: u64,
+    dev: u64,
+}
+
+impl FileFingerprint {
+    fn from_meta(meta: &fs::Metadata) -> Self {
+        let modified_ns = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos() as i128);
+        Self {
+            len: meta.len(),
+            modified_ns,
+            ino: meta.ino(),
+            dev: meta.dev(),
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(super) struct CachedExecutorPath {
+    path: PathBuf,
+    fingerprint: Option<FileFingerprint>,
+}
+
+impl Catalog {
+    pub(super) async fn resolve_executor_path(&self, version: &str) -> Result<PathBuf> {
+        let cached = self
+            .executor_paths
+            .lock()
+            .expect("executor path cache")
+            .get(version)
+            .cloned();
+        let loader = self.load_executor.clone();
+        let cache = self.executor_paths.clone();
+        let version = version.to_owned();
+        tokio::task::spawn_blocking(move || {
+            if let Some(entry) = cached
+                && let Some(expected) = entry.fingerprint
+                && let Ok(meta) = fs::metadata(&entry.path)
+                && FileFingerprint::from_meta(&meta) == expected
+            {
+                return Ok(entry.path);
+            }
+            let path = loader(&version)?;
+            let fingerprint = fs::metadata(&path)
+                .ok()
+                .map(|meta| FileFingerprint::from_meta(&meta));
+            cache.lock().expect("executor path cache").insert(
+                version,
+                CachedExecutorPath {
+                    path: path.clone(),
+                    fingerprint,
+                },
+            );
+            Ok(path)
+        })
+        .await?
+    }
+}
 
 #[derive(Serialize, Deserialize)]
 pub struct ExecutorVersions {
@@ -50,9 +117,7 @@ impl Staged {
         requested: Vec<(Key, RestartSpec, PluginHandle)>,
         slots: &mut ProcessReservation,
     ) -> Result<()> {
-        let loader = catalog.load_executor.clone();
-        let version = self.version.clone();
-        let path = tokio::task::spawn_blocking(move || loader(&version)).await??;
+        let path = catalog.resolve_executor_path(&self.version).await?;
         for (key, spec, original) in requested {
             let existing = self.group.plugins.lock().await.retained.contains_key(&key);
             if existing {
@@ -121,6 +186,13 @@ fn source(key: &Key, plugin: &RegisteredPlugin) -> Result<(Key, RestartSpec, Plu
 }
 
 impl Management {
+    #[cfg(test)]
+    pub(crate) async fn resolve_executor_path_for_test(&self, version: &str) -> Result<PathBuf> {
+        let guard = self.registration_lock.lock().await;
+        let catalog = guard.as_ref().ok_or_else(invalid)?;
+        catalog.resolve_executor_path(version).await
+    }
+
     async fn stage_group(
         &self,
         catalog: &Catalog,

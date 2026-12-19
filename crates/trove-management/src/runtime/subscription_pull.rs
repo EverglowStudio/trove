@@ -807,16 +807,23 @@ impl Management {
         if retry {
             // A crash before this write leaves an undisclosed lease. After expiry
             // the same retrying run can claim it and finish this transition.
-            let updated = runs::Entity::update_many()
-                .col_expr(runs::Column::State, Expr::val("running"))
-                .filter(runs::Column::CommandId.eq(command))
-                .filter(runs::Column::State.eq("retrying"))
-                .filter(runs::Column::FinishedAtMs.is_null())
-                .exec(&self.store.connection)
-                .await?;
-            if updated.rows_affected != 1 {
-                return Err(Error::Conflict);
+            let tx = self.store.begin().await?;
+            let result = async {
+                ManagementStore::lock(&tx).await?;
+                let updated = runs::Entity::update_many()
+                    .col_expr(runs::Column::State, Expr::val("running"))
+                    .filter(runs::Column::CommandId.eq(command))
+                    .filter(runs::Column::State.eq("retrying"))
+                    .filter(runs::Column::FinishedAtMs.is_null())
+                    .exec(&tx)
+                    .await?;
+                if updated.rows_affected != 1 {
+                    return Err(Error::Conflict);
+                }
+                Ok(())
             }
+            .await;
+            store::finish(tx, result).await?;
         }
         self.attach_delegated_progress(&claim, node).await?;
         Ok(PullClaim::Assigned((

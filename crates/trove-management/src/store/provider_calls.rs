@@ -1,13 +1,13 @@
 //! Live subscription attempts share the admission floor of their frozen account.
 //! The data-plane hook never blocks on SQL. The owner joins each raised floor
 //! before releasing its execution, including cancellation and plugin replacement.
-use super::{ManagementStore, Result, records, retry};
+use super::{ManagementStore, Result, finish, records, retry};
 use crate::error::ProviderDiagnostics;
 use connectrpc::ConnectError;
 use std::{
     collections::BTreeMap,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, Weak,
         atomic::{AtomicI64, Ordering},
     },
 };
@@ -17,16 +17,64 @@ use weft_plugin_host::DataCallPolicy;
 mod generation;
 use generation::{AccountScope, Usage};
 
+#[derive(Default)]
+struct ActiveHoldsState {
+    scopes: BTreeMap<String, Arc<AccountScope>>,
+    live_calls: Vec<Weak<ProviderCalls>>,
+}
+
 #[derive(Clone, Default)]
-pub(crate) struct ActiveHolds(Arc<Mutex<BTreeMap<String, Arc<AccountScope>>>>);
+pub(crate) struct ActiveHolds(Arc<Mutex<ActiveHoldsState>>);
 
 impl ActiveHolds {
     fn attach(&self, key: String, now: i64) -> Arc<AccountScope> {
-        let mut entries = self.0.lock().expect("active provider holds");
-        entries.retain(|_, scope| {
+        let mut state = self.0.lock().expect("active provider holds");
+        state.scopes.retain(|_, scope| {
             Arc::strong_count(scope) > 1 || scope.deadline.load(Ordering::Acquire) > now
         });
-        entries.entry(key).or_default().clone()
+        state.scopes.entry(key).or_default().clone()
+    }
+
+    fn register_calls(&self, calls: &Arc<ProviderCalls>) {
+        let mut state = self.0.lock().expect("active provider holds");
+        state.live_calls.retain(|entry| entry.strong_count() > 0);
+        state.live_calls.push(Arc::downgrade(calls));
+    }
+
+    fn live_calls(&self) -> Vec<Arc<ProviderCalls>> {
+        let mut state = self.0.lock().expect("active provider holds");
+        state.live_calls.retain(|entry| entry.strong_count() > 0);
+        state
+            .live_calls
+            .iter()
+            .filter_map(Weak::upgrade)
+            .collect()
+    }
+
+    fn scope(&self, key: &str) -> Option<Arc<AccountScope>> {
+        self.0
+            .lock()
+            .expect("active provider holds")
+            .scopes
+            .get(key)
+            .cloned()
+    }
+
+    pub(crate) fn hydrate_entries(&self, holds: Vec<(String, i64)>, now: i64) {
+        let mut state = self.0.lock().expect("active provider holds");
+        state.scopes.retain(|_, scope| {
+            Arc::strong_count(scope) > 1 || scope.deadline.load(Ordering::Acquire) > now
+        });
+        for (key, until) in holds {
+            let scope = state.scopes.entry(key).or_default().clone();
+            scope.deadline.fetch_max(until, Ordering::AcqRel);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn deadline_for_test(&self, key: &str) -> Option<i64> {
+        self.scope(key)
+            .map(|scope| scope.deadline.load(Ordering::Acquire))
     }
 }
 
@@ -46,6 +94,53 @@ impl ManagementStore {
         scope.deadline.fetch_max(until, Ordering::AcqRel);
         Ok(())
     }
+
+    /// Persist a monotonic provider hold inside a fenced write transaction.
+    pub(crate) async fn extend_provider_hold(
+        &self,
+        workspace: &str,
+        provider: &str,
+        account: &str,
+        until: i64,
+    ) -> Result<()> {
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            records::extend_provider_hold(&tx, workspace, provider, account, until).await
+        }
+        .await;
+        finish(tx, result).await?;
+        self.schedule_changed.notify_one();
+        Ok(())
+    }
+
+    /// Hydrate in-memory `active_holds` from persisted SQL `provider-hold` rows
+    /// without shortening any longer in-memory deadline.
+    pub(crate) async fn hydrate_active_holds(&self) -> Result<()> {
+        let now = self.now_ms();
+        let holds = records::list_active_provider_holds(&self.connection, now).await?;
+        self.active_holds.hydrate_entries(holds, now);
+        Ok(())
+    }
+
+    /// Drain all live `ProviderCalls` hold writes and close open non-detached
+    /// provider windows during rolling handoff preparation.
+    pub(crate) async fn drain_provider_calls_for_handoff(&self) -> Result<()> {
+        let live = self.active_holds.live_calls();
+        let mut first_error = Ok(());
+        for calls in live {
+            match calls.drain().await {
+                Ok(()) => {}
+                Err(error) if error.is_fenced() => {}
+                Err(error) => {
+                    if first_error.is_ok() {
+                        first_error = Err(error);
+                    }
+                }
+            }
+        }
+        first_error
+    }
 }
 
 pub(crate) struct ProviderCalls {
@@ -60,6 +155,16 @@ pub(crate) struct ProviderCalls {
 }
 
 impl ProviderCalls {
+    pub(crate) async fn attach(
+        store: &ManagementStore,
+        workspace: &str,
+        provider: &str,
+        account: &str,
+        diagnostics: ProviderDiagnostics,
+    ) -> Result<Arc<Self>> {
+        Self::for_subscription(store, workspace, provider, account, diagnostics).await
+    }
+
     pub(crate) async fn for_subscription(
         store: &ManagementStore,
         workspace: &str,
@@ -76,7 +181,7 @@ impl ProviderCalls {
         {
             scope.deadline.fetch_max(until, Ordering::AcqRel);
         }
-        Ok(Arc::new(Self {
+        let calls = Arc::new(Self {
             store: store.clone(),
             workspace: workspace.into(),
             provider: provider.into(),
@@ -85,7 +190,9 @@ impl ProviderCalls {
             scope,
             usage: Mutex::default(),
             writes: Mutex::default(),
-        }))
+        });
+        store.active_holds.register_calls(&calls);
+        Ok(calls)
     }
 
     // The active default can change during a long transfer. Only the
@@ -159,11 +266,21 @@ impl DataCallPolicy for ProviderCalls {
             .lock()
             .expect("provider hold writes")
             .spawn(async move {
-                let tx = store.begin().await?;
-                records::extend_provider_hold(&tx, &workspace, &provider, &account, until).await?;
-                tx.commit().await?;
-                store.schedule_changed.notify_one();
-                Ok(())
+                match store
+                    .extend_provider_hold(&workspace, &provider, &account, until)
+                    .await
+                {
+                    Ok(()) => Ok(()),
+                    Err(error) if error.is_fenced() => {
+                        tracing::debug!(
+                            target: "trove::management",
+                            provider_id = %provider,
+                            "provider hold extension rejected by writer fence"
+                        );
+                        Err(crate::Error::Fenced)
+                    }
+                    Err(error) => Err(error),
+                }
             });
     }
 }

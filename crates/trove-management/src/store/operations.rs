@@ -1,6 +1,41 @@
 use super::*;
 use sea_orm::sea_query::{Alias, Asterisk, Func, Query, SelectStatement};
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct DrainCounts {
+    pub active: u64,
+    pub queued: u64,
+    pub running_ingest_jobs: u64,
+    pub external_dispatch_fenced: u64,
+    pub inventory_pull_active: u64,
+    pub billing_cancel_fenced: u64,
+}
+
+fn json_nested_field(db: &impl ConnectionTrait, bytes: Expr, path: &[&'static str]) -> Expr {
+    if db.get_database_backend() == DbBackend::Sqlite {
+        let mut selector = String::from("$");
+        for segment in path {
+            selector.push('.');
+            selector.push_str(segment);
+        }
+        Expr::from(
+            Func::cust(Alias::new("json_extract"))
+                .arg(bytes.cast_as(Alias::new("text")))
+                .arg(Expr::val(selector)),
+        )
+    } else {
+        let text = Func::cust(Alias::new("convert_from"))
+            .arg(bytes)
+            .arg(Expr::val("UTF8"));
+        let mut func = Func::cust(Alias::new("json_extract_path_text"))
+            .arg(Expr::from(text).cast_as(Alias::new("json")));
+        for segment in path {
+            func = func.arg(Expr::val(*segment));
+        }
+        Expr::from(func)
+    }
+}
+
 impl ManagementStore {
     /// ItemService queries already filter both endpoints. Supply their relation names
     /// even when a workspace uses arbitrary graph relations without schema declarations.
@@ -232,9 +267,15 @@ impl ManagementStore {
         self.scalar(&query).await
     }
 
-    /// One snapshot covers remote leases, previews without an ingest row, and
-    /// subscription settlement after the original ingest job became terminal.
+    /// One snapshot covers remote leases, previews without an ingest row,
+    /// subscription settlement after the original ingest job became terminal,
+    /// fenced external dispatches, active inventory pulls, and in-flight billing fences.
     pub(crate) async fn drain_counts(&self) -> Result<(u64, u64)> {
+        let counts = self.drain_counts_detailed().await?;
+        Ok((counts.active, counts.queued))
+    }
+
+    pub(crate) async fn drain_counts_detailed(&self) -> Result<DrainCounts> {
         use sea_orm::sea_query::{Cond, JoinType, UnionType};
         let count = || Func::count(Expr::col(Asterisk));
         let outstanding = |table: &'static str| {
@@ -242,6 +283,11 @@ impl ManagementStore {
                 .add(Expr::col((table, "target_node")).eq(&self.node_id))
                 .add(Expr::col((table, "state")).is_in(["pending", "running"]))
         };
+        let cancel_state = json_nested_field(
+            &self.connection,
+            Expr::col(Alias::new("payload")),
+            &["receipt", "state"],
+        );
         let mut query = Query::select();
         query
             .column(("j", "state"))
@@ -276,17 +322,62 @@ impl ManagementStore {
                     .from(crate::maintenance::schema::TABLES[1])
                     .and_where(Expr::col("terminal").eq(false))
                     .to_owned(),
+            )
+            .union(
+                UnionType::All,
+                Query::select()
+                    .expr(Expr::val("external_dispatch"))
+                    .expr(count())
+                    .from("trove_management_external_dispatch")
+                    .and_where(Expr::col("node_id").eq(&self.node_id))
+                    .and_where(Expr::col("phase").eq("dispatch_fenced"))
+                    .to_owned(),
+            )
+            .union(
+                UnionType::All,
+                Query::select()
+                    .expr(Expr::val("inventory_pull"))
+                    .expr(count())
+                    .from("trove_management_inventory_rule")
+                    .and_where(Expr::col("pull_command").is_not_null())
+                    .to_owned(),
+            )
+            .union(
+                UnionType::All,
+                Query::select()
+                    .expr(Expr::val("billing_cancel"))
+                    .expr(count())
+                    .from("trove_management_inventory_cancel")
+                    .and_where(Expr::col("fenced").eq(true))
+                    .and_where(cancel_state.eq("pending_verification"))
+                    .to_owned(),
             );
-        let (mut active, mut queued) = (0, 0);
+        let mut counts = DrainCounts::default();
         for row in self.connection.query_all(&query).await? {
             let n = u64::try_from(row.try_get_by_index::<i64>(1)?).map_err(|_| Error::Schema)?;
             match row.try_get_by_index::<String>(0)?.as_str() {
-                "pending" => queued = n,
-                "running" | "subscription" | "maintenance" => active += n,
+                "pending" => counts.queued = n,
+                "running" => {
+                    counts.running_ingest_jobs = n;
+                    counts.active += n;
+                }
+                "subscription" | "maintenance" => counts.active += n,
+                "external_dispatch" => {
+                    counts.external_dispatch_fenced = n;
+                    counts.active += n;
+                }
+                "inventory_pull" => {
+                    counts.inventory_pull_active = n;
+                    counts.active += n;
+                }
+                "billing_cancel" => {
+                    counts.billing_cancel_fenced = n;
+                    counts.active += n;
+                }
                 _ => return Err(Error::Schema),
             }
         }
-        Ok((active, queued))
+        Ok(counts)
     }
 
     pub(crate) async fn database_bytes(&self) -> Result<u64> {

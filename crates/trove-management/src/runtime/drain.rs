@@ -37,7 +37,7 @@ impl Admission {
     pub(crate) fn require_open(&self) -> Result<()> {
         if self.closed {
             Err(Error::Closed)
-        } else if self.live_drain().is_some() {
+        } else if self.paused || self.live_drain().is_some() {
             Err(Error::Conflict)
         } else {
             Ok(())

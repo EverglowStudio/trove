@@ -169,17 +169,23 @@ impl ManagementStore {
 
     /// Keep the interrupted batch and claim intact while its plugin is restoring.
     pub(crate) async fn defer_inventory_pull(&self, claim: &PullClaim, now: i64) -> Result<()> {
-        rule::Entity::update_many()
-            .col_expr(
-                rule::Column::NextPullAtMs,
-                Expr::value(now.saturating_add(2_000)),
-            )
-            .filter(rule::Column::AccountId.eq(claim.account_id.to_string()))
-            .filter(rule::Column::Collection.eq(&claim.collection))
-            .filter(rule::Column::PullCommand.eq(claim.command_id.to_string()))
-            .exec(&self.connection)
-            .await?;
-        Ok(())
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            rule::Entity::update_many()
+                .col_expr(
+                    rule::Column::NextPullAtMs,
+                    Expr::value(now.saturating_add(2_000)),
+                )
+                .filter(rule::Column::AccountId.eq(claim.account_id.to_string()))
+                .filter(rule::Column::Collection.eq(&claim.collection))
+                .filter(rule::Column::PullCommand.eq(claim.command_id.to_string()))
+                .exec(&tx)
+                .await?;
+            Ok(())
+        }
+        .await;
+        finish(tx, result).await
     }
 
     pub(crate) async fn complete_inventory_pull(

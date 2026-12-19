@@ -77,6 +77,8 @@ pub struct ManagementStore {
     pub(crate) connection: DatabaseConnection,
     // Only for unlocked scheduler candidates. Rechecks and writes use the primary.
     pub(crate) poll_connection: DatabaseConnection,
+    pub(crate) platform: Option<std::sync::Arc<weft_storage::Store>>,
+    pub(crate) writer_fence: std::sync::Arc<std::sync::RwLock<weft_storage::WriterFence>>,
     pub(crate) node_id: String,
     owner: Option<std::sync::Weak<weft_core::service::Owner>>,
     fixed_routes: std::sync::Arc<std::sync::Mutex<Vec<TrustedFixedRoute>>>,
@@ -86,7 +88,7 @@ pub struct ManagementStore {
     // The NAS selector is held through commit of a new binding. Command replays
     // compare their original input before consulting today's deployment.
     pub(crate) plugin_defaults: std::sync::Arc<tokio::sync::RwLock<Option<ExecutionDefaults>>>,
-    active_holds: provider_calls::ActiveHolds,
+    pub(crate) active_holds: provider_calls::ActiveHolds,
     pub(crate) subscription_gate: std::sync::Arc<tokio::sync::Mutex<()>>,
     pub(crate) paid_sync_commands: std::sync::Arc<
         std::sync::Mutex<
@@ -96,6 +98,9 @@ pub struct ManagementStore {
     pub(crate) schedule_changed: std::sync::Arc<tokio::sync::Notify>,
     pub(crate) paid_inventory: std::sync::Arc<crate::account_inventory::PaidInventory>,
     pub(crate) inventory_wake: std::sync::Arc<tokio::sync::Notify>,
+    pub(crate) adopted_commands: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    pub(crate) adopted_subscriptions:
+        std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
     clock: std::sync::Arc<dyn Fn() -> i64 + Send + Sync>,
     #[cfg(test)]
     pub(crate) background_auto_cancel_paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
@@ -228,6 +233,12 @@ impl ManagementStore {
             node_id: Self::recovery_node(connection).await?,
             connection: connection.clone(),
             poll_connection: connection.clone(),
+            platform: None,
+            writer_fence: std::sync::Arc::new(std::sync::RwLock::new(
+                weft_storage::WriterFence::Unfenced,
+            )),
+            adopted_commands: Default::default(),
+            adopted_subscriptions: Default::default(),
         };
         let tx = store.begin().await?;
         let result = async {
@@ -285,11 +296,146 @@ impl ManagementStore {
             job_budget,
             connection: store.connection().clone(),
             poll_connection: store.read_connection().clone(),
+            platform: None,
+            writer_fence: store.writer_fence_handle(),
+            adopted_commands: Default::default(),
+            adopted_subscriptions: Default::default(),
             node_id: store.identity().await?,
         };
         schema::open(&this).await?;
         this.expire_recently_deleted().await?;
         Ok(this)
+    }
+
+    /// Open a strictly read-only standby store without executing any schema DDL,
+    /// recently-deleted expiration, dispatch recovery, or provider-window recovery.
+    pub async fn open_standby(
+        platform: std::sync::Arc<weft_storage::Store>,
+        job_budget: usize,
+    ) -> Result<Self> {
+        let budget = u32::try_from(job_budget).map_err(|_| Error::Invalid("invalid job budget"))?;
+        let job_budget = JobBudget::new(budget)?;
+        if matches!(platform.writer_fence(), weft_storage::WriterFence::Unfenced) {
+            platform.set_writer_fence(weft_storage::WriterFence::ReadOnly);
+        }
+        let node_id = platform.identity().await?;
+        schema::validate_standby(platform.connection(), &node_id).await?;
+        Ok(Self {
+            owner: None,
+            fixed_routes: Default::default(),
+            pull_receiver: Default::default(),
+            plugin_defaults: Default::default(),
+            active_holds: Default::default(),
+            subscription_gate: Default::default(),
+            operations: None,
+            schedule_changed: Default::default(),
+            paid_inventory: Default::default(),
+            inventory_wake: Default::default(),
+            adopted_commands: Default::default(),
+            adopted_subscriptions: Default::default(),
+            clock: system_clock(),
+            #[cfg(test)]
+            background_auto_cancel_paused: Default::default(),
+            job_budget,
+            connection: platform.connection().clone(),
+            poll_connection: platform.read_connection().clone(),
+            writer_fence: platform.writer_fence_handle(),
+            platform: Some(platform),
+            node_id,
+        })
+    }
+
+    /// Execute deferred recently-deleted expiration after promoting to active ownership.
+    pub async fn expire_recently_deleted_now(&self) -> Result<()> {
+        self.expire_recently_deleted().await?;
+        Ok(())
+    }
+
+    pub fn writer_fence(&self) -> weft_storage::WriterFence {
+        self.writer_fence
+            .read()
+            .expect("management writer fence")
+            .clone()
+    }
+
+    pub fn set_writer_fence(&self, fence: weft_storage::WriterFence) {
+        if let Some(platform) = &self.platform {
+            platform.set_writer_fence(fence);
+        } else {
+            *self
+                .writer_fence
+                .write()
+                .expect("management writer fence") = fence;
+        }
+    }
+
+    pub async fn verify_writer_fence(&self, tx: &DatabaseTransaction) -> Result<()> {
+        if let Some(platform) = &self.platform {
+            return platform.verify_writer_fence(tx).await.map_err(|error| {
+                match error {
+                    weft_storage::StoreError::Fenced => Error::Fenced,
+                    other => other.into(),
+                }
+            });
+        }
+        let fence = self.writer_fence();
+        match fence {
+            weft_storage::WriterFence::Unfenced => Ok(()),
+            weft_storage::WriterFence::ReadOnly => Err(Error::Fenced),
+            weft_storage::WriterFence::Active { .. } => {
+                weft_storage::file_lifecycle::lock_metadata_shared_fenced(tx, &fence)
+                    .await
+                    .map_err(|error| match error {
+                        weft_storage::file_lifecycle::LockError::MetadataRowCount => Error::Schema,
+                        weft_storage::file_lifecycle::LockError::Fenced => Error::Fenced,
+                        weft_storage::file_lifecycle::LockError::Database(db) => db.into(),
+                    })
+            }
+        }
+    }
+
+    /// Verify this handle is allowed to mutate external/sidecar local state such as
+    /// `enrichment.sqlite`. Rejects `ReadOnly` immediately and checks the persisted
+    /// `(writer_epoch, writer_holder_id)` row in `weft_metadata` when `Active`.
+    pub(crate) async fn verify_sidecar_writable(&self) -> Result<()> {
+        let fence = self.writer_fence();
+        verify_sidecar_fence_on(&self.connection, &fence).await
+    }
+
+    pub(crate) fn is_command_adopted(&self, command_id: &str) -> bool {
+        self.adopted_commands
+            .lock()
+            .expect("adopted commands")
+            .contains(command_id)
+    }
+
+    pub(crate) fn set_adopted_commands(&self, commands: &std::collections::BTreeSet<String>) {
+        *self.adopted_commands.lock().expect("adopted commands") = commands.clone();
+    }
+
+    pub(crate) fn unregister_adopted_command(&self, command_id: &str) {
+        self.adopted_commands
+            .lock()
+            .expect("adopted commands")
+            .remove(command_id);
+    }
+
+    pub(crate) fn is_subscription_adopted(&self, subscription_item_id: &str) -> bool {
+        self.adopted_subscriptions
+            .lock()
+            .expect("adopted subscriptions")
+            .contains(subscription_item_id)
+    }
+
+    pub(crate) fn clear_adopted_state(&self) {
+        self.adopted_commands
+            .lock()
+            .expect("adopted commands")
+            .clear();
+        self.adopted_subscriptions
+            .lock()
+            .expect("adopted subscriptions")
+            .clear();
     }
     /// Bind the same native directories the logging owner and FileStore opened.
     pub fn attach_host_operations(&mut self, logs: std::path::PathBuf, cas: std::path::PathBuf) {
@@ -358,10 +504,25 @@ impl ManagementStore {
         Ok(())
     }
     pub(crate) async fn begin(&self) -> Result<DatabaseTransaction> {
+        if matches!(self.writer_fence(), weft_storage::WriterFence::ReadOnly) {
+            return Err(Error::Fenced);
+        }
         let tx = ledger::begin(&self.connection).await?;
-        // Acquire the shared platform fence before the management metadata row.
-        if let Err(error) = weft_storage::lock_file_lifecycle(&tx).await {
-            return finish(tx, Err(error.into())).await;
+        // Acquire the shared platform fence before the management metadata row,
+        // enforcing the monotonic writer epoch atomically under lock.
+        let lock_result = if let Some(platform) = &self.platform {
+            weft_storage::file_lifecycle::lock_file_lifecycle_for(platform, &tx).await
+        } else {
+            let fence = self.writer_fence();
+            weft_storage::file_lifecycle::lock_file_lifecycle_raw_fenced(&tx, &fence).await
+        };
+        if let Err(error) = lock_result {
+            let mapped = match error {
+                weft_storage::file_lifecycle::LockError::MetadataRowCount => Error::Schema,
+                weft_storage::file_lifecycle::LockError::Fenced => Error::Fenced,
+                weft_storage::file_lifecycle::LockError::Database(db) => db.into(),
+            };
+            return finish(tx, Err(mapped)).await;
         }
         Ok(tx)
     }
@@ -874,4 +1035,33 @@ pub(crate) fn finish<T>(
     result: Result<T>,
 ) -> impl Future<Output = Result<T>> {
     ledger::finish(tx, result, Error::from, Error::from)
+}
+
+pub(crate) async fn verify_sidecar_fence_on(
+    connection: &DatabaseConnection,
+    fence: &weft_storage::WriterFence,
+) -> Result<()> {
+    match fence {
+        weft_storage::WriterFence::Unfenced => Ok(()),
+        weft_storage::WriterFence::ReadOnly => Err(Error::Fenced),
+        weft_storage::WriterFence::Active { epoch, holder_id } => {
+            use sea_orm::sea_query::{Alias, Query};
+            let mut query = Query::select();
+            query
+                .column(Alias::new("writer_epoch"))
+                .column(Alias::new("writer_holder_id"))
+                .from(Alias::new("weft_metadata"))
+                .and_where(Expr::col(Alias::new("id")).eq(1));
+            let row = connection
+                .query_one(&query)
+                .await?
+                .ok_or(Error::Schema)?;
+            let current_epoch: i64 = row.try_get("", "writer_epoch")?;
+            let current_holder: String = row.try_get("", "writer_holder_id")?;
+            if current_epoch != *epoch || current_holder != *holder_id {
+                return Err(Error::Fenced);
+            }
+            Ok(())
+        }
+    }
 }

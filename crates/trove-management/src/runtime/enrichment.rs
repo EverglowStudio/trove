@@ -251,6 +251,8 @@ impl Management {
         if self.stop.is_cancelled() {
             return Err(Error::Closed);
         }
+        // Standby and fenced hosts must never open or mutate `enrichment.sqlite`.
+        self.store.verify_sidecar_writable().await?;
         if let Some(preset) = self
             .enrichment
             .preset_store
@@ -258,7 +260,7 @@ impl Management {
             .expect("enrichment preset store")
             .clone()
         {
-            return Ok(preset);
+            return Ok(preset.with_management_fence(&self.store));
         }
         let mut slot = self.enrichment.store_slot.lock().await;
         if let Some(existing) = slot.as_ref() {
@@ -271,7 +273,7 @@ impl Management {
             .expect("enrichment preset store")
             .clone()
         {
-            return Ok(preset);
+            return Ok(preset.with_management_fence(&self.store));
         }
         let root = self
             .enrichment
@@ -286,7 +288,9 @@ impl Management {
                     .and_then(|ops| ops.logs.parent().map(std::path::Path::to_path_buf))
             })
             .ok_or(Error::Invalid("enrichment data_root is not configured"))?;
-        let opened = EnrichmentStore::open_in_data_root(&root).await?;
+        let opened = EnrichmentStore::open_in_data_root(&root)
+            .await?
+            .with_management_fence(&self.store);
         *slot = Some(opened.clone());
         Ok(opened)
     }

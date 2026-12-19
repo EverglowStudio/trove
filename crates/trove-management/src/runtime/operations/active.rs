@@ -46,13 +46,7 @@ impl Management {
             .expect("subscription account slots")
             .iter()
         {
-            owners.insert(
-                (local.clone(), account.clone()),
-                slot.owners
-                    .iter()
-                    .map(|(id, kind)| (id.clone(), (*kind, slot.process.clone())))
-                    .collect(),
-            );
+            owners.insert((local.clone(), account.clone()), slot.owners.clone());
         }
         let due_accounts: BTreeSet<_> = subscriptions
             .iter()
@@ -81,7 +75,13 @@ impl Management {
                             if binding.source_id == sub.subscription_id
                                 && binding.request.incremental.is_some() =>
                         {
-                            Some(PairProcess::from_binding(&binding))
+                            let mut process = PairProcess::from_binding(&binding);
+                            if self.store.is_command_adopted(command)
+                                || self.store.is_subscription_adopted(&sub.subscription_id)
+                            {
+                                process.adopted = true;
+                            }
+                            Some(process)
                         }
                         Ok(_) | Err(Error::NotFound) => None,
                         Err(error) => return Err(error),
@@ -108,10 +108,12 @@ impl Management {
                 let process = executor
                     .as_ref()
                     .filter(|_| node == local && self.supports_pair(plugin))
-                    .map(|executor| PairProcess {
-                        executor: executor.clone(),
-                        provider: sub.provider_id.clone(),
-                        artifact: plugin.handle.manifest().artifact.clone(),
+                    .map(|executor| {
+                        PairProcess::new(
+                            executor.clone(),
+                            sub.provider_id.clone(),
+                            plugin.handle.manifest().artifact.clone(),
+                        )
                     });
                 sub.blocked_by_subscription_id = sub
                     .account_id

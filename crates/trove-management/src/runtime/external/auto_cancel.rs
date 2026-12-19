@@ -40,6 +40,7 @@ impl Management {
         account_id: Option<Uuid>,
     ) -> Result<AutoCancelTickReport> {
         let worker = Worker {
+            owner: self.self_weak(),
             platform: self.platform.clone(),
             download_admission: self.download_admission.clone(),
             scratch_admission: self.scratch_admission.clone(),
@@ -58,6 +59,7 @@ impl Management {
     pub async fn drain_pending_inventory_effects(&self, account_id: Option<Uuid>) -> Result<()> {
         let _work = self.admit_work()?;
         let worker = Worker {
+            owner: self.self_weak(),
             platform: self.platform.clone(),
             download_admission: self.download_admission.clone(),
             scratch_admission: self.scratch_admission.clone(),
@@ -89,7 +91,8 @@ impl Worker {
                 return Err(Error::Closed);
             }
             if let Err(error) = Box::pin(self.process_pending_inventory_effect(effect)).await {
-                if self.cancel.is_cancelled() || matches!(error, Error::Closed) {
+                if self.cancel.is_cancelled() || matches!(error, Error::Closed) || error.is_fenced()
+                {
                     return Err(error);
                 }
                 let _ = Failure::record(error, "pending_inventory_effect");
@@ -412,7 +415,8 @@ impl Worker {
             if let Err(error) =
                 Box::pin(self.step_auto_cancel(&workspace, reservation, &mut report)).await
             {
-                if self.cancel.is_cancelled() || matches!(error, Error::Closed) {
+                if self.cancel.is_cancelled() || matches!(error, Error::Closed) || error.is_fenced()
+                {
                     return Err(error);
                 }
                 let _ = Failure::record(error, "auto_cancel_step");
@@ -469,6 +473,7 @@ impl Worker {
                 // A missing artifact is retryable even if registration just completed.
                 return Ok(());
             }
+            Err(error) if error.is_fenced() => return Err(error),
             Err(error) => {
                 self.alert_reservation(
                     workspace,

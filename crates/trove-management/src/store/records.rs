@@ -6,8 +6,8 @@
 mod provider_hold;
 
 pub(crate) use provider_hold::{
-    ProviderWindow, extend_provider_hold, provider_hold_until, provider_window,
-    remote_key as provider_hold_key, save_provider_window,
+    ProviderWindow, extend_provider_hold, list_active_provider_holds, provider_hold_until,
+    provider_window, remote_key as provider_hold_key, save_provider_window,
 };
 
 use super::{

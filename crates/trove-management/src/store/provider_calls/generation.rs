@@ -41,17 +41,12 @@ impl ManagementStore {
         ProviderWindow::recover_open(tx, until, |key| {
             // Never await a scope mutex under the database fence. A holder
             // entering or leaving the window may itself be waiting for SQL.
-            self.active_holds
-                .0
-                .lock()
-                .expect("active provider holds")
-                .get(key)
-                .is_some_and(|scope| {
-                    scope
-                        .current
-                        .try_lock()
-                        .map_or(true, |current| current.strong_count() > 0)
-                })
+            self.active_holds.scope(key).is_some_and(|scope| {
+                scope
+                    .current
+                    .try_lock()
+                    .map_or(true, |current| current.strong_count() > 0)
+            })
         })
         .await
     }
@@ -189,7 +184,11 @@ impl ProviderCalls {
             return Ok(());
         }
         *current = Weak::new();
-        let tx = self.store.begin().await?;
+        let tx = match self.store.begin().await {
+            Ok(tx) => tx,
+            Err(error) if error.is_fenced() => return Ok(()),
+            Err(error) => return Err(error),
+        };
         let result = async {
             ManagementStore::lock(&tx).await?;
             let saved =
@@ -225,7 +224,11 @@ impl ProviderCalls {
             .await
         }
         .await;
-        finish(tx, result).await
+        match finish(tx, result).await {
+            Ok(()) => Ok(()),
+            Err(error) if error.is_fenced() => Ok(()),
+            Err(error) => Err(error),
+        }
     }
 }
 

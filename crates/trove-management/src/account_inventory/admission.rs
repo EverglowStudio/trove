@@ -40,6 +40,12 @@ pub(super) fn paid_until(value: &p::InventoryObservation) -> Option<i64> {
 #[derive(Default)]
 pub(crate) struct PaidInventory(Mutex<BTreeMap<(String, String), Snapshot>>);
 
+impl PaidInventory {
+    pub(crate) fn clear(&self) {
+        self.0.lock().expect("paid inventory cache").clear();
+    }
+}
+
 #[derive(Default)]
 struct Snapshot {
     revision: i64,

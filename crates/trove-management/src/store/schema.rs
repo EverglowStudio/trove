@@ -328,6 +328,27 @@ async fn check_receipts(connection: &impl ConnectionTrait) -> Result<()> {
     Ok(())
 }
 
+pub(super) async fn validate_standby(
+    connection: &impl ConnectionTrait,
+    node_id: &str,
+) -> Result<()> {
+    validate_connection(connection).await?;
+    for table in ["trove_management_binding", "trove_subscription_run_history"] {
+        let labels = sea_orm::sea_query::Query::select()
+            .distinct()
+            .column("diagnostic_label")
+            .from(table)
+            .and_where(Expr::col("diagnostic_label").is_not_null())
+            .to_owned();
+        for row in connection.query_all(&labels).await? {
+            crate::error::remember_stored_label(row.try_get_by_index(0)?)?;
+        }
+    }
+    browser_watch::check(connection).await?;
+    crate::placement::retention::schema::check(connection, Some(node_id)).await?;
+    Ok(())
+}
+
 pub(super) async fn open(store: &ManagementStore) -> Result<()> {
     let tx = store.begin().await?;
     let result = async {

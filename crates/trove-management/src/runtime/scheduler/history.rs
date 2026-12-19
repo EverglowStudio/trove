@@ -472,9 +472,9 @@ impl Management {
                             return Ok(true);
                         }
                         if !RunKind::History.conflicts(kind)
-                            && &PairProcess::frozen(&self.store, &self.store.connection, &run)
+                            && PairProcess::frozen(&self.store, &self.store.connection, &run)
                                 .await?
-                                == process
+                                .compatible_with(process)
                         {
                             continue;
                         }
@@ -485,13 +485,13 @@ impl Management {
                         let plugin = self.plugins.lock().await.current.get(provider).cloned();
                         if let Some(plugin) = plugin
                             && self.supports_pair(&plugin)
-                            && &PairProcess::selected(
+                            && PairProcess::selected(
                                 &self.store,
                                 provider,
                                 &plugin.handle.manifest().artifact,
                             )
                             .await?
-                                == process
+                            .compatible_with(process)
                         {
                             continue;
                         }

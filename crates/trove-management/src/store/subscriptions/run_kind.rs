@@ -5,14 +5,58 @@ mod tests;
 
 /// Only a single registered process shares its local request and input budgets.
 /// Activation changes the default, never the identity of a frozen binding.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PairProcess {
     pub(crate) executor: String,
     pub(crate) provider: String,
     pub(crate) artifact: String,
+    pub(crate) adopted: bool,
 }
 
 impl PairProcess {
+    pub(crate) fn new(
+        executor: impl Into<String>,
+        provider: impl Into<String>,
+        artifact: impl Into<String>,
+    ) -> Self {
+        Self {
+            executor: executor.into(),
+            provider: provider.into(),
+            artifact: artifact.into(),
+            adopted: false,
+        }
+    }
+
+    pub(crate) fn adopted(
+        provider: impl Into<String>,
+        artifact: impl Into<String>,
+        executor: impl Into<String>,
+    ) -> Self {
+        Self {
+            executor: executor.into(),
+            provider: provider.into(),
+            artifact: artifact.into(),
+            adopted: true,
+        }
+    }
+
+    pub(crate) fn compatible_with(&self, other: &Self) -> bool {
+        if self.adopted || other.adopted {
+            self.provider == other.provider
+        } else {
+            self.executor == other.executor
+                && self.provider == other.provider
+                && self.artifact == other.artifact
+        }
+    }
+
+    pub(crate) fn matches(a: Option<&Self>, b: Option<&Self>) -> bool {
+        match (a, b) {
+            (Some(a), Some(b)) => a.compatible_with(b),
+            _ => false,
+        }
+    }
+
     pub(crate) async fn selected(
         store: &ManagementStore,
         provider: &str,
@@ -22,6 +66,7 @@ impl PairProcess {
             executor: crate::store::executor(store.plugin_defaults.read().await.as_ref())?,
             provider: provider.into(),
             artifact: artifact.into(),
+            adopted: false,
         })
     }
 
@@ -30,6 +75,7 @@ impl PairProcess {
             executor: binding.executor.clone(),
             provider: binding.request.plugin_id.clone(),
             artifact: binding.request.artifact.clone(),
+            adopted: false,
         }
     }
 
@@ -45,7 +91,13 @@ impl PairProcess {
         {
             return Err(Error::Schema);
         }
-        Ok(Self::from_binding(&binding))
+        let mut process = Self::from_binding(&binding);
+        if store.is_command_adopted(&run.command_id)
+            || store.is_subscription_adopted(&run.subscription_item_id)
+        {
+            process.adopted = true;
+        }
+        Ok(process)
     }
 }
 
@@ -73,7 +125,7 @@ impl RunKind {
         other: Self,
         owner: Option<&PairProcess>,
     ) -> bool {
-        self.conflicts(other) || process.is_none() || process != owner
+        self.conflicts(other) || !PairProcess::matches(process, owner)
     }
 
     pub(crate) fn scheduled(state: &states::Model, enabled: bool) -> Result<Self> {

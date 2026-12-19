@@ -84,6 +84,18 @@ pub(crate) fn job_key(command_id: &str) -> Result<DurableKey> {
         command_id: command_id.into(),
     })
 }
+#[derive(Clone, Copy)]
+pub(crate) enum RecoverySqlFilter<'a> {
+    Plugin(&'a str),
+    Placement,
+    Restored(&'a std::collections::BTreeSet<String>),
+}
+
+pub(crate) struct RecoverableBinding {
+    pub(crate) binding: Binding,
+    pub(crate) has_pending_projections: bool,
+}
+
 impl ManagementStore {
     /// Persist the product binding and its ingest submission in one transaction.
     pub(crate) async fn bind_job(&self, submit: Submit) -> Result<(Binding, JobRecord)> {
@@ -429,6 +441,212 @@ impl ManagementStore {
             ids.pop();
         }
         Ok((ids, has_more))
+    }
+
+    /// Batched SQL page of non-subscription bindings that need download recovery,
+    /// placement processing tail recovery, or pending Catalog projection drain.
+    /// Skips compacted, already-completed & already-projected historical rows in SQL.
+    pub(crate) async fn recoverable_bindings_page(
+        &self,
+        after: &str,
+        limit: u32,
+        filter: RecoverySqlFilter<'_>,
+        has_catalog: bool,
+    ) -> Result<(Vec<Result<RecoverableBinding>>, Option<String>)> {
+        use sea_orm::sea_query::{Alias, CaseStatement, Cond, JoinType, Order, Query};
+        if limit == 0 || limit > MAX_PAGE {
+            return Err(Error::Invalid("invalid recovery page limit"));
+        }
+        if let RecoverySqlFilter::Restored(ids) = filter
+            && ids.is_empty()
+        {
+            return Ok((Vec::new(), None));
+        }
+
+        let pending_target_subquery = || {
+            let mut sub = Query::select();
+            sub.expr(Expr::val(1i32))
+                .from_as("weft_ingest_target", "t")
+                .and_where(Expr::col(("t", "namespace")).eq("trove"))
+                .and_where(Expr::col(("t", "command_id")).equals(("b", "command_id")))
+                .and_where(Expr::col(("t", "projectable")).eq(true))
+                .and_where(Expr::col(("t", "projected")).eq(false))
+                .and_where(Expr::col(("t", "item_id")).is_not_null());
+            sub
+        };
+
+        let pending_proj_expr: sea_orm::sea_query::SimpleExpr = if has_catalog {
+            CaseStatement::new()
+                .case(Expr::exists(pending_target_subquery()), Expr::val(1i32))
+                .finally(Expr::val(0i32))
+                .into()
+        } else {
+            Expr::val(0i32).into()
+        };
+
+        let mut actionable = Cond::any()
+            .add(
+                Cond::all()
+                    .add(Expr::col(("j", "paused_by_user")).eq(false))
+                    .add(Expr::col(("j", "state")).is_in(["pending", "paused"])),
+            )
+            .add(
+                Cond::all()
+                    .add(Expr::col(("j", "paused_by_user")).eq(false))
+                    .add(Expr::col(("j", "state")).eq("completed"))
+                    .add(Expr::col(("b", "release_phase")).is_not_null())
+                    .add(Expr::col(("b", "output_hash")).is_null()),
+            );
+        if has_catalog {
+            actionable = actionable.add(
+                Cond::all()
+                    .add(
+                        Expr::col(("j", "state"))
+                            .is_in(["completed", "cancelled", "failed", "paused"]),
+                    )
+                    .add(Expr::exists(pending_target_subquery())),
+            );
+        }
+
+        let mut query = Query::select();
+        query
+            .column(("b", "command_id"))
+            .column(("b", "digest"))
+            .column(("b", "source_id"))
+            .column(("b", "payload"))
+            .column(("b", "original_hash"))
+            .column(("b", "original_size"))
+            .column(("b", "output_hash"))
+            .column(("b", "output_size"))
+            .column(("b", "release_phase"))
+            .column(("b", "diagnostic_label"))
+            .expr_as(pending_proj_expr, Alias::new("has_pending_projections"))
+            .from_as("trove_management_binding", "b")
+            .join_as(
+                JoinType::InnerJoin,
+                "weft_ingest_job",
+                "j",
+                Cond::all()
+                    .add(Expr::col(("j", "namespace")).eq("trove"))
+                    .add(Expr::col(("j", "command_id")).equals(("b", "command_id"))),
+            )
+            .join_as(
+                JoinType::LeftJoin,
+                "trove_subscription_run_history",
+                "r",
+                Expr::col(("r", "command_id")).equals(("b", "command_id")),
+            )
+            .and_where(Expr::col(("b", "command_id")).gt(after))
+            .and_where(Expr::col(("r", "command_id")).is_null())
+            .and_where(Expr::col(("j", "target_node")).eq(&self.node_id))
+            .and_where(Expr::col(("j", "details")).is_not_in(["compacting", "compacted"]))
+            .cond_where(actionable)
+            .order_by(("b", "command_id"), Order::Asc)
+            .limit(u64::from(limit));
+
+        match filter {
+            RecoverySqlFilter::Plugin(id) => {
+                query.and_where(Expr::col(("j", "plugin_id")).eq(id));
+            }
+            RecoverySqlFilter::Restored(ids) => {
+                query.and_where(
+                    Expr::col(("j", "plugin_id")).is_in(ids.iter().cloned().collect::<Vec<_>>()),
+                );
+            }
+            RecoverySqlFilter::Placement => {
+                query.and_where(Expr::col(("b", "release_phase")).is_not_null());
+            }
+        }
+
+        let fetched = self.connection.query_all(&query).await?;
+        let raw_len = fetched.len();
+        let mut last_id = None;
+        let mut decoded_rows: Vec<(Result<Binding>, bool)> = Vec::with_capacity(raw_len);
+        let mut source_ids = std::collections::BTreeSet::new();
+
+        for row in fetched {
+            let command_id: String = row.try_get("", "command_id")?;
+            last_id = Some(command_id.clone());
+            let has_pending: i32 = row.try_get("", "has_pending_projections")?;
+            let model = binding::Model {
+                command_id,
+                digest: row.try_get("", "digest")?,
+                source_id: row.try_get("", "source_id")?,
+                payload: row.try_get("", "payload")?,
+                original_hash: row.try_get("", "original_hash")?,
+                original_size: row.try_get("", "original_size")?,
+                output_hash: row.try_get("", "output_hash")?,
+                output_size: row.try_get("", "output_size")?,
+                release_phase: row.try_get("", "release_phase")?,
+                diagnostic_label: row.try_get("", "diagnostic_label")?,
+            };
+            match binding_projection::decode(&model) {
+                Ok(value) => {
+                    if value.request.incremental.is_none() {
+                        source_ids.insert(value.source_id.clone());
+                    }
+                    decoded_rows.push((Ok(value), has_pending != 0));
+                }
+                Err(error) => decoded_rows.push((Err(error), false)),
+            }
+        }
+
+        // Batch-validate all referenced Source rows in one query instead of N point SELECTs.
+        let mut sources = std::collections::BTreeMap::new();
+        if !source_ids.is_empty() {
+            let rows = rows::Entity::find()
+                .filter(rows::Column::Id.is_in(source_ids))
+                .all(&self.connection)
+                .await?;
+            for row in rows {
+                if row.kind == "source" {
+                    sources.insert(row.id.clone(), from_row(row));
+                }
+            }
+        }
+
+        let mut results = Vec::with_capacity(decoded_rows.len());
+        for (item, has_pending_projections) in decoded_rows {
+            match item {
+                Err(error) => results.push(Err(error)),
+                Ok(value) => {
+                    if value.request.incremental.is_some() {
+                        if value.request.target_node != self.node_id {
+                            results.push(Err(Error::Conflict));
+                        } else {
+                            results.push(Ok(RecoverableBinding {
+                                binding: value,
+                                has_pending_projections,
+                            }));
+                        }
+                        continue;
+                    }
+                    match sources.get(&value.source_id) {
+                        None => results.push(Err(Error::NotFound)),
+                        Some(Err(error)) => results.push(Err(error.clone())),
+                        Some(Ok(record)) => {
+                            let Some(record::Value::Source(source)) = &record.value else {
+                                results.push(Err(Error::Schema));
+                                continue;
+                            };
+                            if source.execution_node_id != self.node_id
+                                || value.request.target_node != source.execution_node_id
+                            {
+                                results.push(Err(Error::Conflict));
+                            } else {
+                                results.push(Ok(RecoverableBinding {
+                                    binding: value,
+                                    has_pending_projections,
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let next = (raw_len == limit as usize).then_some(last_id).flatten();
+        Ok((results, next))
     }
 
     pub(crate) async fn binding(&self, command_id: &str) -> Result<Binding> {

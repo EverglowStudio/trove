@@ -4,11 +4,13 @@ use inventory::{Action, BillingReview, BillingUpdate, CancellationReceipt, Cance
 use wire::{AccountAccess, InventoryAction, InventoryRequest, InventoryResult};
 
 impl Management {
-    pub(in crate::runtime) fn start_account_inventory_schedule(self: &Arc<Self>) {
+    pub(in crate::runtime) fn spawn_account_inventory_schedule(
+        self: &Arc<Self>,
+        stop: CancellationToken,
+    ) -> Completion<()> {
         let manager = Arc::downgrade(self);
-        let stop = self.stop.clone();
         let wake = self.store.inventory_wake.clone();
-        let task = owned(
+        owned(
             async move {
                 let mut timer = tokio::time::interval(Duration::from_secs(2));
                 let mut failures = inventory::PullFailures::default();
@@ -26,6 +28,7 @@ impl Management {
                     if let Err(error) =
                         Box::pin(manager.run_due_inventory_pull(&mut failures)).await
                         && !stop.is_cancelled()
+                        && !error.is_fenced()
                     {
                         Failure::record(error, "account_inventory_schedule");
                     }
@@ -45,6 +48,7 @@ impl Management {
                     if run_bg_auto_cancel
                         && let Err(error) = Box::pin(manager.poll_auto_cancel_tick()).await
                         && !matches!(error, Error::Conflict)
+                        && !error.is_fenced()
                         && !stop.is_cancelled()
                     {
                         Failure::record(error, "account_inventory_auto_cancel");
@@ -55,8 +59,7 @@ impl Management {
             "account_inventory_schedule",
             &self.logging,
             self.failures.clone(),
-        );
-        let _ = self.account_inventory_task.set(task);
+        )
     }
 
     async fn run_due_inventory_pull(&self, failures: &mut inventory::PullFailures) -> Result<()> {
@@ -74,12 +77,11 @@ impl Management {
             .inventory_batch_binding(claim.command_id, None)
             .await?
         {
-            Some((provider, batch)) if batch.applied_revision.is_none() => self
-                .plugins
-                .lock()
-                .await
-                .version(&provider, &batch.artifact)
-                .is_none(),
+            Some((provider, batch)) if batch.applied_revision.is_none() => {
+                let table = self.plugins.lock().await;
+                table.version(&provider, &batch.artifact).is_none()
+                    && !table.catalogued.contains(&(provider, batch.artifact))
+            }
             None => {
                 let plugins = self.plugins.lock().await;
                 claim
@@ -93,7 +95,7 @@ impl Management {
             return self.store.defer_inventory_pull(&claim, now).await;
         }
         let result = Box::pin(self.run_inventory_pull(&claim)).await;
-        if self.stop.is_cancelled() {
+        if self.is_epoch_stopped() {
             return Ok(());
         }
         let now = self.store.now_ms();
@@ -102,6 +104,7 @@ impl Management {
                 failures.record(&claim, None, 0);
                 None
             }
+            Err(error) if error.is_fenced() => return Ok(()),
             Err(error) => {
                 let code = error.code();
                 let after = store::retry::server_wait_ms(&error, now);
@@ -165,6 +168,7 @@ impl Management {
             return Ok(());
         };
         let worker = Worker {
+            owner: self.self_weak(),
             platform: self.platform.clone(),
             download_admission: self.download_admission.clone(),
             scratch_admission: self.scratch_admission.clone(),

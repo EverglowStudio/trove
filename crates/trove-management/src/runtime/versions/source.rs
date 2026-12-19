@@ -3,6 +3,7 @@
 //! to the executable opened at startup.
 use super::*;
 use sha2::{Digest, Sha256};
+use std::sync::atomic::{AtomicBool, Ordering};
 use weft_plugin_host::Endpoint;
 
 type Loader = Arc<dyn Fn(&str) -> Result<PluginInput> + Send + Sync>;
@@ -10,12 +11,17 @@ type Loader = Arc<dyn Fn(&str) -> Result<PluginInput> + Send + Sync>;
 pub(super) struct Sources {
     pub(super) base: Arc<BTreeMap<Key, Base>>,
     load: Loader,
+    prefetched: Arc<Mutex<BTreeMap<Key, PluginInput>>>,
 }
 
 pub(super) struct Base {
     registration: Registration,
     declaration: Option<Declaration>,
     digest: Option<[u8; 32]>,
+    // Digest is computed once in `Sources::new`; the initial startup launch
+    // reuses that verified digest instead of hashing every base plugin twice,
+    // while subsequent cold reloads still re-verify on disk.
+    initial_verified: AtomicBool,
 }
 
 fn digest(registration: &Registration) -> Result<Option<[u8; 32]>> {
@@ -38,7 +44,7 @@ fn digest(registration: &Registration) -> Result<Option<[u8; 32]>> {
 impl Base {
     fn input(&self) -> Result<PluginInput> {
         let r = &self.registration;
-        if self.digest != digest(r)? {
+        if !self.initial_verified.swap(false, Ordering::AcqRel) && self.digest != digest(r)? {
             return Err(invalid());
         }
         let registration = match &r.endpoint {
@@ -63,12 +69,31 @@ impl Sources {
         load: impl Fn(&str) -> Result<PluginInput> + Send + Sync + 'static,
     ) -> Result<Self> {
         let mut base = BTreeMap::new();
+        let mut path_digests = BTreeMap::<PathBuf, [u8; 32]>::new();
         for (registration, declaration) in inputs {
             let k = key(&registration);
+            let computed = match &registration.endpoint {
+                Endpoint::Executable(exec) => {
+                    if exec.inherited_fd.is_some() {
+                        return Err(invalid());
+                    }
+                    if let Some(cached) = path_digests.get(&exec.path) {
+                        Some(*cached)
+                    } else {
+                        let d = digest(&registration)?;
+                        if let Some(bytes) = d {
+                            path_digests.insert(exec.path.clone(), bytes);
+                        }
+                        d
+                    }
+                }
+                Endpoint::DevelopmentSocket(_) => None,
+            };
             let item = Base {
-                digest: digest(&registration)?,
+                digest: computed,
                 registration,
                 declaration,
+                initial_verified: AtomicBool::new(true),
             };
             if base.insert(k, item).is_some() {
                 return Err(invalid());
@@ -77,14 +102,26 @@ impl Sources {
         Ok(Self {
             base: Arc::new(base),
             load: Arc::new(load),
+            prefetched: Arc::new(Mutex::new(BTreeMap::new())),
         })
     }
 
     pub(super) async fn read(&self, entry: &Entry) -> Result<PluginInput> {
         let base = self.base.clone();
         let load = self.load.clone();
+        let prefetched = self.prefetched.clone();
         let entry = entry.clone();
         tokio::task::spawn_blocking(move || {
+            if let Some(cached) = prefetched
+                .lock()
+                .expect("prefetched plugin inputs")
+                .remove(&entry.key)
+            {
+                if key(&cached.0) != entry.key {
+                    return Err(invalid());
+                }
+                return Ok(cached);
+            }
             let input = if entry.release.is_empty() {
                 base.get(&entry.key).ok_or(Error::NotFound)?.input()?
             } else {
@@ -94,6 +131,39 @@ impl Sources {
                 return Err(invalid());
             }
             Ok(input)
+        })
+        .await?
+    }
+
+    /// Verify sealed release/base metadata and declarations without launching
+    /// a plugin process. Used during lazy Pass 2 startup restoration.
+    pub(super) async fn verify_metadata(&self, entry: &Entry) -> Result<()> {
+        let base = self.base.clone();
+        let load = self.load.clone();
+        let prefetched = self.prefetched.clone();
+        let entry = entry.clone();
+        tokio::task::spawn_blocking(move || {
+            if entry.release.is_empty() {
+                let item = base.get(&entry.key).ok_or(Error::NotFound)?;
+                let _ = validate_declaration(
+                    item.declaration.clone(),
+                    &entry.key.0,
+                    &entry.key.1,
+                )?;
+                return Ok(());
+            }
+            let input = load(&entry.release)?;
+            if key(&input.0) != entry.key {
+                return Err(invalid());
+            }
+            let _ = validate_declaration(input.1.clone(), &entry.key.0, &entry.key.1)?;
+            if matches!(input.0.endpoint, Endpoint::DevelopmentSocket(_)) {
+                prefetched
+                    .lock()
+                    .expect("prefetched plugin inputs")
+                    .insert(entry.key, input);
+            }
+            Ok(())
         })
         .await?
     }
@@ -161,41 +231,53 @@ impl Management {
         }
     }
 
-    pub(in crate::runtime) async fn binding_resident(&self, binding: &Binding) -> bool {
+    pub(in crate::runtime) async fn plugin_resident(
+        &self,
+        plugin_id: &str,
+        artifact: &str,
+        executor: &str,
+    ) -> bool {
         let table = self.plugins.lock().await;
-        let request = &binding.request;
-        if table
-            .version(&request.plugin_id, &request.artifact)
-            .is_none()
-        {
+        if table.version(plugin_id, artifact).is_none() {
             return false;
         }
-        if binding.executor == store::BUILTIN {
+        if executor == store::BUILTIN {
             return true;
         }
-        let Some(group) = table.executors.get(&binding.executor) else {
+        let Some(group) = table.executors.get(executor) else {
             return false;
         };
         group
             .plugins
             .lock()
             .await
-            .version(&request.plugin_id, &request.artifact)
+            .version(plugin_id, artifact)
             .is_some()
     }
 
     // Only a verified persisted binding can request an executor or an old
     // generation. User-supplied artifact expectations are never selectors.
-    pub(in crate::runtime) async fn ensure_binding_generation(
+    pub(crate) async fn ensure_binding_generation(
         &self,
         binding: &Binding,
     ) -> Result<()> {
-        let k = (
-            binding.request.plugin_id.clone(),
-            binding.request.artifact.clone(),
-        );
-        let executor = binding.executor.clone();
-        if self.binding_resident(binding).await {
+        self.ensure_plugin_generation(
+            &binding.request.plugin_id,
+            &binding.request.artifact,
+            &binding.executor,
+        )
+        .await
+    }
+
+    pub(in crate::runtime) async fn ensure_plugin_generation(
+        &self,
+        plugin_id: &str,
+        artifact: &str,
+        executor: &str,
+    ) -> Result<()> {
+        let k = (plugin_id.to_owned(), artifact.to_owned());
+        let executor = executor.to_owned();
+        if self.plugin_resident(&k.0, &k.1, &executor).await {
             return Ok(());
         }
         let table = self.plugins.lock().await;
@@ -205,7 +287,7 @@ impl Management {
             Error::NotFound
         };
         drop(table);
-        if self.residency.task.get().is_none() {
+        if !self.residency.is_catalog_installed() {
             return Err(absent);
         }
         let owner = self.residency.manager()?;

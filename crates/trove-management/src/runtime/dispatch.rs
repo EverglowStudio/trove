@@ -15,7 +15,7 @@ pub(super) enum Recovery {
 
 pub(super) enum Command {
     Submit(Submit, oneshot::Sender<Result<Job>>, TaskTrackerToken),
-    Recover(Recovery, oneshot::Sender<Result<()>>, TaskTrackerToken),
+    Recover(Recovery, oneshot::Sender<Result<u64>>, TaskTrackerToken),
 }
 
 pub(super) async fn run(
@@ -47,9 +47,11 @@ pub(super) async fn run(
                     let _work = pending.remove(&id);
                     let attempt = async {
                         let binding = manager.store.binding(&id).await?;
-                        dispatch(&manager, &binding, None, &mut pending, false).await
+                        dispatch(&manager, &binding, None, &mut pending, None, None).await.map(|_| ())
                     }.await;
-                    if let Err(error) = attempt {
+                    if let Err(error) = attempt
+                        && !error.is_fenced()
+                    {
                         Failure::record(error, "retry_job_admission");
                     }
                 }
@@ -61,7 +63,7 @@ pub(super) async fn run(
                         let result = async {
                             let (binding, record) = manager.store.bind_job(input).await?;
                             if binding.start_on_submit {
-                                dispatch(&manager, &binding, Some(&record), &mut pending, false).await?;
+                                dispatch(&manager, &binding, Some(&record), &mut pending, None, None).await?;
                             }
                             let (record, transfer) = manager
                                 .ingest
@@ -89,39 +91,62 @@ async fn recover(
     manager: &Management,
     recovery: &Recovery,
     pending: &mut BTreeMap<String, TaskTrackerToken>,
-) -> Result<()> {
+) -> Result<u64> {
+    let filter = match recovery {
+        Recovery::Plugin(id) => store::jobs::RecoverySqlFilter::Plugin(id),
+        Recovery::Placement => store::jobs::RecoverySqlFilter::Placement,
+        Recovery::Restored(ids) => store::jobs::RecoverySqlFilter::Restored(ids),
+    };
+    let has_catalog = manager.store.has_catalog();
     let mut after = String::new();
+    let mut recovered = 0u64;
+    // Track unavailable generations across this recovery pass so a broken
+    // release is attempted at most once instead of multiplying timeouts per job.
+    let mut failed_generations = std::collections::BTreeSet::<(String, String, String)>::new();
     loop {
-        let page = manager.store.binding_ids(&after, 128).await?;
-        let Some(last) = page.last() else {
-            return Ok(());
-        };
-        after.clone_from(last);
-        for id in page {
+        if manager.is_epoch_stopped() {
+            return Ok(recovered);
+        }
+        let (page, next) = manager
+            .store
+            .recoverable_bindings_page(&after, store::MAX_PAGE, filter, has_catalog)
+            .await?;
+        for item in page {
+            if manager.is_epoch_stopped() {
+                return Ok(recovered);
+            }
             let result = async {
-                let binding = manager.store.binding(&id).await?;
-                let selected = match recovery {
-                    Recovery::Plugin(id) => id == &binding.request.plugin_id,
-                    Recovery::Placement => binding.placement.is_some(),
-                    Recovery::Restored(ids) => ids.contains(&binding.request.plugin_id),
-                };
-                if selected {
-                    dispatch(
-                        manager,
-                        &binding,
-                        None,
-                        pending,
-                        matches!(recovery, Recovery::Restored(_)),
-                    )
-                    .await?;
+                let recoverable = item?;
+                if manager
+                    .store
+                    .is_command_adopted(&recoverable.binding.request.key.command_id)
+                {
+                    return Ok(false);
                 }
-                Ok(())
+                dispatch(
+                    manager,
+                    &recoverable.binding,
+                    None,
+                    pending,
+                    Some(recoverable.has_pending_projections),
+                    Some(&mut failed_generations),
+                )
+                .await
             }
             .await;
-            if let Err(error) = result {
-                Failure::record(error, "recover_job");
+            match result {
+                Ok(true) => recovered += 1,
+                Ok(false) => {}
+                Err(error) if error.is_fenced() => return Ok(recovered),
+                Err(error) => {
+                    Failure::record(error, "recover_job");
+                }
             }
         }
+        let Some(cursor) = next else {
+            return Ok(recovered);
+        };
+        after = cursor;
     }
 }
 
@@ -130,12 +155,16 @@ async fn dispatch(
     binding: &Binding,
     submitted: Option<&JobRecord>,
     pending: &mut BTreeMap<String, TaskTrackerToken>,
-    restored: bool,
-) -> Result<()> {
+    known_pending_projections: Option<bool>,
+    mut failed_generations: Option<&mut std::collections::BTreeSet<(String, String, String)>>,
+) -> Result<bool> {
     if binding.request.incremental.is_some() {
-        return Ok(());
+        return Ok(false);
     }
     let id = &binding.request.key.command_id;
+    if manager.store.is_command_adopted(id) {
+        return Ok(false);
+    }
     if manager
         .admission
         .lock()
@@ -144,7 +173,7 @@ async fn dispatch(
         .get(id)
         .is_some_and(|e| e.done.completed().is_none())
     {
-        return Ok(());
+        return Ok(false);
     }
     // An unclaimed initial row has no transfer history. Readmission restores
     // the actual counters and state from a single versioned row.
@@ -161,33 +190,42 @@ async fn dispatch(
         }
     };
     let JobRecord::Full(snapshot) = &previous.0 else {
-        return Ok(());
+        return Ok(false);
     };
+    let mut did_work = false;
     // A File may commit ahead of its Catalog acknowledgement. Recovery reads
     // these exact receipts even when a capture has no restartable selectors.
     if manager.store.has_catalog()
         && (snapshot.state.is_terminal() || snapshot.state == JobState::Paused)
-        && (snapshot.published_files > 0
-            || !manager
-                .ingest
-                .jobs()
-                .pending_projections(&binding.request.key, "", 1)
-                .await?
-                .is_empty())
     {
-        let library = manager.store.library(&binding.request.space.workspace_id)?;
-        manager
-            .publication_consumer(binding)
-            .await
-            .drain(&library, manager.ingest.jobs(), &binding.request)
-            .await
-            .map_err(ProjectionFailure::into_error)?;
+        let needs_projection = match known_pending_projections {
+            Some(known) => known,
+            None => {
+                snapshot.published_files > 0
+                    || !manager
+                        .ingest
+                        .jobs()
+                        .pending_projections(&binding.request.key, "", 1)
+                        .await?
+                        .is_empty()
+            }
+        };
+        if needs_projection {
+            let library = manager.store.library(&binding.request.space.workspace_id)?;
+            manager
+                .publication_consumer(binding)
+                .await
+                .drain(&library, manager.ingest.jobs(), &binding.request)
+                .await
+                .map_err(ProjectionFailure::into_error)?;
+            did_work = true;
+        }
     }
     let Some(start) = &binding.recovery_start else {
-        return Ok(());
+        return Ok(did_work);
     };
     if snapshot.paused_by_user {
-        return Ok(());
+        return Ok(did_work);
     }
     let download = matches!(snapshot.state, JobState::Pending | JobState::Paused);
     let tail = snapshot.state == JobState::Completed
@@ -196,19 +234,29 @@ async fn dispatch(
             .as_ref()
             .is_some_and(|p| p.artifact().is_none());
     if !(download || tail) {
-        return Ok(());
+        return Ok(did_work);
     }
     // Missing generations keep their original intent. One unavailable
     // release must not prevent unrelated recoveries or management startup.
     if download {
-        // Startup has already attempted each pinned generation once. Do not
-        // multiply a failed handshake timeout by the number of waiting jobs.
-        if restored {
-            if !manager.binding_resident(binding).await {
-                return Ok(());
+        let gen_key = (
+            binding.executor.clone(),
+            binding.request.plugin_id.clone(),
+            binding.request.artifact.clone(),
+        );
+        if failed_generations
+            .as_ref()
+            .is_some_and(|failed| failed.contains(&gen_key))
+        {
+            return Ok(did_work);
+        }
+        // Historical recovery bindings stay `"stored"` at boot until an
+        // actively recoverable job actually needs them, then load on demand.
+        if manager.ensure_binding_generation(binding).await.is_err() {
+            if let Some(failed) = failed_generations.as_deref_mut() {
+                failed.insert(gen_key);
             }
-        } else if manager.ensure_binding_generation(binding).await.is_err() {
-            return Ok(());
+            return Ok(did_work);
         }
     }
     let processor = if let Some(placement) = &binding.placement {
@@ -219,7 +267,7 @@ async fn dispatch(
             .as_ref()
             .and_then(|prepare| prepare(placement));
         let Some((processor, files)) = ready else {
-            return Ok(());
+            return Ok(did_work);
         };
         let guard = files
             .acquire_use()
@@ -241,12 +289,12 @@ async fn dispatch(
         )
         .await
     {
-        Ok(_) => Ok(()),
+        Ok(_) => Ok(true),
         Err(e) if matches!(e, Error::Capacity) || storage_exhausted(&e) => {
             // Capacity retries can belong to a paused attempt or a processing
             // tail with no pending SQL row. Retain ownership between turns.
             pending.insert(id.to_owned(), manager.continue_work()?);
-            Ok(())
+            Ok(true)
         }
         Err(Error::Conflict)
             if manager
@@ -257,7 +305,7 @@ async fn dispatch(
                 .get(id)
                 .is_some_and(|e| e.done.completed().is_none()) =>
         {
-            Ok(())
+            Ok(did_work)
         }
         Err(error) => Err(error),
     }

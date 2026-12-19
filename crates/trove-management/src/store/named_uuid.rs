@@ -23,18 +23,27 @@ impl ManagementStore {
     /// Reserve before publishing a side effect. Conflicting inserts across
     /// independent pools read back the original reservation after it commits.
     pub async fn reserve_named_uuid(&self, key: [u8; 32]) -> Result<String> {
-        match self.lookup_named_uuid(key).await {
-            Err(Error::NotFound) => {}
-            result => return result,
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            if let Some(model) = row::Entity::find_by_id(key.to_vec()).one(&tx).await? {
+                return identity(model);
+            }
+            row::Entity::insert(row::ActiveModel {
+                key: Set(key.to_vec()),
+                id: Set(Uuid::now_v7().as_bytes().to_vec()),
+            })
+            .on_conflict(OnConflict::column(row::Column::Key).do_nothing().to_owned())
+            .exec_without_returning(&tx)
+            .await?;
+            let model = row::Entity::find_by_id(key.to_vec())
+                .one(&tx)
+                .await?
+                .ok_or(Error::NotFound)?;
+            identity(model)
         }
-        row::Entity::insert(row::ActiveModel {
-            key: Set(key.to_vec()),
-            id: Set(Uuid::now_v7().as_bytes().to_vec()),
-        })
-        .on_conflict(OnConflict::column(row::Column::Key).do_nothing().to_owned())
-        .exec_without_returning(&self.connection)
-        .await?;
-        self.lookup_named_uuid(key).await
+        .await;
+        finish(tx, result).await
     }
 }
 

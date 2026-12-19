@@ -7,6 +7,8 @@ mod controls;
 mod dispatch;
 mod drain;
 pub use drain::DrainStatus;
+pub use scheduler::{AdoptedAccountGuard, AdoptedRunKind};
+pub use versions::StartupTimings;
 pub(crate) mod enrichment;
 pub(crate) mod execution;
 mod external;
@@ -62,6 +64,7 @@ impl Execution {
 }
 pub(crate) struct Admission {
     pub(crate) closed: bool,
+    pub(crate) paused: bool,
     drain: Option<drain::Lease>,
     work: TaskTracker,
     pub(crate) retentions: crate::placement::retention::admission::RetentionAdmission,
@@ -69,6 +72,37 @@ pub(crate) struct Admission {
     executions: BTreeMap<String, Execution>,
     delegated: BTreeMap<String, progress::DelegatedExecution>,
     delegated_settled_attempts: BTreeMap<String, u64>,
+}
+
+/// Join handles for the 5 background owner loops so `demote_owner()` and
+/// `prepare_handoff()` can stop and await all 5 to full quiescence without
+/// setting `admission.closed` or cancelling `process_stop`.
+#[derive(Default)]
+pub(crate) struct ActiveLoops {
+    pub(crate) dispatcher: Option<Completion<()>>,
+    pub(crate) inventory: Option<Completion<()>>,
+    pub(crate) maintenance: Option<Completion<()>>,
+    pub(crate) residency: Option<Completion<()>>,
+    pub(crate) scheduler: Option<(String, Completion<()>)>,
+}
+
+/// Summary returned by [`Management::prepare_handoff`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct HandoffQuiesceSummary {
+    pub active_detached_transfers: u64,
+    pub active_external: u64,
+    pub active_billing: u64,
+    pub drained_cleanly: bool,
+}
+
+/// Structured phase report returned by [`Management::activate_owner`].
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize)]
+pub struct ActivationReport {
+    pub epoch: u64,
+    pub artifact_verify_ms: u64,
+    pub binding_recover_ms: u64,
+    pub ready_ms: u64,
+    pub restored_bindings: u64,
 }
 pub(crate) type Completion<T> = Owned<std::result::Result<T, Failure>>;
 
@@ -289,17 +323,16 @@ use plugins::{PluginRegistry, RegisteredPlugin, RegisteredPlugins, RestartSpec};
 /// and finally its single logging owner.
 pub struct Management {
     pub store: ManagementStore,
+    self_weak: std::sync::OnceLock<std::sync::Weak<Self>>,
     processing: Arc<processing::ProcessingQueue>,
-    dispatcher: tokio::sync::mpsc::Sender<dispatch::Command>,
-    dispatcher_task: std::sync::OnceLock<Completion<()>>,
+    dispatcher: Mutex<Option<tokio::sync::mpsc::Sender<dispatch::Command>>>,
+    pub(crate) active_loops: Mutex<ActiveLoops>,
+    lifecycle_lock: tokio::sync::Mutex<()>,
     residency: versions::Residency,
     discovery_queries: TaskTracker,
-    account_inventory_task: std::sync::OnceLock<Completion<()>>,
-    pub(crate) maintenance_task: std::sync::OnceLock<Completion<()>>,
     pub(crate) maintenance_execution: Mutex<crate::maintenance::Execution>,
     pub(crate) placement_recovery: Mutex<Option<crate::placement::PlacementRecovery>>,
     admitted: tokio::sync::watch::Sender<()>,
-    scheduler: Mutex<Option<(String, Completion<()>)>>,
     pub(crate) subscription_accounts:
         Arc<Mutex<BTreeMap<String, scheduler::SubscriptionAccountSlot>>>,
     download_admission: Option<DownloadAdmission>,
@@ -316,7 +349,11 @@ pub struct Management {
     registry: PluginRegistry,
     pub(crate) diagnostics: crate::error::ProviderDiagnostics,
     pub(crate) admission: Mutex<Admission>,
+    /// Process-exit cancellation token (`process_stop`). Never cancelled on demotion.
     pub(crate) stop: CancellationToken,
+    /// Per-active-epoch child of `stop`, cancelled on `prepare_handoff` / `demote_owner`.
+    pub(crate) active_token: Mutex<Option<CancellationToken>>,
+    pub(crate) startup_timings: Mutex<Option<StartupTimings>>,
     pub(crate) failures: Arc<Mutex<Failures>>,
     pub(crate) browser_credential_states:
         Mutex<Option<tokio::sync::watch::Receiver<crate::browser_credentials::AutomaticSnapshot>>>,
@@ -347,15 +384,103 @@ impl Management {
     }
 
     fn scheduled_workspace(&self) -> Option<String> {
-        if self.stop.is_cancelled() {
+        if self.is_epoch_stopped() {
             return None;
         }
-        self.scheduler
+        self.active_loops
             .lock()
-            .expect("subscription scheduler")
+            .expect("management active loops")
+            .scheduler
             .as_ref()
             .filter(|(_, task)| task.completed().is_none())
             .map(|(workspace, _)| workspace.clone())
+    }
+
+    pub(crate) fn self_weak(&self) -> std::sync::Weak<Self> {
+        self.self_weak
+            .get()
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    pub(crate) fn is_owner_active(&self) -> bool {
+        !self.stop.is_cancelled()
+            && self
+                .active_token
+                .lock()
+                .expect("management active token")
+                .as_ref()
+                .is_some_and(|token| !token.is_cancelled())
+    }
+
+    pub(crate) fn is_epoch_stopped(&self) -> bool {
+        !self.is_owner_active()
+    }
+
+    pub(crate) fn current_active_token(&self) -> CancellationToken {
+        self.active_token
+            .lock()
+            .expect("management active token")
+            .clone()
+            .unwrap_or_else(|| {
+                let cancelled = CancellationToken::new();
+                cancelled.cancel();
+                cancelled
+            })
+    }
+
+    /// Return the latest disaggregated startup/activation timing snapshot.
+    pub fn startup_timings(&self) -> Option<StartupTimings> {
+        *self
+            .startup_timings
+            .lock()
+            .expect("management startup timings")
+    }
+
+    /// Remove a live adopted command from the skip set once its detached
+    /// transfer settles or is relinquished.
+    pub fn unregister_adopted_command(&self, command_id: &str) {
+        self.store.unregister_adopted_command(command_id);
+    }
+
+    /// Construct a standby `Management` instance that does NOT spawn any of the
+    /// 5 background loops (`dispatcher`, `inventory`, `maintenance`, `residency`,
+    /// `scheduler`) and keeps admission paused until [`Management::activate_owner`]
+    /// promotes it under an active writer epoch.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_standby(
+        store: ManagementStore,
+        platform: Arc<Store>,
+        ingest: Arc<IngestRuntime>,
+        host: Arc<Host>,
+        routes: Option<Arc<RouteRuntime>>,
+        logging: Arc<Logging>,
+        download_admission: Option<DownloadAdmission>,
+        scratch_admission: Option<Arc<ScratchAdmission>>,
+    ) -> Arc<Self> {
+        let stop = CancellationToken::new();
+        let diagnostics = crate::error::ProviderDiagnostics::default();
+        let registry = PluginRegistry::new(
+            host.clone(),
+            logging.clone(),
+            diagnostics.clone(),
+            store.clock(),
+            stop.clone(),
+        );
+        Self::build(
+            store,
+            platform,
+            ingest,
+            host,
+            routes,
+            logging,
+            download_admission,
+            scratch_admission,
+            diagnostics,
+            registry,
+            stop,
+            true,
+        )
     }
 
     pub fn new_with_download_admission(
@@ -411,6 +536,7 @@ impl Management {
             diagnostics,
             registry,
             stop,
+            false,
         )
     }
 
@@ -449,6 +575,7 @@ impl Management {
             diagnostics,
             registry,
             stop,
+            false,
         )
     }
 
@@ -465,21 +592,20 @@ impl Management {
         diagnostics: crate::error::ProviderDiagnostics,
         registry: PluginRegistry,
         stop: CancellationToken,
+        standby: bool,
     ) -> Arc<Self> {
-        let (dispatcher, receiver) = tokio::sync::mpsc::channel(128);
         let plugins = registry.plugins.clone();
         let this = Arc::new(Self {
             store,
-            dispatcher,
-            dispatcher_task: Default::default(),
+            self_weak: std::sync::OnceLock::new(),
+            dispatcher: Mutex::new(None),
+            active_loops: Mutex::new(ActiveLoops::default()),
+            lifecycle_lock: tokio::sync::Mutex::new(()),
             residency: Default::default(),
             discovery_queries: TaskTracker::new(),
-            account_inventory_task: Default::default(),
-            maintenance_task: Default::default(),
             maintenance_execution: Default::default(),
             placement_recovery: Default::default(),
             admitted: tokio::sync::watch::channel(()).0,
-            scheduler: Mutex::new(None),
             subscription_accounts: Arc::new(Mutex::new(BTreeMap::new())),
             processing: Arc::new(processing::ProcessingQueue::new()),
             platform,
@@ -497,6 +623,7 @@ impl Management {
             diagnostics,
             admission: Mutex::new(Admission {
                 closed: false,
+                paused: standby,
                 drain: None,
                 work: TaskTracker::new(),
                 retentions: Default::default(),
@@ -506,20 +633,333 @@ impl Management {
                 delegated_settled_attempts: BTreeMap::new(),
             }),
             stop,
+            active_token: Mutex::new(None),
+            startup_timings: Mutex::new(None),
             failures: Default::default(),
             browser_credential_states: Mutex::new(None),
             enrichment: Default::default(),
         });
-        let _ = this.dispatcher_task.set(owned(
-            dispatch::run(Arc::downgrade(&this), this.stop.clone(), receiver),
-            "dispatch_jobs",
-            &this.logging,
-            this.failures.clone(),
-        ));
+        let _ = this.self_weak.set(Arc::downgrade(&this));
         this.residency.attach(&this);
-        this.start_account_inventory_schedule();
-        this.start_maintenance();
+        if !standby {
+            let epoch_stop = this.stop.child_token();
+            *this.active_token.lock().expect("management active token") = Some(epoch_stop.clone());
+            this.start_dispatcher_loop(&epoch_stop);
+            let mut loops = this.active_loops.lock().expect("management active loops");
+            loops.inventory = Some(this.spawn_account_inventory_schedule(epoch_stop.clone()));
+            loops.maintenance = Some(this.spawn_maintenance(epoch_stop));
+        }
         this
+    }
+
+    fn start_dispatcher_loop(self: &Arc<Self>, stop: &CancellationToken) {
+        let (tx, rx) = tokio::sync::mpsc::channel(128);
+        *self.dispatcher.lock().expect("management dispatcher") = Some(tx);
+        let task = owned(
+            dispatch::run(Arc::downgrade(self), stop.clone(), rx),
+            "dispatch_jobs",
+            &self.logging,
+            self.failures.clone(),
+        );
+        self.active_loops
+            .lock()
+            .expect("management active loops")
+            .dispatcher = Some(task);
+    }
+
+    async fn stop_active_loops(&self, deadline: Option<tokio::time::Instant>) -> bool {
+        if let Some(token) = self
+            .active_token
+            .lock()
+            .expect("management active token")
+            .take()
+        {
+            token.cancel();
+        }
+        *self.dispatcher.lock().expect("management dispatcher") = None;
+        let loops = std::mem::take(
+            &mut *self
+                .active_loops
+                .lock()
+                .expect("management active loops"),
+        );
+        let tasks = [
+            loops.dispatcher,
+            loops.residency,
+            loops.inventory,
+            loops.maintenance,
+            loops.scheduler.map(|(_, task)| task),
+        ];
+        let mut all_joined = true;
+        for task in tasks.into_iter().flatten() {
+            let joined = match deadline {
+                Some(at) => match tokio::time::timeout_at(at, self.join_owned(task)).await {
+                    Ok(()) => true,
+                    Err(_) => false,
+                },
+                None => {
+                    self.join_owned(task).await;
+                    true
+                }
+            };
+            if !joined {
+                all_joined = false;
+            }
+        }
+        all_joined
+    }
+
+    /// Reversible rolling-handoff preparation on the outgoing active owner:
+    /// pauses new admission without sealing `process_stop`, stops all 5
+    /// `ActiveLoops`, waits (up to `timeout_ms`) for short atomic critical
+    /// sections (external `dispatch_fenced`, in-flight billing cancels,
+    /// maintenance turn completion) WITHOUT waiting for detached transfers,
+    /// flushes pending provider holds, and closes open non-detached provider windows.
+    pub async fn prepare_handoff(&self, timeout_ms: u64) -> Result<HandoffQuiesceSummary> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        if self.stop.is_cancelled() {
+            return Err(Error::Closed);
+        }
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
+        {
+            let mut admission = self.admission.lock().expect("management admission");
+            if admission.closed {
+                return Err(Error::Closed);
+            }
+            admission.paused = true;
+        }
+        let loops_stopped = self.stop_active_loops(Some(deadline)).await;
+
+        let mut active_external;
+        let mut active_billing;
+        let mut active_detached_transfers;
+        let mut maintenance_busy;
+        loop {
+            let counts = self.store.drain_counts_detailed().await?;
+            let in_memory_external = self
+                .admission
+                .lock()
+                .expect("management admission")
+                .external
+                .running() as u64;
+            let adopted_count = self
+                .store
+                .adopted_commands
+                .lock()
+                .expect("adopted commands")
+                .len() as u64;
+            active_external = in_memory_external.max(counts.external_dispatch_fenced);
+            active_billing = counts.billing_cancel_fenced;
+            active_detached_transfers = adopted_count.max(counts.running_ingest_jobs);
+            maintenance_busy = self
+                .maintenance_execution
+                .lock()
+                .expect("maintenance execution")
+                .is_busy();
+            if active_external == 0 && active_billing == 0 && !maintenance_busy {
+                break;
+            }
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let step = (deadline - now).min(Duration::from_millis(10));
+            tokio::time::sleep(step).await;
+        }
+
+        // Always flush pending hold writes and close open non-detached provider
+        // windows during handoff preparation, even when the critical-section
+        // wait loop reached `timeout_ms` due to remaining external/billing RPCs.
+        let holds_drained = match self.store.drain_provider_calls_for_handoff().await {
+            Ok(()) => true,
+            Err(error) if error.is_fenced() => true,
+            Err(error) => return Err(error),
+        };
+
+        Ok(HandoffQuiesceSummary {
+            active_detached_transfers,
+            active_external,
+            active_billing,
+            drained_cleanly: loops_stopped
+                && active_external == 0
+                && active_billing == 0
+                && !maintenance_busy
+                && holds_drained,
+        })
+    }
+
+    /// Reopen admission and restart all 5 `ActiveLoops` if a rolling handoff
+    /// is aborted before the candidate host promotes the writer epoch.
+    pub async fn resume_from_handoff(&self, workspace_id: &str) -> Result<()> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        if self.stop.is_cancelled() {
+            return Err(Error::Closed);
+        }
+        self.store.verify_sidecar_writable().await?;
+        self.store.hydrate_active_holds().await?;
+        let owner = self.self_weak().upgrade().ok_or(Error::Closed)?;
+        let epoch_stop = self.stop.child_token();
+        *self.active_token.lock().expect("management active token") = Some(epoch_stop.clone());
+        {
+            let mut admission = self.admission.lock().expect("management admission");
+            if admission.closed {
+                return Err(Error::Closed);
+            }
+            admission.paused = false;
+        }
+        owner.start_dispatcher_loop(&epoch_stop);
+        {
+            let mut loops = self.active_loops.lock().expect("management active loops");
+            loops.inventory = Some(owner.spawn_account_inventory_schedule(epoch_stop.clone()));
+            loops.maintenance = Some(owner.spawn_maintenance(epoch_stop.clone()));
+            if self.residency.is_catalog_installed() {
+                loops.residency = Some(self.residency.spawn_loop(self, epoch_stop.clone()));
+            }
+        }
+        owner.start_scheduler(workspace_id);
+        self.store.schedule_changed.notify_one();
+        self.store.inventory_wake.notify_one();
+        Ok(())
+    }
+
+    /// Promote a standby or demoted `Management` instance to active ownership
+    /// at monotonic writer epoch `epoch`, clearing stale in-memory caches,
+    /// re-hydrating persisted SQL provider holds, running safe post-fence
+    /// recovery (skipping live `adopted_command_ids`), and starting all 5 `ActiveLoops`.
+    pub async fn activate_owner(
+        &self,
+        workspace_id: &str,
+        epoch: u64,
+        adopted_command_ids: &std::collections::BTreeSet<String>,
+    ) -> Result<ActivationReport> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        let activation_started = std::time::Instant::now();
+        if self.stop.is_cancelled() {
+            return Err(Error::Closed);
+        }
+        let expected_epoch = i64::try_from(epoch).map_err(|_| Error::Invalid("writer epoch"))?;
+        match self.store.writer_fence() {
+            weft_storage::WriterFence::Active {
+                epoch: active_epoch,
+                ..
+            } if active_epoch == expected_epoch => {}
+            _ => return Err(Error::Fenced),
+        }
+        self.store.verify_sidecar_writable().await?;
+
+        let _ = self.stop_active_loops(None).await;
+
+        // Clear stale in-memory caches and hydrate persisted SQL provider holds
+        // so 429 / Retry-After deadlines from previous generations stay enforced.
+        self.store.paid_inventory.clear();
+        self.store.hydrate_active_holds().await?;
+        self.store.set_adopted_commands(adopted_command_ids);
+
+        // Safe post-fence recovery under the newly active writer epoch.
+        self.store.recover_dispatches_on_owner_start().await?;
+        self.store.expire_recently_deleted_now().await?;
+        self.reconcile_route_attempts().await?;
+
+        let owner = self.self_weak().upgrade().ok_or(Error::Closed)?;
+        let epoch_stop = self.stop.child_token();
+        *self.active_token.lock().expect("management active token") = Some(epoch_stop.clone());
+        {
+            let mut admission = self.admission.lock().expect("management admission");
+            if admission.closed {
+                return Err(Error::Closed);
+            }
+            admission.paused = false;
+        }
+        owner.start_dispatcher_loop(&epoch_stop);
+
+        // Run one batched binding-recovery pass across currently registered plugins
+        // (skipping live adopted detached commands).
+        let recover_started = std::time::Instant::now();
+        let plugin_ids: std::collections::BTreeSet<String> = self
+            .plugins
+            .lock()
+            .await
+            .current
+            .keys()
+            .cloned()
+            .collect();
+        let has_placement_recovery = self
+            .placement_recovery
+            .lock()
+            .expect("placement recovery")
+            .is_some();
+        let restored_bindings = if !plugin_ids.is_empty() {
+            self.dispatch_restored(dispatch::Recovery::Restored(plugin_ids))
+                .await?
+        } else if has_placement_recovery {
+            self.dispatch_restored(dispatch::Recovery::Placement)
+                .await?
+        } else {
+            0
+        };
+        let binding_recover_ms = recover_started.elapsed().as_millis() as u64;
+
+        {
+            let mut loops = self.active_loops.lock().expect("management active loops");
+            loops.inventory = Some(owner.spawn_account_inventory_schedule(epoch_stop.clone()));
+            loops.maintenance = Some(owner.spawn_maintenance(epoch_stop.clone()));
+            if self.residency.is_catalog_installed() {
+                loops.residency = Some(self.residency.spawn_loop(self, epoch_stop.clone()));
+            }
+        }
+        owner.start_scheduler(workspace_id);
+        self.store.schedule_changed.notify_one();
+        self.store.inventory_wake.notify_one();
+        self.store.notify_storage_changed().await?;
+
+        let ready_ms = activation_started.elapsed().as_millis() as u64;
+        let artifact_verify_ms = {
+            let mut timings = self
+                .startup_timings
+                .lock()
+                .expect("management startup timings");
+            if let Some(current) = timings.as_mut() {
+                current.binding_recover_ms = binding_recover_ms;
+                current.ready_ms = current.artifact_verify_ms.saturating_add(ready_ms);
+                current.artifact_verify_ms
+            } else {
+                0
+            }
+        };
+        tracing::info!(
+            target: "trove::management",
+            epoch,
+            artifact_verify_ms,
+            binding_recover_ms,
+            ready_ms,
+            restored_bindings,
+            "management owner activated"
+        );
+        Ok(ActivationReport {
+            epoch,
+            artifact_verify_ms,
+            binding_recover_ms,
+            ready_ms,
+            restored_bindings,
+        })
+    }
+
+    /// Demote an active owner back to read-only standby: cancels `active_token`,
+    /// awaits all 5 `ActiveLoops` to full quiescence, switches `ManagementStore`
+    /// to `WriterFence::ReadOnly`, and pauses admission without cancelling
+    /// `process_stop` or setting irreversible `admission.closed = true`.
+    pub async fn demote_owner(&self) -> Result<()> {
+        let _lifecycle = self.lifecycle_lock.lock().await;
+        {
+            let mut admission = self.admission.lock().expect("management admission");
+            admission.paused = true;
+        }
+        let _ = self.stop_active_loops(None).await;
+        self.close_enrichment().await;
+        self.store.clear_adopted_state();
+        self.store
+            .set_writer_fence(weft_storage::WriterFence::ReadOnly);
+        Ok(())
     }
 
     /// Reclaim persisted route attempt fences for settled or ephemeral requests while
@@ -837,14 +1277,18 @@ impl Management {
         let (results, committed_ids) = owned_commit.await.map_err(|_| Error::WorkerLost)??;
         cancel_guard.disarm();
 
-        for plugin_id in &committed_ids {
-            if let Err(error) = self.dispatch_recovery(Some(plugin_id.clone())).await {
-                let mut err = Err(error);
-                for id in &committed_ids {
-                    err = Error::combine(err, self.remove_registered_plugin(id).await);
-                }
-                return err;
+        let committed_set: std::collections::BTreeSet<String> =
+            committed_ids.iter().cloned().collect();
+        if !committed_set.is_empty()
+            && let Err(error) = self
+                .dispatch_restored(dispatch::Recovery::Restored(committed_set))
+                .await
+        {
+            let mut err = Err(error);
+            for id in &committed_ids {
+                err = Error::combine(err, self.remove_registered_plugin(id).await);
             }
+            return err;
         }
         self.store.schedule_changed.notify_one();
         if let Err(error) = self.store.notify_storage_changed().await {
@@ -975,8 +1419,14 @@ impl Management {
     }
     pub async fn submit(&self, input: Submit) -> Result<Job> {
         let work = self.admit_work()?;
+        let dispatcher = self
+            .dispatcher
+            .lock()
+            .expect("management dispatcher")
+            .clone()
+            .ok_or(Error::Closed)?;
         let (reply, response) = tokio::sync::oneshot::channel();
-        self.dispatcher
+        dispatcher
             .send(dispatch::Command::Submit(input, reply, work))
             .await
             .map_err(|_| Error::Closed)?;
@@ -988,12 +1438,19 @@ impl Management {
             plugin.map_or(dispatch::Recovery::Placement, dispatch::Recovery::Plugin),
         )
         .await
+        .map(|_| ())
     }
 
-    async fn dispatch_restored(&self, plugin: dispatch::Recovery) -> Result<()> {
+    async fn dispatch_restored(&self, plugin: dispatch::Recovery) -> Result<u64> {
         let work = self.continue_work()?;
+        let dispatcher = self
+            .dispatcher
+            .lock()
+            .expect("management dispatcher")
+            .clone()
+            .ok_or(Error::Closed)?;
         let (reply, response) = tokio::sync::oneshot::channel();
-        self.dispatcher
+        dispatcher
             .send(dispatch::Command::Recover(plugin, reply, work))
             .await
             .map_err(|_| Error::Closed)?;
@@ -1865,26 +2322,7 @@ impl Management {
         }
         // Accepted integration workers first drain their original Action/weft-ingest
         // work and routes. Product ownership closes shared services afterwards.
-        if let Some(dispatcher) = self.dispatcher_task.get() {
-            self.join_owned(dispatcher.clone()).await;
-        }
-        if let Some(sweeper) = self.residency.task.get() {
-            self.join_owned(sweeper.clone()).await;
-        }
-        if let Some(inventory) = self.account_inventory_task.get() {
-            self.join_owned(inventory.clone()).await;
-        }
-        if let Some(maintenance) = self.maintenance_task.get() {
-            self.join_owned(maintenance.clone()).await;
-        }
-        let scheduler = self
-            .scheduler
-            .lock()
-            .expect("subscription scheduler")
-            .clone();
-        if let Some((_, scheduler)) = scheduler {
-            self.join_owned(scheduler).await;
-        }
+        let _ = self.stop_active_loops(None).await;
         self.discovery_queries.close();
         self.discovery_queries.wait().await;
         self.close_external().await;

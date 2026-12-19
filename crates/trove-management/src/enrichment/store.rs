@@ -197,11 +197,18 @@ fn system_clock() -> Arc<dyn Fn() -> i64 + Send + Sync> {
     })
 }
 
+#[derive(Clone)]
+struct EnrichmentFence {
+    connection: DatabaseConnection,
+    writer_fence: Arc<std::sync::RwLock<weft_storage::WriterFence>>,
+}
+
 /// Independent local SQLite persistence handle for `<data_root>/enrichment.sqlite`.
 #[derive(Clone)]
 pub struct EnrichmentStore {
     connection: DatabaseConnection,
     clock: Arc<dyn Fn() -> i64 + Send + Sync>,
+    fence: Option<EnrichmentFence>,
 }
 
 impl EnrichmentStore {
@@ -250,7 +257,33 @@ impl EnrichmentStore {
         let connection = Database::connect(options).await?;
         let clock = system_clock();
         schema::open_and_validate(&connection, (clock)()).await?;
-        Ok(Self { connection, clock })
+        Ok(Self {
+            connection,
+            clock,
+            fence: None,
+        })
+    }
+
+    /// Guard all local `enrichment.sqlite` writes with the management store's
+    /// monotonic writer-epoch fence.
+    pub fn with_management_fence(mut self, store: &crate::ManagementStore) -> Self {
+        self.fence = Some(EnrichmentFence {
+            connection: store.connection.clone(),
+            writer_fence: store.writer_fence.clone(),
+        });
+        self
+    }
+
+    async fn ensure_writable(&self) -> Result<()> {
+        let Some(fence) = &self.fence else {
+            return Ok(());
+        };
+        let current = fence
+            .writer_fence
+            .read()
+            .expect("enrichment writer fence")
+            .clone();
+        crate::store::verify_sidecar_fence_on(&fence.connection, &current).await
     }
 
     /// Override the wall clock (for deterministic TTL/cooldown tests).
@@ -279,6 +312,7 @@ impl EnrichmentStore {
         route_policy_json: &str,
         options_json: &str,
     ) -> Result<run::Model> {
+        self.ensure_writable().await?;
         let now = self.now_ms();
         let run_id = uuid::Uuid::now_v7().to_string();
         let active = run::ActiveModel {
@@ -336,6 +370,7 @@ impl EnrichmentStore {
         last_error: Option<Option<String>>,
         delta: &RunStatsDelta,
     ) -> Result<run::Model> {
+        self.ensure_writable().await?;
         let tx = self.connection.begin().await?;
         let current = run::Entity::find_by_id(run_id)
             .one(&tx)
@@ -388,6 +423,7 @@ impl EnrichmentStore {
         delta: &RunStatsDelta,
     ) -> Result<(run::Model, bool)> {
         use sea_orm::sea_query::Expr;
+        self.ensure_writable().await?;
         let tx = self.connection.begin().await?;
         let current = run::Entity::find_by_id(run_id)
             .one(&tx)
@@ -443,6 +479,7 @@ impl EnrichmentStore {
     /// Atomically mark a non-terminal run as `cancelled` inside a transaction.
     pub async fn cancel_run_if_not_terminal(&self, run_id: &str) -> Result<run::Model> {
         use sea_orm::sea_query::Expr;
+        self.ensure_writable().await?;
         let tx = self.connection.begin().await?;
         let _ = run::Entity::find_by_id(run_id)
             .one(&tx)
@@ -471,6 +508,7 @@ impl EnrichmentStore {
         conflict_count: i64,
         skipped_locked_count: i64,
     ) -> Result<run::Model> {
+        self.ensure_writable().await?;
         let current = self.require_run(run_id).await?;
         let mut active: run::ActiveModel = current.into();
         active.conflict_count = Set(conflict_count);
@@ -484,6 +522,7 @@ impl EnrichmentStore {
         run_id: &str,
         active_scopes: &BTreeMap<String, String>,
     ) -> Result<run::Model> {
+        self.ensure_writable().await?;
         let current = self.require_run(run_id).await?;
         let json = serde_json::to_string(active_scopes).map_err(|_| Error::Schema)?;
         let mut active: run::ActiveModel = current.into();
@@ -497,6 +536,7 @@ impl EnrichmentStore {
         run_id: &str,
         preview_generation: i64,
     ) -> Result<run::Model> {
+        self.ensure_writable().await?;
         let current = self.require_run(run_id).await?;
         let mut active: run::ActiveModel = current.into();
         active.preview_generation = Set(preview_generation);
@@ -519,6 +559,7 @@ impl EnrichmentStore {
         status: &str,
         derived_keys_json: &str,
     ) -> Result<target::Model> {
+        self.ensure_writable().await?;
         let now = self.now_ms();
         if let Some(existing) = target::Entity::find()
             .filter(target::Column::RunId.eq(run_id))
@@ -577,6 +618,7 @@ impl EnrichmentStore {
         work_item_id: &str,
         status: &str,
     ) -> Result<()> {
+        self.ensure_writable().await?;
         if let Some(existing) = self.get_target(run_id, work_item_id).await? {
             let mut active: target::ActiveModel = existing.into();
             active.status = Set(status.to_owned());
@@ -660,6 +702,7 @@ impl EnrichmentStore {
     }
 
     pub async fn put_fetch_cache(&self, write: FetchCacheWrite) -> Result<String> {
+        self.ensure_writable().await?;
         let cache_key = compute_fetch_cache_key(
             &write.provider_id,
             write.capability_version,
@@ -731,6 +774,7 @@ impl EnrichmentStore {
         patch_json: &str,
         candidate_digest: &str,
     ) -> Result<candidate::Model> {
+        self.ensure_writable().await?;
         // Deduplicate identical `(run_id, work_item_id, auth_scope, candidate_digest)` cleanly.
         if let Some(existing) = candidate::Entity::find()
             .filter(candidate::Column::RunId.eq(run_id))
@@ -774,6 +818,7 @@ impl EnrichmentStore {
         recommendation: &str,
         penalty_breakdown_json: &str,
     ) -> Result<()> {
+        self.ensure_writable().await?;
         let Some(existing) = candidate::Entity::find_by_id(candidate_id.to_owned())
             .one(&self.connection)
             .await?
@@ -851,6 +896,7 @@ impl EnrichmentStore {
         overruled_json: &str,
         decided_by: &str,
     ) -> Result<decision::Model> {
+        self.ensure_writable().await?;
         let now = self.now_ms();
         if let Some(existing) = decision::Entity::find()
             .filter(decision::Column::RunId.eq(run_id))
@@ -901,6 +947,7 @@ impl EnrichmentStore {
         work_item_id: &str,
         before_generation: i64,
     ) -> Result<()> {
+        self.ensure_writable().await?;
         decision::Entity::delete_many()
             .filter(decision::Column::RunId.eq(run_id))
             .filter(decision::Column::WorkItemId.eq(work_item_id))
@@ -960,6 +1007,7 @@ impl EnrichmentStore {
         field_path: &str,
         candidate_digest: &str,
     ) -> Result<()> {
+        self.ensure_writable().await?;
         let model = rejected_digest::ActiveModel {
             work_item_id: Set(work_item_id.to_owned()),
             field_path: Set(field_path.to_owned()),
@@ -991,6 +1039,7 @@ impl EnrichmentStore {
         field_path: &str,
         candidate_digest: &str,
     ) -> Result<()> {
+        self.ensure_writable().await?;
         rejected_digest::Entity::delete_by_id((
             work_item_id.to_owned(),
             field_path.to_owned(),
@@ -1025,6 +1074,7 @@ impl EnrichmentStore {
         work_item_id: &str,
         field_paths: &[String],
     ) -> Result<()> {
+        self.ensure_writable().await?;
         let now = self.now_ms();
         for path in field_paths {
             if let Some(row) = self.get_decision(run_id, work_item_id, path).await? {
@@ -1063,6 +1113,7 @@ impl EnrichmentStore {
         source_tier: MetadataSourceTier,
         confidence_bps: u16,
     ) -> Result<()> {
+        self.ensure_writable().await?;
         let now = self.now_ms();
         let model = field_owner::ActiveModel {
             work_item_id: Set(work_item_id.to_owned()),
@@ -1109,6 +1160,7 @@ impl EnrichmentStore {
         body_payload_blake3: Option<&str>,
         body_text: Option<&str>,
     ) -> Result<apply_intent::Model> {
+        self.ensure_writable().await?;
         let now = self.now_ms();
         let active = apply_intent::ActiveModel {
             intent_id: Set(uuid::Uuid::now_v7().to_string()),
@@ -1148,6 +1200,7 @@ impl EnrichmentStore {
         owner_writes: &[FieldOwnerWrite],
         target_status: Option<&str>,
     ) -> Result<()> {
+        self.ensure_writable().await?;
         let now = self.now_ms();
         let tx = self.connection.begin().await?;
         let res: Result<()> = async {
@@ -1244,6 +1297,7 @@ impl EnrichmentStore {
         owner_writes: &[FieldOwnerWrite],
         target_status: &str,
     ) -> Result<()> {
+        self.ensure_writable().await?;
         let now = self.now_ms();
         let tx = self.connection.begin().await?;
         let res: Result<()> = async {
@@ -1320,6 +1374,7 @@ impl EnrichmentStore {
         target_body_item_id: Option<Option<String>>,
         last_error: Option<Option<String>>,
     ) -> Result<apply_intent::Model> {
+        self.ensure_writable().await?;
         let current = apply_intent::Entity::find_by_id(intent_id.to_owned())
             .one(&self.connection)
             .await?

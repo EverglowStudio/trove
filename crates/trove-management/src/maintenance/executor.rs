@@ -29,11 +29,16 @@ pub(crate) struct Execution {
     inputs: BTreeMap<(Uuid, String), Arc<Frozen>>,
 }
 
+impl Execution {
+    pub(crate) fn is_busy(&self) -> bool {
+        self.current.is_some()
+    }
+}
+
 impl Management {
-    pub(crate) fn start_maintenance(self: &Arc<Self>) {
+    pub(crate) fn spawn_maintenance(self: &Arc<Self>, stop: HostStop) -> crate::runtime::Completion<()> {
         let owner = Arc::downgrade(self);
-        let stop = self.stop.clone();
-        let task = owned(
+        owned(
             async move {
                 let mut tick = tokio::time::interval(TICK);
                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -47,6 +52,7 @@ impl Management {
                     };
                     if let Err(error) = Box::pin(owner.maintenance_tick(&stop)).await
                         && !stop.is_cancelled()
+                        && !error.is_fenced()
                     {
                         Failure::record(error, "maintenance_tick");
                     }
@@ -56,8 +62,7 @@ impl Management {
             "maintenance",
             &self.logging,
             self.failures.clone(),
-        );
-        let _ = self.maintenance_task.set(task);
+        )
     }
 
     pub async fn maintenance(&self, command: Command) -> Result<Reply> {

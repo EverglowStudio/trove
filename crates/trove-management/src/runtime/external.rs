@@ -54,6 +54,7 @@ impl ExternalAdmission {
 
 #[derive(Clone)]
 struct Worker {
+    owner: std::sync::Weak<Management>,
     platform: Arc<Store>,
     download_admission: Option<DownloadAdmission>,
     scratch_admission: Option<Arc<ScratchAdmission>>,
@@ -159,6 +160,7 @@ impl Management {
         }
         let cancel = self.stop.child_token();
         let worker = Worker {
+            owner: self.self_weak(),
             platform: self.platform.clone(),
             download_admission: self.download_admission.clone(),
             scratch_admission: self.scratch_admission.clone(),
@@ -605,6 +607,14 @@ impl Worker {
     async fn bound_client(&self, provider: &str, artifact: Option<&str>) -> Result<Client> {
         if self.cancel.is_cancelled() {
             return Err(Error::Closed);
+        }
+        if let Some(artifact) = artifact
+            && let Some(owner) = self.owner.upgrade()
+            && self.plugins.lock().await.version(provider, artifact).is_none()
+        {
+            owner
+                .ensure_plugin_generation(provider, artifact, store::BUILTIN)
+                .await?;
         }
         let (handle, _) = self.registry.resolve(provider, artifact).await?;
         let attempt = Attempt::new(Uuid::now_v7().to_string(), 1)?;

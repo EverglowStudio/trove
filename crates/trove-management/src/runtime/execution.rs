@@ -584,7 +584,7 @@ async fn run(
             (&input.call_diagnostics, input.start.account_id.as_deref())
         {
             prepared.calls = Some(
-                store::provider_calls::ProviderCalls::for_subscription(
+                store::provider_calls::ProviderCalls::attach(
                     &store,
                     &binding.request.space.workspace_id,
                     &binding.request.plugin_id,

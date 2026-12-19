@@ -25,7 +25,10 @@ pub(super) async fn watch(
         let Ok(library) = store.library(workspace) else {
             continue;
         };
-        if let Err(error) = refresh(store, platform, &library, &mut cursor, stop).await {
+        if let Err(error) = refresh(store, platform, &library, &mut cursor, stop).await
+            && !stop.is_cancelled()
+            && !error.is_fenced()
+        {
             Failure::record(error, "discover_subscriptions");
         }
     }

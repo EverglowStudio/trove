@@ -2598,8 +2598,9 @@ impl ManagementStore {
                     }
                     return Ok(Some(run.command_id));
                 }
+                let frozen = PairProcess::frozen(self, db, &run).await?;
                 if kind.conflicts(RunKind::stored(db, &state, &run, account_id).await?)
-                    || process != Some(&PairProcess::frozen(self, db, &run).await?)
+                    || !PairProcess::matches(process, Some(&frozen))
                 {
                     return Ok(Some(run.command_id));
                 }
@@ -2713,11 +2714,19 @@ impl ManagementStore {
                 .await?
                 .ok_or(Error::Schema)?;
             if reuse && let Some(account) = selectors(&current)?.account_id {
-                if records::provider_hold_until(&tx, &row.workspace_id, &row.provider_id, &account)
-                    .await?
-                    .is_some_and(|until| until > now)
+                if let Some(until) =
+                    records::provider_hold_until(&tx, &row.workspace_id, &row.provider_id, &account)
+                        .await?
                 {
-                    return Ok(false);
+                    if until > now {
+                        self.observe_provider_hold(
+                            &row.workspace_id,
+                            &row.provider_id,
+                            &account,
+                            until,
+                        )?;
+                        return Ok(false);
+                    }
                 }
                 // A remote pull's binding targets the publisher, not its assignee.
                 let kind = RunKind::recovery(

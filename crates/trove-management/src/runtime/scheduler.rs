@@ -42,11 +42,56 @@ enum CheckOutcome {
     Settled,
 }
 
+/// Kind of live detached transfer adopted from a previous host generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AdoptedRunKind {
+    Ordinary,
+    History,
+    Exclusive,
+}
+
+impl From<AdoptedRunKind> for RunKind {
+    fn from(value: AdoptedRunKind) -> Self {
+        match value {
+            AdoptedRunKind::Ordinary => RunKind::Ordinary,
+            AdoptedRunKind::History => RunKind::History,
+            AdoptedRunKind::Exclusive => RunKind::Exclusive,
+        }
+    }
+}
+
+/// Holds an account execution lane for a live detached transfer adopted across
+/// a rolling host swap. Releasing or dropping frees the lane and wakes waiters.
+pub struct AdoptedAccountGuard {
+    guard: AccountRunGuard,
+    subscription_item_id: String,
+    adopted_subscriptions: Arc<Mutex<BTreeSet<String>>>,
+}
+
+impl AdoptedAccountGuard {
+    pub fn release(mut self) {
+        self.release_inner();
+    }
+
+    fn release_inner(&mut self) {
+        self.adopted_subscriptions
+            .lock()
+            .expect("adopted subscriptions")
+            .remove(&self.subscription_item_id);
+        self.guard.release_inner();
+    }
+}
+
+impl Drop for AdoptedAccountGuard {
+    fn drop(&mut self) {
+        self.release_inner();
+    }
+}
+
 /// At most one ordinary and one automatic history run, never on the same subscription.
 #[derive(Default)]
 pub(crate) struct SubscriptionAccountSlot {
-    pub(super) owners: BTreeMap<String, RunKind>,
-    pub(super) process: Option<PairProcess>,
+    pub(super) owners: BTreeMap<String, (RunKind, Option<PairProcess>)>,
     waiters: bool,
 }
 
@@ -55,17 +100,13 @@ impl SubscriptionAccountSlot {
         if self.owners.contains_key(id) {
             return false;
         }
-        if self.owners.is_empty() {
-            self.process = process.cloned();
-        } else if self
-            .owners
-            .values()
-            .any(|other| kind.conflicts_in(process, *other, self.process.as_ref()))
-        {
+        if self.owners.values().any(|(other_kind, other_process)| {
+            kind.conflicts_in(process, *other_kind, other_process.as_ref())
+        }) {
             self.waiters = true;
             return false;
         }
-        self.owners.insert(id.to_owned(), kind);
+        self.owners.insert(id.to_owned(), (kind, process.cloned()));
         true
     }
 }
@@ -258,6 +299,7 @@ impl BlockedCommand {
         if let Some((code, label)) = self.pending_status.as_ref() {
             match record_projection_error(store, &self.command_id, *code, label).await {
                 Ok(()) => self.pending_status = None,
+                Err(error) if error.is_fenced() => {}
                 Err(error) => {
                     Failure::record(error, "record_projection_error");
                 }
@@ -266,28 +308,35 @@ impl BlockedCommand {
     }
 }
 
-async fn record_projection_error(
+pub(crate) async fn record_projection_error(
     store: &ManagementStore,
     command: &str,
     code: i32,
     label: &str,
 ) -> Result<()> {
-    runs::Entity::update_many()
-        .col_expr(runs::Column::State, Expr::val("projecting"))
-        .col_expr(runs::Column::Error, Expr::val(code))
-        .col_expr(
-            runs::Column::DiagnosticLabel,
-            sea_orm::sea_query::Func::coalesce([
-                Expr::col(runs::Column::DiagnosticLabel),
-                Expr::val(label),
-            ])
-            .into(),
-        )
-        .col_expr(runs::Column::Failed, Expr::val(1i64))
-        .filter(runs::Column::CommandId.eq(command))
-        .filter(runs::Column::FinishedAtMs.is_null())
-        .exec(&store.connection)
-        .await?;
+    let tx = store.begin().await?;
+    let result = async {
+        ManagementStore::lock(&tx).await?;
+        runs::Entity::update_many()
+            .col_expr(runs::Column::State, Expr::val("projecting"))
+            .col_expr(runs::Column::Error, Expr::val(code))
+            .col_expr(
+                runs::Column::DiagnosticLabel,
+                sea_orm::sea_query::Func::coalesce([
+                    Expr::col(runs::Column::DiagnosticLabel),
+                    Expr::val(label),
+                ])
+                .into(),
+            )
+            .col_expr(runs::Column::Failed, Expr::val(1i64))
+            .filter(runs::Column::CommandId.eq(command))
+            .filter(runs::Column::FinishedAtMs.is_null())
+            .exec(&tx)
+            .await?;
+        Ok(())
+    }
+    .await;
+    store::finish(tx, result).await?;
     store.inventory_wake.notify_waiters();
     Ok(())
 }
@@ -341,13 +390,16 @@ impl Management {
             tokio::sync::mpsc::UnboundedSender<(i64, bool)>,
         >,
     ) {
-        let mut slot = self.scheduler.lock().expect("subscription scheduler");
-        if slot.is_some() || self.stop.is_cancelled() {
+        let mut loops = self
+            .active_loops
+            .lock()
+            .expect("management active loops");
+        if loops.scheduler.is_some() || self.is_epoch_stopped() {
             return;
         }
         let workspace = workspace_id.to_owned();
         let manager = Arc::downgrade(self);
-        let stop = self.stop.clone();
+        let stop = self.current_active_token();
         let store = self.store.clone();
         let platform = self.platform.clone();
         // Only this loop dispatches checks and owns account slots and completion observers.
@@ -357,6 +409,14 @@ impl Management {
             let stop = stop.clone();
             let failures = self.failures.clone();
             let record_check = move |error: Error, operation| {
+                if error.is_fenced() {
+                    tracing::debug!(
+                        target: "trove::management",
+                        operation,
+                        "subscription scheduler yielded to writer fence"
+                    );
+                    return;
+                }
                 // A failed settlement can be retried later. A successful retry
                 // must not erase a previous infrastructure or drain fault.
                 let fault = matches!(
@@ -635,7 +695,7 @@ impl Management {
             &self.logging,
             self.failures.clone(),
         );
-        *slot = Some((workspace_id.to_owned(), task));
+        loops.scheduler = Some((workspace_id.to_owned(), task));
     }
 
     async fn resume_manual_checks(&self, workspace: &str) -> Result<()> {
@@ -658,7 +718,7 @@ impl Management {
         }
     }
 
-    async fn compact_subscriptions(&self) -> Result<()> {
+    pub(crate) async fn compact_subscriptions(&self) -> Result<()> {
         let pending = runs::Entity::find()
             .select_only()
             .column(runs::Column::CommandId)
@@ -671,6 +731,9 @@ impl Management {
             .await?;
         for id in pending {
             if let Err(error) = self.compact_job_with_results(&store::job_key(&id)?).await {
+                if error.is_fenced() {
+                    return Err(Error::Fenced);
+                }
                 // A failed index transaction leaves compact_pending set. Retain
                 // its fault across retries, even when shutdown raced the write.
                 use weft_ingest::jobs::JobError;
@@ -688,19 +751,26 @@ impl Management {
                         )
                 ) {
                     self.retain_fault(error, "compact_subscription");
-                } else if !self.stop.is_cancelled() {
+                } else if !self.is_epoch_stopped() {
                     Failure::record(error, "compact_subscription");
                 }
-                if self.stop.is_cancelled() {
+                if self.is_epoch_stopped() {
                     return Ok(());
                 }
                 continue;
             }
-            runs::Entity::update_many()
-                .col_expr(runs::Column::CompactPending, Expr::val(false))
-                .filter(runs::Column::CommandId.eq(&id))
-                .exec(&self.store.connection)
-                .await?;
+            let tx = self.store.begin().await?;
+            let result = async {
+                ManagementStore::lock(&tx).await?;
+                runs::Entity::update_many()
+                    .col_expr(runs::Column::CompactPending, Expr::val(false))
+                    .filter(runs::Column::CommandId.eq(&id))
+                    .exec(&tx)
+                    .await?;
+                Ok(())
+            }
+            .await;
+            store::finish(tx, result).await?;
             self.admission
                 .lock()
                 .expect("management admission")
@@ -715,7 +785,60 @@ impl Management {
             && plugin.handle.manifest().max_concurrent_jobs != Some(1)
     }
 
-    fn try_acquire_account_slot(
+    /// Reserve an account execution slot for a live detached transfer adopted
+    /// from a previous host generation across a rolling upgrade.
+    ///
+    /// An adopted `History` backfill permits a different subscription on the same
+    /// account to execute concurrently as `Ordinary` (with Ordinary taking priority)
+    /// even when the new host's default executor/artifact build changed, while
+    /// still enforcing max 1 Ordinary + 1 History per account and respecting
+    /// `max_concurrent_jobs != Some(1)` and all `provider-hold`/429/credential pauses.
+    pub fn register_adopted_subscription_slot(
+        &self,
+        account_id: &str,
+        subscription_item_id: &str,
+        kind: AdoptedRunKind,
+        provider: &str,
+        artifact: &str,
+        executor: &str,
+    ) -> AdoptedAccountGuard {
+        let run_kind: RunKind = kind.into();
+        let process = match run_kind {
+            RunKind::Ordinary | RunKind::History => {
+                Some(PairProcess::adopted(provider, artifact, executor))
+            }
+            RunKind::Exclusive | RunKind::ReserveAutoCancelPull => None,
+        };
+        {
+            let mut slots = self
+                .subscription_accounts
+                .lock()
+                .expect("subscription account slots");
+            let slot = slots.entry(account_id.to_owned()).or_default();
+            slot.owners
+                .insert(subscription_item_id.to_owned(), (run_kind, process));
+        }
+        self.store
+            .adopted_subscriptions
+            .lock()
+            .expect("adopted subscriptions")
+            .insert(subscription_item_id.to_owned());
+        AdoptedAccountGuard {
+            guard: AccountRunGuard {
+                account_id: account_id.to_owned(),
+                subscription_item_id: subscription_item_id.to_owned(),
+                kind: run_kind,
+                slots: self.subscription_accounts.clone(),
+                schedule_changed: self.store.schedule_changed.clone(),
+                wake_on_drop: true,
+                released: false,
+            },
+            subscription_item_id: subscription_item_id.to_owned(),
+            adopted_subscriptions: self.store.adopted_subscriptions.clone(),
+        }
+    }
+
+    pub(crate) fn try_acquire_account_slot(
         &self,
         account_id: &str,
         subscription_item_id: &str,
@@ -731,7 +854,7 @@ impl Management {
             // Snapshot the contested lane before a release can race the next row.
             // An exclusive waiter cannot reserve an idle complementary lane.
             let blocked = match slot.owners.values().next() {
-                Some(&owner) if slot.owners.len() == 1 => owner,
+                Some(&(owner, _)) if slot.owners.len() == 1 => owner,
                 _ => kind,
             };
             return Err(blocked);
@@ -1039,7 +1162,7 @@ impl Management {
     ) -> Result<Option<PreparedCheck>> {
         let (reclaim_abandoned, prepared_result) = {
             let _gate = self.store.subscription_gate.lock().await;
-            if self.stop.is_cancelled() {
+            if self.is_epoch_stopped() {
                 return Ok(None);
             }
             let Some(item) = current_subscription(library, id).await? else {
@@ -1108,6 +1231,12 @@ impl Management {
                     state
                 };
                 if let Some(active) = &state.active_command_id {
+                    if self.store.is_command_adopted(active) {
+                        if let Some(mut guard) = account_guard.take() {
+                            guard.suppress_wake();
+                        }
+                        return Ok(None);
+                    }
                     let run = runs::Entity::find_by_id(active)
                         .one(&self.store.connection)
                         .await?
@@ -1153,9 +1282,21 @@ impl Management {
                     if needs_local_slot {
                         let frozen = storage::selectors(&run)?;
                         if let Some(account) = frozen.account_id.as_deref()
-                            && store::records::provider_hold_until(&self.store.connection, &state.workspace_id, &state.provider_id, account)
-                                .await?.is_some_and(|until| until > now)
+                            && let Some(until) = store::records::provider_hold_until(
+                                &self.store.connection,
+                                &state.workspace_id,
+                                &state.provider_id,
+                                account,
+                            )
+                            .await?
+                            && until > now
                         {
+                            self.store.observe_provider_hold(
+                                &state.workspace_id,
+                                &state.provider_id,
+                                account,
+                                until,
+                            )?;
                             if let Some(mut guard) = account_guard.take() {
                                 guard.suppress_wake();
                             }
@@ -1192,6 +1333,23 @@ impl Management {
                         guard.suppress_wake();
                     }
                     return Ok(None);
+                }
+                if let Some(account) = item.subscription.config.account_ref.as_deref()
+                    && let Some(until) = store::records::provider_hold_until(
+                        &self.store.connection,
+                        workspace,
+                        &item.subscription.source_provider,
+                        account,
+                    )
+                    .await?
+                    && until > now
+                {
+                    self.store.observe_provider_hold(
+                        workspace,
+                        &item.subscription.source_provider,
+                        account,
+                        until,
+                    )?;
                 }
                 let Some(plugin) = self
                     .plugins
@@ -1566,11 +1724,17 @@ impl Management {
                     .await;
                 settlement_started = Some(Instant::now());
                 if let Err(e) = result {
+                    if e.cause.is_fenced() {
+                        if let Some(guard) = account_guard.as_mut() {
+                            guard.suppress_wake();
+                        }
+                        return Ok(CheckOutcome::Pending);
+                    }
                     tracing::warn!(target:"trove::management",subscription_id=%id,provider_id=%provider_id,job_id=%run.command_id,error_id=%e.id,error_code=e.cause.code().grpc_code(),phase=TaskPhase::Failed as i32,"subscription execution failed");
                     failure = Some(subscription_error_code(&e.cause));
                     retry_after_ms = store::retry::server_wait_ms(&e.cause, self.store.now_ms());
                 }
-                if self.stop.is_cancelled() {
+                if self.is_epoch_stopped() {
                     if let Some(guard) = account_guard.as_mut() {
                         guard.suppress_wake();
                     }
@@ -1588,16 +1752,23 @@ impl Management {
                 {
                     // The joined worker has released its route. Keep the command and
                     // publication receipts for settlement, but let due peers run now.
-                    let saved = runs::Entity::update_many()
-                        .col_expr(runs::Column::State, Expr::val("projecting"))
-                        .filter(runs::Column::CommandId.eq(&run.command_id))
-                        .filter(runs::Column::State.eq(&run.state))
-                        .filter(runs::Column::FinishedAtMs.is_null())
-                        .exec(&self.store.connection)
-                        .await?;
-                    if saved.rows_affected != 1 {
-                        return Err(Error::Conflict);
+                    let tx = self.store.begin().await?;
+                    let result = async {
+                        ManagementStore::lock(&tx).await?;
+                        let saved = runs::Entity::update_many()
+                            .col_expr(runs::Column::State, Expr::val("projecting"))
+                            .filter(runs::Column::CommandId.eq(&run.command_id))
+                            .filter(runs::Column::State.eq(&run.state))
+                            .filter(runs::Column::FinishedAtMs.is_null())
+                            .exec(&tx)
+                            .await?;
+                        if saved.rows_affected != 1 {
+                            return Err(Error::Conflict);
+                        }
+                        Ok(())
                     }
+                    .await;
+                    store::finish(tx, result).await?;
                     guard.suppress_wake();
                     guard.release();
                     self.wake_subscription_scheduler();
@@ -1622,17 +1793,24 @@ impl Management {
                         .await?
                         .unwrap_or_else(|| format!("connect/{}", code.as_str()));
                     let label = store::retry::history_label(code, label, retry_after_ms)?;
-                    let saved = runs::Entity::update_many()
-                        .col_expr(runs::Column::State, Expr::val("projecting"))
-                        .col_expr(runs::Column::Error, Expr::val(code.grpc_code() as i32))
-                        .col_expr(runs::Column::DiagnosticLabel, Expr::val(label))
-                        .filter(runs::Column::CommandId.eq(&run.command_id))
-                        .filter(runs::Column::FinishedAtMs.is_null())
-                        .exec(&self.store.connection)
-                        .await?;
-                    if saved.rows_affected != 1 {
-                        return Err(Error::Conflict);
+                    let tx = self.store.begin().await?;
+                    let result = async {
+                        ManagementStore::lock(&tx).await?;
+                        let saved = runs::Entity::update_many()
+                            .col_expr(runs::Column::State, Expr::val("projecting"))
+                            .col_expr(runs::Column::Error, Expr::val(code.grpc_code() as i32))
+                            .col_expr(runs::Column::DiagnosticLabel, Expr::val(label))
+                            .filter(runs::Column::CommandId.eq(&run.command_id))
+                            .filter(runs::Column::FinishedAtMs.is_null())
+                            .exec(&tx)
+                            .await?;
+                        if saved.rows_affected != 1 {
+                            return Err(Error::Conflict);
+                        }
+                        Ok(())
                     }
+                    .await;
+                    store::finish(tx, result).await?;
                     withdrew_unclaimed = true;
                 }
             }
@@ -1687,6 +1865,12 @@ impl Management {
                     ProjectionFailure::InvalidEnvelope(error) => (error, true),
                     ProjectionFailure::Retry(error) => (error, false),
                 };
+                if error.is_fenced() {
+                    if let Some(guard) = account_guard.as_mut() {
+                        guard.suppress_wake();
+                    }
+                    return Ok(CheckOutcome::Pending);
+                }
                 let projection_code = error.code();
                 let code = failure.unwrap_or(projection_code).grpc_code() as i32;
                 let status_changed = run.state != "projecting" || run.error != Some(code);
@@ -1819,9 +2003,19 @@ impl Management {
             "paused" => TaskPhase::Paused,
             _ => TaskPhase::Done,
         };
-        self.store
+        if let Err(error) = self
+            .store
             .finish_subscription(current.as_ref(), &run, outcome, self.store.now_ms())
-            .await?;
+            .await
+        {
+            if error.is_fenced() {
+                if let Some(guard) = account_guard.as_mut() {
+                    guard.suppress_wake();
+                }
+                return Ok(CheckOutcome::Pending);
+            }
+            return Err(error);
+        }
         drop(_gate);
         if let Some(started) = settlement_started {
             let state = match stage {
@@ -2380,11 +2574,7 @@ mod tests {
 
     #[test]
     fn complementary_slots_require_the_same_live_generation_in_either_order() {
-        let process = PairProcess {
-            executor: "builtin".into(),
-            provider: "fixture".into(),
-            artifact: "v1".into(),
-        };
+        let process = PairProcess::new("builtin", "fixture", "v1");
         for (first, second) in [
             (RunKind::Ordinary, RunKind::History),
             (RunKind::History, RunKind::Ordinary),
@@ -2392,18 +2582,9 @@ mod tests {
             let mut slot = SubscriptionAccountSlot::default();
             assert!(slot.acquire("one", first, Some(&process)));
             for different in [
-                PairProcess {
-                    artifact: "v2".into(),
-                    ..process.clone()
-                },
-                PairProcess {
-                    executor: "other".into(),
-                    ..process.clone()
-                },
-                PairProcess {
-                    provider: "other".into(),
-                    ..process.clone()
-                },
+                PairProcess::new("builtin", "fixture", "v2"),
+                PairProcess::new("other", "fixture", "v1"),
+                PairProcess::new("builtin", "other", "v1"),
             ] {
                 assert!(!slot.acquire("two", second, Some(&different)));
                 assert!(slot.waiters);
@@ -2428,8 +2609,7 @@ mod tests {
             map.insert(
                 "acct-1".into(),
                 SubscriptionAccountSlot {
-                    owners: BTreeMap::from([("sub-1".to_owned(), RunKind::Ordinary)]),
-                    process: None,
+                    owners: BTreeMap::from([("sub-1".to_owned(), (RunKind::Ordinary, None))]),
                     waiters: false,
                 },
             );
