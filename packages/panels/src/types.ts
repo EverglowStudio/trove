@@ -1230,6 +1230,19 @@ export type WaitingReason =
 
 export type TotalKind = "unknown" | "exact" | "estimated";
 
+export type EtaKind =
+  | "exact"
+  | "estimated"
+  | "unknown"
+  | "estimating"
+  | "stalled"
+  | "paused"
+  | "queued"
+  | "backoff"
+  | "disconnected"
+  | "reused"
+  | "done";
+
 export type ObservedJobState =
   | "unobserved"
   | "pending"
@@ -1250,6 +1263,7 @@ export interface StageMeterView {
   readonly percent?: number | null;
   readonly rate_per_sec?: number | null;
   readonly eta_seconds?: number | null;
+  readonly eta_kind?: EtaKind;
   readonly eta_basis: string;
   readonly waiting_reason: WaitingReason;
   readonly bytes_retried: number;
@@ -1268,6 +1282,7 @@ export interface JobTargetRowState {
   readonly name: string;
   readonly media_kind: string;
   readonly directory: boolean;
+  readonly status?: ObservedJobState;
   readonly watermark: ObservationWatermark;
   readonly phase: string;
   readonly unit: string;
@@ -1277,6 +1292,7 @@ export interface JobTargetRowState {
   readonly percent?: number | null;
   readonly rate_per_sec?: number | null;
   readonly eta_seconds?: number | null;
+  readonly eta_kind?: EtaKind;
   readonly eta_basis: string;
   readonly waiting_reason: WaitingReason;
   readonly bytes_retried: number;
@@ -1284,6 +1300,7 @@ export interface JobTargetRowState {
   readonly projected: boolean;
   readonly excluded: boolean;
   readonly observation_stale: boolean;
+  readonly awaiting_durable_reconcile?: boolean;
   readonly failure_label?: string | null;
   readonly stage_meters: readonly StageMeterView[];
 }
@@ -1301,6 +1318,7 @@ export interface JobProgressView {
   readonly bytes_retried: number;
   readonly rate_per_sec?: number | null;
   readonly eta_seconds?: number | null;
+  readonly eta_kind?: EtaKind;
   readonly eta_basis: string;
   readonly waiting_reason: WaitingReason;
   readonly observation_stale: boolean;
@@ -1328,6 +1346,10 @@ export interface JobRowState {
   readonly supports_resume: boolean;
   readonly supports_cancel: boolean;
   readonly supports_retry: boolean;
+  readonly can_pause?: boolean;
+  readonly can_resume?: boolean;
+  readonly can_cancel?: boolean;
+  readonly can_retry?: boolean;
   readonly error_id?: string | null;
 }
 
@@ -1379,6 +1401,20 @@ export interface JobsBadge {
   readonly has_error: boolean;
 }
 
+export type ActivityUnavailableReasonCode =
+  | "opfs_local_only"
+  | "read_only_no_management"
+  | "management_unauthorized"
+  | "disconnected"
+  | "unauthorized"
+  | "backend_unavailable";
+
+export interface ActivityAvailability {
+  readonly available: boolean;
+  readonly reason_code?: ActivityUnavailableReasonCode | null;
+  readonly message?: string | null;
+}
+
 export interface ActivitySnapshot {
   readonly node_id: string;
   readonly workspace_id: string;
@@ -1390,6 +1426,7 @@ export interface ActivitySnapshot {
   readonly view_this_batch?: ViewThisBatchState | null;
   readonly loading: boolean;
   readonly last_error?: UiError | null;
+  readonly availability?: ActivityAvailability | null;
   readonly closed: boolean;
 }
 
@@ -1407,6 +1444,7 @@ export type ActivityIntent =
   | { readonly kind: "pause_job"; readonly run_command_id: string }
   | { readonly kind: "resume_job"; readonly run_command_id: string }
   | { readonly kind: "cancel_job"; readonly run_command_id: string }
+  | { readonly kind: "retry_job"; readonly run_command_id: string }
   | { readonly kind: "open_view_this_batch"; readonly run_command_id: string }
   | { readonly kind: "load_next_batch_results_page" }
   | { readonly kind: "recheck_batch_local_visibility" }

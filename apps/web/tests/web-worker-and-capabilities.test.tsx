@@ -54,6 +54,12 @@ import type {
   WorkerSnapshotEnvelope,
   WorkerWasmBackend,
 } from "../src/worker/runtime.ts";
+import {
+  createWasmWorkerBackend,
+  type WorkerBindingsBridge,
+  type WorkerWasmRuntimeLike,
+} from "../src/worker/wasm-backend.ts";
+import { encodeConnectJsonFrame } from "../src/worker/activity-bridge.ts";
 import { WebWorkspaceView } from "../src/workspace/WebWorkspaceView.tsx";
 
 const TEST_DIR = fileURLToPath(new URL(".", import.meta.url));
@@ -1000,6 +1006,11 @@ describe("Explicit OPFS Local vs HTTPS Remote capability gating", () => {
       allowed: false,
       reason: WEB_CAPABILITY_REASONS.OPFS_LOCAL_MANAGEMENT,
     });
+    expect(unpaired.activity).toEqual({
+      allowed: false,
+      reason: WEB_CAPABILITY_REASONS.OPFS_ACTIVITY_UNAVAILABLE,
+    });
+    expect(unpaired.activityAvailable).toBe(false);
 
     const withLocalSavedCommit = resolveWebCapabilities({
       mode: "opfs_local",
@@ -1059,12 +1070,30 @@ describe("Explicit OPFS Local vs HTTPS Remote capability gating", () => {
     });
     expect(writableNoMgmt.remoteManagement.allowed).toBe(false);
     expect(writableNoMgmt.jobControls.allowed).toBe(false);
+    expect(writableNoMgmt.activity).toEqual({
+      allowed: false,
+      reason: WEB_CAPABILITY_REASONS.ACTIVITY_UNAVAILABLE,
+    });
+
+    const readOnlyNoMgmt = resolveWebCapabilities({
+      mode: "https_remote",
+      connection: baseConnected,
+      remoteWritable: false,
+      remoteManagementAuthorized: false,
+      activityBackendAvailable: false,
+    });
+    expect(readOnlyNoMgmt.activity).toEqual({
+      allowed: false,
+      reason: WEB_CAPABILITY_REASONS.REMOTE_READONLY_ACTIVITY,
+    });
+    expect(readOnlyNoMgmt.jobControls.allowed).toBe(false);
 
     const readOnlyRemote = resolveWebCapabilities({
       mode: "https_remote",
       connection: baseConnected,
       remoteWritable: false,
       remoteManagementAuthorized: true,
+      activityBackendAvailable: true,
     });
     expect(readOnlyRemote.rateWork).toEqual({
       allowed: false,
@@ -1080,6 +1109,22 @@ describe("Explicit OPFS Local vs HTTPS Remote capability gating", () => {
     });
     expect(readOnlyRemote.remoteManagement.allowed).toBe(true);
     expect(readOnlyRemote.jobControls.allowed).toBe(true);
+    expect(readOnlyRemote.activity.allowed).toBe(true);
+    expect(readOnlyRemote.activityAvailable).toBe(true);
+
+    const serverDeniedMgmt = resolveWebCapabilities({
+      mode: "https_remote",
+      connection: {
+        ...baseConnected,
+        capabilities: { ...baseConnected.capabilities, remote_management: false },
+      },
+      remoteWritable: true,
+      remoteManagementAuthorized: true,
+      activityBackendAvailable: false,
+    });
+    expect(serverDeniedMgmt.remoteManagement.allowed).toBe(false);
+    expect(serverDeniedMgmt.jobControls.allowed).toBe(false);
+    expect(serverDeniedMgmt.activity.allowed).toBe(false);
   });
 
   it("immediately disables actions and clears revoked snapshots on disconnect and unauthorized revocation", async () => {
@@ -1269,6 +1314,351 @@ describe("WebWorkspaceView integration with @trove/panels", () => {
         WEB_CAPABILITY_REASONS.REMOTE_MOUNT_PUBLISH,
       );
     } finally {
+      render.cleanup();
+      await client.close();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 5. Real createWasmWorkerBackend Live Activity Wiring & Honest Capability Modes
+// ---------------------------------------------------------------------------
+
+describe("Real createWasmWorkerBackend live activity plumbing & OPFS vs HTTPS honesty", () => {
+  it("wires live ManagementService activity (with x-trove-management header) in authorized HTTPS mode and explicit unavailable states in OPFS & read-only modes", async () => {
+    const requests: Array<{
+      readonly url: string;
+      readonly headers: Record<string, string>;
+      readonly method: string;
+    }> = [];
+    let currentJobState = "JOB_STATE_RUNNING";
+    let watchController: ReadableStreamDefaultController<Uint8Array> | null = null;
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const headersRecord: Record<string, string> = {};
+      if (init?.headers && typeof init.headers === "object" && !Array.isArray(init.headers)) {
+        for (const [k, v] of Object.entries(init.headers as Record<string, string>)) {
+          headersRecord[k.toLowerCase()] = v;
+        }
+      }
+      const rpcMethod = url.split("/").pop() ?? "";
+      requests.push({ url, headers: headersRecord, method: rpcMethod });
+
+      if (rpcMethod === "ListJobs") {
+        return new Response(
+          JSON.stringify({
+            jobs: [
+              {
+                commandId: "job-real-1",
+                workspaceId: "ws-remote",
+                providerId: "media-sync",
+                name: "Real HTTPS Sync",
+                state: currentJobState,
+                attempt: 1,
+                revision: 4,
+                knownBytes: "419430400",
+                bytesDoneTotal: "104857600",
+                targets: 2,
+                publishedFiles: 0,
+                canPause: currentJobState === "JOB_STATE_RUNNING",
+                canResume: currentJobState === "JOB_STATE_PAUSED",
+                canCancel: true,
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
+      if (rpcMethod === "WatchJobProgress") {
+        const stream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            watchController = controller;
+            controller.enqueue(
+              encodeConnectJsonFrame({
+                observationStatus: "OBSERVATION_LIFECYCLE_STATUS_LIVE",
+                state: "JOB_STATE_RUNNING",
+                phase: "downloading",
+                attempt: 1,
+                generation: 2,
+                sequence: 1,
+                observationId: "obs-real-1",
+                bytesDoneTotal: "104857600",
+                bytesTotal: "419430400",
+                totalKind: "TOTAL_KIND_EXACT",
+                exactPercent: 25,
+                displayPercent: 25,
+                ratePerSec: 12 * 1024 * 1024,
+                etaSeconds: 25,
+                etaKind: "exact",
+                waitingReason: "none",
+                targetsKnown: 2,
+                targetsDone: 0,
+                targetsFinal: true,
+                sampledAtMs: 1700000001000,
+                stageMeters: [
+                  {
+                    stage: "download",
+                    unit: "bytes",
+                    completed: "104857600",
+                    total: "419430400",
+                    totalKind: "exact",
+                    ratePerSec: 12 * 1024 * 1024,
+                    etaSeconds: 25,
+                    etaKind: "exact",
+                    waitingReason: "none",
+                  },
+                ],
+                activeTargets: [
+                  {
+                    targetKey: "t-a",
+                    name: "alpha.mp4",
+                    mediaKind: "video",
+                    attempt: 1,
+                    generation: 2,
+                    sequence: 1,
+                    observationId: "obs-real-1",
+                    phase: "downloading",
+                    unit: "bytes",
+                    completed: "52428800",
+                    total: "209715200",
+                    totalKind: "exact",
+                    percent: 25,
+                    ratePerSec: 12 * 1024 * 1024,
+                    etaSeconds: 13,
+                    etaKind: "exact",
+                    waitingReason: "none",
+                  },
+                ],
+              }),
+            );
+          },
+          cancel() {
+            watchController = null;
+          },
+        });
+        return new Response(stream, {
+          status: 200,
+          headers: { "Content-Type": "application/connect+json" },
+        });
+      }
+
+      if (rpcMethod === "PauseJob") {
+        currentJobState = "JOB_STATE_PAUSED";
+        return new Response(
+          JSON.stringify({
+            commandId: "job-real-1",
+            workspaceId: "ws-remote",
+            providerId: "media-sync",
+            name: "Real HTTPS Sync",
+            state: "JOB_STATE_PAUSED",
+            attempt: 1,
+            revision: 5,
+            knownBytes: "419430400",
+            bytesDoneTotal: "104857600",
+            targets: 2,
+            canPause: false,
+            canResume: true,
+            canCancel: true,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
+      if (rpcMethod === "ResumeJob") {
+        currentJobState = "JOB_STATE_PENDING";
+        return new Response(
+          JSON.stringify({
+            commandId: "job-real-1",
+            workspaceId: "ws-remote",
+            providerId: "media-sync",
+            name: "Real HTTPS Sync",
+            state: "JOB_STATE_PENDING",
+            attempt: 1,
+            revision: 6,
+            knownBytes: "419430400",
+            bytesDoneTotal: "104857600",
+            targets: 2,
+            canPause: true,
+            canResume: false,
+            canCancel: true,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
+      return new Response(JSON.stringify({ targets: [] }), {
+        status: 200,
+        headers: { "Content-Type": "application/json" },
+      });
+    };
+
+    const makeMockApp = (workspaceId: string, remoteMgmt: boolean) => {
+      const fakeHarness = createFakeWorkerBackend({ remoteManagementCap: remoteMgmt });
+      return {
+        openLibrary: fakeHarness.backend.openLibrary,
+        workspaceId,
+      };
+    };
+
+    const wasmRuntime: WorkerWasmRuntimeLike = {
+      api: {
+        TroveLibrary: {
+          openOpfs: async (_storageKey, workspaceId) => {
+            const bundle = await makeMockApp(workspaceId, false).openLibrary({
+              mode: "opfs_local",
+              workspaceId,
+              storageKey: "opfs-key",
+            });
+            return {
+              ...bundle.library,
+              __app: bundle.app,
+            } as unknown as import("../src/worker/runtime.ts").WorkerLibraryHandle;
+          },
+          openPeer: async (workspaceId, url, token) => {
+            const bundle = await makeMockApp(workspaceId, true).openLibrary({
+              mode: "https_remote",
+              workspaceId,
+              url,
+              token,
+              managementAuthorized: true,
+            });
+            return {
+              ...bundle.library,
+              __app: bundle.app,
+            } as unknown as import("../src/worker/runtime.ts").WorkerLibraryHandle;
+          },
+          openLoopback: async (workspaceId, url, token) => {
+            const bundle = await makeMockApp(workspaceId, true).openLibrary({
+              mode: "https_remote",
+              workspaceId,
+              url,
+              token,
+              managementAuthorized: true,
+            });
+            return {
+              ...bundle.library,
+              __app: bundle.app,
+            } as unknown as import("../src/worker/runtime.ts").WorkerLibraryHandle;
+          },
+        },
+        TroveUiApp: {
+          fromLibrary: (library) =>
+            (library as unknown as { __app: import("../src/worker/runtime.ts").WorkerUiAppHandle }).__app,
+        },
+      },
+    };
+
+    const bindingsBridge: WorkerBindingsBridge = {
+      init: async () => wasmRuntime,
+      releaseReference: () => {},
+      isCancelledError: () => false,
+      close: () => {},
+    };
+
+    const realBackend = createWasmWorkerBackend(bindingsBridge, {
+      detectOpfs: async () => true,
+      fetchImpl,
+      activityStalenessCheckIntervalMs: 0,
+    });
+    const { transport } = createInMemoryWorkerTransport(realBackend);
+    const client = new TroveUiWorkerClient(transport);
+
+    const render = mountReact(<WebWorkspaceView client={client} />);
+    try {
+      // 1. Connect via management-authorized HTTPS remote (forwarding x-trove-management header)
+      await act(async () => {
+        await client.connectHttpsRemote({
+          workspaceId: "ws-remote",
+          url: "https://nas.example.test",
+          token: "lib-bearer-secret",
+          managementToken: "mgmt-header-secret",
+          writable: true,
+          managementAuthorized: true,
+        });
+        await flushMicrotasks(16);
+      });
+
+      expect(requests.some((r) => r.method === "ListJobs")).toBe(true);
+      expect(requests.some((r) => r.method === "WatchJobProgress")).toBe(true);
+      const listReq = requests.find((r) => r.method === "ListJobs")!;
+      expect(listReq.headers.authorization).toBe("Bearer lib-bearer-secret");
+      expect(listReq.headers["x-trove-management"]).toBe("mgmt-header-secret");
+
+      // Live progress + stage meter flowed directly into JobsActivityPanel
+      expect(render.container.querySelector('[data-testid="jobs-activity-unavailable"]')).toBeNull();
+      expect(render.container.textContent).toContain("Real HTTPS Sync");
+      expect(render.container.textContent).toContain("25%");
+      expect(render.container.textContent).toContain("12.0 MiB/s");
+      expect(render.container.textContent).toContain("25s");
+      expect(render.container.querySelectorAll('[data-testid="progress-stage-meter"]')).toHaveLength(1);
+
+      // Pause & Resume via UI buttons hit real PauseJob / ResumeJob RPCs
+      const pauseBtn = render.container.querySelector('[data-testid="progress-action-pause"]');
+      expect(pauseBtn).not.toBeNull();
+      await act(async () => {
+        fireEvent(pauseBtn!, "click");
+        await flushMicrotasks(16);
+      });
+      expect(requests.some((r) => r.method === "PauseJob")).toBe(true);
+      expect(client.activityStore.getSnapshot().jobs[0]?.progress.state).toBe("paused");
+      expect(render.container.querySelector('[data-testid="progress-action-pause"]')).toBeNull();
+
+      const resumeBtn = render.container.querySelector('[data-testid="progress-action-resume"]');
+      expect(resumeBtn).not.toBeNull();
+      await act(async () => {
+        fireEvent(resumeBtn!, "click");
+        await flushMicrotasks(16);
+      });
+      expect(requests.some((r) => r.method === "ResumeJob")).toBe(true);
+      expect(client.activityStore.getSnapshot().jobs[0]?.progress.state).toBe("pending");
+
+      // 2. Switch to OPFS-local -> real backend sets activity=null -> explicit OPFS unavailable state!
+      const reqCountBeforeOpfs = requests.length;
+      await act(async () => {
+        await client.connectOpfsLocal({
+          workspaceId: "ws-opfs",
+          storageKey: "opfs-real-key",
+          create: true,
+        });
+        await flushMicrotasks(12);
+      });
+      expect(requests.length).toBe(reqCountBeforeOpfs);
+      const opfsUnavail = render.container.querySelector('[data-testid="jobs-activity-unavailable"]');
+      expect(opfsUnavail).not.toBeNull();
+      expect(opfsUnavail?.getAttribute("data-unavailable-reason-code")).toBe("opfs_local_only");
+      expect(render.container.querySelector('[data-testid="activity-unavailable-notice"]')?.textContent).toBe(
+        WEB_CAPABILITY_REASONS.OPFS_ACTIVITY_UNAVAILABLE,
+      );
+      expect(render.container.querySelector('[data-testid="activity-refresh-button"]')?.disabled).toBe(true);
+      expect(render.container.textContent).not.toContain("No jobs yet");
+
+      // 3. Switch to read-only HTTPS remote without management -> explicit read-only unavailable state, ZERO RPCs!
+      await act(async () => {
+        await client.connectHttpsRemote({
+          workspaceId: "ws-remote",
+          url: "https://nas.example.test",
+          token: "ro-bearer",
+          writable: false,
+          managementAuthorized: false,
+        });
+        await flushMicrotasks(12);
+      });
+      expect(requests.length).toBe(reqCountBeforeOpfs);
+      const roUnavail = render.container.querySelector('[data-testid="jobs-activity-unavailable"]');
+      expect(roUnavail).not.toBeNull();
+      expect(roUnavail?.getAttribute("data-unavailable-reason-code")).toBe("read_only_no_management");
+      expect(render.container.querySelector('[data-testid="activity-unavailable-notice"]')?.textContent).toBe(
+        WEB_CAPABILITY_REASONS.REMOTE_READONLY_ACTIVITY,
+      );
+      expect(render.container.querySelector('[data-testid="activity-refresh-button"]')?.disabled).toBe(true);
+    } finally {
+      try {
+        watchController?.close();
+      } catch {
+        // Ignore already-closed test stream
+      }
       render.cleanup();
       await client.close();
     }

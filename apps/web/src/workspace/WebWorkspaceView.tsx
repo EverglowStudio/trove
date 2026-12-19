@@ -191,6 +191,7 @@ export function WebWorkspaceView({
   );
   const [remoteUrl, setRemoteUrl] = useState(remoteBootstrap?.url ?? "https://localhost:8443");
   const [remoteToken, setRemoteToken] = useState(remoteBootstrap?.token ?? "");
+  const [remoteManagementToken, setRemoteManagementToken] = useState("");
   const [remoteReadOnly, setRemoteReadOnly] = useState(false);
   const [remoteMgmtAuth, setRemoteMgmtAuth] = useState(false);
   const [opfsStorageKey, setOpfsStorageKey] = useState("trove-web-opfs");
@@ -492,6 +493,9 @@ export function WebWorkspaceView({
                 workspaceId: remoteWorkspaceId.trim() || "default",
                 url: remoteUrl.trim(),
                 token: remoteToken,
+                ...(remoteManagementToken.trim()
+                  ? { managementToken: remoteManagementToken.trim() }
+                  : {}),
                 writable: !remoteReadOnly,
                 managementAuthorized: remoteMgmtAuth,
               }),
@@ -525,6 +529,18 @@ export function WebWorkspaceView({
               value={remoteToken}
               onChange={(e) => setRemoteToken(e.target.value)}
               autoComplete="off"
+            />
+          </label>
+          <label>
+            Management Token
+            <input
+              type="password"
+              className="trove-input"
+              data-testid="web-remote-management-token"
+              value={remoteManagementToken}
+              onChange={(e) => setRemoteManagementToken(e.target.value)}
+              autoComplete="off"
+              placeholder="Optional x-trove-management"
             />
           </label>
           <label>
@@ -666,50 +682,42 @@ export function WebWorkspaceView({
         defaultShowActivity={false}
       />
 
-      {/* P1 #19: Render explicit unavailable Activity panel with disabled Refresh
-          whenever management activity is unavailable instead of an empty ready list. */}
-      {defaultShowActivity &&
-        (matrix.activityAvailable ? (
-          <JobsActivityPanel
-            snapshot={activity}
-            onIntent={handleActivityIntent}
-            connection={connection}
-            canControlJobs={matrix.jobControls.allowed}
-            controlDisabledReason={matrix.jobControls.reason}
-            compact={compact}
-          />
-        ) : (
-          <section
-            className="trove-panel"
-            aria-label="Import jobs and activity"
-            data-testid="jobs-activity-unavailable"
-            data-activity-available="false"
-          >
-            <header className="trove-panel-toolbar">
-              <div className="trove-toolbar-group">
-                <h2 className="trove-panel-title">Activity</h2>
-                <StatusBadge status={matrix.statusBadge} />
-              </div>
-              <button
-                type="button"
-                className="trove-btn"
-                disabled
-                aria-disabled="true"
-                data-testid="activity-refresh-button"
-                title={matrix.activity.reason ?? WEB_CAPABILITY_REASONS.ACTIVITY_UNAVAILABLE}
-              >
-                Refresh
-              </button>
-            </header>
-            <div
-              className="trove-empty-state"
-              role="status"
-              data-testid="activity-unavailable-notice"
-            >
-              {matrix.activity.reason ?? WEB_CAPABILITY_REASONS.ACTIVITY_UNAVAILABLE}
-            </div>
-          </section>
-        ))}
+      {/* Render live JobsActivityPanel or structured unavailable state with disabled Refresh
+          and zero fabricated live/connected badges whenever management activity is unavailable. */}
+      {defaultShowActivity && (
+        <JobsActivityPanel
+          snapshot={
+            matrix.activityAvailable
+              ? activity
+              : {
+                  ...activity,
+                  availability: {
+                    available: false,
+                    reason_code:
+                      activity.availability?.reason_code ??
+                      (matrix.mode === "opfs_local"
+                        ? "opfs_local_only"
+                        : matrix.mode === "disconnected"
+                          ? connection.phase === "unauthorized"
+                            ? "unauthorized"
+                            : "disconnected"
+                          : !matrix.canWrite
+                            ? "read_only_no_management"
+                            : "management_unauthorized"),
+                    message:
+                      matrix.activity.reason ??
+                      activity.availability?.message ??
+                      WEB_CAPABILITY_REASONS.ACTIVITY_UNAVAILABLE,
+                  },
+                }
+          }
+          onIntent={handleActivityIntent}
+          connection={connection}
+          canControlJobs={matrix.jobControls.allowed}
+          controlDisabledReason={matrix.jobControls.reason}
+          compact={compact}
+        />
+      )}
     </div>
   );
 }

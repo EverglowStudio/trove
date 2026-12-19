@@ -19,6 +19,7 @@ import type {
   ActionRecord,
   ActivityIntent,
   ActivitySnapshot,
+  ActivityUnavailableReasonCode,
   ConnectionIntent,
   ConnectionSnapshot,
   FrozenActionTarget,
@@ -138,6 +139,10 @@ export interface WorkerLibraryHandle {
 export interface WorkerActivityBridge {
   readonly snapshot: () => ActivitySnapshot;
   readonly dispatch: (intent: ActivityIntent) => Promise<ActivitySnapshot>;
+  readonly subscribe?: (listener: (snapshot: ActivitySnapshot) => void) => () => void;
+  readonly start?: () => void;
+  readonly setCanControlJobs?: (allowed: boolean) => void;
+  readonly tickStaleness?: () => void;
   readonly close?: () => Promise<void>;
 }
 
@@ -616,6 +621,7 @@ export class TroveWorkerRuntime {
   private library: WorkerLibraryHandle | null = null;
   private app: WorkerUiAppHandle | null = null;
   private activityBridge: WorkerActivityBridge | null = null;
+  private activityUnsubscribe: (() => void) | null = null;
   private activeMediaHandle: RetainedMediaHandle | null = null;
   private activeWorkspaceId: string | null = null;
 
@@ -666,6 +672,15 @@ export class TroveWorkerRuntime {
 
   get isClosed(): boolean {
     return this.closed;
+  }
+
+  /**
+   * Manually drive one staleness tick on the active management activity bridge
+   * (useful for deterministic clock-driven tests).
+   */
+  tickActivityStaleness(): void {
+    if (this.closed) return;
+    this.activityBridge?.tickStaleness?.();
   }
 
   /**
@@ -1143,6 +1158,14 @@ export class TroveWorkerRuntime {
     this.inspectorPump = null;
     this.actionCenterPump = null;
     this.connectionPump = null;
+    if (this.activityUnsubscribe) {
+      try {
+        this.activityUnsubscribe();
+      } catch {
+        // Ignore unsubscribe failures during teardown.
+      }
+      this.activityUnsubscribe = null;
+    }
     this.activityBridge = null;
     this.activeMediaHandle = null;
     this.app = null;
@@ -1493,32 +1516,94 @@ export class TroveWorkerRuntime {
     }
 
     if (this.activityBridge) {
-      const bridgeHandleId = this.allocateHandleId("activity");
-      const snap = this.activityBridge.snapshot();
-      this.snapshots = { ...this.snapshots, activity: snap };
-      this.emit({
-        type: "snapshot",
-        domain: "activity",
-        handleId: bridgeHandleId,
-        generation: 1,
-        revision: 1,
-        rustGeneration: "1",
-        rustRevision: "1",
-        overlaySeq: 0,
-        snapshot: snap,
-      });
-      this.cursors.activity.hasPublishedRustEnvelope = true;
-      this.cursors.activity.rustGeneration = 1n;
-      this.cursors.activity.rustRevision = 1n;
+      const bridge = this.activityBridge;
+      const remoteMgmtDeniedByServer =
+        config.mode === "https_remote" &&
+        !this.snapshots.connection.capabilities.remote_management;
+
+      if (remoteMgmtDeniedByServer) {
+        this.activityBridge = null;
+        if (bridge.close) {
+          await bridge.close().catch(() => {});
+        }
+        if (this.closed || this.connectEpoch !== myConnectEpoch) {
+          return this.snapshots.connection;
+        }
+        this.publishMeta({
+          ...this.meta,
+          activityBackendAvailable: false,
+        });
+        const unavailableReason =
+          !(config.writable ?? true) && !config.managementAuthorized
+            ? WEB_CAPABILITY_REASONS.REMOTE_READONLY_ACTIVITY
+            : config.managementAuthorized
+              ? WEB_CAPABILITY_REASONS.REMOTE_MANAGEMENT_UNAUTHORIZED
+              : WEB_CAPABILITY_REASONS.ACTIVITY_UNAVAILABLE;
+        const reasonCode: ActivityUnavailableReasonCode =
+          !(config.writable ?? true) && !config.managementAuthorized
+            ? "read_only_no_management"
+            : "management_unauthorized";
+        this.publishSyntheticReset(
+          "activity",
+          createUnavailableActivitySnapshot(
+            config.nodeId ?? "web-worker",
+            config.workspaceId,
+            unavailableReason,
+            reasonCode,
+          ),
+        );
+      } else {
+        const matrix = this.currentCapabilities();
+        bridge.setCanControlJobs?.(matrix.jobControls.allowed);
+        const bridgeHandleId = this.allocateHandleId("activity");
+        const initialSnap = bridge.snapshot();
+        this.snapshots = { ...this.snapshots, activity: initialSnap };
+        this.emit({
+          type: "snapshot",
+          domain: "activity",
+          handleId: bridgeHandleId,
+          generation: 1,
+          revision: 1,
+          rustGeneration: "1",
+          rustRevision: "1",
+          overlaySeq: 0,
+          snapshot: initialSnap,
+        });
+        this.cursors.activity.hasPublishedRustEnvelope = true;
+        this.cursors.activity.rustGeneration = 1n;
+        this.cursors.activity.rustRevision = 1n;
+
+        if (bridge.subscribe) {
+          this.activityUnsubscribe = bridge.subscribe((pushedSnap) => {
+            this.publishActivityBridgeSnapshot(pushedSnap, bridge, bridgeHandleId);
+          });
+        }
+        bridge.start?.();
+      }
     } else {
-      // P1 #19: Never publish an empty ready ActivitySnapshot when no activity
-      // backend is present — explicitly mark activity unavailable!
+      // Never publish a misleading empty ready ActivitySnapshot when no activity
+      // backend is present — explicitly publish structured unavailability!
+      let unavailableReason: string = WEB_CAPABILITY_REASONS.ACTIVITY_UNAVAILABLE;
+      let reasonCode: ActivityUnavailableReasonCode = "backend_unavailable";
+      if (config.mode === "opfs_local") {
+        unavailableReason = WEB_CAPABILITY_REASONS.OPFS_ACTIVITY_UNAVAILABLE;
+        reasonCode = "opfs_local_only";
+      } else if (config.mode === "https_remote") {
+        if (!(config.writable ?? true) && !config.managementAuthorized) {
+          unavailableReason = WEB_CAPABILITY_REASONS.REMOTE_READONLY_ACTIVITY;
+          reasonCode = "read_only_no_management";
+        } else if (!config.managementAuthorized) {
+          unavailableReason = WEB_CAPABILITY_REASONS.ACTIVITY_UNAVAILABLE;
+          reasonCode = "management_unauthorized";
+        }
+      }
       this.publishSyntheticReset(
         "activity",
         createUnavailableActivitySnapshot(
           config.nodeId ?? "web-worker",
           config.workspaceId,
-          WEB_CAPABILITY_REASONS.ACTIVITY_UNAVAILABLE,
+          unavailableReason,
+          reasonCode,
         ),
       );
     }
@@ -1898,6 +1983,43 @@ export class TroveWorkerRuntime {
     return this.snapshots.editor;
   }
 
+  private publishActivityBridgeSnapshot(
+    next: ActivitySnapshot,
+    bridge: WorkerActivityBridge,
+    expectedHandleId: number,
+  ): void {
+    if (
+      this.closed ||
+      this.activityBridge !== bridge ||
+      this.cursors.activity.handleId !== expectedHandleId
+    ) {
+      return;
+    }
+    if (Object.is(this.snapshots.activity, next)) {
+      return;
+    }
+    const revocationError = extractRevocationErrorFromSnapshot("activity", next);
+    if (revocationError !== null) {
+      this.scheduleRevocation("unauthorized", revocationError);
+      return;
+    }
+    const cursor = this.cursors.activity;
+    cursor.rustRevision += 1n;
+    cursor.overlaySeq = 0;
+    this.snapshots = { ...this.snapshots, activity: next };
+    this.emit({
+      type: "snapshot",
+      domain: "activity",
+      handleId: cursor.handleId,
+      generation: toSafeWireNumber(cursor.rustGeneration),
+      revision: toSafeWireNumber(cursor.rustRevision),
+      rustGeneration: cursor.rustGeneration.toString(10),
+      rustRevision: cursor.rustRevision.toString(10),
+      overlaySeq: 0,
+      snapshot: next,
+    });
+  }
+
   private async dispatchActivity(intent: ActivityIntent): Promise<ActivitySnapshot> {
     const matrix = this.currentCapabilities();
     if (!matrix.activityAvailable || !this.activityBridge) {
@@ -1909,7 +2031,8 @@ export class TroveWorkerRuntime {
     const isControlIntent =
       intent.kind === "pause_job" ||
       intent.kind === "resume_job" ||
-      intent.kind === "cancel_job";
+      intent.kind === "cancel_job" ||
+      intent.kind === "retry_job";
     if (isControlIntent && !matrix.jobControls.allowed) {
       throw new HostCapabilityError(
         "permission_denied",
@@ -1934,22 +2057,8 @@ export class TroveWorkerRuntime {
       await this.applyRevocation("unauthorized", revocationError);
       return this.snapshots.activity;
     }
-    const cursor = this.cursors.activity;
-    cursor.rustRevision += 1n;
-    cursor.overlaySeq = 0;
-    this.snapshots = { ...this.snapshots, activity: next };
-    this.emit({
-      type: "snapshot",
-      domain: "activity",
-      handleId: cursor.handleId,
-      generation: toSafeWireNumber(cursor.rustGeneration),
-      revision: toSafeWireNumber(cursor.rustRevision),
-      rustGeneration: cursor.rustGeneration.toString(10),
-      rustRevision: cursor.rustRevision.toString(10),
-      overlaySeq: 0,
-      snapshot: next,
-    });
-    return next;
+    this.publishActivityBridgeSnapshot(next, bridge, capturedHandleId);
+    return this.snapshots.activity;
   }
 
   private async dispatchConnection(intent: ConnectionIntent): Promise<ConnectionSnapshot> {

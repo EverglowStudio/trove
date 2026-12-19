@@ -14,6 +14,7 @@ export {
   syncCommitStateToStatus,
 } from "./StatusBadge.tsx";
 export type {
+  ActivityBadgeStatus,
   CapabilityButtonProps,
   CapabilityGateProps,
   ConnectionSyncStatus,
@@ -42,6 +43,7 @@ export {
   ProgressRow,
 } from "./ProgressRow.tsx";
 export type {
+  EtaKind,
   JobTargetProgressSnapshot,
   ObservedJobState,
   ProgressCapabilities,

@@ -21,7 +21,12 @@ export type SearchReadinessStatus =
   | "IndexCatchingUp"
   | "Empty";
 
-export type StatusBadgeKind = ConnectionSyncStatus | SearchReadinessStatus;
+export type ActivityBadgeStatus = "Unavailable" | "Stalled" | "Unobserved";
+
+export type StatusBadgeKind =
+  | ConnectionSyncStatus
+  | SearchReadinessStatus
+  | ActivityBadgeStatus;
 
 interface StatusDescriptor {
   readonly label: string;
@@ -44,6 +49,9 @@ const STATUS_DESCRIPTORS: Readonly<Record<StatusBadgeKind, StatusDescriptor>> = 
   IndexPreparing: { label: "Preparing index…", tone: "accent" },
   IndexCatchingUp: { label: "Index catching up…", tone: "accent" },
   Empty: { label: "Empty", tone: "neutral" },
+  Unavailable: { label: "Unavailable", tone: "neutral" },
+  Stalled: { label: "Stalled", tone: "warning" },
+  Unobserved: { label: "Unobserved", tone: "neutral" },
 };
 
 /**

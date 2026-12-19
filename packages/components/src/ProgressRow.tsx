@@ -14,6 +14,19 @@ export type WaitingReason =
   | "disconnected"
   | "estimating";
 
+export type EtaKind =
+  | "exact"
+  | "estimated"
+  | "unknown"
+  | "estimating"
+  | "stalled"
+  | "paused"
+  | "queued"
+  | "backoff"
+  | "disconnected"
+  | "reused"
+  | "done";
+
 export type ObservedJobState =
   | "unobserved"
   | "pending"
@@ -34,6 +47,7 @@ export interface StageMeterSnapshot {
   readonly percent?: number | null;
   readonly ratePerSec?: number | null;
   readonly etaSeconds?: number | null;
+  readonly etaKind?: EtaKind;
   readonly etaBasis?: string;
   readonly waitingReason: WaitingReason;
   readonly bytesRetried?: number;
@@ -44,6 +58,7 @@ export interface JobTargetProgressSnapshot {
   readonly name: string;
   readonly mediaKind?: string;
   readonly directory?: boolean;
+  readonly status?: ObservedJobState;
   readonly phase: string;
   readonly unit: string;
   readonly completed: number;
@@ -52,6 +67,7 @@ export interface JobTargetProgressSnapshot {
   readonly percent?: number | null;
   readonly ratePerSec?: number | null;
   readonly etaSeconds?: number | null;
+  readonly etaKind?: EtaKind;
   readonly etaBasis?: string;
   readonly waitingReason: WaitingReason;
   readonly bytesRetried?: number;
@@ -59,6 +75,7 @@ export interface JobTargetProgressSnapshot {
   readonly projected?: boolean;
   readonly excluded?: boolean;
   readonly isStale?: boolean;
+  readonly awaitingDurableReconcile?: boolean;
   readonly failureLabel?: string | null;
   readonly stageMeters?: readonly StageMeterSnapshot[];
 }
@@ -98,7 +115,9 @@ export interface ProgressSnapshot {
   readonly ratePerSec?: number | null;
   readonly itemsPerSec?: number | null;
   readonly etaSeconds?: number | null;
+  readonly etaKind?: EtaKind;
   readonly etaBasis?: string;
+  readonly observationStatus?: "live" | "completed" | "inactive_unobserved";
   readonly waitingReason: WaitingReason;
   readonly isStale: boolean;
   readonly bytesRetried?: number;
@@ -136,6 +155,34 @@ const ETA_BLOCKING_REASONS: ReadonlySet<WaitingReason> = new Set([
   "disconnected",
 ]);
 
+const RATE_BLOCKING_REASONS: ReadonlySet<WaitingReason> = new Set([
+  "queued",
+  "paused",
+  "backoff",
+  "reused",
+  "disconnected",
+]);
+
+const RATE_BLOCKING_ETA_KINDS: ReadonlySet<EtaKind> = new Set([
+  "queued",
+  "paused",
+  "backoff",
+  "reused",
+  "disconnected",
+  "done",
+]);
+
+const ETA_BLOCKING_ETA_KINDS: ReadonlySet<EtaKind> = new Set([
+  "queued",
+  "paused",
+  "backoff",
+  "stalled",
+  "reused",
+  "disconnected",
+  "done",
+  "unknown",
+]);
+
 const TERMINAL_STATES: ReadonlySet<ObservedJobState> = new Set([
   "succeeded",
   "cancelled",
@@ -154,6 +201,9 @@ export function formatAmount(value: number, unit: string): string {
   if (!Number.isFinite(value) || value < 0) return "0";
   if (unit === "bytes") return formatBytes(value);
   if (unit === "media_ms") return formatEtaSeconds(Math.round(value / 1000));
+  if (unit === "media_microseconds" || unit === "media_us") {
+    return formatEtaSeconds(Math.round(value / 1_000_000));
+  }
   if (unit === "items") return `${Math.round(value)} items`;
   return `${Math.round(value)} ${unit}`;
 }
@@ -169,6 +219,9 @@ export function formatRate(ratePerSec: number | null | undefined, unit: string):
   }
   if (unit === "media_ms") {
     return `${(ratePerSec / 1000).toFixed(1)}x`;
+  }
+  if (unit === "media_microseconds" || unit === "media_us") {
+    return `${(ratePerSec / 1_000_000).toFixed(1)}x`;
   }
   return `${ratePerSec.toFixed(1)} ${unit}/s`;
 }
@@ -229,6 +282,7 @@ function waitingBadgeInfo(
   if (state === "failed") return { label: "Failed", tone: "error" };
   if (state === "cancelled") return { label: "Cancelled", tone: "neutral" };
   if (state === "succeeded") return { label: "Succeeded", tone: "success" };
+  if (state === "unobserved") return { label: "Unobserved", tone: "neutral" };
   return null;
 }
 
@@ -238,19 +292,38 @@ function resolveEtaDisplay(
   waitingReason: WaitingReason,
   isStale: boolean,
   state?: ObservedJobState,
+  etaKind?: EtaKind,
 ): string | null {
   if (isStale) return null;
-  if (state && TERMINAL_STATES.has(state)) return null;
+  if (state && (TERMINAL_STATES.has(state) || state === "unobserved")) return null;
   if (ETA_BLOCKING_REASONS.has(waitingReason)) return null;
-  if (waitingReason === "estimating") return "Estimating…";
+  if (etaKind && ETA_BLOCKING_ETA_KINDS.has(etaKind)) return null;
+  if (waitingReason === "estimating" || etaKind === "estimating") return "Estimating…";
   if (etaSeconds === null || etaSeconds === undefined || !Number.isFinite(etaSeconds)) {
     return null;
   }
   const formatted = formatEtaSeconds(etaSeconds);
-  if (etaBasis && etaBasis !== "overall" && etaBasis !== "job") {
+  if (etaBasis && etaBasis !== "overall" && etaBasis !== "job" && etaBasis !== "overall_bytes" && etaBasis !== "target_bytes") {
     return `${etaBasis}: ~${formatted}`;
   }
   return `ETA ~${formatted}`;
+}
+
+function isTargetRowTerminal(target: JobTargetProgressSnapshot): boolean {
+  if (target.status && TERMINAL_STATES.has(target.status)) return true;
+  if (target.failureLabel) return true;
+  const phase = target.phase.trim().toLowerCase();
+  return (
+    phase === "done" ||
+    phase === "completed" ||
+    phase === "succeeded" ||
+    phase === "failed" ||
+    phase === "cancelled" ||
+    phase === "canceled" ||
+    phase === "skipped" ||
+    phase === "quarantined" ||
+    phase === "unchanged"
+  );
 }
 
 function TargetRow({
@@ -260,16 +333,26 @@ function TargetRow({
   readonly target: JobTargetProgressSnapshot;
   readonly parentStale: boolean;
 }) {
-  const effectiveStale = parentStale || Boolean(target.isStale);
+  const terminal = isTargetRowTerminal(target);
+  const unobserved =
+    !terminal &&
+    (target.status === "unobserved" || Boolean(target.awaitingDurableReconcile));
+  const effectiveStale = !terminal && (parentStale || Boolean(target.isStale));
   const pct = formatDisplayPercent(undefined, target.percent, target.totalKind);
-  const rate = !effectiveStale && !ETA_BLOCKING_REASONS.has(target.waitingReason)
-    ? formatRate(target.ratePerSec, target.unit)
-    : null;
+  const rateBlocked =
+    terminal ||
+    unobserved ||
+    effectiveStale ||
+    RATE_BLOCKING_REASONS.has(target.waitingReason) ||
+    Boolean(target.etaKind && RATE_BLOCKING_ETA_KINDS.has(target.etaKind));
+  const rate = !rateBlocked ? formatRate(target.ratePerSec, target.unit) : null;
   const eta = resolveEtaDisplay(
     target.etaSeconds,
     target.etaBasis,
     target.waitingReason,
     effectiveStale,
+    terminal ? (target.status ?? "succeeded") : unobserved ? "unobserved" : target.status,
+    target.etaKind,
   );
   const totalText =
     target.total !== null && target.total !== undefined
@@ -281,6 +364,9 @@ function TargetRow({
       className="trove-progress-target"
       data-testid="progress-target-row"
       data-target-key={target.targetKey}
+      data-target-status={target.status ?? (terminal ? "succeeded" : undefined)}
+      data-awaiting-reconcile={target.awaitingDurableReconcile ? "true" : "false"}
+      data-waiting-reason={target.waitingReason}
       data-stale={effectiveStale ? "true" : "false"}
     >
       <div className="trove-progress-target-head">
@@ -288,7 +374,16 @@ function TargetRow({
           <strong>{target.name}</strong>
           {target.mediaKind ? ` · ${target.mediaKind}` : ""}
         </span>
-        <span className="trove-badge" data-tone={target.failureLabel ? "error" : "neutral"}>
+        <span
+          className="trove-badge"
+          data-tone={
+            target.failureLabel
+              ? "error"
+              : terminal && !target.excluded
+                ? "success"
+                : "neutral"
+          }
+        >
           {target.phase}
         </span>
       </div>
@@ -301,8 +396,13 @@ function TargetRow({
         {rate && <span data-testid="target-rate">{rate}</span>}
         {eta && <span data-testid="target-eta">{eta}</span>}
         {effectiveStale && <span className="trove-badge" data-tone="warning">Stale</span>}
-        {!effectiveStale && target.waitingReason !== "none" && target.waitingReason !== "estimating" && (
-          <span className="trove-badge" data-tone="warning">
+        {!effectiveStale && unobserved && (
+          <span className="trove-badge" data-testid="target-status-badge" data-tone="neutral">
+            Unobserved
+          </span>
+        )}
+        {!effectiveStale && !unobserved && target.waitingReason !== "none" && target.waitingReason !== "estimating" && (
+          <span className="trove-badge" data-testid="target-waiting-badge" data-tone="warning">
             {target.waitingReason}
           </span>
         )}
@@ -316,20 +416,44 @@ function TargetRow({
         )}
       </div>
       {target.stageMeters && target.stageMeters.length > 0 && (
-        <div className="trove-progress-stages">
+        <div className="trove-progress-stages" data-testid="target-stage-meters">
           {target.stageMeters.map((meter) => {
-            const meterRate = !effectiveStale ? formatRate(meter.ratePerSec, meter.unit) : null;
+            const meterRateBlocked =
+              terminal ||
+              unobserved ||
+              effectiveStale ||
+              RATE_BLOCKING_REASONS.has(meter.waitingReason) ||
+              Boolean(meter.etaKind && RATE_BLOCKING_ETA_KINDS.has(meter.etaKind));
+            const meterRate = !meterRateBlocked ? formatRate(meter.ratePerSec, meter.unit) : null;
             const meterEta = resolveEtaDisplay(
               meter.etaSeconds,
               meter.etaBasis,
               meter.waitingReason,
               effectiveStale,
+              terminal ? (target.status ?? "succeeded") : unobserved ? "unobserved" : target.status,
+              meter.etaKind,
             );
+            const meterTotalText =
+              meter.total != null
+                ? `${meter.totalKind === "estimated" ? "~" : ""}${formatAmount(meter.total, meter.unit)}`
+                : null;
             return (
-              <span key={`${meter.phase}-${meter.unit}-${meter.stageInstance ?? 0}`}>
+              <span
+                key={`${meter.phase}-${meter.unit}-${meter.stageInstance ?? 0}`}
+                data-testid="target-stage-meter"
+                data-stage-phase={meter.phase}
+                data-stage-unit={meter.unit}
+              >
                 {meter.phase}: {formatAmount(meter.completed, meter.unit)}
+                {meterTotalText ? ` / ${meterTotalText}` : ""}
                 {meterRate ? ` · ${meterRate}` : ""}
                 {meterEta ? ` · ${meterEta}` : ""}
+                {!effectiveStale && meter.waitingReason !== "none" && meter.waitingReason !== "estimating"
+                  ? ` · ${meter.waitingReason}`
+                  : ""}
+                {meter.bytesRetried !== undefined && meter.bytesRetried > 0
+                  ? ` · Retried ${formatBytes(meter.bytesRetried)}`
+                  : ""}
               </span>
             );
           })}
@@ -369,10 +493,9 @@ export function ProgressRow({
   const rateStopped =
     snapshot.isStale ||
     TERMINAL_STATES.has(snapshot.state) ||
-    snapshot.waitingReason === "disconnected" ||
-    snapshot.waitingReason === "paused" ||
-    snapshot.waitingReason === "queued" ||
-    snapshot.waitingReason === "backoff";
+    snapshot.state === "unobserved" ||
+    RATE_BLOCKING_REASONS.has(snapshot.waitingReason) ||
+    Boolean(snapshot.etaKind && RATE_BLOCKING_ETA_KINDS.has(snapshot.etaKind));
 
   const primaryRate = !rateStopped ? formatRate(snapshot.ratePerSec, unit) : null;
   const secondaryItemsRate =
@@ -383,6 +506,7 @@ export function ProgressRow({
     snapshot.waitingReason,
     snapshot.isStale,
     snapshot.state,
+    snapshot.etaKind,
   );
 
   const totalText =
@@ -399,7 +523,13 @@ export function ProgressRow({
   };
 
   const caps = snapshot.capabilities;
-  const isIndeterminate = snapshot.totalKind === "unknown" && !TERMINAL_STATES.has(snapshot.state) && !snapshot.isStale;
+  const isIndeterminate =
+    snapshot.totalKind === "unknown" &&
+    !TERMINAL_STATES.has(snapshot.state) &&
+    snapshot.state !== "unobserved" &&
+    snapshot.state !== "paused" &&
+    !snapshot.isStale &&
+    snapshot.waitingReason !== "disconnected";
   const targetsRegionId = `trove-targets-${snapshot.id}`;
 
   return (
@@ -531,23 +661,47 @@ export function ProgressRow({
         {snapshot.errorId && <span className="trove-error-id">Error ID: {snapshot.errorId}</span>}
       </div>
 
-      {!compact && snapshot.stageMeters && snapshot.stageMeters.length > 0 && (
-        <div className="trove-progress-stages" data-testid="progress-stage-meters">
+      {snapshot.stageMeters && snapshot.stageMeters.length > 0 && (
+        <div
+          className="trove-progress-stages"
+          data-testid="progress-stage-meters"
+          data-compact={compact ? "true" : "false"}
+        >
           {snapshot.stageMeters.map((meter) => {
-            const mRate = !snapshot.isStale ? formatRate(meter.ratePerSec, meter.unit) : null;
+            const mRateStopped =
+              rateStopped ||
+              RATE_BLOCKING_REASONS.has(meter.waitingReason) ||
+              Boolean(meter.etaKind && RATE_BLOCKING_ETA_KINDS.has(meter.etaKind));
+            const mRate = !mRateStopped ? formatRate(meter.ratePerSec, meter.unit) : null;
             const mEta = resolveEtaDisplay(
               meter.etaSeconds,
               meter.etaBasis,
               meter.waitingReason,
               snapshot.isStale,
               snapshot.state,
+              meter.etaKind,
             );
+            const mTotalText =
+              meter.total != null
+                ? `${meter.totalKind === "estimated" ? "~" : ""}${formatAmount(meter.total, meter.unit)}`
+                : null;
             return (
-              <span key={`${meter.phase}-${meter.unit}-${meter.stageInstance ?? 0}`}>
+              <span
+                key={`${meter.phase}-${meter.unit}-${meter.stageInstance ?? 0}`}
+                data-testid="progress-stage-meter"
+                data-stage-phase={meter.phase}
+                data-stage-unit={meter.unit}
+              >
                 {meter.phase}: {formatAmount(meter.completed, meter.unit)}
-                {meter.total != null ? ` / ${formatAmount(meter.total, meter.unit)}` : ""}
+                {mTotalText ? ` / ${mTotalText}` : ""}
                 {mRate ? ` · ${mRate}` : ""}
                 {mEta ? ` · ${mEta}` : ""}
+                {!snapshot.isStale && meter.waitingReason !== "none" && meter.waitingReason !== "estimating"
+                  ? ` · ${meter.waitingReason}`
+                  : ""}
+                {meter.bytesRetried !== undefined && meter.bytesRetried > 0
+                  ? ` · Retried ${formatBytes(meter.bytesRetried)}`
+                  : ""}
               </span>
             );
           })}

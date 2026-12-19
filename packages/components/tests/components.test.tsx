@@ -337,20 +337,161 @@ describe("ProgressRow", () => {
           ...baseProgress,
           isStale: false,
           waitingReason: "stalled",
+          etaKind: "stalled",
           ratePerSec: 0,
           etaSeconds: 99,
         }}
       />,
     );
     expect(activeMount.container.querySelector('[data-testid="progress-eta"]')).toBeNull();
+    expect(activeMount.container.querySelector('[data-testid="progress-rate"]')?.textContent).toBe(
+      "0 B/s",
+    );
     expect(
       activeMount.container.querySelector('[data-testid="progress-status-badge"]')?.textContent,
     ).toBe("Stalled");
+
+    // Unobserved state stops both rate and ETA and never renders indeterminate spinner
+    activeMount.rerender(
+      <ProgressRow
+        snapshot={{
+          ...baseProgress,
+          state: "unobserved",
+          totalKind: "unknown",
+          total: null,
+          isStale: false,
+          waitingReason: "none",
+          ratePerSec: 5 * 1024 * 1024,
+          etaSeconds: 12,
+        }}
+      />,
+    );
+    expect(activeMount.container.querySelector('[data-testid="progress-eta"]')).toBeNull();
+    expect(activeMount.container.querySelector('[data-testid="progress-rate"]')).toBeNull();
+    expect(
+      activeMount.container.querySelector('[data-testid="progress-status-badge"]')?.textContent,
+    ).toBe("Unobserved");
+    expect(
+      activeMount.container.querySelector(".trove-progress-fill")?.getAttribute("data-indeterminate"),
+    ).toBe("false");
+  });
+
+  it("renders multi-stage job and target stageMeters (bytes + media_microseconds), Pause/Resume gating, and departed unobserved targets without fabricated rates (D02/D03/D05)", () => {
+    const actions: string[] = [];
+    const multiStage: ProgressSnapshot = {
+      ...baseProgress,
+      state: "paused",
+      waitingReason: "paused",
+      etaKind: "paused",
+      ratePerSec: 12 * 1024 * 1024,
+      etaSeconds: 25,
+      stageMeters: [
+        {
+          phase: "source_download",
+          unit: "bytes",
+          stageInstance: 1,
+          completed: 40 * 1024 * 1024,
+          total: 100 * 1024 * 1024,
+          totalKind: "exact",
+          ratePerSec: 8 * 1024 * 1024,
+          etaSeconds: 8,
+          waitingReason: "paused",
+          bytesRetried: 5 * 1024 * 1024,
+        },
+        {
+          phase: "remux",
+          unit: "media_microseconds",
+          stageInstance: 2,
+          completed: 30_000_000,
+          total: 120_000_000,
+          totalKind: "estimated",
+          ratePerSec: 2_000_000,
+          etaSeconds: 45,
+          waitingReason: "paused",
+        },
+      ],
+      targets: [
+        {
+          targetKey: "t-departed",
+          name: "departed-a.mp4",
+          mediaKind: "video",
+          status: "unobserved",
+          awaitingDurableReconcile: true,
+          phase: "transfer",
+          unit: "bytes",
+          completed: 40 * 1024 * 1024,
+          total: 100 * 1024 * 1024,
+          totalKind: "exact",
+          percent: 40,
+          ratePerSec: 4 * 1024 * 1024,
+          etaSeconds: 15,
+          waitingReason: "none",
+          stageMeters: [
+            {
+              phase: "source_download",
+              unit: "bytes",
+              stageInstance: 1,
+              completed: 40 * 1024 * 1024,
+              total: 100 * 1024 * 1024,
+              totalKind: "exact",
+              ratePerSec: 4 * 1024 * 1024,
+              etaSeconds: 15,
+              waitingReason: "none",
+            },
+          ],
+        },
+      ],
+      capabilities: {
+        canPause: false,
+        canResume: true,
+        canCancel: true,
+        disabledReasons: { pause: "Job is already paused" },
+      },
+    };
+
+    activeMount = mountReact(
+      <ProgressRow
+        snapshot={multiStage}
+        defaultExpanded
+        compact
+        onPause={() => actions.push("pause")}
+        onResume={() => actions.push("resume")}
+      />,
+    );
+
+    // Stage meters stay visible even in compact mode, with distinct units and paused rates suppressed!
+    const jobMeters = activeMount.container.querySelectorAll('[data-testid="progress-stage-meter"]');
+    expect(jobMeters).toHaveLength(2);
+    expect(jobMeters[0]?.getAttribute("data-stage-phase")).toBe("source_download");
+    expect(jobMeters[0]?.textContent).toContain("40.0 MiB / 100.0 MiB");
+    expect(jobMeters[0]?.textContent).toContain("Retried 5.0 MiB");
+    expect(jobMeters[0]?.textContent).not.toContain("MiB/s");
+    expect(jobMeters[1]?.getAttribute("data-stage-phase")).toBe("remux");
+    expect(jobMeters[1]?.textContent).toContain("30s / ~2m");
+    expect(jobMeters[1]?.textContent).not.toContain("2.0x");
+
+    // Departed unobserved target suppresses rate/ETA and shows neutral Unobserved badge!
+    const targetRow = activeMount.container.querySelector('[data-target-key="t-departed"]');
+    expect(targetRow?.getAttribute("data-awaiting-reconcile")).toBe("true");
+    expect(targetRow?.querySelector('[data-testid="target-rate"]')).toBeNull();
+    expect(targetRow?.querySelector('[data-testid="target-eta"]')).toBeNull();
+    expect(targetRow?.querySelector('[data-testid="target-status-badge"]')?.textContent).toBe(
+      "Unobserved",
+    );
+
+    // Pause is disabled while Resume is enabled and dispatches cleanly!
+    const pauseBtn = activeMount.container.querySelector('[data-testid="progress-action-pause"]')!;
+    const resumeBtn = activeMount.container.querySelector('[data-testid="progress-action-resume"]')!;
+    expect(pauseBtn.disabled).toBe(true);
+    expect(pauseBtn.getAttribute("data-disabled-reason")).toBe("Job is already paused");
+    expect(resumeBtn.disabled).toBe(false);
+    fireEvent(resumeBtn, "click");
+    expect(actions).toEqual(["resume"]);
   });
 });
 
 describe("StatusBadge, CapabilityGate, and EmptyState", () => {
-  it("renders typed sync/connection badges, search readiness, and exact disabled reasons", () => {
+  it("renders typed sync/connection badges, activity states, search readiness, and exact disabled reasons", () => {
     const html = renderToStaticMarkup(
       <div>
         <StatusBadge status="LocalSaved" />
@@ -359,6 +500,9 @@ describe("StatusBadge, CapabilityGate, and EmptyState", () => {
         <StatusBadge status="Offline" />
         <StatusBadge status="Disconnected" />
         <StatusBadge status="Unauthorized" />
+        <StatusBadge status="Unavailable" />
+        <StatusBadge status="Stalled" />
+        <StatusBadge status="Unobserved" />
         <EmptyState kind="index_preparing" />
         <EmptyState kind="index_catching_up" />
         <CapabilityGate allowed={false} reason="Management requires NAS admin credentials">

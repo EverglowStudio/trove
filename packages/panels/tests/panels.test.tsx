@@ -1111,6 +1111,160 @@ describe("JobsActivityPanel", () => {
       activeMount.container.querySelector('[data-testid="batch-unowned-notice"]')?.textContent,
     ).toContain("Unowned: 1 projected file(s)");
   });
+
+  it("renders stage_meters, gates Pause/Resume/Retry by can_pause/can_resume & capability, separates stalled vs disconnected, and renders structured unavailable state", () => {
+    const intents: ActivityIntent[] = [];
+
+    // 1. Live stalled job with per-stage meters and non-resumable capture job (can_pause=false)
+    const liveSnap = makeActivitySnapshot({
+      jobs: [
+        {
+          ...makeActivitySnapshot().jobs[0]!,
+          run_command_id: "run-resumable",
+          name: "Subscription Sync",
+          expanded: true,
+          supports_pause: false,
+          supports_resume: true,
+          supports_cancel: true,
+          supports_retry: false,
+          can_pause: false,
+          can_resume: true,
+          can_cancel: true,
+          can_retry: false,
+          progress: {
+            ...makeActivitySnapshot().jobs[0]!.progress,
+            state: "paused",
+            phase: "paused",
+            waiting_reason: "paused",
+            eta_kind: "paused",
+            rate_per_sec: null,
+            eta_seconds: null,
+            stage_meters: [
+              {
+                phase: "source_download",
+                unit: "bytes",
+                stage_instance: 1,
+                completed: 50 * 1024 * 1024,
+                total: 200 * 1024 * 1024,
+                total_kind: "exact",
+                percent: 25,
+                rate_per_sec: null,
+                eta_seconds: null,
+                eta_kind: "paused",
+                eta_basis: "stage",
+                waiting_reason: "paused",
+                bytes_retried: 0,
+              },
+            ],
+          },
+        },
+        {
+          ...makeActivitySnapshot().jobs[0]!,
+          run_command_id: "run-stalled",
+          name: "Live Stalled Stream",
+          supports_pause: true,
+          supports_resume: false,
+          supports_cancel: true,
+          supports_retry: false,
+          can_pause: false, // explicit fail-closed alias suppresses pause
+          can_resume: false,
+          progress: {
+            ...makeActivitySnapshot().jobs[0]!.progress,
+            state: "running",
+            phase: "source_download",
+            waiting_reason: "stalled",
+            eta_kind: "stalled",
+            observation_stale: false,
+            rate_per_sec: 0,
+            eta_seconds: null,
+            stage_meters: [
+              {
+                phase: "source_download",
+                unit: "bytes",
+                stage_instance: 1,
+                completed: 10 * 1024 * 1024,
+                total: 40 * 1024 * 1024,
+                total_kind: "exact",
+                percent: 25,
+                rate_per_sec: 0,
+                eta_seconds: null,
+                eta_kind: "stalled",
+                eta_basis: "stage",
+                waiting_reason: "stalled",
+                bytes_retried: 0,
+              },
+            ],
+          },
+        },
+      ],
+    });
+
+    activeMount = mountReact(
+      <JobsActivityPanel
+        snapshot={liveSnap}
+        onIntent={(i) => intents.push(i)}
+        canControlJobs
+      />,
+    );
+
+    // Live stalled job MUST NOT trigger disconnect banner!
+    expect(activeMount.container.querySelector('[data-testid="activity-disconnect-banner"]')).toBeNull();
+    const stalledRow = activeMount.container.querySelector('[data-job-id="run-stalled"]')!;
+    expect(stalledRow.querySelector('[data-testid="progress-status-badge"]')?.textContent).toBe("Stalled");
+    expect(stalledRow.querySelector('[data-testid="progress-action-pause"]')).toBeNull();
+
+    // Paused job shows Resume button and dispatches resume_job!
+    const pausedRow = activeMount.container.querySelector('[data-job-id="run-resumable"]')!;
+    expect(pausedRow.querySelector('[data-testid="progress-stage-meter"]')?.textContent).toContain(
+      "source_download",
+    );
+    const resumeBtn = pausedRow.querySelector('[data-testid="progress-action-resume"]')!;
+    expect(resumeBtn.disabled).toBe(false);
+    fireEvent(resumeBtn, "click");
+    expect(intents).toContainEqual({ kind: "resume_job", run_command_id: "run-resumable" });
+
+    // 2. When canControlJobs=false, Resume is rendered disabled with explicit reason!
+    activeMount.rerender(
+      <JobsActivityPanel
+        snapshot={liveSnap}
+        onIntent={(i) => intents.push(i)}
+        canControlJobs={false}
+        controlDisabledReason="Management auth required"
+      />,
+    );
+    const disabledResume = activeMount.container.querySelector(
+      '[data-job-id="run-resumable"] [data-testid="progress-action-resume"]',
+    )!;
+    expect(disabledResume.disabled).toBe(true);
+    expect(disabledResume.getAttribute("data-disabled-reason")).toBe("Management auth required");
+
+    // 3. Structured unavailable ActivitySnapshot renders honest unavailable UI with zero live badges!
+    activeMount.rerender(
+      <JobsActivityPanel
+        snapshot={makeActivitySnapshot({
+          jobs: [],
+          badge: { active_count: 0, has_error: false },
+          availability: {
+            available: false,
+            reason_code: "opfs_local_only",
+            message: "Live job activity is unavailable in OPFS Local mode",
+          },
+          closed: true,
+        })}
+        onIntent={(i) => intents.push(i)}
+      />,
+    );
+    const unavail = activeMount.container.querySelector('[data-testid="jobs-activity-unavailable"]');
+    expect(unavail).not.toBeNull();
+    expect(unavail?.getAttribute("data-unavailable-reason-code")).toBe("opfs_local_only");
+    expect(activeMount.container.querySelector('[data-status="Unavailable"]')).not.toBeNull();
+    expect(activeMount.container.querySelector('[data-status="Connected"]')).toBeNull();
+    expect(activeMount.container.querySelector('[data-testid="activity-refresh-button"]')?.disabled).toBe(
+      true,
+    );
+    expect(activeMount.container.textContent).toContain("unavailable in OPFS Local mode");
+    expect(activeMount.container.textContent).not.toContain("No jobs yet");
+  });
 });
 
 describe("RatingWorkspacePanel", () => {

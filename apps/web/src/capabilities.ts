@@ -10,6 +10,7 @@ import { connectionPhaseToStatus, syncCommitStateToStatus } from "@trove/compone
 import type { ConnectionSyncStatus } from "@trove/components";
 import type {
   ActivitySnapshot,
+  ActivityUnavailableReasonCode,
   AvailableAction,
   Capabilities,
   ConnectionPhase,
@@ -26,6 +27,8 @@ export const WEB_CAPABILITY_REASONS = {
   OPFS_MOUNT_PUBLISH: "Finder/FSKit mounts require the local desktop daemon",
   OPFS_LOCAL_MANAGEMENT: "Local daemon management is unavailable in Web OPFS mode",
   OPFS_REMOTE_MANAGEMENT: "Remote management requires an authenticated HTTPS peer connection",
+  OPFS_ACTIVITY_UNAVAILABLE:
+    "Live job activity is unavailable in OPFS Local mode — connect to a management-authorized HTTPS peer",
   OPFS_SEARCH_PREPARING: "OPFS search index is still preparing",
   OPFS_UNAVAILABLE: "Origin Private File System (OPFS) is unavailable in this browser context",
   OPFS_BINDING_UNAVAILABLE: "OPFS local library requires the production WASM OPFS binding",
@@ -33,6 +36,8 @@ export const WEB_CAPABILITY_REASONS = {
   REMOTE_MOUNT_PUBLISH: "Mount publication requires local daemon authority",
   REMOTE_LOCAL_MANAGEMENT: "Local daemon management is unavailable in HTTPS remote mode",
   REMOTE_READONLY_WRITE: "Offline local-only write disabled on read-only remote connection",
+  REMOTE_READONLY_ACTIVITY:
+    "Read-only HTTPS remote without management authorization — live job activity and controls are disabled",
   REMOTE_OFFLINE_LOCAL_WRITE: "Offline local-only OPFS writes require Web OPFS Local mode",
   REMOTE_MANAGEMENT_UNAUTHORIZED:
     "Remote management requires explicit authenticated management capability",
@@ -191,7 +196,7 @@ export function resolveWebCapabilities(ctx: WebCapabilityContext): WebCapability
       : WEB_CAPABILITY_REASONS.OFFLINE_JOBS;
     const activityReason = isUnauthorized
       ? WEB_CAPABILITY_REASONS.UNAUTHORIZED_JOBS
-      : WEB_CAPABILITY_REASONS.ACTIVITY_UNAVAILABLE;
+      : WEB_CAPABILITY_REASONS.OFFLINE_JOBS;
 
     return {
       mode: "disconnected",
@@ -269,7 +274,9 @@ export function resolveWebCapabilities(ctx: WebCapabilityContext): WebCapability
       publishMounts: deny(WEB_CAPABILITY_REASONS.OPFS_MOUNT_PUBLISH),
       localManagement: deny(WEB_CAPABILITY_REASONS.OPFS_LOCAL_MANAGEMENT),
       remoteManagement: deny(WEB_CAPABILITY_REASONS.OPFS_REMOTE_MANAGEMENT),
-      activity: activityAvailable ? allow() : deny(WEB_CAPABILITY_REASONS.ACTIVITY_UNAVAILABLE),
+      activity: activityAvailable
+        ? allow()
+        : deny(WEB_CAPABILITY_REASONS.OPFS_ACTIVITY_UNAVAILABLE),
       jobControls: deny(WEB_CAPABILITY_REASONS.OPFS_LOCAL_MANAGEMENT),
       offlineLocalWrite: localReady ? allow() : deny(opfsReason),
     };
@@ -289,6 +296,11 @@ export function resolveWebCapabilities(ctx: WebCapabilityContext): WebCapability
     ctx.activityBackendAvailable !== undefined
       ? Boolean(ctx.activityBackendAvailable)
       : remoteManagementReady;
+
+  const unavailableActivityReason =
+    !remoteWritable && !remoteManagementReady
+      ? WEB_CAPABILITY_REASONS.REMOTE_READONLY_ACTIVITY
+      : WEB_CAPABILITY_REASONS.ACTIVITY_UNAVAILABLE;
 
   return {
     mode: "https_remote",
@@ -326,7 +338,7 @@ export function resolveWebCapabilities(ctx: WebCapabilityContext): WebCapability
     remoteManagement: remoteManagementReady
       ? allow()
       : deny(WEB_CAPABILITY_REASONS.REMOTE_MANAGEMENT_UNAUTHORIZED),
-    activity: activityAvailable ? allow() : deny(WEB_CAPABILITY_REASONS.ACTIVITY_UNAVAILABLE),
+    activity: activityAvailable ? allow() : deny(unavailableActivityReason),
     jobControls:
       activityAvailable && remoteManagementReady
         ? allow()
@@ -525,6 +537,10 @@ export function createRevokedActivitySnapshot(
   prev: ActivitySnapshot,
   reason: "offline" | "unauthorized",
 ): ActivitySnapshot {
+  const message =
+    reason === "unauthorized"
+      ? WEB_CAPABILITY_REASONS.UNAUTHORIZED_JOBS
+      : WEB_CAPABILITY_REASONS.OFFLINE_JOBS;
   return {
     node_id: prev.node_id,
     workspace_id: prev.workspace_id,
@@ -539,9 +555,14 @@ export function createRevokedActivitySnapshot(
       reason === "unauthorized"
         ? {
             code: "unauthenticated",
-            message: WEB_CAPABILITY_REASONS.UNAUTHORIZED_JOBS,
+            message,
           }
         : null,
+    availability: {
+      available: false,
+      reason_code: reason === "unauthorized" ? "unauthorized" : "disconnected",
+      message,
+    },
     closed: false,
   };
 }
@@ -554,6 +575,7 @@ export function createUnavailableActivitySnapshot(
   nodeId: string,
   workspaceId: string,
   reason: string = WEB_CAPABILITY_REASONS.ACTIVITY_UNAVAILABLE,
+  reasonCode: ActivityUnavailableReasonCode = "backend_unavailable",
 ): ActivitySnapshot {
   return {
     node_id: nodeId,
@@ -567,6 +589,11 @@ export function createUnavailableActivitySnapshot(
     loading: false,
     last_error: {
       code: "unsupported",
+      message: reason,
+    },
+    availability: {
+      available: false,
+      reason_code: reasonCode,
       message: reason,
     },
     closed: true,

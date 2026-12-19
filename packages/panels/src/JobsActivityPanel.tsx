@@ -8,6 +8,7 @@ import type {
   JobTargetProgressSnapshot,
   ProgressSnapshot,
   StageMeterSnapshot,
+  StatusBadgeKind,
 } from "@trove/components";
 import type {
   ActivityIntent,
@@ -54,6 +55,7 @@ function mapStageMeter(meter: StageMeterView): StageMeterSnapshot {
     percent: meter.percent ?? null,
     ratePerSec: meter.rate_per_sec ?? null,
     etaSeconds: meter.eta_seconds ?? null,
+    ...(meter.eta_kind !== undefined ? { etaKind: meter.eta_kind } : {}),
     etaBasis: meter.eta_basis,
     waitingReason: meter.waiting_reason,
     bytesRetried: meter.bytes_retried,
@@ -66,6 +68,7 @@ function mapJobTarget(target: JobTargetRowState): JobTargetProgressSnapshot {
     name: target.name,
     mediaKind: target.media_kind,
     directory: target.directory,
+    ...(target.status !== undefined ? { status: target.status } : {}),
     phase: target.phase,
     unit: target.unit,
     completed: target.completed,
@@ -74,6 +77,7 @@ function mapJobTarget(target: JobTargetRowState): JobTargetProgressSnapshot {
     percent: target.percent ?? null,
     ratePerSec: target.rate_per_sec ?? null,
     etaSeconds: target.eta_seconds ?? null,
+    ...(target.eta_kind !== undefined ? { etaKind: target.eta_kind } : {}),
     etaBasis: target.eta_basis,
     waitingReason: target.waiting_reason,
     bytesRetried: target.bytes_retried,
@@ -81,9 +85,16 @@ function mapJobTarget(target: JobTargetRowState): JobTargetProgressSnapshot {
     projected: target.projected,
     excluded: target.excluded,
     isStale: target.observation_stale,
+    ...(target.awaiting_durable_reconcile !== undefined
+      ? { awaitingDurableReconcile: target.awaiting_durable_reconcile }
+      : {}),
     failureLabel: target.failure_label ?? null,
     stageMeters: target.stage_meters.map(mapStageMeter),
   };
+}
+
+function resolveJobActionFlag(primary: boolean, alias?: boolean): boolean {
+  return alias !== undefined ? primary && alias : primary;
 }
 
 /**
@@ -98,6 +109,10 @@ export function jobRowToProgressSnapshot(
   const targets = Object.values(job.targets).map(mapJobTarget);
   const primaryUnit = job.progress.stage_meters[0]?.unit ?? "bytes";
   const itemsStage = job.progress.stage_meters.find((m) => m.unit === "items");
+  const supportsPause = resolveJobActionFlag(job.supports_pause, job.can_pause);
+  const supportsResume = resolveJobActionFlag(job.supports_resume, job.can_resume);
+  const supportsCancel = resolveJobActionFlag(job.supports_cancel, job.can_cancel);
+  const supportsRetry = resolveJobActionFlag(job.supports_retry, job.can_retry);
 
   return {
     id: job.run_command_id,
@@ -114,7 +129,11 @@ export function jobRowToProgressSnapshot(
     ratePerSec: job.progress.rate_per_sec ?? null,
     itemsPerSec: itemsStage?.rate_per_sec ?? null,
     etaSeconds: job.progress.eta_seconds ?? null,
+    ...(job.progress.eta_kind !== undefined ? { etaKind: job.progress.eta_kind } : {}),
     etaBasis: job.progress.eta_basis,
+    ...(job.progress.observation_status !== undefined
+      ? { observationStatus: job.progress.observation_status }
+      : {}),
     waitingReason: job.progress.waiting_reason,
     isStale: job.progress.observation_stale,
     bytesRetried: job.progress.bytes_retried,
@@ -126,10 +145,10 @@ export function jobRowToProgressSnapshot(
     hasMoreTargets: job.has_more_targets,
     errorId: job.error_id ?? null,
     capabilities: {
-      canPause: canControlJobs && job.supports_pause,
-      canResume: canControlJobs && job.supports_resume,
-      canCancel: canControlJobs && job.supports_cancel,
-      canRetry: canControlJobs && job.supports_retry,
+      canPause: canControlJobs && supportsPause,
+      canResume: canControlJobs && supportsResume,
+      canCancel: canControlJobs && supportsCancel,
+      canRetry: canControlJobs && supportsRetry,
       canViewBatch: true,
       disabledReasons: {
         pause: !canControlJobs
@@ -367,6 +386,54 @@ export function JobsActivityPanel(props: JobsActivityPanelProps) {
 
   const snapshot = useSnapshotInput(props);
 
+  if (snapshot.availability?.available === false) {
+    const unavailableReason =
+      snapshot.availability.message ??
+      snapshot.last_error?.message ??
+      "Management activity is unavailable in the current mode.";
+    const reasonCode = snapshot.availability.reason_code ?? "backend_unavailable";
+    const unavailableBadge: StatusBadgeKind =
+      reasonCode === "unauthorized" || connection?.phase === "unauthorized"
+        ? "Unauthorized"
+        : reasonCode === "disconnected" || connection?.phase === "offline"
+          ? "Offline"
+          : "Unavailable";
+
+    return (
+      <section
+        className={className ? `trove-panel ${className}` : "trove-panel"}
+        aria-label="Import jobs and activity"
+        data-testid="jobs-activity-unavailable"
+        data-activity-available="false"
+        data-unavailable-reason-code={reasonCode}
+      >
+        <header className="trove-panel-toolbar">
+          <div className="trove-toolbar-group">
+            <h2 className="trove-panel-title">Activity</h2>
+            <StatusBadge status={unavailableBadge} />
+          </div>
+          <button
+            type="button"
+            className="trove-btn"
+            disabled
+            aria-disabled="true"
+            data-testid="activity-refresh-button"
+            title={unavailableReason}
+          >
+            Refresh
+          </button>
+        </header>
+        <div
+          className="trove-empty-state"
+          role="status"
+          data-testid="activity-unavailable-notice"
+        >
+          {unavailableReason}
+        </div>
+      </section>
+    );
+  }
+
   const hasStaleObservation = snapshot.jobs.some(
     (job) =>
       job.progress.observation_stale || job.progress.waiting_reason === "disconnected",
@@ -449,56 +516,67 @@ export function JobsActivityPanel(props: JobsActivityPanelProps) {
         />
       ) : (
         <div style={{ display: "flex", flexDirection: "column", gap: "8px" }}>
-          {snapshot.jobs.map((job) => (
-            <ProgressRow
-              key={`${job.node_id}::${job.workspace_id}::${job.namespace}::${job.run_command_id}`}
-              snapshot={jobRowToProgressSnapshot(job, canControlJobs, controlDisabledReason)}
-              expanded={job.expanded}
-              compact={compact}
-              onToggleExpand={(expanded) =>
-                onIntent({
-                  kind: "set_job_expanded",
-                  run_command_id: job.run_command_id,
-                  expanded,
-                })
-              }
-              onLoadMoreTargets={() =>
-                onIntent({ kind: "load_more_targets", run_command_id: job.run_command_id })
-              }
-              {...(job.supports_pause
-                ? {
-                    onPause: () =>
-                      onPauseJob
-                        ? onPauseJob(job)
-                        : onIntent({ kind: "pause_job", run_command_id: job.run_command_id }),
-                  }
-                : {})}
-              {...(job.supports_resume
-                ? {
-                    onResume: () =>
-                      onResumeJob
-                        ? onResumeJob(job)
-                        : onIntent({ kind: "resume_job", run_command_id: job.run_command_id }),
-                  }
-                : {})}
-              {...(job.supports_cancel
-                ? {
-                    onCancel: () =>
-                      onCancelJob
-                        ? onCancelJob(job)
-                        : onIntent({ kind: "cancel_job", run_command_id: job.run_command_id }),
-                  }
-                : {})}
-              {...(job.supports_retry && onRetryJob
-                ? { onRetry: () => onRetryJob(job) }
-                : {})}
-              onViewBatch={() =>
-                onViewJobBatch
-                  ? onViewJobBatch(job)
-                  : onIntent({ kind: "open_view_this_batch", run_command_id: job.run_command_id })
-              }
-            />
-          ))}
+          {snapshot.jobs.map((job) => {
+            const supportsPause = resolveJobActionFlag(job.supports_pause, job.can_pause);
+            const supportsResume = resolveJobActionFlag(job.supports_resume, job.can_resume);
+            const supportsCancel = resolveJobActionFlag(job.supports_cancel, job.can_cancel);
+            const supportsRetry = resolveJobActionFlag(job.supports_retry, job.can_retry);
+            return (
+              <ProgressRow
+                key={`${job.node_id}::${job.workspace_id}::${job.namespace}::${job.run_command_id}`}
+                snapshot={jobRowToProgressSnapshot(job, canControlJobs, controlDisabledReason)}
+                expanded={job.expanded}
+                compact={compact}
+                onToggleExpand={(expanded) =>
+                  onIntent({
+                    kind: "set_job_expanded",
+                    run_command_id: job.run_command_id,
+                    expanded,
+                  })
+                }
+                onLoadMoreTargets={() =>
+                  onIntent({ kind: "load_more_targets", run_command_id: job.run_command_id })
+                }
+                {...(supportsPause
+                  ? {
+                      onPause: () =>
+                        onPauseJob
+                          ? onPauseJob(job)
+                          : onIntent({ kind: "pause_job", run_command_id: job.run_command_id }),
+                    }
+                  : {})}
+                {...(supportsResume
+                  ? {
+                      onResume: () =>
+                        onResumeJob
+                          ? onResumeJob(job)
+                          : onIntent({ kind: "resume_job", run_command_id: job.run_command_id }),
+                    }
+                  : {})}
+                {...(supportsCancel
+                  ? {
+                      onCancel: () =>
+                        onCancelJob
+                          ? onCancelJob(job)
+                          : onIntent({ kind: "cancel_job", run_command_id: job.run_command_id }),
+                    }
+                  : {})}
+                {...(supportsRetry
+                  ? {
+                      onRetry: () =>
+                        onRetryJob
+                          ? onRetryJob(job)
+                          : onIntent({ kind: "retry_job", run_command_id: job.run_command_id }),
+                    }
+                  : {})}
+                onViewBatch={() =>
+                  onViewJobBatch
+                    ? onViewJobBatch(job)
+                    : onIntent({ kind: "open_view_this_batch", run_command_id: job.run_command_id })
+                }
+              />
+            );
+          })}
         </div>
       )}
 

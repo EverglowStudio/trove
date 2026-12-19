@@ -54,6 +54,7 @@ export interface HttpsRemoteConnectConfig {
   readonly workspaceId: string;
   readonly url: string;
   readonly token: string;
+  readonly managementToken?: string;
   readonly nodeId?: string;
   readonly writable?: boolean;
   readonly managementAuthorized?: boolean;
@@ -413,6 +414,11 @@ export function createInitialActivitySnapshot(
     view_this_batch: null,
     loading: false,
     last_error: null,
+    availability: {
+      available: false,
+      reason_code: "disconnected",
+      message: "Job controls are unavailable while offline",
+    },
     closed: false,
   };
 }

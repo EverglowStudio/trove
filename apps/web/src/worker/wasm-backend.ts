@@ -7,8 +7,10 @@
 
 import type { UiError } from "@trove/panels";
 import { WEB_CAPABILITY_REASONS } from "../capabilities.ts";
+import { createWebManagementActivityBridge } from "./activity-bridge.ts";
 import type { WorkerConnectConfig } from "./protocol.ts";
 import type {
+  WorkerActivityBridge,
   WorkerLibraryHandle,
   WorkerOpenedBundle,
   WorkerSessionHandle,
@@ -83,6 +85,12 @@ export interface GeneratedWasmApiLike {
 export interface WasmWorkerBackendOptions {
   readonly detectOpfs?: () => Promise<boolean>;
   readonly playbackBridgeAvailable?: boolean;
+  readonly fetchImpl?: typeof fetch;
+  readonly nowMs?: () => number;
+  readonly activityStaleAfterMs?: number;
+  readonly activityStalenessCheckIntervalMs?: number;
+  readonly activityMaxReconnectAttempts?: number;
+  readonly activityReconnectDelayMs?: number;
 }
 
 export interface WorkerBindingsBridge {
@@ -357,11 +365,42 @@ export function createWasmWorkerBackend(
         } satisfies UiError;
       }
 
-      const app = api.TroveUiApp.fromLibrary(library, config.nodeId ?? "web-worker", null);
+      const nodeId = config.nodeId ?? "web-worker";
+      const app = api.TroveUiApp.fromLibrary(library, nodeId, null);
+
+      let activity: WorkerActivityBridge | null = null;
+      if (config.mode === "https_remote" && Boolean(config.managementAuthorized)) {
+        activity = createWebManagementActivityBridge({
+          baseUrl: config.url,
+          workspaceId: config.workspaceId,
+          nodeId,
+          token: config.token,
+          ...(config.managementToken !== undefined
+            ? { managementToken: config.managementToken }
+            : {}),
+          canControlJobs: true,
+          ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
+          ...(options.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
+          ...(options.activityStaleAfterMs !== undefined
+            ? { staleAfterMs: options.activityStaleAfterMs }
+            : {}),
+          ...(options.activityStalenessCheckIntervalMs !== undefined
+            ? { stalenessCheckIntervalMs: options.activityStalenessCheckIntervalMs }
+            : {}),
+          ...(options.activityMaxReconnectAttempts !== undefined
+            ? { maxReconnectAttempts: options.activityMaxReconnectAttempts }
+            : {}),
+          ...(options.activityReconnectDelayMs !== undefined
+            ? { reconnectDelayMs: options.activityReconnectDelayMs }
+            : {}),
+          autoStart: false,
+        });
+      }
+
       return {
         library,
         app,
-        activity: null,
+        activity,
         opfsSupported,
         opfsUnavailableReason,
         playbackBridgeAvailable: options.playbackBridgeAvailable ?? false,
