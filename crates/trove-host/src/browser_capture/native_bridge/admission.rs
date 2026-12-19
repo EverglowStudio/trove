@@ -67,6 +67,9 @@ impl BridgeRuntime {
             return report_error(BridgeErrorCode::Failed);
         };
         let (target, plugins, route) = if target_node_id == self.local_node_id {
+            if self.local_workspace_id().is_none() {
+                return report_error(BridgeErrorCode::InvalidRequest);
+            }
             (
                 ExternalTarget::Local,
                 self.management.plugins().await,
@@ -76,6 +79,9 @@ impl BridgeRuntime {
             let Some(remote) = self.remotes.iter().find(|r| r.node_id == target_node_id) else {
                 return report_error(BridgeErrorCode::NotFound);
             };
+            if Self::remote_workspace_id(remote).is_none() {
+                return report_error(BridgeErrorCode::InvalidRequest);
+            }
             let Ok(Ok(plugins)) =
                 tokio::time::timeout(RPC_TIMEOUT, remote.rpc.list_plugins(Empty::default())).await
             else {
@@ -286,6 +292,12 @@ impl BridgeRuntime {
         };
         cmd.start_ms = Some(elapsed(timer));
         let execution = started?;
+        let target_node_id = match target {
+            ExternalTarget::Local => self.local_node_id.as_str(),
+            ExternalTarget::Remote(remote) => remote.node_id.as_str(),
+        };
+        self.observations
+            .mark_capture_command(target_node_id, &cmd.command_id);
         cmd.admission = CaptureAdmission::Admitted;
         Ok(execution)
     }

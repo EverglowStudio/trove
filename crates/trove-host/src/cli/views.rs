@@ -410,6 +410,36 @@ async fn evaluate_dry_run(
     }
 }
 
+fn offline_library_database_url(root: &Path) -> Result<String> {
+    let root_meta = fs::symlink_metadata(root)?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(Error::Invalid(
+            "--library-root must be an existing library directory",
+        ));
+    }
+    let db_path = root.join("library.sqlite");
+    let db_meta = fs::symlink_metadata(&db_path)?;
+    if db_meta.file_type().is_symlink() || !db_meta.is_file() || db_meta.len() == 0 {
+        return Err(Error::Invalid(
+            "--library-root must contain an existing non-empty library.sqlite",
+        ));
+    }
+    let canonical = fs::canonicalize(&db_path)?;
+    let url = url::Url::from_file_path(&canonical)
+        .map_err(|_| Error::Invalid("invalid --library-root database path"))?;
+    // When no non-empty WAL/journal sidecar is present, `immutable=1` prevents SQLite from
+    // creating even empty `-wal`/`-shm` sidecars during offline read-only inspection.
+    let has_pending_sidecar = ["-wal", "-journal"].iter().any(|suffix| {
+        let sidecar = canonical.with_file_name(format!("library.sqlite{suffix}"));
+        fs::symlink_metadata(sidecar).is_ok_and(|meta| !meta.is_file() || meta.len() > 0)
+    });
+    if has_pending_sidecar {
+        Ok(format!("sqlite://{}?mode=ro", url.path()))
+    } else {
+        Ok(format!("sqlite://{}?mode=ro&immutable=1", url.path()))
+    }
+}
+
 pub(super) async fn execute_migrate_dry_run(
     args: &MigrateDryRunArgs,
 ) -> Result<(DryRunReport, Option<Error>)> {
@@ -428,11 +458,14 @@ pub(super) async fn execute_migrate_dry_run(
             Ok(outcome)
         }
         (None, Some(root)) => {
-            let host = TroveHost::open(rehearsal_host_config(root.clone())).await?;
-            let library = Library::local(host.files().owner(), &args.workspace);
+            // Open SQLite directly in strict read-only owner mode WITHOUT starting TroveHost
+            // (no route-attempt pruning, no placement recovery, no search warmup writes).
+            let db_url = offline_library_database_url(root)?;
+            let owner = weft_core::service::Owner::open_existing(&db_url).await?;
+            let library = Library::local(owner.clone(), &args.workspace);
             let outcome =
                 evaluate_dry_run(&library, &args.workspace, &snapshot, recovery.as_ref()).await;
-            host.close().await?;
+            owner.close().await?;
             Ok(outcome)
         }
         _ => Err(Error::Invalid(

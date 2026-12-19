@@ -29,7 +29,10 @@ use trove_core::library::{
     },
     views::{CREATED_VIEW, ViewAnchor, ViewQueryClient, ViewQueryRequest, ViewSource, presets},
 };
-use trove_host::{Config, TroveHost, platform_router, platform_router_for_workspace};
+use trove_host::{
+    Config, FILE_GRANT_HEADER, TroveHost, WORKSPACE_HEADER, file_grant_headers,
+    issue_local_file_grant, platform_router, platform_router_for_workspace,
+};
 use trove_management::{
     api::{
         CatalogRelationsRequest, JobKey, JobPage, Key, ListSubscriptionsRequest,
@@ -945,6 +948,382 @@ async fn remote_workspace_router_enforces_cross_workspace_isolation_and_leaves_w
     client.close().await;
     stop.cancel();
     let _ = server.await;
+    tokio::time::timeout(DEADLINE, host.close())
+        .await
+        .expect("host close timeout")
+        .expect("host clean close");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_platform_uds_grant_and_revocation_enforced_across_item_search_and_view_query_services()
+{
+    let dir = tempfile::tempdir_in("/tmp").expect("tempdir");
+    let root = dir.path().canonicalize().expect("canonicalize");
+    let staging = root.join("staging");
+    std::fs::create_dir_all(&staging).expect("staging dir");
+
+    let host = TroveHost::initialize(host_config(root.join("host")))
+        .await
+        .expect("init host");
+    let owner = host.files().owner();
+
+    let ws_a = seed_workspace(
+        &host,
+        &staging,
+        WS_A,
+        "Alpha UDS Work",
+        "uds-a.jpg",
+        b"alpha-uds-bytes".to_vec(),
+    )
+    .await;
+    let ws_b = seed_workspace(
+        &host,
+        &staging,
+        WS_B,
+        "Bravo UDS Secret",
+        "uds-b.jpg",
+        b"bravo-uds-bytes".to_vec(),
+    )
+    .await;
+
+    let direct_a = Library::local(owner.clone(), WS_A);
+    let direct_b = Library::local(owner.clone(), WS_B);
+    assert_eq!(
+        direct_a
+            .catalog()
+            .search(SearchRequest {
+                text: "Alpha".into(),
+                scope: ItemQueryScope::All,
+                predicate: Default::default(),
+                after: String::new(),
+                limit: 16,
+            })
+            .await
+            .expect("warm search A")
+            .hits
+            .len(),
+        1
+    );
+    assert_eq!(
+        direct_b
+            .catalog()
+            .search(SearchRequest {
+                text: "Bravo".into(),
+                scope: ItemQueryScope::All,
+                predicate: Default::default(),
+                after: String::new(),
+                limit: 16,
+            })
+            .await
+            .expect("warm search B")
+            .hits
+            .len(),
+        1
+    );
+
+    let endpoints = host.listen().expect("listen local UDS");
+    let platform_sock = endpoints.platform.to_str().expect("platform sock utf8");
+    let grant_a = issue_local_file_grant(&endpoints.management, WS_A)
+        .await
+        .expect("issue local grant for ws-a");
+
+    let works_spec = presets::app_builtin_views()
+        .into_iter()
+        .find(|view| matches!(view.spec.source, ViewSource::Works))
+        .expect("builtin Works spec")
+        .spec;
+
+    // 1. Client with ws-a file grant + x-trove-workspace header.
+    let grant_headers = file_grant_headers(WS_A, &grant_a).expect("build grant headers");
+    let grant_client =
+        Client::unix_with_headers(platform_sock, grant_headers).expect("grant client");
+    let grant_lib_a = Library::new(grant_client.clone(), WS_A);
+    let grant_lib_b = Library::new(grant_client.clone(), WS_B);
+    let grant_vq_a = ViewQueryClient::new(grant_client.clone(), WS_A);
+    let grant_vq_b = ViewQueryClient::new(grant_client.clone(), WS_B);
+
+    // Workspace A succeeds across ItemService, SearchService, and ViewQueryService.
+    assert!(grant_lib_a.state().await.is_ok());
+    assert_eq!(
+        grant_lib_a
+            .catalog()
+            .search(SearchRequest {
+                text: "Alpha".into(),
+                scope: ItemQueryScope::All,
+                predicate: Default::default(),
+                after: String::new(),
+                limit: 16,
+            })
+            .await
+            .expect("grant client search on ws-a")
+            .hits
+            .len(),
+        1
+    );
+    assert!(grant_lib_a.catalog().search_readiness().await.is_ok());
+    assert_eq!(
+        grant_vq_a
+            .query_view_page(&works_spec, ViewQueryRequest::default(), &[])
+            .await
+            .expect("grant client query_view_page on ws-a")
+            .rows
+            .len(),
+        1
+    );
+    assert_eq!(
+        grant_vq_a
+            .query_saved_view_page(ws_a.saved_view_id.clone(), ViewQueryRequest::default(), &[])
+            .await
+            .expect("grant client query_saved_view_page on ws-a")
+            .rows
+            .len(),
+        1
+    );
+    assert_eq!(
+        grant_vq_a
+            .resolve_work_members(ws_a.work_id.clone(), ItemQueryScope::All, None, None)
+            .await
+            .expect("grant client resolve_work_members on ws-a")
+            .members
+            .len(),
+        1
+    );
+
+    // Workspace B MUST be denied (`PermissionDenied`) with ws-a's grant across ALL query services!
+    assert_eq!(
+        grant_lib_b
+            .state()
+            .await
+            .expect_err("ws-a grant must be denied ItemService on ws-b")
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        grant_lib_b
+            .catalog()
+            .search(SearchRequest {
+                text: "Bravo".into(),
+                scope: ItemQueryScope::All,
+                predicate: Default::default(),
+                after: String::new(),
+                limit: 16,
+            })
+            .await
+            .expect_err("ws-a grant must be denied SearchService::search on ws-b")
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        grant_lib_b
+            .catalog()
+            .search_readiness()
+            .await
+            .expect_err("ws-a grant must be denied SearchService::readiness on ws-b")
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        grant_vq_b
+            .query_view_page(&works_spec, ViewQueryRequest::default(), &[])
+            .await
+            .expect_err("ws-a grant must be denied ViewQueryService::query_view_page on ws-b")
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        grant_vq_b
+            .query_saved_view_page(ws_b.saved_view_id.clone(), ViewQueryRequest::default(), &[])
+            .await
+            .expect_err("ws-a grant must be denied ViewQueryService::query_saved_view_page on ws-b")
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        grant_vq_b
+            .locate_view_anchor(
+                &works_spec,
+                ItemQueryScope::All,
+                ViewAnchor {
+                    row_id: ws_b.work_id.clone(),
+                    last_known_keys: None,
+                },
+                16,
+                &[],
+            )
+            .await
+            .expect_err("ws-a grant must be denied ViewQueryService::locate_view_anchor on ws-b")
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        grant_vq_b
+            .resolve_work_members(ws_b.work_id.clone(), ItemQueryScope::All, None, None)
+            .await
+            .expect_err("ws-a grant must be denied ViewQueryService::resolve_work_members on ws-b")
+            .code,
+        ErrorCode::PermissionDenied
+    );
+
+    // 2. Client carrying ONLY `x-trove-file-grant` (no `x-trove-workspace`) MUST STILL be denied on ws-b.
+    let grant_only_client = Client::unix_with_headers(
+        platform_sock,
+        vec![(
+            http::HeaderName::from_static(FILE_GRANT_HEADER),
+            http::HeaderValue::from_str(&grant_a).expect("grant header"),
+        )],
+    )
+    .expect("grant-only client");
+    assert_eq!(
+        Library::new(grant_only_client.clone(), WS_B)
+            .catalog()
+            .search(SearchRequest {
+                text: "Bravo".into(),
+                scope: ItemQueryScope::All,
+                predicate: Default::default(),
+                after: String::new(),
+                limit: 16,
+            })
+            .await
+            .expect_err("grant-only client must be denied SearchService on ws-b")
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        ViewQueryClient::new(grant_only_client.clone(), WS_B)
+            .query_view_page(&works_spec, ViewQueryRequest::default(), &[])
+            .await
+            .expect_err("grant-only client must be denied ViewQueryService on ws-b")
+            .code,
+        ErrorCode::PermissionDenied
+    );
+
+    // 3. Client carrying ONLY `x-trove-workspace: workspace-a` MUST be denied on ws-b.
+    let ws_header_client = Client::unix_with_headers(
+        platform_sock,
+        vec![(
+            http::HeaderName::from_static(WORKSPACE_HEADER),
+            http::HeaderValue::from_static(WS_A),
+        )],
+    )
+    .expect("workspace-header client");
+    assert_eq!(
+        Library::new(ws_header_client.clone(), WS_B)
+            .catalog()
+            .search_readiness()
+            .await
+            .expect_err("x-trove-workspace=ws-a must be denied SearchService on ws-b")
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        ViewQueryClient::new(ws_header_client.clone(), WS_B)
+            .resolve_work_members(ws_b.work_id.clone(), ItemQueryScope::All, None, None)
+            .await
+            .expect_err("x-trove-workspace=ws-a must be denied ViewQueryService on ws-b")
+            .code,
+        ErrorCode::PermissionDenied
+    );
+
+    // 4. Live grant revocation MUST immediately deny Workspace A across ItemService, SearchService, and ViewQueryService!
+    assert!(host.revoke_file_grant(&grant_a));
+    assert_eq!(
+        grant_lib_a
+            .state()
+            .await
+            .expect_err("revoked grant must be denied ItemService on ws-a")
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        grant_lib_a
+            .catalog()
+            .search(SearchRequest {
+                text: "Alpha".into(),
+                scope: ItemQueryScope::All,
+                predicate: Default::default(),
+                after: String::new(),
+                limit: 16,
+            })
+            .await
+            .expect_err("revoked grant must be denied SearchService::search on ws-a")
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        grant_lib_a
+            .catalog()
+            .search_readiness()
+            .await
+            .expect_err("revoked grant must be denied SearchService::readiness on ws-a")
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        grant_vq_a
+            .query_view_page(&works_spec, ViewQueryRequest::default(), &[])
+            .await
+            .expect_err("revoked grant must be denied ViewQueryService::query_view_page on ws-a")
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        grant_vq_a
+            .locate_view_anchor(
+                &works_spec,
+                ItemQueryScope::All,
+                ViewAnchor {
+                    row_id: ws_a.work_id.clone(),
+                    last_known_keys: None,
+                },
+                16,
+                &[],
+            )
+            .await
+            .expect_err("revoked grant must be denied ViewQueryService::locate_view_anchor on ws-a")
+            .code,
+        ErrorCode::PermissionDenied
+    );
+    assert_eq!(
+        grant_vq_a
+            .resolve_work_members(ws_a.work_id.clone(), ItemQueryScope::All, None, None)
+            .await
+            .expect_err("revoked grant must be denied ViewQueryService::resolve_work_members on ws-a")
+            .code,
+        ErrorCode::PermissionDenied
+    );
+
+    // 5. Direct local admin UDS client (no grant/workspace headers) continues working on both workspaces.
+    let admin_client = Client::unix(platform_sock).expect("admin client");
+    assert_eq!(
+        Library::new(admin_client.clone(), WS_A)
+            .catalog()
+            .search(SearchRequest {
+                text: "Alpha".into(),
+                scope: ItemQueryScope::All,
+                predicate: Default::default(),
+                after: String::new(),
+                limit: 16,
+            })
+            .await
+            .expect("admin search on ws-a")
+            .hits
+            .len(),
+        1
+    );
+    assert_eq!(
+        ViewQueryClient::new(admin_client.clone(), WS_B)
+            .query_view_page(&works_spec, ViewQueryRequest::default(), &[])
+            .await
+            .expect("admin view query on ws-b")
+            .rows
+            .len(),
+        1
+    );
+
+    admin_client.close().await;
+    ws_header_client.close().await;
+    grant_only_client.close().await;
+    grant_client.close().await;
     tokio::time::timeout(DEADLINE, host.close())
         .await
         .expect("host close timeout")

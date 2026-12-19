@@ -752,50 +752,72 @@ fn local_platform_router(
     let handler = weft_core::rpc::Handler::scoped_owner(
         owner.clone(),
         true,
-        local_item_space_authorizer(grants),
+        local_item_space_authorizer(grants.clone()),
     );
+    let workspace_authorizer = local_workspace_authorizer(grants);
     let router = weft_route::register(handler.clone(), weft_core::rpc::router(handler));
     let router = weft_account_private::PrivateService::register(owner.clone(), authorize, router);
-    let router = SearchService::local(owner.clone()).register(router);
-    ViewQueryService::local(owner).register(router)
+    let router = SearchService::local(owner.clone())
+        .with_workspace_authorizer(workspace_authorizer.clone())
+        .register(router);
+    ViewQueryService::local(owner)
+        .with_workspace_authorizer(workspace_authorizer)
+        .register(router)
+}
+
+fn authorize_local_workspace_headers(
+    ctx: &connectrpc::RequestContext,
+    grants: &FileWorkspaceGrants,
+    app_id: &str,
+    workspace_id: &str,
+) -> std::result::Result<(), ConnectError> {
+    let headers = ctx.headers();
+    if headers.contains_key(FILE_GRANT_HEADER) {
+        let (trusted_workspace, _) = authorize_workspace_grant(ctx, grants)?;
+        if app_id != "trove" || workspace_id != trusted_workspace {
+            return Err(ConnectError::permission_denied(
+                "workspace is not authorized for this file workspace grant",
+            ));
+        }
+        return Ok(());
+    }
+    let mut workspace_values = headers.get_all(WORKSPACE_HEADER).iter();
+    if let Some(raw_workspace) = workspace_values.next() {
+        if workspace_values.next().is_some() {
+            return Err(ConnectError::permission_denied(
+                "ambiguous x-trove-workspace header",
+            ));
+        }
+        let asserted_workspace = raw_workspace
+            .to_str()
+            .map_err(|_| ConnectError::permission_denied("invalid x-trove-workspace header"))?;
+        if asserted_workspace.is_empty()
+            || asserted_workspace.len() > 128
+            || asserted_workspace.contains('\0')
+            || app_id != "trove"
+            || workspace_id != asserted_workspace
+        {
+            return Err(ConnectError::permission_denied(
+                "workspace does not match x-trove-workspace",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn local_item_space_authorizer(
     grants: Arc<FileWorkspaceGrants>,
 ) -> weft_core::rpc::ItemSpaceAuthorizer {
     Arc::new(move |ctx, space| {
-        let headers = ctx.headers();
-        if headers.contains_key(FILE_GRANT_HEADER) {
-            let (trusted_workspace, _) = authorize_workspace_grant(ctx, &grants)?;
-            if space.app_id != "trove" || space.workspace_id != trusted_workspace {
-                return Err(ConnectError::permission_denied(
-                    "item space is not authorized for this file workspace grant",
-                ));
-            }
-            return Ok(());
-        }
-        let mut workspace_values = headers.get_all(WORKSPACE_HEADER).iter();
-        if let Some(raw_workspace) = workspace_values.next() {
-            if workspace_values.next().is_some() {
-                return Err(ConnectError::permission_denied(
-                    "ambiguous x-trove-workspace header",
-                ));
-            }
-            let asserted_workspace = raw_workspace
-                .to_str()
-                .map_err(|_| ConnectError::permission_denied("invalid x-trove-workspace header"))?;
-            if asserted_workspace.is_empty()
-                || asserted_workspace.len() > 128
-                || asserted_workspace.contains('\0')
-                || space.app_id != "trove"
-                || space.workspace_id != asserted_workspace
-            {
-                return Err(ConnectError::permission_denied(
-                    "item space does not match x-trove-workspace",
-                ));
-            }
-        }
-        Ok(())
+        authorize_local_workspace_headers(ctx, &grants, &space.app_id, &space.workspace_id)
+    })
+}
+
+fn local_workspace_authorizer(
+    grants: Arc<FileWorkspaceGrants>,
+) -> trove_core::library::catalog::search::WorkspaceAuthorizer {
+    Arc::new(move |ctx, workspace_id| {
+        authorize_local_workspace_headers(ctx, &grants, "trove", workspace_id)
     })
 }
 

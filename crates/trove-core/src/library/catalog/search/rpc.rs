@@ -16,12 +16,17 @@ const MAX_QUERY_JSON: usize = 128 * 1024;
 const MAX_REPLY_JSON: usize = 2 * 1024 * 1024;
 const MAX_READINESS_JSON: usize = 64 * 1024;
 
+/// Request-scoped workspace authorizer invoked on every `SearchService` RPC before touching `Owner`.
+pub type WorkspaceAuthorizer =
+    Arc<dyn Fn(&RequestContext, &str) -> Result<(), ConnectError> + Send + Sync>;
+
 /// Mount on trusted local IPC, or on the authenticated listener for exactly
 /// one configured Library workspace. The host continues to authenticate IPC
 /// and peer requests using its existing transport.
 pub struct SearchService {
     owner: Arc<Owner>,
     workspace: Option<String>,
+    authorizer: Option<WorkspaceAuthorizer>,
 }
 
 impl SearchService {
@@ -29,6 +34,7 @@ impl SearchService {
         Self {
             owner,
             workspace: None,
+            authorizer: None,
         }
     }
 
@@ -36,7 +42,15 @@ impl SearchService {
         Self {
             owner,
             workspace: Some(workspace),
+            authorizer: None,
         }
+    }
+
+    /// Attach a dynamic request-level workspace authorizer enforced on every RPC
+    /// (for example, local UDS file-grant and `x-trove-workspace` scoping).
+    pub fn with_workspace_authorizer(mut self, authorizer: WorkspaceAuthorizer) -> Self {
+        self.authorizer = Some(authorizer);
+        self
     }
 
     pub fn register(self, router: connectrpc::Router) -> connectrpc::Router {
@@ -65,6 +79,11 @@ impl SearchService {
                 "catalog search requires the target Library endpoint",
             ));
         }
+        if workspace_id.is_empty() || workspace_id.len() > 128 || workspace_id.contains('\0') {
+            return Err(ConnectError::invalid_argument(
+                "invalid catalog search workspace_id",
+            ));
+        }
         if self
             .workspace
             .as_deref()
@@ -73,6 +92,9 @@ impl SearchService {
             return Err(ConnectError::permission_denied(
                 "catalog search workspace is not authorized",
             ));
+        }
+        if let Some(authorizer) = &self.authorizer {
+            authorizer(ctx, workspace_id)?;
         }
         Ok(())
     }

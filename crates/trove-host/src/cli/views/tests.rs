@@ -865,7 +865,29 @@ async fn m02_cli_dry_run_rejects_nonexistent_subroot_and_accepts_existing_subroo
 
     host.close().await.unwrap();
 
-    // 4. Offline `--library-root` dry-run enforces identical rejection & acceptance semantics.
+    // 4. Offline `--library-root` dry-run enforces identical rejection & acceptance semantics
+    //    AND opens read-only directly without mutating library.sqlite, advancing state, or
+    //    spawning TroveHost recovery/warmup writes.
+    let db_path = lib_root.join("library.sqlite");
+    let wal_path = lib_root.join("library.sqlite-wal");
+    let shm_path = lib_root.join("library.sqlite-shm");
+    let db_hash_before = blake3::hash(&fs::read(&db_path).unwrap());
+    let wal_before = fs::read(&wal_path).ok();
+    let shm_before = fs::symlink_metadata(&shm_path).is_ok();
+    let owner_before = weft_core::service::Owner::open_existing(&format!(
+        "sqlite://{}?mode=ro&immutable=1",
+        url::Url::from_file_path(fs::canonicalize(&db_path).unwrap())
+            .unwrap()
+            .path()
+    ))
+    .await
+    .unwrap();
+    let state_before = Library::local(owner_before.clone(), workspace)
+        .state()
+        .await
+        .unwrap();
+    owner_before.close().await.unwrap();
+
     let (offline_missing, offline_missing_err) = execute_migrate_dry_run(&MigrateDryRunArgs {
         snapshot: missing_snap.clone(),
         recovery: None,
@@ -884,13 +906,43 @@ async fn m02_cli_dry_run_rejects_nonexistent_subroot_and_accepts_existing_subroo
         snapshot: valid_snap,
         recovery: None,
         platform_socket: None,
-        library_root: Some(lib_root),
+        library_root: Some(lib_root.clone()),
         workspace: workspace.into(),
     })
     .await
     .unwrap();
     assert!(offline_ok.ok);
     assert!(offline_ok_err.is_none());
+
+    let db_hash_after = blake3::hash(&fs::read(&db_path).unwrap());
+    let wal_after = fs::read(&wal_path).ok();
+    let shm_after = fs::symlink_metadata(&shm_path).is_ok();
+    assert_eq!(
+        db_hash_after, db_hash_before,
+        "offline migrate-dry-run must not write a single byte to library.sqlite"
+    );
+    assert_eq!(
+        wal_after, wal_before,
+        "offline migrate-dry-run must not create or mutate library.sqlite-wal"
+    );
+    assert_eq!(
+        shm_after, shm_before,
+        "offline migrate-dry-run must not create library.sqlite-shm"
+    );
+    let owner_after = weft_core::service::Owner::open_existing(&format!(
+        "sqlite://{}?mode=ro&immutable=1",
+        url::Url::from_file_path(fs::canonicalize(&db_path).unwrap())
+            .unwrap()
+            .path()
+    ))
+    .await
+    .unwrap();
+    let state_after = Library::local(owner_after.clone(), workspace)
+        .state()
+        .await
+        .unwrap();
+    assert_eq!(state_after, state_before);
+    owner_after.close().await.unwrap();
 
     // 5. `migrate-rehearsal --dry-run` on an empty root rejects nonexistent subroots and accepts
     //    existing root subroots (`[]`) before any write or publish.

@@ -20,7 +20,7 @@ use weft_storage::Store;
 pub use projection::ALIASES_PROPERTY;
 use projection::Document;
 #[cfg(not(target_arch = "wasm32"))]
-pub use rpc::{READINESS_PATH, SEARCH_PATH, SearchService};
+pub use rpc::{READINESS_PATH, SEARCH_PATH, SearchService, WorkspaceAuthorizer};
 use text::{LiteralQuery, QueryText};
 
 const HIT_BATCH: usize = 64;

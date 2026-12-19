@@ -87,6 +87,7 @@ pub use service::{
     LOCATE_VIEW_ANCHOR_PATH, LocateViewAnchorPayload, QUERY_VIEW_PAGE_PATH, QueryViewPagePayload,
     RESOLVE_WORK_MEMBERS_PATH, ResolveMembersTarget, ResolveWorkMembersPayload,
     ResolvedMediaSequence, VIEW_QUERY_PATHS, ViewQueryClient, ViewQueryService, ViewQueryTarget,
+    WorkspaceAuthorizer as ViewQueryWorkspaceAuthorizer,
 };
 pub use store::{MountDiffPreview, SaveAsResult, ViewStore};
 pub use types::*;

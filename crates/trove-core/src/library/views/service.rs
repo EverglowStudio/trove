@@ -104,6 +104,10 @@ fn default_query_scope() -> ItemQueryScope {
     ItemQueryScope::All
 }
 
+/// Request-scoped workspace authorizer invoked on every `ViewQueryService` RPC before touching `Owner`.
+pub type WorkspaceAuthorizer =
+    Arc<dyn Fn(&RequestContext, &str) -> Result<(), ConnectError> + Send + Sync>;
+
 /// Store-side Connect RPC service executing `AppViewEngine` directly against the
 /// store-owning `Owner`.
 ///
@@ -115,6 +119,7 @@ pub struct ViewQueryService {
     owner: Arc<Owner>,
     direct_client: Client,
     workspace: Option<String>,
+    authorizer: Option<WorkspaceAuthorizer>,
 }
 
 impl ViewQueryService {
@@ -125,6 +130,7 @@ impl ViewQueryService {
             owner,
             direct_client,
             workspace: None,
+            authorizer: None,
         }
     }
 
@@ -135,7 +141,15 @@ impl ViewQueryService {
             owner,
             direct_client,
             workspace: Some(workspace.into()),
+            authorizer: None,
         }
+    }
+
+    /// Attach a dynamic request-level workspace authorizer enforced on every RPC
+    /// (for example, local UDS file-grant and `x-trove-workspace` scoping).
+    pub fn with_workspace_authorizer(mut self, authorizer: WorkspaceAuthorizer) -> Self {
+        self.authorizer = Some(authorizer);
+        self
     }
 
     /// Register all `ViewQuery` RPC routes with bounded message limits on `router`.
@@ -195,6 +209,9 @@ impl ViewQueryService {
             return Err(ConnectError::permission_denied(
                 "view query workspace is not authorized",
             ));
+        }
+        if let Some(authorizer) = &self.authorizer {
+            authorizer(ctx, workspace_id)?;
         }
         Ok(())
     }

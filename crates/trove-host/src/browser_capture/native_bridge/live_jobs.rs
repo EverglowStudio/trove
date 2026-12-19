@@ -72,68 +72,321 @@ where
 }
 
 #[derive(Default)]
-pub(super) struct JobObservations(std::sync::Mutex<HashMap<(String, String), BridgeJobStatus>>);
+struct JobObservationsState {
+    statuses: HashMap<(String, String), BridgeJobStatus>,
+    capture_commands: HashSet<(String, String)>,
+    capture_sources: HashMap<(String, String), bool>,
+}
+
+#[derive(Default)]
+pub(super) struct JobObservations(std::sync::Mutex<JobObservationsState>);
 
 impl JobObservations {
     pub(super) fn observe(&self, mut current: BridgeJobStatus, now: u64) -> BridgeJobStatus {
-        let mut prior = self.0.lock().expect("bridge job observations");
+        let mut state = self.0.lock().expect("bridge job observations");
         let key = (current.node_id.clone(), current.command_id.clone());
-        if let Some(last) = prior.get(&key) {
+        if let Some(last) = state.statuses.get(&key) {
             // A stage mean falls during a stall even when no progress event arrived.
             current.updated_at_ms = last.updated_at_ms;
             let speed = std::mem::replace(&mut current.speed_bps, last.speed_bps);
-            let rate = std::mem::replace(&mut current.progress.rate_per_sec, last.progress.rate_per_sec);
+            let rate = std::mem::replace(
+                &mut current.progress.rate_per_sec,
+                last.progress.rate_per_sec,
+            );
             let unchanged = *last == current;
             current.speed_bps = speed;
             current.progress.rate_per_sec = rate;
             if unchanged {
                 return current;
             }
-        } else if prior.len() >= native::MAX_BRIDGE_JOBS * 2
-            && let Some(oldest) = prior
+        } else if state.statuses.len() >= native::MAX_BRIDGE_JOBS * 2
+            && let Some(oldest) = state
+                .statuses
                 .iter()
                 .min_by_key(|(_, j)| j.updated_at_ms)
                 .map(|(k, _)| k.clone())
         {
-            prior.remove(&oldest);
+            state.statuses.remove(&oldest);
         }
         current.updated_at_ms = now;
-        prior.insert(key, current.clone());
+        state.statuses.insert(key, current.clone());
         current
+    }
+
+    pub(super) fn mark_capture_command(&self, node: &str, command_id: &str) {
+        let mut state = self.0.lock().expect("bridge job observations");
+        if state.capture_commands.len() >= native::MAX_BRIDGE_JOBS * 8 {
+            state.capture_commands.clear();
+        }
+        state
+            .capture_commands
+            .insert((node.to_owned(), command_id.to_owned()));
+    }
+
+    pub(super) fn is_capture_command(&self, node: &str, command_id: &str) -> bool {
+        let state = self.0.lock().expect("bridge job observations");
+        state
+            .capture_commands
+            .contains(&(node.to_owned(), command_id.to_owned()))
+    }
+
+    fn cached_capture_source(&self, node: &str, source_id: &str) -> Option<bool> {
+        let state = self.0.lock().expect("bridge job observations");
+        state
+            .capture_sources
+            .get(&(node.to_owned(), source_id.to_owned()))
+            .copied()
+    }
+
+    fn cache_capture_source(&self, node: &str, source_id: &str, is_capture: bool) {
+        let mut state = self.0.lock().expect("bridge job observations");
+        if state.capture_sources.len() >= native::MAX_BRIDGE_JOBS * 8 {
+            state.capture_sources.clear();
+        }
+        state
+            .capture_sources
+            .insert((node.to_owned(), source_id.to_owned()), is_capture);
     }
 }
 
-impl BridgeRuntime {
-    pub(super) async fn project_jobs(&self, jobs: Vec<(String, Job)>) -> Vec<BridgeJobStatus> {
-        let mut remaining = 0;
-        let mut observed = stream::iter(
-            jobs.into_iter()
-                .map(|(node, job)| async move { self.observe_job(&node, &job).await }),
-        )
-        .buffered(8);
-        let mut out = Vec::new();
-        // Leave space for the full frame envelope. Individual commands remain queryable.
-        while let Some(job) = observed.next().await {
-            remaining +=
-                serde_json::to_vec(&job).map_or(native::MAX_CONTROL_BYTES, |v| v.len() + 1);
-            if remaining > native::MAX_CONTROL_BYTES {
-                break;
-            }
-            out.push(job);
+pub(super) struct ProjectedJobEntry {
+    pub(super) status: BridgeJobStatus,
+    durable_cursors: Vec<Option<String>>,
+    original_has_more: bool,
+    original_next_cursor: Option<String>,
+}
+
+impl ProjectedJobEntry {
+    fn status_with_target_limit(&self, keep: usize) -> BridgeJobStatus {
+        if keep >= self.status.targets.len() {
+            let mut status = self.status.clone();
+            status.has_more_targets = self.original_has_more;
+            status.next_target_cursor = self.original_next_cursor.clone();
+            return status;
         }
-        out
+        let mut status = self.status.clone();
+        status.targets.truncate(keep);
+        status.has_more_targets = true;
+        status.next_target_cursor = self
+            .durable_cursors
+            .get(keep)
+            .cloned()
+            .flatten()
+            .or_else(|| {
+                status
+                    .targets
+                    .last()
+                    .and_then(|t| sanitize_text(&t.target_key, 512))
+            });
+        status
+    }
+}
+
+fn serialized_len<T: serde::Serialize>(value: &T) -> usize {
+    serde_json::to_vec(value).map_or(usize::MAX, |bytes| bytes.len())
+}
+
+fn max_target_prefix_fitting(
+    entry: &ProjectedJobEntry,
+    min_keep: usize,
+    max_job_bytes: usize,
+) -> usize {
+    let total = entry.status.targets.len();
+    if min_keep >= total {
+        return total;
+    }
+    let mut lo = min_keep;
+    let mut hi = total;
+    while lo < hi {
+        let mid = lo + (hi - lo).div_ceil(2);
+        let candidate = entry.status_with_target_limit(mid);
+        if serialized_len(&candidate) <= max_job_bytes {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    lo
+}
+
+pub(super) fn fit_single_job_to_budget(
+    entry: ProjectedJobEntry,
+    byte_budget: usize,
+) -> BridgeJobStatus {
+    let keep = max_target_prefix_fitting(&entry, 0, byte_budget);
+    entry.status_with_target_limit(keep)
+}
+
+pub(super) fn fit_jobs_to_budget(
+    entries: Vec<ProjectedJobEntry>,
+    byte_budget: usize,
+) -> Vec<BridgeJobStatus> {
+    if entries.is_empty() || byte_budget < 2 {
+        return Vec::new();
     }
 
-    pub(super) async fn observe_job(&self, node: &str, job: &Job) -> BridgeJobStatus {
-        self.observe_job_with_options(node, job, false).await
+    // Reserve base job slots (without nested targets) FIRST so one job with an oversized
+    // target list can NEVER starve or evict itself or subsequent jobs from the frame.
+    let mut base_sizes = Vec::with_capacity(entries.len());
+    let mut used = 2usize; // JSON array `[]`
+    let mut included = 0usize;
+    for entry in &entries {
+        let base_size = serialized_len(&entry.status_with_target_limit(0));
+        let sep = usize::from(included > 0);
+        if base_size == usize::MAX || used.saturating_add(sep).saturating_add(base_size) > byte_budget
+        {
+            break;
+        }
+        used += sep + base_size;
+        base_sizes.push(base_size);
+        included += 1;
+    }
+    if included == 0 {
+        return Vec::new();
     }
 
-    async fn observe_job_with_options(
+    let mut kept = vec![0usize; included];
+    let mut current_sizes = base_sizes;
+    let mut remaining = byte_budget.saturating_sub(used);
+
+    // Pass 1: fair-share distribution of remaining target bytes across jobs that have targets.
+    let jobs_with_targets: Vec<usize> = (0..included)
+        .filter(|&i| !entries[i].status.targets.is_empty())
+        .collect();
+    let mut remaining_jobs = jobs_with_targets.len();
+    for i in jobs_with_targets {
+        if remaining == 0 || remaining_jobs == 0 {
+            break;
+        }
+        let quota = remaining / remaining_jobs;
+        let max_size = current_sizes[i].saturating_add(quota);
+        let best = max_target_prefix_fitting(&entries[i], kept[i], max_size);
+        if best > kept[i] {
+            let new_size = serialized_len(&entries[i].status_with_target_limit(best));
+            if new_size != usize::MAX && new_size <= max_size {
+                let delta = new_size.saturating_sub(current_sizes[i]);
+                kept[i] = best;
+                current_sizes[i] = new_size;
+                remaining = remaining.saturating_sub(delta);
+            }
+        }
+        remaining_jobs -= 1;
+    }
+
+    // Pass 2: greedily allocate any leftover byte budget in job priority order.
+    for i in 0..included {
+        if remaining == 0 {
+            break;
+        }
+        if kept[i] >= entries[i].status.targets.len() {
+            continue;
+        }
+        let max_size = current_sizes[i].saturating_add(remaining);
+        let best = max_target_prefix_fitting(&entries[i], kept[i], max_size);
+        if best > kept[i] {
+            let new_size = serialized_len(&entries[i].status_with_target_limit(best));
+            if new_size != usize::MAX && new_size <= max_size {
+                let delta = new_size.saturating_sub(current_sizes[i]);
+                kept[i] = best;
+                current_sizes[i] = new_size;
+                remaining = remaining.saturating_sub(delta);
+            }
+        }
+    }
+
+    let mut out: Vec<BridgeJobStatus> = (0..included)
+        .map(|i| entries[i].status_with_target_limit(kept[i]))
+        .collect();
+    while serialized_len(&out) > byte_budget {
+        if let Some(last) = out.pop() {
+            let _ = last;
+        } else {
+            break;
+        }
+    }
+    out
+}
+
+impl BridgeRuntime {
+    pub(super) async fn project_jobs_with_budget(
+        &self,
+        jobs: Vec<(String, Job)>,
+        byte_budget: usize,
+    ) -> Vec<BridgeJobStatus> {
+        let observed: Vec<ProjectedJobEntry> = stream::iter(
+            jobs.into_iter()
+                .map(|(node, job)| async move { self.observe_job_entry(&node, &job, false).await }),
+        )
+        .buffered(8)
+        .collect()
+        .await;
+        fit_jobs_to_budget(observed, byte_budget)
+    }
+
+    pub(super) async fn observe_job_bounded(
         &self,
         node: &str,
         job: &Job,
         include_terminal_targets: bool,
     ) -> BridgeJobStatus {
+        let entry = self
+            .observe_job_entry(node, job, include_terminal_targets)
+            .await;
+        fit_single_job_to_budget(entry, native::MAX_CONTROL_BYTES.saturating_sub(1024))
+    }
+
+    async fn is_browser_capture_job(&self, node: &str, job: &Job) -> bool {
+        if job.provider_id == "trove.browser" {
+            return true;
+        }
+        if self.observations.is_capture_command(node, &job.command_id) {
+            return true;
+        }
+        if !matches!(job.state.as_str(), "pending" | "running" | "paused")
+            || job.source_id.is_empty()
+        {
+            return false;
+        }
+        if let Some(cached) = self.observations.cached_capture_source(node, &job.source_id) {
+            return cached;
+        }
+        let key = api::Key {
+            kind: "source".into(),
+            id: job.source_id.clone(),
+            ..Default::default()
+        };
+        let record = if node == self.local_node_id {
+            let Some(_) = self.local_workspace_id() else {
+                return false;
+            };
+            self.management.store.get(key).await.ok()
+        } else if let Some(remote) = self.remotes.iter().find(|r| r.node_id == node) {
+            let Some(_) = Self::remote_workspace_id(remote) else {
+                return false;
+            };
+            tokio::time::timeout(Duration::from_millis(800), remote.rpc.get(key))
+                .await
+                .ok()
+                .and_then(|res| res.ok())
+                .map(|res| res.into_owned())
+        } else {
+            None
+        };
+        let Some(record::Value::Source(source)) = record.and_then(|rec| rec.value) else {
+            return false;
+        };
+        let is_capture = source.label == "Browser capture";
+        self.observations
+            .cache_capture_source(node, &job.source_id, is_capture);
+        is_capture
+    }
+
+    async fn observe_job_entry(
+        &self,
+        node: &str,
+        job: &Job,
+        include_terminal_targets: bool,
+    ) -> ProjectedJobEntry {
         let is_active = matches!(job.state.as_str(), "running" | "pending");
         let fetch_targets = is_active
             || job.state == "paused"
@@ -144,20 +397,19 @@ impl BridgeRuntime {
             }
             tokio::time::timeout(Duration::from_millis(1200), async {
                 if node == self.local_node_id {
+                    let workspace = self.local_workspace_id()?;
                     self.management
-                        .progress_in_workspace(
-                            &job.command_id,
-                            Some(&self.local_destination.workspace_id),
-                        )
+                        .progress_in_workspace(&job.command_id, Some(workspace))
                         .await
                         .ok()
                 } else {
                     let remote = self.remotes.iter().find(|r| r.node_id == node)?;
+                    let workspace = Self::remote_workspace_id(remote)?;
                     remote
                         .rpc
                         .get_job_progress(JobKey {
                             command_id: job.command_id.clone(),
-                            workspace_id: Some(remote.workspace_id.clone()),
+                            workspace_id: Some(workspace.to_owned()),
                             ..Default::default()
                         })
                         .await
@@ -175,19 +427,21 @@ impl BridgeRuntime {
             }
             tokio::time::timeout(Duration::from_millis(1200), async {
                 if node == self.local_node_id {
+                    let workspace = self.local_workspace_id()?;
                     self.management
                         .job_targets(ListJobTargetsRequest {
                             command_id: job.command_id.clone(),
                             after_target_key: String::new(),
                             limit: MAX_BRIDGE_JOB_TARGETS as u32,
                             filter: JobTargetFilter::All.into(),
-                            workspace_id: Some(self.local_destination.workspace_id.clone()),
+                            workspace_id: Some(workspace.to_owned()),
                             ..Default::default()
                         })
                         .await
                         .ok()
                 } else {
                     let remote = self.remotes.iter().find(|r| r.node_id == node)?;
+                    let workspace = Self::remote_workspace_id(remote)?;
                     remote
                         .rpc
                         .list_job_targets(ListJobTargetsRequest {
@@ -195,7 +449,7 @@ impl BridgeRuntime {
                             after_target_key: String::new(),
                             limit: MAX_BRIDGE_JOB_TARGETS as u32,
                             filter: JobTargetFilter::All.into(),
-                            workspace_id: Some(remote.workspace_id.clone()),
+                            workspace_id: Some(workspace.to_owned()),
                             ..Default::default()
                         })
                         .await
@@ -207,11 +461,14 @@ impl BridgeRuntime {
             .ok()
             .flatten()
         };
-        let (progress, targets) = tokio::join!(progress_fut, targets_fut);
-        self.observations.observe(
-            project_job_with_targets(node, job, progress.as_ref(), targets.as_ref()),
-            unix_ms().unwrap_or(0),
-        )
+        let capture_fut = self.is_browser_capture_job(node, job);
+        let (progress, targets, is_capture) = tokio::join!(progress_fut, targets_fut, capture_fut);
+        let mut entry =
+            project_job_entry(node, job, progress.as_ref(), targets.as_ref(), is_capture);
+        entry.status = self
+            .observations
+            .observe(entry.status, unix_ms().unwrap_or(0));
+        entry
     }
 
     // Resolve an entry name only for an exact command lookup. The periodic
@@ -223,18 +480,17 @@ impl BridgeRuntime {
             ..Default::default()
         };
         let (record, workspace) = if node == self.local_node_id {
-            (
-                self.management.store.get(key).await.ok()?,
-                &self.local_destination.workspace_id,
-            )
+            let workspace = self.local_workspace_id()?;
+            (self.management.store.get(key).await.ok()?, workspace)
         } else {
             let remote = self.remotes.iter().find(|r| r.node_id == node)?;
+            let workspace = Self::remote_workspace_id(remote)?;
             let record = tokio::time::timeout(Duration::from_millis(1200), remote.rpc.get(key))
                 .await
                 .ok()?
                 .ok()?
                 .into_owned();
-            (record, &remote.workspace_id)
+            (record, workspace)
         };
         let record::Value::Source(source) = record.value? else {
             return None;
@@ -242,7 +498,7 @@ impl BridgeRuntime {
         let name = source.entry_name.trim();
         (source.id == job.source_id
             && source.provider == job.provider_id
-            && source.workspace_id == *workspace
+            && source.workspace_id == workspace
             && !name.is_empty()
             && name.len() <= 240
             && !name.contains(['/', '\\', ':', '?', '#', '='])
@@ -252,16 +508,28 @@ impl BridgeRuntime {
 
     pub(super) async fn get_job(&self, node: &str, command_id: &str) -> BridgeResult {
         let job = if node == self.local_node_id {
+            let Some(workspace) = self.local_workspace_id() else {
+                return BridgeResult::Error {
+                    code: BridgeErrorCode::InvalidRequest,
+                    block_reason: None,
+                };
+            };
             self.management
-                .job_in_workspace(command_id, Some(&self.local_destination.workspace_id))
+                .job_in_workspace(command_id, Some(workspace))
                 .await
                 .ok()
         } else if let Some(remote) = self.remotes.iter().find(|r| r.node_id == node) {
+            let Some(workspace) = Self::remote_workspace_id(remote) else {
+                return BridgeResult::Error {
+                    code: BridgeErrorCode::InvalidRequest,
+                    block_reason: None,
+                };
+            };
             match tokio::time::timeout(
                 RPC_TIMEOUT,
                 remote.rpc.get_job(JobKey {
                     command_id: command_id.to_owned(),
-                    workspace_id: Some(remote.workspace_id.clone()),
+                    workspace_id: Some(workspace.to_owned()),
                     ..Default::default()
                 }),
             )
@@ -286,14 +554,19 @@ impl BridgeRuntime {
         };
         match job {
             Some(job) if job.command_id == command_id => {
-                let (mut job, title) = tokio::join!(
-                    self.observe_job_with_options(node, &job, true),
+                let (mut entry, title) = tokio::join!(
+                    self.observe_job_entry(node, &job, true),
                     self.job_title(node, &job)
                 );
                 if let Some(title) = title {
-                    job.title = title;
+                    entry.status.title = title;
                 }
-                BridgeResult::JobUpdated { job }
+                BridgeResult::JobUpdated {
+                    job: fit_single_job_to_budget(
+                        entry,
+                        native::MAX_CONTROL_BYTES.saturating_sub(1024),
+                    ),
+                }
             }
             _ => BridgeResult::Error {
                 code: BridgeErrorCode::NotFound,
@@ -760,12 +1033,45 @@ pub(super) fn project_job(
     project_job_with_targets(node_id, job, progress, None)
 }
 
+#[cfg(test)]
 pub(super) fn project_job_with_targets(
     node_id: &str,
     job: &Job,
     progress: Option<&JobProgress>,
     targets_response: Option<&ListJobTargetsResponse>,
 ) -> BridgeJobStatus {
+    project_job_entry(
+        node_id,
+        job,
+        progress,
+        targets_response,
+        job.provider_id == "trove.browser",
+    )
+    .status
+}
+
+#[cfg(test)]
+pub(super) fn project_job_with_capture_flag(
+    node_id: &str,
+    job: &Job,
+    progress: Option<&JobProgress>,
+    targets_response: Option<&ListJobTargetsResponse>,
+    is_browser_capture: bool,
+) -> BridgeJobStatus {
+    project_job_entry(node_id, job, progress, targets_response, is_browser_capture).status
+}
+
+fn job_supports_pause_resume(job: &Job, is_browser_capture: bool) -> bool {
+    !is_browser_capture && job.provider_id != "trove.browser"
+}
+
+pub(super) fn project_job_entry(
+    node_id: &str,
+    job: &Job,
+    progress: Option<&JobProgress>,
+    targets_response: Option<&ListJobTargetsResponse>,
+    is_browser_capture: bool,
+) -> ProjectedJobEntry {
     let state = match job.state.as_str() {
         "pending" => BridgeJobState::Pending,
         "running" => BridgeJobState::Running,
@@ -864,9 +1170,9 @@ pub(super) fn project_job_with_targets(
         })
         .unwrap_or_default();
 
-    let active_by_key: HashMap<&str, &ActiveTargetProgress> = live
-        .map(|p| {
-            p.active_targets
+    let durable_by_key: HashMap<&str, &JobTarget> = targets_response
+        .map(|resp| {
+            resp.targets
                 .iter()
                 .map(|t| (t.target_key.as_str(), t))
                 .collect()
@@ -874,29 +1180,13 @@ pub(super) fn project_job_with_targets(
         .unwrap_or_default();
     let mut targets = Vec::new();
     let mut seen_target_keys = HashSet::new();
+    let mut durable_cursors: Vec<Option<String>> = vec![None];
+    let mut last_durable_cursor: Option<String> = None;
     let mut has_more_targets = false;
-    let mut next_target_cursor = None;
+    let mut durable_truncated = false;
 
-    if let Some(resp) = targets_response {
-        has_more_targets = !resp.next_target_key.is_empty();
-        next_target_cursor = sanitize_text(&resp.next_target_key, 512);
-        for target in &resp.targets {
-            if targets.len() >= MAX_BRIDGE_JOB_TARGETS {
-                has_more_targets = true;
-                break;
-            }
-            let active_slot = active_by_key.get(target.target_key.as_str()).copied();
-            if let Some(projected) = project_target_from_durable(
-                target,
-                active_slot,
-                state,
-                observation_id.as_deref(),
-            ) && seen_target_keys.insert(projected.target_key.clone())
-            {
-                targets.push(projected);
-            }
-        }
-    }
+    // Prioritize LIVE active targets FIRST so running targets whose keys sort past durable page 1
+    // never vanish behind earlier completed/queued durable rows.
     if let Some(p) = live {
         for active_slot in &p.active_targets {
             if seen_target_keys.contains(active_slot.target_key.as_str()) {
@@ -906,14 +1196,81 @@ pub(super) fn project_job_with_targets(
                 has_more_targets = true;
                 break;
             }
-            if let Some(projected) =
+            let projected = if let Some(durable) =
+                durable_by_key.get(active_slot.target_key.as_str()).copied()
+            {
+                project_target_from_durable(
+                    durable,
+                    Some(active_slot),
+                    state,
+                    observation_id.as_deref(),
+                )
+            } else {
                 project_target_from_active(active_slot, state, observation_id.as_deref())
+            };
+            if let Some(projected) = projected
                 && seen_target_keys.insert(projected.target_key.clone())
             {
                 targets.push(projected);
+                durable_cursors.push(last_durable_cursor.clone());
             }
         }
     }
+
+    // Fill remaining target slots from the durable target page (deduplicated against live active targets).
+    if let Some(resp) = targets_response {
+        for target in &resp.targets {
+            if seen_target_keys.contains(target.target_key.as_str()) {
+                // This durable row was already promoted into the leading active-target slice;
+                // advancing the durable cursor past it preserves contiguous durable pagination.
+                if let Some(cursor) = sanitize_text(&target.target_key, 512) {
+                    last_durable_cursor = Some(cursor.clone());
+                    if let Some(slot) = durable_cursors.last_mut() {
+                        *slot = Some(cursor);
+                    }
+                }
+                continue;
+            }
+            if targets.len() >= MAX_BRIDGE_JOB_TARGETS {
+                has_more_targets = true;
+                durable_truncated = true;
+                break;
+            }
+            if let Some(projected) =
+                project_target_from_durable(target, None, state, observation_id.as_deref())
+                && seen_target_keys.insert(projected.target_key.clone())
+            {
+                if let Some(cursor) = sanitize_text(&projected.target_key, 512) {
+                    last_durable_cursor = Some(cursor);
+                }
+                targets.push(projected);
+                durable_cursors.push(last_durable_cursor.clone());
+            }
+        }
+        if !durable_truncated {
+            has_more_targets |= !resp.next_target_key.is_empty();
+        }
+    }
+
+    let next_target_cursor = if durable_truncated {
+        last_durable_cursor.clone().or_else(|| {
+            targets
+                .last()
+                .and_then(|t| sanitize_text(&t.target_key, 512))
+        })
+    } else {
+        targets_response
+            .and_then(|resp| sanitize_text(&resp.next_target_key, 512))
+            .or_else(|| {
+                has_more_targets
+                    .then(|| {
+                        targets
+                            .last()
+                            .and_then(|t| sanitize_text(&t.target_key, 512))
+                    })
+                    .flatten()
+            })
+    };
 
     let targets_known = live.map(|p| p.targets_known).or_else(|| {
         (job.files_known > 0 || job.published_files > 0 || done)
@@ -922,8 +1279,9 @@ pub(super) fn project_job_with_targets(
     let targets_done = live
         .map(|p| p.targets_done)
         .or_else(|| (job.published_files > 0 || done).then_some(job.published_files));
+    let resumable = job_supports_pause_resume(job, is_browser_capture);
 
-    BridgeJobStatus {
+    let status = BridgeJobStatus {
         command_id: job.command_id.clone(),
         node_id: node_id.to_owned(),
         provider,
@@ -956,8 +1314,8 @@ pub(super) fn project_job_with_targets(
             state,
             BridgeJobState::Pending | BridgeJobState::Running | BridgeJobState::Paused
         ),
-        can_pause: active,
-        can_resume: state == BridgeJobState::Paused,
+        can_pause: resumable && active,
+        can_resume: resumable && state == BridgeJobState::Paused,
         local_date_type_path: None,
         updated_at_ms: 0,
         progress: BridgeProgress {
@@ -999,7 +1357,14 @@ pub(super) fn project_job_with_targets(
         },
         targets,
         has_more_targets,
-        next_target_cursor,
+        next_target_cursor: next_target_cursor.clone(),
+    };
+
+    ProjectedJobEntry {
+        status,
+        durable_cursors,
+        original_has_more: has_more_targets,
+        original_next_cursor: next_target_cursor,
     }
 }
 
@@ -1611,5 +1976,383 @@ mod tests {
         assert!(paused.can_resume);
         assert!(paused.can_cancel);
         assert_eq!(paused.eta_kind, Some(BridgeEtaKind::Paused));
+    }
+
+    #[test]
+    fn oversized_64_target_job_adapts_within_control_frame_budget_without_dropping_jobs() {
+        let cmd1 = uuid::Uuid::now_v7().to_string();
+        let cmd2 = uuid::Uuid::now_v7().to_string();
+        let job1 = Job {
+            command_id: cmd1.clone(),
+            source_id: "src-big".into(),
+            provider_id: "trove.site-alpha".into(),
+            workspace_id: "ws-budget".into(),
+            state: "running".into(),
+            attempt: Some(1),
+            files_known: 64,
+            ..Default::default()
+        };
+        let job2 = Job {
+            command_id: cmd2.clone(),
+            source_id: "src-second".into(),
+            provider_id: "trove.site-alpha".into(),
+            workspace_id: "ws-budget".into(),
+            state: "running".into(),
+            attempt: Some(1),
+            files_known: 2,
+            ..Default::default()
+        };
+        let long_name_prefix = "x".repeat(225);
+        let big_targets = ListJobTargetsResponse {
+            targets: (1..=64)
+                .map(|i| JobTarget {
+                    target_key: format!("target-{i:03}"),
+                    name: format!("{long_name_prefix}-{i:03}.mp4"),
+                    directory: false,
+                    attempt: 1,
+                    generation: 1,
+                    stage_instance: i as u64,
+                    observation_id: "obs-big".into(),
+                    sequence: 9,
+                    total_kind: TaskTotalKind::Exact.into(),
+                    rate_per_sec: Some(2_000_000.0),
+                    eta_seconds: Some(30),
+                    eta_basis: "source_download:bytes".into(),
+                    waiting_reason: ProgressWaitingReason::None.into(),
+                    phase: TaskPhase::SourceDownload.into(),
+                    unit: TaskUnit::Bytes.into(),
+                    completed: 1_000_000,
+                    total: Some(10_000_000),
+                    percent: Some(10.0),
+                    ..Default::default()
+                })
+                .collect(),
+            next_target_key: String::new(),
+            ..Default::default()
+        };
+
+        let entry1 = project_job_entry("node-a", &job1, None, Some(&big_targets), false);
+        // Confirm the untrimmed 64-target job genuinely exceeds MAX_CONTROL_BYTES on its own.
+        assert!(
+            serialized_len(&entry1.status) > native::MAX_CONTROL_BYTES,
+            "test fixture must exceed 32 KiB untrimmed (got {} bytes)",
+            serialized_len(&entry1.status)
+        );
+        let entry2 = project_job_entry("node-a", &job2, None, None, false);
+
+        let frame_limit = native::MAX_CONTROL_BYTES.saturating_sub(1024);
+        let base_snapshot = BridgeStateSnapshot {
+            host_connected: true,
+            nodes: Vec::new(),
+            preferences: Default::default(),
+            jobs: Vec::new(),
+        };
+        let jobs_budget = frame_limit.saturating_sub(serialized_len(&base_snapshot));
+        let fitted = fit_jobs_to_budget(vec![entry1, entry2], jobs_budget);
+
+        // BOTH jobs MUST remain present — oversized nested targets must NEVER drop either job!
+        assert_eq!(fitted.len(), 2);
+        assert_eq!(fitted[0].command_id, cmd1);
+        assert_eq!(fitted[1].command_id, cmd2);
+        assert!(
+            !fitted[0].targets.is_empty() && fitted[0].targets.len() < 64,
+            "expected partial target page, got {} targets",
+            fitted[0].targets.len()
+        );
+        assert!(fitted[0].has_more_targets);
+        let expected_cursor = fitted[0].targets.last().unwrap().target_key.clone();
+        assert_eq!(
+            fitted[0].next_target_cursor.as_deref(),
+            Some(expected_cursor.as_str())
+        );
+
+        let snapshot = BridgeStateSnapshot {
+            host_connected: true,
+            nodes: Vec::new(),
+            preferences: Default::default(),
+            jobs: fitted,
+        };
+        snapshot
+            .validate()
+            .expect("budget-fitted snapshot must pass bridge wire validation");
+
+        let frame = native::BridgeStateFrame {
+            version: 1,
+            kind: native::BridgeStateKind::BridgeState,
+            browser_id: uuid::Uuid::now_v7().to_string(),
+            host_instance_id: uuid::Uuid::now_v7().to_string(),
+            sequence: 1,
+            issued_at_ms: 1_741_564_800_000,
+            expires_at_ms: 1_741_564_860_000,
+            state: snapshot,
+        };
+        let encoded = serde_json::to_vec(&frame).unwrap();
+        assert!(
+            encoded.len() <= native::MAX_CONTROL_BYTES,
+            "full BridgeStateFrame must stay within 32 KiB, got {} bytes",
+            encoded.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn browser_capture_jobs_never_advertise_pause_or_resume_while_resumable_jobs_do() {
+        // 1. Pure projection: `trove.browser` jobs in Running, Pending, Paused NEVER advertise pause/resume.
+        for state in ["pending", "running", "paused"] {
+            let job = Job {
+                command_id: uuid::Uuid::now_v7().to_string(),
+                source_id: "src-browser".into(),
+                provider_id: "trove.browser".into(),
+                workspace_id: "ws-local".into(),
+                state: state.into(),
+                paused_by_user: state == "paused",
+                ..Default::default()
+            };
+            let projected = project_job("node-local", &job, None);
+            assert!(
+                !projected.can_pause && !projected.can_resume,
+                "trove.browser job in state `{state}` must not advertise pause/resume"
+            );
+            assert!(projected.can_cancel);
+        }
+
+        // 2. Pure projection: site-provider browser capture job (`is_browser_capture = true`) NEVER advertises pause/resume.
+        for state in ["pending", "running", "paused"] {
+            let job = Job {
+                command_id: uuid::Uuid::now_v7().to_string(),
+                source_id: "src-site-capture".into(),
+                provider_id: "trove.site-alpha".into(),
+                workspace_id: "ws-local".into(),
+                state: state.into(),
+                paused_by_user: state == "paused",
+                ..Default::default()
+            };
+            let capture_projected =
+                project_job_with_capture_flag("node-local", &job, None, None, true);
+            assert!(
+                !capture_projected.can_pause && !capture_projected.can_resume,
+                "site browser-capture job in state `{state}` must not advertise pause/resume"
+            );
+
+            // While a resumable subscription/file job with the SAME provider DOES advertise accurately!
+            let resumable_projected =
+                project_job_with_capture_flag("node-local", &job, None, None, false);
+            assert_eq!(
+                resumable_projected.can_pause,
+                matches!(state, "pending" | "running")
+            );
+            assert_eq!(resumable_projected.can_resume, state == "paused");
+        }
+
+        // 3. End-to-end via `BridgeRuntime::observe_job_bounded` against a real `TroveHost`:
+        //    a site-provider job backed by a `"Browser capture"` source suppresses pause/resume,
+        //    while a normal subscription/file source advertises pause/resume accurately.
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let host = TroveHost::initialize(crate::Config {
+            files: weft_file_host::Config {
+                data_root: dir.path().join("library"),
+                log_filter: "warn".into(),
+                ingest: weft_ingest::Config {
+                    provider_capacity: Default::default(),
+                    lease_ms: 3_000,
+                    call_timeout: Duration::from_secs(30),
+                    max_staging_bytes: 16 * 1024 * 1024,
+                },
+            },
+            routes: None,
+        })
+        .await
+        .unwrap();
+        let node_id = host.files().owner().identity().to_owned();
+        let runtime = BridgeRuntime {
+            observations: Default::default(),
+            local_node_id: node_id.clone(),
+            local_label: "Local".into(),
+            local_destination: Destination {
+                workspace_id: "ws-local".into(),
+                parent_item_id: None,
+                max_file_bytes: 1024 * 1024,
+                route: RouteChoice {
+                    selection: Some(route_choice::Selection::Direct(true)),
+                    ..Default::default()
+                },
+            },
+            management: host.management(),
+            remotes: Vec::new(),
+        };
+
+        let capture_source = runtime
+            .ensure_local_source("trove.site-alpha", "media:capture-1", "captured")
+            .await
+            .unwrap();
+        let resumable_source_id = uuid::Uuid::now_v7().to_string();
+        host.management()
+            .store
+            .mutate(Mutation {
+                command_id: uuid::Uuid::now_v7().to_string(),
+                record: Some(Record {
+                    value: Some(record::Value::Source(Box::new(Source {
+                        id: resumable_source_id.clone(),
+                        workspace_id: "ws-local".into(),
+                        provider: "trove.site-alpha".into(),
+                        remote_id: "creator:42".into(),
+                        label: "Subscription".into(),
+                        entry_name: "creator-42".into(),
+                        enabled: true,
+                        execution_node_id: node_id.clone(),
+                        ..Default::default()
+                    }))),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        let capture_job = Job {
+            command_id: uuid::Uuid::now_v7().to_string(),
+            source_id: capture_source.id,
+            provider_id: "trove.site-alpha".into(),
+            workspace_id: "ws-local".into(),
+            state: "running".into(),
+            ..Default::default()
+        };
+        let capture_status = runtime.observe_job_bounded(&node_id, &capture_job, false).await;
+        assert!(!capture_status.can_pause);
+        assert!(!capture_status.can_resume);
+
+        let sub_running = Job {
+            command_id: uuid::Uuid::now_v7().to_string(),
+            source_id: resumable_source_id.clone(),
+            provider_id: "trove.site-alpha".into(),
+            workspace_id: "ws-local".into(),
+            state: "running".into(),
+            ..Default::default()
+        };
+        let sub_running_status = runtime
+            .observe_job_bounded(&node_id, &sub_running, false)
+            .await;
+        assert!(sub_running_status.can_pause);
+        assert!(!sub_running_status.can_resume);
+
+        let sub_paused = Job {
+            command_id: uuid::Uuid::now_v7().to_string(),
+            source_id: resumable_source_id,
+            provider_id: "trove.site-alpha".into(),
+            workspace_id: "ws-local".into(),
+            state: "paused".into(),
+            paused_by_user: true,
+            ..Default::default()
+        };
+        let sub_paused_status = runtime
+            .observe_job_bounded(&node_id, &sub_paused, false)
+            .await;
+        assert!(!sub_paused_status.can_pause);
+        assert!(sub_paused_status.can_resume);
+
+        host.close().await.unwrap();
+    }
+
+    #[test]
+    fn active_target_beyond_first_durable_page_is_preserved_in_projected_targets() {
+        let cmd = uuid::Uuid::now_v7().to_string();
+        let job = Job {
+            command_id: cmd.clone(),
+            source_id: "src-70".into(),
+            provider_id: "trove.site-alpha".into(),
+            workspace_id: "ws-70".into(),
+            state: "running".into(),
+            attempt: Some(1),
+            files_known: 70,
+            published_files: 69,
+            ..Default::default()
+        };
+        // Durable page 1 contains the first 64 targets (`t-001`..`t-064`) out of 70 total;
+        // the actively running target `t-070` sorts 70th (past page 1!).
+        let page1 = ListJobTargetsResponse {
+            targets: (1..=64)
+                .map(|i| JobTarget {
+                    target_key: format!("t-{i:03}"),
+                    name: format!("item-{i:03}.jpg"),
+                    directory: false,
+                    attempt: 1,
+                    generation: 1,
+                    phase: TaskPhase::Done.into(),
+                    unit: TaskUnit::Bytes.into(),
+                    completed: 1024,
+                    total: Some(1024),
+                    percent: Some(100.0),
+                    sealed: true,
+                    projected: true,
+                    ..Default::default()
+                })
+                .collect(),
+            next_target_key: "t-064".into(),
+            ..Default::default()
+        };
+        let progress = JobProgress {
+            namespace: "trove".into(),
+            command_id: cmd,
+            execution_node_id: "node-70".into(),
+            attempt: Some(1),
+            sequence: 70,
+            generation: 1,
+            stage_instance: 70,
+            observation_id: Some("obs-70".into()),
+            state: api::TaskState::Running.into(),
+            phase: TaskPhase::SourceDownload.into(),
+            total_kind: TaskTotalKind::Exact.into(),
+            targets_known: 70,
+            targets_done: 69,
+            targets_final: true,
+            active_targets: vec![ActiveTargetProgress {
+                target_key: "t-070".into(),
+                stage: Some(api::TaskStage {
+                    phase: TaskPhase::SourceDownload.into(),
+                    unit: TaskUnit::Bytes.into(),
+                    stage_instance: 70,
+                    completed: 5_000_000,
+                    total: Some(10_000_000),
+                    total_kind: TaskTotalKind::Exact.into(),
+                    percent: Some(50.0),
+                    ..Default::default()
+                })
+                .into(),
+                received_bytes: 5_000_000,
+                received_total: Some(10_000_000),
+                stage_instance: 70,
+                total_kind: TaskTotalKind::Exact.into(),
+                rate_per_sec: Some(2_500_000.0),
+                eta_seconds: Some(2),
+                eta_basis: "source_download:bytes".into(),
+                waiting_reason: ProgressWaitingReason::None.into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        let projected = project_job_with_targets("node-70", &job, Some(&progress), Some(&page1));
+        assert_eq!(projected.targets.len(), MAX_BRIDGE_JOB_TARGETS);
+        // Active running target `t-070` MUST appear first and NEVER be dropped behind page 1!
+        assert_eq!(projected.targets[0].target_key, "t-070");
+        assert_eq!(projected.targets[0].status, BridgeJobState::Running);
+        assert_eq!(projected.targets[0].percent, Some(50.0));
+        assert_eq!(projected.targets[0].eta_seconds, Some(2));
+        // Remaining 63 slots hold `t-001`..`t-063` with no duplicates, and cursor points at `t-063`
+        // so durable pagination does not skip `t-064`.
+        assert_eq!(projected.targets[1].target_key, "t-001");
+        assert_eq!(projected.targets[63].target_key, "t-063");
+        assert!(projected.has_more_targets);
+        assert_eq!(projected.next_target_cursor.as_deref(), Some("t-063"));
+
+        let snapshot = BridgeStateSnapshot {
+            host_connected: true,
+            nodes: Vec::new(),
+            preferences: Default::default(),
+            jobs: vec![projected],
+        };
+        snapshot
+            .validate()
+            .expect("projected 70-target job with active 70th target must validate");
     }
 }

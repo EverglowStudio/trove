@@ -235,10 +235,12 @@ impl TroveHost {
                 return Err(Error::Invalid("invalid native browser bridge profile id"));
             }
         }
+        validate_bridge_workspace_id(&config.local_destination.workspace_id)?;
         let local_node_id = self.files.owner().identity().to_owned();
         let mut seen_nodes = HashSet::with_capacity(1 + config.remotes.len());
         seen_nodes.insert(local_node_id.clone());
         for remote in &config.remotes {
+            validate_bridge_workspace_id(&remote.workspace_id)?;
             if !seen_nodes.insert(remote.node_id.clone()) {
                 return Err(Error::Invalid("duplicate native browser bridge node_id"));
             }
@@ -397,6 +399,17 @@ impl TroveHost {
     }
 }
 
+pub(super) fn validate_bridge_workspace_id(workspace_id: &str) -> Result<&str> {
+    if workspace_id.trim().is_empty()
+        || workspace_id.trim() != workspace_id
+        || workspace_id.len() > 128
+        || workspace_id.chars().any(char::is_control)
+    {
+        return Err(Error::Invalid("invalid native browser bridge workspace_id"));
+    }
+    Ok(workspace_id)
+}
+
 struct BridgeRuntime {
     observations: live_jobs::JobObservations,
     local_node_id: String,
@@ -407,6 +420,14 @@ struct BridgeRuntime {
 }
 
 impl BridgeRuntime {
+    pub(super) fn local_workspace_id(&self) -> Option<&str> {
+        validate_bridge_workspace_id(&self.local_destination.workspace_id).ok()
+    }
+
+    pub(super) fn remote_workspace_id(remote: &RemoteBridgePeer) -> Option<&str> {
+        validate_bridge_workspace_id(&remote.workspace_id).ok()
+    }
+
     async fn collect_snapshot(&self) -> BridgeStateSnapshot {
         let mut nodes = Vec::with_capacity(1 + self.remotes.len());
         let mut jobs = Vec::new();
@@ -428,16 +449,22 @@ impl BridgeRuntime {
             plugins: project_plugins(&local_plugins.plugins, false),
             ready_accounts: local_accounts,
         });
-        let local_jobs = live_jobs::snapshot_jobs(|mut page| async move {
-            page.workspace_id = Some(self.local_destination.workspace_id.clone());
-            self.management.jobs(page).await.ok()
-        })
-        .await;
-        jobs.extend(
-            local_jobs
-                .into_iter()
-                .map(|job| (self.local_node_id.clone(), job)),
-        );
+        if let Some(local_ws) = self.local_workspace_id() {
+            let local_ws = local_ws.to_owned();
+            let local_jobs = live_jobs::snapshot_jobs(|mut page| {
+                let local_ws = local_ws.clone();
+                async move {
+                    page.workspace_id = Some(local_ws);
+                    self.management.jobs(page).await.ok()
+                }
+            })
+            .await;
+            jobs.extend(
+                local_jobs
+                    .into_iter()
+                    .map(|job| (self.local_node_id.clone(), job)),
+            );
+        }
 
         // Paired remote node projections over live ManagementServiceClient RPCs
         // (including W2-S `GetSubscriptionCapabilities` for authoritative scheduling readiness).
@@ -491,10 +518,14 @@ impl BridgeRuntime {
             host_connected: true,
             nodes,
             preferences: Default::default(),
-            jobs: self.project_jobs(jobs).await,
+            jobs: Vec::new(),
         };
+        let frame_limit = native::MAX_CONTROL_BYTES.saturating_sub(1024);
+        let base_bytes = serde_json::to_vec(&snapshot).map_or(frame_limit, |bytes| bytes.len());
+        let jobs_budget = frame_limit.saturating_sub(base_bytes);
+        snapshot.jobs = self.project_jobs_with_budget(jobs, jobs_budget).await;
         let mut size = serde_json::to_vec(&snapshot).map_or(usize::MAX, |bytes| bytes.len());
-        while size > native::MAX_CONTROL_BYTES - 1024 {
+        while size > frame_limit {
             let Some(job) = snapshot.jobs.pop() else {
                 break;
             };
@@ -565,15 +596,23 @@ impl BridgeRuntime {
         .ok()
         .and_then(|r| r.ok())
         .map(|c| c.into_owned());
-        let jobs = live_jobs::snapshot_jobs(|mut page| async move {
-            page.workspace_id = Some(remote.workspace_id.clone());
-            tokio::time::timeout(RPC_TIMEOUT, remote.rpc.list_jobs(page))
-                .await
-                .ok()?
-                .ok()
-                .map(|reply| reply.into_owned())
-        })
-        .await;
+        let jobs = if let Some(remote_ws) = Self::remote_workspace_id(remote) {
+            let remote_ws = remote_ws.to_owned();
+            live_jobs::snapshot_jobs(|mut page| {
+                let remote_ws = remote_ws.clone();
+                async move {
+                    page.workspace_id = Some(remote_ws);
+                    tokio::time::timeout(RPC_TIMEOUT, remote.rpc.list_jobs(page))
+                        .await
+                        .ok()?
+                        .ok()
+                        .map(|reply| reply.into_owned())
+                }
+            })
+            .await
+        } else {
+            Vec::new()
+        };
 
         // When `GetSubscriptionCapabilities` succeeded, accounts come directly from its
         // authoritative `SchedulingAccountStatus` entries; fall back only if unavailable.
@@ -879,6 +918,10 @@ impl BridgeRuntime {
         provider: &str,
         remote_id: &str,
     ) -> Option<String> {
+        let workspace_id = match target {
+            ExternalTarget::Local => self.local_workspace_id()?,
+            ExternalTarget::Remote(remote) => Self::remote_workspace_id(remote)?,
+        };
         let rec = match target {
             ExternalTarget::Local => self
                 .management
@@ -886,7 +929,7 @@ impl BridgeRuntime {
                 .lookup_remote(RemoteKey {
                     kind: "source".into(),
                     provider: provider.into(),
-                    workspace_id: self.local_destination.workspace_id.clone(),
+                    workspace_id: workspace_id.to_owned(),
                     remote_id: remote_id.into(),
                     ..Default::default()
                 })
@@ -897,7 +940,7 @@ impl BridgeRuntime {
                 remote.rpc.lookup_remote(RemoteKey {
                     kind: "source".into(),
                     provider: provider.into(),
-                    workspace_id: remote.workspace_id.clone(),
+                    workspace_id: workspace_id.to_owned(),
                     remote_id: remote_id.into(),
                     ..Default::default()
                 }),
@@ -921,11 +964,18 @@ impl BridgeRuntime {
         completed_commands_by_source: &mut HashMap<String, Vec<String>>,
     ) {
         const MAX_JOB_PAGES: usize = 32;
+        let Some(workspace_id) = (match target {
+            ExternalTarget::Local => self.local_workspace_id(),
+            ExternalTarget::Remote(remote) => Self::remote_workspace_id(remote),
+        }) else {
+            return;
+        };
         let mut after = String::new();
         for _ in 0..MAX_JOB_PAGES {
             let page = JobPage {
                 after: after.clone(),
                 limit: 128,
+                workspace_id: Some(workspace_id.to_owned()),
                 ..Default::default()
             };
             let jobs_resp = match target {
@@ -1018,7 +1068,13 @@ impl BridgeRuntime {
             };
         }
         if node_id == self.local_node_id {
-            let workspace = Some(self.local_destination.workspace_id.as_str());
+            let Some(workspace) = self.local_workspace_id() else {
+                return BridgeResult::Error {
+                    code: BridgeErrorCode::InvalidRequest,
+                    block_reason: None,
+                };
+            };
+            let workspace = Some(workspace);
             let outcome: std::result::Result<Job, BridgeErrorCode> = match action {
                 BridgeJobAction::Cancel => self
                     .management
@@ -1039,7 +1095,7 @@ impl BridgeRuntime {
             };
             match outcome {
                 Ok(job) => BridgeResult::JobUpdated {
-                    job: self.observe_job(node_id, &job).await,
+                    job: self.observe_job_bounded(node_id, &job, false).await,
                 },
                 Err(code) => BridgeResult::Error {
                     code,
@@ -1047,9 +1103,15 @@ impl BridgeRuntime {
                 },
             }
         } else if let Some(remote) = self.remotes.iter().find(|r| r.node_id == node_id) {
+            let Some(remote_ws) = Self::remote_workspace_id(remote) else {
+                return BridgeResult::Error {
+                    code: BridgeErrorCode::InvalidRequest,
+                    block_reason: None,
+                };
+            };
             let key = JobKey {
                 command_id: command_id.to_owned(),
-                workspace_id: Some(remote.workspace_id.clone()),
+                workspace_id: Some(remote_ws.to_owned()),
                 ..Default::default()
             };
             let rpc_result = match action {
@@ -1071,7 +1133,9 @@ impl BridgeRuntime {
             };
             match rpc_result {
                 Ok(Ok(job)) => BridgeResult::JobUpdated {
-                    job: self.observe_job(node_id, &job.into_owned()).await,
+                    job: self
+                        .observe_job_bounded(node_id, &job.into_owned(), false)
+                        .await,
                 },
                 Ok(Err(e)) if !is_uncertain_connect_error(&e) => BridgeResult::Error {
                     code: map_connect_error(e),
@@ -2597,10 +2661,11 @@ impl BridgeRuntime {
         remote_id: &str,
         display_name: &str,
     ) -> Result<(Source, u64)> {
+        let workspace_id = validate_bridge_workspace_id(&self.local_destination.workspace_id)?;
         let key = RemoteKey {
             kind: "source".into(),
             provider: plugin_id.into(),
-            workspace_id: self.local_destination.workspace_id.clone(),
+            workspace_id: workspace_id.to_owned(),
             remote_id: remote_id.into(),
             ..Default::default()
         };
@@ -2660,10 +2725,11 @@ impl BridgeRuntime {
         remote_id: &str,
         display_name: &str,
     ) -> Result<(Source, u64)> {
+        let workspace_id = validate_bridge_workspace_id(&remote.workspace_id)?;
         let key = RemoteKey {
             kind: "source".into(),
             provider: plugin_id.into(),
-            workspace_id: remote.workspace_id.clone(),
+            workspace_id: workspace_id.to_owned(),
             remote_id: remote_id.into(),
             ..Default::default()
         };
@@ -6662,9 +6728,32 @@ mod tests {
             }],
         };
 
-        // 1. Local: create job in ws-local AND another job in ws-other.
-        let local_source = runtime
-            .ensure_local_source("trove.pause-fixture", "item:local-1", "resumed-file")
+        // 1. Local: create a resumable source/job in ws-local AND another job in ws-other.
+        let local_source_id = uuid::Uuid::now_v7().to_string();
+        local_host
+            .management()
+            .store
+            .mutate(Mutation {
+                command_id: uuid::Uuid::now_v7().to_string(),
+                expected_revision: 0,
+                record: Some(Record {
+                    revision: 0,
+                    value: Some(record::Value::Source(Box::new(Source {
+                        id: local_source_id.clone(),
+                        workspace_id: "ws-local".into(),
+                        provider: "trove.pause-fixture".into(),
+                        remote_id: "item:local-1".into(),
+                        label: "local-pause".into(),
+                        entry_name: "resumed-file".into(),
+                        enabled: true,
+                        execution_node_id: local_node_id.clone(),
+                        ..Default::default()
+                    }))),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })
             .await
             .unwrap();
         let other_source_id = uuid::Uuid::now_v7().to_string();
@@ -6713,7 +6802,7 @@ mod tests {
             .management()
             .submit(Submit {
                 command_id: local_cmd.clone(),
-                source_id: local_source.id.clone(),
+                source_id: local_source_id,
                 artifact: "v1".into(),
                 max_file_bytes: 1024 * 1024,
                 start: Some(false),
@@ -6887,5 +6976,199 @@ mod tests {
         let _ = remote_plugin_task.await;
         remote_host.close().await.unwrap();
         local_host.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn empty_or_whitespace_bridge_workspace_is_rejected_fail_closed() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let host = TroveHost::initialize(crate::Config {
+            files: weft_file_host::Config {
+                data_root: dir.path().join("library"),
+                log_filter: "warn".into(),
+                ingest: weft_ingest::Config {
+                    provider_capacity: Default::default(),
+                    lease_ms: 3_000,
+                    call_timeout: Duration::from_secs(30),
+                    max_staging_bytes: 16 * 1024 * 1024,
+                },
+            },
+            routes: None,
+        })
+        .await
+        .unwrap();
+
+        let local_node_id = host.files().owner().identity().to_owned();
+
+        // Seed a source and pending job inside a distinct workspace `ws-secret`.
+        let secret_source_id = uuid::Uuid::now_v7().to_string();
+        host.management()
+            .store
+            .mutate(Mutation {
+                command_id: uuid::Uuid::now_v7().to_string(),
+                record: Some(Record {
+                    value: Some(record::Value::Source(Box::new(Source {
+                        id: secret_source_id.clone(),
+                        workspace_id: "ws-secret".into(),
+                        provider: "trove.site-alpha".into(),
+                        remote_id: "secret:1".into(),
+                        label: "Secret".into(),
+                        entry_name: "secret-1".into(),
+                        enabled: true,
+                        execution_node_id: local_node_id.clone(),
+                        ..Default::default()
+                    }))),
+                    ..Default::default()
+                })
+                .into(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let secret_cmd = uuid::Uuid::now_v7().to_string();
+        host.management()
+            .submit(Submit {
+                command_id: secret_cmd.clone(),
+                source_id: secret_source_id,
+                artifact: "v1".into(),
+                max_file_bytes: 1024 * 1024,
+                start: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // 1. Public `enable_native_browser_bridge` MUST reject empty, whitespace-only, or padded
+        //    local workspace IDs fail-closed.
+        let extension_origin = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        for bad_ws in ["", "   ", "\t\n", " ws-secret", "ws-secret "] {
+            let err = host
+                .enable_native_browser_bridge(NativeBridgeConfig {
+                    native_dir: dir.path().join("native"),
+                    extension_origin: extension_origin.into(),
+                    browser_id: None,
+                    local_label: "Local".into(),
+                    local_destination: Destination {
+                        workspace_id: bad_ws.into(),
+                        parent_item_id: None,
+                        max_file_bytes: 1024 * 1024,
+                        route: RouteChoice {
+                            selection: Some(route_choice::Selection::Direct(true)),
+                            ..Default::default()
+                        },
+                    },
+                    remotes: Vec::new(),
+                    poll_interval: None,
+                })
+                .err()
+                .unwrap_or_else(|| {
+                    panic!("expected invalid workspace `{bad_ws:?}` to be rejected")
+                });
+            assert!(
+                matches!(err, Error::Invalid(_)),
+                "expected Error::Invalid for `{bad_ws:?}`, got {err:?}"
+            );
+        }
+
+        // 2. Public `enable_native_browser_bridge` MUST also reject empty/whitespace remote workspace IDs.
+        let (transport, cfg) = weft_core::client::Client::direct(host.files().owner())
+            .connection()
+            .unwrap_or_else(|| {
+                let dummy = weft_core::client::Client::unix("/tmp/unused-bridge-ws-test.sock")
+                    .expect("dummy unix client");
+                dummy.connection().expect("unix connection")
+            });
+        for bad_remote_ws in ["", "   "] {
+            let err = host
+                .enable_native_browser_bridge(NativeBridgeConfig {
+                    native_dir: dir.path().join("native"),
+                    extension_origin: extension_origin.into(),
+                    browser_id: None,
+                    local_label: "Local".into(),
+                    local_destination: Destination {
+                        workspace_id: "ws-local".into(),
+                        parent_item_id: None,
+                        max_file_bytes: 1024 * 1024,
+                        route: RouteChoice {
+                            selection: Some(route_choice::Selection::Direct(true)),
+                            ..Default::default()
+                        },
+                    },
+                    remotes: vec![RemoteBridgePeer {
+                        node_id: "remote-node-1".into(),
+                        label: "Remote".into(),
+                        workspace_id: bad_remote_ws.into(),
+                        parent_item_id: None,
+                        max_file_bytes: 1024 * 1024,
+                        default_route_mode: None,
+                        has_scheduler: false,
+                        rpc: ManagementServiceClient::new(transport.clone(), cfg.clone()),
+                    }],
+                    poll_interval: None,
+                })
+                .err()
+                .unwrap_or_else(|| {
+                    panic!("expected invalid remote workspace `{bad_remote_ws:?}` to be rejected")
+                });
+            assert!(matches!(err, Error::Invalid(_)));
+        }
+
+        // 3. Defense-in-depth: even a directly constructed BridgeRuntime with empty/whitespace
+        //    workspace_id MUST NEVER enumerate, read, or mutate jobs in `ws-secret`.
+        for bad_ws in ["", "   "] {
+            let runtime = BridgeRuntime {
+                observations: Default::default(),
+                local_node_id: local_node_id.clone(),
+                local_label: "Local".into(),
+                local_destination: Destination {
+                    workspace_id: bad_ws.into(),
+                    parent_item_id: None,
+                    max_file_bytes: 1024 * 1024,
+                    route: RouteChoice {
+                        selection: Some(route_choice::Selection::Direct(true)),
+                        ..Default::default()
+                    },
+                },
+                management: host.management(),
+                remotes: Vec::new(),
+            };
+            let snap = runtime.collect_snapshot().await;
+            assert!(
+                snap.jobs.is_empty(),
+                "empty/whitespace bridge workspace `{bad_ws:?}` must not leak jobs from other workspaces"
+            );
+            assert!(matches!(
+                runtime.get_job(&local_node_id, &secret_cmd).await,
+                BridgeResult::Error {
+                    code: BridgeErrorCode::InvalidRequest,
+                    ..
+                }
+            ));
+            for action in [
+                BridgeJobAction::Pause,
+                BridgeJobAction::Resume,
+                BridgeJobAction::Cancel,
+            ] {
+                assert!(matches!(
+                    runtime
+                        .handle_job_action(&local_node_id, &secret_cmd, action)
+                        .await,
+                    BridgeResult::Error {
+                        code: BridgeErrorCode::InvalidRequest,
+                        ..
+                    }
+                ));
+            }
+        }
+
+        // Confirm `ws-secret` job was completely untouched!
+        let intact = host
+            .management()
+            .job_in_workspace(&secret_cmd, Some("ws-secret"))
+            .await
+            .unwrap();
+        assert_eq!(intact.state, "pending");
+        assert!(!intact.paused_by_user);
+
+        host.close().await.unwrap();
     }
 }
