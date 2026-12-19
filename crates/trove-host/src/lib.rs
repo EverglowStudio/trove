@@ -9,6 +9,8 @@ pub mod image_preview;
 pub mod mount;
 #[cfg(feature = "nas")]
 pub mod nas_rollout;
+#[cfg(all(unix, feature = "nas"))]
+pub mod rolling;
 pub mod nofile;
 #[cfg(not(target_os = "ios"))]
 pub mod processing_worker;
