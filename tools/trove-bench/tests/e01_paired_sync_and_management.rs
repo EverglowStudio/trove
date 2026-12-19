@@ -1,19 +1,26 @@
-//! Wave 6 Acceptance Verification:
-//! 1. E01 + F01: Dual-node paired `TroveHost` sync over local HTTPS/TLS (`weft_core::lan` +
-//!    `Owner::item_pair`), offline edits (`LocalSaved` / `PendingSync`) -> reconnect -> convergence
-//!    & authoritative watermark promotion, `mount_plan_digest()` invariance on app-only View edits,
-//!    and concurrent conflicting `trove:view` OCC rejection (`Aborted`/`FailedPrecondition`)
-//!    without silent overwrite followed by clean rebase resolution.
-//! 2. D03 + D05 + D06 + C01–C04: Management workspace-scoped authorization over HTTPS/TLS &
-//!    normal pairing isolation, provider groups & independent per-provider pagination, capability-
-//!    driven subscription config, `RunSubscriptionNow`, Paid Sync preview/apply/idempotency/safety
-//!    guards, Route write-only subscription masking & effective route precedence, `ProgressMeter`
-//!    multi-stage + 1 Hz stall + D05 retry accounting, and `JobResultsSummary` exact distinct
-//!    File vs Work counts.
+//! Acceptance Verification Suite (E01, F01, P0-1, C01–C04, D02–D06):
+//!
+//! - **E01 + F01**: Dual-node paired `TroveHost` sync over local HTTPS/TLS
+//!   (`platform_router_for_workspace` + `weft_core::lan` + `Owner::item_pair`), offline edits
+//!   (`LocalSaved` / `PendingSync`) tracked in `LiveConnectionSession`, anti-self-confirmation
+//!   guards, reconnect, genuine HTTPS convergence & `confirm_remote_watermark_snapshot` promotion
+//!   to `RemoteConfirmed`, `mount_plan_digest()` invariance on app-only View edits, and concurrent
+//!   conflicting `trove:view` OCC rejection (`Aborted`/`FailedPrecondition`) without silent
+//!   overwrite followed by clean rebase resolution.
+//! - **P0-1 + C01–C04 + D02–D06**: Shared-`Owner` cross-workspace isolation over HTTPS/TLS
+//!   (`ItemService`, `SearchService`, `ViewQueryService`, `ManagementService` all fail closed on
+//!   Workspace B with B's version unchanged), provider groups & per-provider pagination,
+//!   capability-driven subscription config, `RunSubscriptionNow`, Paid Sync preview/apply/
+//!   idempotency/indeterminate-row protection (`indeterminate_count > 0` blocks `pause_missing`),
+//!   Route write-only subscription masking & effective route precedence, D02/D03 parallel
+//!   `stage_instance` isolation, D04 live 500ms zero-speed heartbeat vs disconnect, D05 `PauseJob`
+//!   -> `ResumeJob` by original `run_command_id` & retry accounting, and D06 exact distinct File
+//!   vs Work counts + `batch_member_ids` highlighting & `pending_sync` visibility.
 //!
 //! All databases, sockets, and TLS keys live strictly inside `tempfile::TempDir`.
 #![cfg(unix)]
 
+use futures::StreamExt;
 use serde_json::{Value, json};
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -28,7 +35,7 @@ use std::{
 };
 use tokio::{
     net::{TcpListener, UnixListener},
-    sync::Mutex,
+    sync::{Mutex, Notify},
 };
 use trove_core::library::{
     ItemContentKind, ItemFile, ItemFilter, ItemMutation, ItemOrderTarget, ItemPredicate,
@@ -41,19 +48,22 @@ use trove_core::library::{
             MEDIA_KIND, MEDIA_MIME, MEDIA_ROLE, MediaRole, PAGE_ORDINAL, PRESENTATION_FACTS,
             PresentationFacts, RATING100, SOURCE_PROVIDER, TimeField,
         },
-        projection::WorkMetadataPatch,
+        search::SearchRequest,
     },
     views::{
         CREATED_VIEW, CompiledQuery, DatePolicy, DateSourceReduce, DateSourceSelector,
         DateTimeZone, DateUnitSelector, FieldFormat, MemberOpen, Node, Operation,
         ProviderManifestMetadata, ProviderSubscriptionCapabilities, QueryRef, QueryRegistry,
         QuerySpec, RepresentationPolicy, ResultUnit, ScopedOrder, SubscriptionTargetCapabilities,
-        ViewDefinition, ViewFieldDisplay, ViewLayout, ViewRef, ViewSpec,
+        ViewAnchor, ViewDefinition, ViewFieldDisplay, ViewLayout, ViewQueryClient,
+        ViewQueryRequest, ViewRef, ViewSource, ViewSpec,
         names::{NameTemplate, NameToken},
         presets,
     },
 };
-use trove_host::{Config, TroveHost, sync_init::version_covers};
+use trove_host::{
+    Config, TroveHost, platform_router_for_workspace, sync_init::version_covers,
+};
 use trove_management::{
     api::{ManagementServiceExt, *},
     progress_meter::{
@@ -63,15 +73,27 @@ use trove_management::{
     rpc::{self, Rpc},
     summarize_job_results,
 };
+use trove_ui::{
+    action_center::{ActionIntent, CommandStatus, WorkRatingInput},
+    connection::{Capabilities, ConnectionIntent, ConnectionPhase, SyncCommitState},
+    driver::{
+        LiveActionCenter, LiveConnectionSession, LiveViewSession,
+        confirm_remote_watermark_snapshot, query_library_sync_watermark,
+        resolve_media_sequence_for_source,
+    },
+    error::UiErrorCode,
+    media_stage::MediaSequenceSource,
+    view_session::{PageRequestDirection, ViewIntent, ViewPhase, build_batch_view_context},
+};
 use uuid::Uuid;
 use weft_core::{
     CancellationToken, ConnectError, ErrorCode,
     client::Client,
-    items::ItemSpaceKey,
+    items::{GetItem, ItemQuery, ItemSpaceKey, QueryItems},
     lan::{LanConfig, serve_lan_service},
     peer::{PeerScope, PeerService},
     proto::weft::items::v1::{ItemSpaceKey as WireSpaceKey, PairRequest},
-    rpc::{Handler, configured_service, router},
+    rpc::configured_service,
 };
 use weft_plugin_host::{Endpoint, Registration};
 use weft_plugin_sdk::{
@@ -95,6 +117,22 @@ const COLLECTION_MEMBERSHIPS: &str = "memberships";
 
 fn new_id() -> String {
     Uuid::now_v7().to_string()
+}
+
+macro_rules! wait_ui_snapshot {
+    ($stream:expr, $pred:expr) => {{
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(item) = ($stream).next().await {
+                let published = item.expect("UI session stream error");
+                if ($pred)(&published.view) {
+                    return published.view;
+                }
+            }
+            panic!("UI session stream closed before matching snapshot");
+        })
+        .await
+        .expect("timed out waiting for UI session snapshot")
+    }};
 }
 
 fn host_config(root: &Path) -> Config {
@@ -238,10 +276,7 @@ impl PeerTlsServer {
         bind_addr: SocketAddr,
     ) -> Self {
         let owner = host.files().owner();
-        let rpc_router = router(Handler::Owner {
-            owner: owner.clone(),
-            allow_proxy: false,
-        });
+        let rpc_router = platform_router_for_workspace(owner.clone(), workspace, Arc::new(|_| Ok(())));
         let rpc_router = PeerService::new(
             owner,
             PeerScope {
@@ -270,10 +305,7 @@ impl PeerTlsServer {
         bind_addr: SocketAddr,
     ) -> Self {
         let owner = host.files().owner();
-        let rpc_router = router(Handler::Owner {
-            owner: owner.clone(),
-            allow_proxy: false,
-        });
+        let rpc_router = platform_router_for_workspace(owner.clone(), workspace, Arc::new(|_| Ok(())));
         let rpc_router = PeerService::new(
             owner,
             PeerScope {
@@ -674,9 +706,36 @@ async fn e01_f01_dual_node_paired_sync_offline_convergence_mount_digest_and_occ(
     assert!(preview_structural.requires_confirmation);
 
     // ------------------------------------------------------------------------
-    // E01: Offline (`LocalSaved` / `PendingSync`) -> Reconnect -> Convergence
-    //      & Authoritative Watermark Promotion!
+    // E01: Offline (`LocalSaved` / `PendingSync`) -> LiveConnectionSession
+    //      anti-self-confirmation -> Reconnect -> Genuine HTTPS Convergence &
+    //      `confirm_remote_watermark_snapshot` Promotion to `RemoteConfirmed`!
     // ------------------------------------------------------------------------
+    let node_a_id = node_a.files().platform().identity().await.unwrap();
+    let node_b_id = node_b.files().platform().identity().await.unwrap();
+    assert_ne!(
+        node_a_id, node_b_id,
+        "dual-host sync test requires two genuinely distinct node identities"
+    );
+    let lib_a_arc = Arc::new(Library::local(node_a.files().owner(), SYNC_WORKSPACE));
+    let live_actions_a = LiveActionCenter::start(lib_a_arc.clone()).unwrap();
+    let live_conn_a = LiveConnectionSession::start(
+        node_a_id.clone(),
+        SYNC_WORKSPACE,
+        Capabilities {
+            local_library: true,
+            search_ready: true,
+            ..Capabilities::none()
+        },
+        lib_a_arc.clone(),
+    )
+    .unwrap();
+    let mut act_u = live_actions_a.updates();
+    let mut conn_u = live_conn_a.updates();
+    live_conn_a.dispatch(ConnectionIntent::Connect).await.unwrap();
+    let _ = wait_ui_snapshot!(conn_u, |v: &trove_ui::connection::ConnectionSnapshot| {
+        v.phase == ConnectionPhase::Connected
+    });
+
     node_a
         .files()
         .owner()
@@ -685,25 +744,106 @@ async fn e01_f01_dual_node_paired_sync_offline_convergence_mount_digest_and_occ(
         .unwrap();
     server_b.stop().await;
 
-    // Make offline Work rating (60 -> 100) + View edit (Gallery -> Column) on Node A.
-    lib_a
-        .catalog()
-        .patch_work_metadata(
-            &work_id,
-            &WorkMetadataPatch::for_stars(5).unwrap(),
-            None,
-            None,
-        )
+    // Make offline Work rating (60 -> 100) via `LiveActionCenter` + View edit (Gallery -> Column) on Node A.
+    let offline_rate_cmd = new_id();
+    live_actions_a
+        .dispatch(ActionIntent::RateWork {
+            command_id: offline_rate_cmd.clone(),
+            work_id: work_id.clone(),
+            binding_id: None,
+            input: WorkRatingInput::Stars { stars: 5 },
+            previous_rating100: Some(60),
+            expected_version: None,
+            active_filter_may_exclude: false,
+        })
         .await
         .unwrap();
+    let act_snap = wait_ui_snapshot!(act_u, |v: &trove_ui::action_center::ActionCenterSnapshot| {
+        v.commands
+            .get(&offline_rate_cmd)
+            .is_some_and(|c| matches!(c.status, CommandStatus::Succeeded { .. }))
+    });
+    let rate_receipt = match &act_snap.commands[&offline_rate_cmd].status {
+        CommandStatus::Succeeded { receipt } => receipt.as_ref().clone(),
+        _ => unreachable!(),
+    };
+    assert!(
+        live_conn_a
+            .record_action_receipt(&rate_receipt, true)
+            .await
+            .unwrap()
+    );
+
     let mut offline_view_rec = lib_a.view_store().get(mount_view_id.clone()).await.unwrap();
     offline_view_rec.spec.presentation.layout = ViewLayout::Column;
     let offline_ver = lib_a.state().await.unwrap().applied_version;
-    lib_a
+    let offline_view_cmd = new_id();
+    let offline_view_res = lib_a
         .view_store()
-        .replace(new_id(), Some(offline_ver), offline_view_rec)
+        .replace(offline_view_cmd.clone(), Some(offline_ver), offline_view_rec)
         .await
         .unwrap();
+    live_conn_a
+        .record_view_save(
+            offline_view_cmd.clone(),
+            offline_view_res.state.applied_version.clone(),
+            true,
+        )
+        .await
+        .unwrap();
+
+    let pending_snap = wait_ui_snapshot!(conn_u, |v: &trove_ui::connection::ConnectionSnapshot| {
+        v.sync_commits.contains_key(&offline_rate_cmd)
+            && v.sync_commits.contains_key(&offline_view_cmd)
+    });
+    assert!(matches!(
+        pending_snap.sync_commits[&offline_rate_cmd].state,
+        SyncCommitState::PendingSync { .. }
+    ));
+    assert!(matches!(
+        pending_snap.sync_commits[&offline_view_cmd].state,
+        SyncCommitState::PendingSync { .. }
+    ));
+
+    // Negative anti-self-confirmation guards: local library / same node_id MUST NEVER self-confirm!
+    let self_lib_err = live_conn_a
+        .poll_remote_watermarks(&node_b_id, &lib_a_arc)
+        .await
+        .expect_err("local library pointer must NEVER self-confirm remote sync");
+    assert_eq!(self_lib_err.code, UiErrorCode::FailedPrecondition);
+    let same_node_err = live_conn_a
+        .poll_remote_watermarks(&node_a_id, &lib_b)
+        .await
+        .expect_err("same node_id must NEVER self-confirm remote sync");
+    assert_eq!(same_node_err.code, UiErrorCode::FailedPrecondition);
+    let local_wm_offline = query_library_sync_watermark(&node_a_id, &lib_a_arc)
+        .await
+        .unwrap();
+    let self_snap_err = confirm_remote_watermark_snapshot(
+        &local_wm_offline,
+        &local_wm_offline,
+        &pending_snap,
+    )
+    .expect_err("confirm_remote_watermark_snapshot must reject self-confirmation");
+    assert_eq!(self_snap_err.code, UiErrorCode::FailedPrecondition);
+
+    // While offline, unsynced Node B's watermark MUST NOT confirm Node A's pending edits!
+    let remote_wm_b_offline = query_library_sync_watermark(&node_b_id, &lib_b)
+        .await
+        .unwrap();
+    assert!(
+        confirm_remote_watermark_snapshot(&local_wm_offline, &remote_wm_b_offline, &pending_snap)
+            .unwrap()
+            .is_none(),
+        "unsynced remote peer watermark must NOT confirm pending local writes"
+    );
+    assert!(
+        live_conn_a
+            .poll_remote_watermarks(&node_b_id, &lib_b)
+            .await
+            .unwrap()
+            .is_empty()
+    );
 
     // Verify `LocalSaved` / `PendingSync`: Node A has new state, Node B does NOT cover Node A's version!
     let state_a_offline = lib_a.state().await.unwrap();
@@ -750,6 +890,64 @@ async fn e01_f01_dual_node_paired_sync_offline_convergence_mount_digest_and_occ(
         .await
         .unwrap();
     wait_until_converged(&node_a, &node_b, SYNC_WORKSPACE).await;
+
+    // Fetch Node B's authoritative remote watermark OVER GENUINE HTTPS/TLS (not local self-confirm!)
+    // and verify `confirm_remote_watermark_snapshot` + `LiveConnectionSession::poll_remote_watermarks`
+    // promote BOTH offline commits from `PendingSync` -> `RemoteConfirmed`!
+    let remote_https_client_b =
+        Client::peer(&server_b_reconnected.url(), tls.trusted_pem(), LIBRARY_TOKEN).unwrap();
+    let remote_https_lib_b = Library::new(remote_https_client_b.clone(), SYNC_WORKSPACE);
+    let local_wm_after = query_library_sync_watermark(&node_a_id, &lib_a_arc)
+        .await
+        .unwrap();
+    let remote_wm_after = query_library_sync_watermark(&node_b_id, &remote_https_lib_b)
+        .await
+        .unwrap();
+    let before_confirm_snap = live_conn_a.snapshot().unwrap().view;
+    let confirm_intent = confirm_remote_watermark_snapshot(
+        &local_wm_after,
+        &remote_wm_after,
+        &before_confirm_snap,
+    )
+    .unwrap()
+    .expect("converged HTTPS remote watermark must produce ConfirmRemoteWatermark intent");
+    match confirm_intent {
+        ConnectionIntent::ConfirmRemoteWatermark {
+            commit_ids,
+            watermark,
+        } => {
+            assert!(commit_ids.contains(&offline_rate_cmd));
+            assert!(commit_ids.contains(&offline_view_cmd));
+            assert!(watermark.starts_with(&format!("{node_b_id}:")));
+        }
+        other => panic!("expected ConfirmRemoteWatermark, got {other:?}"),
+    }
+    let confirmed_ids = live_conn_a
+        .poll_remote_watermarks(&node_b_id, &remote_https_lib_b)
+        .await
+        .unwrap();
+    assert!(confirmed_ids.contains(&offline_rate_cmd));
+    assert!(confirmed_ids.contains(&offline_view_cmd));
+    let confirmed_snap = wait_ui_snapshot!(conn_u, |v: &trove_ui::connection::ConnectionSnapshot| {
+        matches!(
+            v.sync_commits[&offline_rate_cmd].state,
+            SyncCommitState::RemoteConfirmed { .. }
+        ) && matches!(
+            v.sync_commits[&offline_view_cmd].state,
+            SyncCommitState::RemoteConfirmed { .. }
+        )
+    });
+    assert!(
+        confirmed_snap
+            .remote_confirmed_watermark
+            .as_deref()
+            .is_some_and(|wm| wm.starts_with(&format!("{node_b_id}:"))),
+        "remote_confirmed_watermark must carry remote peer node_id: {:?}",
+        confirmed_snap.remote_confirmed_watermark
+    );
+    live_actions_a.close().await.unwrap();
+    live_conn_a.close().await.unwrap();
+    remote_https_client_b.close().await;
 
     let state_a_reconnected = lib_a.state().await.unwrap();
     let state_b_reconnected = lib_b.state().await.unwrap();
@@ -865,6 +1063,8 @@ type DiscoverStep = (Vec<DiscoverFileSpec>, Vec<u8>);
 struct SyntheticPluginState {
     /// Queued paid-sync membership pages keyed by `(collection, after_cursor)`.
     inventory_pages: BTreeMap<InventoryPageKey, InventoryPageValue>,
+    /// Optional deterministic barrier held during non-describe `discover_stream` (D04/D05).
+    discover_gate: Option<(Arc<Notify>, Arc<Notify>)>,
     /// Queued `(files, checkpoint)` steps for `discover_stream`.
     discover_steps: VecDeque<DiscoverStep>,
     /// File bytes by target id.
@@ -914,7 +1114,8 @@ fn membership_observation_json(
     target_key: &str,
     display_name: &str,
     plan: &str,
-    paid: bool,
+    paid: Option<bool>,
+    state: &str,
     expires_at_ms: Option<i64>,
 ) -> Value {
     json!({
@@ -931,7 +1132,7 @@ fn membership_observation_json(
             "renews": true,
             "renews_at_ms": expires_at_ms,
             "expires_at_ms": expires_at_ms,
-            "state": "active"
+            "state": state
         }
     })
 }
@@ -1128,6 +1329,19 @@ impl Plugin for SyntheticPlugin {
                 r#final: true,
                 ..Default::default()
             })])));
+        }
+        let gate = {
+            let mut st = self.state.lock().await;
+            st.discover_gate.take()
+        };
+        if let Some((entered, release)) = gate {
+            entered.notify_waiters();
+            tokio::select! {
+                _ = release.notified() => {}
+                _ = call.cancelled.cancelled() => {
+                    return Err(ConnectError::canceled("discover cancelled"));
+                }
+            }
         }
         let step = {
             let mut st = self.state.lock().await;
@@ -1412,12 +1626,120 @@ async fn e01_c01_c04_d03_d05_d06_management_integration() {
     let node_id = host.files().platform().identity().await.unwrap();
 
     for ws in ["ws-alpha", "ws-beta"] {
-        Library::local(host.files().owner(), ws)
-            .catalog()
-            .initialize()
-            .await
-            .unwrap();
+        let lib = Library::local(host.files().owner(), ws);
+        lib.catalog().initialize().await.unwrap();
+        lib.view_store().initialize().await.unwrap();
     }
+
+    // Seed distinct Works, Files, saved `trove:view`s, and warmed search indices in BOTH
+    // `ws-alpha` and `ws-beta` on the SAME `Owner` to verify P0-1 cross-workspace isolation!
+    let seed_ws_work = |ws: &'static str, title: &'static str, file_name: &'static str| {
+        let owner = host.files().owner();
+        async move {
+            let lib = Library::local(owner, ws);
+            let ts = 1_741_564_800_000i64;
+            let pres = serde_json::to_value(PresentationFacts {
+                original_name: Some(file_name.into()),
+                ..Default::default()
+            })
+            .unwrap();
+            let res = lib
+                .apply(
+                    new_id(),
+                    None,
+                    vec![
+                        ItemMutation::Create {
+                            temp_id: "w".into(),
+                            kind: ItemContentKind::Metadata,
+                            types: vec![catalog::CATALOG_TYPE.into(), WORK_TYPE.into()],
+                            title: title.into(),
+                            properties: [
+                                (SOURCE_PROVIDER.into(), "e01-isolation".into()),
+                                (RATING100.into(), 80.into()),
+                            ]
+                            .into(),
+                            file: None,
+                        },
+                        ItemMutation::Create {
+                            temp_id: "a".into(),
+                            kind: ItemContentKind::Metadata,
+                            types: vec![catalog::CATALOG_TYPE.into(), ARTIFACT_TYPE.into()],
+                            title: file_name.into(),
+                            properties: [
+                                (MEDIA_KIND.into(), "image".into()),
+                                (MEDIA_MIME.into(), "image/jpeg".into()),
+                                (MEDIA_ROLE.into(), "primary".into()),
+                                (PAGE_ORDINAL.into(), 1.into()),
+                                (TimeField::LatestImport.property().into(), ts.into()),
+                            ]
+                            .into(),
+                            file: None,
+                        },
+                        ItemMutation::Create {
+                            temp_id: "f".into(),
+                            kind: ItemContentKind::File,
+                            types: vec![FILE_TYPE.into()],
+                            title: file_name.into(),
+                            properties: Default::default(),
+                            file: Some(ItemFile {
+                                hash: blake3::hash(format!("{ws}:{file_name}").as_bytes())
+                                    .to_hex()
+                                    .to_string(),
+                                size: 2048,
+                                media_type: "image/jpeg".into(),
+                            }),
+                        },
+                        ItemMutation::Link {
+                            temp_id: "wa".into(),
+                            parent: ItemRef::Temp("w".into()),
+                            child: ItemRef::Temp("a".into()),
+                            relation: WORK_ARTIFACT_RELATION.into(),
+                            types: Vec::new(),
+                            name: String::new(),
+                            properties: [(CONFIRMED_PROPERTY.into(), true.into())].into(),
+                            order: ItemOrderTarget::End,
+                        },
+                        ItemMutation::Link {
+                            temp_id: "af".into(),
+                            parent: ItemRef::Temp("a".into()),
+                            child: ItemRef::Temp("f".into()),
+                            relation: ARTIFACT_FILE_RELATION.into(),
+                            types: Vec::new(),
+                            name: String::new(),
+                            properties: [
+                                (CONFIRMED_PROPERTY.into(), true.into()),
+                                (MEDIA_ROLE.into(), "primary".into()),
+                                (PRESENTATION_FACTS.into(), pres),
+                            ]
+                            .into(),
+                            order: ItemOrderTarget::End,
+                        },
+                    ],
+                )
+                .await
+                .unwrap();
+            let mut works_spec = presets::app_builtin_views()
+                .into_iter()
+                .find(|v| matches!(v.spec.source, ViewSource::Works))
+                .unwrap()
+                .spec;
+            works_spec.name = format!("Isolation View {ws}");
+            let view_res = lib
+                .view_store()
+                .create(new_id(), None, works_spec, true)
+                .await
+                .unwrap();
+            lib.catalog().rebuild_search().await.unwrap();
+            (
+                res.created_items["w"].clone(),
+                view_res.created_items[CREATED_VIEW].clone(),
+            )
+        }
+    };
+    let (alpha_work_id, alpha_view_id) =
+        seed_ws_work("ws-alpha", "Alpha Nebula Isolation Work", "alpha.jpg").await;
+    let (beta_work_id, beta_view_id) =
+        seed_ws_work("ws-beta", "Bravo Secret Isolation Work", "bravo.jpg").await;
 
     // Attach synthetic paid-sync plugin + basic plugin.
     let plugin_stop = PluginStop::new();
@@ -1480,6 +1802,11 @@ async fn e01_c01_c04_d03_d05_d06_management_integration() {
         beta_jobs.push(cmd);
     }
 
+    // Snapshot Workspace B state BEFORE exposing Workspace A's HTTPS/TLS router!
+    let direct_beta = Library::local(host.files().owner(), "ws-beta");
+    let beta_state_before = direct_beta.state().await.unwrap();
+    let beta_work_before = direct_beta.get(beta_work_id.clone()).await.unwrap();
+
     let scoped_server = PeerTlsServer::start_with_scoped_management(
         &host,
         "ws-alpha",
@@ -1488,6 +1815,191 @@ async fn e01_c01_c04_d03_d05_d06_management_integration() {
     )
     .await;
     let peer_client = Client::peer(&scoped_server.url(), tls.trusted_pem(), LIBRARY_TOKEN).unwrap();
+
+    // ------------------------------------------------------------------------
+    // P0-1: Shared-Owner Cross-Workspace Isolation over HTTPS/TLS
+    //       (`ItemService`, `SearchService`, `ViewQueryService`, `ManagementService`)
+    // ------------------------------------------------------------------------
+    Box::pin(async {
+        let remote_alpha = Library::new(peer_client.clone(), "ws-alpha");
+        let remote_beta = Library::new(peer_client.clone(), "ws-beta");
+        let space_beta = ItemSpaceKey {
+            app_id: "trove".into(),
+            workspace_id: "ws-beta".into(),
+        };
+
+        // Positive controls on `ws-alpha` over HTTPS/TLS succeed across all services:
+        assert_eq!(
+            remote_alpha.get(alpha_work_id.clone()).await.unwrap().summary.title,
+            "Alpha Nebula Isolation Work"
+        );
+        assert_eq!(
+            remote_alpha
+                .catalog()
+                .search(SearchRequest {
+                    text: "Alpha Nebula".into(),
+                    scope: ItemQueryScope::All,
+                    predicate: Default::default(),
+                    after: String::new(),
+                    limit: 16,
+                })
+                .await
+                .unwrap()
+                .hits
+                .len(),
+            1
+        );
+        let vq_alpha = ViewQueryClient::new(peer_client.clone(), "ws-alpha");
+        assert_eq!(
+            vq_alpha
+                .query_saved_view_page(alpha_view_id.clone(), ViewQueryRequest::default(), &[])
+                .await
+                .unwrap()
+                .rows
+                .len(),
+            1
+        );
+        assert_eq!(
+            vq_alpha
+                .resolve_work_members(alpha_work_id.clone(), ItemQueryScope::All, None, None)
+                .await
+                .unwrap()
+                .members
+                .len(),
+            1
+        );
+
+        // Reverse cases on `ws-beta` MUST ALL fail closed (`PermissionDenied`)!
+        assert_eq!(
+            peer_client
+                .item_state(space_beta.clone())
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::PermissionDenied
+        );
+        assert_eq!(
+            peer_client
+                .item_get(GetItem {
+                    space: space_beta.clone(),
+                    item_id: beta_work_id.clone(),
+                })
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::PermissionDenied
+        );
+        assert_eq!(
+            peer_client
+                .item_query(QueryItems {
+                    space: space_beta.clone(),
+                    query: ItemQuery {
+                        scope: ItemQueryScope::All,
+                        predicate: Default::default(),
+                        order: Vec::new(),
+                    },
+                    after: String::new(),
+                    limit: 16,
+                })
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::PermissionDenied
+        );
+        assert_eq!(
+            remote_beta
+                .apply(
+                    new_id(),
+                    None,
+                    vec![
+                        ItemMutation::SetProperty {
+                            item: ItemRef::Id(beta_work_id.clone()),
+                            key: "trove.forbidden".into(),
+                            value: Some("denied".into()),
+                        },
+                        ItemMutation::Delete {
+                            item: ItemRef::Id(beta_work_id.clone()),
+                        },
+                    ],
+                )
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::PermissionDenied
+        );
+        assert_eq!(
+            remote_beta
+                .catalog()
+                .search(SearchRequest {
+                    text: "Bravo Secret".into(),
+                    scope: ItemQueryScope::All,
+                    predicate: Default::default(),
+                    after: String::new(),
+                    limit: 16,
+                })
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::PermissionDenied
+        );
+        assert_eq!(
+            remote_beta
+                .catalog()
+                .search_readiness()
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::PermissionDenied
+        );
+        let vq_beta = ViewQueryClient::new(peer_client.clone(), "ws-beta");
+        let default_works_spec = presets::app_builtin_views()
+            .into_iter()
+            .find(|v| matches!(v.spec.source, ViewSource::Works))
+            .unwrap()
+            .spec;
+        assert_eq!(
+            vq_beta
+                .query_view_page(&default_works_spec, ViewQueryRequest::default(), &[])
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::PermissionDenied
+        );
+        assert_eq!(
+            vq_beta
+                .query_saved_view_page(beta_view_id.clone(), ViewQueryRequest::default(), &[])
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::PermissionDenied
+        );
+        assert_eq!(
+            vq_beta
+                .locate_view_anchor(
+                    &default_works_spec,
+                    ItemQueryScope::All,
+                    ViewAnchor {
+                        row_id: beta_work_id.clone(),
+                        last_known_keys: None,
+                    },
+                    16,
+                    &[],
+                )
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::PermissionDenied
+        );
+        assert_eq!(
+            vq_beta
+                .resolve_work_members(beta_work_id.clone(), ItemQueryScope::All, None, None)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::PermissionDenied
+        );
+    })
+    .await;
 
     // Ordinary library pairing token CANNOT be reused as Management proof!
     assert!(
@@ -1581,6 +2093,25 @@ async fn e01_c01_c04_d03_d05_d06_management_integration() {
             .code,
         ErrorCode::PermissionDenied
     );
+    assert_eq!(
+        scoped_alpha
+            .list_subscriptions(ListSubscriptionsRequest {
+                workspace_id: "ws-beta".into(),
+                limit: 10,
+                ..Default::default()
+            })
+            .await
+            .unwrap_err()
+            .code,
+        ErrorCode::PermissionDenied
+    );
+
+    // Confirm Workspace B's state, version, and Work remain 100% unchanged after every cross-workspace attempt!
+    let beta_state_after = direct_beta.state().await.unwrap();
+    assert_eq!(beta_state_after.applied_version, beta_state_before.applied_version);
+    assert_eq!(beta_state_after.change_head, beta_state_before.change_head);
+    assert_eq!(beta_state_after.item_count, beta_state_before.item_count);
+    assert_eq!(direct_beta.get(beta_work_id).await.unwrap(), beta_work_before);
 
     // ------------------------------------------------------------------------
     // C01: Provider Groups, Capability-Driven Subscription Config & Per-Provider Pagination
@@ -1992,12 +2523,20 @@ async fn e01_c01_c04_d03_d05_d06_management_integration() {
             (COLLECTION_MEMBERSHIPS.into(), None),
             Ok((
                 vec![
-                    membership_observation_json("creator-new", "New Creator", "gold", true, Some(future_exp)),
+                    membership_observation_json(
+                        "creator-new",
+                        "New Creator",
+                        "gold",
+                        Some(true),
+                        "active",
+                        Some(future_exp),
+                    ),
                     membership_observation_json(
                         "creator-existing",
                         "Existing Creator",
                         "silver",
-                        true,
+                        Some(true),
+                        "active",
                         Some(future_exp),
                     ),
                 ],
@@ -2012,11 +2551,19 @@ async fn e01_c01_c04_d03_d05_d06_management_integration() {
                         "creator-conflict",
                         "Conflict Creator",
                         "gold",
-                        true,
+                        Some(true),
+                        "active",
                         Some(future_exp),
                     ),
                     // Free/unpaid membership MUST be ignored!
-                    membership_observation_json("creator-free", "Free Follower", "free", false, None),
+                    membership_observation_json(
+                        "creator-free",
+                        "Free Follower",
+                        "free",
+                        Some(false),
+                        "active",
+                        None,
+                    ),
                 ],
                 None,
             )),
@@ -2036,6 +2583,8 @@ async fn e01_c01_c04_d03_d05_d06_management_integration() {
         .unwrap()
         .into_owned();
     assert!(preview.complete);
+    assert_eq!(preview.indeterminate_count, 0);
+    assert!(preview.warnings.is_empty());
     assert_eq!(preview.added_count, 1);
     assert_eq!(preview.existing_count, 1);
     assert_eq!(preview.conflict_count, 1);
@@ -2084,9 +2633,168 @@ async fn e01_c01_c04_d03_d05_d06_management_integration() {
     let stale_draft: SubscriptionDraft = serde_json::from_slice(&stale_after.draft_json).unwrap();
     assert!(stale_draft.config.enabled);
 
+    // C03 Indeterminate paid row protection:
+    // Complete paginated snapshot (`next: None`) containing rows with `paid: None` and
+    // `state: "unknown"` MUST mark `complete == false`, report `indeterminate_count == 2` +
+    // warnings, protect `creator-new` from `MayPause`, and reject `pause_missing: true` even
+    // when the caller explicitly confirms `expect_complete: false`!
+    {
+        let mut st = paid_state.lock().await;
+        st.inventory_pages.clear();
+        st.inventory_pages.insert(
+            (COLLECTION_MEMBERSHIPS.into(), None),
+            Ok((
+                vec![
+                    membership_observation_json(
+                        "creator-existing",
+                        "Existing Creator",
+                        "silver",
+                        Some(true),
+                        "active",
+                        Some(future_exp),
+                    ),
+                    // Managed subscription `creator-new` arrives with unknown paid flag (`paid: null`)!
+                    membership_observation_json(
+                        "creator-new",
+                        "New Creator",
+                        "gold",
+                        None,
+                        "active",
+                        Some(future_exp),
+                    ),
+                    // Another row has unknown membership state (`state: "unknown"`)!
+                    membership_observation_json(
+                        "creator-unknown-state",
+                        "Unknown State Creator",
+                        "gold",
+                        Some(true),
+                        "unknown",
+                        Some(future_exp),
+                    ),
+                    // A new confirmed paid creator can still be added safely with `pause_missing: false`.
+                    membership_observation_json(
+                        "creator-confirmed-safe",
+                        "Confirmed Safe Creator",
+                        "gold",
+                        Some(true),
+                        "active",
+                        Some(future_exp),
+                    ),
+                ],
+                None,
+            )),
+        );
+    }
+    let indet_preview = admin
+        .preview_paid_subscriptions(PaidSubscriptionPreviewRequest {
+            workspace_id: "ws-alpha".into(),
+            provider: PAID_PROVIDER.into(),
+            account_id: paid_acct_a.clone(),
+            route: Some(direct_route()).into(),
+            preview_ttl_ms: Some(60_000),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert!(!indet_preview.complete);
+    assert_eq!(indet_preview.indeterminate_count, 2);
+    assert_eq!(
+        indet_preview.incomplete_reason.as_deref(),
+        Some("indeterminate_membership_rows")
+    );
+    assert!(
+        indet_preview
+            .warnings
+            .iter()
+            .any(|w| w.contains("pause_missing withheld") && w.contains("2 indeterminate")),
+        "expected pause_missing withheld warning, got {:?}",
+        indet_preview.warnings
+    );
+    assert_eq!(
+        indet_preview.may_pause_count, 0,
+        "indeterminate rows must protect managed subscriptions from MayPause"
+    );
+    // Attempting `pause_missing: true` MUST fail closed EVEN WITH `expect_complete: false`!
+    let indet_pause_err = admin
+        .apply_paid_subscription_sync(ApplyPaidSubscriptionSyncRequest {
+            command_id: new_id(),
+            preview_id: indet_preview.preview_id.clone(),
+            node_id: indet_preview.node_id.clone(),
+            workspace_id: "ws-alpha".into(),
+            provider: PAID_PROVIDER.into(),
+            account_id: paid_acct_a.clone(),
+            batch_id: indet_preview.batch_id.clone(),
+            rule_version: indet_preview.rule_version,
+            pause_missing: true,
+            expect_complete: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(indet_pause_err.code, ErrorCode::FailedPrecondition);
+
+    // Applying with `pause_missing: false, expect_complete: false` adds confirmed targets safely
+    // while keeping `creator-new` enabled and triggering ZERO upstream unsubscribes!
+    let safe_indet_apply = admin
+        .apply_paid_subscription_sync(ApplyPaidSubscriptionSyncRequest {
+            command_id: new_id(),
+            preview_id: indet_preview.preview_id,
+            node_id: indet_preview.node_id,
+            workspace_id: "ws-alpha".into(),
+            provider: PAID_PROVIDER.into(),
+            account_id: paid_acct_a.clone(),
+            batch_id: indet_preview.batch_id,
+            rule_version: indet_preview.rule_version,
+            pause_missing: false,
+            expect_complete: false,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    assert_eq!(safe_indet_apply.created_count, 1);
+    assert_eq!(safe_indet_apply.paused_count, 0);
+    assert_eq!(cancel_calls.load(Ordering::SeqCst), 0);
+    let paid_subs_after = admin
+        .list_subscriptions(ListSubscriptionsRequest {
+            workspace_id: "ws-alpha".into(),
+            provider: Some(PAID_PROVIDER.into()),
+            limit: 20,
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_owned();
+    let creator_new_draft = paid_subs_after
+        .entries
+        .iter()
+        .map(|e| serde_json::from_slice::<SubscriptionDraft>(&e.draft_json).unwrap())
+        .find(|d| d.external_id.value == "creator-new")
+        .expect("creator-new managed subscription must remain");
+    assert!(
+        creator_new_draft.config.enabled,
+        "indeterminate paid row must NEVER pause managed subscription"
+    );
+
     // Safety guard on incomplete remote inventory (page 2 fails -> complete=false, pause_missing blocked!).
     {
         let mut st = paid_state.lock().await;
+        st.inventory_pages.clear();
+        st.inventory_pages.insert(
+            (COLLECTION_MEMBERSHIPS.into(), None),
+            Ok((
+                vec![membership_observation_json(
+                    "creator-existing",
+                    "Existing Creator",
+                    "silver",
+                    Some(true),
+                    "active",
+                    Some(future_exp),
+                )],
+                Some("page-2".into()),
+            )),
+        );
         st.inventory_pages.insert(
             (COLLECTION_MEMBERSHIPS.into(), Some("page-2".into())),
             Err((ErrorCode::Unavailable, "simulated remote timeout".into())),
@@ -2220,6 +2928,310 @@ async fn e01_c01_c04_d03_d05_d06_management_integration() {
         meter.mark_terminal(TaskState::Succeeded);
         assert_eq!(meter.snapshot().percent, Some(100));
     }
+
+    // D02/D03: Parallel stage-instance isolation (non-focused targets passing `stage_instance = 0`
+    // MUST retain independent 5s rates, ETAs, and retry bytes without spurious baseline resets!).
+    {
+        let clock = Arc::new(TestMonotonicClock::new());
+        let mut meter = ProgressMeter::new(clock.clone(), ExecutionPath::NasDownload);
+        let frame_meta = |seq: u64, stage_instance: u64| ObservationMeta {
+            attempt: 1,
+            stage_instance,
+            observation_id: "obs-stage-iso".into(),
+            sequence: seq,
+            generation: 1,
+        };
+        let mut a_done = 0u64;
+        let mut b_done = 0u64;
+        for sec in 0u64..=5 {
+            if sec > 0 {
+                clock.advance_secs(1);
+                a_done += 4 * MIB;
+                b_done += 8 * MIB;
+            }
+            let seq = sec + 1;
+            let focus_a = sec % 2 == 0;
+            assert!(meter.observe_frame(
+                frame_meta(seq, if focus_a { 10 } else { 20 }),
+                vec![
+                    TargetObservation::running(
+                        "target-a",
+                        TaskPhase::SourceDownload,
+                        TaskUnit::Bytes,
+                        a_done,
+                        Some(100 * MIB),
+                        TaskTotalKind::Exact,
+                        frame_meta(seq, if focus_a { 10 } else { 0 }),
+                    ),
+                    TargetObservation::running(
+                        "target-b",
+                        TaskPhase::SourceDownload,
+                        TaskUnit::Bytes,
+                        b_done,
+                        Some(200 * MIB),
+                        TaskTotalKind::Exact,
+                        frame_meta(seq, if focus_a { 0 } else { 20 }),
+                    ),
+                ],
+            ));
+            if sec >= 1 {
+                let snap = meter.snapshot();
+                assert_eq!(snap.targets["target-a"].stage_instance, 10);
+                assert_eq!(snap.targets["target-b"].stage_instance, 20);
+                assert_eq!(snap.targets["target-a"].waiting_reason, ProgressWaitingReason::None);
+                assert_eq!(snap.targets["target-b"].waiting_reason, ProgressWaitingReason::None);
+            }
+        }
+        let at_5s = meter.snapshot();
+        assert_eq!(at_5s.targets["target-a"].eta_seconds, Some(20));
+        assert_eq!(at_5s.targets["target-b"].eta_seconds, Some(20));
+        assert_eq!(at_5s.eta_seconds, Some(20));
+
+        // Retry on target-b (`stage_instance` 20 -> 21, 40 -> 30 MiB) isolates target-a completely!
+        clock.advance_secs(1);
+        a_done += 4 * MIB;
+        assert!(meter.observe_frame(
+            frame_meta(7, 21),
+            vec![
+                TargetObservation::running(
+                    "target-a",
+                    TaskPhase::SourceDownload,
+                    TaskUnit::Bytes,
+                    a_done,
+                    Some(100 * MIB),
+                    TaskTotalKind::Exact,
+                    frame_meta(7, 0),
+                ),
+                TargetObservation::running(
+                    "target-b",
+                    TaskPhase::SourceDownload,
+                    TaskUnit::Bytes,
+                    30 * MIB,
+                    Some(200 * MIB),
+                    TaskTotalKind::Exact,
+                    frame_meta(7, 21),
+                ),
+            ],
+        ));
+        let at_6s = meter.snapshot();
+        assert_eq!(at_6s.targets["target-a"].stage_instance, 10);
+        assert_eq!(at_6s.targets["target-a"].waiting_reason, ProgressWaitingReason::None);
+        assert_eq!(at_6s.targets["target-a"].eta_seconds, Some(19));
+        assert_eq!(at_6s.targets["target-a"].bytes_retried, 0);
+        assert_eq!(at_6s.targets["target-b"].stage_instance, 21);
+        assert_eq!(at_6s.targets["target-b"].waiting_reason, ProgressWaitingReason::Estimating);
+
+        clock.advance_secs(1);
+        a_done += 4 * MIB;
+        assert!(meter.observe_frame(
+            frame_meta(8, 10),
+            vec![
+                TargetObservation::running(
+                    "target-a",
+                    TaskPhase::SourceDownload,
+                    TaskUnit::Bytes,
+                    a_done,
+                    Some(100 * MIB),
+                    TaskTotalKind::Exact,
+                    frame_meta(8, 10),
+                ),
+                TargetObservation::running(
+                    "target-b",
+                    TaskPhase::SourceDownload,
+                    TaskUnit::Bytes,
+                    44 * MIB,
+                    Some(200 * MIB),
+                    TaskTotalKind::Exact,
+                    frame_meta(8, 0),
+                ),
+            ],
+        ));
+        let at_7s = meter.snapshot();
+        assert_eq!(at_7s.targets["target-a"].bytes_retried, 0);
+        assert_eq!(at_7s.targets["target-b"].bytes_retried, 10 * MIB);
+        assert_eq!(at_7s.targets["target-b"].eta_seconds, Some(39));
+    }
+
+    // D04 Live 500ms zero-speed heartbeat vs disconnect + D05 Pause -> Resume by original `run_command_id`!
+    Box::pin(async {
+        let d05_source =
+            create_source(&host, &node_id, "ws-alpha", BASIC_PROVIDER, "d04-d05-live").await;
+        let d05_cmd = new_id();
+        admin
+            .submit_job(Submit {
+                command_id: d05_cmd.clone(),
+                source_id: d05_source,
+                artifact: "v1-synthetic".into(),
+                max_file_bytes: 1024 * 1024,
+                start: Some(false),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+
+        // Unstarted pending job cannot be resumed yet.
+        assert_eq!(
+            admin
+                .resume_job(JobKey {
+                    command_id: d05_cmd.clone(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::FailedPrecondition
+        );
+
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        {
+            let mut st = basic_state.lock().await;
+            st.discover_gate = Some((entered.clone(), release.clone()));
+        }
+        let started = admin
+            .start_job(Start {
+                command_id: d05_cmd.clone(),
+                anonymous: true,
+                route: Some(direct_route()).into(),
+                return_on_admission: true,
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_owned();
+        assert_eq!(started.command_id, d05_cmd);
+        tokio::time::timeout(Duration::from_secs(5), entered.notified())
+            .await
+            .expect("d04/d05 job entered discover_gate");
+
+        // D04: Watch live progress over real Connect RPC while job sits idle at 0 B/s!
+        // Server MUST emit periodic ~500ms live heartbeat frames (`observation_status == Live`,
+        // `!observation_stale`, strictly increasing `sequence`, advancing `sampled_at_ms`,
+        // zero fabricated bytes) so clients distinguish healthy 0 B/s liveness from disconnect!
+        let mut live_watch = admin
+            .watch_job_progress(JobKey {
+                command_id: d05_cmd.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        let hb0 = tokio::time::timeout(Duration::from_secs(2), live_watch.message())
+            .await
+            .expect("initial live frame timeout")
+            .unwrap()
+            .expect("live stream open")
+            .to_owned_message();
+        assert_eq!(
+            hb0.observation_status.as_known(),
+            Some(ProgressObservationStatus::Live)
+        );
+        assert!(!hb0.observation_stale);
+        let mut prev_seq = hb0.sequence;
+        let mut prev_ts = hb0.sampled_at_ms.unwrap_or(0);
+        let mut heartbeats_seen = 0u32;
+        for _ in 0..3 {
+            let hb = tokio::time::timeout(Duration::from_millis(950), live_watch.message())
+                .await
+                .expect("live 500ms zero-speed heartbeat MUST arrive within < 1s (no false disconnect!)")
+                .unwrap()
+                .expect("live stream must stay open while running")
+                .to_owned_message();
+            assert_eq!(
+                hb.observation_status.as_known(),
+                Some(ProgressObservationStatus::Live)
+            );
+            assert!(!hb.observation_stale);
+            assert!(
+                hb.sequence > prev_seq,
+                "live heartbeat sequence must advance ({prev_seq} -> {})",
+                hb.sequence
+            );
+            let ts = hb.sampled_at_ms.expect("heartbeat sampled_at_ms");
+            assert!(
+                ts >= prev_ts,
+                "live heartbeat sampled_at_ms must not regress ({prev_ts} -> {ts})"
+            );
+            assert_eq!(hb.bytes_done_total, 0, "live heartbeat must never fabricate bytes");
+            prev_seq = hb.sequence;
+            prev_ts = ts;
+            heartbeats_seen += 1;
+        }
+        assert_eq!(heartbeats_seen, 3);
+        drop(live_watch);
+
+        // D05: Pause active job -> Resume by ORIGINAL `run_command_id` -> completes cleanly!
+        let paused = admin
+            .pause_job(JobKey {
+                command_id: d05_cmd.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_owned();
+        assert_eq!(paused.command_id, d05_cmd);
+        assert_eq!(paused.state, "paused");
+        assert!(paused.paused_by_user);
+        let paused_rev = paused.revision.unwrap_or(0);
+
+        {
+            let mut st = basic_state.lock().await;
+            st.discover_steps.push_back((
+                vec![
+                    ("d05/img1.bin".into(), "img1.bin".into(), b"d05-payload-1".to_vec()),
+                    ("d05/img2.bin".into(), "img2.bin".into(), b"d05-payload-2".to_vec()),
+                ],
+                b"cp-d05-resumed".to_vec(),
+            ));
+        }
+        let resumed = admin
+            .resume_job(JobKey {
+                command_id: d05_cmd.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_owned();
+        assert_eq!(resumed.command_id, d05_cmd);
+        assert!(!resumed.paused_by_user);
+        assert!(resumed.revision.unwrap_or(0) > paused_rev);
+
+        let finished = admin
+            .wait_job(JobKey {
+                command_id: d05_cmd.clone(),
+                ..Default::default()
+            })
+            .await
+            .unwrap()
+            .into_owned();
+        assert_eq!(finished.command_id, d05_cmd);
+        assert_eq!(finished.state, "completed");
+        assert_eq!(finished.published_files, 2);
+
+        // Terminal completed job rejects ResumeJob cleanly; unknown job returns NotFound.
+        assert_eq!(
+            admin
+                .resume_job(JobKey {
+                    command_id: d05_cmd,
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::FailedPrecondition
+        );
+        assert_eq!(
+            admin
+                .resume_job(JobKey {
+                    command_id: new_id(),
+                    ..Default::default()
+                })
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::NotFound
+        );
+    })
+    .await;
 
     // D05 retry accounting: 40 MiB -> regress to 30 MiB -> advance to 50 MiB => completed=50 MiB, bytes_retried=10 MiB!
     {
@@ -2370,6 +3382,219 @@ async fn e01_c01_c04_d03_d05_d06_management_integration() {
     assert_eq!(mixed_summary.quarantined_count, 1);
     assert_eq!(mixed_summary.directory_count, 1);
     assert_eq!(mixed_summary.missing_mapping_count, 2); // f4-unmapped + f5-unprojected!
+
+    // D06: Batch member highlighting (`batch_member_ids` on an existing Work that gained 1 new
+    //      image, plus `pending_sync` visibility & focused media sequence navigation)!
+    Box::pin(async {
+        let lib_alpha = Arc::new(Library::local(host.files().owner(), "ws-alpha"));
+        let day_old = 1_741_478_400_000i64;
+        let day_new = 1_741_564_800_000i64;
+        let d06_created = lib_alpha
+            .apply(
+                new_id(),
+                None,
+                vec![
+                    ItemMutation::Create {
+                        temp_id: "w_exist".into(),
+                        kind: ItemContentKind::Metadata,
+                        types: vec![catalog::CATALOG_TYPE.into(), WORK_TYPE.into()],
+                        title: "Existing Work Gaining 1 New Image".into(),
+                        properties: [(SOURCE_PROVIDER.into(), "d06-fixture".into())].into(),
+                        file: None,
+                    },
+                    ItemMutation::Create {
+                        temp_id: "a_old".into(),
+                        kind: ItemContentKind::Metadata,
+                        types: vec![catalog::CATALOG_TYPE.into(), ARTIFACT_TYPE.into()],
+                        title: "Pre-existing Image".into(),
+                        properties: [
+                            (MEDIA_KIND.into(), "image".into()),
+                            (MEDIA_MIME.into(), "image/jpeg".into()),
+                            (MEDIA_ROLE.into(), "primary".into()),
+                            (PAGE_ORDINAL.into(), 1.into()),
+                            (TimeField::LatestImport.property().into(), day_old.into()),
+                        ]
+                        .into(),
+                        file: None,
+                    },
+                    ItemMutation::Create {
+                        temp_id: "f_old".into(),
+                        kind: ItemContentKind::File,
+                        types: vec![FILE_TYPE.into()],
+                        title: "existing-old.jpg".into(),
+                        properties: Default::default(),
+                        file: Some(ItemFile {
+                            hash: blake3::hash(b"d06-old-img").to_hex().to_string(),
+                            size: 1024,
+                            media_type: "image/jpeg".into(),
+                        }),
+                    },
+                    ItemMutation::Create {
+                        temp_id: "a_new".into(),
+                        kind: ItemContentKind::Metadata,
+                        types: vec![catalog::CATALOG_TYPE.into(), ARTIFACT_TYPE.into()],
+                        title: "Newly Added Batch Image".into(),
+                        properties: [
+                            (MEDIA_KIND.into(), "image".into()),
+                            (MEDIA_MIME.into(), "image/png".into()),
+                            (MEDIA_ROLE.into(), "primary".into()),
+                            (PAGE_ORDINAL.into(), 2.into()),
+                            (TimeField::LatestImport.property().into(), day_new.into()),
+                        ]
+                        .into(),
+                        file: None,
+                    },
+                    ItemMutation::Create {
+                        temp_id: "f_new".into(),
+                        kind: ItemContentKind::File,
+                        types: vec![FILE_TYPE.into()],
+                        title: "added-batch-new.png".into(),
+                        properties: Default::default(),
+                        file: Some(ItemFile {
+                            hash: blake3::hash(b"d06-new-img").to_hex().to_string(),
+                            size: 2048,
+                            media_type: "image/png".into(),
+                        }),
+                    },
+                    ItemMutation::Link {
+                        temp_id: "wa_old".into(),
+                        parent: ItemRef::Temp("w_exist".into()),
+                        child: ItemRef::Temp("a_old".into()),
+                        relation: WORK_ARTIFACT_RELATION.into(),
+                        types: Vec::new(),
+                        name: String::new(),
+                        properties: [(CONFIRMED_PROPERTY.into(), true.into())].into(),
+                        order: ItemOrderTarget::End,
+                    },
+                    ItemMutation::Link {
+                        temp_id: "af_old".into(),
+                        parent: ItemRef::Temp("a_old".into()),
+                        child: ItemRef::Temp("f_old".into()),
+                        relation: ARTIFACT_FILE_RELATION.into(),
+                        types: Vec::new(),
+                        name: String::new(),
+                        properties: [
+                            (CONFIRMED_PROPERTY.into(), true.into()),
+                            (MEDIA_ROLE.into(), "primary".into()),
+                        ]
+                        .into(),
+                        order: ItemOrderTarget::End,
+                    },
+                    ItemMutation::Link {
+                        temp_id: "wa_new".into(),
+                        parent: ItemRef::Temp("w_exist".into()),
+                        child: ItemRef::Temp("a_new".into()),
+                        relation: WORK_ARTIFACT_RELATION.into(),
+                        types: Vec::new(),
+                        name: String::new(),
+                        properties: [(CONFIRMED_PROPERTY.into(), true.into())].into(),
+                        order: ItemOrderTarget::End,
+                    },
+                    ItemMutation::Link {
+                        temp_id: "af_new".into(),
+                        parent: ItemRef::Temp("a_new".into()),
+                        child: ItemRef::Temp("f_new".into()),
+                        relation: ARTIFACT_FILE_RELATION.into(),
+                        types: Vec::new(),
+                        name: String::new(),
+                        properties: [
+                            (CONFIRMED_PROPERTY.into(), true.into()),
+                            (MEDIA_ROLE.into(), "primary".into()),
+                        ]
+                        .into(),
+                        order: ItemOrderTarget::End,
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        let d06_work_id = d06_created.created_items["w_exist"].clone();
+        let d06_new_file_id = d06_created.created_items["f_new"].clone();
+        let pending_sync_file_id = "remote-file-pending-sync".to_owned();
+
+        let (batch_spec, batch_ctx) = build_batch_view_context(
+            "run-d06-existing-work",
+            std::slice::from_ref(&d06_work_id),
+            std::slice::from_ref(&d06_new_file_id),
+            std::slice::from_ref(&pending_sync_file_id),
+        )
+        .unwrap();
+        assert!(batch_ctx.has_pending_sync);
+        assert_eq!(batch_ctx.batch_member_ids, vec![d06_new_file_id.clone()]);
+
+        let batch_session = LiveViewSession::start_with_batch_context(
+            "bench-d06-batch",
+            batch_spec.clone(),
+            batch_ctx.clone(),
+            lib_alpha.clone(),
+        )
+        .unwrap();
+        let mut batch_u = batch_session.updates();
+        batch_session
+            .dispatch(ViewIntent::RequestPage {
+                direction: PageRequestDirection::Initial,
+            })
+            .await
+            .unwrap();
+        let batch_snap = wait_ui_snapshot!(batch_u, |v: &trove_ui::view_session::ViewSnapshot| {
+            v.phase == ViewPhase::Ready
+        });
+        // Must show ONLY the batch Work (never unrelated works like `alpha_work_id`!).
+        assert_eq!(batch_snap.rows.len(), 1);
+        assert_eq!(batch_snap.rows[0].row_id, d06_work_id);
+        assert_eq!(
+            batch_snap.rows[0].highlighted_member_ids,
+            vec![d06_new_file_id.clone()],
+            "existing Work gaining 1 new image must highlight ONLY the new batch member"
+        );
+        assert!(
+            batch_snap.rows[0]
+                .badges
+                .iter()
+                .any(|b| b.key == "batch.new_member")
+        );
+        let surfaced_ctx = batch_snap
+            .batch_context
+            .as_ref()
+            .expect("batch_context must be surfaced");
+        assert!(surfaced_ctx.has_pending_sync);
+        assert_eq!(
+            surfaced_ctx.pending_sync_file_ids,
+            vec![pending_sync_file_id]
+        );
+
+        // Media sequence anchored on this batch automatically opens on the newly added member (index 1)!
+        let batch_seq = resolve_media_sequence_for_source(
+            &lib_alpha,
+            "bench-d06-batch",
+            1,
+            MediaSequenceSource::Batch {
+                context: Box::new(batch_ctx),
+                spec: Box::new(batch_spec),
+                scope: ItemQueryScope::All,
+                read_version: None,
+            },
+            Some(&d06_work_id),
+            None,
+            None,
+            16,
+        )
+        .await
+        .unwrap();
+        assert_eq!(batch_seq.group_index, 0);
+        assert_eq!(batch_seq.member_index, 1);
+        assert_eq!(
+            batch_seq
+                .window
+                .sequence
+                .get(batch_seq.group_index, batch_seq.member_index)
+                .unwrap()
+                .file_id,
+            d06_new_file_id
+        );
+        batch_session.close().await.unwrap();
+    })
+    .await;
 
     // Clean shutdown of servers, plugins, and host.
     peer_client.close().await;

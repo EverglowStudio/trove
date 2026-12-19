@@ -1,8 +1,12 @@
-//! Wave 6 Acceptance Verification: E02 (1M-item & edge-case Oracle parity) and
-//! E05 (1M-item scale benchmark with >= 10,000 similar clusters, >= 5,000 clusters
-//! in the same savings band, and a >= 129-file cluster).
+//! Acceptance Verification Suite: E02 (1M-item & edge-case Oracle parity, store-side
+//! `ViewQueryService` / `ViewQueryClient`, incremental `Library::changes()` projections under
+//! post-rating refilter & concurrent imports, G03 `similar` grouping, M02 dry-run subroot
+//! validation, unified Work first-member ordering) and E05 (1M-item `--release` scale benchmark
+//! with 100-sample P95, >200k-row cache residency, >= 10,000 similar clusters, >= 5,000 clusters
+//! in the same savings band, a >= 129-file cluster, persisted `ViewStore` re-randomize seed save
+//! + fresh reload, and full post-warmup search P95).
 //!
-//! All databases live exclusively inside `tempfile::TempDir` and are cleaned up on exit.
+//! All databases live exclusively inside RAII `tempfile::TempDir` and are cleaned up unconditionally.
 #![cfg(not(target_arch = "wasm32"))]
 
 use serde_json::{Value, json};
@@ -14,7 +18,8 @@ use std::{
     time::Duration,
 };
 use trove_core::library::{
-    ItemContentKind, ItemFile, ItemMutation, ItemOrderTarget, ItemProperties, ItemRef, Library,
+    ItemContentKind, ItemFile, ItemFilter, ItemMutation, ItemOrderTarget, ItemPredicate,
+    ItemProperties, ItemQueryOrder, ItemRef, ItemSortDirection, Library,
     catalog::{
         self, ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, AUTHOR_TYPE, AUTHORED_RELATION,
         COLLECTION_TYPE, CONFIRMED_PROPERTY, EXTERNAL_ID_PROPERTY, ExternalId, FILE_TYPE,
@@ -35,12 +40,18 @@ use trove_core::library::{
         search::{ResolvedSearchHit, SearchKind, SearchRequest, provision_search_index},
     },
     views::{
-        AppPredicate, AppViewQuery, DEFAULT_PAGE_SIZE, FieldOp, FieldPredicate, OrderDirection,
-        OrderKind, ScopedOrder, ViewSpec,
+        AppPredicate, AppViewQuery, CREATED_VIEW, CompiledQuery, DEFAULT_PAGE_SIZE,
+        DEFAULT_VIEW_INDEX_CACHE_MAX_TOTAL_ROWS, DatePolicy, DateSourceReduce, DateSourceSelector,
+        DateTimeZone, DateUnitSelector, FieldFormat, FieldOp, FieldPredicate, MemberOpen, Node,
+        Operation, OrderDirection, OrderKind, QueryRef, QueryRegistry, QuerySpec, ResultUnit,
+        ScopedOrder, VIEW_QUERY_PATHS, VIEW_SPEC_VERSION, ViewDefinition, ViewFieldDisplay,
+        ViewLayout, ViewMountSpec, ViewPresentation, ViewQueryClient, ViewQueryService, ViewRef,
+        ViewSource, ViewSpec,
         engine::{
             AggregatedWork, SimilarMemberRow, ViewAnchor, ViewQueryPage, ViewQueryRequest,
             ViewRowPayload, ViewSectionHeader,
         },
+        names::{NameTemplate, NameToken},
         presets,
     },
 };
@@ -48,9 +59,11 @@ use uuid::Uuid;
 use web_time::Instant;
 use weft_core::{
     ErrorCode,
+    client::Client,
     items::{
         DIRECTORY_RELATION, DIRECTORY_TYPE, ItemQueryDepth, ItemQueryScope, ItemRelationDirection,
     },
+    port::Endpoint,
     service::Owner,
 };
 use weft_storage::Store;
@@ -185,6 +198,187 @@ async fn open_provisioned_library(dir: &tempfile::TempDir, name: &str) -> (Arc<O
     library.catalog().initialize().await.unwrap();
     library.view_store().initialize().await.unwrap();
     (owner, library)
+}
+
+/// Store-side Connect RPC host mounting workspace-scoped `Handler::for_workspace` and
+/// `ViewQueryService::for_workspace` so `ViewQueryClient` executes genuine Connect RPCs
+/// while sharing one store-side incremental projection & compact index cache.
+struct ConnectedViewNode {
+    caller: Arc<Endpoint>,
+    server: Arc<Endpoint>,
+    client: Client,
+    service: Arc<ViewQueryService>,
+    pumps: Vec<tokio::task::JoinHandle<()>>,
+}
+
+impl ConnectedViewNode {
+    fn connect(owner: Arc<Owner>, workspace: &str) -> Self {
+        let handler = weft_core::rpc::Handler::for_workspace(
+            owner.clone(),
+            false,
+            "trove",
+            workspace.to_owned(),
+        );
+        let service = Arc::new(ViewQueryService::for_workspace(owner, workspace.to_owned()));
+        let router = service
+            .clone()
+            .register_shared(weft_core::rpc::router(handler));
+
+        let (caller, mut requests) =
+            Endpoint::with_service(None, 1402, &VIEW_QUERY_PATHS).unwrap();
+        let (server, mut responses) = Endpoint::with_service(
+            Some(weft_core::rpc::configured_service(router)),
+            1402,
+            &VIEW_QUERY_PATHS,
+        )
+        .unwrap();
+        let server_weak = Arc::downgrade(&server);
+        let caller_weak = Arc::downgrade(&caller);
+        let pumps = vec![
+            tokio::spawn(async move {
+                while let Some(bytes) = requests.recv().await {
+                    let Some(server) = server_weak.upgrade() else {
+                        break;
+                    };
+                    server.receive(bytes).unwrap();
+                }
+            }),
+            tokio::spawn(async move {
+                while let Some(bytes) = responses.recv().await {
+                    let Some(caller) = caller_weak.upgrade() else {
+                        break;
+                    };
+                    caller.receive(bytes).unwrap();
+                }
+            }),
+        ];
+        let client = Client::port(caller.clone());
+        Self {
+            caller,
+            server,
+            client,
+            service,
+            pumps,
+        }
+    }
+
+    async fn close(self) {
+        assert!(self.client.close().await);
+        assert!(self.caller.close().await);
+        drop(self.caller);
+        drop(self.server);
+        drop(self.client);
+        drop(self.service);
+        for pump in self.pumps {
+            pump.await.unwrap();
+        }
+    }
+}
+
+/// Paginate forward and backward through store-side `ViewQueryClient` over Connect RPC,
+/// verifying 100% Oracle parity on every row and section header.
+async fn verify_forward_and_backward_pages_via_client(
+    client: &ViewQueryClient,
+    spec: &ViewSpec,
+    scope: ItemQueryScope,
+    page_size: u32,
+    expected_row_ids: &[String],
+    expected_group_paths: &[Vec<String>],
+    label: &str,
+) -> Vec<ViewQueryPage> {
+    let mut forward_pages = Vec::new();
+    let mut cursor: Option<String> = None;
+    let mut offset = 0usize;
+    let mut seen_ids = BTreeSet::new();
+
+    loop {
+        let page = client
+            .query_view_page(
+                spec,
+                ViewQueryRequest {
+                    scope: scope.clone(),
+                    cursor: cursor.clone(),
+                    anchor: None,
+                    expected_read_version: None,
+                    limit: page_size,
+                },
+                &[],
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{label}: RPC forward query at offset {offset} failed: {e}"));
+
+        assert_eq!(page.total_rows, expected_row_ids.len() as u64);
+        let end = (offset + page_size as usize).min(expected_row_ids.len());
+        let actual_ids: Vec<String> = page.rows.iter().map(|r| r.row_id.clone()).collect();
+        assert_eq!(
+            actual_ids,
+            &expected_row_ids[offset..end],
+            "{label}: RPC forward page rows mismatch at [{offset}..{end}]"
+        );
+        for id in &actual_ids {
+            assert!(
+                seen_ids.insert(id.clone()),
+                "{label}: duplicate row_id `{id}`"
+            );
+        }
+        assert_sections_match(
+            &page.sections,
+            expected_group_paths,
+            offset,
+            end,
+            &format!("{label} RPC forward[{offset}..{end}]"),
+        );
+
+        let expect_more = end < expected_row_ids.len();
+        assert_eq!(page.has_more, expect_more);
+        assert_eq!(page.has_previous, offset > 0);
+        cursor = page.next_cursor.clone();
+        forward_pages.push(page);
+        offset = end;
+        if !expect_more {
+            break;
+        }
+    }
+    assert_eq!(seen_ids.len(), expected_row_ids.len());
+
+    if forward_pages.len() > 1 {
+        let mut prev_cursor = forward_pages.last().unwrap().prev_cursor.clone();
+        let mut expected_end = expected_row_ids.len() - forward_pages.last().unwrap().rows.len();
+        let mut page_idx = forward_pages.len() - 1;
+        while let Some(tok) = prev_cursor {
+            page_idx -= 1;
+            let back_page = client
+                .query_view_page(
+                    spec,
+                    ViewQueryRequest {
+                        scope: scope.clone(),
+                        cursor: Some(tok),
+                        anchor: None,
+                        expected_read_version: None,
+                        limit: page_size,
+                    },
+                    &[],
+                )
+                .await
+                .unwrap_or_else(|e| panic!("{label}: RPC backward query failed: {e}"));
+            let expected_start = expected_end.saturating_sub(page_size as usize);
+            let actual_ids: Vec<String> = back_page.rows.iter().map(|r| r.row_id.clone()).collect();
+            assert_eq!(actual_ids, &expected_row_ids[expected_start..expected_end]);
+            assert_sections_match(
+                &back_page.sections,
+                expected_group_paths,
+                expected_start,
+                expected_end,
+                &format!("{label} RPC backward[{expected_start}..{expected_end}]"),
+            );
+            expected_end = expected_start;
+            prev_cursor = back_page.prev_cursor;
+        }
+        assert_eq!(expected_end, 0);
+        assert_eq!(page_idx, 0);
+    }
+
+    forward_pages
 }
 
 // ============================================================================
@@ -1118,12 +1312,39 @@ fn find_inverting_seed(parent_scope: &[&str], a: &str, b: &str, avoid: &str) -> 
     panic!("failed to find inverting deterministic seed");
 }
 
+fn run_async_on_large_stack<F, Fut>(worker_threads: usize, f: F)
+where
+    F: FnOnce() -> Fut + Send + 'static,
+    Fut: std::future::Future<Output = ()> + 'static,
+{
+    let handle = std::thread::Builder::new()
+        .name("trove-bench-test".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(worker_threads)
+                .thread_stack_size(8 * 1024 * 1024)
+                .enable_all()
+                .build()
+                .expect("build tokio runtime");
+            rt.block_on(f());
+        })
+        .expect("spawn test thread");
+    if let Err(payload) = handle.join() {
+        std::panic::resume_unwind(payload);
+    }
+}
+
 // ============================================================================
 // TEST 1: E02 Exhaustive Edge-Cases & Independent Oracle Parity
 // ============================================================================
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn e02_oracle_exhaustive_edge_cases() {
+#[test]
+fn e02_oracle_exhaustive_edge_cases() {
+    run_async_on_large_stack(2, e02_oracle_exhaustive_edge_cases_inner);
+}
+
+async fn e02_oracle_exhaustive_edge_cases_inner() {
     let dir = tempfile::tempdir().unwrap();
     let (owner, library) = open_provisioned_library(&dir, "e02-oracle").await;
 
@@ -2756,7 +2977,618 @@ async fn e02_oracle_exhaustive_edge_cases() {
         }
     }
 
+    // ========================================================================
+    // Oracle Parity Check E: Store-Side `ViewQueryClient` + Incremental
+    // `Library::changes()` Projections (Post-Rating Refilter, Concurrent
+    // Imports During Multi-Page Scrolling, G03 `similar` Grouping, Persisted
+    // `ViewStore` Re-Randomize + Fresh Reload, Unified First-Member Order,
+    // and M02 Dry-Run Subroot Validation)
+    // ========================================================================
+    Box::pin(async {
+        const {
+            assert!(
+                DEFAULT_VIEW_INDEX_CACHE_MAX_TOTAL_ROWS >= 2_000_000,
+                "default compact index cache budget must exceed 200k scale (>= 2,000,000)"
+            );
+        }
+
+        let node = ConnectedViewNode::connect(owner.clone(), "e02-oracle");
+        let vq = ViewQueryClient::new(node.client.clone(), "e02-oracle");
+        assert!(node.service.cache_stats().max_total_rows >= 2_000_000);
+
+        // 1) Initial store-side RPC parity for `recent_imports`, `four_star`, and `similar`.
+        let mut expected_recent_rpc = oracle_aggregate_works(&oracle_works, None);
+        oracle_sort_recent_imports(&mut expected_recent_rpc);
+        let r_ids: Vec<String> = expected_recent_rpc.iter().map(|w| w.work_id.clone()).collect();
+        let r_paths: Vec<Vec<String>> = expected_recent_rpc
+            .iter()
+            .map(|w| vec![w.import_day.clone().unwrap_or_else(|| "unknown-date".into())])
+            .collect();
+        let rpc_recent_pages = verify_forward_and_backward_pages_via_client(
+            &vq,
+            &recent_spec,
+            ItemQueryScope::All,
+            DEFAULT_PAGE_SIZE,
+            &r_ids,
+            &r_paths,
+            "rpc recent_imports",
+        )
+        .await;
+        let _ = verify_forward_and_backward_pages_via_client(
+            &vq,
+            &four_star_spec,
+            ItemQueryScope::All,
+            DEFAULT_PAGE_SIZE,
+            &four_ids,
+            &four_paths,
+            "rpc rated(>=80)",
+        )
+        .await;
+        let _ = verify_forward_and_backward_pages_via_client(
+            &vq,
+            &similar_spec,
+            ItemQueryScope::All,
+            DEFAULT_PAGE_SIZE,
+            &sim_a_ids,
+            &sim_a_paths,
+            "rpc similar(seed-alpha)",
+        )
+        .await;
+        let stats_baseline = node.service.projection_stats();
+        assert_eq!(
+            stats_baseline.full_builds, 2,
+            "1 Works cold build + 1 Similar cold build (four_star reuses warm Work projection)"
+        );
+        assert!(node.service.cache_stats().hits >= 2);
+
+        // 2) G03: `similar` grouped by `work.title` & `work.rating100` resolves real Work metadata (NEVER "unknown")!
+        let sim_by_title_spec = ViewSpec {
+            version: VIEW_SPEC_VERSION,
+            name: "Similar By Work Title".into(),
+            source: ViewSource::Similar,
+            query: AppViewQuery {
+                predicate: None,
+                groups: vec!["work.title".into()],
+                orders: vec![
+                    ScopedOrder::field(std::iter::empty::<&str>(), "work.title", OrderDirection::Asc),
+                    ScopedOrder::field(["work.title"], "clarityScore", OrderDirection::Desc),
+                ],
+                group_tz: None,
+            },
+            presentation: ViewPresentation {
+                layout: ViewLayout::List,
+                fields: vec![ViewFieldDisplay::new("work.title", FieldFormat::Text)],
+                inspector: Vec::new(),
+            },
+            actions: Vec::new(),
+            mount: None,
+        };
+        let sim_title_page = vq
+            .query_view_page(&sim_by_title_spec, ViewQueryRequest::default(), &[])
+            .await
+            .unwrap();
+        assert!(!sim_title_page.rows.is_empty());
+        assert!(
+            sim_title_page
+                .rows
+                .iter()
+                .all(|r| r.group_path.len() == 1 && r.group_path[0] != "unknown" && !r.group_path[0].is_empty()),
+            "G03 similar work.title grouping must resolve real Work titles, never \"unknown\""
+        );
+        let sim_by_rating_spec = ViewSpec {
+            version: VIEW_SPEC_VERSION,
+            name: "Similar By Work Rating".into(),
+            source: ViewSource::Similar,
+            query: AppViewQuery {
+                predicate: None,
+                groups: vec!["work.rating100".into()],
+                orders: vec![
+                    ScopedOrder::field(
+                        std::iter::empty::<&str>(),
+                        "work.rating100",
+                        OrderDirection::Desc,
+                    ),
+                    ScopedOrder::field(["work.rating100"], "clarityScore", OrderDirection::Desc),
+                ],
+                group_tz: None,
+            },
+            presentation: ViewPresentation {
+                layout: ViewLayout::List,
+                fields: vec![ViewFieldDisplay::new("work.rating100", FieldFormat::Rating)],
+                inspector: Vec::new(),
+            },
+            actions: Vec::new(),
+            mount: None,
+        };
+        let sim_rating_page = vq
+            .query_view_page(&sim_by_rating_spec, ViewQueryRequest::default(), &[])
+            .await
+            .unwrap();
+        assert!(!sim_rating_page.rows.is_empty());
+        assert!(
+            sim_rating_page
+                .rows
+                .iter()
+                .all(|r| r.group_path.len() == 1 && r.group_path[0] != "unknown"),
+            "G03 similar work.rating100 grouping must resolve real rating buckets, never \"unknown\""
+        );
+        assert_eq!(sim_rating_page.rows[0].group_path[0], "100");
+        assert_eq!(
+            node.service.projection_stats().full_builds,
+            stats_baseline.full_builds,
+            "G03 similar views on same version must reuse warm projection"
+        );
+
+        // 3) Post-rating refilter via store-side `ViewQueryClient` updates incrementally (ZERO full rebuild!).
+        library
+            .catalog()
+            .patch_work_metadata(&w_79_id, &WorkMetadataPatch::for_stars(4).unwrap(), None, None)
+            .await
+            .unwrap();
+        library
+            .catalog()
+            .patch_work_metadata(
+                &w_unrated_id,
+                &WorkMetadataPatch::for_stars(5).unwrap(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        for w in &mut oracle_works {
+            if w.work_id == w_79_id {
+                w.rating100 = Some(80);
+            } else if w.work_id == w_unrated_id {
+                w.rating100 = Some(100);
+            }
+        }
+        let mut expected_4star_after: Vec<OracleAggregatedWork> =
+            oracle_aggregate_works(&oracle_works, None)
+                .into_iter()
+                .filter(|w| w.rating100.is_some_and(|r| r >= 80))
+                .collect();
+        oracle_sort_rated_multikey(&mut expected_4star_after);
+        assert!(expected_4star_after.iter().any(|w| w.work_id == w_79_id));
+        assert!(expected_4star_after.iter().any(|w| w.work_id == w_unrated_id));
+        let four_after_ids: Vec<String> = expected_4star_after
+            .iter()
+            .map(|w| w.work_id.clone())
+            .collect();
+        let four_after_paths: Vec<Vec<String>> = vec![Vec::new(); four_after_ids.len()];
+        let _ = verify_forward_and_backward_pages_via_client(
+            &vq,
+            &four_star_spec,
+            ItemQueryScope::All,
+            DEFAULT_PAGE_SIZE,
+            &four_after_ids,
+            &four_after_paths,
+            "rpc rated(>=80) post-rating incremental",
+        )
+        .await;
+        let stats_after_rate = node.service.projection_stats();
+        assert_eq!(
+            stats_after_rate.full_builds, stats_baseline.full_builds,
+            "post-rating refilter MUST NOT trigger a full cold rebuild"
+        );
+        assert!(
+            stats_after_rate.incremental_updates > stats_baseline.incremental_updates,
+            "post-rating refilter must advance incremental_updates"
+        );
+
+        // 4) Concurrent imports during multi-page scrolling:
+        //    stale cursor aborts cleanly -> `locate_view_anchor` relocates -> incremental update
+        //    achieves 100% Oracle parity with ZERO full cold rebuild!
+        let stale_mid_scroll_cursor = rpc_recent_pages[0].next_cursor.clone().unwrap();
+        let scroll_anchor_id = rpc_recent_pages[0].rows[10].row_id.clone();
+        for idx in 0..3i64 {
+            let (ow_new, _, _) = seed_work(
+                &library,
+                &format!("Concurrent Imported Work {idx}"),
+                Some(100),
+                None,
+                vec![ArtifactSeed {
+                    title: "ci",
+                    media_kind: "image",
+                    media_mime: "image/jpeg",
+                    media_role: "primary",
+                    page_ordinal: 1,
+                    latest_import_ms: Some(shanghai_ms(2026, 3, 12, 9, idx, 0)),
+                    first_import_ms: None,
+                    reps: vec![("ci.jpg", "original", true, 3200)],
+                }],
+            )
+            .await;
+            oracle_works.push(ow_new);
+        }
+        assert_eq!(
+            vq.query_view_page(
+                &recent_spec,
+                ViewQueryRequest {
+                    cursor: Some(stale_mid_scroll_cursor),
+                    ..Default::default()
+                },
+                &[],
+            )
+            .await
+            .unwrap_err()
+            .code,
+            ErrorCode::Aborted,
+            "cursor from before concurrent import MUST abort cleanly"
+        );
+        let relocated = vq
+            .locate_view_anchor(
+                &recent_spec,
+                ItemQueryScope::All,
+                ViewAnchor {
+                    row_id: scroll_anchor_id.clone(),
+                    last_known_keys: None,
+                },
+                DEFAULT_PAGE_SIZE,
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(relocated.anchor_exact, Some(true));
+        assert_eq!(
+            relocated.rows[relocated.anchor_index.unwrap()].row_id,
+            scroll_anchor_id
+        );
+        let mut expected_recent_after_import = oracle_aggregate_works(&oracle_works, None);
+        oracle_sort_recent_imports(&mut expected_recent_after_import);
+        let r_after_ids: Vec<String> = expected_recent_after_import
+            .iter()
+            .map(|w| w.work_id.clone())
+            .collect();
+        let r_after_paths: Vec<Vec<String>> = expected_recent_after_import
+            .iter()
+            .map(|w| vec![w.import_day.clone().unwrap_or_else(|| "unknown-date".into())])
+            .collect();
+        let _ = verify_forward_and_backward_pages_via_client(
+            &vq,
+            &recent_spec,
+            ItemQueryScope::All,
+            DEFAULT_PAGE_SIZE,
+            &r_after_ids,
+            &r_after_paths,
+            "rpc recent_imports post-concurrent-import",
+        )
+        .await;
+        let stats_after_import = node.service.projection_stats();
+        assert_eq!(
+            stats_after_import.full_builds, stats_baseline.full_builds,
+            "concurrent imports MUST update incrementally without triggering full cold rebuild"
+        );
+        assert!(stats_after_import.incremental_updates > stats_after_rate.incremental_updates);
+
+        // 5) Unified Work first-member ordering: Work with 2 images, NO `page_ordinal`, and
+        //    import timestamps inverted relative to Artifact IDs -> `ViewQueryClient::resolve_work_members`
+        //    and `Catalog::resolve_search_hit` MUST pick the exact same first member!
+        let ts_early = shanghai_ms(2026, 3, 1, 8, 0, 0);
+        let ts_late = shanghai_ms(2026, 3, 2, 8, 0, 0);
+        let uni_res = library
+            .apply(
+                new_id(),
+                None,
+                vec![
+                    ItemMutation::Create {
+                        temp_id: "w_uni".into(),
+                        kind: ItemContentKind::Metadata,
+                        types: vec![catalog::CATALOG_TYPE.into(), WORK_TYPE.into()],
+                        title: "UnifiedFirstMemberOrderWork".into(),
+                        properties: [(SOURCE_PROVIDER.into(), "e02-unified".into())].into(),
+                        file: None,
+                    },
+                    // First created (smaller UUIDv7) has LATER timestamp -> must sort SECOND!
+                    ItemMutation::Create {
+                        temp_id: "a_late".into(),
+                        kind: ItemContentKind::Metadata,
+                        types: vec![catalog::CATALOG_TYPE.into(), ARTIFACT_TYPE.into()],
+                        title: "late-img".into(),
+                        properties: [
+                            (MEDIA_KIND.into(), "image".into()),
+                            (MEDIA_MIME.into(), "image/jpeg".into()),
+                            (MEDIA_ROLE.into(), "primary".into()),
+                            (TimeField::LatestImport.property().into(), ts_late.into()),
+                        ]
+                        .into(),
+                        file: None,
+                    },
+                    ItemMutation::Create {
+                        temp_id: "f_late".into(),
+                        kind: ItemContentKind::File,
+                        types: vec![FILE_TYPE.into()],
+                        title: "late.jpg".into(),
+                        properties: Default::default(),
+                        file: Some(ItemFile {
+                            hash: blake3::hash(b"uni-late").to_hex().to_string(),
+                            size: 1200,
+                            media_type: "image/jpeg".into(),
+                        }),
+                    },
+                    // Second created (larger UUIDv7) has EARLIER timestamp -> must sort FIRST!
+                    ItemMutation::Create {
+                        temp_id: "a_early".into(),
+                        kind: ItemContentKind::Metadata,
+                        types: vec![catalog::CATALOG_TYPE.into(), ARTIFACT_TYPE.into()],
+                        title: "early-img".into(),
+                        properties: [
+                            (MEDIA_KIND.into(), "image".into()),
+                            (MEDIA_MIME.into(), "image/jpeg".into()),
+                            (MEDIA_ROLE.into(), "primary".into()),
+                            (TimeField::LatestImport.property().into(), ts_early.into()),
+                        ]
+                        .into(),
+                        file: None,
+                    },
+                    ItemMutation::Create {
+                        temp_id: "f_early".into(),
+                        kind: ItemContentKind::File,
+                        types: vec![FILE_TYPE.into()],
+                        title: "early.jpg".into(),
+                        properties: Default::default(),
+                        file: Some(ItemFile {
+                            hash: blake3::hash(b"uni-early").to_hex().to_string(),
+                            size: 1100,
+                            media_type: "image/jpeg".into(),
+                        }),
+                    },
+                    ItemMutation::Link {
+                        temp_id: "wa1".into(),
+                        parent: ItemRef::Temp("w_uni".into()),
+                        child: ItemRef::Temp("a_late".into()),
+                        relation: WORK_ARTIFACT_RELATION.into(),
+                        types: Vec::new(),
+                        name: String::new(),
+                        properties: [(CONFIRMED_PROPERTY.into(), true.into())].into(),
+                        order: ItemOrderTarget::End,
+                    },
+                    ItemMutation::Link {
+                        temp_id: "af1".into(),
+                        parent: ItemRef::Temp("a_late".into()),
+                        child: ItemRef::Temp("f_late".into()),
+                        relation: ARTIFACT_FILE_RELATION.into(),
+                        types: Vec::new(),
+                        name: String::new(),
+                        properties: [
+                            (CONFIRMED_PROPERTY.into(), true.into()),
+                            (MEDIA_ROLE.into(), "primary".into()),
+                        ]
+                        .into(),
+                        order: ItemOrderTarget::End,
+                    },
+                    ItemMutation::Link {
+                        temp_id: "wa2".into(),
+                        parent: ItemRef::Temp("w_uni".into()),
+                        child: ItemRef::Temp("a_early".into()),
+                        relation: WORK_ARTIFACT_RELATION.into(),
+                        types: Vec::new(),
+                        name: String::new(),
+                        properties: [(CONFIRMED_PROPERTY.into(), true.into())].into(),
+                        order: ItemOrderTarget::End,
+                    },
+                    ItemMutation::Link {
+                        temp_id: "af2".into(),
+                        parent: ItemRef::Temp("a_early".into()),
+                        child: ItemRef::Temp("f_early".into()),
+                        relation: ARTIFACT_FILE_RELATION.into(),
+                        types: Vec::new(),
+                        name: String::new(),
+                        properties: [
+                            (CONFIRMED_PROPERTY.into(), true.into()),
+                            (MEDIA_ROLE.into(), "primary".into()),
+                        ]
+                        .into(),
+                        order: ItemOrderTarget::End,
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+        let w_uni_id = uni_res.created_items["w_uni"].clone();
+        let a_early_id = uni_res.created_items["a_early"].clone();
+        let f_early_id = uni_res.created_items["f_early"].clone();
+
+        library.catalog().rebuild_search().await.unwrap();
+        let uni_resolved_rpc = vq
+            .resolve_work_members(w_uni_id.clone(), ItemQueryScope::All, None, None)
+            .await
+            .unwrap();
+        assert_eq!(uni_resolved_rpc.members.len(), 2);
+        assert_eq!(uni_resolved_rpc.members[0].artifact_id, a_early_id);
+        assert_eq!(
+            uni_resolved_rpc.members[0].primary_representation.file_id,
+            f_early_id
+        );
+
+        let uni_search = library
+            .catalog()
+            .search(SearchRequest {
+                text: "UnifiedFirstMemberOrderWork".into(),
+                scope: ItemQueryScope::All,
+                predicate: Default::default(),
+                after: String::new(),
+                limit: 10,
+            })
+            .await
+            .unwrap();
+        let uni_hit = uni_search
+            .hits
+            .iter()
+            .find(|h| h.item_id == w_uni_id)
+            .expect("UnifiedFirstMemberOrderWork hit");
+        match library
+            .catalog()
+            .resolve_search_hit(uni_hit, Some(&uni_search.version))
+            .await
+            .unwrap()
+        {
+            ResolvedSearchHit::Work { members, .. } => {
+                assert_eq!(members.len(), 2);
+                assert_eq!(
+                    members[0].artifact_id,
+                    uni_resolved_rpc.members[0].artifact_id,
+                    "search resolution and view engine MUST agree on first member"
+                );
+                assert_eq!(
+                    members[0].file_id,
+                    uni_resolved_rpc.members[0].primary_representation.file_id
+                );
+            }
+            other => panic!("expected ResolvedSearchHit::Work, got {other:?}"),
+        }
+
+        // 6) M02 Dry-run subroot validation: nonexistent subroot MUST fail closed with NotFound & ZERO writes!
+        let m02_qref = QueryRef {
+            id: "trove:m02:dryrun".into(),
+            version: 1,
+        };
+        let m02_reg = QueryRegistry::new(vec![QuerySpec {
+            identity: m02_qref.clone(),
+            scope: ItemQueryScope::All,
+            predicate: ItemPredicate::from(ItemFilter {
+                types: vec![WORK_TYPE.into()],
+                properties: Vec::new(),
+            })
+            .into(),
+            result_unit: ResultUnit::Work,
+        }])
+        .unwrap();
+        let m02_matching: CompiledQuery = m02_reg.compile(&m02_qref).unwrap();
+        let m02_mount = ViewMountSpec {
+            definition: ViewDefinition {
+                identity: ViewRef {
+                    id: "trove:m02:mount".into(),
+                    version: 1,
+                },
+                query: m02_qref,
+                unit: DateUnitSelector::Identity,
+                dates: DatePolicy {
+                    fields: vec![presets::field(
+                        TimeField::Published,
+                        DateSourceSelector::Unit,
+                    )],
+                    reduce: DateSourceReduce::Earliest,
+                    group_tz: DateTimeZone::Named { name: "UTC".into() },
+                },
+                minimum_date: None,
+                order: vec![ItemQueryOrder::Title {
+                    direction: ItemSortDirection::Asc,
+                }],
+                providers: Vec::new(),
+                tree: Node {
+                    id: "m02:works".into(),
+                    operation: Operation::Members {
+                        name: NameTemplate {
+                            tokens: vec![NameToken::Title],
+                            separator: " ".into(),
+                        },
+                        open: MemberOpen::Directory {
+                            next: Box::new(Node {
+                                id: "m02:empty".into(),
+                                operation: Operation::Members {
+                                    name: NameTemplate {
+                                        tokens: vec![NameToken::Title],
+                                        separator: " ".into(),
+                                    },
+                                    open: MemberOpen::File,
+                                },
+                            }),
+                        },
+                    },
+                },
+            },
+            matching: m02_matching,
+            subroot: vec!["nonexistent-subroot".into()],
+            publish: true,
+        };
+        let state_before_m02 = library.state().await.unwrap();
+        let m02_err = library
+            .view_store()
+            .validate_mount_subroot(&m02_mount, &m02_mount.subroot)
+            .await
+            .unwrap_err();
+        assert_eq!(m02_err.code, ErrorCode::NotFound);
+        assert_eq!(
+            library.state().await.unwrap().change_head,
+            state_before_m02.change_head,
+            "M02 dry-run subroot validation must perform ZERO writes"
+        );
+
+        // 7) Persisted `ViewStore` re-randomize seed save + fresh reload (`G02`/`E05`)!
+        let saved_sim_id = library
+            .view_store()
+            .create(new_id(), None, similar_spec.clone(), true)
+            .await
+            .unwrap()
+            .created_items[CREATED_VIEW]
+            .clone();
+        let mut saved_sim_rec = library.view_store().get(saved_sim_id.clone()).await.unwrap();
+        for ord in &mut saved_sim_rec.spec.query.orders {
+            if let OrderKind::Random { seed } = &mut ord.kind {
+                *seed = seed_b.clone();
+            }
+        }
+        let ver_before_rerand = library.state().await.unwrap().applied_version;
+        library
+            .view_store()
+            .replace(new_id(), Some(ver_before_rerand), saved_sim_rec)
+            .await
+            .unwrap();
+        let saved_rerand_p1 = vq
+            .query_saved_view_page(saved_sim_id.clone(), ViewQueryRequest::default(), &[])
+            .await
+            .unwrap();
+        let actual_saved_ids: Vec<String> =
+            saved_rerand_p1.rows.iter().map(|r| r.row_id.clone()).collect();
+        assert_eq!(actual_saved_ids, &sim_b_ids[..actual_saved_ids.len()]);
+        assert_eq!(
+            node.service.projection_stats().full_builds,
+            stats_baseline.full_builds,
+            "persisted re-randomize MUST NOT trigger full Similar cluster rebuild"
+        );
+
+        node.close().await;
+        // Fresh `Library` reload from the same `Owner` (and reopened `Owner` below) preserves `seed_b`!
+        let reloaded_rec = library.view_store().get(saved_sim_id.clone()).await.unwrap();
+        assert!(
+            reloaded_rec
+                .spec
+                .query
+                .orders
+                .iter()
+                .any(|o| matches!(&o.kind, OrderKind::Random { seed } if seed == &seed_b)),
+            "reloaded persisted ViewRecord must preserve new re-randomized seed"
+        );
+    })
+    .await;
+
     owner.close().await.unwrap();
+    // Reopen fresh `Owner::open_existing` to prove persisted `ViewStore` re-randomize survives restart!
+    let reopened_url = format!("sqlite:{}", dir.path().join("e02-oracle.sqlite").display());
+    let reopened_owner = Owner::open_existing(&reopened_url).await.unwrap();
+    let reopened_lib = Library::local(reopened_owner.clone(), "e02-oracle");
+    let listed = reopened_lib.view_store().list(String::new(), 32).await.unwrap();
+    let persisted_sim = listed
+        .entries
+        .iter()
+        .find(|v| matches!(v.spec.source, ViewSource::Similar))
+        .expect("persisted similar view must survive Owner restart");
+    assert!(
+        persisted_sim
+            .spec
+            .query
+            .orders
+            .iter()
+            .any(|o| matches!(&o.kind, OrderKind::Random { seed } if seed == &seed_b))
+    );
+    let restarted_p1 = reopened_lib
+        .view_engine()
+        .query_view(persisted_sim.item_id.clone(), ViewQueryRequest::default())
+        .await
+        .unwrap();
+    let restarted_ids: Vec<String> = restarted_p1.rows.iter().map(|r| r.row_id.clone()).collect();
+    assert_eq!(restarted_ids, &sim_b_ids[..restarted_ids.len()]);
+    reopened_owner.close().await.unwrap();
 }
 
 // ============================================================================
@@ -2813,44 +3645,271 @@ fn canonical_types_json(types: &[&str]) -> String {
     serde_json::to_string(&canonical).unwrap()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[test]
 #[ignore = "1M-item isolated SQLite scale & oracle benchmark; run explicitly in --release -- --ignored --nocapture"]
-async fn e05_scale_benchmark_1m_items() {
+fn e05_scale_benchmark_1m_items() {
+    run_async_on_large_stack(4, e05_scale_benchmark_1m_items_inner);
+}
+
+async fn e05_scale_benchmark_1m_items_inner() {
     const TARGET_TOTAL_ITEMS: usize = 1_000_000;
     const NUM_WORKS: usize = 50_000;
+    const NUM_CRDT_WORKS: usize = 20;
+    const NUM_BULK_WORKS: usize = NUM_WORKS - NUM_CRDT_WORKS; // 49,980
     const NUM_CLUSTERS: usize = 10_200;
     const SAME_BAND_CLUSTERS: usize = 5_200;
     const BIG_CLUSTER_FILES: usize = 132;
     const SIMILAR_FILES: usize = BIG_CLUSTER_FILES + (NUM_CLUSTERS - 1) * 2; // 20,530
     const NUM_ARTIFACTS: usize = 100_000;
+    const NUM_BULK_ARTIFACTS: usize = NUM_ARTIFACTS - NUM_CRDT_WORKS * 2; // 99,960
     const NUM_FILES: usize = 800_000;
+    const NUM_BULK_FILES: usize = NUM_FILES - NUM_CRDT_WORKS * 2; // 799,960
     const NUM_DIRS: usize = 1_000;
-    const BENCH_ROUNDS: usize = 20;
+    const BENCH_ROUNDS: usize = 100; // ceil(0.95 * 100) = 95th ascending sample (README §12)
+    const INCREMENTAL_ROUNDS: usize = 20;
     const WORKSPACE: &str = "e05-scale-1m";
 
+    // RAII tempdir guarantees unconditional cleanup of the 1M-item SQLite DB even on panic!
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("scale_1m.sqlite");
     let url = format!("sqlite:{}", db_path.display());
 
-    // 1) Bootstrap real Weft + Trove Catalog + ViewStore + Search schema cleanly via Owner.
+    let sim_seed_1 = "e05-seed-0001";
+    let builtin = presets::app_builtin_views_with_refs(&Default::default(), sim_seed_1.into());
+    let recent_spec = builtin
+        .iter()
+        .find(|p| p.id == "recent_imports")
+        .unwrap()
+        .spec
+        .clone();
+    let rated_spec = builtin
+        .iter()
+        .find(|p| p.id == "rated")
+        .unwrap()
+        .spec
+        .clone();
+    let similar_spec = builtin
+        .iter()
+        .find(|p| p.id == "similar")
+        .unwrap()
+        .spec
+        .clone();
+
+    let base_day_ms = shanghai_ms(2025, 1, 1, 9, 0, 0);
+    let rating_palette: [Option<i64>; 10] = [
+        None,
+        None,
+        None,
+        None,
+        None,
+        Some(0),
+        Some(40),
+        Some(79),
+        Some(80),
+        Some(100),
+    ];
+
+    // 1) Bootstrap real Weft + Trove Catalog + ViewStore + Search schema cleanly via Owner,
+    //    seeding 20 genuine Loro CRDT Works (+ 40 Artifacts + 40 Files) and 1 persisted `similar`
+    //    `trove:view` so live incremental rating/import/re-randomize CRDT mutations work cleanly!
     let seed_start = Instant::now();
     Store::migrate(&url).await.unwrap();
     let store = Store::open_existing(&url).await.unwrap();
     provision_search_index(&store).await.unwrap();
     store.close().await.unwrap();
 
-    let init_owner = Owner::open_existing(&url).await.unwrap();
-    let init_lib = Library::local(init_owner.clone(), WORKSPACE);
-    init_lib.catalog().initialize().await.unwrap();
-    init_lib.view_store().initialize().await.unwrap();
-    let init_state = init_lib.state().await.unwrap();
-    let base_item_count = init_state.item_count as usize;
-    let base_edge_count = init_state.edge_count as usize;
-    init_owner.close().await.unwrap();
+    let mut crdt_works_meta: Vec<ScaleWorkMeta> = Vec::with_capacity(NUM_CRDT_WORKS);
+    let mut crdt_rated_template_uuid = Uuid::nil();
+    let saved_similar_id: String;
+    let base_item_count: usize;
+    let base_edge_count: usize;
+    {
+        let init_owner = Owner::open_existing(&url).await.unwrap();
+        let init_lib = Library::local(init_owner.clone(), WORKSPACE);
+        init_lib.catalog().initialize().await.unwrap();
+        init_lib.view_store().initialize().await.unwrap();
 
-    // 2) Fast bulk SQLite seeding matching exact Weft projection tables (`weft_item`,
-    //    `weft_item_type`, `weft_item_edge`, `weft_item_name`, `weft_item_space`).
-    let mut scale_works: Vec<ScaleWorkMeta> = Vec::with_capacity(NUM_WORKS);
+        saved_similar_id = init_lib
+            .view_store()
+            .create(new_id(), None, similar_spec.clone(), true)
+            .await
+            .unwrap()
+            .created_items[CREATED_VIEW]
+            .clone();
+
+        for idx in 0..NUM_CRDT_WORKS {
+            let w_global = NUM_BULK_WORKS + idx;
+            let rating = rating_palette[w_global % rating_palette.len()];
+            let title = format!("Scale Work {w_global:05}");
+            let day_offset_1 = (w_global % 360) as i64;
+            let day_offset_2 = day_offset_1 + 1;
+            let sec_offset = ((w_global % 86_000) as i64) * 1000;
+            let ts1 = base_day_ms + day_offset_1 * DAY_MS + sec_offset + 1000;
+            let ts2 = base_day_ms + day_offset_2 * DAY_MS + sec_offset + 2000;
+            let is_video_2 = w_global.is_multiple_of(4);
+            let mut work_props: ItemProperties =
+                [(SOURCE_PROVIDER.into(), "scale-bench".into())].into();
+            if let Some(r) = rating {
+                work_props.insert(RATING100.into(), r.into());
+            }
+            let res = init_lib
+                .apply(
+                    new_id(),
+                    None,
+                    vec![
+                        ItemMutation::Create {
+                            temp_id: "w".into(),
+                            kind: ItemContentKind::Metadata,
+                            types: vec![catalog::CATALOG_TYPE.into(), WORK_TYPE.into()],
+                            title: title.clone(),
+                            properties: work_props,
+                            file: None,
+                        },
+                        ItemMutation::Create {
+                            temp_id: "a1".into(),
+                            kind: ItemContentKind::Metadata,
+                            types: vec![catalog::CATALOG_TYPE.into(), ARTIFACT_TYPE.into()],
+                            title: format!("CRDT Art {idx}-1"),
+                            properties: [
+                                (MEDIA_KIND.into(), "image".into()),
+                                (MEDIA_MIME.into(), "image/jpeg".into()),
+                                (MEDIA_ROLE.into(), "primary".into()),
+                                (PAGE_ORDINAL.into(), 1.into()),
+                                (TimeField::LatestImport.property().into(), ts1.into()),
+                            ]
+                            .into(),
+                            file: None,
+                        },
+                        ItemMutation::Create {
+                            temp_id: "f1".into(),
+                            kind: ItemContentKind::File,
+                            types: vec![FILE_TYPE.into()],
+                            title: format!("crdt-{idx}-1.jpg"),
+                            properties: Default::default(),
+                            file: Some(ItemFile {
+                                hash: blake3::hash(format!("crdt-f1:{idx}").as_bytes())
+                                    .to_hex()
+                                    .to_string(),
+                                size: 2 * MIB,
+                                media_type: "image/jpeg".into(),
+                            }),
+                        },
+                        ItemMutation::Create {
+                            temp_id: "a2".into(),
+                            kind: ItemContentKind::Metadata,
+                            types: vec![catalog::CATALOG_TYPE.into(), ARTIFACT_TYPE.into()],
+                            title: format!("CRDT Art {idx}-2"),
+                            properties: [
+                                (
+                                    MEDIA_KIND.into(),
+                                    if is_video_2 { "video" } else { "image" }.into(),
+                                ),
+                                (
+                                    MEDIA_MIME.into(),
+                                    if is_video_2 { "video/mp4" } else { "image/jpeg" }.into(),
+                                ),
+                                (MEDIA_ROLE.into(), "primary".into()),
+                                (PAGE_ORDINAL.into(), 2.into()),
+                                (TimeField::LatestImport.property().into(), ts2.into()),
+                            ]
+                            .into(),
+                            file: None,
+                        },
+                        ItemMutation::Create {
+                            temp_id: "f2".into(),
+                            kind: ItemContentKind::File,
+                            types: vec![FILE_TYPE.into()],
+                            title: format!("crdt-{idx}-2.bin"),
+                            properties: Default::default(),
+                            file: Some(ItemFile {
+                                hash: blake3::hash(format!("crdt-f2:{idx}").as_bytes())
+                                    .to_hex()
+                                    .to_string(),
+                                size: 3 * MIB,
+                                media_type: if is_video_2 { "video/mp4" } else { "image/jpeg" }
+                                    .into(),
+                            }),
+                        },
+                        ItemMutation::Link {
+                            temp_id: "wa1".into(),
+                            parent: ItemRef::Temp("w".into()),
+                            child: ItemRef::Temp("a1".into()),
+                            relation: WORK_ARTIFACT_RELATION.into(),
+                            types: Vec::new(),
+                            name: String::new(),
+                            properties: [(CONFIRMED_PROPERTY.into(), true.into())].into(),
+                            order: ItemOrderTarget::End,
+                        },
+                        ItemMutation::Link {
+                            temp_id: "af1".into(),
+                            parent: ItemRef::Temp("a1".into()),
+                            child: ItemRef::Temp("f1".into()),
+                            relation: ARTIFACT_FILE_RELATION.into(),
+                            types: Vec::new(),
+                            name: String::new(),
+                            properties: [
+                                (CONFIRMED_PROPERTY.into(), true.into()),
+                                (MEDIA_ROLE.into(), "primary".into()),
+                                (IS_PREFERRED.into(), true.into()),
+                            ]
+                            .into(),
+                            order: ItemOrderTarget::End,
+                        },
+                        ItemMutation::Link {
+                            temp_id: "wa2".into(),
+                            parent: ItemRef::Temp("w".into()),
+                            child: ItemRef::Temp("a2".into()),
+                            relation: WORK_ARTIFACT_RELATION.into(),
+                            types: Vec::new(),
+                            name: String::new(),
+                            properties: [(CONFIRMED_PROPERTY.into(), true.into())].into(),
+                            order: ItemOrderTarget::End,
+                        },
+                        ItemMutation::Link {
+                            temp_id: "af2".into(),
+                            parent: ItemRef::Temp("a2".into()),
+                            child: ItemRef::Temp("f2".into()),
+                            relation: ARTIFACT_FILE_RELATION.into(),
+                            types: Vec::new(),
+                            name: String::new(),
+                            properties: [
+                                (CONFIRMED_PROPERTY.into(), true.into()),
+                                (MEDIA_ROLE.into(), "primary".into()),
+                                (IS_PREFERRED.into(), true.into()),
+                            ]
+                            .into(),
+                            order: ItemOrderTarget::End,
+                        },
+                    ],
+                )
+                .await
+                .unwrap();
+            let wid = res.created_items["w"].clone();
+            if rating.is_some() && crdt_rated_template_uuid.is_nil() {
+                crdt_rated_template_uuid = Uuid::parse_str(&wid).unwrap();
+            }
+            crdt_works_meta.push(ScaleWorkMeta {
+                work_id: wid,
+                title,
+                rating100: rating,
+                latest_import_ms: Some(ts2),
+                import_day: Some(oracle_shanghai_day(ts2)),
+                has_video: is_video_2,
+            });
+        }
+
+        let init_state = init_lib.state().await.unwrap();
+        base_item_count = init_state.item_count as usize;
+        base_edge_count = init_state.edge_count as usize;
+        init_owner.close().await.unwrap();
+    }
+    assert!(!crdt_rated_template_uuid.is_nil());
+
+    // 2) Fast bulk SQLite seeding matching exact Weft projection & EAV tables (`weft_item`,
+    //    `weft_item_type`, `weft_item_edge`, `weft_item_presence`, `weft_item_eav_int`,
+    //    `weft_item_eav_str`, `weft_item_name`, `weft_item_space`) so SQL predicate pushdown
+    //    (`rated`, `>= 80`, `sourceProvider`) operates identically on all 50,000 Works!
+    let mut scale_works: Vec<ScaleWorkMeta> = Vec::with_capacity(NUM_WORKS + 64);
     let mut scale_clusters: Vec<ScaleClusterMeta> = Vec::with_capacity(NUM_CLUSTERS);
     let mut big_cluster_id = String::new();
     let mut anchor_work_id = String::new();
@@ -2896,6 +3955,38 @@ async fn e05_scale_benchmark_1m_items() {
             )
             .unwrap();
 
+        // Read exact Weft-interned EAV/presence metadata from our real CRDT rated Work!
+        let tmpl_work_lid: i64 = tx
+            .query_row(
+                "SELECT local_id FROM weft_item WHERE space_id = ?1 AND item_id = ?2",
+                rusqlite::params![space_id, crdt_rated_template_uuid.as_bytes().as_slice()],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let p_rating100 = ensure_name_id(&tx, space_id, RATING100).unwrap();
+        let p_source_provider = ensure_name_id(&tx, space_id, SOURCE_PROVIDER).unwrap();
+        let (rating_path_id, rating_address): (i64, rusqlite::types::Value) = tx
+            .query_row(
+                "SELECT path_id, address FROM weft_item_eav_int
+                 WHERE space_id = ?1 AND owner_kind = 0 AND owner_key = ?2 LIMIT 1",
+                rusqlite::params![space_id, tmpl_work_lid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        let (sp_path_id, sp_value_key, sp_slot, sp_value_rest): (
+            i64,
+            rusqlite::types::Value,
+            i64,
+            rusqlite::types::Value,
+        ) = tx
+            .query_row(
+                "SELECT path_id, value_key, slot, value_rest FROM weft_item_eav_str
+                 WHERE space_id = ?1 AND owner_kind = 0 AND owner_key = ?2 LIMIT 1",
+                rusqlite::params![space_id, tmpl_work_lid],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap();
+
         // Intern all type & relation dictionary IDs.
         let t_catalog = ensure_name_id(&tx, space_id, catalog::CATALOG_TYPE).unwrap();
         let t_work = ensure_name_id(&tx, space_id, WORK_TYPE).unwrap();
@@ -2934,26 +4025,33 @@ async fn e05_scale_benchmark_1m_items() {
                  ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, '[]', ?11, 1, ?12, 0, ?13, ?14)",
             )
             .unwrap();
+        let mut ins_presence = tx
+            .prepare(
+                "INSERT INTO weft_item_presence (space_id, owner_kind, owner_key, property_id)
+                 VALUES (?1, 0, ?2, ?3)",
+            )
+            .unwrap();
+        let mut ins_eav_int = tx
+            .prepare(
+                "INSERT INTO weft_item_eav_int (
+                    space_id, path_id, value_hi, value_int, address, owner_kind, owner_key
+                 ) VALUES (?1, ?2, 0, ?3, ?4, 0, ?5)",
+            )
+            .unwrap();
+        let mut ins_eav_str = tx
+            .prepare(
+                "INSERT INTO weft_item_eav_str (
+                    space_id, path_id, value_key, owner_kind, owner_key, slot, value_rest
+                 ) VALUES (?1, ?2, ?3, 0, ?4, ?5, ?6)",
+            )
+            .unwrap();
 
         let pos_bytes: &[u8] = &[0x80u8];
-        let base_day_ms = shanghai_ms(2025, 1, 1, 9, 0, 0);
-        let rating_palette: [Option<i64>; 10] = [
-            None,
-            None,
-            None,
-            None,
-            None,
-            Some(0),
-            Some(40),
-            Some(79),
-            Some(80),
-            Some(100),
-        ];
 
-        // 2a) Insert 50,000 Works.
-        let mut work_keys: Vec<(i64, [u8; 16], String)> = Vec::with_capacity(NUM_WORKS);
+        // 2a) Insert 49,980 bulk Works (+ their SQL presence/EAV rows for rating100 & source_provider).
+        let mut work_keys: Vec<(i64, [u8; 16], String)> = Vec::with_capacity(NUM_BULK_WORKS);
         let work_types_json = canonical_types_json(&[catalog::CATALOG_TYPE, WORK_TYPE]);
-        for w in 0..NUM_WORKS {
+        for w in 0..NUM_BULK_WORKS {
             let lid = next_item_local_id;
             next_item_local_id += 1;
             let uuid = deterministic_uuid(&format!("w:{w}"));
@@ -2997,6 +4095,33 @@ async fn e05_scale_benchmark_1m_items() {
             ins_type
                 .execute(rusqlite::params![space_id, lid, t_work])
                 .unwrap();
+            ins_presence
+                .execute(rusqlite::params![space_id, lid, p_source_provider])
+                .unwrap();
+            ins_eav_str
+                .execute(rusqlite::params![
+                    space_id,
+                    sp_path_id,
+                    &sp_value_key,
+                    lid,
+                    sp_slot,
+                    &sp_value_rest,
+                ])
+                .unwrap();
+            if let Some(r) = rating {
+                ins_presence
+                    .execute(rusqlite::params![space_id, lid, p_rating100])
+                    .unwrap();
+                ins_eav_int
+                    .execute(rusqlite::params![
+                        space_id,
+                        rating_path_id,
+                        r,
+                        &rating_address,
+                        lid,
+                    ])
+                    .unwrap();
+            }
             work_keys.push((lid, ub, id_str.clone()));
             scale_works.push(ScaleWorkMeta {
                 work_id: id_str,
@@ -3008,26 +4133,25 @@ async fn e05_scale_benchmark_1m_items() {
             });
         }
 
-        // 2b) Insert 100,000 Artifacts (2 per Work; works 0..50 are undated; mixed-media cross-day on even works)
-        //     and 100,000 `trove:has_artifact` edges.
-        let mut art_keys: Vec<(i64, [u8; 16])> = Vec::with_capacity(NUM_ARTIFACTS);
+        // 2b) Insert 99,960 bulk Artifacts (2 per bulk Work; works 0..50 are undated; cross-day on even works)
+        //     and 99,960 `trove:has_artifact` edges.
+        let mut art_keys: Vec<(i64, [u8; 16])> = Vec::with_capacity(NUM_BULK_ARTIFACTS);
         let art_types_json = canonical_types_json(&[catalog::CATALOG_TYPE, ARTIFACT_TYPE]);
         let edge_confirmed_props = r#"{"trove:confirmed":true,"trove:source":"scale-bench"}"#;
 
-        for a in 0..NUM_ARTIFACTS {
+        for a in 0..NUM_BULK_ARTIFACTS {
             let lid = next_item_local_id;
             next_item_local_id += 1;
             let uuid = deterministic_uuid(&format!("a:{a}"));
             let ub = *uuid.as_bytes();
-            let w_idx = a % NUM_WORKS;
-            let ordinal = (a / NUM_WORKS) as i64 + 1;
+            let w_idx = a % NUM_BULK_WORKS;
+            let ordinal = (a / NUM_BULK_WORKS) as i64 + 1;
             let is_video = a < SIMILAR_FILES || (ordinal == 2 && w_idx.is_multiple_of(4));
             let media_kind = if is_video { "video" } else { "image" };
             let media_mime = if is_video { "video/mp4" } else { "image/jpeg" };
             let import_ms = if w_idx < 50 {
                 None // 50 undated Works strictly in unknown-date group!
             } else {
-                // Cross-day offset for second artifact so mixed-media Works move to day + 1!
                 let day_offset = ((w_idx % 360) as i64) + if ordinal == 2 { 1 } else { 0 };
                 let sec_offset = ((w_idx % 86_000) as i64) * 1000 + ordinal * 1000;
                 Some(base_day_ms + day_offset * DAY_MS + sec_offset)
@@ -3067,7 +4191,6 @@ async fn e05_scale_benchmark_1m_items() {
                 .execute(rusqlite::params![space_id, lid, t_artifact])
                 .unwrap();
 
-            // Link Work -> Artifact
             let elid = next_edge_local_id;
             next_edge_local_id += 1;
             let euuid = deterministic_uuid(&format!("wa:{a}"));
@@ -3091,7 +4214,6 @@ async fn e05_scale_benchmark_1m_items() {
                 ])
                 .unwrap();
 
-            // Update Oracle Work summary
             let sw = &mut scale_works[w_idx];
             if is_video {
                 sw.has_video = true;
@@ -3105,6 +4227,9 @@ async fn e05_scale_benchmark_1m_items() {
         for sw in &mut scale_works {
             sw.import_day = sw.latest_import_ms.map(oracle_shanghai_day);
         }
+        // Append the 20 real CRDT Works so `scale_works.len() == NUM_WORKS == 50,000`!
+        scale_works.extend(crdt_works_meta);
+        assert_eq!(scale_works.len(), NUM_WORKS);
 
         // 2c) Insert 1,000 Directories for the 700,000 standalone Files (dir 0 is a 10,000-file large dir!).
         let mut dir_keys: Vec<(i64, [u8; 16])> = Vec::with_capacity(NUM_DIRS);
@@ -3140,8 +4265,7 @@ async fn e05_scale_benchmark_1m_items() {
             dir_keys.push((lid, ub));
         }
 
-        // 2d) Insert 800,000 Files (`100,000` Artifact-bound + `700,000` Directory-bound).
-        //     Keep `(local_id, uuid_bytes, uuid_str, size, clarity, eff_res, bitrate)` for the first `SIMILAR_FILES`!
+        // 2d) Insert 799,960 bulk Files (`99,960` Artifact-bound + `700,000` Directory-bound).
         struct SimFileKey {
             lid: i64,
             ub: [u8; 16],
@@ -3155,7 +4279,7 @@ async fn e05_scale_benchmark_1m_items() {
         let file_types_json = canonical_types_json(&[FILE_TYPE]);
         let rep_edge_props = r#"{"trove:confirmed":true,"trove:is_preferred":true,"trove:media_role":"primary","trove:variant_key":"original"}"#;
 
-        for f in 0..NUM_FILES {
+        for f in 0..NUM_BULK_FILES {
             let lid = next_item_local_id;
             next_item_local_id += 1;
             let uuid = deterministic_uuid(&format!("f:{f}"));
@@ -3239,8 +4363,7 @@ async fn e05_scale_benchmark_1m_items() {
                     ])
                     .unwrap();
             } else {
-                // First 10,000 standalone files go into Dir 0 (large directory!), rest spread over Dirs 1..999.
-                let stand_idx = f - NUM_ARTIFACTS;
+                let stand_idx = f - NUM_BULK_ARTIFACTS;
                 let dir_idx = if stand_idx < 10_000 {
                     0
                 } else {
@@ -3301,7 +4424,6 @@ async fn e05_scale_benchmark_1m_items() {
                 big_cluster_id = cid_str.clone();
                 (SIM_TIER_EXACT, 2 * GIB + 128 * MIB, BIG_CLUSTER_FILES)
             } else if c <= SAME_BAND_CLUSTERS {
-                // 5,200 clusters inside the EXACT SAME savings band (`02-500MB-2GB`, 512..999 MiB)
                 let bytes = (512 + (c as u64 % 480)) * MIB;
                 (SIM_TIER_EXACT, bytes, 2)
             } else {
@@ -3309,9 +4431,6 @@ async fn e05_scale_benchmark_1m_items() {
                 let tier = all_tiers[rem % all_tiers.len()];
                 let mut bytes =
                     band_bytes_samples[(rem / all_tiers.len()) % band_bytes_samples.len()];
-                // Keep `c == 0` as the sole `(01-exact, 01-2GB+)` cluster so the 132-file
-                // cluster deterministically occupies pages 1..3 (rows 0..132), immediately
-                // followed by the 5,200-cluster `(01-exact, 02-500MB-2GB)` same-band partition.
                 if tier == SIM_TIER_EXACT && bytes >= 2 * GIB {
                     bytes = 300 * MIB;
                 }
@@ -3400,7 +4519,8 @@ async fn e05_scale_benchmark_1m_items() {
         assert_eq!(sim_file_cursor, SIMILAR_FILES);
 
         // 2f) Insert remaining Tag items to hit EXACTLY 1,000,000 total live Items!
-        let inserted_so_far = NUM_WORKS + NUM_ARTIFACTS + NUM_DIRS + NUM_FILES + NUM_CLUSTERS;
+        let inserted_so_far =
+            NUM_BULK_WORKS + NUM_BULK_ARTIFACTS + NUM_DIRS + NUM_BULK_FILES + NUM_CLUSTERS;
         let remaining_tags = TARGET_TOTAL_ITEMS
             .checked_sub(base_item_count + inserted_so_far)
             .expect("target must exceed structured item counts");
@@ -3439,7 +4559,8 @@ async fn e05_scale_benchmark_1m_items() {
         }
 
         let total_items_final = (base_item_count + inserted_so_far + remaining_tags) as i64;
-        let total_edges_final = (base_edge_count + NUM_ARTIFACTS + NUM_FILES + SIMILAR_FILES) as i64;
+        let total_edges_final =
+            (base_edge_count + NUM_BULK_ARTIFACTS + NUM_BULK_FILES + SIMILAR_FILES) as i64;
         tx.execute(
             "UPDATE weft_item_space
              SET item_records = ?1, item_count = ?1, edge_records = ?2, edge_count = ?2
@@ -3451,13 +4572,17 @@ async fn e05_scale_benchmark_1m_items() {
         drop(ins_item);
         drop(ins_type);
         drop(ins_edge);
+        drop(ins_presence);
+        drop(ins_eav_int);
+        drop(ins_eav_str);
         tx.commit().unwrap();
         conn.execute_batch("PRAGMA synchronous = NORMAL; ANALYZE;")
             .unwrap();
     }
     let seed_ms = elapsed_ms(seed_start);
 
-    // 3) Reopen cleanly via production `Owner::open_existing` + `Library::local`.
+    // 3) Reopen cleanly via production `Owner::open_existing` and mount store-side
+    //    `ViewQueryService` + `ViewQueryClient` over Connect RPC!
     let owner = Owner::open_existing(&url).await.unwrap();
     let library = Library::local(owner.clone(), WORKSPACE);
     let state = library.state().await.unwrap();
@@ -3466,39 +4591,59 @@ async fn e05_scale_benchmark_1m_items() {
         "1M-item database must report exactly 1,000,000 live Items"
     );
 
+    const {
+        assert!(
+            DEFAULT_VIEW_INDEX_CACHE_MAX_TOTAL_ROWS >= 2_000_000,
+            "index cache row budget must exceed 200k scale (>= 2,000,000)"
+        );
+    }
+    let node = ConnectedViewNode::connect(owner.clone(), WORKSPACE);
+    let vq = ViewQueryClient::new(node.client.clone(), WORKSPACE);
+    assert!(
+        node.service.cache_stats().max_total_rows >= 2_000_000,
+        "store-side ViewQueryService cache must expose >= 2,000,000 row budget"
+    );
+
     // Build independent Ground-Truth Oracles for all 50,000 Works, 25,000 Rated Works,
     // and 10,200 Similar Clusters (20,530 leaf rows).
     let oracle_start = Instant::now();
-    let mut oracle_recent_ids: Vec<usize> = (0..NUM_WORKS).collect();
-    oracle_recent_ids.sort_by(|&ai, &bi| {
-        let a = &scale_works[ai];
-        let b = &scale_works[bi];
-        let day_cmp = match (&a.import_day, &b.import_day) {
-            (Some(da), Some(db)) => db.cmp(da),
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => Ordering::Equal,
-        };
-        let ts_cmp = match (a.latest_import_ms, b.latest_import_ms) {
-            (Some(ta), Some(tb)) => tb.cmp(&ta),
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => Ordering::Equal,
-        };
-        day_cmp.then(ts_cmp).then_with(|| a.work_id.cmp(&b.work_id))
-    });
+    let sort_recent_oracle = |works: &[ScaleWorkMeta]| -> Vec<usize> {
+        let mut ids: Vec<usize> = (0..works.len()).collect();
+        ids.sort_by(|&ai, &bi| {
+            let a = &works[ai];
+            let b = &works[bi];
+            let day_cmp = match (&a.import_day, &b.import_day) {
+                (Some(da), Some(db)) => db.cmp(da),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            };
+            let ts_cmp = match (a.latest_import_ms, b.latest_import_ms) {
+                (Some(ta), Some(tb)) => tb.cmp(&ta),
+                (Some(_), None) => Ordering::Less,
+                (None, Some(_)) => Ordering::Greater,
+                (None, None) => Ordering::Equal,
+            };
+            day_cmp.then(ts_cmp).then_with(|| a.work_id.cmp(&b.work_id))
+        });
+        ids
+    };
+    let sort_rated_oracle = |works: &[ScaleWorkMeta]| -> Vec<usize> {
+        let mut ids: Vec<usize> = (0..works.len())
+            .filter(|&i| works[i].rating100.is_some())
+            .collect();
+        ids.sort_by(|&ai, &bi| {
+            works[ai]
+                .title
+                .cmp(&works[bi].title)
+                .then_with(|| works[ai].work_id.cmp(&works[bi].work_id))
+        });
+        ids
+    };
 
-    let mut oracle_rated_ids: Vec<usize> = (0..NUM_WORKS)
-        .filter(|&i| scale_works[i].rating100.is_some())
-        .collect();
-    oracle_rated_ids.sort_by(|&ai, &bi| {
-        scale_works[ai]
-            .title
-            .cmp(&scale_works[bi].title)
-            .then_with(|| scale_works[ai].work_id.cmp(&scale_works[bi].work_id))
-    });
+    let oracle_recent_ids = sort_recent_oracle(&scale_works);
+    let mut oracle_rated_ids = sort_rated_oracle(&scale_works);
 
-    let sim_seed_1 = "e05-seed-0001";
     let build_similar_oracle = |seed: &str| -> Vec<String> {
         let mut keys: Vec<(i64, &str, i64, &str, String, &str, usize)> = scale_clusters
             .iter()
@@ -3532,40 +4677,18 @@ async fn e05_scale_benchmark_1m_items() {
     assert_eq!(oracle_sim_row_ids.len(), SIMILAR_FILES);
     let oracle_ms = elapsed_ms(oracle_start);
 
-    let builtin = presets::app_builtin_views_with_refs(&Default::default(), sim_seed_1.into());
-    let recent_spec = builtin
-        .iter()
-        .find(|p| p.id == "recent_imports")
-        .unwrap()
-        .spec
-        .clone();
-    let rated_spec = builtin
-        .iter()
-        .find(|p| p.id == "rated")
-        .unwrap()
-        .spec
-        .clone();
-    let similar_spec = builtin
-        .iter()
-        .find(|p| p.id == "similar")
-        .unwrap()
-        .spec
-        .clone();
-
-    let engine = library.view_engine();
-
     // ========================================================================
-    // Benchmark 1: `recent_imports` (Cold build + 20 warm rounds: initial, p1..10, p50, p100, back, locate_anchor)
+    // Benchmark 1: `recent_imports` via store-side `ViewQueryClient`
+    // (Cold build + 100-page full per-row Oracle verification + 100-sample warm P50/P95)
     // ========================================================================
     let t0 = Instant::now();
-    let recent_cold = engine
-        .query_spec(&recent_spec, ViewQueryRequest::default())
+    let recent_cold = vq
+        .query_view_page(&recent_spec, ViewQueryRequest::default(), &[])
         .await
         .unwrap();
     let recent_cold_ms = elapsed_ms(t0);
     assert_eq!(recent_cold.total_rows, NUM_WORKS as u64);
 
-    // Pre-walk to capture cursors for pages 1..10, page 50, page 100 AND verify zero duplicates + Oracle parity!
     let mut recent_page_cursors: Vec<(usize, String)> = Vec::new();
     let mut cur = recent_cold.next_cursor.clone();
     let mut prev_page_10_cursor = String::new();
@@ -3579,13 +4702,14 @@ async fn e05_scale_benchmark_1m_items() {
         if page_num <= 10 || page_num == 50 || page_num == 100 {
             recent_page_cursors.push((page_num, tok.clone()));
         }
-        let page = engine
-            .query_spec(
+        let page = vq
+            .query_view_page(
                 &recent_spec,
                 ViewQueryRequest {
                     cursor: Some(tok),
                     ..Default::default()
                 },
+                &[],
             )
             .await
             .unwrap();
@@ -3596,15 +4720,14 @@ async fn e05_scale_benchmark_1m_items() {
                 scale_works[oracle_recent_ids[start + i]].work_id,
                 "recent_imports Oracle mismatch on page {page_num}"
             );
-            if page_num <= 10 {
-                assert!(recent_seen.insert(row.row_id.clone()));
-            }
+            assert!(recent_seen.insert(row.row_id.clone()));
         }
         if page_num == 10 {
             prev_page_10_cursor = page.prev_cursor.clone().unwrap();
         }
         cur = page.next_cursor;
     }
+    assert_eq!(recent_seen.len(), 100 * DEFAULT_PAGE_SIZE as usize);
     let recent_cursor_p50 = recent_page_cursors
         .iter()
         .find(|(n, _)| *n == 50)
@@ -3627,8 +4750,8 @@ async fn e05_scale_benchmark_1m_items() {
 
     for _ in 0..BENCH_ROUNDS {
         let s = Instant::now();
-        let p = engine
-            .query_spec(&recent_spec, ViewQueryRequest::default())
+        let p = vq
+            .query_view_page(&recent_spec, ViewQueryRequest::default(), &[])
             .await
             .unwrap();
         recent_init_samples.push(elapsed_ms(s));
@@ -3637,13 +4760,14 @@ async fn e05_scale_benchmark_1m_items() {
         let s = Instant::now();
         let mut c = p.next_cursor;
         for _ in 2..=10 {
-            let np = engine
-                .query_spec(
+            let np = vq
+                .query_view_page(
                     &recent_spec,
                     ViewQueryRequest {
                         cursor: c,
                         ..Default::default()
                     },
+                    &[],
                 )
                 .await
                 .unwrap();
@@ -3652,13 +4776,14 @@ async fn e05_scale_benchmark_1m_items() {
         recent_p10_samples.push(elapsed_ms(s) / 9.0);
 
         let s = Instant::now();
-        let p50 = engine
-            .query_spec(
+        let p50 = vq
+            .query_view_page(
                 &recent_spec,
                 ViewQueryRequest {
                     cursor: Some(recent_cursor_p50.clone()),
                     ..Default::default()
                 },
+                &[],
             )
             .await
             .unwrap();
@@ -3666,13 +4791,14 @@ async fn e05_scale_benchmark_1m_items() {
         assert_eq!(p50.rows.len(), DEFAULT_PAGE_SIZE as usize);
 
         let s = Instant::now();
-        let p100 = engine
-            .query_spec(
+        let p100 = vq
+            .query_view_page(
                 &recent_spec,
                 ViewQueryRequest {
                     cursor: Some(recent_cursor_p100.clone()),
                     ..Default::default()
                 },
+                &[],
             )
             .await
             .unwrap();
@@ -3680,13 +4806,14 @@ async fn e05_scale_benchmark_1m_items() {
         assert_eq!(p100.rows.len(), DEFAULT_PAGE_SIZE as usize);
 
         let s = Instant::now();
-        let back = engine
-            .query_spec(
+        let back = vq
+            .query_view_page(
                 &recent_spec,
                 ViewQueryRequest {
                     cursor: Some(prev_page_10_cursor.clone()),
                     ..Default::default()
                 },
+                &[],
             )
             .await
             .unwrap();
@@ -3694,8 +4821,8 @@ async fn e05_scale_benchmark_1m_items() {
         assert_eq!(back.rows.len(), DEFAULT_PAGE_SIZE as usize);
 
         let s = Instant::now();
-        let anc = engine
-            .locate_anchor(
+        let anc = vq
+            .locate_view_anchor(
                 &recent_spec,
                 ItemQueryScope::All,
                 ViewAnchor {
@@ -3703,6 +4830,7 @@ async fn e05_scale_benchmark_1m_items() {
                     last_known_keys: None,
                 },
                 DEFAULT_PAGE_SIZE,
+                &[],
             )
             .await
             .unwrap();
@@ -3712,19 +4840,37 @@ async fn e05_scale_benchmark_1m_items() {
     }
 
     // ========================================================================
-    // Benchmark 2: `rated` (Cold build + 20 warm rounds: initial, p50, p100)
+    // Benchmark 2: `rated` (Honest cold SQL-pushed build on fresh Library +
+    // full 100-page Oracle verification + 100-sample warm P50/P95 via ViewQueryClient)
     // ========================================================================
+    let cold_rated_lib = Library::local(owner.clone(), WORKSPACE);
     let t0 = Instant::now();
-    let rated_cold = engine
+    let rated_true_cold = cold_rated_lib
+        .view_engine()
         .query_spec(&rated_spec, ViewQueryRequest::default())
         .await
         .unwrap();
     let rated_cold_ms = elapsed_ms(t0);
-    assert_eq!(rated_cold.total_rows, oracle_rated_ids.len() as u64);
-    for (i, row) in rated_cold.rows.iter().enumerate() {
+    assert_eq!(rated_true_cold.total_rows, oracle_rated_ids.len() as u64);
+    for (i, row) in rated_true_cold.rows.iter().enumerate() {
         assert_eq!(row.row_id, scale_works[oracle_rated_ids[i]].work_id);
     }
-    let mut r_cur = rated_cold.next_cursor.clone();
+    drop(cold_rated_lib);
+
+    // On store-side `ViewQueryService`, `rated` reuses the warm Work projection (0 extra full builds!)
+    let t0_warm_reuse = Instant::now();
+    let rated_rpc_p1 = vq
+        .query_view_page(&rated_spec, ViewQueryRequest::default(), &[])
+        .await
+        .unwrap();
+    let rated_warm_projection_reuse_ms = elapsed_ms(t0_warm_reuse);
+    assert_eq!(rated_rpc_p1.total_rows, oracle_rated_ids.len() as u64);
+    assert_eq!(
+        node.service.projection_stats().full_builds,
+        1,
+        "store-side rated query must reuse warm Work projection without a second full scan"
+    );
+    let mut r_cur = rated_rpc_p1.next_cursor.clone();
     let mut rated_cursor_p50 = String::new();
     let mut rated_cursor_p100 = String::new();
     for page_num in 2..=100usize {
@@ -3735,25 +4881,24 @@ async fn e05_scale_benchmark_1m_items() {
         if page_num == 100 {
             rated_cursor_p100 = tok.clone();
         }
-        let page = engine
-            .query_spec(
+        let page = vq
+            .query_view_page(
                 &rated_spec,
                 ViewQueryRequest {
                     cursor: Some(tok),
                     ..Default::default()
                 },
+                &[],
             )
             .await
             .unwrap();
-        if page_num == 50 || page_num == 100 {
-            let start = (page_num - 1) * DEFAULT_PAGE_SIZE as usize;
-            for (i, row) in page.rows.iter().enumerate() {
-                assert_eq!(
-                    row.row_id,
-                    scale_works[oracle_rated_ids[start + i]].work_id,
-                    "rated Oracle mismatch on page {page_num}"
-                );
-            }
+        let start = (page_num - 1) * DEFAULT_PAGE_SIZE as usize;
+        for (i, row) in page.rows.iter().enumerate() {
+            assert_eq!(
+                row.row_id,
+                scale_works[oracle_rated_ids[start + i]].work_id,
+                "rated Oracle mismatch on page {page_num}"
+            );
         }
         r_cur = page.next_cursor;
     }
@@ -3763,21 +4908,22 @@ async fn e05_scale_benchmark_1m_items() {
     let mut rated_p100_samples = Vec::with_capacity(BENCH_ROUNDS);
     for _ in 0..BENCH_ROUNDS {
         let s = Instant::now();
-        let p = engine
-            .query_spec(&rated_spec, ViewQueryRequest::default())
+        let p = vq
+            .query_view_page(&rated_spec, ViewQueryRequest::default(), &[])
             .await
             .unwrap();
         rated_init_samples.push(elapsed_ms(s));
         assert_eq!(p.rows.len(), DEFAULT_PAGE_SIZE as usize);
 
         let s = Instant::now();
-        let p50 = engine
-            .query_spec(
+        let p50 = vq
+            .query_view_page(
                 &rated_spec,
                 ViewQueryRequest {
                     cursor: Some(rated_cursor_p50.clone()),
                     ..Default::default()
                 },
+                &[],
             )
             .await
             .unwrap();
@@ -3785,13 +4931,14 @@ async fn e05_scale_benchmark_1m_items() {
         assert_eq!(p50.rows.len(), DEFAULT_PAGE_SIZE as usize);
 
         let s = Instant::now();
-        let p100 = engine
-            .query_spec(
+        let p100 = vq
+            .query_view_page(
                 &rated_spec,
                 ViewQueryRequest {
                     cursor: Some(rated_cursor_p100.clone()),
                     ..Default::default()
                 },
+                &[],
             )
             .await
             .unwrap();
@@ -3800,17 +4947,93 @@ async fn e05_scale_benchmark_1m_items() {
     }
 
     // ========================================================================
+    // Benchmark 2b: >200,000-row Compact Index Cache Residency Proof
+    // (Verify 250k+ resident sorted index rows stay cached with ZERO evictions!)
+    // ========================================================================
+    let extra_order_variants: Vec<Vec<ScopedOrder>> = vec![
+        vec![ScopedOrder::field(
+            std::iter::empty::<&str>(),
+            "work.title",
+            OrderDirection::Asc,
+        )],
+        vec![ScopedOrder::field(
+            std::iter::empty::<&str>(),
+            "work.title",
+            OrderDirection::Desc,
+        )],
+        vec![ScopedOrder::field(
+            std::iter::empty::<&str>(),
+            "work.latestImport",
+            OrderDirection::Asc,
+        )],
+        vec![
+            ScopedOrder::field(
+                std::iter::empty::<&str>(),
+                "work.rating100",
+                OrderDirection::Desc,
+            ),
+            ScopedOrder::field(
+                std::iter::empty::<&str>(),
+                "work.title",
+                OrderDirection::Asc,
+            ),
+        ],
+    ];
+    for orders in extra_order_variants {
+        let mut alt_spec = recent_spec.clone();
+        alt_spec.query.groups.clear();
+        alt_spec.query.orders = orders;
+        let alt_p1 = vq
+            .query_view_page(&alt_spec, ViewQueryRequest::default(), &[])
+            .await
+            .unwrap();
+        assert_eq!(alt_p1.total_rows, NUM_WORKS as u64);
+    }
+    let cache_over_200k = node.service.cache_stats();
+    assert!(
+        cache_over_200k.total_rows > 200_000,
+        "resident compact index rows must exceed 200,000 (got {})",
+        cache_over_200k.total_rows
+    );
+    assert_eq!(
+        cache_over_200k.evictions, 0,
+        "2M-row cache budget must hold >200k index rows with ZERO evictions"
+    );
+    // Re-querying `recent_imports` page 1 & page 100 must hit cache with ZERO additional misses!
+    let _ = vq
+        .query_view_page(&recent_spec, ViewQueryRequest::default(), &[])
+        .await
+        .unwrap();
+    let _ = vq
+        .query_view_page(
+            &recent_spec,
+            ViewQueryRequest {
+                cursor: Some(recent_cursor_p100.clone()),
+                ..Default::default()
+            },
+            &[],
+        )
+        .await
+        .unwrap();
+    let cache_after_recheck = node.service.cache_stats();
+    assert_eq!(
+        cache_after_recheck.misses, cache_over_200k.misses,
+        ">200k cached index must serve subsequent pages without evicting or rescanning"
+    );
+    assert!(cache_after_recheck.hits >= cache_over_200k.hits + 2);
+
+    // ========================================================================
     // Benchmark 3: `similar` (10,200 clusters, 5,200 same-band, 132-file cluster)
+    // (Cold build + full 100-page Oracle parity + 100-sample warm P50/P95)
     // ========================================================================
     let t0 = Instant::now();
-    let sim_cold = engine
-        .query_spec(&similar_spec, ViewQueryRequest::default())
+    let sim_cold = vq
+        .query_saved_view_page(saved_similar_id.clone(), ViewQueryRequest::default(), &[])
         .await
         .unwrap();
     let sim_cold_ms = elapsed_ms(t0);
     assert_eq!(sim_cold.total_rows, SIMILAR_FILES as u64);
 
-    // Verify 132-file cluster spans pages 1, 2, 3 cleanly with exact Oracle order and `continued_from_previous`!
     let mut s_cur = sim_cold.next_cursor.clone();
     let mut sim_seen = BTreeSet::new();
     let mut big_cluster_collected = Vec::new();
@@ -3835,37 +5058,33 @@ async fn e05_scale_benchmark_1m_items() {
         if page_num == 100 {
             sim_cursor_p100 = tok.clone();
         }
-        let page = engine
-            .query_spec(
-                &similar_spec,
+        let page = vq
+            .query_saved_view_page(
+                saved_similar_id.clone(),
                 ViewQueryRequest {
                     cursor: Some(tok),
                     ..Default::default()
                 },
+                &[],
             )
             .await
             .unwrap();
         let start = (page_num - 1) * DEFAULT_PAGE_SIZE as usize;
-        if page_num <= 10 || page_num == 50 || page_num == 100 {
-            for (i, row) in page.rows.iter().enumerate() {
-                assert_eq!(
-                    row.row_id,
-                    oracle_sim_row_ids[start + i],
-                    "similar Oracle mismatch on page {page_num}"
-                );
-                if page_num <= 10 {
-                    assert!(sim_seen.insert(row.row_id.clone()));
-                }
-                if page_num <= 4 {
-                    let m = unwrap_similar(&row.payload);
-                    if m.cluster.cluster_id == big_cluster_id {
-                        big_cluster_collected.push((m.file_id.clone(), m.clarity_rank));
-                    }
+        for (i, row) in page.rows.iter().enumerate() {
+            assert_eq!(
+                row.row_id,
+                oracle_sim_row_ids[start + i],
+                "similar Oracle mismatch on page {page_num}"
+            );
+            assert!(sim_seen.insert(row.row_id.clone()));
+            if page_num <= 4 {
+                let m = unwrap_similar(&row.payload);
+                if m.cluster.cluster_id == big_cluster_id {
+                    big_cluster_collected.push((m.file_id.clone(), m.clarity_rank));
                 }
             }
         }
         if page_num == 2 || page_num == 3 {
-            // Confirm `continued_from_previous == true` on the 132-file cluster continuation pages!
             assert!(
                 page.sections
                     .iter()
@@ -3887,8 +5106,8 @@ async fn e05_scale_benchmark_1m_items() {
         }
         s_cur = page.next_cursor;
     }
+    assert_eq!(sim_seen.len(), 100 * DEFAULT_PAGE_SIZE as usize);
 
-    // Verify all 132 files of the >= 129-file cluster matched exact Oracle order and 1..=132 clarity ranks!
     assert_eq!(big_cluster_collected.len(), BIG_CLUSTER_FILES);
     for (idx, (fid, rank)) in big_cluster_collected.iter().enumerate() {
         assert_eq!(fid, &scale_clusters[0].expected_ordered_file_ids[idx]);
@@ -3904,31 +5123,32 @@ async fn e05_scale_benchmark_1m_items() {
 
     for _ in 0..BENCH_ROUNDS {
         let s = Instant::now();
-        let p1 = engine
-            .query_spec(&similar_spec, ViewQueryRequest::default())
+        let p1 = vq
+            .query_saved_view_page(saved_similar_id.clone(), ViewQueryRequest::default(), &[])
             .await
             .unwrap();
         sim_init_samples.push(elapsed_ms(s));
 
-        // Expand all 3 pages of the 132-file cluster cleanly.
         let s = Instant::now();
-        let p2 = engine
-            .query_spec(
-                &similar_spec,
+        let p2 = vq
+            .query_saved_view_page(
+                saved_similar_id.clone(),
                 ViewQueryRequest {
                     cursor: p1.next_cursor,
                     ..Default::default()
                 },
+                &[],
             )
             .await
             .unwrap();
-        let p3 = engine
-            .query_spec(
-                &similar_spec,
+        let p3 = vq
+            .query_saved_view_page(
+                saved_similar_id.clone(),
                 ViewQueryRequest {
                     cursor: p2.next_cursor,
                     ..Default::default()
                 },
+                &[],
             )
             .await
             .unwrap();
@@ -3936,13 +5156,14 @@ async fn e05_scale_benchmark_1m_items() {
         assert_eq!(p3.rows.len(), DEFAULT_PAGE_SIZE as usize);
 
         let s = Instant::now();
-        let p50 = engine
-            .query_spec(
-                &similar_spec,
+        let p50 = vq
+            .query_saved_view_page(
+                saved_similar_id.clone(),
                 ViewQueryRequest {
                     cursor: Some(sim_cursor_p50.clone()),
                     ..Default::default()
                 },
+                &[],
             )
             .await
             .unwrap();
@@ -3950,13 +5171,14 @@ async fn e05_scale_benchmark_1m_items() {
         assert_eq!(p50.rows.len(), DEFAULT_PAGE_SIZE as usize);
 
         let s = Instant::now();
-        let p100 = engine
-            .query_spec(
-                &similar_spec,
+        let p100 = vq
+            .query_saved_view_page(
+                saved_similar_id.clone(),
                 ViewQueryRequest {
                     cursor: Some(sim_cursor_p100.clone()),
                     ..Default::default()
                 },
+                &[],
             )
             .await
             .unwrap();
@@ -3964,13 +5186,14 @@ async fn e05_scale_benchmark_1m_items() {
         assert_eq!(p100.rows.len(), DEFAULT_PAGE_SIZE as usize);
 
         let s = Instant::now();
-        let back = engine
-            .query_spec(
-                &similar_spec,
+        let back = vq
+            .query_saved_view_page(
+                saved_similar_id.clone(),
                 ViewQueryRequest {
                     cursor: Some(sim_prev_p10.clone()),
                     ..Default::default()
                 },
+                &[],
             )
             .await
             .unwrap();
@@ -3978,15 +5201,16 @@ async fn e05_scale_benchmark_1m_items() {
         assert_eq!(back.rows.len(), DEFAULT_PAGE_SIZE as usize);
 
         let s = Instant::now();
-        let anc = engine
-            .locate_anchor(
-                &similar_spec,
+        let anc = vq
+            .locate_saved_view_anchor(
+                saved_similar_id.clone(),
                 ItemQueryScope::All,
                 ViewAnchor {
                     row_id: deep_band_anchor_row_id.clone(),
                     last_known_keys: None,
                 },
                 DEFAULT_PAGE_SIZE,
+                &[],
             )
             .await
             .unwrap();
@@ -3998,119 +5222,477 @@ async fn e05_scale_benchmark_1m_items() {
         );
     }
 
-    // Explicit `re_randomize` with a brand-new seed -> verify fresh Oracle parity & measure latency!
-    let sim_seed_2 = "e05-seed-0002";
-    let mut similar_rerand = similar_spec.clone();
-    for ord in &mut similar_rerand.query.orders {
-        if let OrderKind::Random { seed } = &mut ord.kind {
-            *seed = sim_seed_2.into();
+    // ========================================================================
+    // Benchmark 4: Incremental Post-Rating & Post-Import Delta Refresh +
+    // Concurrent Imports During 100-Page Scrolling (ZERO Full Cold Rebuilds!)
+    // ========================================================================
+    let proj_before_inc = node.service.projection_stats();
+    assert_eq!(
+        proj_before_inc.full_builds, 2,
+        "only 1 Works + 1 Similar cold build before incremental benchmarks"
+    );
+
+    // 4a) 20 rounds of post-rating incremental delta refresh on real CRDT Works in the 1M-item DB:
+    let mut post_rating_recent_samples = Vec::with_capacity(INCREMENTAL_ROUNDS);
+    let mut post_rating_rated_samples = Vec::with_capacity(INCREMENTAL_ROUNDS);
+    for round in 0..INCREMENTAL_ROUNDS {
+        let w_idx = NUM_BULK_WORKS + (round % NUM_CRDT_WORKS);
+        let wid = scale_works[w_idx].work_id.clone();
+        let new_stars: u8 = if scale_works[w_idx].rating100.is_some() {
+            0 // clear rating -> exits `rated`!
+        } else {
+            5 // 5 stars -> enters `rated`!
+        };
+        let new_rating = if new_stars == 0 {
+            None
+        } else {
+            Some(i64::from(new_stars) * 20)
+        };
+        library
+            .catalog()
+            .patch_work_metadata(
+                &wid,
+                &WorkMetadataPatch::for_stars(new_stars).unwrap(),
+                None,
+                None,
+            )
+            .await
+            .unwrap();
+        scale_works[w_idx].rating100 = new_rating;
+        oracle_rated_ids = sort_rated_oracle(&scale_works);
+
+        let s_recent = Instant::now();
+        let r_p1 = vq
+            .query_view_page(&recent_spec, ViewQueryRequest::default(), &[])
+            .await
+            .unwrap();
+        post_rating_recent_samples.push(elapsed_ms(s_recent));
+        assert_eq!(r_p1.total_rows, scale_works.len() as u64);
+
+        let s_rated = Instant::now();
+        let rated_p1 = vq
+            .query_view_page(&rated_spec, ViewQueryRequest::default(), &[])
+            .await
+            .unwrap();
+        post_rating_rated_samples.push(elapsed_ms(s_rated));
+        assert_eq!(rated_p1.total_rows, oracle_rated_ids.len() as u64);
+
+        let pstats = node.service.projection_stats();
+        assert_eq!(
+            pstats.full_builds, proj_before_inc.full_builds,
+            "round {round}: post-rating refresh must NEVER trigger a full cold rebuild"
+        );
+        assert_eq!(pstats.last_incremental_entities_updated, 1);
+    }
+
+    // 4b) 20 rounds of post-import incremental delta refresh (new Work+Artifact+File at top of `recent_imports`):
+    let mut post_import_delta_samples = Vec::with_capacity(INCREMENTAL_ROUNDS);
+    let future_import_base_ms = shanghai_ms(2026, 6, 1, 10, 0, 0);
+    for round in 0..INCREMENTAL_ROUNDS {
+        let ts = future_import_base_ms + (round as i64) * 2_000;
+        let title = format!("Live Incremental Import {round:03}");
+        let (ow, _, _) = seed_work(
+            &library,
+            &title,
+            Some(100),
+            None,
+            vec![ArtifactSeed {
+                title: "inc-img",
+                media_kind: "image",
+                media_mime: "image/jpeg",
+                media_role: "primary",
+                page_ordinal: 1,
+                latest_import_ms: Some(ts),
+                first_import_ms: None,
+                reps: vec![("inc.jpg", "original", true, 4096)],
+            }],
+        )
+        .await;
+        let new_wid = ow.work_id.clone();
+        scale_works.push(ScaleWorkMeta {
+            work_id: new_wid.clone(),
+            title,
+            rating100: Some(100),
+            latest_import_ms: Some(ts),
+            import_day: Some(oracle_shanghai_day(ts)),
+            has_video: false,
+        });
+
+        let s_imp = Instant::now();
+        let p1 = vq
+            .query_view_page(&recent_spec, ViewQueryRequest::default(), &[])
+            .await
+            .unwrap();
+        post_import_delta_samples.push(elapsed_ms(s_imp));
+        assert_eq!(p1.total_rows, scale_works.len() as u64);
+        assert_eq!(
+            p1.rows[0].row_id, new_wid,
+            "newly imported Work must appear immediately at row 0"
+        );
+        let pstats = node.service.projection_stats();
+        assert_eq!(
+            pstats.full_builds, proj_before_inc.full_builds,
+            "round {round}: post-import refresh must NEVER trigger a full cold rebuild"
+        );
+        assert_eq!(pstats.last_incremental_entities_updated, 1);
+    }
+
+    // 4c) Concurrent background imports DURING 100-page scrolling over `ViewQueryClient`:
+    const CONCURRENT_IMPORT_COUNT: usize = 12;
+    let bg_owner = owner.clone();
+    let concurrent_base_ms = shanghai_ms(2026, 6, 2, 10, 0, 0);
+    let bg_importer = tokio::spawn(async move {
+        let bg_lib = Library::local(bg_owner, WORKSPACE);
+        let mut added = Vec::with_capacity(CONCURRENT_IMPORT_COUNT);
+        for i in 0..CONCURRENT_IMPORT_COUNT {
+            let ts = concurrent_base_ms + (i as i64) * 2_000;
+            let title = format!("Concurrent Scroll Import {i:02}");
+            let (ow, _, _) = seed_work(
+                &bg_lib,
+                &title,
+                Some(80),
+                None,
+                vec![ArtifactSeed {
+                    title: "cs-img",
+                    media_kind: "image",
+                    media_mime: "image/jpeg",
+                    media_role: "primary",
+                    page_ordinal: 1,
+                    latest_import_ms: Some(ts),
+                    first_import_ms: None,
+                    reps: vec![("cs.jpg", "original", true, 2048)],
+                }],
+            )
+            .await;
+            added.push(ScaleWorkMeta {
+                work_id: ow.work_id,
+                title,
+                rating100: Some(80),
+                latest_import_ms: Some(ts),
+                import_day: Some(oracle_shanghai_day(ts)),
+                has_video: false,
+            });
+            tokio::time::sleep(Duration::from_millis(12)).await;
+        }
+        added
+    });
+
+    let mut concurrent_pages_scrolled = 0usize;
+    let mut concurrent_aborts_relocated = 0usize;
+    let mut scroll_cursor: Option<String> = None;
+    let mut last_anchor_id: Option<String> = None;
+    while concurrent_pages_scrolled < 100 {
+        match vq
+            .query_view_page(
+                &recent_spec,
+                ViewQueryRequest {
+                    cursor: scroll_cursor.clone(),
+                    ..Default::default()
+                },
+                &[],
+            )
+            .await
+        {
+            Ok(page) => {
+                assert_eq!(page.rows.len(), DEFAULT_PAGE_SIZE as usize);
+                last_anchor_id = Some(page.rows.last().unwrap().row_id.clone());
+                scroll_cursor = page.next_cursor;
+                concurrent_pages_scrolled += 1;
+            }
+            Err(err) if err.code == ErrorCode::Aborted => {
+                concurrent_aborts_relocated += 1;
+                if let Some(ref anchor_id) = last_anchor_id {
+                    let relocated = loop {
+                        match vq
+                            .locate_view_anchor(
+                                &recent_spec,
+                                ItemQueryScope::All,
+                                ViewAnchor {
+                                    row_id: anchor_id.clone(),
+                                    last_known_keys: None,
+                                },
+                                DEFAULT_PAGE_SIZE,
+                                &[],
+                            )
+                            .await
+                        {
+                            Ok(p) => break p,
+                            Err(e) if e.code == ErrorCode::Aborted => continue,
+                            Err(e) => panic!("unexpected relocate error: {e}"),
+                        }
+                    };
+                    assert_eq!(relocated.anchor_exact, Some(true));
+                    scroll_cursor = relocated.next_cursor;
+                } else {
+                    scroll_cursor = None;
+                }
+            }
+            Err(err) => panic!("unexpected error during concurrent scroll: {err}"),
         }
     }
-    let oracle_sim_rerand = build_similar_oracle(sim_seed_2);
-    let t_rerand = Instant::now();
-    let rerand_p1 = engine
-        .query_spec(&similar_rerand, ViewQueryRequest::default())
-        .await
-        .unwrap();
-    let rerand_ms = elapsed_ms(t_rerand);
-    for (i, row) in rerand_p1.rows.iter().enumerate() {
-        assert_eq!(row.row_id, oracle_sim_rerand[i]);
+    let concurrent_added = bg_importer.await.unwrap();
+    scale_works.extend(concurrent_added);
+
+    // Verify 100% Oracle parity across ALL 100 pages after concurrent imports settled, with ZERO full rebuilds!
+    let oracle_recent_after_concurrent = sort_recent_oracle(&scale_works);
+    let mut c_cur: Option<String> = None;
+    for page_num in 1..=100usize {
+        let page = vq
+            .query_view_page(
+                &recent_spec,
+                ViewQueryRequest {
+                    cursor: c_cur,
+                    ..Default::default()
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        assert_eq!(page.total_rows, scale_works.len() as u64);
+        let start = (page_num - 1) * DEFAULT_PAGE_SIZE as usize;
+        for (i, row) in page.rows.iter().enumerate() {
+            assert_eq!(
+                row.row_id,
+                scale_works[oracle_recent_after_concurrent[start + i]].work_id,
+                "post-concurrent-import Oracle mismatch on page {page_num}"
+            );
+        }
+        c_cur = page.next_cursor;
     }
-    // Check a deep page inside the 5,200-cluster same-band partition changed order deterministically!
-    let rerand_anchor_target = oracle_sim_rerand[50 * DEFAULT_PAGE_SIZE as usize].clone();
-    assert_ne!(
-        rerand_anchor_target,
-        oracle_sim_row_ids[50 * DEFAULT_PAGE_SIZE as usize],
-        "re_randomize must change cluster ordering inside the 5,200-cluster same-band partition"
+    let proj_after_inc = node.service.projection_stats();
+    assert_eq!(
+        proj_after_inc.full_builds, proj_before_inc.full_builds,
+        "concurrent imports + 100-page scroll must NEVER trigger a full cold rebuild"
     );
-    let rerand_deep = engine
-        .locate_anchor(
-            &similar_rerand,
-            ItemQueryScope::All,
-            ViewAnchor {
-                row_id: rerand_anchor_target.clone(),
-                last_known_keys: None,
-            },
-            DEFAULT_PAGE_SIZE,
-        )
+    assert!(proj_after_inc.incremental_updates > proj_before_inc.incremental_updates);
+
+    // ========================================================================
+    // Benchmark 3b: 100-Sample Persisted `ViewStore` Re-Randomize (`G02`/`E05`)
+    // (Real `ViewStore::replace` seed save + `ViewQueryClient::query_saved_view_page`
+    //  reload, P95 <= 1s, ZERO full Similar cluster rebuilds!)
+    // ========================================================================
+    // First bring Similar projection up to the post-import `change_head` cleanly (0 clusters affected).
+    let _ = vq
+        .query_saved_view_page(saved_similar_id.clone(), ViewQueryRequest::default(), &[])
         .await
         .unwrap();
-    assert_eq!(rerand_deep.anchor_exact, Some(true));
+    let proj_before_rerand = node.service.projection_stats();
     assert_eq!(
-        rerand_deep.rows[rerand_deep.anchor_index.unwrap()].row_id,
-        rerand_anchor_target
+        proj_before_rerand.full_builds, proj_before_inc.full_builds,
+        "syncing Similar across unrelated Work imports must remain incremental (0 full rebuilds)"
+    );
+
+    let mut sim_rerand_samples = Vec::with_capacity(BENCH_ROUNDS);
+    let mut final_persisted_seed = String::new();
+    for round in 0..BENCH_ROUNDS {
+        let new_seed = format!("e05-persisted-seed-{round:04}");
+        let t_rr = Instant::now();
+        let mut rec = library
+            .view_store()
+            .get(saved_similar_id.clone())
+            .await
+            .unwrap();
+        for ord in &mut rec.spec.query.orders {
+            if let OrderKind::Random { seed } = &mut ord.kind {
+                *seed = new_seed.clone();
+            }
+        }
+        let ver = library.state().await.unwrap().applied_version;
+        library
+            .view_store()
+            .replace(new_id(), Some(ver), rec)
+            .await
+            .unwrap();
+        let rr_p1 = vq
+            .query_saved_view_page(saved_similar_id.clone(), ViewQueryRequest::default(), &[])
+            .await
+            .unwrap();
+        sim_rerand_samples.push(elapsed_ms(t_rr));
+        assert_eq!(rr_p1.total_rows, SIMILAR_FILES as u64);
+
+        if round == 0 || round == BENCH_ROUNDS - 1 {
+            let oracle_rr = build_similar_oracle(&new_seed);
+            for (i, row) in rr_p1.rows.iter().enumerate() {
+                assert_eq!(row.row_id, oracle_rr[i]);
+            }
+            let deep_target = oracle_rr[50 * DEFAULT_PAGE_SIZE as usize].clone();
+            assert_ne!(
+                deep_target,
+                oracle_sim_row_ids[50 * DEFAULT_PAGE_SIZE as usize],
+                "persisted re-randomize must change cluster order in 5,200-cluster same-band partition"
+            );
+            let deep_page = vq
+                .locate_saved_view_anchor(
+                    saved_similar_id.clone(),
+                    ItemQueryScope::All,
+                    ViewAnchor {
+                        row_id: deep_target.clone(),
+                        last_known_keys: None,
+                    },
+                    DEFAULT_PAGE_SIZE,
+                    &[],
+                )
+                .await
+                .unwrap();
+            assert_eq!(deep_page.anchor_exact, Some(true));
+            assert_eq!(
+                deep_page.rows[deep_page.anchor_index.unwrap()].row_id,
+                deep_target
+            );
+        }
+        final_persisted_seed = new_seed;
+    }
+    let sim_rerand_p50_ms = percentile_ms(&sim_rerand_samples, 0.50);
+    let sim_rerand_p95_ms = percentile_ms(&sim_rerand_samples, 0.95);
+    assert!(
+        sim_rerand_p95_ms <= 1000.0,
+        "E05 gate violated: persisted re-randomize P95 {sim_rerand_p95_ms} ms > 1000 ms"
+    );
+    let proj_after_rerand = node.service.projection_stats();
+    assert_eq!(
+        proj_after_rerand.full_builds, proj_before_rerand.full_builds,
+        "100 persisted re-randomize saves must NEVER trigger full Similar cluster rebuilds"
+    );
+    assert!(
+        proj_after_rerand.incremental_updates
+            >= proj_before_rerand.incremental_updates + BENCH_ROUNDS as u64
     );
 
     // ========================================================================
-    // Benchmark 4: `CatalogSearch/Readiness` & bounded search warmup probe
+    // Benchmark 5: `CatalogSearch/Readiness`, Full Search Warmup & 100-Sample Search P95
     // ========================================================================
     let t_ready = Instant::now();
     let readiness_before = library.catalog().search_readiness().await.unwrap();
     let readiness_ms = elapsed_ms(t_ready);
     assert!(!readiness_before.index_caught_up);
 
-    // Run bounded warmup turns (within a strict 10-second budget) to verify incremental non-blocking
-    // search warmup works cleanly on the 1M-item database without exhausting time budget.
-    let warmup_budget = Duration::from_secs(10);
+    // Run bounded warmup steps cleanly until `search_readiness()` reports fully caught up!
+    let warmup_safety_cap = Duration::from_secs(600);
     let warmup_start = Instant::now();
     let mut warmup_steps = 0u32;
     let mut last_step_ready = false;
-    while warmup_start.elapsed() < warmup_budget {
+    while warmup_start.elapsed() < warmup_safety_cap {
         let step = library.catalog().step_search_warmup().await.unwrap();
         warmup_steps += 1;
         last_step_ready = step.ready;
         if step.ready || !step.progressed {
             break;
         }
+        tokio::task::yield_now().await;
     }
     let warmup_elapsed_ms = elapsed_ms(warmup_start);
     let readiness_after = library.catalog().search_readiness().await.unwrap();
-
-    // If search warmup completed within the budget, also measure `Catalog::search` P50/P95!
-    let (search_p50_ms, search_p95_ms, search_hits_found) = if last_step_ready {
-        let mut search_samples = Vec::with_capacity(BENCH_ROUNDS);
-        let mut hits_found = 0usize;
-        for _ in 0..BENCH_ROUNDS {
-            let s = Instant::now();
-            let sp = library
-                .catalog()
-                .search(SearchRequest {
-                    text: "重庆夜景".into(),
-                    scope: ItemQueryScope::All,
-                    predicate: Default::default(),
-                    after: String::new(),
-                    limit: 20,
-                })
-                .await
-                .unwrap();
-            search_samples.push(elapsed_ms(s));
-            hits_found = sp.hits.len();
-            assert!(
-                sp.hits.iter().any(|h| h.item_id == anchor_work_id),
-                "Catalog::search must find anchor work `重庆夜景 Scale Anchor 25000`"
-            );
-        }
-        (
-            Some(percentile_ms(&search_samples, 0.50)),
-            Some(percentile_ms(&search_samples, 0.95)),
-            Some(hits_found),
-        )
-    } else {
-        (None, None, None)
-    };
-
-    let cache_stats = engine.cache_stats();
     assert!(
-        cache_stats.hits >= 200,
-        "warm pagination must hit version-bound LRU cache (got {cache_stats:?})"
+        last_step_ready && readiness_after.is_fully_ready(),
+        "search warmup must complete cleanly on 1M-item DB (steps={warmup_steps}, elapsed_ms={warmup_elapsed_ms}, readiness={readiness_after:?})"
     );
+
+    let mut search_samples = Vec::with_capacity(BENCH_ROUNDS);
+    let mut search_hits_found = 0usize;
+    for _ in 0..BENCH_ROUNDS {
+        let s = Instant::now();
+        let sp = library
+            .catalog()
+            .search(SearchRequest {
+                text: "重庆夜景".into(),
+                scope: ItemQueryScope::All,
+                predicate: Default::default(),
+                after: String::new(),
+                limit: 20,
+            })
+            .await
+            .unwrap();
+        search_samples.push(elapsed_ms(s));
+        search_hits_found = sp.hits.len();
+        assert!(
+            sp.hits.iter().any(|h| h.item_id == anchor_work_id),
+            "Catalog::search must find anchor work `重庆夜景 Scale Anchor 25000`"
+        );
+    }
+    // Also verify pinyin query hits the exact anchor Work on the 1M-item DB!
+    let pinyin_sp = library
+        .catalog()
+        .search(SearchRequest {
+            text: "chongqing".into(),
+            scope: ItemQueryScope::All,
+            predicate: Default::default(),
+            after: String::new(),
+            limit: 20,
+        })
+        .await
+        .unwrap();
+    assert!(pinyin_sp.hits.iter().any(|h| h.item_id == anchor_work_id));
+
+    let cache_stats = node.service.cache_stats();
+    let proj_stats = node.service.projection_stats();
+    assert!(
+        cache_stats.hits >= 1_000,
+        "100-sample warm pagination must hit version-bound LRU cache (got {cache_stats:?})"
+    );
+
+    // ========================================================================
+    // Benchmark 6: Fresh `Owner::open_existing` Restart Reload Check (`G02`)
+    // ========================================================================
+    node.close().await;
+    drop(library);
+    owner.close().await.unwrap();
+
+    let t_reload = Instant::now();
+    let reopened_owner = Owner::open_existing(&url).await.unwrap();
+    let reopened_lib = Library::local(reopened_owner.clone(), WORKSPACE);
+    let reloaded_rec = reopened_lib
+        .view_store()
+        .get(saved_similar_id.clone())
+        .await
+        .unwrap();
+    assert!(
+        reloaded_rec
+            .spec
+            .query
+            .orders
+            .iter()
+            .any(|o| matches!(&o.kind, OrderKind::Random { seed } if seed == &final_persisted_seed)),
+        "reopened Owner MUST preserve final persisted similar seed `{final_persisted_seed}`"
+    );
+    let oracle_final_sim = build_similar_oracle(&final_persisted_seed);
+    let reloaded_p1 = reopened_lib
+        .view_engine()
+        .query_view(saved_similar_id.clone(), ViewQueryRequest::default())
+        .await
+        .unwrap();
+    let fresh_reload_ms = elapsed_ms(t_reload);
+    for (i, row) in reloaded_p1.rows.iter().enumerate() {
+        assert_eq!(row.row_id, oracle_final_sim[i]);
+    }
+    let final_deep_target = oracle_final_sim[50 * DEFAULT_PAGE_SIZE as usize].clone();
+    let reloaded_deep = reopened_lib
+        .view_engine()
+        .locate_anchor(
+            &reloaded_rec.spec,
+            ItemQueryScope::All,
+            ViewAnchor {
+                row_id: final_deep_target.clone(),
+                last_known_keys: None,
+            },
+            DEFAULT_PAGE_SIZE,
+        )
+        .await
+        .unwrap();
+    assert_eq!(reloaded_deep.anchor_exact, Some(true));
+    assert_eq!(
+        reloaded_deep.rows[reloaded_deep.anchor_index.unwrap()].row_id,
+        final_deep_target
+    );
+    drop(reopened_lib);
+    reopened_owner.close().await.unwrap();
 
     let telemetry: Value = json!({
         "benchmark": "e05_scale_benchmark_1m_items",
         "dataset": {
-            "total_items": state.item_count,
+            "initial_total_items": state.item_count,
             "works": NUM_WORKS,
-            "rated_works": oracle_rated_ids.len(),
+            "crdt_works": NUM_CRDT_WORKS,
+            "rated_works_initial": NUM_WORKS / 2,
             "artifacts": NUM_ARTIFACTS,
             "files": NUM_FILES,
             "directories": NUM_DIRS,
@@ -4123,11 +5705,24 @@ async fn e05_scale_benchmark_1m_items() {
             "oracle_build_ms": oracle_ms,
         },
         "rounds": BENCH_ROUNDS,
+        "incremental_rounds": INCREMENTAL_ROUNDS,
         "cache_stats": {
             "hits": cache_stats.hits,
             "misses": cache_stats.misses,
             "entries": cache_stats.entries,
             "evictions": cache_stats.evictions,
+            "total_rows_final": cache_stats.total_rows,
+            "max_total_rows": cache_stats.max_total_rows,
+            "over_200k_resident_rows_verified": cache_over_200k.total_rows,
+            "over_200k_evictions": cache_over_200k.evictions,
+        },
+        "projection_stats": {
+            "full_builds": proj_stats.full_builds,
+            "incremental_updates": proj_stats.incremental_updates,
+            "projection_reuses": proj_stats.projection_reuses,
+            "incremental_entities_updated": proj_stats.incremental_entities_updated,
+            "work_projections": proj_stats.work_projections,
+            "similar_projections": proj_stats.similar_projections,
         },
         "recent_imports": {
             "cold_index_and_page1_ms": recent_cold_ms,
@@ -4143,15 +5738,24 @@ async fn e05_scale_benchmark_1m_items() {
             "backward_page_p95_ms": percentile_ms(&recent_back_samples, 0.95),
             "locate_anchor_p50_ms": percentile_ms(&recent_anchor_samples, 0.50),
             "locate_anchor_p95_ms": percentile_ms(&recent_anchor_samples, 0.95),
+            "incremental_post_rating_p50_ms": percentile_ms(&post_rating_recent_samples, 0.50),
+            "incremental_post_rating_p95_ms": percentile_ms(&post_rating_recent_samples, 0.95),
+            "incremental_post_import_p50_ms": percentile_ms(&post_import_delta_samples, 0.50),
+            "incremental_post_import_p95_ms": percentile_ms(&post_import_delta_samples, 0.95),
+            "concurrent_scroll_pages": concurrent_pages_scrolled,
+            "concurrent_aborts_relocated": concurrent_aborts_relocated,
         },
         "rated": {
-            "cold_index_and_page1_ms": rated_cold_ms,
+            "cold_sql_pushed_index_and_page1_ms": rated_cold_ms,
+            "warm_projection_reuse_ms": rated_warm_projection_reuse_ms,
             "initial_page_p50_ms": percentile_ms(&rated_init_samples, 0.50),
             "initial_page_p95_ms": percentile_ms(&rated_init_samples, 0.95),
             "page_50_p50_ms": percentile_ms(&rated_p50_samples, 0.50),
             "page_50_p95_ms": percentile_ms(&rated_p50_samples, 0.95),
             "page_100_p50_ms": percentile_ms(&rated_p100_samples, 0.50),
             "page_100_p95_ms": percentile_ms(&rated_p100_samples, 0.95),
+            "incremental_post_rating_p50_ms": percentile_ms(&post_rating_rated_samples, 0.50),
+            "incremental_post_rating_p95_ms": percentile_ms(&post_rating_rated_samples, 0.95),
         },
         "similar": {
             "cold_index_and_page1_ms": sim_cold_ms,
@@ -4167,22 +5771,23 @@ async fn e05_scale_benchmark_1m_items() {
             "backward_page_p95_ms": percentile_ms(&sim_back_samples, 0.95),
             "locate_anchor_deep_band_p50_ms": percentile_ms(&sim_anchor_samples, 0.50),
             "locate_anchor_deep_band_p95_ms": percentile_ms(&sim_anchor_samples, 0.95),
-            "re_randomize_cold_ms": rerand_ms,
+            "persisted_re_randomize_p50_ms": sim_rerand_p50_ms,
+            "persisted_re_randomize_p95_ms": sim_rerand_p95_ms,
+            "fresh_owner_reload_after_rerand_ms": fresh_reload_ms,
         },
         "search_readiness": {
             "probe_ms": readiness_ms,
-            "warmup_steps_in_10s_budget": warmup_steps,
+            "warmup_steps": warmup_steps,
             "warmup_elapsed_ms": warmup_elapsed_ms,
-            "ready_after_budget": last_step_ready,
-            "building_after_budget": readiness_after.building,
-            "search_p50_ms": search_p50_ms,
-            "search_p95_ms": search_p95_ms,
+            "ready_after_warmup": readiness_after.is_fully_ready(),
+            "building_after_warmup": readiness_after.building,
+            "search_p50_ms": percentile_ms(&search_samples, 0.50),
+            "search_p95_ms": percentile_ms(&search_samples, 0.95),
             "search_hits_found": search_hits_found,
         },
     });
     println!("{}", serde_json::to_string_pretty(&telemetry).unwrap());
 
-    owner.close().await.unwrap();
     let db_path_copy = db_path.clone();
     drop(dir);
     assert!(

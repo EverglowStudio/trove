@@ -50,6 +50,7 @@ weft-storage = { git = "https://github.com/EverglowStudio/weft.git", rev = "ee63
 
 [dev-dependencies]
 futures = "0.3"
+trove-ui = { path = "../../crates/trove-ui" }
 weft-plugin-sdk = { git = "https://github.com/EverglowStudio/weft.git", rev = "ee63af493084a4fd53d9d3d0fede2b80ac09a0b1" }
 
 [profile.dev]

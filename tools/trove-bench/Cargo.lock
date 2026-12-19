@@ -4299,6 +4299,7 @@ dependencies = [
  "trove-core",
  "trove-host",
  "trove-management",
+ "trove-ui",
  "url",
  "uuid",
  "web-time",
@@ -4499,6 +4500,26 @@ dependencies = [
  "weft-route",
  "weft-storage",
  "weft-writeback",
+]
+
+[[package]]
+name = "trove-ui"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "futures",
+ "rust-runtime",
+ "rust-state",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+ "trove-core",
+ "trove-management",
+ "uuid",
+ "web-time",
+ "weft-core",
+ "weft-ui",
 ]
 
 [[package]]
