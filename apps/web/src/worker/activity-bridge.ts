@@ -184,6 +184,8 @@ export interface RustJobRowState {
   readonly supports_resume: boolean;
   readonly supports_cancel: boolean;
   readonly supports_retry: boolean;
+  readonly server_can_pause?: boolean;
+  readonly server_can_resume?: boolean;
   readonly error_id?: string;
 }
 
@@ -453,6 +455,10 @@ function parseSafeNonNegativeInt(value: unknown): number | null {
 function parseOptionalString(value: unknown): string | null {
   if (typeof value !== "string") return null;
   return value.length > 0 ? value : null;
+}
+
+function parseStrictBool(value: unknown): boolean {
+  return value === true;
 }
 
 function isTerminalState(state: ObservedJobState): boolean {
@@ -970,8 +976,9 @@ export function mapWireJobToRustRow(
 
   const targetsKnown = parseSafeNonNegativeInt(getField(raw, "targets")) ?? 0;
   const errorId = parseOptionalString(getField(raw, "errorId", "error_id"));
-  const serverCanPause = Boolean(getField(raw, "canPause", "can_pause") ?? false);
-  const serverCanResume = Boolean(getField(raw, "canResume", "can_resume") ?? false);
+  // Fail-closed strict boolean check: reject truthy non-booleans like `"false"`, `1`, `{}`!
+  const serverCanPause = parseStrictBool(getField(raw, "canPause", "can_pause"));
+  const serverCanResume = parseStrictBool(getField(raw, "canResume", "can_resume"));
   const canPause =
     !isTerminalState(state) && (state === "pending" || state === "running") && serverCanPause;
   const canResume = !isTerminalState(state) && state === "paused" && serverCanResume;
@@ -1019,10 +1026,12 @@ export function mapWireJobToRustRow(
     supports_cancel: !isTerminalState(state) && state !== "unobserved",
     // Real `Job` proto carries no replay parameters for `StartJob` — NEVER advertise bare retry!
     supports_retry: false,
+    server_can_pause: serverCanPause,
+    server_can_resume: serverCanResume,
     ...(errorId !== null ? { error_id: errorId } : {}),
   };
 
-  return { row, capabilities: { canPause, canResume } };
+  return { row, capabilities: { canPause: serverCanPause, canResume: serverCanResume } };
 }
 
 /**
@@ -1397,15 +1406,27 @@ export function parseAndProjectRustActivitySnapshot(
   const jobs: JobRowState[] = (parsed.jobs ?? []).map((job) => {
     const state = job.progress.state;
     const terminal = isTerminalState(state);
+    const rawJob = job as JobRowState & {
+      readonly server_can_pause?: boolean;
+      readonly server_can_resume?: boolean;
+    };
     const authCaps = hasAuthoritativeLookup
       ? options.getAuthoritativeJobCapabilities!(job.run_command_id)
       : null;
+    const rustCanPause =
+      typeof rawJob.server_can_pause === "boolean"
+        ? rawJob.server_can_pause === true && job.supports_pause === true
+        : job.supports_pause === true && (job.can_pause ?? true);
+    const rustCanResume =
+      typeof rawJob.server_can_resume === "boolean"
+        ? rawJob.server_can_resume === true && job.supports_resume === true
+        : job.supports_resume === true && (job.can_resume ?? true);
     const serverCanPause = hasAuthoritativeLookup
-      ? Boolean(authCaps?.canPause ?? false)
-      : Boolean(job.supports_pause && (job.can_pause ?? true));
+      ? rustCanPause && authCaps?.canPause === true
+      : rustCanPause;
     const serverCanResume = hasAuthoritativeLookup
-      ? Boolean(authCaps?.canResume ?? false)
-      : Boolean(job.supports_resume && (job.can_resume ?? true));
+      ? rustCanResume && authCaps?.canResume === true
+      : rustCanResume;
 
     const canPause =
       effectiveControl &&

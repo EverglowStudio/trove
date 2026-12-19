@@ -1507,9 +1507,12 @@ export function projectBridgeJobToJobRowState(
     }
   }
 
+  const loadedTargetCount = Object.keys(targetsMap).length;
   const effectiveTargetsKnown = Number.isSafeInteger(rawProgress.targets_known)
     ? rawProgress.targets_known
-    : (Number.isSafeInteger(rawJob.items_total) ? rawJob.items_total : Object.keys(targetsMap).length);
+    : (Number.isSafeInteger(rawJob.targets_total)
+      ? rawJob.targets_total
+      : (Number.isSafeInteger(rawJob.items_total) ? rawJob.items_total : loadedTargetCount));
 
   const prevPagination = (!shouldResetPagination && sameAttemptAsPrevious && previousRow)
     ? (JOB_PAGINATION_STATES.get(previousRow) ?? null)
@@ -1524,46 +1527,36 @@ export function projectBridgeJobToJobRowState(
   let nextPagination = null;
 
   if (prevPagination && prevPagination.paginated) {
-    if (prevPagination.exhausted) {
-      const targetsGrew =
-        prevPagination.targetsKnownAtExhaust !== null
-        && effectiveTargetsKnown > prevPagination.targetsKnownAtExhaust;
-      if (targetsGrew) {
-        hasMoreTargets = true;
-        nextTargetCursor = prevPagination.lastTargetKey ?? rawNextCursor;
-        nextPagination = Object.freeze({
-          paginated: true,
-          exhausted: false,
-          cursor: nextTargetCursor,
-          lastTargetKey: prevPagination.lastTargetKey,
-          targetsKnownAtExhaust: null,
-          attempt: watermark.attempt,
-        });
-      } else {
-        hasMoreTargets = false;
-        nextTargetCursor = null;
-        nextPagination = prevPagination;
-      }
+    // Target keys are BLAKE3 hashes (not discovery-time ordered). Whenever the
+    // job's known target count grows (mid-pagination OR after exhaustion), or an
+    // exhausted snapshot reports more durable targets than currently merged,
+    // reset the durable continuation cursor to `null` (full durable rescan from
+    // page 1 while keeping all already-loaded targets merged by `target_key`) so
+    // newly added targets sorting before `cursor` / `lastTargetKey` are NEVER skipped.
+    const targetsGrew =
+      prevPagination.targetsKnown !== null
+      && effectiveTargetsKnown > prevPagination.targetsKnown;
+    const moreExistThanLoaded =
+      prevPagination.exhausted && effectiveTargetsKnown > loadedTargetCount;
+
+    if (targetsGrew || moreExistThanLoaded) {
+      hasMoreTargets = true;
+      nextTargetCursor = null;
+      nextPagination = Object.freeze({
+        paginated: true,
+        exhausted: false,
+        cursor: null,
+        targetsKnown: effectiveTargetsKnown,
+        attempt: watermark.attempt,
+      });
+    } else if (prevPagination.exhausted) {
+      hasMoreTargets = false;
+      nextTargetCursor = null;
+      nextPagination = prevPagination;
     } else {
-      const rawIsStrictlyAhead =
-        rawNextCursor !== null
-        && (prevPagination.cursor === null || rawNextCursor > prevPagination.cursor);
-      if (rawIsStrictlyAhead) {
-        hasMoreTargets = rawHasMore;
-        nextTargetCursor = rawHasMore ? rawNextCursor : null;
-        nextPagination = Object.freeze({
-          paginated: true,
-          exhausted: !rawHasMore,
-          cursor: nextTargetCursor,
-          lastTargetKey: prevPagination.lastTargetKey,
-          targetsKnownAtExhaust: !rawHasMore ? effectiveTargetsKnown : null,
-          attempt: watermark.attempt,
-        });
-      } else {
-        hasMoreTargets = true;
-        nextTargetCursor = prevPagination.cursor;
-        nextPagination = prevPagination;
-      }
+      hasMoreTargets = true;
+      nextTargetCursor = prevPagination.cursor;
+      nextPagination = prevPagination;
     }
   }
 
@@ -1814,12 +1807,10 @@ export function mergeJobTargetsPage(
   const effectiveCursor = effectiveHasMore && typeof nextTargetCursor === "string" && nextTargetCursor
     ? nextTargetCursor
     : null;
-  const pageLastKey = projectedPage.length > 0
-    ? projectedPage[projectedPage.length - 1].target_key
-    : null;
-  const sortedHexKeys = Object.keys(sortedTargets).filter((k) => TARGET_KEY_HEX_RE.test(k));
-  const lastTargetKey = pageLastKey
-    ?? (sortedHexKeys.length > 0 ? sortedHexKeys[sortedHexKeys.length - 1] : null);
+  const mergedCount = Object.keys(sortedTargets).length;
+  const knownAtPage = Number.isSafeInteger(currentJob.progress.targets_known)
+    ? Math.max(currentJob.progress.targets_known, mergedCount)
+    : mergedCount;
 
   const updatedJob = Object.freeze({
     ...currentJob,
@@ -1834,8 +1825,7 @@ export function mergeJobTargetsPage(
       paginated: true,
       exhausted: !effectiveHasMore,
       cursor: effectiveCursor,
-      lastTargetKey,
-      targetsKnownAtExhaust: !effectiveHasMore ? currentJob.progress.targets_known : null,
+      targetsKnown: knownAtPage,
       attempt: fallbackAttempt,
     }),
   );
@@ -4383,6 +4373,7 @@ export function createExtensionPanelBridge({
 
         const startEpoch = targetPaginationEpoch;
         const startAttempt = row.progress.watermark.attempt;
+        const startTargetsKnown = row.progress.targets_known;
         const identityKey = formatJobIdentityKey(targetJob);
 
         const fetchPromise = (async () => {
@@ -4524,9 +4515,14 @@ export function createExtensionPanelBridge({
             };
           }
 
+          const latestPagination = JOB_PAGINATION_STATES.get(latestJob) ?? null;
+          const growthResetDuringFetch =
+            latestJob.progress.targets_known > startTargetsKnown
+            || (latestPagination !== null && latestPagination.cursor !== cursor);
+
           const { updatedJob, projectedPage } = mergeJobTargetsPage(latestJob, result.targets, {
-            hasMoreTargets: result.has_more_targets,
-            nextTargetCursor: pageNextCursor,
+            hasMoreTargets: growthResetDuringFetch ? true : result.has_more_targets,
+            nextTargetCursor: growthResetDuringFetch ? null : pageNextCursor,
           });
           const nextJobs = latestSnapshot.jobs.slice();
           nextJobs[jobIdx] = updatedJob;

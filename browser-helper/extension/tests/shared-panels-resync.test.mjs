@@ -5820,3 +5820,382 @@ test("load_more_targets paginates 2 jobs x 256 targets across Popup & SidePanel 
     });
   }
 });
+
+// ============================================================================
+// 24. Hash-ordered target growth (after exhaustion, mid-pagination, and mid-flight)
+//     NEVER skips newly discovered targets sorting before `cursor` / `lastTargetKey`
+// ============================================================================
+test("extension pagination rescans cleanly when hash-ordered targets grow after exhaustion, mid-pagination, or mid-flight", async (t) => {
+  const { flushSync, mountExtensionSharedPanels } = await import("../shared-panels-bundle.js");
+  const MiB = 1024 * 1024;
+  const makeHexKey = (prefix, index) => `${prefix}${String(index).padStart(8, "0")}${"0".repeat(48)}`;
+  const makeDurableRow = (prefix, idx, labelPrefix) => ({
+    target_key: makeHexKey(prefix, idx),
+    name: `${labelPrefix}-${String(idx).padStart(3, "0")}.jpg`,
+    media_kind: "image",
+    phase: "queued",
+    unit: "bytes",
+    completed: 0,
+    total: 512 * 1024,
+    total_kind: "exact",
+    percent: 0,
+    status: "pending",
+    waiting_reason: "queued",
+    bytes_retried: 0,
+  });
+
+  // Job A tests post-exhaustion growth: starts with 255 targets (0..255 skipping #120),
+  // then inserts #120 (which sorts between page 1 and `lastTargetKey` #255).
+  const JOB_A = "job-growth-after-exhaust";
+  const allTargetsA = Array.from({ length: 256 }, (_, idx) => makeDurableRow("aaaa0001", idx, "file-a"));
+  let currentTargetsA = allTargetsA.filter((_, idx) => idx !== 120);
+  const missingTargetA = allTargetsA[120];
+  assert.equal(currentTargetsA.length, 255);
+
+  // Job B tests mid-pagination growth: starts with 255 targets (0..255 skipping #80),
+  // then inserts #80 while cursor sits at #128.
+  const JOB_B = "job-growth-mid-pagination";
+  const allTargetsB = Array.from({ length: 256 }, (_, idx) => makeDurableRow("bbbb0002", idx, "file-b"));
+  let currentTargetsB = allTargetsB.filter((_, idx) => idx !== 80);
+  const missingTargetB = allTargetsB[80];
+  assert.equal(currentTargetsB.length, 255);
+
+  // Job C tests mid-flight growth: starts with 255 targets (0..255 skipping #70),
+  // inserts #70 while a `load_more_targets` RPC is in flight.
+  const JOB_C = "job-growth-mid-flight";
+  const allTargetsC = Array.from({ length: 256 }, (_, idx) => makeDurableRow("cccc0003", idx, "file-c"));
+  let currentTargetsC = allTargetsC.filter((_, idx) => idx !== 70);
+  const missingTargetC = allTargetsC[70];
+  assert.equal(currentTargetsC.length, 255);
+
+  const targetsByJob = () => ({
+    [JOB_A]: currentTargetsA,
+    [JOB_B]: currentTargetsB,
+    [JOB_C]: currentTargetsC,
+  });
+
+  const makeJobSnapshot = (commandId, targetsList, seq) => {
+    const page1 = targetsList.slice(0, 64);
+    const hasMore = targetsList.length > 64;
+    return {
+      command_id: commandId,
+      node_id: "local-node",
+      provider: "media-sync",
+      title: `Growth ${commandId}`,
+      state: "running",
+      phase: "transfer",
+      percent: 45,
+      bytes_done: 10 * MiB,
+      bytes_total: 100 * MiB,
+      speed_bps: 4 * MiB,
+      eta_seconds: 22,
+      eta_kind: "exact",
+      items_done: 10,
+      items_total: targetsList.length,
+      error_code: null,
+      can_retry: false,
+      can_cancel: true,
+      can_pause: true,
+      can_resume: false,
+      local_date_type_path: null,
+      updated_at_ms: 1_700_000_010_000 + seq * 1000,
+      progress: {
+        attempt: 1,
+        sequence: seq,
+        targets_final: false,
+        estimated: false,
+        source_bytes: null,
+        source_total: null,
+        source_estimated: false,
+        error_id: null,
+        generation: 1,
+        stage_instance: 1,
+        observation_id: `obs-${commandId}`,
+        watermark: { attempt: 1, generation: 1, sequence: seq, stage_instance: 1, observation_id: `obs-${commandId}` },
+        total_kind: "exact",
+        exact_percent: 45.0,
+        display_percent: 45,
+        rate_per_sec: 4 * MiB,
+        eta_seconds: 22,
+        eta_kind: "exact",
+        eta_basis: "overall",
+        waiting_reason: "none",
+        targets_known: targetsList.length,
+        targets_done: 10,
+        last_sample_at_ms: 1_700_000_010_000 + seq * 1000,
+      },
+      targets: structuredClone(page1),
+      has_more_targets: hasMore,
+      ...(hasMore ? { next_target_cursor: page1[page1.length - 1].target_key } : {}),
+    };
+  };
+
+  let seq = 1;
+  const makeFullSnapshot = (s) => {
+    const snap = {
+      ...makeExactNativeD01BridgeSnapshot({
+        jobs: [
+          makeJobSnapshot(JOB_A, currentTargetsA, s),
+          makeJobSnapshot(JOB_B, currentTargetsB, s),
+          makeJobSnapshot(JOB_C, currentTargetsC, s),
+        ],
+      }),
+      nodes: [
+        {
+          node_id: "local-node",
+          display_name: "Local Node",
+          online: true,
+          is_local: true,
+          can_capture: true,
+          can_subscribe: true,
+        },
+      ],
+    };
+    assertExactBridgeStateSnapshotWire(snap);
+    return snap;
+  };
+
+  let currentBridgeState = makeFullSnapshot(seq);
+  let holdJobCPageFetch = false;
+  let releaseJobCPageFetch = null;
+
+  const localStore = { nativeBrowserId: "01941234-5678-7abc-8def-0123456789c3" };
+  const sw = await bootServiceWorkerInstance(t, {
+    localStore,
+    sessionStore: {},
+    onNativeFrame(frame, port) {
+      if (frame.type !== "bridge_request") return;
+      const action = frame.action;
+      if (action?.kind === "get_bridge_state") {
+        port.onMessage.emit({
+          version: 1,
+          type: "bridge_response",
+          request_id: frame.request_id,
+          result: { type: "bridge_state", state: structuredClone(currentBridgeState) },
+        });
+        return;
+      }
+      if (action?.kind === "load_job_targets") {
+        const list = targetsByJob()[action.command_id];
+        const limit = action.limit ?? 64;
+        const cursor = action.cursor ?? null;
+        const filtered = cursor ? list.filter((item) => item.target_key > cursor) : list;
+        const page = filtered.slice(0, limit);
+        const hasMore = filtered.length > limit;
+        const emitResponse = () => {
+          port.onMessage.emit({
+            version: 1,
+            type: "bridge_response",
+            request_id: frame.request_id,
+            result: {
+              type: "job_targets_page",
+              node_id: action.node_id,
+              command_id: action.command_id,
+              targets: structuredClone(page),
+              has_more_targets: hasMore,
+              ...(hasMore ? { next_target_cursor: page[page.length - 1].target_key } : {}),
+            },
+          });
+        };
+        if (action.command_id === JOB_C && holdJobCPageFetch) {
+          holdJobCPageFetch = false;
+          releaseJobCPageFetch = emitResponse;
+          return;
+        }
+        emitResponse();
+      }
+    },
+  });
+
+  const pushTick = () => {
+    seq += 1;
+    currentBridgeState = makeFullSnapshot(seq);
+    sw.initialPort.onMessage.emit({
+      version: 1,
+      type: "bridge_state",
+      browser_id: localStore.nativeBrowserId,
+      host_instance_id: "01941234-5678-7abc-8def-0123456789fe",
+      sequence: seq,
+      issued_at_ms: 1_700_000_010_000 + seq * 1000,
+      expires_at_ms: 1_700_000_040_000 + seq * 1000,
+      state: structuredClone(currentBridgeState),
+    });
+  };
+  sw.initialPort.onMessage.emit({
+    version: 1,
+    type: "bridge_state",
+    browser_id: localStore.nativeBrowserId,
+    host_instance_id: "01941234-5678-7abc-8def-0123456789fe",
+    sequence: seq,
+    issued_at_ms: 1_700_000_010_000 + seq * 1000,
+    expires_at_ms: 1_700_000_040_000 + seq * 1000,
+    state: structuredClone(currentBridgeState),
+  });
+
+  const popupDom = installDomEnv(t, { search: "" });
+  const popupRoot = popupDom.doc.createElement("div");
+  popupRoot.id = "shared-jobs-activity-root";
+  popupDom.doc.body.appendChild(popupRoot);
+
+  let mounted;
+  flushSync(() => {
+    mounted = mountExtensionSharedPanels({
+      doc: popupDom.doc,
+      win: popupDom.win,
+      api: sw.createUiApi({ senderUrl: `chrome-extension://${sw.extId}/popup.html` }),
+      isSidePanel: false,
+      syncInitial: false,
+    });
+  });
+
+  try {
+    await mounted.bridge.resync({ reconnect: false });
+    await flushMicrotasks();
+
+    const getJob = (id) => mounted.bridge.stores.activity.getSnapshot().jobs.find((j) => j.run_command_id === id);
+
+    // --- Case 1: Post-exhaustion growth (255 -> 256 with File #120 inserted before lastTargetKey) ---
+    let guard = 0;
+    while (getJob(JOB_A).has_more_targets) {
+      guard += 1;
+      assert.ok(guard <= 10);
+      const r = await mounted.bridge.handleActivityIntent({
+        kind: "load_more_targets",
+        node_id: "local-node",
+        run_command_id: JOB_A,
+      });
+      assert.equal(r.ok, true);
+      await flushMicrotasks();
+    }
+    assert.equal(Object.keys(getJob(JOB_A).targets).length, 255);
+    assert.equal(getJob(JOB_A).has_more_targets, false);
+    assert.equal(getJob(JOB_A).targets[missingTargetA.target_key], undefined);
+
+    // Insert File #120 (sorts between page 1 tail #63 and old lastTargetKey #255) and push tick!
+    currentTargetsA = [...allTargetsA];
+    pushTick();
+    await flushMicrotasks();
+
+    // Growth MUST reset continuation cursor cleanly and reopen pagination without dropping already-loaded targets!
+    assert.equal(getJob(JOB_A).has_more_targets, true, "post-exhaustion growth MUST reopen pagination");
+    assert.equal(getJob(JOB_A).next_target_cursor, null, "growth MUST reset cursor to null for full hash-order rescan");
+    assert.equal(Object.keys(getJob(JOB_A).targets).length, 255, "already-loaded 255 targets stay merged");
+
+    guard = 0;
+    while (getJob(JOB_A).has_more_targets) {
+      guard += 1;
+      assert.ok(guard <= 10);
+      const r = await mounted.bridge.handleActivityIntent({
+        kind: "load_more_targets",
+        node_id: "local-node",
+        run_command_id: JOB_A,
+      });
+      assert.equal(r.ok, true);
+      await flushMicrotasks();
+    }
+    const keysA = Object.keys(getJob(JOB_A).targets);
+    const missingA = allTargetsA.map((x) => x.target_key).filter((k) => !(k in getJob(JOB_A).targets));
+    assert.deepEqual(missingA, [], "Job A MUST have zero missing targets after growth rescan (including File #120)");
+    assert.deepEqual(keysA, allTargetsA.map((x) => x.target_key));
+    assert.equal(getJob(JOB_A).targets[missingTargetA.target_key].name, "file-a-120.jpg");
+
+    // --- Case 2: Mid-pagination growth (cursor at #128 -> insert File #80 sorting BEFORE cursor!) ---
+    const page2B = await mounted.bridge.handleActivityIntent({
+      kind: "load_more_targets",
+      node_id: "local-node",
+      run_command_id: JOB_B,
+    });
+    assert.equal(page2B.ok, true);
+    assert.equal(Object.keys(getJob(JOB_B).targets).length, 128);
+    assert.equal(getJob(JOB_B).has_more_targets, true);
+    assert.equal(getJob(JOB_B).targets[missingTargetB.target_key], undefined);
+    assert.ok(
+      missingTargetB.target_key < getJob(JOB_B).next_target_cursor,
+      "File #80 sorts strictly before current mid-pagination cursor",
+    );
+
+    // Insert File #80 mid-pagination and push live tick!
+    currentTargetsB = [...allTargetsB];
+    pushTick();
+    await flushMicrotasks();
+
+    assert.equal(getJob(JOB_B).has_more_targets, true);
+    assert.equal(getJob(JOB_B).next_target_cursor, null, "mid-pagination growth MUST reset cursor to null");
+    assert.equal(Object.keys(getJob(JOB_B).targets).length, 128, "already-loaded 128 targets stay merged");
+
+    // Even a subsequent tick with unchanged count (256) MUST NOT advance cursor past null before rescan!
+    pushTick();
+    await flushMicrotasks();
+    assert.equal(getJob(JOB_B).next_target_cursor, null, "subsequent unchanged tick must not skip rescan from page 1");
+
+    guard = 0;
+    while (getJob(JOB_B).has_more_targets) {
+      guard += 1;
+      assert.ok(guard <= 10);
+      const r = await mounted.bridge.handleActivityIntent({
+        kind: "load_more_targets",
+        node_id: "local-node",
+        run_command_id: JOB_B,
+      });
+      assert.equal(r.ok, true);
+      await flushMicrotasks();
+    }
+    const missingB = allTargetsB.map((x) => x.target_key).filter((k) => !(k in getJob(JOB_B).targets));
+    assert.deepEqual(missingB, [], "Job B MUST have zero missing targets after mid-pagination growth (including File #80)");
+    assert.deepEqual(Object.keys(getJob(JOB_B).targets), allTargetsB.map((x) => x.target_key));
+    assert.equal(getJob(JOB_B).targets[missingTargetB.target_key].name, "file-b-080.jpg");
+
+    // --- Case 3: Growth arriving WHILE a load_more_targets RPC is in flight ---
+    // Advance Job C to page 2 (cursor at #128), then start page 3 (held in flight).
+    const page2C = await mounted.bridge.handleActivityIntent({
+      kind: "load_more_targets",
+      node_id: "local-node",
+      run_command_id: JOB_C,
+    });
+    assert.equal(page2C.ok, true);
+    assert.equal(Object.keys(getJob(JOB_C).targets).length, 128);
+
+    holdJobCPageFetch = true;
+    const inFlightPage3Promise = mounted.bridge.handleActivityIntent({
+      kind: "load_more_targets",
+      node_id: "local-node",
+      run_command_id: JOB_C,
+    });
+    await flushMicrotasks();
+    assert.equal(typeof releaseJobCPageFetch, "function", "page 3 fetch for Job C is held in flight");
+
+    // While page 3 is in flight, insert File #70 (before page 3's start cursor) and push tick!
+    currentTargetsC = [...allTargetsC];
+    pushTick();
+    await flushMicrotasks();
+
+    // Now release the in-flight page 3 response!
+    releaseJobCPageFetch();
+    const page3Res = await inFlightPage3Promise;
+    await flushMicrotasks();
+    assert.equal(page3Res.ok, true);
+    assert.equal(getJob(JOB_C).has_more_targets, true, "in-flight reply MUST preserve pending growth rescan");
+    assert.equal(getJob(JOB_C).next_target_cursor, null, "in-flight reply MUST NOT clobber reset rescan cursor");
+
+    guard = 0;
+    while (getJob(JOB_C).has_more_targets) {
+      guard += 1;
+      assert.ok(guard <= 10);
+      const r = await mounted.bridge.handleActivityIntent({
+        kind: "load_more_targets",
+        node_id: "local-node",
+        run_command_id: JOB_C,
+      });
+      assert.equal(r.ok, true);
+      await flushMicrotasks();
+    }
+    const missingC = allTargetsC.map((x) => x.target_key).filter((k) => !(k in getJob(JOB_C).targets));
+    assert.deepEqual(missingC, [], "Job C MUST have zero missing targets after mid-flight growth (including File #70)");
+    assert.deepEqual(Object.keys(getJob(JOB_C).targets), allTargetsC.map((x) => x.target_key));
+    assert.equal(getJob(JOB_C).targets[missingTargetC.target_key].name, "file-c-070.jpg");
+  } finally {
+    flushSync(() => {
+      mounted?.unmount();
+    });
+  }
+});

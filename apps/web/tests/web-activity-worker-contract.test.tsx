@@ -2593,6 +2593,8 @@ describe("Web activity authoritative can_pause / can_resume: UUID one-shot captu
     );
     expect(uuidCaptureOmitted?.row.supports_pause).toBe(false);
     expect(uuidCaptureOmitted?.row.supports_resume).toBe(false);
+    expect(uuidCaptureOmitted?.row.server_can_pause).toBe(false);
+    expect(uuidCaptureOmitted?.row.server_can_resume).toBe(false);
     expect(uuidCaptureOmitted?.capabilities).toEqual({ canPause: false, canResume: false });
 
     const snakeCaseRestartable = mapWireJobToRustRow(
@@ -2610,7 +2612,77 @@ describe("Web activity authoritative can_pause / can_resume: UUID one-shot captu
     );
     expect(snakeCaseRestartable?.row.supports_pause).toBe(false);
     expect(snakeCaseRestartable?.row.supports_resume).toBe(true);
+    expect(snakeCaseRestartable?.row.server_can_pause).toBe(false);
+    expect(snakeCaseRestartable?.row.server_can_resume).toBe(true);
     expect(snakeCaseRestartable?.capabilities).toEqual({ canPause: false, canResume: true });
+
+    // Strict fail-closed boolean parsing: ONLY JS boolean `true` maps to `true`;
+    // `undefined`, `false`, `"false"`, `"true"`, `1`, `{}`, `null` MUST all map to `false`!
+    const nonTrueValues: readonly unknown[] = [undefined, null, false, "false", "true", 1, {}];
+    for (const val of nonTrueValues) {
+      for (const fieldStyle of ["camel", "snake"] as const) {
+        const runningMapped = mapWireJobToRustRow(
+          {
+            commandId: `cmd-bad-pause-${fieldStyle}`,
+            workspaceId: "ws-auth-caps",
+            providerId: "media-sync",
+            state: "running",
+            ...(fieldStyle === "camel" ? { canPause: val } : { can_pause: val }),
+          },
+          "nas-1",
+          "ws-auth-caps",
+        );
+        expect(runningMapped?.row.server_can_pause).toBe(false);
+        expect(runningMapped?.row.supports_pause).toBe(false);
+        expect(runningMapped?.capabilities.canPause).toBe(false);
+
+        const pausedMapped = mapWireJobToRustRow(
+          {
+            commandId: `cmd-bad-resume-${fieldStyle}`,
+            workspaceId: "ws-auth-caps",
+            providerId: "media-sync",
+            state: "paused",
+            ...(fieldStyle === "camel" ? { canResume: val } : { can_resume: val }),
+          },
+          "nas-1",
+          "ws-auth-caps",
+        );
+        expect(pausedMapped?.row.server_can_resume).toBe(false);
+        expect(pausedMapped?.row.supports_resume).toBe(false);
+        expect(pausedMapped?.capabilities.canResume).toBe(false);
+      }
+    }
+    for (const fieldStyle of ["camel", "snake"] as const) {
+      const runningTrue = mapWireJobToRustRow(
+        {
+          commandId: `cmd-true-pause-${fieldStyle}`,
+          workspaceId: "ws-auth-caps",
+          providerId: "media-sync",
+          state: "running",
+          ...(fieldStyle === "camel" ? { canPause: true } : { can_pause: true }),
+        },
+        "nas-1",
+        "ws-auth-caps",
+      );
+      expect(runningTrue?.row.server_can_pause).toBe(true);
+      expect(runningTrue?.row.supports_pause).toBe(true);
+      expect(runningTrue?.capabilities.canPause).toBe(true);
+
+      const pausedTrue = mapWireJobToRustRow(
+        {
+          commandId: `cmd-true-resume-${fieldStyle}`,
+          workspaceId: "ws-auth-caps",
+          providerId: "media-sync",
+          state: "paused",
+          ...(fieldStyle === "camel" ? { canResume: true } : { can_resume: true }),
+        },
+        "nas-1",
+        "ws-auth-caps",
+      );
+      expect(pausedTrue?.row.server_can_resume).toBe(true);
+      expect(pausedTrue?.row.supports_resume).toBe(true);
+      expect(pausedTrue?.capabilities.canResume).toBe(true);
+    }
 
     // 2) Full end-to-end Web Worker + JobsActivityPanel flow contrasting:
     //    - UUID-source one-shot capture (`canPause` omitted / `false`, `canResume: false`)
@@ -2754,8 +2826,13 @@ describe("Web activity authoritative can_pause / can_resume: UUID one-shot captu
         await flushMicrotasks(24);
       });
 
-      // Push live WatchJobProgress frames for BOTH running jobs to prove live streaming
-      // NEVER flips `can_pause` back to `true` on the UUID one-shot capture job!
+      // Push live WatchJobProgress frames for BOTH running jobs (`job-uuid-capture` AND
+      // `job-sub-restartable`) to prove live streaming:
+      // 1) NEVER flips `can_pause` back to `true` on the UUID one-shot capture job, AND
+      // 2) NEVER clears `supports_pause` on the restartable subscription (verifying
+      //    `server_can_pause: true` is sent to Rust `ActivitySession`!).
+      expect(watchStreams.has("job-uuid-capture")).toBe(true);
+      expect(watchStreams.has("job-sub-restartable")).toBe(true);
       await act(async () => {
         watchStreams.get("job-uuid-capture")?.pushFrame({
           observationStatus: "PROGRESS_OBSERVATION_STATUS_LIVE",
@@ -2774,6 +2851,27 @@ describe("Web activity authoritative can_pause / can_resume: UUID one-shot captu
           etaSeconds: 9,
           waitingReason: "PROGRESS_WAITING_REASON_NONE",
           targetsKnown: 1,
+          targetsDone: 0,
+          targetsFinal: true,
+          sampledAtMs: 1_700_000_001_000,
+        });
+        watchStreams.get("job-sub-restartable")?.pushFrame({
+          observationStatus: "PROGRESS_OBSERVATION_STATUS_LIVE",
+          state: "TASK_STATE_RUNNING",
+          phase: "TASK_PHASE_TRANSFER",
+          attempt: 1,
+          generation: 1,
+          sequence: 1,
+          observationId: "obs-sub-1",
+          bytesDoneTotal: "2097152",
+          bytesTotal: "20971520",
+          totalKind: "TASK_TOTAL_KIND_EXACT",
+          exactPercent: 10,
+          percent: 10,
+          ratePerSec: 2097152,
+          etaSeconds: 9,
+          waitingReason: "PROGRESS_WAITING_REASON_NONE",
+          targetsKnown: 2,
           targetsDone: 0,
           targetsFinal: true,
           sampledAtMs: 1_700_000_001_000,
@@ -2834,11 +2932,15 @@ describe("Web activity authoritative can_pause / can_resume: UUID one-shot captu
       expect(rpcCalls.some((c) => c.method === "PauseJob")).toBe(false);
       expect(rpcCalls.some((c) => c.method === "ResumeJob")).toBe(false);
 
-      // Restartable subscription: Pause -> server flips canPause=false, canResume=true -> Resume -> flips back!
+      // Restartable subscription: AFTER live frames, Pause STILL produces real PauseJob work ->
+      // server flips canPause=false, canResume=true -> Resume produces real ResumeJob work!
       await act(async () => {
         await client.dispatchActivity({ kind: "pause_job", run_command_id: "job-sub-restartable" });
         await flushMicrotasks(24);
       });
+      expect(
+        rpcCalls.filter((c) => c.method === "PauseJob" && c.commandId === "job-sub-restartable"),
+      ).toHaveLength(1);
       const pausedSub = client.activityStore.getSnapshot().jobs[1]!;
       expect(pausedSub.progress.state).toBe("paused");
       expect(pausedSub.can_pause).toBe(false);
@@ -2851,6 +2953,9 @@ describe("Web activity authoritative can_pause / can_resume: UUID one-shot captu
         await client.dispatchActivity({ kind: "resume_job", run_command_id: "job-sub-restartable" });
         await flushMicrotasks(24);
       });
+      expect(
+        rpcCalls.filter((c) => c.method === "ResumeJob" && c.commandId === "job-sub-restartable"),
+      ).toHaveLength(1);
       const resumedSub = client.activityStore.getSnapshot().jobs[1]!;
       expect(resumedSub.progress.state).toBe("pending");
       expect(resumedSub.can_pause).toBe(true);
@@ -3162,6 +3267,143 @@ describe("Web activity D02 first-expand contract (durable_targets_loaded)", () =
     } finally {
       watchHandle?.closeClean();
       render.cleanup();
+      await client.close();
+    }
+  });
+
+  it("refetches on collapse and re-expand when the initial durable target page was empty (matching Rust ActivitySession)", async () => {
+    let listTargetCalls = 0;
+    let watchHandle: WatchStreamHandle | null = null;
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = url.split("/").pop() ?? "";
+      const body = decodeConnectRequestJson(init?.body);
+
+      if (method === "ListJobs") {
+        return new Response(
+          JSON.stringify({
+            jobs: [
+              {
+                commandId: "job-empty-first-page",
+                sourceId: "feed:empty-first",
+                workspaceId: "ws-d02-empty",
+                providerId: "media-sync",
+                state: "running",
+                attempt: 1,
+                revision: 1,
+                targets: 0,
+                directoriesPending: 1,
+                canPause: true,
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
+      if (method === "WatchJobProgress") {
+        const created = createControllableConnectStream(String(body.commandId ?? ""), init?.signal ?? undefined);
+        watchHandle = created.handle;
+        return created.response;
+      }
+
+      if (method === "ListJobTargets") {
+        listTargetCalls += 1;
+        if (listTargetCalls === 1) {
+          // First durable page is empty while discovery is still scanning.
+          return new Response(JSON.stringify({ targets: [], nextTargetKey: "" }), {
+            status: 200,
+            headers: { "Content-Type": "application/json" },
+          });
+        }
+        // Second durable fetch after collapse & re-expand returns newly discovered target!
+        return new Response(
+          JSON.stringify({
+            targets: [
+              {
+                targetKey: "t-discovered-1",
+                name: "Discovered Item.jpg",
+                mediaKind: "image",
+                directory: false,
+                phase: "queued",
+                state: "pending",
+                bytesDone: "0",
+                bytesTotal: "1048576",
+              },
+            ],
+            nextTargetKey: "",
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
+      return new Response(JSON.stringify({}), { status: 200, headers: { "Content-Type": "application/json" } });
+    };
+
+    const mockBindings = createMockWasmBindings();
+    const backend = createWasmWorkerBackend(mockBindings.bindingsBridge, {
+      fetchImpl,
+      activityStalenessCheckIntervalMs: 0,
+    });
+    const { transport } = createInMemoryWorkerTransport(backend);
+    const client = new TroveUiWorkerClient(transport);
+
+    try {
+      await client.connectHttpsRemote({
+        workspaceId: "ws-d02-empty",
+        url: "https://nas.example.test",
+        token: "tok",
+        managementToken: "mgmt-tok",
+        writable: true,
+        managementAuthorized: true,
+      });
+      await flushMicrotasks(20);
+
+      // Expand #1 -> receives empty durable page (`targets: []`).
+      await client.dispatchActivity({
+        kind: "set_job_expanded",
+        run_command_id: "job-empty-first-page",
+        expanded: true,
+      });
+      await flushMicrotasks(20);
+      expect(listTargetCalls).toBe(1);
+      expect(Object.keys(client.activityStore.getSnapshot().jobs[0]!.targets)).toEqual([]);
+
+      // Collapse -> Re-expand #2 -> because `targets` is still empty, MUST refetch!
+      await client.dispatchActivity({
+        kind: "set_job_expanded",
+        run_command_id: "job-empty-first-page",
+        expanded: false,
+      });
+      await flushMicrotasks(10);
+      await client.dispatchActivity({
+        kind: "set_job_expanded",
+        run_command_id: "job-empty-first-page",
+        expanded: true,
+      });
+      await flushMicrotasks(20);
+      expect(listTargetCalls).toBe(2);
+      const loaded = client.activityStore.getSnapshot().jobs[0]!;
+      expect(Object.keys(loaded.targets)).toEqual(["t-discovered-1"]);
+      expect(loaded.targets["t-discovered-1"]?.name).toBe("Discovered Item.jpg");
+
+      // Collapse -> Re-expand #3 -> now that durable targets are non-empty & loaded, NO redundant refetch!
+      await client.dispatchActivity({
+        kind: "set_job_expanded",
+        run_command_id: "job-empty-first-page",
+        expanded: false,
+      });
+      await flushMicrotasks(10);
+      await client.dispatchActivity({
+        kind: "set_job_expanded",
+        run_command_id: "job-empty-first-page",
+        expanded: true,
+      });
+      await flushMicrotasks(20);
+      expect(listTargetCalls).toBe(2);
+    } finally {
+      watchHandle?.closeClean();
       await client.close();
     }
   });

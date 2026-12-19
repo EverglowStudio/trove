@@ -137,6 +137,8 @@ const ALLOWED_JOB_KEYS = new Set([
   "supports_resume",
   "supports_cancel",
   "supports_retry",
+  "server_can_pause",
+  "server_can_resume",
   "error_id",
 ]);
 
@@ -578,8 +580,10 @@ export function createTestRustActivitySession(
     return {
       ...job,
       supports_cancel: !TERMINAL_STATES.has(s) && s !== "unobserved",
-      supports_pause: job.supports_pause && (s === "pending" || s === "running"),
-      supports_resume: job.supports_resume && s === "paused",
+      // Exact 1:1 mirror of Rust `apply_job_control_capabilities` (`activity.rs:322-331`):
+      // strictly recompute from `server_can_pause` / `server_can_resume` fail-closed.
+      supports_pause: job.server_can_pause === true && (s === "pending" || s === "running"),
+      supports_resume: job.server_can_resume === true && s === "paused",
       supports_retry: false,
     };
   };
@@ -678,7 +682,12 @@ export function createTestRustActivitySession(
     const guard = getJobGuard(id);
     const existing = jobs.get(id);
     if (!existing) {
-      jobs.set(id, applyControlCaps({ ...incoming, progress: clampProgress(incoming.progress) }));
+      const clamped: RustJobRowState = { ...incoming, progress: clampProgress(incoming.progress) };
+      const shouldApplyCaps =
+        !canControlJobs ||
+        clamped.server_can_pause !== undefined ||
+        clamped.server_can_resume !== undefined;
+      jobs.set(id, shouldApplyCaps ? applyControlCaps(clamped) : clamped);
       return;
     }
 
@@ -743,22 +752,34 @@ export function createTestRustActivitySession(
         ? { ...incoming.targets }
         : { ...existing.targets };
 
-    jobs.set(
-      id,
-      applyControlCaps({
-        ...incoming,
-        expanded: existing.expanded,
-        progress: nextProgress,
-        targets: nextTargets,
-        ...(existing.next_target_cursor !== undefined
-          ? { next_target_cursor: existing.next_target_cursor }
-          : {}),
-        has_more_targets:
-          Object.keys(incoming.targets).length > 0
-            ? incoming.has_more_targets
-            : existing.has_more_targets,
-      }),
-    );
+    const mergedServerCanPause =
+      incoming.server_can_pause !== undefined
+        ? incoming.server_can_pause
+        : existing.server_can_pause;
+    const mergedServerCanResume =
+      incoming.server_can_resume !== undefined
+        ? incoming.server_can_resume
+        : existing.server_can_resume;
+    const mergedRow: RustJobRowState = {
+      ...incoming,
+      expanded: existing.expanded,
+      progress: nextProgress,
+      targets: nextTargets,
+      ...(existing.next_target_cursor !== undefined
+        ? { next_target_cursor: existing.next_target_cursor }
+        : {}),
+      has_more_targets:
+        Object.keys(incoming.targets).length > 0
+          ? incoming.has_more_targets
+          : existing.has_more_targets,
+      ...(mergedServerCanPause !== undefined ? { server_can_pause: mergedServerCanPause } : {}),
+      ...(mergedServerCanResume !== undefined ? { server_can_resume: mergedServerCanResume } : {}),
+    };
+    const shouldApplyCaps =
+      !canControlJobs ||
+      mergedRow.server_can_pause !== undefined ||
+      mergedRow.server_can_resume !== undefined;
+    jobs.set(id, shouldApplyCaps ? applyControlCaps(mergedRow) : mergedRow);
   };
 
   const markJobStale = (key: JobObservationKey): void => {
@@ -1340,7 +1361,8 @@ export function createTestRustActivitySession(
           expanded &&
           (dirtyTargetJobs.has(id) || (pendingDeparted.get(id)?.size ?? 0) > 0);
         const durableLoaded = durableTargetsLoaded.has(id);
-        const needsLoad = expanded && (!durableLoaded || wasDirty);
+        const needsLoad =
+          expanded && (!durableLoaded || Object.keys(job.targets).length === 0 || wasDirty);
         jobs.set(id, { ...job, expanded });
         if (needsLoad) {
           dispatchTargetReconcile(id, "");
@@ -1552,8 +1574,9 @@ export function createTestRustActivitySession(
         const sortedTargetEntries = Object.entries(nextTargets).sort(([a], [b]) =>
           a < b ? -1 : a > b ? 1 : 0,
         );
+        const { next_target_cursor: _prevCur, ...jobWithoutCursor } = job;
         jobs.set(reply.run_command_id, {
-          ...job,
+          ...jobWithoutCursor,
           targets: Object.fromEntries(sortedTargetEntries),
           ...(nextCur !== undefined ? { next_target_cursor: nextCur } : {}),
           has_more_targets: nextCur !== undefined,
