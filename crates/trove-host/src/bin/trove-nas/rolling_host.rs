@@ -42,13 +42,16 @@ use trove_host::{
     },
     remote_remux::{RemoteRemux, TrustedVideoTools},
     rolling::{
-        TransferClient, TransferError, TransferOperation, TransferPhase, TransferPluginEndpoint,
-        TransferRegistry, TransferSpec, TransferState, TransferWorker, WorkerSupervisorClient,
+        JobRouteOwnerRegistry, PolicyBridgeHandler, PolicyBridgeRequest, PolicyBridgeResponse,
+        PolicyBridgeServer, SerializedConnectError, SupervisorRouteEngineLauncher, TransferClient,
+        TransferError, TransferOperation, TransferPhase, TransferPluginEndpoint, TransferRegistry,
+        TransferSpec, TransferState, TransferWorker, WorkerSupervisorClient, acquire_stage_lock,
+        cleanup_detached_route, is_stage_lock_free, parse_error_code, stage_lock_path,
     },
 };
-use trove_management::{HandoffRouteSink, Management, ManagementStore};
+use trove_management::{HandoffRouteSink, Management, ManagementStore, PluginVersionIndex};
 use weft_core::{
-    files::{FileError, FileStore, FileWriterFence},
+    files::{CHECKPOINT_BYTES, CHUNK_SIZE, FileError, FileStore, FileWriterFence},
     managed_files::ManagedFiles,
     service::Owner,
 };
@@ -56,19 +59,24 @@ use weft_host_logging::Logging;
 use weft_ingest::{
     DetachedFileReader, DetachedProgressSink, DetachedReadRequest, DetachedReadResult,
     IngestRuntime,
+    disk::DetachedStageWriter,
     jobs::{
-        HandoffClaimExpectation, IncrementalDiscovery, JobClaim, JobError, JobKey, JobRecord,
-        JobState, JobStore,
+        ExpectedClaimPrecondition, HandoffClaimExpectation, IncrementalDiscovery, JobClaim,
+        JobError, JobKey, JobRecord, JobState, JobStore,
     },
 };
 use weft_plugin_host::{Host, SharedCapacityLedger};
+use weft_plugin_sdk::ReadRequest;
 use weft_route::DetachedRouteLease;
 use weft_storage::{Store, StoreError, WriterFence};
 
 const DEFAULT_SHARED_CAPACITY_LIMIT: usize = 64;
 const TRANSFER_POLL_INTERVAL: Duration = Duration::from_millis(50);
 const ATTACH_STARTING_TIMEOUT: Duration = Duration::from_millis(500);
+const ABORT_SETTLE_TIMEOUT: Duration = Duration::from_secs(5);
+const DIRECT_CHECKPOINT_INTERVAL: Duration = Duration::from_millis(250);
 const COMMITTED_SLOT_FILE: &str = "committed-slot.json";
+const HANDOFF_JOURNAL_FILE: &str = "handoff-journal.json";
 const WORKER_BINARY_ENV: &str = "TROVE_NAS_WORKER_BINARY";
 
 /// Configuration for running `NasHost` in whole-host rolling upgrade mode.
@@ -131,14 +139,133 @@ impl HostRole {
     }
 }
 
+/// Internal reader admission gate separating internal recovery dispatch
+/// (`Activating`) from externally published readiness (`Active`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReaderGate {
+    Closed,
+    Activating { epoch: u64 },
+    Active { epoch: u64 },
+}
+
+impl ReaderGate {
+    fn admitted_epoch(self) -> Option<u64> {
+        match self {
+            Self::Closed => None,
+            Self::Activating { epoch } | Self::Active { epoch } if epoch > 0 => Some(epoch),
+            _ => None,
+        }
+    }
+}
+
 struct RoleState {
     role: HostRole,
+    reader_gate: ReaderGate,
     writer_epoch: u64,
     last_observed_pg_epoch: u64,
     last_observed_pg_holder_id: String,
     standby_ready: bool,
     drained_cleanly: bool,
     adopted_transfers: u64,
+}
+
+/// Secret-free journal persisted across PG lease rotation -> worker `update_lease`
+/// so a subsequent takeover can construct an exact [`ExpectedClaimPrecondition`]
+/// without ever writing bearer claim tokens to disk.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+struct HandoffJournalEntry {
+    namespace: String,
+    command_id: String,
+    attempt: u64,
+    worker_id: String,
+    revision: u64,
+    writer_epoch: u64,
+}
+
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+struct HandoffJournal {
+    #[serde(default)]
+    entries: Vec<HandoffJournalEntry>,
+}
+
+impl HandoffJournal {
+    fn path(data_root: &Path) -> PathBuf {
+        data_root.join("transfers").join(HANDOFF_JOURNAL_FILE)
+    }
+
+    fn load(data_root: &Path) -> Self {
+        let path = Self::path(data_root);
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            return Self::default();
+        };
+        if !meta.is_file() || meta.file_type().is_symlink() {
+            return Self::default();
+        }
+        fs::read(&path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    fn persist(&self, data_root: &Path) {
+        let dir = data_root.join("transfers");
+        if fs::create_dir_all(&dir).is_err() {
+            return;
+        }
+        let path = Self::path(data_root);
+        if self.entries.is_empty() {
+            let _ = fs::remove_file(&path);
+            return;
+        }
+        let Ok(payload) = serde_json::to_vec(self) else {
+            return;
+        };
+        if let Ok(mut tmp) = tempfile::Builder::new()
+            .prefix(".handoff-journal-")
+            .suffix(".tmp")
+            .tempfile_in(&dir)
+        {
+            use std::io::Write as _;
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = tmp
+                .as_file()
+                .set_permissions(fs::Permissions::from_mode(0o600));
+            if tmp.write_all(&payload).is_ok() && tmp.as_file().sync_all().is_ok() {
+                let _ = tmp.persist(&path);
+            }
+        }
+    }
+
+    fn record(data_root: &Path, entry: HandoffJournalEntry) {
+        let mut journal = Self::load(data_root);
+        journal
+            .entries
+            .retain(|e| !(e.namespace == entry.namespace && e.command_id == entry.command_id));
+        journal.entries.push(entry);
+        journal.persist(data_root);
+    }
+
+    fn remove(data_root: &Path, job_key: &JobKey) {
+        let mut journal = Self::load(data_root);
+        let before = journal.entries.len();
+        journal
+            .entries
+            .retain(|e| !(e.namespace == job_key.namespace && e.command_id == job_key.command_id));
+        if journal.entries.len() != before {
+            journal.persist(data_root);
+        }
+    }
+
+    fn find(data_root: &Path, job_key: &JobKey, attempt: u64) -> Option<HandoffJournalEntry> {
+        Self::load(data_root)
+            .entries
+            .into_iter()
+            .find(|e| {
+                e.namespace == job_key.namespace
+                    && e.command_id == job_key.command_id
+                    && e.attempt == attempt
+            })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -152,8 +279,6 @@ struct TrackedTransfer {
     manifest_path: PathBuf,
     owner_epoch: u64,
     phase: TransferPhase,
-    expected_bytes: Option<u64>,
-    bytes_received: u64,
 }
 
 impl TrackedTransfer {
@@ -183,8 +308,6 @@ impl TrackedTransfer {
                 .join(format!("{}.json", state.transfer_id)),
             owner_epoch: state.owner_epoch,
             phase: state.state,
-            expected_bytes: state.expected_bytes,
-            bytes_received: state.bytes_received,
         }
     }
 
@@ -193,12 +316,6 @@ impl TrackedTransfer {
             self.phase,
             TransferPhase::Starting | TransferPhase::Running | TransferPhase::ReadyToPublish
         )
-    }
-
-    fn remaining_bytes(&self) -> u64 {
-        self.expected_bytes
-            .map(|expected| expected.saturating_sub(self.bytes_received))
-            .unwrap_or(u64::MAX)
     }
 }
 
@@ -209,6 +326,8 @@ struct ActivationState {
     pending_manifest: Option<(PathBuf, trove_host::startup_plugins::Manifest)>,
     pull_peer: Option<PullPeer>,
     transport_handle: Option<Arc<RollingTransportHandle>>,
+    slot_policy_bridge: Option<(CancellationToken, tokio::task::JoinHandle<io::Result<()>>)>,
+    root_policy_bridge: Option<(CancellationToken, tokio::task::JoinHandle<io::Result<()>>)>,
     mac_pair: Option<crate::pair::Pair>,
     retention_pair: Option<crate::pair::Pair>,
     execution_pairs: Vec<crate::pair::Pair>,
@@ -260,6 +379,7 @@ pub(super) async fn should_self_promote_from_committed_slot(
 pub(super) struct RollingController {
     self_weak: std::sync::OnceLock<std::sync::Weak<Self>>,
     slot: String,
+    slots_dir: PathBuf,
     instance_id: String,
     build_digest: String,
     binary_sha256: String,
@@ -313,14 +433,20 @@ pub(super) struct OpenedRolling {
 struct PromoteGuard {
     controller: Arc<RollingController>,
     prev_role: HostRole,
+    prev_reader_gate: ReaderGate,
     committed: bool,
 }
 
 impl PromoteGuard {
-    fn new(controller: Arc<RollingController>, prev_role: HostRole) -> Self {
+    fn new(
+        controller: Arc<RollingController>,
+        prev_role: HostRole,
+        prev_reader_gate: ReaderGate,
+    ) -> Self {
         Self {
             controller,
             prev_role,
+            prev_reader_gate,
             committed: false,
         }
     }
@@ -370,6 +496,7 @@ impl Drop for PromoteGuard {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             st.role = self.prev_role;
+            st.reader_gate = self.prev_reader_gate;
             st.standby_ready = self.prev_role == HostRole::Standby;
         }
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
@@ -377,10 +504,14 @@ impl Drop for PromoteGuard {
             handle.spawn(async move {
                 controller.fence_all_readonly().await;
                 let _ = deactivate_ingest_writer_for_handoff(controller.ingest.clone()).await;
-                if let Ok(act) = controller.activation.try_lock()
-                    && let Some(th) = &act.transport_handle
-                {
-                    th.unbind_root_management().await;
+                if let Ok(mut act) = controller.activation.try_lock() {
+                    if let Some((stop, task)) = act.root_policy_bridge.take() {
+                        stop.cancel();
+                        let _ = task.await;
+                    }
+                    if let Some(th) = &act.transport_handle {
+                        th.unbind_root_management().await;
+                    }
                 }
             });
         }
@@ -565,6 +696,17 @@ impl RollingController {
             .await?,
         );
 
+        let worker_supervisor_socket = Arc::new(RwLock::new(
+            options.worker_supervisor_socket.clone(),
+        ));
+        let route_launcher: Option<Arc<dyn weft_route::RouteEngineLauncher>> = options
+            .worker_supervisor_socket
+            .is_some()
+            .then(|| {
+                Arc::new(SupervisorRouteEngineLauncher::new(
+                    worker_supervisor_socket.clone(),
+                )) as Arc<dyn weft_route::RouteEngineLauncher>
+            });
         let route_engine = match &config.routes {
             Some(route) => Some(weft_route::RouteEngineConfig {
                 artifact: weft_route::MihomoArtifact::verify(route.mihomo_archive.clone()).await?,
@@ -573,9 +715,13 @@ impl RollingController {
             }),
             None => None,
         };
-        let standby_routes =
-            weft_route::attach_routes_standby(&owner, route_engine, config.provider_capacity)
-                .await?;
+        let standby_routes = weft_route::attach_routes_standby_with_launcher(
+            &owner,
+            route_engine,
+            route_launcher,
+            config.provider_capacity,
+        )
+        .await?;
 
         let job_budget = trove_host::JobBudget::default().max_jobs() as usize;
         let mut store = ManagementStore::open_standby(platform.clone(), job_budget).await?;
@@ -696,6 +842,7 @@ impl RollingController {
         let controller = Arc::new(Self {
             self_weak: std::sync::OnceLock::new(),
             slot: options.slot.clone(),
+            slots_dir: options.slots_dir.clone(),
             instance_id,
             build_digest,
             binary_sha256,
@@ -717,14 +864,13 @@ impl RollingController {
             active_transfers: Mutex::new(BTreeMap::new()),
             attribution: attribution.clone(),
             health_state: health_state.clone(),
-            worker_supervisor_socket: Arc::new(RwLock::new(
-                options.worker_supervisor_socket.clone(),
-            )),
+            worker_supervisor_socket,
             promoted_tx,
             process_stop: stop.clone(),
             lifecycle: AsyncMutex::new(()),
             role_state: Mutex::new(RoleState {
                 role: HostRole::Standby,
+                reader_gate: ReaderGate::Closed,
                 writer_epoch: 0,
                 last_observed_pg_epoch: u64::try_from(initial_pg_epoch).unwrap_or(0),
                 last_observed_pg_holder_id: initial_pg_holder,
@@ -739,6 +885,8 @@ impl RollingController {
                 pending_manifest,
                 pull_peer: lan.pull,
                 transport_handle: None,
+                slot_policy_bridge: None,
+                root_policy_bridge: None,
                 mac_pair: None,
                 retention_pair: None,
                 execution_pairs: Vec::new(),
@@ -749,13 +897,29 @@ impl RollingController {
 
         let _ = controller.self_weak.set(Arc::downgrade(&controller));
 
+        // Bind slot-private PolicyBridge UDS (`<slots_dir>/<slot>/policy-bridge.sock`) so
+        // detached transfer workers can dynamically discover the active slot across cutovers.
+        let slot_policy_sock = options
+            .slots_dir
+            .join(&options.slot)
+            .join("policy-bridge.sock");
+        let slot_policy_stop = stop.child_token();
+        let slot_policy_task = PolicyBridgeServer::bind(
+            &slot_policy_sock,
+            controller.clone(),
+            slot_policy_stop.clone(),
+        )
+        .map_err(|err| Error::io("bind slot policy-bridge socket", err))?;
+        controller.activation.lock().await.slot_policy_bridge =
+            Some((slot_policy_stop, slot_policy_task));
+
         // Install the file-level DetachedFileReader seam on IngestRuntime so full
         // discovery, exclusion, dedup, publication, and checkpoint semantics remain
         // strictly inside weft-ingest while bytes stream in surviving TransferWorkers.
         ingest.set_detached_file_reader(Some(controller.clone()));
 
         // Install HandoffRouteSink on Management so detached proxy route leases
-        // transfer cleanly to the surviving TransferWorker on Error::HandedOff.
+        // transfer cleanly with job-scoped multi-file refcounting on Error::HandedOff.
         let weak_ctrl = Arc::downgrade(&controller);
         let route_sink: HandoffRouteSink = Arc::new(move |job_key, detached_route| {
             let weak_ctrl = weak_ctrl.clone();
@@ -763,7 +927,7 @@ impl RollingController {
                 if let Some(ctrl) = weak_ctrl.upgrade() {
                     ctrl.handle_handoff_route(job_key, detached_route).await;
                 } else {
-                    detached_route.cleanup().await;
+                    cleanup_detached_route(&detached_route).await;
                 }
             })
         });
@@ -842,10 +1006,61 @@ impl RollingController {
     }
 
     fn current_writer_epoch(&self) -> u64 {
+        let st = self.role_state.lock().unwrap_or_else(|e| e.into_inner());
+        st.reader_gate.admitted_epoch().unwrap_or(st.writer_epoch)
+    }
+
+    fn reader_admitted_epoch(&self) -> Option<u64> {
         self.role_state
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .writer_epoch
+            .reader_gate
+            .admitted_epoch()
+    }
+
+    fn set_reader_gate(&self, gate: ReaderGate) {
+        self.role_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reader_gate = gate;
+    }
+
+    async fn bind_root_policy_bridge(
+        self: &Arc<Self>,
+        act: &mut ActivationState,
+    ) -> std::result::Result<(), ConnectError> {
+        if act.root_policy_bridge.is_some() {
+            return Ok(());
+        }
+        let sock = self.layout.root.join("policy-bridge.sock");
+        let stop = self.process_stop.child_token();
+        let task = PolicyBridgeServer::bind(&sock, self.clone(), stop.clone()).map_err(|err| {
+            ConnectError::failed_precondition(format!("bind root policy-bridge socket failed: {err}"))
+        })?;
+        act.root_policy_bridge = Some((stop, task));
+        Ok(())
+    }
+
+    async fn unbind_root_policy_bridge(act: &mut ActivationState) {
+        if let Some((stop, task)) = act.root_policy_bridge.take() {
+            stop.cancel();
+            let _ = task.await;
+        }
+    }
+
+    async fn is_job_handoff_adoptable(&self, job_key: &JobKey) -> bool {
+        if job_key.namespace != "trove" {
+            return false;
+        }
+        match self
+            .current_management()
+            .store
+            .job_binding_info(&job_key.command_id)
+            .await
+        {
+            Ok(Some(info)) => info.is_handoff_adoptable(),
+            _ => false,
+        }
     }
 
     fn register_tracked_transfer(&self, state: &TransferState) {
@@ -870,12 +1085,6 @@ impl RollingController {
             manifest_path: spec.manifest_path(),
             owner_epoch: spec.owner_epoch,
             phase: TransferPhase::Starting,
-            expected_bytes: match &spec.operation {
-                TransferOperation::DetachedRead { expected_size, .. } => *expected_size,
-            },
-            bytes_received: match &spec.operation {
-                TransferOperation::DetachedRead { read_start, .. } => *read_start,
-            },
         };
         self.active_transfers
             .lock()
@@ -920,53 +1129,114 @@ impl RollingController {
     }
 
     async fn handle_handoff_route(&self, job_key: JobKey, route: DetachedRouteLease) {
-        let mut candidates: Vec<TrackedTransfer> = self
+        if route.engine_pid.is_none()
+            && route.engine_pgid.is_none()
+            && route.directory.is_none()
+            && route.extra_socket_dir.is_none()
+            && route.remote_engine.is_none()
+        {
+            return;
+        }
+        let mut live_ids: BTreeSet<String> = self
             .active_transfers
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .values()
             .filter(|t| t.is_live() && t.job_key == job_key)
-            .cloned()
+            .map(|t| t.transfer_id.clone())
             .collect();
 
-        if candidates.is_empty() {
-            let transfers_dir = self.layout.root.join("transfers");
-            if let Ok(scanned) = TransferRegistry::scan_live_async(transfers_dir).await {
-                for state in scanned {
-                    if state.namespace == job_key.namespace && state.command_id == job_key.command_id
-                    {
-                        candidates.push(TrackedTransfer::from_state(&self.layout.root, &state));
-                    }
+        let transfers_dir = self.layout.root.join("transfers");
+        if let Ok(scanned) = TransferRegistry::scan_live_async(transfers_dir.clone()).await {
+            for state in scanned {
+                if state.namespace == job_key.namespace && state.command_id == job_key.command_id {
+                    live_ids.insert(state.transfer_id);
                 }
             }
         }
 
-        // Prefer actively streaming workers with the most remaining bytes over already-ready workers.
-        candidates.sort_by(|a, b| {
-            let rank = |phase: TransferPhase| match phase {
-                TransferPhase::Running => 0u8,
-                TransferPhase::Starting => 1u8,
-                TransferPhase::ReadyToPublish => 2u8,
-                _ => 3u8,
-            };
-            rank(a.phase)
-                .cmp(&rank(b.phase))
-                .then_with(|| b.remaining_bytes().cmp(&a.remaining_bytes()))
-        });
-
-        let current_epoch = self.current_writer_epoch();
-        for cand in candidates {
-            let epoch = current_epoch.max(cand.owner_epoch);
-            if let Ok(mut client) = TransferClient::connect(&cand.socket_path).await
-                && let Ok(updated) = client.attach_detached_route(epoch, route.clone()).await
-            {
-                self.register_tracked_transfer(&updated);
-                return;
-            }
+        if live_ids.is_empty() {
+            cleanup_detached_route(&route).await;
+            return;
         }
 
-        // No live transfer worker accepted ownership; clean up the detached proxy route immediately.
-        route.cleanup().await;
+        // Prefer supervisor-owned job-scoped refcounting whenever a supervisor is
+        // configured (or when the route engine itself is managed by a supervisor).
+        let target_supervisor = route
+            .remote_engine
+            .as_ref()
+            .map(|remote| remote.supervisor_socket.clone())
+            .or_else(|| {
+                self.worker_supervisor_socket
+                    .read()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone()
+            });
+        if let Some(sup_sock) = target_supervisor
+            && let Ok(mut client) = WorkerSupervisorClient::connect(&sup_sock).await
+            && client
+                .attach_job_route(
+                    job_key.namespace.clone(),
+                    job_key.command_id.clone(),
+                    route.clone(),
+                    live_ids.iter().cloned().collect(),
+                )
+                .await
+                .is_ok()
+        {
+            return;
+        }
+
+        // Direct-spawn (no supervisor) fallback: atomic flock-guarded job route
+        // refcount file so ALL live workers for `job_key` share the proxy until the
+        // very last dependent worker settles.
+        let ns = job_key.namespace.clone();
+        let cmd = job_key.command_id.clone();
+        let route_for_reg = route.clone();
+        match tokio::task::spawn_blocking(move || {
+            JobRouteOwnerRegistry::register_job_route(
+                &transfers_dir,
+                &ns,
+                &cmd,
+                route_for_reg,
+                live_ids,
+            )
+        })
+        .await
+        {
+            Ok(Ok(None)) => {}
+            Ok(Ok(Some(unused))) => cleanup_detached_route(&unused).await,
+            Ok(Err(_)) | Err(_) => cleanup_detached_route(&route).await,
+        }
+    }
+
+    async fn release_job_route_ref(&self, job_key: &JobKey, transfer_id: &str) {
+        let sup_sock = self
+            .worker_supervisor_socket
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(sock) = sup_sock
+            && let Ok(mut client) = WorkerSupervisorClient::connect(&sock).await
+        {
+            let _ = client
+                .release_job_route_ref(&job_key.namespace, &job_key.command_id, transfer_id)
+                .await;
+        }
+
+        let transfers_dir = self.layout.root.join("transfers");
+        let ns = job_key.namespace.clone();
+        let cmd = job_key.command_id.clone();
+        let tid = transfer_id.to_owned();
+        if let Ok(Ok(released)) = tokio::task::spawn_blocking(move || {
+            JobRouteOwnerRegistry::release_transfer_ref(&transfers_dir, &ns, &cmd, &tid)
+        })
+        .await
+        {
+            for lease in released {
+                cleanup_detached_route(&lease).await;
+            }
+        }
     }
 
     /// Query authoritative `(writer_epoch, writer_holder_id)` directly from PostgreSQL
@@ -998,6 +1268,12 @@ impl RollingController {
             st.last_observed_pg_epoch = u64::try_from(pg_epoch).unwrap_or(0);
             st.last_observed_pg_holder_id = pg_holder;
         }
+        let active_supervisor_socket = self
+            .worker_supervisor_socket
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned());
         let st = self.role_state.lock().unwrap_or_else(|e| e.into_inner());
         HostStatus {
             slot: self.slot.clone(),
@@ -1016,6 +1292,7 @@ impl RollingController {
             db_writer_epoch: st.last_observed_pg_epoch,
             db_writer_holder_id: st.last_observed_pg_holder_id.clone(),
             binary_sha256: self.binary_sha256.clone(),
+            active_supervisor_socket,
         }
     }
 
@@ -1038,6 +1315,7 @@ impl RollingController {
             Ok(spawned.socket_path)
         } else {
             TransferWorker::spawn_detached(spec)
+                .await
                 .map_err(|e| Error::Connect(Arc::new(ConnectError::unavailable(e.to_string()))))?;
             Ok(spec.socket_path())
         }
@@ -1059,7 +1337,8 @@ impl RollingController {
             return Ok(endpoint);
         }
 
-        // Dynamic fallback: inspect `plugin-versions.json` for runtime-activated releases.
+        // Dynamic fallback: inspect `plugin-versions.json` using trove-management's
+        // authoritative index decoder for runtime-activated releases.
         let Some(plugins_file) = self.config.plugins_file.clone() else {
             return Err(weft_ingest::Error::Invalid(
                 "detached transfer plugin endpoint not configured",
@@ -1069,31 +1348,12 @@ impl RollingController {
         let target_plugin = plugin_id.to_owned();
         let target_artifact = artifact.to_owned();
         let loaded = tokio::task::spawn_blocking(move || {
-            #[derive(serde::Deserialize)]
-            struct Entry {
-                plugin_id: String,
-                artifact: String,
-                release: String,
-            }
-            #[derive(serde::Deserialize)]
-            struct Index {
-                #[serde(default)]
-                entries: Vec<Entry>,
-            }
-            let bytes = fs::read(&versions_file).ok()?;
-            let index: Index = serde_json::from_slice(&bytes).ok()?;
-            let entry = index
-                .entries
-                .into_iter()
-                .find(|e| e.plugin_id == target_plugin && e.artifact == target_artifact)?;
-            if entry.release.is_empty() {
-                return None;
-            }
-            trove_host::startup_plugins::load_nas_release_transfer_endpoint(
+            resolve_release_transfer_endpoint(
                 &plugins_file,
-                &entry.release,
+                &versions_file,
+                &target_plugin,
+                &target_artifact,
             )
-            .ok()
         })
         .await
         .map_err(|_| weft_ingest::Error::Invalid("plugin endpoint resolver failed"))?;
@@ -1108,6 +1368,25 @@ impl RollingController {
         Err(weft_ingest::Error::Invalid(
             "detached transfer plugin endpoint not found",
         ))
+    }
+
+    async fn resolve_executor_binary(&self, executor: &str) -> weft_ingest::Result<Option<PathBuf>> {
+        if executor == "builtin" {
+            return Ok(None);
+        }
+        let Some(plugins_file) = self.config.plugins_file.clone() else {
+            return Err(weft_ingest::Error::Invalid(
+                "detached transfer executor plugins file not configured",
+            ));
+        };
+        let version = executor.to_owned();
+        let loaded = tokio::task::spawn_blocking(move || {
+            trove_host::startup_plugins::load_nas_executor_binary(&plugins_file, &version)
+        })
+        .await
+        .map_err(|_| weft_ingest::Error::Invalid("executor resolver task failed"))?
+        .map_err(|_| weft_ingest::Error::Invalid("pinned executor release not available"))?;
+        Ok(Some(loaded))
     }
 
     async fn fence_all_readonly(&self) {
@@ -1125,8 +1404,14 @@ impl RollingController {
             .await;
     }
 
-    async fn rollback_failed_promote(&self, act: &mut ActivationState, prev_role: HostRole) {
+    async fn rollback_failed_promote(
+        &self,
+        act: &mut ActivationState,
+        prev_role: HostRole,
+        prev_reader_gate: ReaderGate,
+    ) {
         self.clear_tracked_transfers();
+        Self::unbind_root_policy_bridge(act).await;
         if let Some(handle) = &act.transport_handle {
             handle.unbind_root_management().await;
         }
@@ -1139,6 +1424,7 @@ impl RollingController {
             .store(prev_role == HostRole::Standby, Ordering::Release);
         let mut st = self.role_state.lock().unwrap_or_else(|e| e.into_inner());
         st.role = prev_role;
+        st.reader_gate = prev_reader_gate;
         st.standby_ready = prev_role == HostRole::Standby;
     }
 
@@ -1148,12 +1434,12 @@ impl RollingController {
         previous_holder_id: Option<String>,
     ) -> std::result::Result<HostStatus, ConnectError> {
         let _guard = self.lifecycle.lock().await;
-        let prev_role = {
+        let (prev_role, prev_reader_gate) = {
             let st = self.role_state.lock().unwrap_or_else(|e| e.into_inner());
             if st.role == HostRole::Active {
                 return Err(ConnectError::failed_precondition("host is already active"));
             }
-            st.role
+            (st.role, st.reader_gate)
         };
 
         // Validate epoch bounds & previous_holder_id BEFORE acquiring host.lock.
@@ -1198,9 +1484,9 @@ impl RollingController {
             }
         }
 
-        // RAII guard ensures host.lock + fences are ALWAYS released/reset on any
-        // early `?` error or future cancellation unless `promote_guard.commit()` runs.
-        let mut promote_guard = PromoteGuard::new(self.clone(), prev_role);
+        // RAII guard ensures host.lock + fences + reader gate are ALWAYS released/reset
+        // on any early `?` error or future cancellation unless `promote_guard.commit()` runs.
+        let mut promote_guard = PromoteGuard::new(self.clone(), prev_role, prev_reader_gate);
 
         // Step 2: Atomically advance PostgreSQL writer epoch verifying BOTH
         // expected_prev_epoch AND previous_holder_id in PG.
@@ -1484,17 +1770,28 @@ impl RollingController {
                     ConnectError::failed_precondition(format!("ingest activate_writer failed: {e}"))
                 })?;
 
-            // Step 8: Adopt PG job leases (including P1 #6 secondary takeover reclaim),
+            // Step 8: Adopt PG job leases (including secondary takeover reclaim),
             // propagate rotated claim credentials to every surviving worker with strict
             // error checking, and register live/ready workers in `self.active_transfers`
             // BEFORE activating Management so `DetachedFileReader` re-attaches immediately.
             let (adopted_claims, adopted_transfers) = self
-                .adopt_job_leases_for_transfers(attached_transfers, new_epoch)
+                .adopt_job_leases_for_transfers(
+                    attached_transfers,
+                    new_epoch,
+                    previous_holder_id.as_deref(),
+                )
                 .await?;
             let adopted_count = adopted_transfers.len();
             self.replace_tracked_transfers(&adopted_transfers);
 
-            // Step 9: Activate Management with all adopted live JobClaims (Management
+            // Step 9: Bind `<data_root>/policy-bridge.sock` strictly under `host.lock`
+            // and open the internal `ReaderGate::Activating { epoch: new_epoch }` gate
+            // BEFORE activating Management and dispatching recovery executions. External
+            // `HostRole::Active` / health readiness stays unpublished until activation completes.
+            self.bind_root_policy_bridge(&mut act).await?;
+            self.set_reader_gate(ReaderGate::Activating { epoch: new_epoch });
+
+            // Step 10: Activate Management with all adopted live JobClaims (Management
             // applies `SUBSCRIBED_MEMBER_EXCLUSION` on every resumed execution via
             // `start_adopted_resumable`).
             let management = self.current_management();
@@ -1503,7 +1800,7 @@ impl RollingController {
                 .await
                 .map_err(|e| ConnectError::new(e.code(), format!("activate_owner failed: {e}")))?;
 
-            // Step 10: Bind `<data_root>/management.sock` strictly under `host.lock`.
+            // Step 11: Bind `<data_root>/management.sock` strictly under `host.lock`.
             if let Some(handle) = &act.transport_handle {
                 handle
                     .bind_root_management(management.clone())
@@ -1518,7 +1815,8 @@ impl RollingController {
         let adopted_count = match activate_result {
             Ok(count) => count,
             Err(error) => {
-                self.rollback_failed_promote(&mut act, prev_role).await;
+                self.rollback_failed_promote(&mut act, prev_role, prev_reader_gate)
+                    .await;
                 return Err(error);
             }
         };
@@ -1533,6 +1831,7 @@ impl RollingController {
         {
             let mut st = self.role_state.lock().unwrap_or_else(|e| e.into_inner());
             st.role = HostRole::Active;
+            st.reader_gate = ReaderGate::Active { epoch: new_epoch };
             st.writer_epoch = new_epoch;
             st.standby_ready = false;
             st.drained_cleanly = false;
@@ -1554,6 +1853,75 @@ impl RollingController {
             let tracked = TrackedTransfer::from_state(&self.layout.root, state);
             map.insert(tracked.transfer_id.clone(), tracked);
         }
+    }
+
+    async fn settle_published_or_obsolete_worker(
+        &self,
+        job_key: &JobKey,
+        transfer: &TransferState,
+        writer_epoch: u64,
+        ack_if_ready: bool,
+    ) -> std::result::Result<(), ConnectError> {
+        if let Ok(mut conn) = TransferClient::connect(&transfer.socket_path).await {
+            let res = if ack_if_ready && transfer.state == TransferPhase::ReadyToPublish {
+                conn.ack_published(writer_epoch).await
+            } else {
+                conn.cancel(writer_epoch).await
+            };
+            if let Err(TransferError::Fenced { message, .. }) = res {
+                return Err(ConnectError::failed_precondition(message));
+            }
+        }
+        let manifest_path = self
+            .layout
+            .root
+            .join("transfers")
+            .join(format!("{}.json", transfer.transfer_id));
+        let _ = fs::remove_file(&manifest_path);
+        self.release_job_route_ref(job_key, &transfer.transfer_id)
+            .await;
+        Ok(())
+    }
+
+    async fn load_published_target_keys(
+        &self,
+        job_key: &JobKey,
+    ) -> std::result::Result<BTreeSet<String>, ConnectError> {
+        let jobs = self.ingest.jobs();
+        let mut published = BTreeSet::new();
+        let mut after = String::new();
+        let page_limit = weft_ingest::jobs::MAX_PAGE;
+        loop {
+            match jobs.published_files(job_key, &after, page_limit).await {
+                Ok(page) => {
+                    if page.is_empty() {
+                        break;
+                    }
+                    let full = page.len() == page_limit as usize;
+                    for target in page {
+                        after = target.key.clone();
+                        if target.item_id.is_some() || target.excluded {
+                            published.insert(target.key);
+                        }
+                    }
+                    if !full {
+                        break;
+                    }
+                }
+                Err(JobError::Fenced) => {
+                    return Err(ConnectError::failed_precondition(
+                        "published target query fenced during transfer adoption",
+                    ));
+                }
+                Err(JobError::NotFound) => break,
+                Err(err) => {
+                    return Err(ConnectError::unavailable(format!(
+                        "published target query failed during transfer adoption: {err}"
+                    )));
+                }
+            }
+        }
+        Ok(published)
     }
 
     async fn scan_and_attach_transfers(
@@ -1602,10 +1970,7 @@ impl RollingController {
             }
         }
 
-        let mut protected_stages = BTreeSet::new();
-        let mut adopted_job_keys = BTreeSet::new();
-        let mut attached_list = Vec::new();
-
+        let mut attached_raw = Vec::new();
         for (_transfer_id, (socket_path, hint)) in candidates {
             let deadline = Instant::now() + ATTACH_STARTING_TIMEOUT;
             let attached = loop {
@@ -1636,10 +2001,80 @@ impl RollingController {
                     TransferPhase::Starting | TransferPhase::Running | TransferPhase::ReadyToPublish
                 )
             {
-                adopted_job_keys.insert(JobKey {
-                    namespace: state.namespace.clone(),
-                    command_id: state.command_id.clone(),
-                });
+                attached_raw.push(state);
+            }
+        }
+
+        // Group attached workers by JobKey so we can:
+        // 1) Immediately settle any worker whose target is ALREADY durably published
+        //    (REGARDLESS of whether the overall job is Running or Completed!).
+        // 2) Reject & cancel orphaned workers belonging to non-adoptable jobs
+        //    (captures / explicit starts with nonempty context_json) so they are
+        //    never added to `adopted_job_keys` and never have claims rotated.
+        let mut grouped: BTreeMap<JobKey, Vec<TransferState>> = BTreeMap::new();
+        for state in attached_raw {
+            let key = JobKey {
+                namespace: state.namespace.clone(),
+                command_id: state.command_id.clone(),
+            };
+            grouped.entry(key).or_default().push(state);
+        }
+
+        let jobs = self.ingest.jobs();
+        let mut protected_stages = BTreeSet::new();
+        let mut adopted_job_keys = BTreeSet::new();
+        let mut attached_list = Vec::new();
+
+        for (job_key, transfers) in grouped {
+            let adoptable = self.is_job_handoff_adoptable(&job_key).await;
+            let record_opt = match jobs.query(&job_key).await {
+                Ok(record) => Some(record),
+                Err(JobError::Fenced) => {
+                    return Err(ConnectError::failed_precondition(
+                        "job query fenced during transfer scan",
+                    ));
+                }
+                Err(JobError::NotFound) => None,
+                Err(err) => {
+                    return Err(ConnectError::unavailable(format!(
+                        "job query failed during transfer scan: {err}"
+                    )));
+                }
+            };
+            let published_keys = if record_opt.is_some() {
+                self.load_published_target_keys(&job_key).await?
+            } else {
+                BTreeSet::new()
+            };
+
+            let mut any_notified = false;
+            for state in transfers {
+                let target_published = if let Some(record) = record_opt.as_ref() {
+                    (!state.target_key.is_empty() && published_keys.contains(&state.target_key))
+                        || self
+                            .is_target_durably_published(&job_key, record, &state)
+                            .await?
+                } else {
+                    false
+                };
+
+                if target_published {
+                    if !any_notified {
+                        self.owner.notify_storage_changed().await?;
+                        any_notified = true;
+                    }
+                    self.settle_published_or_obsolete_worker(&job_key, &state, writer_epoch, true)
+                        .await?;
+                    continue;
+                }
+
+                if !adoptable || record_opt.is_none() {
+                    self.settle_published_or_obsolete_worker(&job_key, &state, writer_epoch, false)
+                        .await?;
+                    continue;
+                }
+
+                adopted_job_keys.insert(job_key.clone());
                 if !state.stage_name.is_empty() {
                     protected_stages.insert(state.stage_name.clone());
                 }
@@ -1656,13 +2091,16 @@ impl RollingController {
         Ok((protected_stages, adopted_job_keys, attached_list))
     }
 
-    /// Group surviving transfers by `JobKey`, adopt or reclaim (P1 #6 secondary takeover)
-    /// each job's PostgreSQL lease, verify every live worker accepts `update_lease`
-    /// without ignoring failures, and acknowledge redundant workers for already-completed jobs.
+    /// Group surviving transfers by `JobKey`, settle any already-published member
+    /// workers regardless of overall job state, adopt or reclaim (with verified
+    /// `ExpectedClaimPrecondition`) each adoptable job's PostgreSQL lease,
+    /// record a secret-free handoff journal across `update_lease`, and verify
+    /// every live worker accepts `update_lease`.
     async fn adopt_job_leases_for_transfers(
         &self,
         attached_list: Vec<TransferState>,
         writer_epoch: u64,
+        verified_prev_holder: Option<&str>,
     ) -> std::result::Result<(Vec<JobClaim>, Vec<TransferState>), ConnectError> {
         let mut grouped: BTreeMap<JobKey, Vec<TransferState>> = BTreeMap::new();
         for transfer in attached_list {
@@ -1679,7 +2117,71 @@ impl RollingController {
         let mut tracked_states = Vec::new();
 
         for (job_key, transfers) in grouped {
-            let Some(primary) = transfers.first() else {
+            if !self.is_job_handoff_adoptable(&job_key).await {
+                for transfer in &transfers {
+                    self.settle_published_or_obsolete_worker(
+                        &job_key,
+                        transfer,
+                        writer_epoch,
+                        false,
+                    )
+                    .await?;
+                }
+                continue;
+            }
+
+            // Re-verify published target receipts across ALL job states (including
+            // Running multi-item jobs) so no published member worker can ever leak.
+            let record_opt = match jobs.query(&job_key).await {
+                Ok(record) => Some(record),
+                Err(JobError::Fenced) => {
+                    return Err(ConnectError::failed_precondition(
+                        "job query fenced during transfer adoption",
+                    ));
+                }
+                Err(JobError::NotFound) => None,
+                Err(err) => {
+                    return Err(ConnectError::unavailable(format!(
+                        "job query failed during transfer adoption: {err}"
+                    )));
+                }
+            };
+            let published_keys = if record_opt.is_some() {
+                self.load_published_target_keys(&job_key).await?
+            } else {
+                BTreeSet::new()
+            };
+
+            let mut unsettled = Vec::with_capacity(transfers.len());
+            let mut notified = false;
+            for transfer in transfers {
+                let target_published = if let Some(record) = record_opt.as_ref() {
+                    (!transfer.target_key.is_empty()
+                        && published_keys.contains(&transfer.target_key))
+                        || self
+                            .is_target_durably_published(&job_key, record, &transfer)
+                            .await?
+                } else {
+                    false
+                };
+                if target_published {
+                    if !notified {
+                        self.owner.notify_storage_changed().await?;
+                        notified = true;
+                    }
+                    self.settle_published_or_obsolete_worker(
+                        &job_key,
+                        &transfer,
+                        writer_epoch,
+                        true,
+                    )
+                    .await?;
+                } else {
+                    unsettled.push(transfer);
+                }
+            }
+
+            let Some(primary) = unsettled.first() else {
                 continue;
             };
             let attempt_i64 = i64::try_from(primary.attempt).map_err(|_| {
@@ -1708,23 +2210,19 @@ impl RollingController {
                 Err(JobError::NotFound) => None,
                 Err(JobError::LeaseLost) => match jobs.query(&job_key).await {
                     Ok(record) if record.state() == JobState::Completed => {
-                        for transfer in &transfers {
-                            let target_published =
-                                self.is_target_durably_published(&job_key, &record, transfer).await?;
+                        for transfer in &unsettled {
+                            let target_published = self
+                                .is_target_durably_published(&job_key, &record, transfer)
+                                .await?;
                             if target_published {
                                 self.owner.notify_storage_changed().await?;
-                                if let Ok(mut conn) =
-                                    TransferClient::connect(&transfer.socket_path).await
-                                {
-                                    let res = if transfer.state == TransferPhase::ReadyToPublish {
-                                        conn.ack_published(writer_epoch).await
-                                    } else {
-                                        conn.cancel(writer_epoch).await
-                                    };
-                                    if let Err(TransferError::Fenced { message, .. }) = res {
-                                        return Err(ConnectError::failed_precondition(message));
-                                    }
-                                }
+                                self.settle_published_or_obsolete_worker(
+                                    &job_key,
+                                    transfer,
+                                    writer_epoch,
+                                    true,
+                                )
+                                .await?;
                             } else if transfer.state == TransferPhase::ReadyToPublish {
                                 tracked_states.push(transfer.clone());
                             }
@@ -1736,48 +2234,93 @@ impl RollingController {
                             && !snapshot.paused_by_user
                             && snapshot.attempt == primary.attempt =>
                     {
-                        // P1 #6: An intermediate host crashed between PostgreSQL lease
-                        // rotation and `TransferClient::update_lease`. Reclaim the
-                        // interrupted handoff lease under our authoritative writer epoch.
-                        match jobs
-                            .reclaim_interrupted_handoff_lease(
-                                &job_key,
-                                primary.attempt,
-                                &self.instance_id,
-                                lease_ms,
-                            )
-                            .await
-                        {
-                            Ok(reclaimed) => Some(reclaimed),
-                            Err(JobError::Fenced) => {
-                                return Err(ConnectError::failed_precondition(
-                                    "interrupted handoff lease reclaim fenced",
-                                ));
+                        // Secondary takeover after an interrupted handoff (an intermediate
+                        // host crashed between PG lease rotation and worker `update_lease`).
+                        // Build an exact `ExpectedClaimPrecondition` from the persisted
+                        // handoff journal or a verified PG claim snapshot matching the
+                        // proven previous holder / worker claim holder.
+                        let journal_entry =
+                            HandoffJournal::find(&self.layout.root, &job_key, primary.attempt);
+                        let expected_precondition: Option<ExpectedClaimPrecondition> =
+                            if let Some(entry) = journal_entry
+                                && (entry.writer_epoch < writer_epoch
+                                    || (entry.writer_epoch == writer_epoch
+                                        && entry.worker_id == self.instance_id))
+                            {
+                                Some(ExpectedClaimPrecondition {
+                                    worker_id: entry.worker_id,
+                                    revision: entry.revision,
+                                })
+                            } else {
+                                match jobs.current_claim_snapshot(&job_key).await {
+                                    Ok(Some(snap))
+                                        if snap.attempt == primary.attempt
+                                            && (verified_prev_holder
+                                                .is_some_and(|h| h == snap.worker_id)
+                                                || (!primary.claim_worker_id.is_empty()
+                                                    && snap.worker_id
+                                                        == primary.claim_worker_id)) =>
+                                    {
+                                        Some(snap.precondition())
+                                    }
+                                    Ok(_) => None,
+                                    Err(JobError::Fenced) => {
+                                        return Err(ConnectError::failed_precondition(
+                                            "current claim snapshot fenced during transfer adoption",
+                                        ));
+                                    }
+                                    Err(err) => {
+                                        return Err(ConnectError::unavailable(format!(
+                                            "current claim snapshot failed during transfer adoption: {err}"
+                                        )));
+                                    }
+                                }
+                            };
+
+                        if let Some(precondition) = expected_precondition {
+                            match jobs
+                                .reclaim_interrupted_handoff_lease(
+                                    &job_key,
+                                    primary.attempt,
+                                    &precondition,
+                                    &self.instance_id,
+                                    lease_ms,
+                                )
+                                .await
+                            {
+                                Ok(reclaimed) => Some(reclaimed),
+                                Err(JobError::Fenced) => {
+                                    return Err(ConnectError::failed_precondition(
+                                        "interrupted handoff lease reclaim fenced",
+                                    ));
+                                }
+                                Err(JobError::LeaseLost) => None,
+                                Err(err) => {
+                                    return Err(ConnectError::unavailable(format!(
+                                        "reclaim interrupted handoff lease failed: {err}"
+                                    )));
+                                }
                             }
-                            Err(JobError::LeaseLost) => None,
-                            Err(err) => {
-                                return Err(ConnectError::unavailable(format!(
-                                    "reclaim interrupted handoff lease failed: {err}"
-                                )));
-                            }
+                        } else {
+                            None
                         }
                     }
                     Ok(JobRecord::Full(snapshot)) if snapshot.state == JobState::Cancelled => {
-                        for transfer in &transfers {
-                            if let Ok(mut conn) =
-                                TransferClient::connect(&transfer.socket_path).await
-                                && let Err(TransferError::Fenced { message, .. }) =
-                                    conn.cancel(writer_epoch).await
-                            {
-                                return Err(ConnectError::failed_precondition(message));
-                            }
+                        for transfer in &unsettled {
+                            self.settle_published_or_obsolete_worker(
+                                &job_key,
+                                transfer,
+                                writer_epoch,
+                                false,
+                            )
+                            .await?;
                         }
                         None
                     }
                     Ok(_) => {
-                        // P1 #7: Keep any unacknowledged `ReadyToPublish` worker tracked
-                        // so a paused/failed job retry can seal/publish and acknowledge it.
-                        for transfer in &transfers {
+                        // Keep any unacknowledged `ReadyToPublish` worker tracked so a
+                        // paused/failed job retry can seal/publish and acknowledge it.
+                        for transfer in &unsettled {
                             if transfer.state == TransferPhase::ReadyToPublish {
                                 tracked_states.push(transfer.clone());
                             }
@@ -1804,8 +2347,23 @@ impl RollingController {
             };
 
             if let Some(adopted_claim) = claim_opt {
+                // Record secret-free handoff journal BEFORE propagating rotated lease
+                // credentials to workers so a crash mid-propagation leaves an exact
+                // `ExpectedClaimPrecondition` for the next takeover.
+                HandoffJournal::record(
+                    &self.layout.root,
+                    HandoffJournalEntry {
+                        namespace: job_key.namespace.clone(),
+                        command_id: job_key.command_id.clone(),
+                        attempt: adopted_claim.snapshot().attempt,
+                        worker_id: self.instance_id.clone(),
+                        revision: adopted_claim.snapshot().revision,
+                        writer_epoch,
+                    },
+                );
+
                 let claim_token = adopted_claim.lease_proof().token;
-                for transfer in transfers {
+                for transfer in unsettled {
                     let manifest_path = self
                         .layout
                         .root
@@ -1855,6 +2413,7 @@ impl RollingController {
                         }
                     }
                 }
+                HandoffJournal::remove(&self.layout.root, &job_key);
                 adopted_claims.push(adopted_claim);
             }
         }
@@ -1893,8 +2452,32 @@ impl RollingController {
         }
     }
 
-    /// Restore Active ownership after an intermediate error inside `handoff_prepare`.
+    /// Restore Active ownership after a non-fenced error inside `handoff_prepare`
+    /// by running full transfer reconciliation, lease adoption/reclaim, and
+    /// Management recovery redispatch (or demoting cleanly if ownership was fenced).
     async fn unwind_failed_handoff_prepare(&self, my_epoch: u64, management: &Arc<Management>) {
+        // Verify PG ownership before restoring Active fences; if another host took over,
+        // demote cleanly instead of re-arming a stale epoch.
+        match self.authoritative_pg_epoch().await {
+            Ok((pg_epoch, pg_holder)) if pg_epoch == my_epoch && pg_holder == self.instance_id => {}
+            _ => {
+                self.demote_after_fenced_handoff_prepare().await;
+                return;
+            }
+        }
+        if !self.layout.holds_exclusive() {
+            let layout = self.layout.clone();
+            let reacquired = tokio::task::spawn_blocking(move || layout.acquire_exclusive())
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .is_some();
+            if !reacquired {
+                self.demote_after_fenced_handoff_prepare().await;
+                return;
+            }
+        }
+
         let fence = WriterFence::Active {
             epoch: my_epoch as i64,
             holder_id: self.instance_id.clone(),
@@ -1914,38 +2497,85 @@ impl RollingController {
             holder_id: self.instance_id.clone(),
         });
 
-        let act = self.activation.lock().await;
+        let mut act = self.activation.lock().await;
         if let Some(routes) = &act.active_routes {
             let _ = routes.reload_from_store().await;
         }
-        let (protected_stages, adopted_job_keys, attached_transfers) =
-            match self.scan_and_attach_transfers(my_epoch).await {
-                Ok(tuple) => tuple,
-                Err(_) => (BTreeSet::new(), BTreeSet::new(), Vec::new()),
-            };
+        if let Some(this) = self.self_weak.get().and_then(std::sync::Weak::upgrade) {
+            let _ = this.bind_root_policy_bridge(&mut act).await;
+        }
+        let (protected_stages, adopted_job_keys, attached_transfers) = self
+            .scan_and_attach_transfers(my_epoch)
+            .await
+            .unwrap_or_default();
+        let _ = deactivate_ingest_writer_for_handoff(self.ingest.clone()).await;
         let _ = self
             .ingest
             .activate_writer(&protected_stages, &adopted_job_keys)
             .await;
+        let mut tracked_count = 0usize;
         if let Ok((claims, tracked)) = self
-            .adopt_job_leases_for_transfers(attached_transfers, my_epoch)
+            .adopt_job_leases_for_transfers(attached_transfers, my_epoch, Some(&self.instance_id))
             .await
         {
+            tracked_count = tracked.len();
             self.replace_tracked_transfers(&tracked);
             management.install_adopted_claims(claims);
         }
-        let _ = management.resume_from_handoff(&self.config.workspace_id).await;
+        self.set_reader_gate(ReaderGate::Activating { epoch: my_epoch });
+        let _ = management
+            .resume_from_handoff(&self.config.workspace_id)
+            .await;
         if let Some(handle) = &act.transport_handle {
             let _ = handle.bind_root_management(management.clone()).await;
         }
         self.health_state.is_active.store(true, Ordering::Release);
+        {
+            let mut st = self.role_state.lock().unwrap_or_else(|e| e.into_inner());
+            st.role = HostRole::Active;
+            st.reader_gate = ReaderGate::Active { epoch: my_epoch };
+            st.drained_cleanly = false;
+            st.adopted_transfers = tracked_count as u64;
+        }
+    }
+
+    async fn demote_after_fenced_handoff_prepare(&self) {
+        self.set_reader_gate(ReaderGate::Closed);
+        {
+            let mut act = self.activation.lock().await;
+            Self::unbind_root_policy_bridge(&mut act).await;
+            if let Some(handle) = &act.transport_handle {
+                handle.unbind_root_management().await;
+            }
+        }
+        let _ = deactivate_ingest_writer_for_handoff(self.ingest.clone()).await;
+        self.clear_tracked_transfers();
+        self.fence_all_readonly().await;
+        let layout = self.layout.clone();
+        let _ = tokio::task::spawn_blocking(move || layout.release_exclusive()).await;
+        self.health_state.is_active.store(false, Ordering::Release);
+        self.health_state
+            .standby_ready
+            .store(false, Ordering::Release);
+        let mut st = self.role_state.lock().unwrap_or_else(|e| e.into_inner());
+        st.role = HostRole::Demoted;
+        st.reader_gate = ReaderGate::Closed;
+        st.standby_ready = false;
+        st.drained_cleanly = false;
+        st.adopted_transfers = 0;
     }
 
     /// Graceful host shutdown cleanup of rolling-owned resources (never terminates
     /// detached `TransferWorker` processes).
     pub(super) async fn close_rolling(&self) -> Result<()> {
         let mut act = self.activation.lock().await;
+        self.set_reader_gate(ReaderGate::Closed);
         self.clear_tracked_transfers();
+        Self::unbind_root_policy_bridge(&mut act).await;
+        if let Some((stop, task)) = act.slot_policy_bridge.take() {
+            stop.cancel();
+            let _ = task.await;
+        }
         if let Some(handle) = &act.transport_handle {
             handle.close_management_sockets().await;
         }
@@ -1968,6 +2598,447 @@ impl RollingController {
         act.execution = None;
         receiver_res
     }
+
+    async fn execute_direct_lease_read(
+        &self,
+        executor: &str,
+        req: DetachedReadRequest,
+        on_bytes: DetachedProgressSink,
+        handoff_stop: CancellationToken,
+        cancel_stop: CancellationToken,
+    ) -> weft_ingest::Result<DetachedReadResult> {
+        // Hold the canonical stage lock so no detached worker can write the same
+        // `.part`/`.chunks` concurrently.
+        let lock_path = stage_lock_path(&self.layout.root, &req.stage_name);
+        let stage_lock = acquire_stage_lock(&lock_path).map_err(|_| weft_ingest::Error::ProviderLost)?;
+
+        let handle = self
+            .current_management()
+            .pinned_plugin_handle(executor, &req.plugin_id, &req.artifact)
+            .await
+            .map_err(|_| weft_ingest::Error::ProviderLost)?;
+
+        let version = req.target.version.clone();
+        let read_start = req.read_start;
+        let expected_size = req.expected_size;
+        let max_file_bytes = req.max_file_bytes;
+        let stage_path = req.stage_dir.join(&req.stage_name);
+        let chunks_path = stage_path.with_extension("chunks");
+        let call_timeout = self.config.ingest().call_timeout;
+
+        let read_request = ReadRequest {
+            target: Some(req.target).into(),
+            offset: read_start,
+            length: expected_size.map(|size| size.saturating_sub(read_start)),
+            context: req.context,
+            ..Default::default()
+        };
+
+        let mut stream = tokio::select! {
+            biased;
+            _ = cancel_stop.cancelled() => {
+                req.attempt.cancel();
+                drop(stage_lock);
+                return Err(weft_ingest::Error::Cancelled);
+            }
+            _ = handoff_stop.cancelled() => {
+                req.attempt.cancel();
+                drop(stage_lock);
+                return Err(weft_ingest::Error::HandedOff);
+            }
+            _ = self.process_stop.cancelled() => {
+                req.attempt.cancel();
+                drop(stage_lock);
+                return Err(weft_ingest::Error::HandedOff);
+            }
+            res = handle.read_when_ready(&req.attempt, read_request, call_timeout) => {
+                match res {
+                    Ok(stream) => stream,
+                    Err(err) => {
+                        drop(stage_lock);
+                        return Err(weft_ingest::Error::Provider(err));
+                    }
+                }
+            }
+        };
+
+        let writer = match DirectStageWriter::open(
+            req.stage_dir,
+            req.stage_name,
+            req.target_key,
+            version,
+            expected_size,
+            read_start,
+        )
+        .await
+        {
+            Ok(writer) => writer,
+            Err(err) => {
+                req.attempt.cancel();
+                let _ = stream.cancel_and_wait().await;
+                drop(stage_lock);
+                return Err(err);
+            }
+        };
+
+        let mut bytes = read_start;
+        let mut complete = false;
+        let mut last_checkpoint_bytes = read_start;
+        let mut last_checkpoint_time = Instant::now();
+
+        let stream_res: weft_ingest::Result<()> = loop {
+            let next = tokio::select! {
+                biased;
+                _ = cancel_stop.cancelled() => {
+                    req.attempt.cancel();
+                    break Err(weft_ingest::Error::Cancelled);
+                }
+                _ = handoff_stop.cancelled() => {
+                    req.attempt.cancel();
+                    break Err(weft_ingest::Error::HandedOff);
+                }
+                _ = self.process_stop.cancelled() => {
+                    req.attempt.cancel();
+                    break Err(weft_ingest::Error::HandedOff);
+                }
+                msg = stream.message() => msg,
+            };
+            match next {
+                Ok(Some(frame)) => {
+                    if complete || frame.offset != bytes {
+                        req.attempt.cancel();
+                        break Err(weft_ingest::Error::SourceChanged);
+                    }
+                    if !frame.data.is_empty() {
+                        let Some(next_bytes) = bytes.checked_add(frame.data.len() as u64) else {
+                            req.attempt.cancel();
+                            break Err(weft_ingest::Error::SourceChanged);
+                        };
+                        if next_bytes > max_file_bytes {
+                            req.attempt.cancel();
+                            break Err(weft_ingest::Error::Job(JobError::FileSizeLimit {
+                                observed: next_bytes,
+                                limit: max_file_bytes,
+                            }));
+                        }
+                        if expected_size.is_some_and(|size| next_bytes > size) {
+                            req.attempt.cancel();
+                            break Err(weft_ingest::Error::SourceChanged);
+                        }
+                        if let Err(err) = writer.write(frame.data).await {
+                            req.attempt.cancel();
+                            break Err(err);
+                        }
+                        bytes = next_bytes;
+                        on_bytes(bytes);
+                        let crossed_bytes =
+                            bytes / CHECKPOINT_BYTES > last_checkpoint_bytes / CHECKPOINT_BYTES;
+                        let crossed_time =
+                            last_checkpoint_time.elapsed() >= DIRECT_CHECKPOINT_INTERVAL;
+                        if crossed_bytes || crossed_time {
+                            if let Err(err) = writer.request_sync().await {
+                                req.attempt.cancel();
+                                break Err(err);
+                            }
+                            last_checkpoint_bytes = bytes;
+                            last_checkpoint_time = Instant::now();
+                        }
+                    }
+                    complete = frame.complete;
+                }
+                Ok(None) => break Ok(()),
+                Err(error) => break Err(weft_ingest::Error::Provider(error)),
+            }
+        };
+
+        let cleanup_res = stream.cancel_and_wait().await.map_err(weft_ingest::Error::Provider);
+
+        if let Err(err) = stream_res {
+            writer.sync_and_stop().await;
+            if is_untrusted_ingest_error(&err) {
+                discard_untrusted_direct_stage(&stage_path, &chunks_path, read_start);
+            }
+            drop(stage_lock);
+            return Err(err);
+        }
+        if let Err(err) = cleanup_res {
+            writer.sync_and_stop().await;
+            if is_untrusted_ingest_error(&err) {
+                discard_untrusted_direct_stage(&stage_path, &chunks_path, read_start);
+            }
+            drop(stage_lock);
+            return Err(err);
+        }
+        if !complete || expected_size.is_some_and(|size| bytes != size) {
+            writer.sync_and_stop().await;
+            discard_untrusted_direct_stage(&stage_path, &chunks_path, read_start);
+            drop(stage_lock);
+            return Err(weft_ingest::Error::SourceChanged);
+        }
+
+        let finalized = match writer.finish().await {
+            Ok(finalized) => finalized,
+            Err(err) => {
+                drop(stage_lock);
+                return Err(err);
+            }
+        };
+        if let Some(expected) = expected_size
+            && finalized.size != expected
+        {
+            discard_untrusted_direct_stage(&stage_path, &chunks_path, read_start);
+            drop(stage_lock);
+            return Err(weft_ingest::Error::SourceChanged);
+        }
+        drop(stage_lock);
+
+        Ok(DetachedReadResult {
+            transfer_id: format!("direct-{}", uuid::Uuid::now_v7()),
+            stage_path,
+            size: finalized.size,
+            sha256: finalized.sha256,
+        })
+    }
+}
+
+impl PolicyBridgeHandler for RollingController {
+    fn handle(&self, request: PolicyBridgeRequest) -> BoxFuture<'_, PolicyBridgeResponse> {
+        Box::pin(async move {
+            let Some(active_epoch) = self.reader_admitted_epoch() else {
+                return PolicyBridgeResponse::Fenced {
+                    message: "host is not admitting detached reads".into(),
+                };
+            };
+            if !self.layout.holds_exclusive() {
+                return PolicyBridgeResponse::Fenced {
+                    message: "host does not hold exclusive writer lock".into(),
+                };
+            }
+
+            let req_epoch = match &request {
+                PolicyBridgeRequest::AdmitRead { epoch, .. }
+                | PolicyBridgeRequest::ObserveReadFailure { epoch, .. } => *epoch,
+            };
+            if req_epoch != active_epoch {
+                return PolicyBridgeResponse::Fenced {
+                    message: format!(
+                        "policy bridge epoch {req_epoch} fenced against active epoch {active_epoch}"
+                    ),
+                };
+            }
+
+            let management = self.current_management();
+            match request {
+                PolicyBridgeRequest::AdmitRead {
+                    account_id,
+                    provider_id,
+                    branch_id,
+                    transfer_id,
+                    ..
+                } => {
+                    match management
+                        .admit_detached_read(
+                            &branch_id,
+                            &provider_id,
+                            account_id.as_deref(),
+                            Some(&transfer_id),
+                        )
+                        .await
+                    {
+                        Ok(()) => PolicyBridgeResponse::Admitted,
+                        Err(err) => {
+                            let msg = err.message.as_deref().unwrap_or("");
+                            if err.code == ErrorCode::FailedPrecondition
+                                && (msg.contains("fenced") || msg.contains("not active"))
+                            {
+                                PolicyBridgeResponse::Fenced {
+                                    message: msg.to_owned(),
+                                }
+                            } else {
+                                PolicyBridgeResponse::Denied {
+                                    error: SerializedConnectError::from_connect_error(&err),
+                                }
+                            }
+                        }
+                    }
+                }
+                PolicyBridgeRequest::ObserveReadFailure {
+                    account_id,
+                    provider_id,
+                    branch_id,
+                    error,
+                    ..
+                } => {
+                    let rpc = error.to_connect_error();
+                    match management
+                        .observe_detached_read_failure(
+                            &branch_id,
+                            &provider_id,
+                            account_id.as_deref(),
+                            &rpc,
+                        )
+                        .await
+                    {
+                        Ok(()) => PolicyBridgeResponse::Observed,
+                        Err(err) => {
+                            let msg = err.message.as_deref().unwrap_or("");
+                            if err.code == ErrorCode::FailedPrecondition
+                                && (msg.contains("fenced") || msg.contains("not active"))
+                            {
+                                PolicyBridgeResponse::Fenced {
+                                    message: msg.to_owned(),
+                                }
+                            } else {
+                                PolicyBridgeResponse::Denied {
+                                    error: SerializedConnectError::from_connect_error(&err),
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        })
+    }
+}
+
+enum DirectWriterCommand {
+    Data(Vec<u8>),
+    Sync,
+    Finish,
+    SyncAndStop,
+}
+
+struct DirectStageWriter {
+    tx: tokio::sync::mpsc::Sender<DirectWriterCommand>,
+    join: tokio::task::JoinHandle<weft_ingest::Result<Option<weft_ingest::disk::DetachedStagedFile>>>,
+}
+
+impl DirectStageWriter {
+    async fn open(
+        stage_dir: PathBuf,
+        stage_name: String,
+        target_key: String,
+        source_version: String,
+        expected_size: Option<u64>,
+        read_start: u64,
+    ) -> weft_ingest::Result<Self> {
+        let writer = tokio::task::spawn_blocking(move || {
+            DetachedStageWriter::open(
+                &stage_dir,
+                &stage_name,
+                &target_key,
+                &source_version,
+                expected_size,
+                read_start,
+            )
+        })
+        .await
+        .map_err(|err| weft_ingest::Error::Io(Arc::new(io::Error::other(err.to_string()))))??;
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<DirectWriterCommand>(4);
+        let join = tokio::task::spawn_blocking(move || {
+            let mut writer = writer;
+            while let Some(cmd) = rx.blocking_recv() {
+                match cmd {
+                    DirectWriterCommand::Data(data) => writer.write_chunk(&data)?,
+                    DirectWriterCommand::Sync => writer.sync_checkpoint()?,
+                    DirectWriterCommand::Finish => return Ok(Some(writer.finish()?)),
+                    DirectWriterCommand::SyncAndStop => {
+                        let _ = writer.sync_checkpoint();
+                        return Ok(None);
+                    }
+                }
+            }
+            let _ = writer.sync_checkpoint();
+            Ok(None)
+        });
+        Ok(Self { tx, join })
+    }
+
+    async fn write(&self, data: Vec<u8>) -> weft_ingest::Result<()> {
+        self.tx
+            .send(DirectWriterCommand::Data(data))
+            .await
+            .map_err(|_| weft_ingest::Error::Io(Arc::new(io::Error::other("direct stage writer stopped"))))
+    }
+
+    async fn request_sync(&self) -> weft_ingest::Result<()> {
+        self.tx
+            .send(DirectWriterCommand::Sync)
+            .await
+            .map_err(|_| weft_ingest::Error::Io(Arc::new(io::Error::other("direct stage writer stopped"))))
+    }
+
+    async fn finish(self) -> weft_ingest::Result<weft_ingest::disk::DetachedStagedFile> {
+        self.tx
+            .send(DirectWriterCommand::Finish)
+            .await
+            .map_err(|_| weft_ingest::Error::Io(Arc::new(io::Error::other("direct stage writer stopped"))))?;
+        drop(self.tx);
+        let completed = self
+            .join
+            .await
+            .map_err(|err| weft_ingest::Error::Io(Arc::new(io::Error::other(err.to_string()))))??;
+        completed.ok_or(weft_ingest::Error::SourceChanged)
+    }
+
+    async fn sync_and_stop(self) {
+        let _ = self.tx.send(DirectWriterCommand::SyncAndStop).await;
+        drop(self.tx);
+        let _ = self.join.await;
+    }
+}
+
+fn is_untrusted_ingest_error(err: &weft_ingest::Error) -> bool {
+    matches!(
+        err,
+        weft_ingest::Error::SourceChanged
+            | weft_ingest::Error::Job(JobError::FileSizeLimit { .. })
+    ) || matches!(
+        err,
+        weft_ingest::Error::Provider(weft_plugin_host::Error::Rpc(rpc))
+            if rpc.code == ErrorCode::DataLoss
+    )
+}
+
+fn discard_untrusted_direct_stage(stage_path: &Path, chunks_path: &Path, read_start: u64) {
+    if read_start == 0 {
+        let _ = fs::remove_file(stage_path);
+        let _ = fs::remove_file(chunks_path);
+        return;
+    }
+    let keep_chunks_len = (1 + read_start / CHUNK_SIZE as u64) * (blake3::OUT_LEN as u64);
+    if let Ok(file) = fs::OpenOptions::new().write(true).open(chunks_path)
+        && let Ok(meta) = file.metadata()
+        && meta.len() > keep_chunks_len
+    {
+        let _ = file.set_len(keep_chunks_len);
+        let _ = file.sync_all();
+    }
+    if let Ok(file) = fs::OpenOptions::new().write(true).open(stage_path)
+        && let Ok(meta) = file.metadata()
+        && meta.len() > read_start
+    {
+        let _ = file.set_len(read_start);
+        let _ = file.sync_all();
+    }
+}
+
+fn resolve_release_transfer_endpoint(
+    plugins_file: &Path,
+    versions_file: &Path,
+    plugin_id: &str,
+    artifact: &str,
+) -> Option<(String, String, TransferPluginEndpoint)> {
+    let index = PluginVersionIndex::read_file(versions_file).ok()?;
+    let release = index.release_for(plugin_id, artifact)?;
+    let (loaded_pid, loaded_art, endpoint) =
+        trove_host::startup_plugins::load_nas_release_transfer_endpoint(plugins_file, release)
+            .ok()?;
+    if loaded_pid != plugin_id || loaded_art != artifact {
+        return None;
+    }
+    Some((loaded_pid, loaded_art, endpoint))
 }
 
 impl DetachedFileReader for RollingController {
@@ -1979,22 +3050,47 @@ impl DetachedFileReader for RollingController {
         cancel_stop: CancellationToken,
     ) -> BoxFuture<'_, weft_ingest::Result<DetachedReadResult>> {
         Box::pin(async move {
-            if handoff_stop.is_cancelled() {
-                return Err(weft_ingest::Error::HandedOff);
-            }
+            // Always check `cancel_stop` BEFORE `handoff_stop`: when
+            // `can_detach_for_handoff` returns `false`, `weft-ingest` cancels
+            // BOTH tokens and expects `Error::Cancelled`, not `Error::HandedOff`.
             if cancel_stop.is_cancelled() {
                 return Err(weft_ingest::Error::Cancelled);
             }
-            if self.process_stop.is_cancelled() {
+            if handoff_stop.is_cancelled() || self.process_stop.is_cancelled() {
                 return Err(weft_ingest::Error::HandedOff);
             }
 
-            let (role, current_epoch) = {
-                let st = self.role_state.lock().unwrap_or_else(|e| e.into_inner());
-                (st.role, st.writer_epoch)
-            };
-            if role != HostRole::Active || current_epoch == 0 || !self.layout.holds_exclusive() {
+            let Some(current_epoch) = self.reader_admitted_epoch() else {
                 return Err(weft_ingest::Error::Fenced);
+            };
+            if !self.layout.holds_exclusive() {
+                return Err(weft_ingest::Error::Fenced);
+            }
+
+            let binding_info = self
+                .current_management()
+                .store
+                .job_binding_info(&req.job_key.command_id)
+                .await
+                .ok()
+                .flatten();
+            let executor = binding_info
+                .as_ref()
+                .map(|info| info.executor.clone())
+                .unwrap_or_else(|| "builtin".to_owned());
+            let branch_id = binding_info
+                .as_ref()
+                .map(|info| info.workspace_id.clone())
+                .unwrap_or_else(|| self.config.workspace_id.clone());
+
+            // When `req.target.release_lease_id != 0`, the target carries a retained
+            // Describe lease bound to the originating executor instance's ephemeral
+            // `lease_key`. Execute through this host's pinned `PluginHandle` directly
+            // into `DetachedStageWriter` so `restore_target` consumes the lease cleanly.
+            if req.target.release_lease_id != 0 {
+                return self
+                    .execute_direct_lease_read(&executor, req, on_bytes, handoff_stop, cancel_stop)
+                    .await;
             }
 
             let invocation = req.attempt.invocation();
@@ -2029,50 +3125,80 @@ impl DetachedFileReader for RollingController {
 
             let mut attached_worker: Option<(String, PathBuf, PathBuf, TransferClient)> = None;
             if let Some(tracked) = existing {
-                match TransferClient::connect(&tracked.socket_path).await {
-                    Ok(mut conn) => match conn.attach(&self.instance_id, current_epoch).await {
-                        Ok(state) => {
-                            self.register_tracked_transfer(&state);
-                            attached_worker = Some((
-                                tracked.transfer_id,
-                                tracked.socket_path,
-                                tracked.manifest_path,
-                                conn,
-                            ));
-                        }
-                        Err(TransferError::Fenced { .. }) => {
-                            return Err(if handoff_stop.is_cancelled() {
-                                weft_ingest::Error::HandedOff
-                            } else {
-                                weft_ingest::Error::Fenced
-                            });
-                        }
+                let attach_deadline = Instant::now() + ATTACH_STARTING_TIMEOUT;
+                loop {
+                    if cancel_stop.is_cancelled() {
+                        let _ = self.abort_transfer(&tracked.transfer_id).await;
+                        return Err(weft_ingest::Error::Cancelled);
+                    }
+                    if handoff_stop.is_cancelled() || self.process_stop.is_cancelled() {
+                        return Err(weft_ingest::Error::HandedOff);
+                    }
+                    match TransferClient::connect(&tracked.socket_path).await {
+                        Ok(mut conn) => match conn.attach(&self.instance_id, current_epoch).await {
+                            Ok(state) => {
+                                self.register_tracked_transfer(&state);
+                                attached_worker = Some((
+                                    tracked.transfer_id,
+                                    tracked.socket_path,
+                                    tracked.manifest_path,
+                                    conn,
+                                ));
+                                break;
+                            }
+                            Err(TransferError::Fenced { .. }) => {
+                                return Err(if handoff_stop.is_cancelled() {
+                                    weft_ingest::Error::HandedOff
+                                } else {
+                                    weft_ingest::Error::Fenced
+                                });
+                            }
+                            Err(_) => {
+                                if let Some(err) = check_terminal_read_manifest(
+                                    &tracked.manifest_path,
+                                    req.max_file_bytes,
+                                ) {
+                                    self.remove_tracked_transfer(&tracked.transfer_id);
+                                    self.release_job_route_ref(&req.job_key, &tracked.transfer_id)
+                                        .await;
+                                    return Err(err);
+                                }
+                            }
+                        },
                         Err(_) => {
                             if let Some(err) = check_terminal_read_manifest(
                                 &tracked.manifest_path,
                                 req.max_file_bytes,
                             ) {
                                 self.remove_tracked_transfer(&tracked.transfer_id);
+                                self.release_job_route_ref(&req.job_key, &tracked.transfer_id)
+                                    .await;
                                 return Err(err);
                             }
-                            self.remove_tracked_transfer(&tracked.transfer_id);
                         }
-                    },
-                    Err(_) => {
-                        if let Some(err) = check_terminal_read_manifest(
-                            &tracked.manifest_path,
-                            req.max_file_bytes,
-                        ) {
-                            self.remove_tracked_transfer(&tracked.transfer_id);
-                            return Err(err);
+                    }
+
+                    if Instant::now() >= attach_deadline {
+                        // Never drop tracking and spawn a fresh concurrent writer without
+                        // positive settlement of the existing worker and stage lock.
+                        self.abort_transfer(&tracked.transfer_id).await?;
+                        return Err(weft_ingest::Error::ProviderLost);
+                    }
+                    tokio::select! {
+                        biased;
+                        _ = cancel_stop.cancelled() => {
+                            let _ = self.abort_transfer(&tracked.transfer_id).await;
+                            return Err(weft_ingest::Error::Cancelled);
                         }
-                        self.remove_tracked_transfer(&tracked.transfer_id);
+                        _ = handoff_stop.cancelled() => return Err(weft_ingest::Error::HandedOff),
+                        _ = self.process_stop.cancelled() => return Err(weft_ingest::Error::HandedOff),
+                        _ = tokio::time::sleep(Duration::from_millis(25)) => {}
                     }
                 }
             }
 
             // Step 2: If no surviving worker exists, resolve the pinned plugin endpoint
-            // and spawn a constrained single-target `TransferWorker` via WorkerSupervisor.
+            // and executor binary and spawn a constrained single-target `TransferWorker`.
             let (transfer_id, socket_path, manifest_path, mut client) =
                 if let Some(attached) = attached_worker {
                     attached
@@ -2080,6 +3206,7 @@ impl DetachedFileReader for RollingController {
                     let endpoint = self
                         .resolve_plugin_endpoint(&req.plugin_id, &req.artifact)
                         .await?;
+                    let executor_binary = self.resolve_executor_binary(&executor).await?;
                     let (child_target_key, run_kind) = match self.ingest.jobs().query(&req.job_key).await {
                         Ok(JobRecord::Full(snapshot)) => {
                             let is_root = snapshot.root_target.as_deref()
@@ -2110,12 +3237,16 @@ impl DetachedFileReader for RollingController {
                         claim_token: (!req.claim_token.is_empty()).then_some(req.claim_token.clone()),
                         plugin_id: req.plugin_id.clone(),
                         artifact: req.artifact.clone(),
-                        executor: "builtin".into(),
+                        executor,
+                        executor_binary,
                         account_id,
+                        branch_id: Some(branch_id),
                         subscription_item_id: None,
                         run_kind,
                         data_root: self.layout.root.clone(),
                         cas_root: self.layout.root.join("cas"),
+                        policy_bridge_socket: Some(self.layout.root.join("policy-bridge.sock")),
+                        policy_slots_dir: Some(self.slots_dir.clone()),
                         capacity_ledger_dir: Some(self.layout.root.clone()),
                         capacity_limit: self.shared_capacity_limit,
                         slot_count: 1,
@@ -2152,12 +3283,12 @@ impl DetachedFileReader for RollingController {
                     let startup_deadline =
                         Instant::now() + Duration::from_millis(spec.startup_timeout_ms);
                     let conn = loop {
+                        if cancel_stop.is_cancelled() {
+                            let _ = self.abort_transfer(&transfer_id).await;
+                            return Err(weft_ingest::Error::Cancelled);
+                        }
                         if handoff_stop.is_cancelled() || self.process_stop.is_cancelled() {
                             return Err(weft_ingest::Error::HandedOff);
-                        }
-                        if cancel_stop.is_cancelled() {
-                            self.abort_transfer(&transfer_id).await;
-                            return Err(weft_ingest::Error::Cancelled);
                         }
                         match TransferClient::connect(&socket_path).await {
                             Ok(mut conn) => match conn.attach(&self.instance_id, current_epoch).await
@@ -2179,10 +3310,12 @@ impl DetachedFileReader for RollingController {
                                         req.max_file_bytes,
                                     ) {
                                         self.remove_tracked_transfer(&transfer_id);
+                                        self.release_job_route_ref(&req.job_key, &transfer_id)
+                                            .await;
                                         return Err(err);
                                     }
                                     if Instant::now() >= startup_deadline {
-                                        self.remove_tracked_transfer(&transfer_id);
+                                        let _ = self.abort_transfer(&transfer_id).await;
                                         return Err(weft_ingest::Error::Provider(
                                             weft_plugin_host::Error::Rpc(Arc::new(
                                                 ConnectError::unavailable(
@@ -2199,10 +3332,12 @@ impl DetachedFileReader for RollingController {
                                     req.max_file_bytes,
                                 ) {
                                     self.remove_tracked_transfer(&transfer_id);
+                                    self.release_job_route_ref(&req.job_key, &transfer_id)
+                                        .await;
                                     return Err(err);
                                 }
                                 if Instant::now() >= startup_deadline {
-                                    self.remove_tracked_transfer(&transfer_id);
+                                    let _ = self.abort_transfer(&transfer_id).await;
                                     return Err(weft_ingest::Error::Provider(
                                         weft_plugin_host::Error::Rpc(Arc::new(
                                             ConnectError::unavailable(
@@ -2215,11 +3350,11 @@ impl DetachedFileReader for RollingController {
                         }
                         tokio::select! {
                             biased;
-                            _ = handoff_stop.cancelled() => return Err(weft_ingest::Error::HandedOff),
                             _ = cancel_stop.cancelled() => {
-                                self.abort_transfer(&transfer_id).await;
+                                let _ = self.abort_transfer(&transfer_id).await;
                                 return Err(weft_ingest::Error::Cancelled);
                             }
+                            _ = handoff_stop.cancelled() => return Err(weft_ingest::Error::HandedOff),
                             _ = self.process_stop.cancelled() => return Err(weft_ingest::Error::HandedOff),
                             _ = tokio::time::sleep(Duration::from_millis(20)) => {}
                         }
@@ -2228,26 +3363,23 @@ impl DetachedFileReader for RollingController {
                 };
 
             // Step 3: Poll worker progress cleanly, forwarding live bytes to `on_bytes`
-            // and honoring `handoff_stop` (detach without cancel) vs `cancel_stop` (cancel).
+            // and honoring `cancel_stop` (BEFORE `handoff_stop`) vs `handoff_stop`.
             loop {
+                if cancel_stop.is_cancelled() {
+                    let _ = self.abort_transfer(&transfer_id).await;
+                    return Err(weft_ingest::Error::Cancelled);
+                }
                 if handoff_stop.is_cancelled() || self.process_stop.is_cancelled() {
                     return Err(weft_ingest::Error::HandedOff);
-                }
-                if cancel_stop.is_cancelled() {
-                    let epoch = self.current_writer_epoch().max(current_epoch);
-                    let _ = client.cancel(epoch).await;
-                    self.remove_tracked_transfer(&transfer_id);
-                    let _ = fs::remove_file(&manifest_path);
-                    return Err(weft_ingest::Error::Cancelled);
                 }
 
                 let status_res = tokio::select! {
                     biased;
-                    _ = handoff_stop.cancelled() => return Err(weft_ingest::Error::HandedOff),
                     _ = cancel_stop.cancelled() => {
-                        self.abort_transfer(&transfer_id).await;
+                        let _ = self.abort_transfer(&transfer_id).await;
                         return Err(weft_ingest::Error::Cancelled);
                     }
+                    _ = handoff_stop.cancelled() => return Err(weft_ingest::Error::HandedOff),
                     _ = self.process_stop.cancelled() => return Err(weft_ingest::Error::HandedOff),
                     res = client.status() => res,
                 };
@@ -2255,17 +3387,18 @@ impl DetachedFileReader for RollingController {
                 let state = match status_res {
                     Ok(state) => state,
                     Err(_) => {
+                        if cancel_stop.is_cancelled() {
+                            let _ = self.abort_transfer(&transfer_id).await;
+                            return Err(weft_ingest::Error::Cancelled);
+                        }
                         if handoff_stop.is_cancelled() || self.process_stop.is_cancelled() {
                             return Err(weft_ingest::Error::HandedOff);
-                        }
-                        if cancel_stop.is_cancelled() {
-                            self.abort_transfer(&transfer_id).await;
-                            return Err(weft_ingest::Error::Cancelled);
                         }
                         if let Some(err) =
                             check_terminal_read_manifest(&manifest_path, req.max_file_bytes)
                         {
                             self.remove_tracked_transfer(&transfer_id);
+                            self.release_job_route_ref(&req.job_key, &transfer_id).await;
                             return Err(err);
                         }
                         match TransferClient::connect(&socket_path).await {
@@ -2279,9 +3412,11 @@ impl DetachedFileReader for RollingController {
                                     req.max_file_bytes,
                                 ) {
                                     self.remove_tracked_transfer(&transfer_id);
+                                    self.release_job_route_ref(&req.job_key, &transfer_id)
+                                        .await;
                                     return Err(err);
                                 }
-                                self.remove_tracked_transfer(&transfer_id);
+                                self.abort_transfer(&transfer_id).await?;
                                 return Err(weft_ingest::Error::ProviderLost);
                             }
                         }
@@ -2295,15 +3430,12 @@ impl DetachedFileReader for RollingController {
                     TransferPhase::Starting | TransferPhase::Running => {
                         tokio::select! {
                             biased;
+                            _ = cancel_stop.cancelled() => {
+                                let _ = self.abort_transfer(&transfer_id).await;
+                                return Err(weft_ingest::Error::Cancelled);
+                            }
                             _ = handoff_stop.cancelled() => {
                                 return Err(weft_ingest::Error::HandedOff);
-                            }
-                            _ = cancel_stop.cancelled() => {
-                                let epoch = self.current_writer_epoch().max(current_epoch);
-                                let _ = client.cancel(epoch).await;
-                                self.remove_tracked_transfer(&transfer_id);
-                                let _ = fs::remove_file(&manifest_path);
-                                return Err(weft_ingest::Error::Cancelled);
                             }
                             _ = self.process_stop.cancelled() => {
                                 return Err(weft_ingest::Error::HandedOff);
@@ -2328,16 +3460,19 @@ impl DetachedFileReader for RollingController {
                     TransferPhase::Failed => {
                         self.remove_tracked_transfer(&transfer_id);
                         let _ = fs::remove_file(&manifest_path);
+                        self.release_job_route_ref(&req.job_key, &transfer_id).await;
                         return Err(reconstruct_ingest_failure(&state, req.max_file_bytes));
                     }
                     TransferPhase::Cancelled => {
                         self.remove_tracked_transfer(&transfer_id);
                         let _ = fs::remove_file(&manifest_path);
+                        self.release_job_route_ref(&req.job_key, &transfer_id).await;
                         return Err(weft_ingest::Error::Cancelled);
                     }
                     TransferPhase::Acknowledged => {
                         self.remove_tracked_transfer(&transfer_id);
                         let _ = fs::remove_file(&manifest_path);
+                        self.release_job_route_ref(&req.job_key, &transfer_id).await;
                         return Err(weft_ingest::Error::Cancelled);
                     }
                 }
@@ -2348,6 +3483,13 @@ impl DetachedFileReader for RollingController {
     fn ack_published(&self, transfer_id: &str) -> BoxFuture<'_, weft_ingest::Result<()>> {
         let transfer_id = transfer_id.to_owned();
         Box::pin(async move {
+            if transfer_id.starts_with("direct-") {
+                if self.reader_admitted_epoch().is_none() || !self.layout.holds_exclusive() {
+                    return Err(weft_ingest::Error::Fenced);
+                }
+                return Ok(());
+            }
+
             let current_epoch = self.current_writer_epoch();
             let tracked = self
                 .active_transfers
@@ -2373,12 +3515,21 @@ impl DetachedFileReader for RollingController {
                         .join("transfers")
                         .join(format!("{transfer_id}.json"))
                 });
+            let job_key = tracked.as_ref().map(|t| t.job_key.clone()).or_else(|| {
+                read_manifest_state(&manifest_path).map(|st| JobKey {
+                    namespace: st.namespace,
+                    command_id: st.command_id,
+                })
+            });
 
             match TransferClient::connect(&socket_path).await {
                 Ok(mut conn) => match conn.ack_published(current_epoch).await {
                     Ok(_) => {
                         self.remove_tracked_transfer(&transfer_id);
                         let _ = fs::remove_file(&manifest_path);
+                        if let Some(key) = job_key.as_ref() {
+                            self.release_job_route_ref(key, &transfer_id).await;
+                        }
                         Ok(())
                     }
                     Err(TransferError::Fenced { .. }) => Err(weft_ingest::Error::Fenced),
@@ -2387,6 +3538,9 @@ impl DetachedFileReader for RollingController {
                     {
                         self.remove_tracked_transfer(&transfer_id);
                         let _ = fs::remove_file(&manifest_path);
+                        if let Some(key) = job_key.as_ref() {
+                            self.release_job_route_ref(key, &transfer_id).await;
+                        }
                         Ok(())
                     }
                     Err(err) => Err(weft_ingest::Error::Io(Arc::new(io::Error::other(
@@ -2398,6 +3552,9 @@ impl DetachedFileReader for RollingController {
                     match read_manifest_state(&manifest_path) {
                         None => {
                             self.remove_tracked_transfer(&transfer_id);
+                            if let Some(key) = job_key.as_ref() {
+                                self.release_job_route_ref(key, &transfer_id).await;
+                            }
                             Ok(())
                         }
                         Some(st)
@@ -2408,6 +3565,9 @@ impl DetachedFileReader for RollingController {
                         {
                             self.remove_tracked_transfer(&transfer_id);
                             let _ = fs::remove_file(&manifest_path);
+                            if let Some(key) = job_key.as_ref() {
+                                self.release_job_route_ref(key, &transfer_id).await;
+                            }
                             Ok(())
                         }
                         Some(_) => Err(weft_ingest::Error::Io(Arc::new(io::Error::other(
@@ -2419,11 +3579,20 @@ impl DetachedFileReader for RollingController {
         })
     }
 
-    fn abort_transfer(&self, transfer_id: &str) -> BoxFuture<'_, ()> {
+    fn abort_transfer(&self, transfer_id: &str) -> BoxFuture<'_, weft_ingest::Result<()>> {
         let transfer_id = transfer_id.to_owned();
         Box::pin(async move {
+            if transfer_id.starts_with("direct-") {
+                return Ok(());
+            }
+
             let current_epoch = self.current_writer_epoch();
-            let tracked = self.remove_tracked_transfer(&transfer_id);
+            let tracked = self
+                .active_transfers
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&transfer_id)
+                .cloned();
             let socket_path = tracked
                 .as_ref()
                 .map(|t| t.socket_path.clone())
@@ -2442,14 +3611,86 @@ impl DetachedFileReader for RollingController {
                         .join("transfers")
                         .join(format!("{transfer_id}.json"))
                 });
+            let initial_manifest = read_manifest_state(&manifest_path);
+            let job_key = tracked.as_ref().map(|t| t.job_key.clone()).or_else(|| {
+                initial_manifest.as_ref().map(|st| JobKey {
+                    namespace: st.namespace.clone(),
+                    command_id: st.command_id.clone(),
+                })
+            });
+            let stage_lock = tracked
+                .as_ref()
+                .map(|t| t.stage_name.clone())
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    initial_manifest
+                        .as_ref()
+                        .map(|st| st.stage_name.clone())
+                        .filter(|s| !s.is_empty())
+                })
+                .map(|name| stage_lock_path(&self.layout.root, &name));
             let epoch = tracked
                 .as_ref()
                 .map(|t| current_epoch.max(t.owner_epoch))
                 .unwrap_or(current_epoch);
-            if let Ok(mut conn) = TransferClient::connect(&socket_path).await {
-                let _ = conn.cancel(epoch).await;
+
+            let deadline = Instant::now() + ABORT_SETTLE_TIMEOUT;
+            let mut cancel_confirmed = false;
+            loop {
+                if !cancel_confirmed
+                    && let Ok(mut conn) = TransferClient::connect(&socket_path).await
+                {
+                    match conn.cancel(epoch).await {
+                        Ok(_) => {
+                            cancel_confirmed = true;
+                        }
+                        Err(TransferError::Fenced { .. }) => {
+                            return Err(weft_ingest::Error::Fenced);
+                        }
+                        Err(TransferError::Remote { code, .. })
+                            if code == "already_terminating" || code == "closed" =>
+                        {
+                            cancel_confirmed = true;
+                        }
+                        Err(_) => {}
+                    }
+                }
+
+                let lock_free = stage_lock
+                    .as_deref()
+                    .is_none_or(is_stage_lock_free);
+                let socket_gone = !socket_path.exists()
+                    || TransferClient::connect(&socket_path).await.is_err();
+                let manifest_settled = match read_manifest_state(&manifest_path) {
+                    None => true,
+                    Some(st) => {
+                        matches!(
+                            st.state,
+                            TransferPhase::Failed
+                                | TransferPhase::Cancelled
+                                | TransferPhase::Acknowledged
+                        ) || !is_worker_pid_alive(st.worker_pid)
+                    }
+                };
+
+                if (cancel_confirmed && lock_free) || (lock_free && socket_gone && manifest_settled)
+                {
+                    self.remove_tracked_transfer(&transfer_id);
+                    let _ = fs::remove_file(&manifest_path);
+                    if let Some(key) = job_key.as_ref() {
+                        self.release_job_route_ref(key, &transfer_id).await;
+                    }
+                    return Ok(());
+                }
+
+                if Instant::now() >= deadline {
+                    return Err(weft_ingest::Error::Io(Arc::new(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("detached transfer {transfer_id} did not settle after cancel"),
+                    ))));
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
             }
-            let _ = fs::remove_file(&manifest_path);
         })
     }
 
@@ -2475,6 +3716,11 @@ impl DetachedFileReader for RollingController {
                 .find(|t| t.is_live() && t.job_key == job_key && t.target_key == target_key)
                 .map(|t| t.transfer_id.clone())
         })
+    }
+
+    fn can_detach_for_handoff(&self, job_key: &JobKey) -> BoxFuture<'_, bool> {
+        let job_key = job_key.clone();
+        Box::pin(async move { self.is_job_handoff_adoptable(&job_key).await })
     }
 }
 
@@ -2530,6 +3776,7 @@ fn check_terminal_read_manifest(
 
 fn reconstruct_ingest_failure(state: &TransferState, max_file_bytes: u64) -> weft_ingest::Error {
     match state.error_code.as_deref() {
+        Some("fenced") => return weft_ingest::Error::Fenced,
         Some("source_changed") => return weft_ingest::Error::SourceChanged,
         Some("file_size_limit") => {
             return weft_ingest::Error::Job(JobError::FileSizeLimit {
@@ -2548,13 +3795,13 @@ fn reconstruct_ingest_failure(state: &TransferState, max_file_bytes: u64) -> wef
     let code = state
         .error_code
         .as_deref()
-        .map(parse_connect_error_code)
+        .map(parse_error_code)
         .unwrap_or(ErrorCode::Unavailable);
     let mut rpc = ConnectError::new(code, message);
-    if let Some(retry_after) = state.retry_after.as_deref()
-        && let Ok(value) = retry_after.parse()
-    {
-        rpc.trailers_mut().append("retry-after", value);
+    for retry_after in &state.error_retry_after {
+        if let Ok(value) = retry_after.parse() {
+            rpc.trailers_mut().append("retry-after", value);
+        }
     }
     for type_url in &state.error_details {
         rpc = rpc.with_detail(ErrorDetail {
@@ -2564,28 +3811,6 @@ fn reconstruct_ingest_failure(state: &TransferState, max_file_bytes: u64) -> wef
         });
     }
     weft_ingest::Error::Provider(weft_plugin_host::Error::Rpc(Arc::new(rpc)))
-}
-
-fn parse_connect_error_code(code: &str) -> ErrorCode {
-    match code {
-        "canceled" => ErrorCode::Canceled,
-        "unknown" => ErrorCode::Unknown,
-        "invalid_argument" => ErrorCode::InvalidArgument,
-        "deadline_exceeded" => ErrorCode::DeadlineExceeded,
-        "not_found" => ErrorCode::NotFound,
-        "already_exists" => ErrorCode::AlreadyExists,
-        "permission_denied" => ErrorCode::PermissionDenied,
-        "resource_exhausted" => ErrorCode::ResourceExhausted,
-        "failed_precondition" => ErrorCode::FailedPrecondition,
-        "aborted" => ErrorCode::Aborted,
-        "out_of_range" => ErrorCode::OutOfRange,
-        "unimplemented" => ErrorCode::Unimplemented,
-        "internal" => ErrorCode::Internal,
-        "unavailable" => ErrorCode::Unavailable,
-        "data_loss" => ErrorCode::DataLoss,
-        "unauthenticated" => ErrorCode::Unauthenticated,
-        _ => ErrorCode::Unavailable,
-    }
 }
 
 fn is_hex64(value: &str) -> bool {
@@ -2628,16 +3853,28 @@ impl HostRolloutController for RollingController {
             };
 
             let management = self.current_management();
-            let quiesce = management
-                .prepare_handoff(timeout_ms)
-                .await
-                .map_err(|e| ConnectError::new(e.code(), format!("prepare_handoff failed: {e}")))?;
+            let quiesce = match management.prepare_handoff_for_host(timeout_ms).await {
+                Ok(quiesce) => quiesce,
+                Err(error) => {
+                    let connect_err =
+                        ConnectError::new(error.code(), format!("prepare_handoff failed: {error}"));
+                    if error.is_fenced() {
+                        self.demote_after_fenced_handoff_prepare().await;
+                    } else {
+                        self.unwind_failed_handoff_prepare(my_epoch, &management)
+                            .await;
+                    }
+                    return Err(connect_err);
+                }
+            };
 
             // If any intermediate step below fails after management paused/quiesced,
-            // unwind cleanly so the old host is never left stranded in Active with closed admission.
+            // unwind through full transfer reconciliation + lease adoption + recovery.
             let prepare_tail: std::result::Result<(), ConnectError> = async {
+                self.set_reader_gate(ReaderGate::Closed);
                 {
-                    let act = self.activation.lock().await;
+                    let mut act = self.activation.lock().await;
+                    Self::unbind_root_policy_bridge(&mut act).await;
                     if let Some(handle) = &act.transport_handle {
                         handle.unbind_root_management().await;
                     }
@@ -2653,6 +3890,18 @@ impl HostRolloutController for RollingController {
 
                 self.clear_tracked_transfers();
                 self.fence_all_readonly().await;
+
+                #[cfg(test)]
+                if let Some(marker_path) =
+                    std::env::var_os("TROVE_TEST_FAIL_HANDOFF_PREPARE_ONCE_FILE")
+                        .filter(|v| !v.is_empty())
+                        .map(PathBuf::from)
+                    && fs::remove_file(&marker_path).is_ok()
+                {
+                    return Err(ConnectError::internal(
+                        "injected test failure in handoff_prepare tail",
+                    ));
+                }
 
                 let layout = self.layout.clone();
                 tokio::task::spawn_blocking(move || layout.release_exclusive())
@@ -2676,6 +3925,7 @@ impl HostRolloutController for RollingController {
             {
                 let mut st = self.role_state.lock().unwrap_or_else(|e| e.into_inner());
                 st.role = HostRole::Demoted;
+                st.reader_gate = ReaderGate::Closed;
                 st.standby_ready = false;
                 st.drained_cleanly = quiesce.drained_cleanly;
                 st.adopted_transfers = 0;
@@ -2695,8 +3945,18 @@ impl HostRolloutController for RollingController {
                 .get()
                 .and_then(std::sync::Weak::upgrade)
                 .ok_or_else(|| ConnectError::failed_precondition("rolling controller closed"))?;
-            this.promote_internal(Some(expected_prev_epoch), Some(previous_holder_id))
-                .await
+            let res = this
+                .promote_internal(Some(expected_prev_epoch), Some(previous_holder_id))
+                .await;
+            if let Err(ref err) = res {
+                tracing::warn!(
+                    target: "trove::nas",
+                    code = err.code.as_str(),
+                    error = %err,
+                    "host promote failed"
+                );
+            }
+            res
         })
     }
 
@@ -2712,8 +3972,10 @@ impl HostRolloutController for RollingController {
                         "ingest deactivate_writer_for_handoff failed: {e}"
                     ))
                 })?;
+            self.set_reader_gate(ReaderGate::Closed);
             {
-                let act = self.activation.lock().await;
+                let mut act = self.activation.lock().await;
+                Self::unbind_root_policy_bridge(&mut act).await;
                 if let Some(handle) = &act.transport_handle {
                     handle.unbind_root_management().await;
                 }
@@ -2738,6 +4000,7 @@ impl HostRolloutController for RollingController {
             {
                 let mut st = self.role_state.lock().unwrap_or_else(|e| e.into_inner());
                 st.role = HostRole::Demoted;
+                st.reader_gate = ReaderGate::Closed;
                 st.standby_ready = false;
                 st.drained_cleanly = true;
                 st.adopted_transfers = 0;
@@ -2749,9 +4012,9 @@ impl HostRolloutController for RollingController {
     fn resume(&self) -> HostRolloutFuture<'_, HostStatus> {
         Box::pin(async move {
             let _guard = self.lifecycle.lock().await;
-            let (role, my_epoch) = {
+            let (role, my_epoch, prev_reader_gate) = {
                 let st = self.role_state.lock().unwrap_or_else(|e| e.into_inner());
-                (st.role, st.writer_epoch)
+                (st.role, st.writer_epoch, st.reader_gate)
             };
             if role == HostRole::Active {
                 return Ok(self.status_snapshot().await);
@@ -2792,7 +4055,8 @@ impl HostRolloutController for RollingController {
                 Err(err) => return Err(nas_err_to_connect(err)),
             }
 
-            let mut resume_guard = PromoteGuard::new(this, HostRole::Demoted);
+            let mut resume_guard =
+                PromoteGuard::new(this.clone(), HostRole::Demoted, prev_reader_gate);
 
             // Re-verify PG epoch under host.lock before re-enabling Active fences.
             let (pg_epoch_after, pg_holder_after) = self.authoritative_pg_epoch().await?;
@@ -2822,7 +4086,7 @@ impl HostRolloutController for RollingController {
 
             let mut act = self.activation.lock().await;
             let resume_result: std::result::Result<usize, ConnectError> = async {
-                // P1 #9b: Always reload committed route catalog from PostgreSQL before
+                // Always reload committed route catalog from PostgreSQL before
                 // resuming Management.
                 if let Some(routes) = &act.active_routes {
                     routes.reload_from_store().await.map_err(|e| {
@@ -2844,10 +4108,20 @@ impl HostRolloutController for RollingController {
                     })?;
 
                 let (adopted_claims, adopted_transfers) = self
-                    .adopt_job_leases_for_transfers(attached_transfers, my_epoch)
+                    .adopt_job_leases_for_transfers(
+                        attached_transfers,
+                        my_epoch,
+                        Some(&self.instance_id),
+                    )
                     .await?;
                 let count = adopted_transfers.len();
                 self.replace_tracked_transfers(&adopted_transfers);
+
+                // Open the internal ReaderGate & bind root PolicyBridge BEFORE
+                // Management dispatches recovery executions; publish external
+                // HostRole::Active / health readiness only after resume succeeds.
+                this.bind_root_policy_bridge(&mut act).await?;
+                self.set_reader_gate(ReaderGate::Activating { epoch: my_epoch });
 
                 let management = self.current_management();
                 management.install_adopted_claims(adopted_claims);
@@ -2870,7 +4144,7 @@ impl HostRolloutController for RollingController {
             let adopted_count = match resume_result {
                 Ok(count) => count,
                 Err(err) => {
-                    self.rollback_failed_promote(&mut act, HostRole::Demoted)
+                    self.rollback_failed_promote(&mut act, HostRole::Demoted, prev_reader_gate)
                         .await;
                     return Err(err);
                 }
@@ -2880,6 +4154,7 @@ impl HostRolloutController for RollingController {
             {
                 let mut st = self.role_state.lock().unwrap_or_else(|e| e.into_inner());
                 st.role = HostRole::Active;
+                st.reader_gate = ReaderGate::Active { epoch: my_epoch };
                 st.drained_cleanly = false;
                 st.adopted_transfers = adopted_count as u64;
             }
@@ -3027,4 +4302,176 @@ fn encode_base64(input: &[u8]) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    #[test]
+    fn resolve_release_transfer_endpoint_decodes_trove_management_tuple_index_and_verifies_identity()
+    {
+        use sha2::{Digest as _, Sha256};
+
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let versions_dir = root.join("versions");
+        let release_dir = versions_dir.join("rel-v2");
+        fs::create_dir_all(&release_dir).unwrap();
+        fs::set_permissions(&versions_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let bin_bytes = b"#!/bin/sh\nexit 0\n";
+        let digest = format!("{:x}", Sha256::digest(bin_bytes));
+        let bin_path = release_dir.join(format!("executable-{digest}"));
+        fs::write(&bin_path, bin_bytes).unwrap();
+        fs::set_permissions(&bin_path, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let plugins_file = root.join("plugins.json");
+        let plugins_manifest = serde_json::json!({
+            "plugins": []
+        });
+        fs::write(&plugins_file, serde_json::to_vec(&plugins_manifest).unwrap()).unwrap();
+        fs::set_permissions(&plugins_file, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let release_manifest = serde_json::json!({
+            "plugins": [
+                {
+                    "plugin_id": "trove.fixture.runtime",
+                    "artifact": "artifact-v2",
+                    "executable": bin_path,
+                    "env": {"FOO": "bar"},
+                    "browser_credentials": null
+                }
+            ]
+        });
+        let release_file = release_dir.join("plugins.json");
+        fs::write(&release_file, serde_json::to_vec(&release_manifest).unwrap()).unwrap();
+        fs::set_permissions(&release_file, fs::Permissions::from_mode(0o400)).unwrap();
+        fs::set_permissions(&release_dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+        // Exact format persisted by `trove-management/src/runtime/versions.rs`:
+        // `key: [plugin_id, artifact]` tuple + `executor`, `executors`, `entries`, `retired`.
+        let versions_file = root.join("plugin-versions.json");
+        let versions_index = serde_json::json!({
+            "executor": "builtin",
+            "executors": ["builtin"],
+            "entries": [
+                {
+                    "key": ["trove.fixture.runtime", "artifact-v2"],
+                    "release": "rel-v2",
+                    "current": true
+                }
+            ],
+            "retired": []
+        });
+        fs::write(&versions_file, serde_json::to_vec(&versions_index).unwrap()).unwrap();
+
+        let resolved = resolve_release_transfer_endpoint(
+            &plugins_file,
+            &versions_file,
+            "trove.fixture.runtime",
+            "artifact-v2",
+        )
+        .expect("runtime-activated release persisted in trove-management tuple format must resolve");
+        assert_eq!(resolved.0, "trove.fixture.runtime");
+        assert_eq!(resolved.1, "artifact-v2");
+        assert!(matches!(
+            resolved.2,
+            TransferPluginEndpoint::Executable { ref path, ref env, .. }
+                if path == &bin_path && env.get("FOO").map(String::as_str) == Some("bar")
+        ));
+
+        // Spoofed index entry whose release manifest has a different (plugin_id, artifact) MUST be rejected.
+        let spoofed_versions_file = root.join("plugin-versions-spoofed.json");
+        let spoofed_index = serde_json::json!({
+            "executor": "builtin",
+            "executors": ["builtin"],
+            "entries": [
+                {
+                    "key": ["trove.fixture.spoofed", "artifact-bad"],
+                    "release": "rel-v2",
+                    "current": true
+                }
+            ],
+            "retired": []
+        });
+        fs::write(
+            &spoofed_versions_file,
+            serde_json::to_vec(&spoofed_index).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            resolve_release_transfer_endpoint(
+                &plugins_file,
+                &spoofed_versions_file,
+                "trove.fixture.spoofed",
+                "artifact-bad",
+            )
+            .is_none(),
+            "release manifest identity mismatch must be rejected"
+        );
+
+        // Restore write permission on sealed release dir so tempfile cleanup removes it cleanly.
+        let _ = fs::set_permissions(&release_dir, fs::Permissions::from_mode(0o700));
+    }
+
+    #[test]
+    fn reader_gate_admits_activating_epoch_before_active_role_and_blocks_closed() {
+        assert_eq!(ReaderGate::Closed.admitted_epoch(), None);
+        assert_eq!(ReaderGate::Activating { epoch: 0 }.admitted_epoch(), None);
+        assert_eq!(ReaderGate::Activating { epoch: 7 }.admitted_epoch(), Some(7));
+        assert_eq!(ReaderGate::Active { epoch: 7 }.admitted_epoch(), Some(7));
+    }
+
+    #[test]
+    fn reconstruct_ingest_failure_preserves_all_retry_after_values_for_max_cooldown() {
+        let state = TransferState {
+            transfer_id: "xfer-ra".into(),
+            namespace: "trove".into(),
+            command_id: "cmd-ra".into(),
+            target_key: "tk-1".into(),
+            attempt: 1,
+            request_id: "req-ra".into(),
+            claim_worker_id: "host-a".into(),
+            claim_token: None,
+            plugin_id: "fixture.streaming".into(),
+            artifact: "v1".into(),
+            executor: "builtin".into(),
+            account_id: None,
+            subscription_item_id: None,
+            run_kind: "file".into(),
+            worker_pid: 1,
+            stage_path: PathBuf::from("/tmp/s.part"),
+            stage_name: "s.part".into(),
+            chunks_path: PathBuf::from("/tmp/s.chunks"),
+            socket_path: PathBuf::from("/tmp/s.sock"),
+            state: TransferPhase::Failed,
+            bytes_received: 0,
+            staged_bytes: 0,
+            expected_bytes: None,
+            sha256: None,
+            blake3: None,
+            target_id: None,
+            error: Some("rate limited".into()),
+            error_code: Some("resource_exhausted".into()),
+            error_retry_after: vec!["10".into(), "300".into(), "45".into()],
+            error_details: Vec::new(),
+            detached_route: None,
+            owner_epoch: 1,
+            updated_at_ms: 0,
+        };
+        let err = reconstruct_ingest_failure(&state, 1024);
+        let weft_ingest::Error::Provider(weft_plugin_host::Error::Rpc(rpc)) = err else {
+            panic!("expected Provider Rpc error, got {err:?}");
+        };
+        assert_eq!(rpc.code, ErrorCode::ResourceExhausted);
+        let values: Vec<String> = rpc
+            .trailers()
+            .get_all("retry-after")
+            .iter()
+            .map(|v| v.to_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(values, vec!["10", "300", "45"]);
+    }
 }

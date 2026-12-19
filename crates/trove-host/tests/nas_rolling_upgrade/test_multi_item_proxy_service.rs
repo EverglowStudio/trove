@@ -13,7 +13,8 @@
 //!    Host-B FileHttp Preview Ticket + Peer Sync continuity across cutover.
 
 use super::{
-    IsolatedEnv, ManagedChild, TOKEN, WAIT, WORKSPACE_ID,
+    IsolatedEnv, ManagedChild, TOKEN, WAIT, WORKSPACE_ID, assert_no_spec_json_files,
+    assert_worker_uses_spec_stdin,
     http_source::{LocalHttpSource, fill_deterministic_bytes, hex_lower},
     is_pid_alive,
     probes::build_tls_connector,
@@ -21,13 +22,13 @@ use super::{
         EMPTY_DIR_SUB_TARGET, FAIL_LAST_SUB_TARGET, FL_ITEM1_ID, FL_ITEM2_ID, FL_ITEM3_ID,
         HFL_ITEM1_ID, HFL_ITEM2_ID, HFL_ITEM3_ID, HIST_FAIL_LAST_SUB_TARGET,
         HIST_MULTI_PAGE_SUB_TARGET, HMP_ATT1_ID, HMP_ATT2_ID, HMP_ITEM3_ID, MP_ATT1_ID,
-        MP_ATT2_ID, MP_ITEM3_ID, MULTI_PAGE_SUB_TARGET, PROVIDER_ARTIFACT_V1, PROVIDER_ID,
-        PROXY_FILE_ID, write_plugins_manifest_with_extra_env,
+        MP_ATT2_ID, MP_ITEM3_ID, MULTI_PAGE_SUB_TARGET, PROVIDER_ID, PROXY_FILE_2_ID, PROXY_FILE_ID,
+        PROXY_MULTI_SUB_TARGET, write_plugins_manifest_with_extra_env,
     },
     resolve_two_distinct_builds, space, stream_file_hashes,
     test_continuous_upgrade::{
         connect_transfer_with_retry, wait_source_completed, wait_source_sent, wait_supervisor_idle,
-        wait_supervisor_transfer_for_command, wait_transfer_bytes,
+        wait_transfer_bytes,
     },
     uuid,
 };
@@ -35,10 +36,6 @@ use bytes::Bytes;
 use http::{Request, StatusCode};
 use http_body_util::{BodyExt as _, Full};
 use hyper_util::rt::{TokioExecutor, TokioIo};
-use nix::{
-    sys::signal::{Signal, kill, killpg},
-    unistd::Pid,
-};
 use serde_json::{Value, json};
 use sha2::{Digest as _, Sha256};
 use std::{
@@ -46,8 +43,8 @@ use std::{
     fs,
     io::Write as _,
     net::SocketAddr,
+    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
-    process::Stdio,
     sync::{
         Arc,
         atomic::{AtomicU64, Ordering},
@@ -57,7 +54,6 @@ use std::{
 use tokio::{
     io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
     net::{TcpListener, TcpStream},
-    process::Command,
     sync::oneshot,
 };
 use tokio_rustls::rustls::pki_types::ServerName;
@@ -68,7 +64,9 @@ use trove_core::library::{
         SubscriptionRoute,
     },
 };
-use trove_host::rolling::{TransferPhase, WorkerSupervisorClient};
+use trove_host::rolling::{
+    SupervisorRouteEngineLauncher, TransferPhase, WorkerSupervisorClient,
+};
 use trove_management::{
     api::{self, record},
     rpc,
@@ -79,13 +77,17 @@ use weft_core::{
     items::{ApplyItems, GetItem, ItemContentKind, ItemFile, ItemMutation},
     peer::PeerScope,
 };
-use weft_ingest::jobs::{JobKey, JobState, JobStore};
-use weft_route::{DetachedRouteLease, RouteEndpoint, RouteLease};
+use weft_route::{
+    CancellationToken as RouteCancellationToken, DetachedRouteLease, LaunchEngineRequest,
+    RouteEndpoint, RouteEngineLauncher, RouteLease,
+};
 use weft_storage::Store;
 
 const MP_ITEM_BYTES: u64 = 512 * 1024;
-const PROXY_BYTES: u64 = 4 * 1024 * 1024;
+const PROXY_BYTES: u64 = 2 * 1024 * 1024;
 const LONG_STREAM_BYTES: usize = 16 * 1024 * 1024;
+const LONG_RANGE_START: usize = 4096;
+const LONG_RANGE_END: usize = LONG_STREAM_BYTES - 1;
 const DRAIN_GRACE_SECS: u64 = 2;
 
 /// Entrypoint for the self-exec `rolling_proxy_engine` local HTTP `CONNECT` proxy subprocess.
@@ -113,6 +115,15 @@ pub async fn run_proxy_engine_process() {
         "pid": pid,
         "pgid": pgid,
     });
+    if let Some(ready_path) = std::env::var_os("ROLLING_PROXY_READY_FILE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+    {
+        let tmp = ready_path.with_extension("tmp");
+        if fs::write(&tmp, ready.to_string().as_bytes()).is_ok() {
+            let _ = fs::rename(&tmp, &ready_path);
+        }
+    }
     println!("{ready}");
     let _ = std::io::stdout().flush();
 
@@ -246,19 +257,65 @@ async fn handle_connect_tunnel(
     let _ = tokio::join!(c2u, u2c);
 }
 
-struct ProxyKillGuard {
-    pgid: u32,
+fn write_route_engine_wrapper(dir: &Path) -> PathBuf {
+    let exe = std::env::current_exe().expect("current test executable");
+    let escaped = exe.to_str().expect("utf8 exe").replace('\'', "'\\''");
+    let script = format!(
+        "#!/bin/sh\n\
+         set -eu\n\
+         cfg=\"\"\n\
+         prev=\"\"\n\
+         for arg in \"$@\"; do\n\
+           if [ \"$arg\" = \"-t\" ]; then exit 0; fi\n\
+           if [ \"$prev\" = \"-f\" ]; then cfg=\"$arg\"; fi\n\
+           prev=\"$arg\"\n\
+         done\n\
+         . \"$cfg\"\n\
+         exec '{escaped}' --exact rolling_proxy_engine --ignored --nocapture\n"
+    );
+    let path = dir.join("rolling-route-engine.sh");
+    fs::write(&path, script.as_bytes()).expect("write route engine wrapper");
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
+        .expect("chmod route engine wrapper");
+    path
 }
 
-impl Drop for ProxyKillGuard {
-    fn drop(&mut self) {
-        if let Ok(raw) = i32::try_from(self.pgid)
-            && raw > 1
-        {
-            let _ = killpg(Pid::from_raw(raw), Signal::SIGKILL);
-            let _ = kill(Pid::from_raw(raw), Signal::SIGKILL);
-        }
-    }
+fn create_verified_route_gen_dir(
+    routes_root: &Path,
+    name: &str,
+    marker_token: &str,
+    stats_path: &Path,
+    cleanup_log: &Path,
+    ready_file: &Path,
+) -> (PathBuf, PathBuf) {
+    fs::create_dir_all(routes_root).expect("create routes root");
+    fs::set_permissions(routes_root, fs::Permissions::from_mode(0o700)).expect("chmod routes root");
+    let canonical_root = fs::canonicalize(routes_root).expect("canonicalize routes root");
+    let dir = canonical_root.join(name);
+    fs::create_dir_all(&dir).expect("create route generation dir");
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).expect("chmod route gen dir");
+    let canonical_dir = fs::canonicalize(&dir).expect("canonicalize route gen dir");
+    let cfg = format!(
+        "ROLLING_PROXY_STATS_FILE='{}'\n\
+         ROLLING_PROXY_CLEANUP_LOG='{}'\n\
+         ROLLING_PROXY_READY_FILE='{}'\n\
+         export ROLLING_PROXY_STATS_FILE ROLLING_PROXY_CLEANUP_LOG ROLLING_PROXY_READY_FILE\n",
+        stats_path.to_string_lossy().replace('\'', "'\\''"),
+        cleanup_log.to_string_lossy().replace('\'', "'\\''"),
+        ready_file.to_string_lossy().replace('\'', "'\\''"),
+    );
+    fs::write(canonical_dir.join("config.yaml"), cfg.as_bytes()).expect("write route config.yaml");
+    let marker = json!({
+        "marker_token": marker_token,
+        "trusted_root": canonical_root,
+        "directory": canonical_dir,
+    });
+    fs::write(
+        canonical_dir.join(".weft-route-generation.json"),
+        serde_json::to_vec(&marker).expect("serialize route generation marker"),
+    )
+    .expect("write .weft-route-generation.json");
+    (canonical_root, canonical_dir)
 }
 
 fn read_proxy_stats(path: &Path) -> (u64, u64) {
@@ -370,65 +427,28 @@ pub async fn run() {
         MP_ITEM_BYTES,
     );
 
-    // Real Proxy Continuity Stream (4 MiB, gated at 512 KiB initially)
-    let proxy_gate = http_source.add_stream(
+    // Real Multi-File Proxy Continuity Streams (2 files x 2 MiB each, gated at 512 KiB initially)
+    let proxy_gate_1 = http_source.add_stream(
         format!("/file/{PROXY_FILE_ID}"),
         0x5050,
         PROXY_BYTES,
         512 * 1024,
     );
+    let proxy_gate_2 = http_source.add_stream(
+        format!("/file/{PROXY_FILE_2_ID}"),
+        0x5051,
+        PROXY_BYTES,
+        512 * 1024,
+    );
 
-    // 2) Spawn real standalone HTTP CONNECT proxy engine subprocess in its own process group.
+    // 2) Prepare support files and route-engine wrapper (proxy engine itself is launched
+    //    inside `WorkerSupervisor` via `SupervisorRouteEngineLauncher` below).
     let support_temp = tempfile::tempdir_in("/tmp").expect("support tempdir");
     let proxy_stats_path = support_temp.path().join("proxy-stats.json");
     let proxy_cleanup_log = support_temp.path().join("proxy-cleanup.log");
-    let proxy_gen_dir = support_temp.path().join("proxy-gen-1");
-    fs::create_dir_all(&proxy_gen_dir).expect("create proxy gen dir");
-    fs::write(proxy_gen_dir.join("marker"), b"active-route-gen").expect("write proxy marker");
-
-    let current_exe = std::env::current_exe().expect("current test binary");
-    let mut proxy_cmd = Command::new(&current_exe);
-    proxy_cmd
-        .arg("--exact")
-        .arg("rolling_proxy_engine")
-        .arg("--ignored")
-        .arg("--nocapture")
-        .env("ROLLING_PROXY_STATS_FILE", &proxy_stats_path)
-        .env("ROLLING_PROXY_CLEANUP_LOG", &proxy_cleanup_log)
-        .process_group(0)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
-    let mut proxy_child = proxy_cmd.spawn().expect("spawn rolling_proxy_engine");
-    let proxy_stdout = proxy_child.stdout.take().expect("proxy stdout");
-    let mut proxy_reader = BufReader::new(proxy_stdout);
-    let proxy_ready: Value = tokio::time::timeout(WAIT, async {
-        loop {
-            let mut line = String::new();
-            let n = proxy_reader
-                .read_line(&mut line)
-                .await
-                .expect("read proxy stdout");
-            assert!(n > 0, "proxy exited before ready");
-            let trimmed = line.trim();
-            if trimmed.starts_with('{')
-                && let Ok(val) = serde_json::from_str::<Value>(trimmed)
-                && val["proxy_ready"] == json!(true)
-            {
-                return val;
-            }
-        }
-    })
-    .await
-    .expect("timed out waiting for rolling_proxy_engine ready");
-    let proxy_addr_str = proxy_ready["addr"].as_str().expect("proxy addr").to_owned();
-    let proxy_addr: SocketAddr = proxy_addr_str.parse().expect("parse proxy addr");
-    let proxy_pid = proxy_ready["pid"].as_u64().expect("proxy pid") as u32;
-    let proxy_pgid = proxy_ready["pgid"].as_u64().expect("proxy pgid") as u32;
-    let _proxy_kill_guard = ProxyKillGuard { pgid: proxy_pgid };
-    // Background reaper ensures `proxy_child` never stays a zombie once `DetachedRouteLease::cleanup`
-    // sends SIGTERM from `TransferWorker`.
-    let proxy_reaper = tokio::spawn(async move { proxy_child.wait().await });
+    let proxy_ready_file = support_temp.path().join("proxy-ready.json");
+    let proxy_addr_file = support_temp.path().join("proxy-addr.txt");
+    let route_engine_wrapper = write_route_engine_wrapper(support_temp.path());
 
     // 3) Write plugins manifest + provision isolated PG + CAS + TLS + distinct builds.
     let read_log = support_temp.path().join("provider-reads.log");
@@ -438,7 +458,10 @@ pub async fn run() {
     let mut extra_env = BTreeMap::new();
     extra_env.insert("ROLLING_MP_BYTES".into(), MP_ITEM_BYTES.to_string());
     extra_env.insert("ROLLING_PROXY_BYTES".into(), PROXY_BYTES.to_string());
-    extra_env.insert("ROLLING_PROXY_ADDR".into(), proxy_addr_str.clone());
+    extra_env.insert(
+        "ROLLING_PROXY_ADDR_FILE".into(),
+        proxy_addr_file.to_string_lossy().into_owned(),
+    );
     extra_env.insert(
         "ROLLING_READ_LOG".into(),
         read_log.to_string_lossy().into_owned(),
@@ -462,10 +485,13 @@ pub async fn run() {
     let (build_a, build_b, real_trove_nas_builds) = resolve_two_distinct_builds(&env);
     let cas_root = env.data_root.join("cas");
 
-    // Pre-import (a) 4 MiB streamable media file and (b) real H.264/AAC MP4 generated by `ffmpeg`.
+    // Pre-import (a) 16 MiB streamable media file and (b) real H.264/AAC MP4 generated by `ffmpeg`.
     let mut long_media_bytes = vec![0u8; LONG_STREAM_BYTES];
     fill_deterministic_bytes(0xD00D_F00D, 0, &mut long_media_bytes);
-    let long_media_sha256 = hex_lower(&Sha256::digest(&long_media_bytes));
+    let long_range_expected_bytes = LONG_RANGE_END - LONG_RANGE_START + 1;
+    let long_range_sha256 = hex_lower(&Sha256::digest(
+        &long_media_bytes[LONG_RANGE_START..=LONG_RANGE_END],
+    ));
     let long_media_tmp = env.root.join("long-media.bin");
     fs::write(&long_media_tmp, &long_media_bytes).expect("write long media");
     let long_manifest = FileStore::open(&cas_root)
@@ -1010,79 +1036,165 @@ pub async fn run() {
     wait_supervisor_idle(&mut sup_client).await;
 
     // =========================================================================
-    // PART (B) + PART (C): Real Proxy Continuity (DetachedRouteLease) +
-    // Long Media Stream (> drain_grace) + FFprobe/FFmpeg Remux + New Preview + Peer Sync
+    // PART (B) + PART (C): Real Multi-File Ref-Counted Proxy Continuity
+    // (`SupervisorRouteEngineLauncher` + `WorkerSupervisor::attach_job_route`) +
+    // Activity-Aware Post-SIGTERM Long Media Range Stream (> drain_grace + 1.5s) +
+    // FFprobe/FFmpeg Remux + New Preview + Peer Sync
     // =========================================================================
 
-    // Start proxied large transfer (`PROXY_FILE_ID`, 4 MiB) on Host B (`green`, epoch 4).
-    let proxy_source_id = uuid();
-    mgmt.mutate(api::Mutation {
-        command_id: uuid(),
-        expected_revision: 0,
-        record: Some(api::Record {
-            value: Some(record::Value::Source(Box::new(api::Source {
-                id: proxy_source_id.clone(),
-                workspace_id: WORKSPACE_ID.into(),
-                provider: PROVIDER_ID.into(),
-                remote_id: PROXY_FILE_ID.into(),
-                execution_node_id: node_id.clone(),
-                label: "Proxied Rolling File".into(),
-                entry_name: "proxy-large.bin".into(),
-                enabled: true,
-                ..Default::default()
-            }))),
-            ..Default::default()
-        })
-        .into(),
-        ..Default::default()
+    // Launch real HTTP `CONNECT` proxy engine INSIDE `WorkerSupervisor` through the
+    // production `SupervisorRouteEngineLauncher` (`weft_route::RouteEngineLauncher`)
+    // with a verified `generation-1` directory + `.weft-route-generation.json` marker!
+    let route_launcher = SupervisorRouteEngineLauncher::for_socket(sup_sock.clone());
+    let route_marker_token = format!("tok-proxy-gen-{}", uuid());
+    let (route_trusted_root, proxy_gen_dir) = create_verified_route_gen_dir(
+        &env.data_root.join("routes"),
+        "generation-1",
+        &route_marker_token,
+        &proxy_stats_path,
+        &proxy_cleanup_log,
+        &proxy_ready_file,
+    );
+    let route_launch_req = LaunchEngineRequest {
+        executable: route_engine_wrapper.clone(),
+        directory: proxy_gen_dir.clone(),
+        extra_socket_dir: None,
+        trusted_root: route_trusted_root.clone(),
+        marker_token: route_marker_token.clone(),
+        validation_only: false,
+    };
+    let route_stop = RouteCancellationToken::new();
+    route_launcher
+        .check_config(&route_launch_req, &route_stop)
+        .await
+        .expect("SupervisorRouteEngineLauncher check_config");
+    let launched_proxy = route_launcher
+        .start_engine(&route_launch_req, &route_stop)
+        .await
+        .expect("SupervisorRouteEngineLauncher start_engine");
+    let proxy_pid = launched_proxy
+        .engine_pid
+        .expect("supervisor-launched route engine PID");
+    let proxy_ready: Value = tokio::time::timeout(WAIT, async {
+        loop {
+            if let Ok(raw) = fs::read_to_string(&proxy_ready_file)
+                && let Ok(val) = serde_json::from_str::<Value>(raw.trim())
+                && val["proxy_ready"] == json!(true)
+            {
+                return val;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     })
     .await
-    .expect("register proxy source");
-    let cmd_proxy = uuid();
-    mgmt.submit_job(api::Submit {
-        start: Some(false),
-        command_id: cmd_proxy.clone(),
-        source_id: proxy_source_id,
-        artifact: PROVIDER_ARTIFACT_V1.into(),
-        max_file_bytes: PROXY_BYTES,
-        ..Default::default()
-    })
-    .await
-    .expect("submit proxy job");
-    mgmt.start_job(api::Start {
-        command_id: cmd_proxy.clone(),
-        account_id: Some(acct_proxy.clone()),
-        anonymous: false,
-        return_on_admission: true,
-        route: Some(api::RouteChoice {
-            selection: Some(api::route_choice::Selection::Direct(true)),
-            ..Default::default()
-        })
-        .into(),
-        ..Default::default()
-    })
-    .await
-    .expect("start proxy job");
+    .expect("timed out waiting for supervisor-launched proxy engine ready file");
+    let proxy_addr_str = proxy_ready["addr"]
+        .as_str()
+        .expect("proxy addr")
+        .to_owned();
+    let proxy_addr: SocketAddr = proxy_addr_str.parse().expect("parse proxy addr");
+    fs::write(&proxy_addr_file, proxy_addr_str.as_bytes()).expect("write proxy addr file");
+    assert_eq!(
+        sup_client
+            .status()
+            .await
+            .expect("supervisor status with route engine")
+            .active_route_engines,
+        1
+    );
 
-    let spawned_proxy = wait_supervisor_transfer_for_command(&mut sup_client, &cmd_proxy).await;
-    let proxy_worker_pid = spawned_proxy.pid;
-    let mut proxy_xfer = connect_transfer_with_retry(&spawned_proxy.socket_path).await;
+    // Start a real 2-file multi-item subscription job (`PROXY_MULTI_SUB_TARGET` yielding
+    // BOTH `PROXY_FILE_ID` and `PROXY_FILE_2_ID`, 2 MiB each) on Host B (`green`).
+    //
+    // BLOCKED(P1 #18): `weft-route` gates `EngineSource::Fixture` behind `#[cfg(test)]`
+    // and `MihomoArtifact::verify` enforces the hardcoded Linux x86_64 SHA-256 archive,
+    // so `trove-host` integration tests cannot yet configure an enabled proxy node in
+    // `RouteCatalog` (`RouteSelection::Node` -> automatic `HandoffRouteSink` detach)
+    // without exposing a `test-fixture` feature in `weft-route` + `Cargo.toml`.
+    let proxy_sub = ensure_sub(
+        &mgmt,
+        &node_id,
+        Some(&acct_proxy),
+        PROXY_MULTI_SUB_TARGET,
+        "Multi-File Proxied Continuity Sub",
+        true,
+        86_400,
+    )
+    .await;
+    trigger_sub_now(&mgmt, &proxy_sub.key.item_id, proxy_sub.revision).await;
+
+    // Wait until BOTH concurrent detached workers in the multi-file job are live and
+    // have streamed >= 512 KiB each through our supervisor-managed HTTP CONNECT proxy.
+    let (spawned_proxy_1, spawned_proxy_2) = tokio::time::timeout(WAIT, async {
+        loop {
+            let st = sup_client.status().await.expect("supervisor status");
+            if st.transfers.len() == 2 {
+                let mut first = None;
+                let mut second = None;
+                for t in st.transfers {
+                    let mut c = connect_transfer_with_retry(&t.socket_path).await;
+                    if let Ok(ts) = c.status().await {
+                        if ts.target_id.as_deref() == Some(PROXY_FILE_2_ID) {
+                            second = Some(t);
+                        } else if ts.target_id.as_deref() == Some(PROXY_FILE_ID) {
+                            first = Some(t);
+                        }
+                    }
+                }
+                if let (Some(t1), Some(t2)) = (first, second) {
+                    return (t1, t2);
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("timed out waiting for both concurrent multi-file proxy TransferWorkers");
+    assert_eq!(
+        spawned_proxy_1.command_id, spawned_proxy_2.command_id,
+        "both proxy files must belong to the same multi-item job"
+    );
+    let cmd_proxy = spawned_proxy_1.command_id.clone();
+    let proxy_worker_1_pid = spawned_proxy_1.pid;
+    let proxy_worker_2_pid = spawned_proxy_2.pid;
+    let mut proxy_xfer_1 = connect_transfer_with_retry(&spawned_proxy_1.socket_path).await;
+    let mut proxy_xfer_2 = connect_transfer_with_retry(&spawned_proxy_2.socket_path).await;
+
     wait_source_sent(
         &http_source,
         &format!("/file/{PROXY_FILE_ID}"),
-        &proxy_gate,
+        &proxy_gate_1,
         512 * 1024,
-        "proxy sample 0",
+        "proxy file 1 sample 0",
     )
     .await;
-    let _ = wait_transfer_bytes(&mut proxy_xfer, 512 * 1024).await;
+    wait_source_sent(
+        &http_source,
+        &format!("/file/{PROXY_FILE_2_ID}"),
+        &proxy_gate_2,
+        512 * 1024,
+        "proxy file 2 sample 0",
+    )
+    .await;
+    let _ = wait_transfer_bytes(&mut proxy_xfer_1, 512 * 1024).await;
+    let _ = wait_transfer_bytes(&mut proxy_xfer_2, 512 * 1024).await;
 
-    // Sample 0 BEFORE cutover: 1 proxy TCP connection, >= 512 KiB forwarded.
-    let (proxy_conns_0, proxy_bytes_0) = wait_proxy_bytes(&proxy_stats_path, 512 * 1024).await;
-    assert_eq!(proxy_conns_0, 1, "proxy must carry transfer on 1 TCP connection");
+    // P0 #1: ZERO `.spec.json` credential files on disk during active detached transfers,
+    // and both workers run with `--transfer-id <id> --spec-stdin`.
+    assert_no_spec_json_files(&env.data_root);
+    assert_worker_uses_spec_stdin(proxy_worker_1_pid, &spawned_proxy_1.transfer_id);
+    assert_worker_uses_spec_stdin(proxy_worker_2_pid, &spawned_proxy_2.transfer_id);
 
-    // Attach the real `DetachedRouteLease` pointing to our live proxy engine subprocess
-    // so the surviving `TransferWorker` owns the proxy engine across cutover and cleans it up ONCE.
+    // Sample 0 BEFORE cutover: 2 proxy TCP connections (1 per concurrent file), >= 1 MiB forwarded.
+    let (proxy_conns_0, proxy_bytes_0) = wait_proxy_bytes(&proxy_stats_path, 1024 * 1024).await;
+    assert_eq!(
+        proxy_conns_0, 2,
+        "proxy must carry the 2 concurrent files on exactly 2 TCP connections"
+    );
+
+    // Register the verified `DetachedRouteLease` (with real `trusted_root`, `marker_token`,
+    // `process_start_id`, `remote_engine` from `SupervisorRouteEngineLauncher`) in
+    // `WorkerSupervisor`'s job-scoped ref-counted route owner across BOTH live workers!
     let detached_route = DetachedRouteLease {
         lease: RouteLease {
             plugin_id: PROVIDER_ID.into(),
@@ -1096,18 +1208,29 @@ pub async fn run() {
                 address: proxy_addr,
             },
         },
-        engine_pid: Some(proxy_pid),
-        engine_pgid: Some(proxy_pgid),
+        engine_pid: launched_proxy.engine_pid,
+        engine_pgid: launched_proxy.engine_pgid,
         directory: Some(proxy_gen_dir.clone()),
         extra_socket_dir: None,
+        trusted_root: Some(route_trusted_root.clone()),
+        marker_token: Some(route_marker_token.clone()),
+        process_start_id: launched_proxy.process_start_id.clone(),
+        remote_engine: Some(launched_proxy.remote.clone()),
     };
-    let attached_state = proxy_xfer
-        .attach_detached_route(current_epoch, detached_route)
+    sup_client
+        .attach_job_route(
+            "trove".into(),
+            cmd_proxy.clone(),
+            detached_route,
+            vec![
+                spawned_proxy_1.transfer_id.clone(),
+                spawned_proxy_2.transfer_id.clone(),
+            ],
+        )
         .await
-        .expect("attach DetachedRouteLease to surviving TransferWorker");
-    assert!(attached_state.detached_route.is_some());
+        .expect("attach multi-file job-scoped DetachedRouteLease to WorkerSupervisor");
 
-    // Pre-boot standby Host A (`blue`) BEFORE starting the long media stream so cutover
+    // Pre-boot standby Host A (`blue`) BEFORE starting the long media Range stream so cutover
     // executes immediately while the stream is deterministically in flight on Host B!
     let (host_a3, _) = env
         .spawn_build_host(
@@ -1120,7 +1243,7 @@ pub async fn run() {
         )
         .await;
 
-    // Obtain a real FileHttp ticket on Host B for the 4 MiB long media stream!
+    // Obtain a real FileHttp ticket on Host B for the 16 MiB long media Range stream!
     let tls_url = format!("https://{}", ingress_ep.listen);
     let peer_before = Client::peer(&tls_url, &env.tls_cert_string, TOKEN).expect("peer client");
     let (transport, cfg) = peer_before.connection().expect("peer connection");
@@ -1130,16 +1253,21 @@ pub async fn run() {
         .expect("open long stream ticket on Host B");
     peer_before.close().await;
 
-    // Start a real rate-limited TLS HTTP/2 media stream lasting > drain_grace AFTER SIGTERM
-    // with small H2 flow-control windows so Host B actively streams across cutover and SIGTERM!
+    // P1 #19: Start a real long-lived TLS HTTP/2 media Range stream BEFORE cutover/SIGTERM,
+    // read ONLY the initial >= 64 KiB chunk, then GATE remaining body reads until strictly
+    // AFTER `SIGTERM` is delivered to outgoing Host B! Strictly after `sigterm_at`, pace
+    // body delivery steadily over `drain_grace + 2.2s` so bytes continue arriving strictly
+    // AFTER `sigterm_at + drain_grace` and `elapsed_since_sigterm >= drain_grace + 1.5s`.
     let (first_chunk_tx, first_chunk_rx) = oneshot::channel::<()>();
-    let (sigterm_tx, sigterm_rx) = tokio::sync::watch::channel::<Option<Instant>>(None);
+    let (sigterm_tx, mut sigterm_rx) = tokio::sync::watch::channel::<Option<Instant>>(None);
     let stream_addr = ingress_ep.listen;
     let stream_ca = env.tls_cert_pem.clone();
     let stream_path = long_ticket.path.clone();
     let expected_stream_epoch = current_epoch;
+    let expected_content_range = format!(
+        "bytes {LONG_RANGE_START}-{LONG_RANGE_END}/{LONG_STREAM_BYTES}"
+    );
     let long_stream_task = tokio::spawn(async move {
-        let started_stream = Instant::now();
         let connector = build_tls_connector(&stream_ca);
         let tcp = TcpStream::connect(stream_addr)
             .await
@@ -1164,13 +1292,28 @@ pub async fn run() {
         let req = Request::builder()
             .method("GET")
             .uri(format!("https://localhost{stream_path}"))
+            .header("range", format!("bytes={LONG_RANGE_START}-{LONG_RANGE_END}"))
             .body(Full::new(Bytes::new()))
-            .expect("build long stream request");
+            .expect("build long Range stream request");
         let resp = sender
             .send_request(req)
             .await
-            .expect("send long stream GET");
-        assert_eq!(resp.status(), StatusCode::OK);
+            .expect("send long Range stream GET");
+        assert_eq!(
+            resp.status(),
+            StatusCode::PARTIAL_CONTENT,
+            "long media Range stream must return HTTP 206 Partial Content"
+        );
+        let content_range = resp
+            .headers()
+            .get("content-range")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        assert_eq!(
+            content_range.as_deref(),
+            Some(expected_content_range.as_str()),
+            "long media Range stream Content-Range header mismatch"
+        );
         let hdr_epoch = resp
             .headers()
             .get("x-trove-writer-epoch")
@@ -1181,42 +1324,75 @@ pub async fn run() {
         let mut body = resp.into_body();
         let mut hasher = Sha256::new();
         let mut total_read = 0usize;
-        let mut first_chunk_tx = Some(first_chunk_tx);
-        let mut paced_steps = 0u64;
-        let post_sigterm_target = Duration::from_millis(DRAIN_GRACE_SECS * 1000 + 800);
-        while let Some(frame_res) = body.frame().await {
-            let frame = frame_res.expect("long media stream frame must not fail across cutover");
+
+        // 1) Read ONLY the first >= 64 KiB chunk BEFORE cutover/SIGTERM, then STOP reading
+        //    so the remaining ~15.9 MiB stays strictly gated behind SIGTERM!
+        while total_read < 64 * 1024 {
+            let frame = body
+                .frame()
+                .await
+                .expect("stream ended before initial 64 KiB chunk")
+                .expect("initial Range stream frame error");
             if let Some(data) = frame.data_ref() {
                 hasher.update(data);
                 total_read += data.len();
-                if total_read >= 64 * 1024
-                    && let Some(tx) = first_chunk_tx.take()
-                {
-                    let _ = tx.send(());
+            }
+        }
+        let bytes_before_sigterm = total_read;
+        let _ = first_chunk_tx.send(());
+
+        // 2) Gate remaining stream delivery strictly until SIGTERM is sent to outgoing Host B!
+        let sigterm_at = loop {
+            if let Some(at) = *sigterm_rx.borrow() {
+                break at;
+            }
+            sigterm_rx
+                .changed()
+                .await
+                .expect("sigterm watch channel closed before SIGTERM");
+        };
+
+        // 3) Strictly AFTER SIGTERM, pace the remaining Range body smoothly across
+        //    `drain_grace + 2.2s` so Host B's activity-aware drain advances `stream_progress`
+        //    inside every 2s grace window while bytes keep arriving strictly past
+        //    `sigterm_at + drain_grace`!
+        let grace_duration = Duration::from_secs(DRAIN_GRACE_SECS);
+        let target_post_sigterm = Duration::from_millis(DRAIN_GRACE_SECS * 1000 + 2_200);
+        let remaining_expected = long_range_expected_bytes.saturating_sub(bytes_before_sigterm).max(1);
+        let mut bytes_after_sigterm = 0usize;
+        let mut bytes_after_grace = 0usize;
+
+        while let Some(frame_res) = body.frame().await {
+            let frame =
+                frame_res.expect("long media Range stream frame must not fail across cutover + SIGTERM");
+            if let Some(data) = frame.data_ref() {
+                let now_elapsed = sigterm_at.elapsed();
+                hasher.update(data);
+                total_read += data.len();
+                bytes_after_sigterm += data.len();
+                if now_elapsed > grace_duration {
+                    bytes_after_grace += data.len();
                 }
-                // Pace reading continuously (~256 KiB per 60ms = ~4.2 MiB/s -> ~3.8s for 16 MiB,
-                // well above `drain_grace = 2s`) fast enough to keep Ingress -> Host B H2 flow
-                // control advancing continuously so Host B's activity-aware drain keeps it alive.
-                let past_drain_grace = sigterm_rx
-                    .borrow()
-                    .is_some_and(|at| at.elapsed() >= post_sigterm_target);
-                if !past_drain_grace {
-                    let target_steps = (total_read / (256 * 1024)) as u64;
-                    if target_steps > paced_steps {
-                        paced_steps = target_steps;
-                        tokio::time::sleep(Duration::from_millis(60)).await;
-                    }
+                let progress = (bytes_after_sigterm as f64 / remaining_expected as f64).min(1.0);
+                let target_elapsed = target_post_sigterm.mul_f64(progress);
+                if now_elapsed < target_elapsed {
+                    let sleep_dur = (target_elapsed - now_elapsed).min(Duration::from_millis(120));
+                    tokio::time::sleep(sleep_dur).await;
                 }
             }
         }
+
+        let elapsed_since_sigterm_ms = sigterm_at.elapsed().as_millis() as u64;
         (
             total_read,
             hex_lower(&hasher.finalize()),
-            started_stream.elapsed().as_millis() as u64,
+            bytes_before_sigterm,
+            bytes_after_grace,
+            elapsed_since_sigterm_ms,
         )
     });
 
-    // Wait until the long media stream has received its first 64 KiB chunk -> assert inflight >= 1!
+    // Wait until the long media Range stream has received its first 64 KiB chunk -> assert inflight >= 1!
     tokio::time::timeout(WAIT, first_chunk_rx)
         .await
         .expect("long stream first chunk timeout")
@@ -1227,8 +1403,8 @@ pub async fn run() {
         "Host B must report inflight_requests >= 1 during active long media stream, got {host_b2_inflight_before}"
     );
 
-    // Cut over Host B (`green`) -> Host A (`blue`, epoch 5) while BOTH the proxied transfer
-    // AND the long rate-limited media stream are active!
+    // Cut over Host B (`green`) -> Host A (`blue`) while BOTH multi-file proxied transfers
+    // AND the gated long media Range stream are active!
     let hold_final = env
         .rollout_cli(None, &["ingress-hold", "--max-ms", "10000"], true)
         .await;
@@ -1260,16 +1436,17 @@ pub async fn run() {
     assert_eq!(promoted_a3["role"], "active");
     assert_eq!(promoted_a3["writer_epoch"], epoch_final);
     assert!(
-        promoted_a3["adopted_transfers"].as_u64().unwrap_or(0) >= 1,
-        "Host A must adopt proxied transfer across cutover: {promoted_a3}"
+        promoted_a3["adopted_transfers"].as_u64().unwrap_or(0) >= 2,
+        "Host A must adopt BOTH multi-file proxied transfers across cutover: {promoted_a3}"
     );
     let sw_final = env
         .rollout_cli(None, &["ingress-switch", "blue", "--hold-ms", "5000"], true)
         .await;
     assert_eq!(sw_final["active_slot"], "blue");
 
-    // Host B (`green`) MUST still report `inflight_requests >= 1` for the active long stream
-    // AFTER cutover, AND MUST keep streaming past `drain_grace = 2s` even after SIGTERM!
+    // Host B (`green`) MUST still report `inflight_requests >= 1` for the gated Range stream
+    // AFTER cutover! Now deliver SIGTERM and IMMEDIATELY record `sigterm_at = Instant::now()`
+    // to unblock the paced post-SIGTERM stream delivery!
     let host_b2_inflight_after_cutover = env.host_status("green").await.inflight_requests;
     assert!(
         host_b2_inflight_after_cutover >= 1,
@@ -1277,126 +1454,199 @@ pub async fn run() {
     );
     let host_b2_pid = host_b2.pid();
     host_b2.send_sigterm();
-    let _ = sigterm_tx.send(Some(Instant::now()));
+    let sigterm_at = Instant::now();
+    let _ = sigterm_tx.send(Some(sigterm_at));
 
-    // Long media stream finishes cleanly (> 2s drain_grace!) with exact 4 MiB & SHA-256!
-    let (stream_len, stream_sha256, long_stream_ms) = tokio::time::timeout(WAIT, long_stream_task)
+    // Long media Range stream MUST survive strictly beyond `sigterm_at + drain_grace + 1.5s`
+    // with HTTP 206, bytes arriving strictly after `sigterm_at + drain_grace`, and exact SHA-256!
+    let (
+        stream_len,
+        stream_sha256,
+        stream_bytes_before_sigterm,
+        stream_bytes_after_grace,
+        elapsed_since_sigterm_ms,
+    ) = tokio::time::timeout(WAIT, long_stream_task)
         .await
-        .expect("long media stream join timeout")
-        .expect("long media stream panicked");
-    assert_eq!(stream_len, LONG_STREAM_BYTES);
+        .expect("long media Range stream join timeout")
+        .expect("long media Range stream panicked");
+    assert_eq!(stream_len, long_range_expected_bytes);
     assert_eq!(
-        stream_sha256, long_media_sha256,
-        "long media stream SHA-256 must match exact CAS payload across cutover + SIGTERM"
+        stream_sha256, long_range_sha256,
+        "long media Range stream SHA-256 must match exact CAS slice across cutover + SIGTERM"
     );
     assert!(
-        long_stream_ms > DRAIN_GRACE_SECS * 1000,
-        "long media stream ({long_stream_ms}ms) must exceed drain_grace ({}ms)",
-        DRAIN_GRACE_SECS * 1000
+        stream_bytes_before_sigterm < 1024 * 1024,
+        "long media Range stream must remain gated before SIGTERM (read {stream_bytes_before_sigterm} bytes before SIGTERM)"
+    );
+    assert!(
+        stream_bytes_after_grace >= 2 * 1024 * 1024,
+        "bytes must CONTINUE arriving strictly after sigterm_at + drain_grace (got {stream_bytes_after_grace} bytes after grace)"
+    );
+    assert!(
+        elapsed_since_sigterm_ms >= DRAIN_GRACE_SECS * 1000 + 1_500,
+        "elapsed_since_sigterm ({elapsed_since_sigterm_ms}ms) must be >= drain_grace + 1.5s ({}ms)",
+        DRAIN_GRACE_SECS * 1000 + 1_500
     );
 
-    // Host B now exits cleanly with status 0 right after the long stream drains!
+    // Outgoing Host B now exits cleanly with status 0 right after the active Range stream finishes!
     let host_b2_exit = host_b2.wait_exit(WAIT).await;
     assert!(
         host_b2_exit.success(),
-        "Host B must exit cleanly after active long stream completes: {host_b2_exit}"
+        "Host B must exit cleanly after active long Range stream completes: {host_b2_exit}"
     );
     assert!(!is_pid_alive(host_b2_pid));
 
-    // Verify Proxy Continuity on Host A (Host B ALREADY EXITED!):
+    // Verify Multi-File Ref-Counted Proxy Continuity on Host A (Host B ALREADY EXITED!):
     // - Proxy subprocess is STILL ALIVE, gen dir STILL EXISTS, cleanup log NOT YET WRITTEN!
     assert!(
         is_pid_alive(proxy_pid),
         "proxy engine must survive Host B cutover and complete Host B exit"
     );
+    assert!(
+        !route_launcher
+            .is_exited(&launched_proxy.remote)
+            .await
+            .expect("query proxy is_exited after Host B exit")
+    );
     assert!(proxy_gen_dir.is_dir(), "proxy generation dir must remain alive");
     assert!(
         !proxy_cleanup_log.exists(),
-        "proxy engine must NOT be cleaned up before transfer settlement"
+        "proxy engine must NOT be cleaned up before all files settle"
     );
-    let proxy_st_after = proxy_xfer.status().await.expect("proxy transfer status");
-    assert_eq!(proxy_st_after.worker_pid, proxy_worker_pid);
-    assert_eq!(proxy_st_after.owner_epoch, epoch_final);
-    assert_eq!(proxy_st_after.state, TransferPhase::Running);
+    let proxy_st_1_after = proxy_xfer_1.status().await.expect("proxy transfer 1 status");
+    let proxy_st_2_after = proxy_xfer_2.status().await.expect("proxy transfer 2 status");
+    assert_eq!(proxy_st_1_after.worker_pid, proxy_worker_1_pid);
+    assert_eq!(proxy_st_2_after.worker_pid, proxy_worker_2_pid);
+    assert_eq!(proxy_st_1_after.owner_epoch, epoch_final);
+    assert_eq!(proxy_st_2_after.owner_epoch, epoch_final);
+    assert_eq!(proxy_st_1_after.state, TransferPhase::Running);
+    assert_eq!(proxy_st_2_after.state, TransferPhase::Running);
+    assert_no_spec_json_files(&env.data_root);
 
-    // Sample 1 on Host A: advance to 2 MiB on the EXACT SAME single proxy TCP connection!
-    proxy_gate.allow_up_to(2 * 1024 * 1024);
-    wait_source_sent(
-        &http_source,
-        &format!("/file/{PROXY_FILE_ID}"),
-        &proxy_gate,
-        2 * 1024 * 1024,
-        "proxy sample 1",
-    )
-    .await;
-    let _ = wait_transfer_bytes(&mut proxy_xfer, 2 * 1024 * 1024).await;
-    let (proxy_conns_1, proxy_bytes_1) =
-        wait_proxy_bytes(&proxy_stats_path, 2 * 1024 * 1024).await;
-    assert_eq!(proxy_conns_1, 1);
-
-    // Sample 2 on Host A: advance to 3 MiB on the EXACT SAME single proxy TCP connection!
-    proxy_gate.allow_up_to(3 * 1024 * 1024);
-    wait_source_sent(
-        &http_source,
-        &format!("/file/{PROXY_FILE_ID}"),
-        &proxy_gate,
-        3 * 1024 * 1024,
-        "proxy sample 2",
-    )
-    .await;
-    let _ = wait_transfer_bytes(&mut proxy_xfer, 3 * 1024 * 1024).await;
-    let (proxy_conns_2, proxy_bytes_2) =
-        wait_proxy_bytes(&proxy_stats_path, 3 * 1024 * 1024).await;
-    assert_eq!(proxy_conns_2, 1);
-    assert!(
-        proxy_bytes_0 < proxy_bytes_1 && proxy_bytes_1 < proxy_bytes_2,
-        "proxy connection must show 3 consecutive strictly growing samples across cutover: [{proxy_bytes_0}, {proxy_bytes_1}, {proxy_bytes_2}]"
-    );
-
-    // Release remaining bytes -> Host A seals into CAS & acks -> TransferWorker cleans up DetachedRouteLease ONCE!
-    proxy_gate.release_all();
+    // Sample 1 on Host A: release File 1 completely while holding File 2 at 1 MiB!
+    // File 1 settles and exits `WorkerSupervisor`, while File 2 keeps the shared proxy ALIVE!
+    proxy_gate_2.allow_up_to(1024 * 1024);
+    proxy_gate_1.release_all();
     wait_source_completed(
         &http_source,
         &format!("/file/{PROXY_FILE_ID}"),
-        &proxy_gate,
-        "proxy complete",
+        &proxy_gate_1,
+        "proxy file 1 complete",
     )
     .await;
-    drop(proxy_xfer);
+    wait_source_sent(
+        &http_source,
+        &format!("/file/{PROXY_FILE_2_ID}"),
+        &proxy_gate_2,
+        1024 * 1024,
+        "proxy file 2 at 1 MiB",
+    )
+    .await;
+    let _ = wait_transfer_bytes(&mut proxy_xfer_2, 1024 * 1024).await;
+    drop(proxy_xfer_1);
+
+    // Wait until File 1's worker has settled & exited `WorkerSupervisor`, leaving ONLY File 2!
+    tokio::time::timeout(WAIT, async {
+        loop {
+            let st = sup_client.status().await.expect("supervisor status after file 1");
+            if st.transfers.len() == 1
+                && st.transfers[0].transfer_id == spawned_proxy_2.transfer_id
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("File 1 worker must settle and exit while File 2 continues streaming");
+
+    // CRITICAL REF-COUNT ASSERTION: File 1 settled & exited, yet shared proxy MUST STAY ALIVE!
+    assert!(
+        is_pid_alive(proxy_pid),
+        "shared proxy engine MUST stay alive after File 1 completes while File 2 is still streaming"
+    );
+    assert!(
+        !route_launcher
+            .is_exited(&launched_proxy.remote)
+            .await
+            .expect("query proxy is_exited after File 1 settle")
+    );
+    assert!(
+        proxy_gen_dir.is_dir(),
+        "proxy generation dir MUST remain alive while File 2 is still streaming"
+    );
+    assert!(
+        !proxy_cleanup_log.exists(),
+        "proxy engine MUST NOT be cleaned up while File 2 still holds a ref"
+    );
+    let (proxy_conns_1, proxy_bytes_1) =
+        wait_proxy_bytes(&proxy_stats_path, PROXY_BYTES + 1024 * 1024).await;
+    assert_eq!(proxy_conns_1, 2);
+
+    // Sample 2 on Host A (AFTER File 1 exited!): advance File 2 to 1.5 MiB over the SAME proxy!
+    proxy_gate_2.allow_up_to(1536 * 1024);
+    wait_source_sent(
+        &http_source,
+        &format!("/file/{PROXY_FILE_2_ID}"),
+        &proxy_gate_2,
+        1536 * 1024,
+        "proxy file 2 sample 2",
+    )
+    .await;
+    let _ = wait_transfer_bytes(&mut proxy_xfer_2, 1536 * 1024).await;
+    let (proxy_conns_2, proxy_bytes_2) =
+        wait_proxy_bytes(&proxy_stats_path, PROXY_BYTES + 1536 * 1024).await;
+    assert_eq!(proxy_conns_2, 2);
+    assert!(
+        proxy_bytes_0 < proxy_bytes_1 && proxy_bytes_1 < proxy_bytes_2,
+        "proxy connection must show 3 consecutive strictly growing samples across cutover + file 1 settle: [{proxy_bytes_0}, {proxy_bytes_1}, {proxy_bytes_2}]"
+    );
+
+    // Release File 2 -> last worker settles -> `WorkerSupervisor` drops final ref and cleans up
+    // the proxy engine + verified generation dir EXACTLY ONCE!
+    proxy_gate_2.release_all();
+    wait_source_completed(
+        &http_source,
+        &format!("/file/{PROXY_FILE_2_ID}"),
+        &proxy_gate_2,
+        "proxy file 2 complete",
+    )
+    .await;
+    drop(proxy_xfer_2);
+
+    let proxy_run = wait_latest_run_terminal(&mgmt, &proxy_sub.key.item_id, false, 1).await;
+    assert_eq!(
+        proxy_run.state, "completed",
+        "multi-file proxied subscription run must complete cleanly on Host A: {proxy_run:?}"
+    );
+    assert_eq!(proxy_run.published, 2);
+    assert_eq!(proxy_run.failed, 0);
+    verify_http_files_in_cas(&http_source, &cas_root, &[PROXY_FILE_ID, PROXY_FILE_2_ID]);
     wait_supervisor_idle(&mut sup_client).await;
 
-    let proxy_job = JobStore::new(&pg_store)
-        .query(&JobKey {
-            namespace: "trove".into(),
-            command_id: cmd_proxy,
-        })
-        .await
-        .expect("query proxy job")
-        .into_full()
-        .expect("full proxy job");
-    assert_eq!(proxy_job.state, JobState::Completed);
-    assert_eq!(proxy_job.published_files, 1);
-    assert_eq!(proxy_job.published_bytes, PROXY_BYTES);
-    verify_http_files_in_cas(&http_source, &cas_root, &[PROXY_FILE_ID]);
-
-    // Verify DetachedRouteLease single cleanup: proxy exited via SIGTERM, dir removed, cleanup_count == 1!
-    let proxy_exit = tokio::time::timeout(WAIT, proxy_reaper)
-        .await
-        .expect("proxy engine did not exit after TransferWorker ack_published cleanup")
-        .expect("proxy reaper task join")
-        .expect("proxy wait status");
-    assert!(
-        proxy_exit.success(),
-        "proxy engine should exit cleanly on SIGTERM from DetachedRouteLease::cleanup: {proxy_exit}"
-    );
-    assert!(!is_pid_alive(proxy_pid));
+    // Verify exact single cleanup after LAST file settles:
+    // proxy exited, verified generation dir removed, cleanup_count == 1, active_route_engines == 0!
     tokio::time::timeout(WAIT, async {
-        while proxy_gen_dir.exists() {
+        while is_pid_alive(proxy_pid) || proxy_gen_dir.exists() {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
     .await
-    .expect("DetachedRouteLease::cleanup must remove proxy generation directory");
+    .expect("WorkerSupervisor must stop proxy engine and remove verified generation dir once last file settles");
+    assert!(
+        route_launcher
+            .is_exited(&launched_proxy.remote)
+            .await
+            .expect("query proxy is_exited after last file settle")
+    );
+    assert_eq!(
+        sup_client
+            .status()
+            .await
+            .expect("supervisor final status")
+            .active_route_engines,
+        0
+    );
 
     let cleanup_lines: Vec<String> = fs::read_to_string(&proxy_cleanup_log)
         .expect("read proxy cleanup log")
@@ -1406,14 +1656,15 @@ pub async fn run() {
     assert_eq!(
         cleanup_lines.len(),
         1,
-        "DetachedRouteLease must trigger exact single cleanup on settlement: {cleanup_lines:?}"
+        "job-scoped proxy route owner must trigger exact single cleanup on final file settlement: {cleanup_lines:?}"
     );
     let (proxy_conns_final, proxy_bytes_final) = read_proxy_stats(&proxy_stats_path);
     assert_eq!(
-        proxy_conns_final, 1,
-        "proxy transfer must complete over EXACTLY 1 proxy TCP connection"
+        proxy_conns_final, 2,
+        "multi-file proxy transfer must complete over EXACTLY 2 proxy TCP connections (1 per file)"
     );
-    assert!(proxy_bytes_final >= PROXY_BYTES);
+    assert!(proxy_bytes_final >= PROXY_BYTES * 2);
+    assert_no_spec_json_files(&env.data_root);
 
     // Verify Peer Sync + Brand-New Post-Cutover Preview/File Ticket + Real `ffprobe` & `ffmpeg` Remux!
     let peer_after = Client::peer(&tls_url, &env.tls_cert_string, TOKEN).expect("peer client after");
@@ -1539,8 +1790,14 @@ pub async fn run() {
         "proxy_growth_samples": [proxy_bytes_0, proxy_bytes_1, proxy_bytes_2],
         "proxy_bytes_forwarded": proxy_bytes_final,
         "proxy_single_cleanup_count": cleanup_lines.len(),
+        "proxy_multi_file_refcount_survived_file1_settle": true,
+        "zero_spec_json_verified": true,
+        "long_media_stream_status": 206,
         "long_media_stream_bytes": stream_len,
-        "long_media_stream_ms": long_stream_ms,
+        "long_media_bytes_before_sigterm": stream_bytes_before_sigterm,
+        "long_media_bytes_after_grace": stream_bytes_after_grace,
+        "long_media_stream_ms": elapsed_since_sigterm_ms,
+        "long_media_elapsed_since_sigterm_ms": elapsed_since_sigterm_ms,
         "long_media_drain_grace_ms": DRAIN_GRACE_SECS * 1000,
         "long_media_inflight_observed": host_b2_inflight_after_cutover,
         "ffprobe_streams_verified": streams.len(),

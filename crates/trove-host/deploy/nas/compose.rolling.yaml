@@ -9,11 +9,14 @@ x-managed-labels: &managed-labels
 x-nas-slot: &nas-slot
   labels: *managed-labels
   pull_policy: never
+  network_mode: "service:worker-net"
   depends_on:
     pg:
       condition: service_healthy
+    worker-net:
+      condition: service_started
   read_only: true
-  environment:
+  environment: &nas-slot-env
     TROVE_NAS_SCRATCH_DIR: /scratch
     TROVE_NAS_SLOTS_DIR: /slots
     TROVE_NAS_DB_VOLUME_SHARED_PATH: "${TROVE_NAS_DB_VOLUME_SHARED_PATH:-}"
@@ -103,6 +106,10 @@ x-ingress-common: &ingress-common
 x-worker-supervisor-common: &worker-supervisor-common
   labels: *managed-labels
   pull_policy: never
+  network_mode: "service:worker-net"
+  depends_on:
+    worker-net:
+      condition: service_started
   read_only: true
   tmpfs:
     - /tmp:rw,nosuid,nodev,mode=1777
@@ -121,6 +128,12 @@ x-worker-supervisor-common: &worker-supervisor-common
     - type: bind
       source: ${PLUGIN_ROOT:?plugin executables required}
       target: /plugins
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${INPUT_ROOT:?local import input directory required}
+      target: /input
       read_only: true
       bind:
         create_host_path: false
@@ -215,6 +228,15 @@ services:
       - "127.0.0.1:18788"
       - "--handoff-receive"
 
+  worker-net:
+    labels: *managed-labels
+    image: ${WORKER_NET_IMAGE:-${WORKER_SUPERVISOR_IMAGE:-${NAS_IMAGE:?immutable Trove image required}}}
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    entrypoint: ["/bin/sh", "-c", "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done"]
+    command: []
+
   worker-supervisor:
     <<: *worker-supervisor-common
     image: ${WORKER_SUPERVISOR_IMAGE:-${NAS_IMAGE:?immutable Trove image required}}
@@ -243,21 +265,33 @@ services:
     profiles: ["blue"]
     image: ${NAS_BLUE_IMAGE:-${NAS_IMAGE:?immutable Trove image required}}
     restart: "${NAS_BLUE_RESTART:-unless-stopped}"
+    environment:
+      <<: *nas-slot-env
+      TROVE_HEALTH_PORT: "8788"
+      TROVE_NAS_HEALTH_LISTEN: "127.0.0.1:8788"
     command:
       - "--config"
       - "/config/nas.json"
       - "run"
       - "--slot"
       - "blue"
+      - "--health-listen"
+      - "127.0.0.1:8788"
 
   nas-green:
     <<: *nas-slot
     profiles: ["green"]
     image: ${NAS_GREEN_IMAGE:-${NAS_IMAGE:?immutable Trove image required}}
     restart: "${NAS_GREEN_RESTART:-unless-stopped}"
+    environment:
+      <<: *nas-slot-env
+      TROVE_HEALTH_PORT: "18788"
+      TROVE_NAS_HEALTH_LISTEN: "127.0.0.1:18788"
     command:
       - "--config"
       - "/config/nas.json"
       - "run"
       - "--slot"
       - "green"
+      - "--health-listen"
+      - "127.0.0.1:18788"

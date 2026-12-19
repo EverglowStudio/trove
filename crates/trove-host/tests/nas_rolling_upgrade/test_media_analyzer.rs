@@ -4,8 +4,8 @@
 //! 1. Publish test media items into CAS + Catalog via Host A through `Ingress`.
 //! 2. Run `trove_media_analysis::sync::run_analysis_cycle` over `Ingress` `platform.sock`
 //!    + independent SQLite `StateDb` + RO CAS across live Host A -> Host B cutover
-//!    (`epoch e0 -> e0+1` + `ingress-switch green` + Host A exit), asserting zero errors
-//!    and full completion on the exact same `StateDb`.
+//!      (`epoch e0 -> e0+1` + `ingress-switch green` + Host A exit), asserting zero errors
+//!      and full completion on the exact same `StateDb`.
 //! 3. Stop analyzer mid-queue via `shutdown_rx`, reopen the exact same `StateDb`
 //!    (simulating analyzer self-upgrade), and assert already-committed items are skipped
 //!    while all remaining items complete cleanly.

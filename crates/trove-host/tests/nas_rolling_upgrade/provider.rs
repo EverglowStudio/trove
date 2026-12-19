@@ -67,7 +67,9 @@ pub const HFL_ITEM1_ID: &str = "hfl-item-1";
 pub const HFL_ITEM2_ID: &str = "hfl-item-2";
 pub const HFL_ITEM3_ID: &str = "hfl-item-3";
 
+pub const PROXY_MULTI_SUB_TARGET: &str = "creator/proxy-multi";
 pub const PROXY_FILE_ID: &str = "proxy-large-file";
+pub const PROXY_FILE_2_ID: &str = "proxy-large-file-2";
 
 // Wave F3-B fencing matrix E2E fixtures (P1 #1, #4, #5, #6, #7).
 pub const P1_LOST_NOTIFY_ID: &str = "p1-lost-notify";
@@ -90,6 +92,12 @@ pub const P1_POST_429_SUB_TARGET: &str = "creator/p1-post-429";
 pub const P1_POST_429_SIBLING_SUB_TARGET: &str = "creator/p1-post-429-sibling";
 pub const P1_POST_429_FILE_ID: &str = "p1-post-429-file";
 pub const P1_POST_429_FILE_BYTES: u64 = 256 * 1024 + 41;
+
+pub const P1_HELD_READ_FILE_ID: &str = "p1-held-read-file";
+pub const P1_HELD_READ_FILE_BYTES: u64 = 64 * 1024 + 13;
+
+pub const P1_UNWIND_FILE_ID: &str = "p1-unwind-file";
+pub const P1_UNWIND_FILE_BYTES: u64 = 512 * 1024 + 29;
 
 pub const P1_SECONDARY_TAKEOVER_ID: &str = "p1-secondary-takeover";
 pub const P1_SECONDARY_TAKEOVER_BYTES: u64 = 1024 * 1024 + 17;
@@ -115,6 +123,7 @@ struct RollingProvider {
     read_log: Option<PathBuf>,
     fail_once_dir: Option<PathBuf>,
     proxy_addr: Option<String>,
+    proxy_addr_file: Option<PathBuf>,
 }
 
 impl RollingProvider {
@@ -269,11 +278,22 @@ impl RollingProvider {
 
     fn proxy_file_target(&self) -> Target {
         self.file_target(
-            "creator/proxy-source",
-            "proxy-large-work",
-            "Proxy Continuity Transfer",
+            PROXY_MULTI_SUB_TARGET,
+            "proxy-large-work-1",
+            "Proxy Continuity Transfer 1",
             PROXY_FILE_ID,
-            "proxy-large.bin",
+            "proxy-large-1.bin",
+            self.proxy_bytes,
+        )
+    }
+
+    fn proxy_file_2_target(&self) -> Target {
+        self.file_target(
+            PROXY_MULTI_SUB_TARGET,
+            "proxy-large-work-2",
+            "Proxy Continuity Transfer 2",
+            PROXY_FILE_2_ID,
+            "proxy-large-2.bin",
             self.proxy_bytes,
         )
     }
@@ -284,6 +304,7 @@ impl RollingProvider {
             S2_FILE_ID => Some(self.s2_file_target()),
             T2_FILE_ID => Some(self.t2_file_target()),
             PROXY_FILE_ID => Some(self.proxy_file_target()),
+            PROXY_FILE_2_ID => Some(self.proxy_file_2_target()),
             MP_ATT1_ID => Some(self.file_target(
                 MULTI_PAGE_SUB_TARGET,
                 "work-mp-p1",
@@ -412,6 +433,22 @@ impl RollingProvider {
                 "p1-post-429-file.bin",
                 P1_POST_429_FILE_BYTES,
             )),
+            P1_HELD_READ_FILE_ID => Some(self.file_target(
+                "creator/p1-held-read",
+                "work-p1-held-read",
+                "P1 Held Read Gate Work",
+                P1_HELD_READ_FILE_ID,
+                "p1-held-read-file.bin",
+                P1_HELD_READ_FILE_BYTES,
+            )),
+            P1_UNWIND_FILE_ID => Some(self.file_target(
+                "creator/p1-unwind",
+                "work-p1-unwind",
+                "P1 Handoff Prepare Unwind Work",
+                P1_UNWIND_FILE_ID,
+                "p1-unwind-file.bin",
+                P1_UNWIND_FILE_BYTES,
+            )),
             P1_SECONDARY_TAKEOVER_ID => Some(self.file_target(
                 "creator/p1-secondary-takeover",
                 "work-p1-secondary-takeover",
@@ -480,6 +517,7 @@ impl RollingProvider {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build_two_page_frames(
         &self,
         invocation: weft_plugin_sdk::Invocation,
@@ -841,6 +879,18 @@ impl Plugin for RollingProvider {
                     }
                 }
             }
+            PROXY_MULTI_SUB_TARGET => {
+                let frame = DiscoveryFrame {
+                    invocation: Some(call.invocation).into(),
+                    sequence: 1,
+                    r#final: true,
+                    entry: Some(entry).into(),
+                    targets: vec![self.proxy_file_target(), self.proxy_file_2_target()],
+                    candidate_checkpoint: b"cp-proxy-multi-v1".to_vec(),
+                    ..Default::default()
+                };
+                return Ok(Box::pin(futures::stream::iter([Ok(frame)])));
+            }
             P1_POST_429_SUB_TARGET => {
                 let frame = DiscoveryFrame {
                     invocation: Some(call.invocation).into(),
@@ -926,10 +976,21 @@ impl Plugin for RollingProvider {
         let url_str = if !request.context.is_empty()
             && let Ok(val) = serde_json::from_slice::<serde_json::Value>(&request.context)
         {
+            // Production `RouteLease` JSON injected by Management (`context["route"]["endpoint"]`).
             context_proxy = val
-                .get("proxy")
-                .and_then(|v| v.as_str())
-                .map(str::to_owned);
+                .get("route")
+                .and_then(|r| r.get("endpoint"))
+                .and_then(|ep| {
+                    (ep.get("kind").and_then(|k| k.as_str()) == Some("mixed"))
+                        .then(|| ep.get("address").and_then(|a| a.as_str()))
+                        .flatten()
+                })
+                .map(str::to_owned)
+                .or_else(|| {
+                    val.get("proxy")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_owned)
+                });
             if let Some(u) = val.get("url").and_then(|v| v.as_str()) {
                 u.to_owned()
             } else {
@@ -939,9 +1000,19 @@ impl Plugin for RollingProvider {
             format!("{}/file/{}", self.source_url.trim_end_matches('/'), target_id)
         };
 
+        // BLOCKED(P1 #18): `weft-route` gates `EngineSource::Fixture` behind `#[cfg(test)]`
+        // and `MihomoArtifact::verify` requires the hardcoded Linux x86_64 archive SHA-256,
+        // so until `weft-route` exposes a `test-fixture` feature, fall back to the test
+        // supervisor-launched proxy address when Management emits `RouteEndpoint::Direct`.
         let proxy_addr = context_proxy.or_else(|| {
-            if target_id == PROXY_FILE_ID {
-                self.proxy_addr.clone()
+            if matches!(target_id.as_str(), PROXY_FILE_ID | PROXY_FILE_2_ID) {
+                self.proxy_addr.clone().or_else(|| {
+                    self.proxy_addr_file
+                        .as_ref()
+                        .and_then(|p| fs::read_to_string(p).ok())
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty())
+                })
             } else {
                 None
             }
@@ -996,16 +1067,7 @@ impl Plugin for RollingProvider {
                 }
                 let marker_429 = dir.join(format!("{target_id_for_stream}.429"));
                 if marker_429.exists() {
-                    let mut err = ConnectError::resource_exhausted(
-                        "upstream 429 rate limited after cutover",
-                    )
-                    .with_detail(ErrorDetail::from_message(
-                        REQUEST_CAPACITY_DETAIL,
-                        &RequestCapacity::default(),
-                    ));
-                    err.trailers_mut()
-                        .append("retry-after", "180".parse().expect("retry-after header"));
-                    Err(err)?;
+                    Err(build_429_error_from_marker(&marker_429))?;
                 }
             }
             let mut tcp = if let Some(proxy) = proxy_addr {
@@ -1130,16 +1192,9 @@ impl Plugin for RollingProvider {
                 if let Some(dir) = &fail_dir_for_stream
                     && dir.join(format!("{target_id_for_stream}.429")).exists()
                 {
-                    let mut err = ConnectError::resource_exhausted(
-                        "upstream 429 rate limited after cutover",
-                    )
-                    .with_detail(ErrorDetail::from_message(
-                        REQUEST_CAPACITY_DETAIL,
-                        &RequestCapacity::default(),
-                    ));
-                    err.trailers_mut()
-                        .append("retry-after", "180".parse().expect("retry-after header"));
-                    Err(err)?;
+                    Err(build_429_error_from_marker(
+                        &dir.join(format!("{target_id_for_stream}.429")),
+                    ))?;
                 }
                 if n == 0 {
                     if remaining.is_some_and(|r| r > 0) {
@@ -1261,6 +1316,33 @@ impl trove_integration_sdk::Integration for RollingProvider {
     }
 }
 
+/// Build a `ResourceExhausted` Connect error with `REQUEST_CAPACITY_DETAIL` and one or more
+/// `retry-after` trailers parsed from `marker_path` (comma-separated, e.g. `"0,180"`, defaulting
+/// to `["180"]` when empty or `"1"`).
+fn build_429_error_from_marker(marker_path: &Path) -> ConnectError {
+    let raw = fs::read_to_string(marker_path).unwrap_or_default();
+    let trimmed = raw.trim();
+    let values: Vec<&str> = if trimmed.is_empty() || trimmed == "1" {
+        vec!["180"]
+    } else {
+        trimmed
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    let mut err = ConnectError::resource_exhausted("upstream 429 rate limited after cutover")
+        .with_detail(ErrorDetail::from_message(
+            REQUEST_CAPACITY_DETAIL,
+            &RequestCapacity::default(),
+        ));
+    for val in values {
+        err.trailers_mut()
+            .append("retry-after", val.parse().expect("retry-after header"));
+    }
+    err
+}
+
 /// Entrypoint for the self-exec `rolling_provider` subprocess.
 pub async fn run_provider_process() {
     let plugin_id =
@@ -1296,6 +1378,9 @@ pub async fn run_provider_process() {
     let proxy_addr = std::env::var("ROLLING_PROXY_ADDR")
         .ok()
         .filter(|s| !s.trim().is_empty());
+    let proxy_addr_file = std::env::var_os("ROLLING_PROXY_ADDR_FILE")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
 
     let socket_path =
         std::env::var_os("WEFT_PLUGIN_SOCKET").expect("WEFT_PLUGIN_SOCKET required for provider");
@@ -1314,6 +1399,7 @@ pub async fn run_provider_process() {
         read_log,
         fail_once_dir,
         proxy_addr,
+        proxy_addr_file,
     };
     Server::new(provider)
         .expect("build rolling provider server")

@@ -62,6 +62,8 @@ pub struct HostStatus {
     pub db_writer_holder_id: String,
     #[serde(default)]
     pub binary_sha256: String,
+    #[serde(default)]
+    pub active_supervisor_socket: Option<String>,
 }
 
 /// Authoritative writer epoch and holder reported directly from PostgreSQL `weft_metadata`.
@@ -214,18 +216,6 @@ pub fn verify_sealed_releases_readonly(
     plugins_file: &Path,
     versions_file: &Path,
 ) -> Result<(), ConnectError> {
-    #[derive(serde::Deserialize)]
-    struct Entry {
-        release: String,
-        current: bool,
-    }
-    #[derive(serde::Deserialize)]
-    struct Index {
-        #[serde(default)]
-        executor: String,
-        #[serde(default)]
-        entries: Vec<Entry>,
-    }
     let meta = match std::fs::symlink_metadata(versions_file) {
         Ok(meta) => meta,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -240,11 +230,9 @@ pub fn verify_sealed_releases_readonly(
             "plugin versions index must be a regular file",
         ));
     }
-    let bytes = std::fs::read(versions_file).map_err(|error| {
-        ConnectError::unavailable(format!("failed to read plugin versions index: {error}"))
+    let index = trove_management::PluginVersionIndex::read_file(versions_file).map_err(|error| {
+        ConnectError::failed_precondition(format!("invalid plugin versions index: {error}"))
     })?;
-    let index: Index = serde_json::from_slice(&bytes)
-        .map_err(|_| ConnectError::failed_precondition("invalid plugin versions index"))?;
     for entry in &index.entries {
         if entry.current && !entry.release.is_empty() {
             release::load(plugins_file, &entry.release).map_err(rejected)?;
@@ -292,6 +280,7 @@ impl Control {
             db_writer_epoch: 1,
             db_writer_holder_id: self.default_instance_id.clone(),
             binary_sha256: self.default_build_digest.clone(),
+            active_supervisor_socket: None,
         }
     }
 
@@ -735,7 +724,7 @@ pub enum Command {
     /// Report L7 ingress proxy health, active slot and in-flight connection counts.
     #[command(name = "ingress-status")]
     IngressStatus {
-        #[arg(long)]
+        #[arg(long, alias = "socket")]
         control_socket: Option<PathBuf>,
     },
     /// Switch L7 ingress routing atomically to the target slot.
@@ -745,7 +734,7 @@ pub enum Command {
         slot: String,
         #[arg(long, default_value_t = 5000)]
         hold_ms: u64,
-        #[arg(long)]
+        #[arg(long, alias = "socket")]
         control_socket: Option<PathBuf>,
     },
     /// Engage a bounded L7 ingress request hold barrier before cutover.
@@ -753,13 +742,13 @@ pub enum Command {
     IngressHold {
         #[arg(long, default_value_t = 10_000, value_parser = clap::value_parser!(u64).range(1..=180_000))]
         max_ms: u64,
-        #[arg(long)]
+        #[arg(long, alias = "socket")]
         control_socket: Option<PathBuf>,
     },
     /// Release an active L7 ingress request hold barrier immediately.
     #[command(name = "ingress-release-hold")]
     IngressReleaseHold {
-        #[arg(long)]
+        #[arg(long, alias = "socket")]
         control_socket: Option<PathBuf>,
     },
     /// Hand off live listening descriptors via SCM_RIGHTS to ingress-next.
@@ -767,7 +756,7 @@ pub enum Command {
     IngressHandoff {
         #[arg(long)]
         target_socket: Option<PathBuf>,
-        #[arg(long)]
+        #[arg(long, alias = "socket")]
         control_socket: Option<PathBuf>,
     },
     /// Switch the active host's target worker-supervisor UDS socket for new transfers.
@@ -815,7 +804,7 @@ impl Command {
                     .await
                     .map_err(ingress_error)?;
                 let status = client.status().await.map_err(ingress_error)?;
-                return Ok(Output::IngressStatus(status));
+                Ok(Output::IngressStatus(status))
             }
             Self::IngressSwitch {
                 slot,
@@ -827,7 +816,7 @@ impl Command {
                     .await
                     .map_err(ingress_error)?;
                 let result = client.switch(slot, hold_ms).await.map_err(ingress_error)?;
-                return Ok(Output::IngressSwitch(result));
+                Ok(Output::IngressSwitch(result))
             }
             Self::IngressHold {
                 max_ms,
@@ -838,10 +827,10 @@ impl Command {
                     .await
                     .map_err(ingress_error)?;
                 let held = client.hold(max_ms).await.map_err(ingress_error)?;
-                return Ok(Output::IngressHold(IngressHoldResult {
+                Ok(Output::IngressHold(IngressHoldResult {
                     held,
                     max_ms: Some(max_ms),
-                }));
+                }))
             }
             Self::IngressReleaseHold { control_socket } => {
                 let target = control_socket.unwrap_or(socket);
@@ -849,7 +838,7 @@ impl Command {
                     .await
                     .map_err(ingress_error)?;
                 let held = client.release_hold().await.map_err(ingress_error)?;
-                return Ok(Output::IngressHold(IngressHoldResult { held, max_ms: None }));
+                Ok(Output::IngressHold(IngressHoldResult { held, max_ms: None }))
             }
             Self::IngressHandoff {
                 target_socket,
@@ -863,7 +852,7 @@ impl Command {
                     .handoff_fds(target_socket)
                     .await
                     .map_err(ingress_error)?;
-                return Ok(Output::IngressHandoff(result));
+                Ok(Output::IngressHandoff(result))
             }
             Self::TransferStatus {
                 supervisor_socket: Some(sup_socket),
@@ -872,7 +861,7 @@ impl Command {
                     .await
                     .map_err(supervisor_error)?;
                 let status = client.status().await.map_err(supervisor_error)?;
-                return Ok(Output::SupervisorStatus(status));
+                Ok(Output::SupervisorStatus(status))
             }
             Self::WorkerSupervisorDrain { supervisor_socket } => {
                 let target = supervisor_socket.unwrap_or(socket);
@@ -881,10 +870,10 @@ impl Command {
                     .map_err(supervisor_error)?;
                 let (draining, active_transfers) =
                     client.begin_drain().await.map_err(supervisor_error)?;
-                return Ok(Output::WorkerSupervisorDrain(WorkerSupervisorDrainResult {
+                Ok(Output::WorkerSupervisorDrain(WorkerSupervisorDrainResult {
                     active_transfers: active_transfers as u64,
                     draining,
-                }));
+                }))
             }
             Self::WorkerSupervisorResume { supervisor_socket } => {
                 let target = supervisor_socket.unwrap_or(socket);
@@ -893,10 +882,10 @@ impl Command {
                     .map_err(supervisor_error)?;
                 let (draining, active_transfers) =
                     client.cancel_drain().await.map_err(supervisor_error)?;
-                return Ok(Output::WorkerSupervisorDrain(WorkerSupervisorDrainResult {
+                Ok(Output::WorkerSupervisorDrain(WorkerSupervisorDrainResult {
                     active_transfers: active_transfers as u64,
                     draining,
-                }));
+                }))
             }
             other => other.execute_host_rpc(socket).await,
         }
@@ -1330,6 +1319,7 @@ impl From<HostStatus> for api::HostRolloutStatus {
             db_writer_epoch: value.db_writer_epoch,
             db_writer_holder_id: value.db_writer_holder_id,
             binary_sha256: value.binary_sha256,
+            active_supervisor_socket: value.active_supervisor_socket,
             ..Default::default()
         }
     }
@@ -1384,6 +1374,7 @@ impl TryFrom<api::HostRolloutStatus> for HostStatus {
             db_writer_epoch: value.db_writer_epoch,
             db_writer_holder_id: value.db_writer_holder_id,
             binary_sha256: value.binary_sha256,
+            active_supervisor_socket: value.active_supervisor_socket.filter(|s| !s.is_empty()),
         })
     }
 }
@@ -1948,6 +1939,7 @@ fn host_status_and_transfer_report_json_match_deploy_schema_after_wire_round_tri
         db_writer_holder_id: "inst-blue-00".into(),
         binary_sha256: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
             .into(),
+        active_supervisor_socket: Some("/slots/worker-supervisor-v2.sock".into()),
     };
     let encoded = api::HostRolloutStatus::from(status.clone()).encode_to_vec();
     let decoded = api::HostRolloutStatus::decode_from_slice(&encoded).unwrap();
@@ -1971,7 +1963,8 @@ fn host_status_and_transfer_report_json_match_deploy_schema_after_wire_round_tri
             "active_connections": 4,
             "db_writer_epoch": 8,
             "db_writer_holder_id": "inst-blue-00",
-            "binary_sha256": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            "binary_sha256": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "active_supervisor_socket": "/slots/worker-supervisor-v2.sock"
         })
     );
 
@@ -2137,9 +2130,11 @@ async fn host_rollout_rpcs_require_local_socket_and_round_trip_controller() {
             &self,
             socket: PathBuf,
         ) -> HostRolloutFuture<'_, WorkerSupervisorSwitchResult> {
+            let sock = socket.to_string_lossy().into_owned();
+            self.status.lock().unwrap().active_supervisor_socket = Some(sock.clone());
             Box::pin(async move {
                 Ok(WorkerSupervisorSwitchResult {
-                    socket: socket.to_string_lossy().into_owned(),
+                    socket: sock,
                     switched: true,
                 })
             })
@@ -2181,6 +2176,7 @@ async fn host_rollout_rpcs_require_local_socket_and_round_trip_controller() {
             db_writer_epoch: 4,
             db_writer_holder_id: "inst-old".into(),
             binary_sha256: compute_current_exe_build_digest(),
+            active_supervisor_socket: Some("/slots/worker-supervisor.sock".into()),
         }),
     });
     let socket = root.join("platform.sock");
@@ -2235,6 +2231,10 @@ async fn host_rollout_rpcs_require_local_socket_and_round_trip_controller() {
     assert_eq!(st0.binary_sha256, compute_current_exe_build_digest());
     assert!(st0.binary_sha256.starts_with("sha256:"));
     assert_eq!(st0.binary_sha256.len(), 7 + 64);
+    assert_eq!(
+        st0.active_supervisor_socket.as_deref(),
+        Some("/slots/worker-supervisor.sock")
+    );
 
     let Output::HostEpoch(ep0) = Command::HostEpoch.execute(socket.clone()).await.unwrap() else {
         panic!("expected HostEpoch output");
@@ -2296,6 +2296,14 @@ async fn host_rollout_rpcs_require_local_socket_and_round_trip_controller() {
     };
     assert!(sw.switched);
     assert_eq!(sw.socket, "/slots/worker-supervisor-2.sock");
+    let Output::Host(st_after_sw) = Command::HostStatus.execute(socket.clone()).await.unwrap()
+    else {
+        panic!("expected Host output");
+    };
+    assert_eq!(
+        st_after_sw.active_supervisor_socket.as_deref(),
+        Some("/slots/worker-supervisor-2.sock")
+    );
 
     platform_stop.cancel();
     server.await.unwrap().unwrap();

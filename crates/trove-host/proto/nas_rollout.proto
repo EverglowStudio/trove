@@ -156,6 +156,7 @@ message HostRolloutStatus {
   uint64 db_writer_epoch = 14;
   string db_writer_holder_id = 15;
   string binary_sha256 = 16;
+  optional string active_supervisor_socket = 17;
 }
 
 message HostEpochReport {

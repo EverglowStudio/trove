@@ -5,7 +5,7 @@ use super::common::{
     ManagedUnixSocket, ensure_private_dir, now_ms, read_frame, regular_or_missing,
     validate_safe_id, write_frame, write_json_atomic,
 };
-use bytes::Bytes;
+use bytes::{Buf, Bytes};
 use http::{HeaderMap, HeaderValue, Request, Response, StatusCode, Uri, Version, header};
 use http_body_util::Full;
 use hyper::body::{Body, Frame, Incoming, SizeHint};
@@ -53,6 +53,8 @@ const MAX_HOLD_MS: u64 = 180_000;
 const HOLD_EXPIRED_FENCED_MESSAGE: &str = "cutover hold expired before switch; backend fenced";
 const DEFAULT_CONTROL_SOCKET_NAME: &str = "ingress-control.sock";
 const DEFAULT_HANDOFF_SOCKET_NAME: &str = "ingress-handoff.sock";
+const DEFAULT_HANDOFF_CONTROL_SOCKET_NAME: &str = "ingress-handoff-control.sock";
+const INSTANCE_CONTROL_SOCKET_PREFIX: &str = "ingress-instance-";
 const STATE_FILE_NAME: &str = "ingress-state.json";
 const COMMITTED_SLOT_FILE_NAME: &str = "committed-slot.json";
 
@@ -129,6 +131,19 @@ impl IngressConfig {
             .unwrap_or_else(|| self.slots_dir.join(DEFAULT_HANDOFF_SOCKET_NAME))
     }
 
+    pub fn handoff_control_socket_path(&self) -> PathBuf {
+        let handoff = self.handoff_socket_path();
+        handoff
+            .parent()
+            .unwrap_or(&self.slots_dir)
+            .join(DEFAULT_HANDOFF_CONTROL_SOCKET_NAME)
+    }
+
+    pub fn instance_control_socket_path(&self, instance_id: &str) -> PathBuf {
+        self.slots_dir
+            .join(format!("{INSTANCE_CONTROL_SOCKET_PREFIX}{instance_id}.sock"))
+    }
+
     pub fn state_file_path(&self) -> PathBuf {
         self.slots_dir.join(STATE_FILE_NAME)
     }
@@ -177,6 +192,8 @@ pub struct IngressBoundEndpoints {
     pub platform_socket: PathBuf,
     pub management_socket: PathBuf,
     pub control_socket: PathBuf,
+    pub instance_id: String,
+    pub instance_control_socket: PathBuf,
 }
 
 /// Atomically persisted active-slot marker (`<slots_dir>/ingress-state.json`).
@@ -192,12 +209,20 @@ pub struct IngressStatus {
     pub healthy: bool,
     pub active_slot: String,
     pub pid: u32,
+    #[serde(default)]
+    pub instance_id: String,
+    #[serde(default)]
+    pub instance_control_socket: PathBuf,
     pub inflight: usize,
     pub active_connections: usize,
     pub draining: bool,
+    #[serde(default)]
+    pub handed_off: bool,
     pub held: bool,
     #[serde(default)]
     pub expired_fenced: bool,
+    #[serde(default)]
+    pub last_stream_activity_ms: u64,
 }
 
 /// Result returned by `IngressRequest::Switch`.
@@ -309,23 +334,108 @@ enum HoldWaitOutcome {
     ExpiredFenced,
 }
 
+struct StreamActivity {
+    started_at: tokio::time::Instant,
+    stream_progress: AtomicU64,
+    last_progress_elapsed_ms: AtomicU64,
+    last_stream_activity_ms: AtomicU64,
+}
+
+impl StreamActivity {
+    fn new() -> Self {
+        Self {
+            started_at: tokio::time::Instant::now(),
+            stream_progress: AtomicU64::new(0),
+            last_progress_elapsed_ms: AtomicU64::new(0),
+            last_stream_activity_ms: AtomicU64::new(0),
+        }
+    }
+
+    fn elapsed_ms(&self) -> u64 {
+        u64::try_from(self.started_at.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    fn record(&self, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        let now_epoch_ms = u64::try_from(now_ms()).unwrap_or(0);
+        self.last_stream_activity_ms
+            .store(now_epoch_ms, Ordering::Release);
+        self.last_progress_elapsed_ms
+            .store(self.elapsed_ms(), Ordering::Release);
+        self.stream_progress.fetch_add(bytes, Ordering::AcqRel);
+    }
+
+    fn progress(&self) -> u64 {
+        self.stream_progress.load(Ordering::Acquire)
+    }
+
+    fn last_activity_ms(&self) -> u64 {
+        self.last_stream_activity_ms.load(Ordering::Acquire)
+    }
+
+    fn since_last_progress(&self) -> Duration {
+        let now = self.elapsed_ms();
+        let last = self.last_progress_elapsed_ms.load(Ordering::Acquire);
+        Duration::from_millis(now.saturating_sub(last))
+    }
+}
+
+struct TrackedRequestBody {
+    inner: Incoming,
+    activity: Arc<StreamActivity>,
+}
+
+impl Body for TrackedRequestBody {
+    type Data = Bytes;
+    type Error = hyper::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        let poll = Pin::new(&mut self.inner).poll_frame(cx);
+        if let Poll::Ready(Some(Ok(ref frame))) = poll
+            && let Some(data) = frame.data_ref()
+            && !data.is_empty()
+        {
+            self.activity.record(data.len() as u64);
+        }
+        poll
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
 struct SharedIngress {
+    instance_id: String,
+    instance_control_socket: PathBuf,
     state_file: PathBuf,
     default_handoff_socket: PathBuf,
     default_hold_ms: u64,
     slots: RwLock<BTreeMap<String, SlotEndpoints>>,
     active_slot: RwLock<String>,
     hold_tx: watch::Sender<HoldState>,
+    ready_serving: AtomicBool,
     inflight: AtomicUsize,
     active_connections: AtomicUsize,
     draining: AtomicBool,
+    handed_off: AtomicBool,
+    activity: Arc<StreamActivity>,
     activity_tx: watch::Sender<u64>,
     activity_seq: AtomicU64,
     conn_graceful_stop: CancellationToken,
     tls_acceptor: TlsAcceptor,
     tls_connector: TlsConnector,
     h2_pool: AsyncMutex<
-        HashMap<(String, EndpointKind), hyper::client::conn::http2::SendRequest<Incoming>>,
+        HashMap<(String, EndpointKind), hyper::client::conn::http2::SendRequest<TrackedRequestBody>>,
     >,
 }
 
@@ -338,15 +448,23 @@ impl SharedIngress {
             .clone();
         let hold = *self.hold_tx.borrow();
         IngressStatus {
-            healthy: true,
+            healthy: self.ready_serving.load(Ordering::Acquire),
             active_slot,
             pid: std::process::id(),
+            instance_id: self.instance_id.clone(),
+            instance_control_socket: self.instance_control_socket.clone(),
             inflight: self.inflight.load(Ordering::Acquire),
             active_connections: self.active_connections.load(Ordering::Acquire),
             draining: self.draining.load(Ordering::Acquire),
+            handed_off: self.handed_off.load(Ordering::Acquire),
             held: hold.held,
             expired_fenced: hold.expired_fenced,
+            last_stream_activity_ms: self.activity.last_activity_ms(),
         }
+    }
+
+    fn record_stream_activity(&self, bytes: u64) {
+        self.activity.record(bytes);
     }
 
     fn set_hold(self: &Arc<Self>, max_ms: u64) -> bool {
@@ -529,22 +647,44 @@ impl SharedIngress {
         }
     }
 
-    async fn wait_until_drained(&self, grace: Duration) {
+    async fn wait_until_drained_activity_aware(&self, grace: Duration) {
         let mut rx = self.activity_tx.subscribe();
-        let _ = tokio::time::timeout(grace, async {
-            loop {
-                rx.borrow_and_update();
-                if self.inflight.load(Ordering::Acquire) == 0
-                    && self.active_connections.load(Ordering::Acquire) == 0
-                {
-                    break;
+        let mut last_progress = self.activity.progress();
+        let mut wait_budget = grace;
+        loop {
+            let drained = tokio::time::timeout(wait_budget, async {
+                loop {
+                    rx.borrow_and_update();
+                    if self.inflight.load(Ordering::Acquire) == 0
+                        && self.active_connections.load(Ordering::Acquire) == 0
+                    {
+                        break;
+                    }
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
                 }
-                if rx.changed().await.is_err() {
-                    break;
+            })
+            .await
+            .is_ok();
+            if drained {
+                return;
+            }
+            let active_conns = self.active_connections.load(Ordering::Acquire);
+            let inflight = self.inflight.load(Ordering::Acquire);
+            let now_progress = self.activity.progress();
+            if (active_conns > 0 || inflight > 0) && now_progress != last_progress {
+                // Existing streams are still forwarding bytes; extend graceful drain instead of
+                // truncating live media/RPC streams at a fixed deadline.
+                last_progress = now_progress;
+                let since_last = self.activity.since_last_progress();
+                if since_last < grace {
+                    wait_budget = grace.saturating_sub(since_last).max(Duration::from_millis(1));
+                    continue;
                 }
             }
-        })
-        .await;
+            return;
+        }
     }
 
     async fn get_or_connect_h2(
@@ -552,7 +692,7 @@ impl SharedIngress {
         slot: &str,
         kind: EndpointKind,
         target: &BackendTarget,
-    ) -> Result<hyper::client::conn::http2::SendRequest<Incoming>, io::Error> {
+    ) -> Result<hyper::client::conn::http2::SendRequest<TrackedRequestBody>, io::Error> {
         let key = (slot.to_owned(), kind);
         // Fast path: reuse an existing ready HTTP/2 multiplexed connection for this slot.
         if let Some(existing) = {
@@ -604,7 +744,10 @@ struct TrackedBody<B> {
     _guard: InflightGuard,
 }
 
-impl<B: Body + Unpin> Body for TrackedBody<B> {
+impl<B: Body + Unpin> Body for TrackedBody<B>
+where
+    B::Data: Buf,
+{
     type Data = B::Data;
     type Error = B::Error;
 
@@ -612,7 +755,16 @@ impl<B: Body + Unpin> Body for TrackedBody<B> {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
-        Pin::new(&mut self.inner).poll_frame(cx)
+        let poll = Pin::new(&mut self.inner).poll_frame(cx);
+        if let Poll::Ready(Some(Ok(ref frame))) = poll
+            && let Some(data) = frame.data_ref()
+            && data.remaining() > 0
+        {
+            self._guard
+                .shared
+                .record_stream_activity(data.remaining() as u64);
+        }
+        poll
     }
 
     fn is_end_stream(&self) -> bool {
@@ -779,7 +931,15 @@ impl Ingress {
         ensure_private_dir(&config.client_sockets_dir)?;
 
         let active_slot = load_or_initialize_active_slot(&config)?;
-        let shared = build_shared_ingress(&config, active_slot)?;
+        let instance_id = uuid::Uuid::now_v7().to_string();
+        let instance_control_path = config.instance_control_socket_path(&instance_id);
+        let shared = build_shared_ingress(
+            &config,
+            active_slot,
+            instance_id.clone(),
+            instance_control_path.clone(),
+            true,
+        )?;
 
         let lan = TcpListener::bind(config.listen).await?;
         let lan_addr = lan.local_addr()?;
@@ -796,6 +956,8 @@ impl Ingress {
 
         let control_path = config.control_socket_path();
         let (control_guard, control_listener) = ManagedUnixSocket::bind(&control_path)?;
+        let (instance_control_guard, instance_control_listener) =
+            ManagedUnixSocket::bind(&instance_control_path)?;
 
         let listeners = OwnedListeners {
             lan,
@@ -811,7 +973,17 @@ impl Ingress {
             platform_socket: platform_path,
             management_socket: management_path,
             control_socket: control_path,
+            instance_id,
+            instance_control_socket: instance_control_path,
         };
+
+        let instance_control_stop = CancellationToken::new();
+        let instance_control_task = tokio::spawn(serve_status_only_control_loop(
+            instance_control_listener,
+            instance_control_guard,
+            shared.clone(),
+            instance_control_stop.clone(),
+        ));
 
         run_ingress_lifecycle(
             config,
@@ -819,6 +991,8 @@ impl Ingress {
             listeners,
             control_guard,
             control_listener,
+            instance_control_stop,
+            instance_control_task,
             bound,
             ready,
             stop,
@@ -851,98 +1025,173 @@ impl Ingress {
             return Self::serve_with_ready(recovered, serving_ready, stop).await;
         }
 
+        let instance_id = uuid::Uuid::now_v7().to_string();
+        let instance_control_path = config.instance_control_socket_path(&instance_id);
+        let shared = build_shared_ingress(
+            &config,
+            config.initial_slot.clone(),
+            instance_id.clone(),
+            instance_control_path.clone(),
+            false,
+        )?;
+
         let handoff_path = config.handoff_socket_path();
         let (handoff_guard, handoff_listener) = ManagedUnixSocket::bind(&handoff_path)?;
+        let (instance_control_guard, instance_control_listener) =
+            ManagedUnixSocket::bind(&instance_control_path)?;
+        let handoff_control_path = config.handoff_control_socket_path();
+        let (handoff_control_guard, handoff_control_listener) =
+            ManagedUnixSocket::bind(&handoff_control_path)?;
+
+        let instance_control_stop = CancellationToken::new();
+        let instance_control_task = tokio::spawn(serve_status_only_control_loop(
+            instance_control_listener,
+            instance_control_guard,
+            shared.clone(),
+            instance_control_stop.clone(),
+        ));
+        let handoff_control_stop = CancellationToken::new();
+        let handoff_control_task = tokio::spawn(serve_status_only_control_loop(
+            handoff_control_listener,
+            handoff_control_guard,
+            shared.clone(),
+            handoff_control_stop.clone(),
+        ));
+
         if let Some(tx) = handoff_ready {
             let _ = tx.send(handoff_path.clone());
         }
 
-        let mut stream = tokio::select! {
-            biased;
-            _ = stop.cancelled() => return Ok(()),
-            accepted = handoff_listener.accept() => accepted?.0,
-        };
+        let handoff_phase: Result<Option<_>, IngressError> = async {
+            let mut stream = tokio::select! {
+                biased;
+                _ = stop.cancelled() => return Ok(None),
+                accepted = handoff_listener.accept() => accepted?.0,
+            };
 
-        let (payload, fds) = tokio::time::timeout(
-            HANDOFF_IO_TIMEOUT,
-            weft_host::unix::fd_passing::recv_fds_async(
-                &stream,
-                HANDOFF_MAX_PAYLOAD,
-                HANDOFF_MAX_FDS,
-            ),
-        )
-        .await
-        .map_err(|_| IngressError::Handoff("timed out receiving handoff FDs".into()))??;
+            let (payload, fds) = tokio::time::timeout(
+                HANDOFF_IO_TIMEOUT,
+                weft_host::unix::fd_passing::recv_fds_async(
+                    &stream,
+                    HANDOFF_MAX_PAYLOAD,
+                    HANDOFF_MAX_FDS,
+                ),
+            )
+            .await
+            .map_err(|_| IngressError::Handoff("timed out receiving handoff FDs".into()))??;
 
-        let adopted = adopt_handoff_listeners(&payload, fds);
-        let (handoff_state, listeners) = match adopted {
-            Ok(result) => result,
-            Err(error) => {
-                let _ = write_frame(
-                    &mut stream,
-                    &HandoffAck {
-                        ok: false,
-                        error: Some(error.to_string()),
-                    },
-                )
-                .await;
-                return Err(error);
+            let adopted = adopt_handoff_listeners(&payload, fds);
+            let (handoff_state, listeners) = match adopted {
+                Ok(result) => result,
+                Err(error) => {
+                    let _ = write_frame(
+                        &mut stream,
+                        &HandoffAck {
+                            ok: false,
+                            error: Some(error.to_string()),
+                        },
+                    )
+                    .await;
+                    return Err(error);
+                }
+            };
+
+            let mut merged_config = config.clone();
+            merged_config.slots = handoff_state.slots.clone();
+            merged_config.initial_slot = handoff_state.active_slot.clone();
+            write_json_atomic(
+                &merged_config.state_file_path(),
+                &PersistedIngressState {
+                    active_slot: handoff_state.active_slot.clone(),
+                    updated_at_ms: now_ms(),
+                },
+            )?;
+
+            *shared.slots.write().unwrap_or_else(|e| e.into_inner()) = handoff_state.slots;
+            *shared
+                .active_slot
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = handoff_state.active_slot;
+
+            let lan_addr = listeners.lan.local_addr()?;
+            let issuer_addr = listeners
+                .issuer
+                .as_ref()
+                .map(|l| l.local_addr())
+                .transpose()?;
+            let platform_path = listeners.platform_guard.path().to_path_buf();
+            let management_path = listeners.management_guard.path().to_path_buf();
+
+            // Start accepting on all handed-off FDs BEFORE acknowledging so the old
+            // instance can drop its listener copies with zero gap. Adopted socket guards
+            // remain DISARMED until commit ACK succeeds so any pre-ACK failure preserves
+            // the outgoing ingress's live socket paths!
+            let acceptors = ActiveAcceptors::spawn(listeners, shared.clone());
+            shared.ready_serving.store(true, Ordering::Release);
+
+            if let Err(err) = write_frame(
+                &mut stream,
+                &HandoffAck {
+                    ok: true,
+                    error: None,
+                },
+            )
+            .await
+            {
+                shared.ready_serving.store(false, Ordering::Release);
+                acceptors.pause.cancel();
+                return Err(err.into());
             }
-        };
+            acceptors.arm_unlink();
+            drop(stream);
+            drop(handoff_listener);
+            drop(handoff_guard);
 
-        let mut merged_config = config.clone();
-        merged_config.slots = handoff_state.slots.clone();
-        merged_config.initial_slot = handoff_state.active_slot.clone();
-        write_json_atomic(
-            &merged_config.state_file_path(),
-            &PersistedIngressState {
-                active_slot: handoff_state.active_slot.clone(),
-                updated_at_ms: now_ms(),
-            },
-        )?;
+            // Bind control socket (briefly retrying if taking over shared default ingress-control.sock).
+            let control_path = merged_config.control_socket_path();
+            let (control_guard, control_listener) = bind_control_socket_with_retry(
+                &control_path,
+                merged_config.control_socket.is_none(),
+            )
+            .await?;
 
-        let shared = build_shared_ingress(&merged_config, handoff_state.active_slot)?;
-        let lan_addr = listeners.lan.local_addr()?;
-        let issuer_addr = listeners
-            .issuer
-            .as_ref()
-            .map(|l| l.local_addr())
-            .transpose()?;
-        let platform_path = listeners.platform_guard.path().to_path_buf();
-        let management_path = listeners.management_guard.path().to_path_buf();
+            let bound = IngressBoundEndpoints {
+                listen: lan_addr,
+                account_pull_issuer_listen: issuer_addr,
+                platform_socket: platform_path,
+                management_socket: management_path,
+                control_socket: control_path,
+                instance_id,
+                instance_control_socket: instance_control_path,
+            };
 
-        // Start accepting on all handed-off FDs BEFORE acknowledging so the old
-        // instance can drop its listener copies with zero gap. Adopted socket guards
-        // remain DISARMED until commit ACK succeeds so any pre-ACK failure preserves
-        // the outgoing ingress's live socket paths!
-        let acceptors = ActiveAcceptors::spawn(listeners, shared.clone());
+            Ok(Some((
+                merged_config,
+                acceptors,
+                control_guard,
+                control_listener,
+                bound,
+            )))
+        }
+        .await;
 
-        write_frame(
-            &mut stream,
-            &HandoffAck {
-                ok: true,
-                error: None,
-            },
-        )
-        .await?;
-        acceptors.arm_unlink();
-        drop(stream);
-        drop(handoff_listener);
-        drop(handoff_guard);
+        handoff_control_stop.cancel();
+        let _ = handoff_control_task.await;
 
-        // Bind control socket (briefly retrying if taking over shared default ingress-control.sock).
-        let control_path = merged_config.control_socket_path();
-        let (control_guard, control_listener) =
-            bind_control_socket_with_retry(&control_path, merged_config.control_socket.is_none())
-                .await?;
-
-        let bound = IngressBoundEndpoints {
-            listen: lan_addr,
-            account_pull_issuer_listen: issuer_addr,
-            platform_socket: platform_path,
-            management_socket: management_path,
-            control_socket: control_path,
-        };
+        let (merged_config, acceptors, control_guard, control_listener, bound) =
+            match handoff_phase {
+                Ok(Some(state)) => state,
+                Ok(None) => {
+                    instance_control_stop.cancel();
+                    let _ = instance_control_task.await;
+                    return Ok(());
+                }
+                Err(error) => {
+                    instance_control_stop.cancel();
+                    let _ = instance_control_task.await;
+                    return Err(error);
+                }
+            };
 
         run_ingress_lifecycle_with_acceptors(
             merged_config,
@@ -950,6 +1199,8 @@ impl Ingress {
             acceptors,
             control_guard,
             control_listener,
+            instance_control_stop,
+            instance_control_task,
             bound,
             serving_ready,
             stop,
@@ -1003,7 +1254,7 @@ fn adopt_handoff_listeners(
     let mut management = None;
     let mut issuer = None;
 
-    for (kind, fd) in state.listeners.iter().zip(fds.into_iter()) {
+    for (kind, fd) in state.listeners.iter().zip(fds) {
         match kind {
             HandoffListenerKind::LanTcp => {
                 let std_tcp = std::net::TcpListener::from(fd);
@@ -1056,6 +1307,8 @@ async fn run_ingress_lifecycle(
     listeners: OwnedListeners,
     control_guard: ManagedUnixSocket,
     control_listener: UnixListener,
+    instance_control_stop: CancellationToken,
+    instance_control_task: tokio::task::JoinHandle<()>,
     bound: IngressBoundEndpoints,
     ready: Option<oneshot::Sender<IngressBoundEndpoints>>,
     stop: CancellationToken,
@@ -1067,6 +1320,8 @@ async fn run_ingress_lifecycle(
         acceptors,
         control_guard,
         control_listener,
+        instance_control_stop,
+        instance_control_task,
         bound,
         ready,
         stop,
@@ -1081,6 +1336,8 @@ async fn run_ingress_lifecycle_with_acceptors(
     acceptors: ActiveAcceptors,
     control_guard: ManagedUnixSocket,
     control_listener: UnixListener,
+    instance_control_stop: CancellationToken,
+    instance_control_task: tokio::task::JoinHandle<()>,
     bound: IngressBoundEndpoints,
     ready: Option<oneshot::Sender<IngressBoundEndpoints>>,
     stop: CancellationToken,
@@ -1120,12 +1377,80 @@ async fn run_ingress_lifecycle_with_acceptors(
         shared.conn_graceful_stop.cancel();
     }
 
-    // Drain in-flight requests and connections cleanly while bounded by `drain_grace`.
-    shared.wait_until_drained(config.drain_grace).await;
+    // Drain in-flight requests and connections cleanly while extending grace for actively
+    // progressing streams. The private per-instance control socket stays alive throughout
+    // this drain phase so deploy can observe outgoing counters without hitting the receiver.
+    shared
+        .wait_until_drained_activity_aware(config.drain_grace)
+        .await;
 
     control_stop.cancel();
     let _ = control_task.await;
+    instance_control_stop.cancel();
+    let _ = instance_control_task.await;
     Ok(())
+}
+
+async fn serve_status_only_control_loop(
+    listener: UnixListener,
+    _guard: ManagedUnixSocket,
+    shared: Arc<SharedIngress>,
+    stop: CancellationToken,
+) {
+    let mut connections = tokio::task::JoinSet::new();
+    loop {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => break,
+            Some(_) = connections.join_next() => {},
+            accepted = listener.accept() => {
+                let (stream, _) = match accepted {
+                    Ok(pair) => pair,
+                    Err(_) => break,
+                };
+                let shared = shared.clone();
+                let conn_stop = stop.clone();
+                connections.spawn(async move {
+                    handle_status_only_control_connection(stream, shared, conn_stop).await;
+                });
+            }
+        }
+    }
+    drop(listener);
+    drop(_guard);
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while connections.join_next().await.is_some() {}
+    })
+    .await;
+}
+
+async fn handle_status_only_control_connection(
+    mut stream: UnixStream,
+    shared: Arc<SharedIngress>,
+    stop: CancellationToken,
+) {
+    loop {
+        let request = tokio::select! {
+            biased;
+            _ = stop.cancelled() => break,
+            frame = read_frame::<IngressRequest>(&mut stream) => {
+                match frame {
+                    Ok(Some(req)) => req,
+                    Ok(None) | Err(_) => break,
+                }
+            }
+        };
+        let response = match request {
+            IngressRequest::Status => IngressResponse::Status(shared.status()),
+            _ => IngressResponse::Error {
+                code: "readonly".into(),
+                message: "per-instance control socket only supports status queries".into(),
+            },
+        };
+        if write_frame(&mut stream, &response).await.is_err() {
+            break;
+        }
+    }
 }
 
 async fn serve_control_loop(
@@ -1341,6 +1666,7 @@ async fn perform_fd_handoff(
     listeners.management_guard.disarm_unlink();
     drop(listeners);
 
+    shared.handed_off.store(true, Ordering::Release);
     shared.draining.store(true, Ordering::Release);
     shared.release_hold();
     shared.conn_graceful_stop.cancel();
@@ -1381,7 +1707,10 @@ async fn run_tls_accept_loop(
                         _ => return,
                     };
                     let svc_shared = shared.clone();
+                    let first_req_seen = CancellationToken::new();
+                    let svc_first_req = first_req_seen.clone();
                     let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+                        svc_first_req.cancel();
                         let shared = svc_shared.clone();
                         async move {
                             Ok::<_, Infallible>(proxy_request(req, kind, shared).await)
@@ -1393,6 +1722,19 @@ async fn run_tls_accept_loop(
                     tokio::select! {
                         _ = &mut conn => {},
                         _ = shared.conn_graceful_stop.cancelled() => {
+                            // Allow a freshly accepted connection that completed TLS right as
+                            // handoff fired a brief window to deliver its first request before
+                            // issuing GOAWAY(last_stream_id=0); already-used keep-alive
+                            // connections begin graceful shutdown immediately.
+                            if !first_req_seen.is_cancelled() {
+                                let wait_first = tokio::time::sleep(Duration::from_millis(200));
+                                tokio::pin!(wait_first);
+                                tokio::select! {
+                                    _ = &mut conn => return,
+                                    _ = first_req_seen.cancelled() => {}
+                                    _ = &mut wait_first => {}
+                                }
+                            }
                             conn.as_mut().graceful_shutdown();
                             let _ = conn.await;
                         }
@@ -1422,7 +1764,10 @@ async fn run_unix_accept_loop(
                 tokio::spawn(async move {
                     let _conn_guard = shared.enter_connection();
                     let svc_shared = shared.clone();
+                    let first_req_seen = CancellationToken::new();
+                    let svc_first_req = first_req_seen.clone();
                     let service = hyper::service::service_fn(move |req: Request<Incoming>| {
+                        svc_first_req.cancel();
                         let shared = svc_shared.clone();
                         async move {
                             Ok::<_, Infallible>(proxy_request(req, kind, shared).await)
@@ -1434,6 +1779,15 @@ async fn run_unix_accept_loop(
                     tokio::select! {
                         _ = &mut conn => {},
                         _ = shared.conn_graceful_stop.cancelled() => {
+                            if !first_req_seen.is_cancelled() {
+                                let wait_first = tokio::time::sleep(Duration::from_millis(200));
+                                tokio::pin!(wait_first);
+                                tokio::select! {
+                                    _ = &mut conn => return,
+                                    _ = first_req_seen.cancelled() => {}
+                                    _ = &mut wait_first => {}
+                                }
+                            }
                             conn.as_mut().graceful_shutdown();
                             let _ = conn.await;
                         }
@@ -1481,12 +1835,16 @@ async fn proxy_request(
 }
 
 async fn forward_to_backend(
-    mut req: Request<Incoming>,
+    req: Request<Incoming>,
     slot: &str,
     kind: EndpointKind,
     target: &BackendTarget,
     shared: &SharedIngress,
 ) -> Result<Response<Incoming>, io::Error> {
+    let mut req = req.map(|inner| TrackedRequestBody {
+        inner,
+        activity: shared.activity.clone(),
+    });
     let use_h2 = match target {
         BackendTarget::Unix { .. } => true,
         BackendTarget::Tcp {
@@ -1621,7 +1979,7 @@ async fn forward_to_backend(
 async fn connect_h2_backend(
     target: &BackendTarget,
     tls_connector: &TlsConnector,
-) -> Result<hyper::client::conn::http2::SendRequest<Incoming>, io::Error> {
+) -> Result<hyper::client::conn::http2::SendRequest<TrackedRequestBody>, io::Error> {
     match target {
         BackendTarget::Unix { path } => {
             let stream = UnixStream::connect(path).await?;
@@ -1756,7 +2114,7 @@ fn sanitize_response_headers(headers: &mut HeaderMap, client_version: Version) {
     }
 }
 
-fn prepare_h2_request(req: &mut Request<Incoming>, target: &BackendTarget) -> io::Result<()> {
+fn prepare_h2_request<B>(req: &mut Request<B>, target: &BackendTarget) -> io::Result<()> {
     let host_header = req
         .headers()
         .get(header::HOST)
@@ -1794,7 +2152,7 @@ fn prepare_h2_request(req: &mut Request<Incoming>, target: &BackendTarget) -> io
     Ok(())
 }
 
-fn prepare_h1_request(req: &mut Request<Incoming>, target: &BackendTarget) -> io::Result<()> {
+fn prepare_h1_request<B>(req: &mut Request<B>, target: &BackendTarget) -> io::Result<()> {
     let authority = req.uri().authority().map(|a| a.as_str().to_owned());
     strip_hop_by_hop_request_headers(req.headers_mut(), false);
     if !req.headers().contains_key(header::HOST) {
@@ -1927,6 +2285,9 @@ fn load_or_initialize_active_slot(config: &IngressConfig) -> Result<String, Ingr
 fn build_shared_ingress(
     config: &IngressConfig,
     active_slot: String,
+    instance_id: String,
+    instance_control_socket: PathBuf,
+    ready_serving: bool,
 ) -> Result<Arc<SharedIngress>, IngressError> {
     let tls_acceptor = build_tls_acceptor(&config.tls_cert_pem, &config.tls_key_pem)?;
     let ca_pem = config
@@ -1942,15 +2303,20 @@ fn build_shared_ingress(
     });
     let (activity_tx, _) = watch::channel(0u64);
     Ok(Arc::new(SharedIngress {
+        instance_id,
+        instance_control_socket,
         state_file: config.state_file_path(),
         default_handoff_socket: config.handoff_socket_path(),
         default_hold_ms: config.default_hold_ms.max(1),
         slots: RwLock::new(config.slots.clone()),
         active_slot: RwLock::new(active_slot),
         hold_tx,
+        ready_serving: AtomicBool::new(ready_serving),
         inflight: AtomicUsize::new(0),
         active_connections: AtomicUsize::new(0),
         draining: AtomicBool::new(false),
+        handed_off: AtomicBool::new(false),
+        activity: Arc::new(StreamActivity::new()),
         activity_tx,
         activity_seq: AtomicU64::new(0),
         conn_graceful_stop: CancellationToken::new(),
@@ -2282,7 +2648,7 @@ mod tests {
     #[tokio::test]
     async fn ingress_pins_inflight_stream_switches_same_h2_connection_and_holds_concurrent_cutover()
     {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let slots_dir = dir.path().join("slots");
         let analyzer_sockets_dir = dir.path().join("analyzer-sockets");
         let client_sockets_dir = dir.path().join("client-sockets");
@@ -2525,7 +2891,7 @@ mod tests {
 
     #[tokio::test]
     async fn ingress_scm_rights_self_replacement_transfers_live_fds_with_zero_drops() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let slots_dir = dir.path().join("slots");
         let analyzer_sockets_dir = dir.path().join("analyzer-sockets");
         let client_sockets_dir = dir.path().join("client-sockets");
@@ -2807,7 +3173,7 @@ mod tests {
 
     #[tokio::test]
     async fn ingress_isolates_analyzer_and_client_socket_dirs_and_recovers_on_reboot() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let slots_dir = dir.path().join("slots");
         let analyzer_sockets_dir = dir.path().join("analyzer-sockets");
         let client_sockets_dir = dir.path().join("client-sockets");
@@ -2929,7 +3295,7 @@ mod tests {
 
     #[tokio::test]
     async fn adopted_socket_guards_start_disarmed_and_sender_finalizes_even_on_client_disconnect() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let slots_dir = dir.path().join("slots");
         let analyzer_sockets_dir = dir.path().join("analyzer-sockets");
         let client_sockets_dir = dir.path().join("client-sockets");
@@ -3134,7 +3500,7 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn hold_supports_180s_clamp_extension_past_10s_and_fail_closed_expiry() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let slots_dir = dir.path().join("slots");
         let analyzer_sockets_dir = dir.path().join("analyzer-sockets");
         let client_sockets_dir = dir.path().join("client-sockets");
@@ -3174,7 +3540,14 @@ mod tests {
             control_socket: None,
             handoff_socket: None,
         };
-        let shared = build_shared_ingress(&cfg, "blue".into()).unwrap();
+        let shared = build_shared_ingress(
+            &cfg,
+            "blue".into(),
+            "inst-hold-test".into(),
+            cfg.instance_control_socket_path("inst-hold-test"),
+            true,
+        )
+        .unwrap();
 
         // 1. Engage a 15s hold (> 10s), advance 11s -> still held; renew for 30s -> generation-1
         // timer at t=15s must NOT expire or fence the renewed hold!
@@ -3250,7 +3623,7 @@ mod tests {
 
     #[tokio::test]
     async fn ingress_hold_renewal_queues_and_switches_zero_writes_to_old_slot() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let slots_dir = dir.path().join("slots");
         let analyzer_sockets_dir = dir.path().join("analyzer-sockets");
         let client_sockets_dir = dir.path().join("client-sockets");
@@ -3476,7 +3849,7 @@ mod tests {
 
     #[tokio::test]
     async fn ingress_hold_expiry_fails_closed_and_recovers_on_release_or_switch() {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
         let slots_dir = dir.path().join("slots");
         let analyzer_sockets_dir = dir.path().join("analyzer-sockets");
         let client_sockets_dir = dir.path().join("client-sockets");
@@ -3758,5 +4131,345 @@ mod tests {
         backend_stop.cancel();
         blue_lan_task.await.unwrap();
         green_lan_task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn per_instance_control_socket_survives_shared_handoff_and_reports_distinct_identity() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let slots_dir = dir.path().join("slots");
+        let analyzer_sockets_dir = dir.path().join("analyzer-sockets");
+        let client_sockets_dir = dir.path().join("client-sockets");
+        let blue_dir = slots_dir.join("blue");
+        for d in [
+            &slots_dir,
+            &analyzer_sockets_dir,
+            &client_sockets_dir,
+            &blue_dir,
+        ] {
+            ensure_private_dir(d).unwrap();
+        }
+
+        let tls = TestTls::generate();
+        let backend_stop = CancellationToken::new();
+        let slow_started = CancellationToken::new();
+        let slow_release = CancellationToken::new();
+
+        let (blue_lan, blue_lan_task) = spawn_tcp_backend(
+            "blue",
+            slow_started.clone(),
+            slow_release.clone(),
+            backend_stop.clone(),
+        )
+        .await;
+        let blue_plat = blue_dir.join("platform.sock");
+        let blue_mgmt = blue_dir.join("management.sock");
+        let _bp =
+            spawn_unix_h2_backend(blue_plat.clone(), "blue-plat", backend_stop.clone()).await;
+        let _bm =
+            spawn_unix_h2_backend(blue_mgmt.clone(), "blue-mgmt", backend_stop.clone()).await;
+
+        let mut slots = BTreeMap::new();
+        slots.insert(
+            "blue".into(),
+            SlotEndpoints {
+                lan: BackendTarget::Tcp {
+                    addr: blue_lan.to_string(),
+                    use_tls: false,
+                    tls_server_name: None,
+                    protocol: BackendHttpProtocol::Auto,
+                },
+                platform_socket: blue_plat,
+                management_socket: blue_mgmt,
+                account_pull_issuer: None,
+            },
+        );
+
+        let cfg = IngressConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            account_pull_issuer_listen: None,
+            tls_cert_pem: tls.cert_pem.clone(),
+            tls_key_pem: tls.key_pem.clone(),
+            backend_tls_ca_pem: None,
+            slots_dir: slots_dir.clone(),
+            analyzer_sockets_dir,
+            client_sockets_dir,
+            slots,
+            initial_slot: "blue".into(),
+            default_hold_ms: 5_000,
+            drain_grace: Duration::from_secs(5),
+            control_socket: None,
+            handoff_socket: None,
+        };
+
+        let old_stop = CancellationToken::new();
+        let (old_tx, old_rx) = oneshot::channel();
+        let old_task = tokio::spawn(Ingress::serve_with_ready(
+            cfg.clone(),
+            Some(old_tx),
+            old_stop.clone(),
+        ));
+        let bound_old = old_rx.await.unwrap();
+        assert!(!bound_old.instance_id.is_empty());
+        assert_eq!(
+            bound_old.instance_control_socket,
+            cfg.instance_control_socket_path(&bound_old.instance_id)
+        );
+        assert!(bound_old.instance_control_socket.exists());
+
+        // Start a slow streaming request pinned on outgoing ingress before handoff.
+        let mut pinned_h2 = connect_tls_h2(bound_old.listen, &tls).await;
+        let mut slow_resp = pinned_h2
+            .send_request(
+                Request::builder()
+                    .uri("https://localhost/slow")
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let chunk1 = slow_resp
+            .body_mut()
+            .frame()
+            .await
+            .unwrap()
+            .unwrap()
+            .into_data()
+            .unwrap();
+        assert_eq!(chunk1, Bytes::from_static(b"blue:chunk1;"));
+        slow_started.cancelled().await;
+
+        // Start receiver in --handoff-receive mode sharing the default control socket path.
+        let next_stop = CancellationToken::new();
+        let (handoff_tx, handoff_rx) = oneshot::channel();
+        let (serving_tx, serving_rx) = oneshot::channel();
+        let next_task = tokio::spawn(Ingress::serve_handoff_receive(
+            cfg.clone(),
+            Some(handoff_tx),
+            Some(serving_tx),
+            next_stop.clone(),
+        ));
+        let _ = handoff_rx.await.unwrap();
+
+        // Receiver exposes distinct identity via handoff-control and its own private socket pre-handoff.
+        let mut pre_ctrl = IngressClient::connect(cfg.handoff_control_socket_path())
+            .await
+            .unwrap();
+        let next_pre = pre_ctrl.status().await.unwrap();
+        drop(pre_ctrl);
+        assert!(!next_pre.instance_id.is_empty());
+        assert_ne!(next_pre.instance_id, bound_old.instance_id);
+        assert_ne!(
+            next_pre.instance_control_socket,
+            bound_old.instance_control_socket
+        );
+        assert!(!next_pre.healthy);
+        assert!(!next_pre.handed_off);
+
+        let mut next_priv_pre = IngressClient::connect(&next_pre.instance_control_socket)
+            .await
+            .unwrap();
+        let next_priv_st = next_priv_pre.status().await.unwrap();
+        drop(next_priv_pre);
+        assert_eq!(next_priv_st.instance_id, next_pre.instance_id);
+        assert!(!next_priv_st.healthy);
+
+        // Trigger handoff on the shared control socket.
+        let mut shared_ctrl = IngressClient::connect(&bound_old.control_socket)
+            .await
+            .unwrap();
+        let handoff = shared_ctrl.handoff_fds(None).await.unwrap();
+        assert!(handoff.handed_off && handoff.fd_transferred);
+        drop(shared_ctrl);
+
+        let bound_next = serving_rx.await.unwrap();
+        assert_eq!(bound_next.instance_id, next_pre.instance_id);
+        assert_eq!(bound_next.control_socket, bound_old.control_socket);
+
+        // Shared control socket now belongs to receiver with zero active connections.
+        let mut shared_after = IngressClient::connect(&bound_next.control_socket)
+            .await
+            .unwrap();
+        let receiver_st = shared_after.status().await.unwrap();
+        drop(shared_after);
+        assert_eq!(receiver_st.instance_id, next_pre.instance_id);
+        assert!(receiver_st.healthy);
+        assert!(!receiver_st.draining);
+        assert!(!receiver_st.handed_off);
+        assert_eq!(receiver_st.inflight, 0);
+        assert_eq!(receiver_st.active_connections, 0);
+
+        // Outgoing ingress's PRIVATE control socket survives handoff and reports its OWN drain counters!
+        let mut old_priv = IngressClient::connect(&bound_old.instance_control_socket)
+            .await
+            .unwrap();
+        let old_drain_st = old_priv.status().await.unwrap();
+        assert_eq!(old_drain_st.instance_id, bound_old.instance_id);
+        assert_eq!(
+            old_drain_st.instance_control_socket,
+            bound_old.instance_control_socket
+        );
+        assert!(old_drain_st.draining);
+        assert!(old_drain_st.handed_off);
+        assert!(old_drain_st.inflight >= 1);
+        assert!(old_drain_st.active_connections >= 1);
+        assert!(old_drain_st.last_stream_activity_ms > 0);
+        // Private per-instance socket rejects mutating operations.
+        let mut_err = old_priv.switch("blue", 0).await.unwrap_err();
+        assert!(matches!(
+            &mut_err,
+            IngressError::Remote { code, .. } if code == "readonly"
+        ));
+        drop(old_priv);
+
+        // Finish the pinned stream -> outgoing drains cleanly and unlinks its private socket.
+        slow_release.cancel();
+        let remaining = slow_resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(remaining, Bytes::from_static(b"blue:chunk2"));
+        drop(pinned_h2);
+
+        tokio::time::timeout(Duration::from_secs(5), old_task)
+            .await
+            .expect("outgoing ingress must exit cleanly once drained")
+            .unwrap()
+            .unwrap();
+        assert!(!bound_old.instance_control_socket.exists());
+
+        // Receiver keeps serving on both shared and private control sockets.
+        let mut next_priv_after = IngressClient::connect(&bound_next.instance_control_socket)
+            .await
+            .unwrap();
+        assert!(next_priv_after.status().await.unwrap().healthy);
+        drop(next_priv_after);
+
+        next_stop.cancel();
+        next_task.await.unwrap().unwrap();
+        backend_stop.cancel();
+        blue_lan_task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn activity_aware_drain_keeps_progressing_stream_alive_past_drain_grace_and_exits_when_stalled()
+    {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let slots_dir = dir.path().join("slots");
+        let analyzer_sockets_dir = dir.path().join("analyzer-sockets");
+        let client_sockets_dir = dir.path().join("client-sockets");
+        for d in [&slots_dir, &analyzer_sockets_dir, &client_sockets_dir] {
+            ensure_private_dir(d).unwrap();
+        }
+        let tls = TestTls::generate();
+        let blue_dir = slots_dir.join("blue");
+        ensure_private_dir(&blue_dir).unwrap();
+        let mut slots = BTreeMap::new();
+        slots.insert(
+            "blue".into(),
+            SlotEndpoints {
+                lan: BackendTarget::Unix {
+                    path: blue_dir.join("backend-http.sock"),
+                },
+                platform_socket: blue_dir.join("analyzer-platform.sock"),
+                management_socket: blue_dir.join("management.sock"),
+                account_pull_issuer: None,
+            },
+        );
+        let cfg = IngressConfig {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            account_pull_issuer_listen: None,
+            tls_cert_pem: tls.cert_pem,
+            tls_key_pem: tls.key_pem,
+            backend_tls_ca_pem: None,
+            slots_dir,
+            analyzer_sockets_dir,
+            client_sockets_dir,
+            slots,
+            initial_slot: "blue".into(),
+            default_hold_ms: 5_000,
+            drain_grace: Duration::from_secs(30),
+            control_socket: None,
+            handoff_socket: None,
+        };
+        let shared = build_shared_ingress(
+            &cfg,
+            "blue".into(),
+            "inst-drain-activity".into(),
+            cfg.instance_control_socket_path("inst-drain-activity"),
+            true,
+        )
+        .unwrap();
+
+        // 1. Progressing stream emitting chunks every 20s survives > 80s (> 2.5x 30s drain_grace).
+        let conn_guard = shared.enter_connection();
+        let inflight_guard = shared.enter_inflight();
+        let drain_task = tokio::spawn({
+            let shared = shared.clone();
+            async move {
+                shared
+                    .wait_until_drained_activity_aware(Duration::from_secs(30))
+                    .await;
+            }
+        });
+        tokio::task::yield_now().await;
+
+        for _ in 0..4 {
+            tokio::time::advance(Duration::from_secs(20)).await;
+            tokio::task::yield_now().await;
+            assert!(
+                !drain_task.is_finished(),
+                "actively progressing stream must NOT be cut off at fixed drain_grace"
+            );
+            shared.record_stream_activity(65_536);
+        }
+        assert!(shared.status().last_stream_activity_ms > 0);
+        drop(inflight_guard);
+        drop(conn_guard);
+        tokio::task::yield_now().await;
+        drain_task.await.unwrap();
+
+        // 2. Stalled connection with zero byte progress exits cleanly once idle for drain_grace.
+        let stalled_conn = shared.enter_connection();
+        let stalled_inflight = shared.enter_inflight();
+        let stalled_task = tokio::spawn({
+            let shared = shared.clone();
+            async move {
+                shared
+                    .wait_until_drained_activity_aware(Duration::from_secs(30))
+                    .await;
+            }
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(29)).await;
+        tokio::task::yield_now().await;
+        assert!(!stalled_task.is_finished());
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        stalled_task.await.unwrap();
+        drop(stalled_inflight);
+        drop(stalled_conn);
+
+        // 3. Stream progresses once at t=5s then stalls: survives past initial 30s, exits 30s after last chunk.
+        let partial_conn = shared.enter_connection();
+        let partial_inflight = shared.enter_inflight();
+        let partial_task = tokio::spawn({
+            let shared = shared.clone();
+            async move {
+                shared
+                    .wait_until_drained_activity_aware(Duration::from_secs(30))
+                    .await;
+            }
+        });
+        tokio::task::yield_now().await;
+        tokio::time::advance(Duration::from_secs(5)).await;
+        shared.record_stream_activity(1_024);
+        tokio::time::advance(Duration::from_secs(29)).await;
+        tokio::task::yield_now().await;
+        assert!(
+            !partial_task.is_finished(),
+            "stream idle for only 29s since last chunk must still be draining"
+        );
+        tokio::time::advance(Duration::from_secs(2)).await;
+        tokio::task::yield_now().await;
+        partial_task.await.unwrap();
+        drop(partial_inflight);
+        drop(partial_conn);
     }
 }

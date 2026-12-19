@@ -329,7 +329,7 @@ pub(crate) fn decode_base64(input: &str) -> io::Result<Vec<u8>> {
     if bytes.is_empty() {
         return Ok(Vec::new());
     }
-    if bytes.len() % 4 != 0 {
+    if !bytes.len().is_multiple_of(4) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "invalid base64 length",
@@ -346,7 +346,7 @@ pub(crate) fn decode_base64(input: &str) -> io::Result<Vec<u8>> {
         }
     };
     let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    for (idx, chunk) in bytes.chunks_exact(4).enumerate() {
+    for (idx, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
         let is_last = (idx + 1) * 4 == bytes.len();
         let a = decode_char(chunk[0])
             .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "invalid base64 char"))?;
@@ -394,38 +394,57 @@ pub(crate) fn decode_base64(input: &str) -> io::Result<Vec<u8>> {
 /// prove process ownership before reaping sessions.
 pub(crate) const WORKER_PIDFILE_ENV: &str = "TROVE_ROLLING_WORKER_PIDFILE";
 
-/// Extract `<transfer_id>` from CLI arguments containing `--spec-file <path>` or
-/// `--spec <path>` (or `=`-joined forms), returning `None` if absent or unsafe.
+/// Probe a process's monotonic OS birth identity (matching `weft-route`'s
+/// `capture_process_start_id` format on both Linux and macOS).
+pub(crate) fn probe_process_start_id(pid: u32) -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        let rparen = stat.rfind(')')?;
+        let rest = stat.get(rparen + 2..)?;
+        let mut fields = rest.split_whitespace();
+        let state = fields.next()?;
+        if matches!(state, "Z" | "X") {
+            return None;
+        }
+        // Field 3 is state; field 22 (starttime) is 19 tokens later.
+        let starttime = fields.nth(18)?;
+        if starttime.is_empty() || !starttime.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        Some(format!("linux:{starttime}"))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        None
+    }
+}
+
+/// Extract `<transfer_id>` from CLI arguments containing `--transfer-id <id>` or
+/// `--transfer-id=<id>`, returning `None` if absent or unsafe.
 pub(crate) fn extract_transfer_id_from_args<I, S>(args: I) -> Option<String>
 where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
     let mut iter = args.into_iter();
-    let mut spec_path: Option<String> = None;
+    let mut transfer_id: Option<String> = None;
     while let Some(arg) = iter.next() {
         let s = arg.as_ref();
-        if matches!(s, "--spec-file" | "--spec") {
+        if s == "--transfer-id" {
             if let Some(next) = iter.next() {
-                spec_path = Some(next.as_ref().to_owned());
+                transfer_id = Some(next.as_ref().to_owned());
                 break;
             }
-        } else if let Some(rest) = s
-            .strip_prefix("--spec-file=")
-            .or_else(|| s.strip_prefix("--spec="))
-        {
-            spec_path = Some(rest.to_owned());
+        } else if let Some(rest) = s.strip_prefix("--transfer-id=") {
+            transfer_id = Some(rest.to_owned());
             break;
         }
     }
-    let spec_path = spec_path?;
-    let file_name = Path::new(&spec_path).file_name()?.to_str()?;
-    let stem = file_name
-        .strip_suffix(".spec.json")
-        .or_else(|| file_name.strip_suffix(".json"))
-        .unwrap_or(file_name);
-    if validate_safe_id(stem, "transfer_id").is_ok() {
-        Some(stem.to_owned())
+    let transfer_id = transfer_id?;
+    if validate_safe_id(&transfer_id, "transfer_id").is_ok() {
+        Some(transfer_id)
     } else {
         None
     }
@@ -479,7 +498,8 @@ pub(crate) fn record_detached_worker_pidfile_with_id(
 
 /// Atomically append `<pid> <pgid> <transfer_id_or_dash> <started_ms>\n` to
 /// `TROVE_ROLLING_WORKER_PIDFILE` when configured, inferring `<transfer_id>` from
-/// `--spec-file` / `--spec` in the current process arguments when present.
+/// `--transfer-id` in the current process arguments when present.
+#[allow(dead_code)]
 pub(crate) fn record_detached_worker_pidfile(pid: u32, pgid: u32) {
     let inferred = extract_transfer_id_from_args(std::env::args());
     record_detached_worker_pidfile_with_id(pid, pgid, inferred.as_deref());
@@ -564,8 +584,9 @@ mod tests {
             extract_transfer_id_from_args([
                 "trove-nas",
                 "transfer-worker",
-                "--spec-file",
-                "/volume/library/transfers/xfer-abc_123.spec.json",
+                "--transfer-id",
+                "xfer-abc_123",
+                "--spec-stdin",
             ]),
             Some("xfer-abc_123".to_owned())
         );
@@ -573,20 +594,17 @@ mod tests {
             extract_transfer_id_from_args([
                 "trove-nas",
                 "transfer-worker",
-                "--spec-file=/tmp/t/xfer.99.spec.json",
+                "--transfer-id=xfer.99",
+                "--spec-stdin",
             ]),
             Some("xfer.99".to_owned())
-        );
-        assert_eq!(
-            extract_transfer_id_from_args(["trove-nas", "transfer-worker", "--spec", "/tmp/id1.json"]),
-            Some("id1".to_owned())
         );
         assert_eq!(
             extract_transfer_id_from_args(["trove-nas", "run", "--slot", "blue"]),
             None
         );
         assert_eq!(
-            extract_transfer_id_from_args(["trove-nas", "--spec-file", "/tmp/bad space.spec.json"]),
+            extract_transfer_id_from_args(["trove-nas", "--transfer-id", "../bad space"]),
             None
         );
 

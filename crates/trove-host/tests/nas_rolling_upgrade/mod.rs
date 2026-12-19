@@ -596,6 +596,29 @@ impl IsolatedEnv {
         supervisor_socket: Option<&Path>,
         drain_grace_secs: u64,
     ) -> (ManagedChild, Value) {
+        self.spawn_test_rolling_host_with_extra_env(
+            binary,
+            slot,
+            standby,
+            build_digest,
+            supervisor_socket,
+            drain_grace_secs,
+            &[],
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub async fn spawn_test_rolling_host_with_extra_env(
+        &self,
+        binary: &Path,
+        slot: &str,
+        standby: bool,
+        build_digest: &str,
+        supervisor_socket: Option<&Path>,
+        drain_grace_secs: u64,
+        extra_env: &[(&str, &str)],
+    ) -> (ManagedChild, Value) {
         let mut cmd = Command::new(binary);
         cmd.arg("--exact")
             .arg("rolling_host_proc")
@@ -610,6 +633,9 @@ impl IsolatedEnv {
             .env("TROVE_NAS_WORKER_BINARY", env!("CARGO_BIN_EXE_trove-nas"));
         if let Some(sup) = supervisor_socket {
             cmd.env("ROLLING_HOST_SUPERVISOR_SOCKET", sup);
+        }
+        for (k, v) in extra_env {
+            cmd.env(k, v);
         }
         let mut child = ManagedChild::spawn(format!("rolling-host-{slot}"), cmd);
         let ready = child.read_json_line(WAIT).await;
@@ -725,18 +751,47 @@ impl IsolatedEnv {
             cmd.arg("--socket").arg(sock);
         }
         cmd.args(args);
+        let started = std::time::Instant::now();
         let output = tokio::time::timeout(WAIT, cmd.output())
             .await
             .unwrap_or_else(|_| panic!("rollout CLI timed out: {args:?}"))
             .expect("spawn rollout CLI");
-        assert_eq!(
-            output.status.success(),
-            expect_success,
-            "rollout {args:?} exit={} stdout={} stderr={}",
-            output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+        let elapsed_ms = started.elapsed().as_millis();
+        if output.status.success() != expect_success {
+            let mut log_diag = String::new();
+            if let Ok(entries) = fs::read_dir(self.data_root.join("logs")) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    if path.extension().and_then(|e| e.to_str()) == Some("jsonl")
+                        && let Ok(text) = fs::read_to_string(&path)
+                    {
+                        let lines: Vec<&str> = text.lines().collect();
+                        if !lines.is_empty() {
+                            log_diag.push_str(&format!("\n--- {} ---\n", path.display()));
+                            for l in lines.iter().rev().take(20).rev() {
+                                log_diag.push_str(l);
+                                log_diag.push('\n');
+                            }
+                        }
+                    }
+                }
+            }
+            let status_diag = if let Some(sock) = socket {
+                match RolloutCmd::HostStatus.execute(sock.to_path_buf()).await {
+                    Ok(RolloutOutput::Host(st)) => format!("\nhost_status={st:?}"),
+                    Ok(_) => "\nhost_status=unexpected_output".into(),
+                    Err(err) => format!("\nhost_status_err={err:?}"),
+                }
+            } else {
+                String::new()
+            };
+            panic!(
+                "rollout {args:?} expected success={expect_success} (elapsed={elapsed_ms}ms), got exit={} stdout={} stderr={}{status_diag}{log_diag}",
+                output.status,
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
         if expect_success {
             serde_json::from_slice(&output.stdout).unwrap_or_else(|e| {
                 panic!(
@@ -952,6 +1007,56 @@ pub async fn run_rolling_host_process() {
         }
         panic!("rolling host close cleanly: {}", chain.join(" -> "));
     });
+}
+
+/// Assert that ZERO `*.spec.json` credential-bearing transfer spec files exist anywhere
+/// under `data_root` (P0 #1: specs are streamed exclusively over stdin pipe, never persisted).
+pub fn assert_no_spec_json_files(data_root: &Path) {
+    let mut stack = vec![data_root.to_path_buf()];
+    let mut found = Vec::new();
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if let Some(name) = path.file_name().and_then(|n| n.to_str())
+                && name.ends_with(".spec.json")
+            {
+                found.push(path);
+            }
+        }
+    }
+    assert!(
+        found.is_empty(),
+        "P0 #1 violation: credential-bearing .spec.json files must NEVER exist on disk under {}: {found:?}",
+        data_root.display()
+    );
+}
+
+/// Assert that a live detached `TransferWorker` process was launched with
+/// `--transfer-id <id> --spec-stdin` and NEVER `--spec-file` (P0 #1).
+pub fn assert_worker_uses_spec_stdin(pid: u32, expected_transfer_id: &str) {
+    let out = std::process::Command::new("ps")
+        .args(["-ww", "-o", "command=", "-p", &pid.to_string()])
+        .output()
+        .expect("inspect transfer worker command line via ps");
+    assert!(
+        out.status.success(),
+        "ps failed for live worker pid {pid}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let cmdline = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        cmdline.contains("--spec-stdin") && cmdline.contains(expected_transfer_id),
+        "P0 #1 violation: live worker pid {pid} must use `--transfer-id {expected_transfer_id} --spec-stdin`, got: {cmdline}"
+    );
+    assert!(
+        !cmdline.contains("--spec-file"),
+        "P0 #1 violation: live worker pid {pid} must NOT use deprecated `--spec-file`, got: {cmdline}"
+    );
 }
 
 /// Compute streaming SHA-256 and BLAKE3 of a file on disk without buffering the file in RAM.

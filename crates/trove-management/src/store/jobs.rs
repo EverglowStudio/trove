@@ -97,7 +97,53 @@ pub(crate) struct RecoverableBinding {
     pub(crate) has_pending_projections: bool,
 }
 
+/// Compact read-only binding metadata used by rolling host controllers to
+/// preserve pinned executors, enforce restartability on handoff, and resolve
+/// policy-bridge workspace/account scopes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct JobBindingInfo {
+    pub executor: String,
+    pub workspace_id: String,
+    pub plugin_id: String,
+    pub is_subscription: bool,
+    pub has_recovery_start: bool,
+}
+
+impl JobBindingInfo {
+    /// Whether `Management` owns a durable recovery/settlement path capable of
+    /// adopting this job across a rolling host handoff.
+    ///
+    /// Subscription jobs are owned by the subscription scheduler; ordinary jobs
+    /// require a persisted `recovery_start`. Captures and explicit starts with
+    /// nonempty `context_json` (`recovery_start.is_none()`) return `false`.
+    pub fn is_handoff_adoptable(&self) -> bool {
+        self.is_subscription || self.has_recovery_start
+    }
+}
+
 impl ManagementStore {
+    /// Read compact binding metadata for `command_id` without exposing private
+    /// credentials or full control blobs. Returns `Ok(None)` when absent or invalid.
+    pub async fn job_binding_info(&self, command_id: &str) -> Result<Option<JobBindingInfo>> {
+        if uuid(command_id).is_err() {
+            return Ok(None);
+        }
+        let Some(row) = binding::Entity::find_by_id(command_id.to_owned())
+            .one(&self.connection)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let binding = binding_projection::decode(&row)?;
+        Ok(Some(JobBindingInfo {
+            executor: binding.executor,
+            workspace_id: binding.request.space.workspace_id,
+            plugin_id: binding.request.plugin_id,
+            is_subscription: binding.request.incremental.is_some(),
+            has_recovery_start: binding.recovery_start.is_some(),
+        }))
+    }
+
     /// Persist the product binding and its ingest submission in one transaction.
     pub(crate) async fn bind_job(&self, submit: Submit) -> Result<(Binding, JobRecord)> {
         self.bind_submission(submit, None).await
@@ -447,6 +493,7 @@ impl ManagementStore {
     /// Batched SQL page of non-subscription bindings that need download recovery,
     /// placement processing tail recovery, or pending Catalog projection drain.
     /// Skips compacted, already-completed & already-projected historical rows in SQL.
+    #[cfg(test)]
     pub(crate) async fn recoverable_bindings_page(
         &self,
         after: &str,
@@ -497,7 +544,7 @@ impl ManagementStore {
                 .finally(Expr::val(0i32))
                 .into()
         } else {
-            Expr::val(0i32).into()
+            Expr::val(0i32)
         };
 
         let mut actionable = Cond::any()

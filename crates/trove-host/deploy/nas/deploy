@@ -36,9 +36,13 @@ BINDS = ("pg", "volume", "scratch", "config", "plugins", "input", "releases")
 ROLLING_BINDS = ("slots", "client-sockets", "analyzer-sockets")
 INGRESS_SERVICES = ("ingress", "ingress-next")
 INGRESS_HEALTH_PORTS = {"ingress": 8788, "ingress-next": 18788}
+SLOT_HEALTH_PORTS = {"blue": 8788, "green": 18788}
 SUPERVISOR_SERVICES = ("worker-supervisor", "worker-supervisor-next")
-ROLLING_SERVICES = ("pg", "ingress-net", *INGRESS_SERVICES, *SUPERVISOR_SERVICES, "nas-blue", "nas-green")
+ROLLING_SERVICES = ("pg", "ingress-net", "worker-net", *INGRESS_SERVICES, *SUPERVISOR_SERVICES, "nas-blue", "nas-green")
 SLOTS = ("blue", "green")
+INGRESS_CONTROL_SOCKET = "/slots/ingress-control.sock"
+INGRESS_HANDOFF_CONTROL_SOCKET = "/slots/ingress-handoff-control.sock"
+INGRESS_HANDOFF_FILE = "ingress-handoff.json"
 SCRATCH_DIR_NAME = "remux-scratch"
 SCRATCH_MIN_FREE_BYTES = 64 * 1024**3
 DEFAULT_DRAIN_TIMEOUT = 30
@@ -246,7 +250,8 @@ def scoped(obj):
             or obj.get("Name", "").lstrip("/") in (
                 project + "_default", project + "-nas-1", project + "-pg-1",
                 project + "-nas-blue-1", project + "-nas-green-1",
-                project + "-ingress-net-1", project + "-ingress-1", project + "-ingress-next-1",
+                project + "-ingress-net-1", project + "-worker-net-1",
+                project + "-ingress-1", project + "-ingress-next-1",
                 project + "-worker-supervisor-1", project + "-worker-supervisor-next-1"))
 
 
@@ -3354,7 +3359,187 @@ def save_pending_rollback(pending):
 
 def release_ingress_hold(ingress_cid):
     with contextlib.suppress(OSError, subprocess.SubprocessError, Refused):
-        rollout_exec(ingress_cid, "ingress-release-hold", timeout=5)
+        res = rollout_exec(ingress_cid, "ingress-release-hold", timeout=5)
+        return isinstance(res, dict) and res.get("held") is False
+    return False
+
+
+def slot_health_config(slot):
+    check(slot in SLOT_HEALTH_PORTS, "invalid_active_slot")
+    port = SLOT_HEALTH_PORTS[slot]
+    return port, f"127.0.0.1:{port}"
+
+
+def nas_slot_service_override(slot, img, restart, sup_sock, standby=True):
+    svc = slot_service(slot)
+    port, listen = slot_health_config(slot)
+    cmd = ["--config", "/config/nas.json", "run", "--slot", slot]
+    if standby:
+        cmd.append("--standby")
+    cmd.extend(["--health-listen", listen])
+    return port, listen, {"services": {svc: {
+        "image": img,
+        "restart": restart,
+        "environment": {
+            "TROVE_NAS_WORKER_SUPERVISOR_SOCKET": sup_sock,
+            "TROVE_HEALTH_PORT": str(port),
+            "TROVE_NAS_HEALTH_LISTEN": listen,
+        },
+        "command": cmd,
+    }}}
+
+
+def ensure_worker_net_running(release, selected, before_analyzers, deadline):
+    worker_net = service_container(selected, "worker-net")
+    if worker_net and worker_net["State"]["Running"]:
+        return worker_net, selected
+    compose_rolling(release, "up", "-d", "--no-deps", "worker-net", deadline=deadline)
+    selected, cur_analyzers = rolling_containers(deadline)
+    verify_analyzers_unchanged(before_analyzers, cur_analyzers)
+    worker_net = service_container(selected, "worker-net")
+    check(worker_net and worker_net["State"]["Running"], "unexpected_service_state")
+    return worker_net, selected
+
+
+def ingress_handoff_path():
+    return root / "slots" / INGRESS_HANDOFF_FILE
+
+
+def validate_ingress_control_socket(sock):
+    check(isinstance(sock, str), "invalid_ingress_status")
+    sock_path = Path(sock)
+    check(sock_path.parent == Path("/slots") and str(sock_path) == sock
+          and ".." not in sock_path.name
+          and bool(re.fullmatch(r"ingress-[A-Za-z0-9_.-]{1,96}\.sock", sock_path.name)),
+          "invalid_ingress_status")
+    return sock
+
+
+def validate_ingress_instance_socket(sock):
+    validate_ingress_control_socket(sock)
+    sock_path = Path(sock)
+    check(sock not in (INGRESS_CONTROL_SOCKET, INGRESS_HANDOFF_CONTROL_SOCKET)
+          and sock_path.name.startswith("ingress-instance-"),
+          "invalid_ingress_status")
+    return sock
+
+
+def validate_ingress_status(data):
+    check(isinstance(data, dict), "invalid_ingress_status")
+    if "active_slot" in data and data["active_slot"] is not None:
+        check(data["active_slot"] in SLOTS, "invalid_ingress_status")
+    if "instance_id" in data and data["instance_id"] is not None:
+        check(isinstance(data["instance_id"], str) and bool(data["instance_id"]), "invalid_ingress_status")
+    if "instance_control_socket" in data and data["instance_control_socket"] is not None:
+        validate_ingress_instance_socket(data["instance_control_socket"])
+    return data
+
+
+def read_ingress_handoff():
+    path = ingress_handoff_path()
+    check(not path.is_symlink(), "invalid_ingress_handoff")
+    if not path.exists():
+        return None
+    info = path.lstat()
+    check(stat.S_ISREG(info.st_mode) and not info.st_mode & 0o077, "invalid_ingress_handoff")
+    data = json.loads(path.read_bytes())
+    check(isinstance(data, dict), "invalid_ingress_handoff")
+    return data
+
+
+def write_ingress_handoff(data):
+    slots_dir = root / "slots"
+    path = ingress_handoff_path()
+    payload = (json.dumps(data, sort_keys=True) + "\n").encode()
+    slots_st = slots_dir.lstat()
+    with tempfile.NamedTemporaryFile(dir=str(slots_dir), delete=False) as temp:
+        scratch = Path(temp.name)
+        try:
+            temp.write(payload)
+            temp.flush()
+            os.fchmod(temp.fileno(), 0o600)
+            if (slots_st.st_uid, slots_st.st_gid) != (os.geteuid(), os.getegid()):
+                os.fchown(temp.fileno(), slots_st.st_uid, slots_st.st_gid)
+            os.fsync(temp.fileno())
+            os.replace(scratch, path)
+        finally:
+            if scratch.exists():
+                scratch.unlink()
+    with history_dir(slots_dir) as fd:
+        os.fsync(fd)
+    return data
+
+
+def clear_ingress_handoff():
+    path = ingress_handoff_path()
+    if path.exists():
+        path.unlink()
+        with history_dir(root / "slots") as fd:
+            os.fsync(fd)
+
+
+def query_ingress_status(cid, socket_path=INGRESS_CONTROL_SOCKET, timeout=5):
+    return validate_ingress_status(
+        rollout_exec(cid, "ingress-status", "--socket", socket_path, timeout=timeout)
+    )
+
+
+def reconcile_ingress_handoff_ownership(
+    old_ingress, old_instance_id, old_instance_socket,
+    next_ingress, next_instance_id, next_instance_socket,
+    timeout=HANDOFF_TIMEOUT,
+):
+    deadline = time.monotonic() + timeout
+    probe_cids = [c["Id"] for c in (next_ingress, old_ingress) if c is not None]
+    while True:
+        rem = deadline - time.monotonic()
+        probe_timeout = max(1.0, min(5.0, rem)) if rem > 0 else 1.0
+
+        shared_st = None
+        for cid in probe_cids:
+            with contextlib.suppress(OSError, subprocess.SubprocessError, Refused):
+                shared_st = query_ingress_status(cid, INGRESS_CONTROL_SOCKET, timeout=probe_timeout)
+                break
+
+        old_priv = None
+        if old_ingress is not None and old_instance_socket:
+            with contextlib.suppress(OSError, subprocess.SubprocessError, Refused):
+                old_priv = query_ingress_status(old_ingress["Id"], old_instance_socket, timeout=probe_timeout)
+
+        next_priv = None
+        if next_ingress is not None and next_instance_socket:
+            with contextlib.suppress(OSError, subprocess.SubprocessError, Refused):
+                next_priv = query_ingress_status(next_ingress["Id"], next_instance_socket, timeout=probe_timeout)
+
+        shared_id = shared_st.get("instance_id") if shared_st else None
+
+        if shared_id == next_instance_id:
+            if next_priv is None or next_priv.get("instance_id") == next_instance_id:
+                return "next", shared_st
+
+        if shared_id == old_instance_id:
+            old_handed_off = bool(
+                (shared_st and (shared_st.get("handed_off") is True or shared_st.get("draining") is True))
+                or (old_priv and (old_priv.get("handed_off") is True or old_priv.get("draining") is True))
+            )
+            next_running = False
+            if next_ingress is not None:
+                try:
+                    next_running = bool(inspect_host(next_ingress, timeout=probe_timeout)["State"].get("Running"))
+                except (OSError, subprocess.SubprocessError, Refused):
+                    next_running = True
+            next_confirmed_not_adopted = (
+                not next_running
+                or (next_priv is not None
+                    and next_priv.get("instance_id") == next_instance_id
+                    and next_priv.get("healthy") is False)
+            )
+            if not old_handed_off and next_confirmed_not_adopted:
+                return "old", shared_st
+
+        if time.monotonic() >= deadline:
+            return "ambiguous", None
+        time.sleep(min(0.25, max(0.0, deadline - time.monotonic())))
 
 
 def ingress_health_config(service):
@@ -3621,6 +3806,8 @@ def validate_host_status(data, expected_slot=None):
     check(type(data.get("pid")) is int and data["pid"] > 0, error)
     if "standby_ready" in data or data["role"] == "standby":
         check(type(data.get("standby_ready")) is bool, error)
+    if data.get("active_supervisor_socket") is not None:
+        validate_supervisor_socket(data["active_supervisor_socket"])
     return data
 
 
@@ -3820,13 +4007,12 @@ def rollback_after_handoff(old_release, previous_release, old_host, old_slot, ca
         # Step 2: Ensure previous slot is running, query authoritative PG epoch/holder, and re-promote at epoch + 1.
         old_cur = inspect_host(old_host, timeout=min(5, time_left(rb_deadline, "rollback_timeout"))) if old_host else None
         if not old_cur or not old_cur["State"].get("Running"):
+            sel_rb, _ = rolling_containers(rb_deadline)
+            ensure_worker_net_running(old_release, sel_rb, before_analyzers, rb_deadline)
             old_svc = slot_service(old_slot)
             sup_sock = active_supervisor_socket()
-            override = {"services": {old_svc: {
-                "image": old_values["NAS_IMAGE"], "restart": "unless-stopped",
-                "environment": {"TROVE_NAS_WORKER_SUPERVISOR_SOCKET": sup_sock},
-                "command": ["--config", "/config/nas.json", "run", "--slot", old_slot, "--standby"],
-            }}}
+            _, _, override = nas_slot_service_override(
+                old_slot, old_values["NAS_IMAGE"], "unless-stopped", sup_sock, standby=True)
             compose_rolling(old_release, "up", "-d", "--no-deps", old_svc, deadline=rb_deadline,
                             override=override, profiles=(old_slot,),
                             extra_env={"WORKER_SUPERVISOR_SOCKET": sup_sock})
@@ -3991,7 +4177,7 @@ def rolling_deploy(release, rollback=False, drain_timeout=DEFAULT_DRAIN_TIMEOUT)
         selected, before_analyzers = rolling_containers()
         record_analyzer_facts(before_analyzers)
 
-        # Initial start on an empty rolling stack: start pg, ingress-net, worker-supervisor, nas-blue, ingress.
+        # Initial start on an empty rolling stack: start pg, ingress-net, worker-net, worker-supervisor, nas-blue, ingress.
         if old is None:
             init_slot = "blue"
             deadline = time.monotonic() + WARMUP_TIMEOUT
@@ -4008,10 +4194,12 @@ def rolling_deploy(release, rollback=False, drain_timeout=DEFAULT_DRAIN_TIMEOUT)
             verify_analyzers_unchanged(before_analyzers, post_analyzers)
             host = service_container(sel, slot_service(init_slot))
             ingress_net = service_container(sel, "ingress-net")
+            worker_net = service_container(sel, "worker-net")
             ingress = service_container(sel, "ingress")
             sup = service_container(sel, "worker-supervisor")
             check(host and host["State"]["Running"] and ingress and ingress["State"]["Running"]
                   and ingress_net and ingress_net["State"]["Running"]
+                  and worker_net and worker_net["State"]["Running"]
                   and sup and sup["State"]["Running"], "unexpected_service_state")
             status = validate_host_status(rollout_exec(host["Id"], "host-status", timeout=time_left(deadline, "startup_timeout")), init_slot)
             post, transfers, active_companions = verify_promoted_slot(
@@ -4044,7 +4232,8 @@ def rolling_deploy(release, rollback=False, drain_timeout=DEFAULT_DRAIN_TIMEOUT)
         _, ingress_host = resolve_active_ingress(selected)
         check(old_host and old_host["State"]["Running"] and old_host["Image"] == image_id(old_values["NAS_IMAGE"]),
               "service_image_mismatch")
-        check(pg_host and pg_host["State"]["Running"] and ingress_host and ingress_host["State"]["Running"],
+        check(pg_host and pg_host["State"]["Running"]
+              and ingress_host and ingress_host["State"]["Running"],
               "unexpected_service_state")
         old_status = validate_host_status(
             rollout_exec(old_host["Id"], "host-status", timeout=HANDOFF_TIMEOUT), old_slot)
@@ -4063,13 +4252,13 @@ def rolling_deploy(release, rollback=False, drain_timeout=DEFAULT_DRAIN_TIMEOUT)
         # Step 2: Standby warmup on inactive slot (read-only, zero writes, restart=no).
         started = time.monotonic()
         warmup_deadline = started + WARMUP_TIMEOUT
+        _, selected = ensure_worker_net_running(release, selected, before_analyzers, warmup_deadline)
         cand_service = slot_service(candidate_slot)
         sup_sock = active_supervisor_socket()
-        cand_override = {"services": {cand_service: {
-            "image": values["NAS_IMAGE"], "restart": "no",
-            "environment": {"TROVE_NAS_WORKER_SUPERVISOR_SOCKET": sup_sock},
-            "command": ["--config", "/config/nas.json", "run", "--slot", candidate_slot, "--standby"],
-        }}}
+        old_health_port, _ = slot_health_config(old_slot)
+        cand_health_port, _, cand_override = nas_slot_service_override(
+            candidate_slot, values["NAS_IMAGE"], "no", sup_sock, standby=True)
+        check(cand_health_port != old_health_port, "slot_health_port_collision")
         cand_host = None
         cand_status = None
         try:
@@ -4148,14 +4337,24 @@ def rolling_deploy(release, rollback=False, drain_timeout=DEFAULT_DRAIN_TIMEOUT)
             hold_active = True
             facts["ingress_hold_max_ms"] = hold_max_ms
         except BaseException:
-            if verify_single_active_writer(old_host, old_status, cand_host, candidate_slot):
-                release_ingress_hold(ingress_host["Id"])
-            cleanup_candidate_container(cand_host["Id"])
-            if (root / PENDING_ROLLBACK).exists():
-                (root / PENDING_ROLLBACK).unlink()
-                with history_dir(root) as fd:
-                    os.fsync(fd)
-            facts.pop("pending_rollback", None)
+            single_writer_proven = verify_single_active_writer(old_host, old_status, cand_host, candidate_slot)
+            hold_released = release_ingress_hold(ingress_host["Id"]) if single_writer_proven else False
+            if single_writer_proven and hold_released:
+                cleanup_candidate_container(cand_host["Id"])
+                if (root / PENDING_ROLLBACK).exists():
+                    (root / PENDING_ROLLBACK).unlink()
+                    with history_dir(root) as fd:
+                        os.fsync(fd)
+                facts.pop("pending_rollback", None)
+                facts.update(phase="ingress_hold", old_slot_preserved=True, ingress_hold_retained=False)
+            else:
+                facts.update(
+                    phase="ingress_hold",
+                    old_slot_preserved=False,
+                    pending_rollback=release,
+                    rollback_required=True,
+                    ingress_hold_retained=not hold_released,
+                )
             raise
         try:
             demoted = prove_old_demoted(old_host, old_status, HANDOFF_TIMEOUT)
@@ -4165,8 +4364,8 @@ def rolling_deploy(release, rollback=False, drain_timeout=DEFAULT_DRAIN_TIMEOUT)
             raise
         if demoted is None:
             single_writer_proven = verify_single_active_writer(old_host, old_status, cand_host, candidate_slot)
-            if single_writer_proven:
-                release_ingress_hold(ingress_host["Id"])
+            hold_released = release_ingress_hold(ingress_host["Id"]) if single_writer_proven else False
+            if single_writer_proven and hold_released:
                 cleanup_candidate_container(cand_host["Id"])
                 if (root / PENDING_ROLLBACK).exists():
                     (root / PENDING_ROLLBACK).unlink()
@@ -4178,7 +4377,8 @@ def rolling_deploy(release, rollback=False, drain_timeout=DEFAULT_DRAIN_TIMEOUT)
             else:
                 facts.update(phase="handoff_prepare", alert="old_writer_unproven", candidate_promoted=False,
                              active_slot=old_slot, rolled_back=False, old_slot_preserved=False,
-                             pending_rollback=release, rollback_required=True, ingress_hold_retained=True)
+                             pending_rollback=release, rollback_required=True,
+                             ingress_hold_retained=not hold_released)
             raise Refused("old_writer_unproven")
 
         # Step 4: Advance durable rollback journal to 'demoted' & Atomic Promote Candidate!
@@ -4325,10 +4525,122 @@ def ingress_upgrade(target_image=None, drain_timeout=DEFAULT_DRAIN_TIMEOUT, expe
         record_analyzer_facts(before_analyzers)
         ingress_net = service_container(selected, "ingress-net")
         check(ingress_net and ingress_net["State"]["Running"], "unexpected_service_state")
+
+        # Reconcile any leftover ingress-handoff.json journal from an earlier interrupted or deferred run.
+        existing_handoff = read_ingress_handoff()
+        if existing_handoff is not None:
+            phase = existing_handoff.get("phase")
+            j_old_svc = existing_handoff.get("old_service")
+            j_next_svc = existing_handoff.get("next_service")
+            j_old_c = service_container(selected, j_old_svc) if j_old_svc in INGRESS_SERVICES else None
+            j_next_c = service_container(selected, j_next_svc) if j_next_svc in INGRESS_SERVICES else None
+            j_old_id = existing_handoff.get("old_instance_id")
+            j_old_sock = existing_handoff.get("old_instance_socket")
+            j_next_id = existing_handoff.get("next_instance_id")
+            j_next_sock = existing_handoff.get("next_instance_socket")
+            if phase == "draining_deferred":
+                if j_old_c is None or not j_old_c["State"].get("Running"):
+                    clear_ingress_handoff()
+                else:
+                    drained_now = False
+                    exited_now = False
+                    rem_inflight = None
+                    rem_conns = None
+                    if j_old_sock:
+                        with contextlib.suppress(OSError, subprocess.SubprocessError, Refused):
+                            st = query_ingress_status(j_old_c["Id"], j_old_sock, timeout=5)
+                            if not j_old_id or st.get("instance_id") == j_old_id:
+                                rem_inflight = st.get("inflight", 0)
+                                rem_conns = st.get("active_connections", rem_inflight)
+                                drained_now = (rem_inflight == 0 and rem_conns == 0)
+                    if not drained_now:
+                        with contextlib.suppress(OSError, subprocess.SubprocessError, Refused):
+                            if not inspect_host(j_old_c, timeout=5)["State"].get("Running"):
+                                exited_now = True
+                    if exited_now:
+                        clear_ingress_handoff()
+                    elif drained_now:
+                        with contextlib.suppress(OSError, subprocess.SubprocessError, Refused):
+                            update_policy(j_old_c["Id"], "no", 5)
+                        docker("stop", "-t", str(DRAIN_GRACE), j_old_c["Id"], timeout=DRAIN_GRACE + 10)
+                        clear_ingress_handoff()
+                    else:
+                        facts.update(
+                            upgraded="ingress",
+                            busy_service=j_old_svc,
+                            busy_container=j_old_c["Id"],
+                            active_connections=rem_conns,
+                            inflight=rem_inflight,
+                            old_cleanup_deferred=True,
+                        )
+                        raise Refused("ingress_slot_busy")
+            else:
+                owner, shared_st = reconcile_ingress_handoff_ownership(
+                    j_old_c, j_old_id, j_old_sock,
+                    j_next_c, j_next_id, j_next_sock,
+                    timeout=min(10, HANDOFF_TIMEOUT),
+                )
+                if owner == "ambiguous":
+                    facts.update(upgraded="ingress", ingress_handoff_ambiguous=True)
+                    raise Refused("ingress_handoff_ambiguous")
+                if owner == "old":
+                    if j_next_c is not None and (
+                        not existing_handoff.get("next_container")
+                        or j_next_c["Id"] == existing_handoff.get("next_container")
+                    ):
+                        cleanup_candidate_container(j_next_c["Id"])
+                    clear_ingress_handoff()
+                else:
+                    rec_slot = (shared_st or {}).get("active_slot") or existing_handoff.get("active_slot") or active_slot_pointer()
+                    rec_img = existing_handoff.get("next_image") or (j_next_c["Image"] if j_next_c else img)
+                    write_committed_slot(build_committed_slot(
+                        values, active_slot=rec_slot, active_ingress=j_next_svc, active_ingress_image=rec_img))
+                    if j_next_c is not None:
+                        update_policy(j_next_c["Id"], "unless-stopped", 5)
+                    if j_old_c is None or not j_old_c["State"].get("Running"):
+                        clear_ingress_handoff()
+                    else:
+                        drained_now = False
+                        exited_now = False
+                        if j_old_sock:
+                            with contextlib.suppress(OSError, subprocess.SubprocessError, Refused):
+                                st = query_ingress_status(j_old_c["Id"], j_old_sock, timeout=5)
+                                if not j_old_id or st.get("instance_id") == j_old_id:
+                                    inf = st.get("inflight", 0)
+                                    conns = st.get("active_connections", inf)
+                                    drained_now = (inf == 0 and conns == 0)
+                        if not drained_now:
+                            with contextlib.suppress(OSError, subprocess.SubprocessError, Refused):
+                                if not inspect_host(j_old_c, timeout=5)["State"].get("Running"):
+                                    exited_now = True
+                        if exited_now:
+                            clear_ingress_handoff()
+                        elif drained_now:
+                            with contextlib.suppress(OSError, subprocess.SubprocessError, Refused):
+                                update_policy(j_old_c["Id"], "no", 5)
+                            docker("stop", "-t", str(DRAIN_GRACE), j_old_c["Id"], timeout=DRAIN_GRACE + 10)
+                            clear_ingress_handoff()
+                        else:
+                            updated = dict(existing_handoff, phase="draining_deferred")
+                            write_ingress_handoff(updated)
+                            facts.update(upgraded="ingress", busy_service=j_old_svc, busy_container=j_old_c["Id"],
+                                         old_cleanup_deferred=True)
+                            raise Refused("ingress_slot_busy")
+            selected, _ = rolling_containers()
+
         old_svc, old_ingress = resolve_active_ingress(selected)
         next_svc = "ingress-next" if old_svc == "ingress" else "ingress"
         next_profiles = ("ingress-upgrade",) if next_svc == "ingress-next" else ()
-        old_status = rollout_exec(old_ingress["Id"], "ingress-status", timeout=HANDOFF_TIMEOUT)
+
+        existing_next = service_container(selected, next_svc)
+        if existing_next and existing_next["State"].get("Running"):
+            facts.update(upgraded="ingress", busy_service=next_svc, busy_container=existing_next["Id"])
+            raise Refused("ingress_slot_busy")
+
+        old_status = query_ingress_status(old_ingress["Id"], INGRESS_CONTROL_SOCKET, timeout=HANDOFF_TIMEOUT)
+        old_instance_id = old_status.get("instance_id")
+        check(isinstance(old_instance_id, str) and bool(old_instance_id), "invalid_ingress_status")
+        old_instance_socket = validate_ingress_instance_socket(old_status.get("instance_control_socket"))
         expected_slot = old_status.get("active_slot") or active_slot_pointer()
         check(expected_slot in SLOTS, "invalid_active_slot")
 
@@ -4339,7 +4651,12 @@ def ingress_upgrade(target_image=None, drain_timeout=DEFAULT_DRAIN_TIMEOUT, expe
 
         deadline = time.monotonic() + WARMUP_TIMEOUT
         next_ingress = None
+        next_instance_id = None
+        next_instance_socket = None
+        handoff_attempted = False
         handoff_ok = False
+        handoff = None
+        handoff_journal = None
         try:
             compose_rolling(current, "up", "-d", "--no-deps", "--force-recreate", next_svc,
                             deadline=deadline, override=override, profiles=next_profiles)
@@ -4348,18 +4665,105 @@ def ingress_upgrade(target_image=None, drain_timeout=DEFAULT_DRAIN_TIMEOUT, expe
             next_ingress = service_container(sel_now, next_svc)
             check(next_ingress and next_ingress["State"]["Running"] and next_ingress["Image"] == img,
                   "ingress_upgrade_failed")
-            handoff = rollout_exec(old_ingress["Id"], "ingress-handoff", timeout=HANDOFF_TIMEOUT)
-            check(handoff.get("handed_off") is True and handoff.get("fd_transferred") is not False,
-                  "ingress_handoff_failed")
-            handoff_ok = True
-            # Verify new ingress is healthy and serving the active slot.
+
+            # Query receiver's unique instance_id and private control socket BEFORE issuing handoff.
+            while True:
+                cur_next = inspect_host(next_ingress, timeout=min(5, time_left(deadline, "ingress_upgrade_failed")))
+                check(cur_next["State"].get("Running"), "ingress_upgrade_failed")
+                next_pre = None
+                with contextlib.suppress(OSError, subprocess.SubprocessError, Refused):
+                    next_pre = query_ingress_status(
+                        next_ingress["Id"], INGRESS_HANDOFF_CONTROL_SOCKET,
+                        timeout=min(5, time_left(deadline, "ingress_upgrade_failed")),
+                    )
+                if next_pre is not None:
+                    cand_id = next_pre.get("instance_id")
+                    cand_sock = next_pre.get("instance_control_socket")
+                    if isinstance(cand_id, str) and cand_id and isinstance(cand_sock, str) and cand_sock:
+                        validate_ingress_instance_socket(cand_sock)
+                        check(cand_id != old_instance_id and cand_sock != old_instance_socket,
+                              "invalid_ingress_status")
+                        next_instance_id = cand_id
+                        next_instance_socket = cand_sock
+                        break
+                time.sleep(min(0.25, time_left(deadline, "ingress_upgrade_failed")))
+
+            handoff_journal = {
+                "phase": "handoff_pending",
+                "active_slot": expected_slot,
+                "old_service": old_svc,
+                "old_container": old_ingress["Id"],
+                "old_instance_id": old_instance_id,
+                "old_instance_socket": old_instance_socket,
+                "next_service": next_svc,
+                "next_container": next_ingress["Id"],
+                "next_instance_id": next_instance_id,
+                "next_instance_socket": next_instance_socket,
+                "next_image": img,
+            }
+            write_ingress_handoff(handoff_journal)
+
+            handoff_attempted = True
+            handoff_err = None
+            try:
+                resp = rollout_exec(old_ingress["Id"], "ingress-handoff", timeout=HANDOFF_TIMEOUT)
+                if isinstance(resp, dict) and resp.get("handed_off") is True and resp.get("fd_transferred") is not False:
+                    handoff = resp
+                    handoff_ok = True
+                else:
+                    handoff_err = Refused("ingress_handoff_failed")
+            except (OSError, subprocess.SubprocessError, Refused) as err:
+                handoff_err = err
+
+            if not handoff_ok:
+                owner, shared_st = reconcile_ingress_handoff_ownership(
+                    old_ingress, old_instance_id, old_instance_socket,
+                    next_ingress, next_instance_id, next_instance_socket,
+                    timeout=HANDOFF_TIMEOUT,
+                )
+                if owner == "next":
+                    handoff_ok = True
+                    handoff = {
+                        "handed_off": True,
+                        "fd_transferred": True,
+                        "active_slot": (shared_st or {}).get("active_slot") or expected_slot,
+                        "reconciled": True,
+                    }
+                    facts["ingress_handoff_reconciled"] = True
+                elif owner == "old":
+                    cleanup_candidate_container(next_ingress["Id"])
+                    next_ingress = None
+                    clear_ingress_handoff()
+                    raise handoff_err
+                else:
+                    facts.update(
+                        upgraded="ingress",
+                        ingress_handoff_ambiguous=True,
+                        old_service=old_svc,
+                        next_service=next_svc,
+                        old_container=old_ingress["Id"],
+                        new_container=next_ingress["Id"],
+                        old_instance_id=old_instance_id,
+                        next_instance_id=next_instance_id,
+                    )
+                    raise Refused("ingress_handoff_ambiguous") from None
+
+            # Verify new ingress positively owns the shared control socket and serves expected_slot.
             verify_deadline = time.monotonic() + HANDOFF_TIMEOUT
             while True:
-                status = rollout_exec(next_ingress["Id"], "ingress-status",
-                                      timeout=min(5, time_left(verify_deadline, "ingress_upgrade_unhealthy")))
-                if status.get("healthy") is True and status.get("active_slot") == expected_slot:
+                rem = time_left(verify_deadline, "ingress_upgrade_unhealthy")
+                status = None
+                with contextlib.suppress(OSError, subprocess.SubprocessError, Refused):
+                    status = query_ingress_status(
+                        next_ingress["Id"], INGRESS_CONTROL_SOCKET,
+                        timeout=min(5, rem),
+                    )
+                if (status is not None
+                        and status.get("healthy") is True
+                        and status.get("active_slot") == expected_slot
+                        and status.get("instance_id") == next_instance_id):
                     break
-                time.sleep(min(0.5, time_left(verify_deadline, "ingress_upgrade_unhealthy")))
+                time.sleep(min(0.25, time_left(verify_deadline, "ingress_upgrade_unhealthy")))
             try:
                 docker("exec", next_ingress["Id"], "/usr/local/bin/trove-healthcheck",
                        timeout=min(5, time_left(verify_deadline, "ingress_upgrade_unhealthy")))
@@ -4367,35 +4771,108 @@ def ingress_upgrade(target_image=None, drain_timeout=DEFAULT_DRAIN_TIMEOUT, expe
                 raise Refused("ingress_upgrade_unhealthy") from None
             write_committed_slot(build_committed_slot(
                 values, active_slot=expected_slot, active_ingress=next_svc, active_ingress_image=img))
+            handoff_journal["phase"] = "committed"
+            write_ingress_handoff(handoff_journal)
             update_policy(next_ingress["Id"], "unless-stopped", 5)
             check(restart_policy(inspect_host(next_ingress, timeout=5)) == "unless-stopped",
                   "startup_restart_policy_mismatch")
-        except Exception:
-            if next_ingress is not None and not handoff_ok:
+        except BaseException:
+            if next_ingress is not None and not handoff_ok and not handoff_attempted:
                 cleanup_candidate_container(next_ingress["Id"])
+                clear_ingress_handoff()
             raise
 
-        # Drain and stop old ingress without dropping active connections.
+        # Mark outgoing restart=no so it never restarts if it exits cleanly after draining.
+        with contextlib.suppress(OSError, subprocess.SubprocessError, Refused):
+            update_policy(old_ingress["Id"], "no", 5)
+
+        # Drain outgoing ingress by polling ONLY its OWN private per-instance control socket
+        # (NEVER the shared /slots/ingress-control.sock which now belongs to receiver!).
         drain_deadline = time.monotonic() + min(drain_timeout, DRAIN_GRACE)
+        old_drained = False
+        old_exited = False
+        last_inflight = None
+        last_connections = None
+        last_activity_ms = None
+        stream_progressing = False
         while True:
             with contextlib.suppress(OSError, subprocess.SubprocessError, Refused):
-                st = rollout_exec(old_ingress["Id"], "ingress-status", timeout=5)
-                if st.get("inflight", 0) == 0 and st.get("active_connections", 0) == 0:
+                cur_old = inspect_host(old_ingress, timeout=5)
+                if not cur_old["State"].get("Running"):
+                    old_drained = True
+                    old_exited = True
+                    last_inflight = 0
+                    last_connections = 0
                     break
+            with contextlib.suppress(OSError, subprocess.SubprocessError, Refused):
+                st = query_ingress_status(old_ingress["Id"], old_instance_socket, timeout=5)
+                if st.get("instance_id") == old_instance_id:
+                    inflight = st.get("inflight", 0)
+                    conns = st.get("active_connections", inflight)
+                    act_ms = st.get("last_stream_activity_ms")
+                    if type(inflight) is int and inflight >= 0:
+                        last_inflight = inflight
+                    if type(conns) is int and conns >= 0:
+                        last_connections = conns
+                    if type(act_ms) is int and act_ms > 0:
+                        if last_activity_ms is not None and act_ms > last_activity_ms:
+                            stream_progressing = True
+                        last_activity_ms = act_ms
+                    if last_inflight == 0 and last_connections == 0:
+                        old_drained = True
+                        break
             if time.monotonic() >= drain_deadline:
                 break
             time.sleep(min(0.5, max(0.0, drain_deadline - time.monotonic())))
-        update_policy(old_ingress["Id"], "no", 5)
-        docker("stop", "-t", str(DRAIN_GRACE), old_ingress["Id"], timeout=DRAIN_GRACE + 10)
+
+        if not old_exited:
+            with contextlib.suppress(OSError, subprocess.SubprocessError, Refused):
+                cur_old = inspect_host(old_ingress, timeout=5)
+                if not cur_old["State"].get("Running"):
+                    old_drained = True
+                    old_exited = True
+                    last_inflight = 0
+                    last_connections = 0
+
+        old_stopped = False
+        old_deferred = False
+        if old_exited:
+            old_stopped = True
+            clear_ingress_handoff()
+        elif old_drained:
+            docker("stop", "-t", str(DRAIN_GRACE), old_ingress["Id"], timeout=DRAIN_GRACE + 10)
+            old_stopped = True
+            clear_ingress_handoff()
+        else:
+            # Outgoing ingress still has active connections/progressing streams: defer stopping it
+            # rather than forcibly truncating live client streams!
+            old_deferred = True
+            handoff_journal["phase"] = "draining_deferred"
+            write_ingress_handoff(handoff_journal)
+
         _, final_analyzers = rolling_containers()
         verify_analyzers_unchanged(before_analyzers, final_analyzers)
         record_analyzer_facts(final_analyzers)
         facts.update(
             upgraded="ingress", old_service=old_svc, active_ingress=next_svc,
             old_container=old_ingress["Id"], new_container=next_ingress["Id"],
-            image=img, active_slot=expected_slot, handoff=handoff, old_stopped=True,
+            old_instance_id=old_instance_id, new_instance_id=next_instance_id,
+            old_instance_socket=old_instance_socket, new_instance_socket=next_instance_socket,
+            image=img, active_slot=expected_slot, handoff=handoff,
+            old_stopped=old_stopped, old_draining=old_deferred, old_cleanup_deferred=old_deferred,
+            old_drain={
+                "drained": old_drained,
+                "stopped": old_stopped,
+                "deferred": old_deferred,
+                "inflight": last_inflight,
+                "active_connections": last_connections,
+                "last_stream_activity_ms": last_activity_ms,
+                "stream_progressing": stream_progressing,
+            },
             health_port=next_health_port, health_listen=next_health_listen,
         )
+        if old_deferred:
+            facts.setdefault("warnings", []).append("outgoing_ingress_drain_deferred")
 
 
 def worker_supervisor_upgrade(target_image=None, new_socket=None, drain_timeout=DEFAULT_DRAIN_TIMEOUT,
@@ -4413,69 +4890,166 @@ def worker_supervisor_upgrade(target_image=None, new_socket=None, drain_timeout=
         selected, before_analyzers = rolling_containers()
         record_analyzer_facts(before_analyzers)
         old_svc, old_sup, old_sock = resolve_active_supervisor(selected)
-        check(sock != old_sock, "invalid_supervisor_socket")
         next_svc = "worker-supervisor-next" if old_svc == "worker-supervisor" else "worker-supervisor"
-        next_profiles = ("supervisor-upgrade",) if next_svc == "worker-supervisor-next" else ()
         slot, active_host = resolve_active_slot(selected)
         check(active_host and active_host["State"]["Running"], "unexpected_service_state")
 
-        # Refuse to recreate a target supervisor slot that is still running with active transfers.
+        # Consult authoritative active_supervisor_socket from host-status before touching any
+        # running supervisor container (protects against retrying after an ambiguous switch!).
+        reconciled_existing = False
         existing_next = service_container(selected, next_svc)
-        if existing_next and existing_next["State"]["Running"]:
-            try:
-                existing_st = validate_transfer_status(
-                    rollout_exec(existing_next["Id"], "transfer-status", timeout=min(10, HANDOFF_TIMEOUT)))
-            except (OSError, subprocess.SubprocessError, Refused):
-                raise Refused("worker_supervisor_slot_busy") from None
-            if existing_st["active_transfers"] > 0:
+        try:
+            active_host_status = validate_host_status(
+                rollout_exec(active_host["Id"], "host-status", timeout=min(10, HANDOFF_TIMEOUT)),
+                slot,
+            )
+            live_sup_sock = active_host_status.get("active_supervisor_socket")
+        except (OSError, subprocess.SubprocessError, Refused):
+            if existing_next and existing_next["State"]["Running"]:
                 facts.update(
                     upgraded="worker-supervisor",
-                    busy_service=next_svc,
-                    busy_container=existing_next["Id"],
-                    active_transfers=existing_st["active_transfers"],
+                    switch_ambiguous=True,
+                    old_container=old_sup["Id"],
+                    new_container=existing_next["Id"],
                 )
-                raise Refused("worker_supervisor_slot_busy")
+                raise Refused("worker_supervisor_switch_ambiguous") from None
+            live_sup_sock = None
 
-        deadline = time.monotonic() + WARMUP_TIMEOUT
-        override = {"services": {next_svc: {
-            "image": img, "restart": "no",
-            "command": ["--config", "/config/nas.json", "worker-supervisor", "--socket", sock],
-        }}}
-        next_sup = None
-        switched_ok = False
-        try:
-            compose_rolling(current, "up", "-d", "--no-deps", "--force-recreate", next_svc,
-                            deadline=deadline, override=override, profiles=next_profiles)
-            sel_now, cur_analyzers = rolling_containers(deadline)
-            verify_analyzers_unchanged(before_analyzers, cur_analyzers)
-            next_sup = service_container(sel_now, next_svc)
-            check(next_sup and next_sup["State"]["Running"] and next_sup["Image"] == img,
-                  "worker_supervisor_warmup_failed")
-            ready = validate_transfer_status(
-                rollout_exec(next_sup["Id"], "transfer-status", timeout=min(10, time_left(deadline, "worker_supervisor_warmup_failed"))))
-            check(ready.get("healthy") is not False, "worker_supervisor_warmup_failed")
-            switched = rollout_exec(active_host["Id"], "worker-supervisor-switch", sock, timeout=HANDOFF_TIMEOUT)
-            check(switched.get("socket") == sock or switched.get("switched") is True,
-                  "worker_supervisor_switch_failed")
-            switched_ok = True
+        if live_sup_sock is not None and live_sup_sock != old_sock:
+            if not (existing_next and existing_next["State"]["Running"]):
+                facts.update(
+                    upgraded="worker-supervisor",
+                    switch_ambiguous=True,
+                    active_supervisor_socket_observed=live_sup_sock,
+                    old_container=old_sup["Id"],
+                )
+                raise Refused("worker_supervisor_switch_ambiguous")
             write_committed_slot(build_committed_slot(
                 values, active_slot=slot, active_supervisor=next_svc,
-                active_supervisor_socket=sock, active_supervisor_image=img))
-            update_policy(next_sup["Id"], "unless-stopped", 5)
-            check(restart_policy(inspect_host(next_sup, timeout=5)) == "unless-stopped",
+                active_supervisor_socket=live_sup_sock, active_supervisor_image=existing_next["Image"]))
+            update_policy(existing_next["Id"], "unless-stopped", 5)
+            check(restart_policy(inspect_host(existing_next, timeout=5)) == "unless-stopped",
                   "startup_restart_policy_mismatch")
-        except Exception:
-            if next_sup is not None and not switched_ok:
-                cleanup_candidate_container(next_sup["Id"])
-            elif switched_ok:
-                facts.update(
-                    upgraded="worker-supervisor",
-                    active_supervisor=next_svc,
-                    new_container=next_sup["Id"] if next_sup else None,
-                    new_socket=sock,
-                    switched=True,
+            facts["supervisor_switch_reconciled"] = True
+            if live_sup_sock == sock and existing_next["Image"] == img:
+                with contextlib.suppress(OSError, subprocess.SubprocessError, Refused):
+                    rollout_exec(old_sup["Id"], "worker-supervisor-drain", timeout=5)
+                next_sup = existing_next
+                reconciled_existing = True
+            else:
+                old_svc, old_sup, old_sock, next_svc, existing_next = (
+                    next_svc, existing_next, live_sup_sock, old_svc, old_sup,
                 )
-            raise
+
+        if not reconciled_existing:
+            check(sock != old_sock, "invalid_supervisor_socket")
+            next_profiles = ("supervisor-upgrade",) if next_svc == "worker-supervisor-next" else ()
+
+            # Refuse to recreate a target supervisor slot that is still running with active transfers.
+            if existing_next and existing_next["State"]["Running"]:
+                try:
+                    existing_st = validate_transfer_status(
+                        rollout_exec(existing_next["Id"], "transfer-status", timeout=min(10, HANDOFF_TIMEOUT)))
+                except (OSError, subprocess.SubprocessError, Refused):
+                    raise Refused("worker_supervisor_slot_busy") from None
+                if existing_st["active_transfers"] > 0:
+                    facts.update(
+                        upgraded="worker-supervisor",
+                        busy_service=next_svc,
+                        busy_container=existing_next["Id"],
+                        active_transfers=existing_st["active_transfers"],
+                    )
+                    raise Refused("worker_supervisor_slot_busy")
+
+            deadline = time.monotonic() + WARMUP_TIMEOUT
+            _, selected = ensure_worker_net_running(current, selected, before_analyzers, deadline)
+            if read_committed_slot() is None:
+                write_committed_slot(build_committed_slot(
+                    values, active_slot=slot, active_supervisor=old_svc,
+                    active_supervisor_socket=old_sock, active_supervisor_image=old_sup["Image"]))
+            override = {"services": {next_svc: {
+                "image": img, "restart": "no",
+                "command": ["--config", "/config/nas.json", "worker-supervisor", "--socket", sock],
+            }}}
+            next_sup = None
+            switch_attempted = False
+            switched_ok = False
+            try:
+                compose_rolling(current, "up", "-d", "--no-deps", "--force-recreate", next_svc,
+                                deadline=deadline, override=override, profiles=next_profiles)
+                sel_now, cur_analyzers = rolling_containers(deadline)
+                verify_analyzers_unchanged(before_analyzers, cur_analyzers)
+                next_sup = service_container(sel_now, next_svc)
+                check(next_sup and next_sup["State"]["Running"] and next_sup["Image"] == img,
+                      "worker_supervisor_warmup_failed")
+                ready = validate_transfer_status(
+                    rollout_exec(next_sup["Id"], "transfer-status", timeout=min(10, time_left(deadline, "worker_supervisor_warmup_failed"))))
+                check(ready.get("healthy") is not False, "worker_supervisor_warmup_failed")
+
+                switch_attempted = True
+                switch_err = None
+                try:
+                    switched = rollout_exec(active_host["Id"], "worker-supervisor-switch", sock, timeout=HANDOFF_TIMEOUT)
+                    if isinstance(switched, dict) and switched.get("socket") == sock and switched.get("switched") is not False:
+                        switched_ok = True
+                    else:
+                        switch_err = Refused("worker_supervisor_switch_failed")
+                except (OSError, subprocess.SubprocessError, Refused) as err:
+                    switch_err = err
+
+                if not switched_ok:
+                    # Lost or failed switch reply: query authoritative active_supervisor_socket via host-status!
+                    reconciled_sock = None
+                    try:
+                        host_st = validate_host_status(
+                            rollout_exec(active_host["Id"], "host-status", timeout=min(10, HANDOFF_TIMEOUT)),
+                            slot,
+                        )
+                        reconciled_sock = host_st.get("active_supervisor_socket")
+                    except (OSError, subprocess.SubprocessError, Refused):
+                        reconciled_sock = None
+
+                    if reconciled_sock == sock:
+                        switched_ok = True
+                        facts["supervisor_switch_reconciled"] = True
+                        with contextlib.suppress(OSError, subprocess.SubprocessError, Refused):
+                            rollout_exec(old_sup["Id"], "worker-supervisor-drain", timeout=5)
+                    elif reconciled_sock == old_sock:
+                        with contextlib.suppress(OSError, subprocess.SubprocessError, Refused):
+                            rollout_exec(old_sup["Id"], "worker-supervisor-resume", timeout=5)
+                        cleanup_candidate_container(next_sup["Id"])
+                        next_sup = None
+                        raise switch_err
+                    else:
+                        # Unreachable or ambiguous host-status: NEVER delete the possibly selected supervisor!
+                        facts.update(
+                            upgraded="worker-supervisor",
+                            switch_ambiguous=True,
+                            active_supervisor_socket_observed=reconciled_sock,
+                            old_container=old_sup["Id"],
+                            new_container=next_sup["Id"],
+                            new_socket=sock,
+                        )
+                        raise Refused("worker_supervisor_switch_ambiguous") from None
+
+                write_committed_slot(build_committed_slot(
+                    values, active_slot=slot, active_supervisor=next_svc,
+                    active_supervisor_socket=sock, active_supervisor_image=img))
+                update_policy(next_sup["Id"], "unless-stopped", 5)
+                check(restart_policy(inspect_host(next_sup, timeout=5)) == "unless-stopped",
+                      "startup_restart_policy_mismatch")
+            except BaseException:
+                if next_sup is not None and not switched_ok and not switch_attempted:
+                    cleanup_candidate_container(next_sup["Id"])
+                elif switched_ok:
+                    facts.update(
+                        upgraded="worker-supervisor",
+                        active_supervisor=next_svc,
+                        new_container=next_sup["Id"] if next_sup else None,
+                        new_socket=sock,
+                        switched=True,
+                    )
+                raise
 
         # Poll old supervisor transfer-status until active_transfers == 0 before stopping it.
         drain_deadline = time.monotonic() + drain_timeout
@@ -4823,8 +5397,8 @@ def main():
                     "TROVE_NAS_DB_VOLUME_SHARED_PATH", "LAN_IP", "LAN_PORT", "TROVE_EPHEMERAL",
                     "TROVE_SESSION_ID", "TROVE_UID", "TROVE_GID",
                     "SLOTS_ROOT", "CLIENT_SOCKETS_ROOT", "ANALYZER_SOCKETS_ROOT",
-                    "INGRESS_NET_IMAGE", "INGRESS_IMAGE", "INGRESS_NEXT_IMAGE",
-                    "TROVE_HEALTH_PORT", "TROVE_INGRESS_HEALTH_LISTEN",
+                    "INGRESS_NET_IMAGE", "WORKER_NET_IMAGE", "INGRESS_IMAGE", "INGRESS_NEXT_IMAGE",
+                    "TROVE_HEALTH_PORT", "TROVE_INGRESS_HEALTH_LISTEN", "TROVE_NAS_HEALTH_LISTEN",
                     "WORKER_SUPERVISOR_IMAGE", "WORKER_SUPERVISOR_NEXT_IMAGE",
                     "WORKER_SUPERVISOR_SOCKET", "WORKER_SUPERVISOR_NEXT_SOCKET",
                     "NAS_BLUE_IMAGE", "NAS_GREEN_IMAGE", "NAS_BLUE_RESTART", "NAS_GREEN_RESTART"):

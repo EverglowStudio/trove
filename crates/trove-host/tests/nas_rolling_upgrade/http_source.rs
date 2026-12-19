@@ -290,7 +290,7 @@ async fn handle_connection(
     if n == 0 {
         return;
     }
-    let mut parts = request_line.trim().split_whitespace();
+    let mut parts = request_line.split_whitespace();
     let method = parts.next().unwrap_or("").to_owned();
     let path = parts.next().unwrap_or("").to_owned();
 

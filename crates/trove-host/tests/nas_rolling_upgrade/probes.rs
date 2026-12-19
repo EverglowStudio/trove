@@ -960,6 +960,7 @@ async fn run_management_probe_loop(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_peer_sync_probe_loop(
     ingress_listen: SocketAddr,
     tls_cert_string: String,

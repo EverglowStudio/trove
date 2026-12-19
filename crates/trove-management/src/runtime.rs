@@ -488,6 +488,138 @@ impl Management {
             .insert(command_id, claim);
     }
 
+    /// Resolve the live pinned `PluginHandle` for `(executor, plugin_id, artifact)`
+    /// from this host's `PluginRegistry` (used for in-host reads carrying an
+    /// executor-bound Describe lease).
+    pub async fn pinned_plugin_handle(
+        &self,
+        executor: &str,
+        plugin_id: &str,
+        artifact: &str,
+    ) -> Result<PluginHandle> {
+        let registry = self.registry.for_run(executor).await?;
+        registry.pinned(plugin_id, artifact).await
+    }
+
+    /// Enforce active `DataCallPolicy` admission (account holds and open
+    /// provider windows) and record dispatch accounting on behalf of a detached
+    /// transfer worker before it invokes `provider.read(...)`.
+    pub async fn admit_detached_read(
+        &self,
+        workspace_id: &str,
+        provider_id: &str,
+        account_id: Option<&str>,
+        _transfer_id: Option<&str>,
+    ) -> std::result::Result<(), connectrpc::ConnectError> {
+        use weft_plugin_host::DataCallPolicy as _;
+        if !self.is_owner_active()
+            || matches!(
+                self.store.writer_fence(),
+                weft_storage::WriterFence::ReadOnly
+            )
+        {
+            return Err(connectrpc::ConnectError::failed_precondition(
+                "management owner is not active",
+            ));
+        }
+        let Some(account) = account_id.filter(|a| !a.is_empty()) else {
+            return Ok(());
+        };
+        let live_calls = self
+            .store
+            .live_provider_calls_for(workspace_id, provider_id, account);
+        if let Some(calls) = live_calls
+            .iter()
+            .find(|c| c.has_open_window())
+            .or_else(|| live_calls.first())
+        {
+            calls.admit()?;
+            calls.dispatched();
+            return Ok(());
+        }
+        match self
+            .store
+            .check_account_hold(workspace_id, provider_id, account)
+            .await
+        {
+            Ok(Some(remaining)) => {
+                let mut denied =
+                    connectrpc::ConnectError::resource_exhausted("provider wait in effect");
+                let seconds = (remaining.min(86_400_000) + 999) / 1000;
+                denied
+                    .response_headers_mut()
+                    .insert("retry-after", seconds.into());
+                Err(denied)
+            }
+            Ok(None) => Ok(()),
+            Err(error) if error.is_fenced() => Err(connectrpc::ConnectError::failed_precondition(
+                "management writer epoch fenced",
+            )),
+            Err(error) => Err(connectrpc::ConnectError::new(
+                error.code(),
+                format!("detached read policy check failed: {error}"),
+            )),
+        }
+    }
+
+    /// Immediately report a provider `Read` failure observed by a detached
+    /// transfer worker into active `DataCallPolicy` / `ProviderHold` state so
+    /// concurrent siblings and SQL persistence reflect the cooldown without
+    /// waiting for worker settlement.
+    pub async fn observe_detached_read_failure(
+        &self,
+        workspace_id: &str,
+        provider_id: &str,
+        account_id: Option<&str>,
+        error: &connectrpc::ConnectError,
+    ) -> std::result::Result<(), connectrpc::ConnectError> {
+        use weft_plugin_host::DataCallPolicy as _;
+        if !self.is_owner_active()
+            || matches!(
+                self.store.writer_fence(),
+                weft_storage::WriterFence::ReadOnly
+            )
+        {
+            return Err(connectrpc::ConnectError::failed_precondition(
+                "management owner is not active",
+            ));
+        }
+        let Some(account) = account_id.filter(|a| !a.is_empty()) else {
+            return Ok(());
+        };
+        let live_calls = self
+            .store
+            .live_provider_calls_for(workspace_id, provider_id, account);
+        if let Some(calls) = live_calls.first() {
+            calls.failed(error);
+            return Ok(());
+        }
+        let now = self.store.now_ms();
+        let after = store::retry::rpc_wait_ms(error, now)
+            .max(self.diagnostics.registered_wait_ms(provider_id, error));
+        if after == 0 {
+            return Ok(());
+        }
+        let until = now.saturating_add(after);
+        self.store
+            .observe_provider_hold(workspace_id, provider_id, account, until)
+            .map_err(|err| connectrpc::ConnectError::new(err.code(), err.to_string()))?;
+        match self
+            .store
+            .extend_provider_hold(workspace_id, provider_id, account, until)
+            .await
+        {
+            Ok(()) => Ok(()),
+            Err(err) if err.is_fenced() => Err(connectrpc::ConnectError::failed_precondition(
+                "provider hold extension fenced",
+            )),
+            Err(err) => Err(connectrpc::ConnectError::new(
+                err.code(),
+                format!("provider hold extension failed: {err}"),
+            )),
+        }
+    }
+
     /// Return `true` when `command_id` currently has an installed adopted claim
     /// waiting to be resumed through `start_adopted_resumable`.
     pub fn has_adopted_claim(&self, command_id: &str) -> bool {
@@ -1005,6 +1137,102 @@ impl Management {
     /// with admission reopened and all background loops restarted so the host is
     /// never stranded.
     pub async fn prepare_handoff(&self, timeout_ms: u64) -> Result<HandoffQuiesceSummary> {
+        self.prepare_handoff_inner(timeout_ms, true).await
+    }
+
+    /// Host-controlled variant of [`Self::prepare_handoff`] that does NOT
+    /// perform a partial internal auto-unwind on non-fenced failures so the
+    /// rolling host controller can execute full detached-transfer
+    /// reconciliation, lease adoption/reclaim, `update_lease`, and
+    /// `resume_from_handoff` before restoring active ownership.
+    pub async fn prepare_handoff_for_host(&self, timeout_ms: u64) -> Result<HandoffQuiesceSummary> {
+        self.prepare_handoff_inner(timeout_ms, false).await
+    }
+
+    async fn unwind_detached_handoff(
+        &self,
+        epoch: u64,
+        saved_workspace: Option<&str>,
+        handed_off_keys: &std::collections::BTreeSet<weft_ingest::JobKey>,
+    ) {
+        match self
+            .ingest
+            .activate_writer(&std::collections::BTreeSet::new(), handed_off_keys)
+            .await
+        {
+            Ok(()) | Err(weft_ingest::Error::Invalid("ingest writer is already active")) => {}
+            Err(weft_ingest::Error::Fenced) => {
+                let _ = self.owner_gate.transition_to_demoted();
+                return;
+            }
+            Err(_) => {}
+        }
+
+        let mut reclaimed_claims = Vec::new();
+        for key in handed_off_keys {
+            if key.namespace != "trove" || self.has_adopted_claim(&key.command_id) {
+                continue;
+            }
+            let Ok(Some(info)) = self.store.job_binding_info(&key.command_id).await else {
+                continue;
+            };
+            if !info.is_handoff_adoptable() {
+                continue;
+            }
+            if let Ok(Some(snap)) = self.ingest.jobs().current_claim_snapshot(key).await {
+                match self
+                    .ingest
+                    .jobs()
+                    .reclaim_interrupted_handoff_lease(
+                        key,
+                        snap.attempt,
+                        &snap.precondition(),
+                        &snap.worker_id,
+                        u64::from(weft_ingest::jobs::MAX_LEASE_MS),
+                    )
+                    .await
+                {
+                    Ok(claim) => reclaimed_claims.push(claim),
+                    Err(weft_ingest::jobs::JobError::Fenced) => {
+                        let _ = self.owner_gate.transition_to_demoted();
+                        return;
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        if !reclaimed_claims.is_empty() {
+            self.install_adopted_claims(reclaimed_claims);
+        }
+        if self
+            .restore_active_owner_loops(epoch, saved_workspace)
+            .is_err()
+        {
+            return;
+        }
+        let plugin_ids: std::collections::BTreeSet<String> = self
+            .plugins
+            .lock()
+            .await
+            .current
+            .keys()
+            .cloned()
+            .collect();
+        if !plugin_ids.is_empty() {
+            let _ = self
+                .dispatch_restored(dispatch::Recovery::Restored(plugin_ids))
+                .await;
+        }
+        if !self.adopted_claim_ids().is_empty() {
+            let _ = self.dispatch_restored(dispatch::Recovery::Adopted).await;
+        }
+    }
+
+    async fn prepare_handoff_inner(
+        &self,
+        timeout_ms: u64,
+        auto_unwind: bool,
+    ) -> Result<HandoffQuiesceSummary> {
         let _lifecycle = self.lifecycle_lock.lock().await;
         if self.stop.is_cancelled() {
             return Err(Error::Closed);
@@ -1068,12 +1296,10 @@ impl Management {
             let err: Error = error.into();
             if err.is_fenced() || matches!(err, Error::Closed) {
                 let _ = self.owner_gate.transition_to_demoted();
-            } else {
-                let _ = self
-                    .ingest
-                    .activate_writer(&std::collections::BTreeSet::new(), &self.adopted_job_keys())
+            } else if auto_unwind {
+                let adopted = self.adopted_job_keys();
+                self.unwind_detached_handoff(epoch, saved_workspace.as_deref(), &adopted)
                     .await;
-                let _ = self.restore_active_owner_loops(epoch, saved_workspace.as_deref());
             }
             return Err(err);
         }
@@ -1182,12 +1408,13 @@ impl Management {
             Err(err) => {
                 if err.is_fenced() {
                     let _ = self.owner_gate.transition_to_demoted();
-                } else {
-                    let _ = self
-                        .ingest
-                        .activate_writer(&std::collections::BTreeSet::new(), &handed_off_keys)
-                        .await;
-                    let _ = self.restore_active_owner_loops(epoch, saved_workspace.as_deref());
+                } else if auto_unwind {
+                    self.unwind_detached_handoff(
+                        epoch,
+                        saved_workspace.as_deref(),
+                        &handed_off_keys,
+                    )
+                    .await;
                 }
                 Err(err)
             }
@@ -1226,6 +1453,9 @@ impl Management {
             if let Some(owner) = self.self_weak().upgrade() {
                 owner.start_scheduler(workspace_id);
             }
+            if !self.adopted_claim_ids().is_empty() {
+                let _ = self.dispatch_restored(dispatch::Recovery::Adopted).await?;
+            }
             self.store.schedule_changed.notify_one();
             self.store.inventory_wake.notify_one();
             return Ok(());
@@ -1245,6 +1475,26 @@ impl Management {
             Err(error) => return Err(error.into()),
         }
         self.restore_active_owner_loops(epoch, Some(workspace_id))?;
+        let plugin_ids: std::collections::BTreeSet<String> = self
+            .plugins
+            .lock()
+            .await
+            .current
+            .keys()
+            .cloned()
+            .collect();
+        let has_placement_recovery = self
+            .placement_recovery
+            .lock()
+            .expect("placement recovery")
+            .is_some();
+        if !plugin_ids.is_empty() {
+            let _ = self
+                .dispatch_restored(dispatch::Recovery::Restored(plugin_ids))
+                .await?;
+        } else if has_placement_recovery {
+            let _ = self.dispatch_restored(dispatch::Recovery::Placement).await?;
+        }
         if !self.adopted_claim_ids().is_empty() {
             let _ = self.dispatch_restored(dispatch::Recovery::Adopted).await?;
         }

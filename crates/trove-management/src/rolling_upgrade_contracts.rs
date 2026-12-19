@@ -3661,7 +3661,7 @@ impl DetachedFileReader for FixtureDetachedFileReader {
         })
     }
 
-    fn abort_transfer(&self, transfer_id: &str) -> BoxFuture<'_, ()> {
+    fn abort_transfer(&self, transfer_id: &str) -> BoxFuture<'_, weft_ingest::Result<()>> {
         let transfer_id = transfer_id.to_owned();
         Box::pin(async move {
             self.active_transfers
@@ -3672,6 +3672,7 @@ impl DetachedFileReader for FixtureDetachedFileReader {
                 .lock()
                 .expect("aborted transfers")
                 .push(transfer_id);
+            Ok(())
         })
     }
 
@@ -6655,4 +6656,322 @@ async fn p1_transient_first_publish_failure_skips_ack_and_retry_publishes_once_t
     for task in plugin_tasks {
         let _ = task.await;
     }
+}
+
+#[test]
+fn p1_2_plugin_version_index_decodes_tuple_key_schema() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let path = temp.path().join("plugin-versions.json");
+    let raw = serde_json::json!({
+        "executor": "builtin",
+        "executors": ["builtin"],
+        "entries": [
+            {
+                "key": ["trove.fixture.alpha", "artifact-2"],
+                "release": "rel-alpha-2",
+                "current": true
+            }
+        ],
+        "retired": []
+    });
+    std::fs::write(&path, serde_json::to_vec(&raw).unwrap()).unwrap();
+    let decoded = crate::PluginVersionIndex::read_file(&path).unwrap();
+    assert_eq!(decoded.executor, "builtin");
+    assert_eq!(
+        decoded.release_for("trove.fixture.alpha", "artifact-2"),
+        Some("rel-alpha-2")
+    );
+    assert_eq!(
+        decoded.release_for("trove.fixture.alpha", "artifact-1"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn p1_5_failed_prepare_handoff_reclaims_and_redispatches_detached_job() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let url = sqlite_url(&temp.path().join("p1-5-unwind.sqlite"));
+    let cas_dir = temp.path().join("cas");
+    let staging_dir = temp.path().join("staging");
+    let now = Arc::new(AtomicI64::new(1_765_756_800_000));
+    let clock = atomic_clock(&now);
+    let plugin_stop = CancellationToken::new();
+    let mut plugin_tasks = Vec::new();
+    let world = FixtureWorld::new();
+    let reader = FixtureDetachedFileReader::new(world.clone());
+
+    let mut node = HostNode::open(
+        &url,
+        &cas_dir,
+        &staging_dir,
+        &temp.path().join("logs"),
+        clock,
+        false,
+    )
+    .await;
+    let _epoch = node.promote_fence(None, "host-a").await;
+    node.ingest.set_detached_file_reader(Some(reader.clone()));
+    let reg = spawn_rolling_plugin(
+        temp.path(),
+        "unwind.sock",
+        PROVIDER,
+        "v1",
+        world.clone(),
+        plugin_stop.clone(),
+        &mut plugin_tasks,
+    )
+    .await;
+    node.mgmt.register(reg, None).await.unwrap();
+
+    let source_id = create_source(&node.store, PROVIDER, "unwind-file").await;
+    let payload = b"unwind-detached-job-completes-after-failed-prepare".to_vec();
+    let target = Target {
+        id: "unwind-file".into(),
+        display_name: "unwind.bin".into(),
+        directory: false,
+        size: Some(payload.len() as u64),
+        version: "v1".into(),
+        ..Default::default()
+    };
+    world.set_direct_target(target, payload.clone());
+    reader.pause_target_for_handoff("unwind-file");
+
+    let cmd_id = uuid();
+    node.mgmt
+        .submit(Submit {
+            command_id: cmd_id.clone(),
+            source_id,
+            artifact: "v1".into(),
+            start: Some(false),
+            max_file_bytes: 1024 * 1024,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    let _exec = node
+        .mgmt
+        .start(Start {
+            command_id: cmd_id.clone(),
+            anonymous: true,
+            route: Some(direct_route()).into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let _ = reader.wait_for_handoff_target("unwind-file").await;
+
+    // Inject a non-fenced failure into `prepare_handoff` AFTER detaching the running job.
+    node.mgmt
+        .inject_prepare_handoff_failure_for_test(Error::Invalid("injected prepare fault"));
+    let err = node.mgmt.prepare_handoff(5_000).await.unwrap_err();
+    assert!(!err.is_fenced());
+
+    // Unwind MUST reclaim and redispatch the detached job so it completes cleanly instead
+    // of remaining stranded in `Running`.
+    let finished = tokio::time::timeout(Duration::from_secs(10), node.mgmt.wait(&cmd_id))
+        .await
+        .expect("detached job must not be stranded after failed prepare_handoff")
+        .unwrap();
+    assert_eq!(finished.state, "completed");
+    assert_eq!(finished.published_files, 1);
+
+    node.close().await;
+    plugin_stop.cancel();
+    for task in plugin_tasks {
+        let _ = task.await;
+    }
+}
+
+#[tokio::test]
+async fn p1_6_job_binding_info_distinguishes_adoptable_and_non_restartable_jobs() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let url = sqlite_url(&temp.path().join("p1-6-adoptable.sqlite"));
+    let cas_dir = temp.path().join("cas");
+    let staging_dir = temp.path().join("staging");
+    let now = Arc::new(AtomicI64::new(1_765_756_800_000));
+    let clock = atomic_clock(&now);
+    let plugin_stop = CancellationToken::new();
+    let mut plugin_tasks = Vec::new();
+    let world = FixtureWorld::new();
+
+    let mut node = HostNode::open(
+        &url,
+        &cas_dir,
+        &staging_dir,
+        &temp.path().join("logs"),
+        clock,
+        false,
+    )
+    .await;
+    let _epoch = node.promote_fence(None, "host-a").await;
+    let reg = spawn_rolling_plugin(
+        temp.path(),
+        "adoptable.sock",
+        PROVIDER,
+        "v1",
+        world.clone(),
+        plugin_stop.clone(),
+        &mut plugin_tasks,
+    )
+    .await;
+    node.mgmt.register(reg, None).await.unwrap();
+
+    let source_a = create_source(&node.store, PROVIDER, "adoptable-file").await;
+    let source_b = create_source(&node.store, PROVIDER, "ephemeral-context-file").await;
+    world.set_direct_target(
+        Target {
+            id: "adoptable-file".into(),
+            display_name: "a.bin".into(),
+            directory: false,
+            size: Some(4),
+            version: "v1".into(),
+            ..Default::default()
+        },
+        b"aaaa".to_vec(),
+    );
+    world.set_direct_target(
+        Target {
+            id: "ephemeral-context-file".into(),
+            display_name: "b.bin".into(),
+            directory: false,
+            size: Some(4),
+            version: "v1".into(),
+            ..Default::default()
+        },
+        b"bbbb".to_vec(),
+    );
+
+    // Job A: ordinary restartable start (empty context_json -> recovery_start persisted).
+    let cmd_a = uuid();
+    node.mgmt
+        .submit(Submit {
+            command_id: cmd_a.clone(),
+            source_id: source_a,
+            artifact: "v1".into(),
+            start: Some(false),
+            max_file_bytes: 1024 * 1024,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let exec_a = node
+        .mgmt
+        .start(Start {
+            command_id: cmd_a.clone(),
+            anonymous: true,
+            route: Some(direct_route()).into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let _ = exec_a.wait().await.unwrap();
+    let info_a = node.store.job_binding_info(&cmd_a).await.unwrap().unwrap();
+    assert!(info_a.has_recovery_start);
+    assert!(info_a.is_handoff_adoptable());
+
+    // Job B: explicit start with nonempty context_json (non-restartable -> recovery_start is None).
+    let cmd_b = uuid();
+    node.mgmt
+        .submit(Submit {
+            command_id: cmd_b.clone(),
+            source_id: source_b,
+            artifact: "v1".into(),
+            start: Some(false),
+            max_file_bytes: 1024 * 1024,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let exec_b = node
+        .mgmt
+        .start(Start {
+            command_id: cmd_b.clone(),
+            anonymous: true,
+            context_json: br#"{"ephemeral_token":"secret"}"#.to_vec(),
+            route: Some(direct_route()).into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    let _ = exec_b.wait().await.unwrap();
+    let info_b = node.store.job_binding_info(&cmd_b).await.unwrap().unwrap();
+    assert!(!info_b.has_recovery_start);
+    assert!(!info_b.is_subscription);
+    assert!(!info_b.is_handoff_adoptable());
+
+    node.close().await;
+    plugin_stop.cancel();
+    for task in plugin_tasks {
+        let _ = task.await;
+    }
+}
+
+#[tokio::test]
+async fn p1_10_detached_read_policy_observes_429_and_denies_subsequent_reads() {
+    let temp = tempfile::tempdir_in("/tmp").unwrap();
+    let url = sqlite_url(&temp.path().join("p1-10-policy.sqlite"));
+    let cas_dir = temp.path().join("cas");
+    let staging_dir = temp.path().join("staging");
+    let now = Arc::new(AtomicI64::new(1_765_756_800_000));
+    let clock = atomic_clock(&now);
+
+    let mut node = HostNode::open(
+        &url,
+        &cas_dir,
+        &staging_dir,
+        &temp.path().join("logs"),
+        clock,
+        false,
+    )
+    .await;
+    let _epoch = node.promote_fence(None, "host-a").await;
+    let acct = uuid();
+
+    // Initially admitted.
+    node.mgmt
+        .admit_detached_read(SPACE, PROVIDER, Some(&acct), Some("xfer-1"))
+        .await
+        .unwrap();
+
+    // Observe a 429 with TWO Retry-After values (30 and 240); the longest (240s) MUST win.
+    let mut rpc = ConnectError::resource_exhausted("rate limited").with_detail(
+        ErrorDetail::from_message(REQUEST_CAPACITY_DETAIL, &RequestCapacity::default()),
+    );
+    rpc.trailers_mut()
+        .append("retry-after", "30".parse().unwrap());
+    rpc.trailers_mut()
+        .append("retry-after", "240".parse().unwrap());
+    node.mgmt
+        .observe_detached_read_failure(SPACE, PROVIDER, Some(&acct), &rpc)
+        .await
+        .unwrap();
+
+    // Advance 60s (past the shorter 30s value, still inside 240s): MUST STILL be denied!
+    now.fetch_add(60_000, Ordering::AcqRel);
+    let err = node
+        .mgmt
+        .admit_detached_read(SPACE, PROVIDER, Some(&acct), Some("xfer-2"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.code, connectrpc::ErrorCode::ResourceExhausted);
+    let retry_after: u64 = err
+        .response_headers()
+        .get("retry-after")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(0);
+    assert!(
+        retry_after >= 175,
+        "expected remaining retry-after >= 175s, got {retry_after}s"
+    );
+
+    // Advance past 240s: admitted again!
+    now.fetch_add(200_000, Ordering::AcqRel);
+    node.mgmt
+        .admit_detached_read(SPACE, PROVIDER, Some(&acct), Some("xfer-3"))
+        .await
+        .unwrap();
+
+    node.close().await;
 }

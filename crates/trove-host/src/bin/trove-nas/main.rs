@@ -116,6 +116,28 @@ fn resolve_ingress_health_listen(
 }
 
 #[cfg(unix)]
+fn resolve_nas_health_listen(
+    cli: Option<SocketAddr>,
+    env_val: Option<&str>,
+    config_health_listen: SocketAddr,
+) -> Result<SocketAddr> {
+    let addr = if let Some(addr) = cli {
+        addr
+    } else if let Some(raw) = env_val.map(str::trim).filter(|s| !s.is_empty()) {
+        raw.parse::<SocketAddr>()
+            .map_err(|_| Error::Invalid("TROVE_NAS_HEALTH_LISTEN must be a valid SocketAddr"))?
+    } else {
+        config_health_listen
+    };
+    if !addr.ip().is_loopback() {
+        return Err(Error::Invalid(
+            "NAS health_listen must be a loopback address",
+        ));
+    }
+    Ok(addr)
+}
+
+#[cfg(unix)]
 fn read_committed_supervisor_socket(slots_dir: &Path) -> Option<PathBuf> {
     #[derive(serde::Deserialize)]
     struct CommittedSlot {
@@ -230,6 +252,9 @@ enum Command {
         /// Graceful drain budget in seconds for rolling mode listeners (default: 30).
         #[arg(long)]
         drain_grace_secs: Option<u64>,
+        /// Loopback HTTP health listen address (also respects TROVE_NAS_HEALTH_LISTEN).
+        #[arg(long, value_parser = parse_loopback_addr)]
+        health_listen: Option<SocketAddr>,
         /// Optional rolling-mode volume free-space reserve override in bytes for isolated CI/dev disks.
         #[arg(long, hide = true)]
         volume_reserve_bytes: Option<u64>,
@@ -261,11 +286,13 @@ enum Command {
         #[arg(long)]
         socket: PathBuf,
     },
-    /// Execute a single detached transfer worker from a persisted JSON spec file.
+    /// Execute a single detached transfer worker reading its validated JSON spec over stdin.
     #[command(name = "transfer-worker")]
     TransferWorker {
         #[arg(long)]
-        spec_file: PathBuf,
+        transfer_id: String,
+        #[arg(long, required = true)]
+        spec_stdin: bool,
     },
 }
 
@@ -641,11 +668,22 @@ fn resolve_rollout_command(
 async fn execute(args: Args) -> Result<()> {
     trove_host::ensure_default_nofile_soft_limit();
 
-    // `transfer-worker` reads its full configuration from `--spec-file` and does not need `--config`.
-    if let Command::TransferWorker { spec_file } = args.command {
-        let spec = tokio::task::spawn_blocking(move || TransferSpec::read_from_file(&spec_file))
+    // `transfer-worker` reads its full configuration from stdin (`--spec-stdin`) and does not need `--config`.
+    if let Command::TransferWorker {
+        transfer_id,
+        spec_stdin,
+    } = args.command
+    {
+        if !spec_stdin {
+            return Err(Error::Invalid("--spec-stdin is required for transfer-worker"));
+        }
+        let spec = tokio::task::spawn_blocking(move || TransferSpec::read_from_stdin(&transfer_id))
             .await?
-            .map_err(|e| Error::Connect(Arc::new(connectrpc::ConnectError::invalid_argument(e.to_string()))))?;
+            .map_err(|e| {
+                Error::Connect(Arc::new(connectrpc::ConnectError::invalid_argument(
+                    e.to_string(),
+                )))
+            })?;
         TransferWorker::run(spec)
             .await
             .map_err(|e| Error::Connect(Arc::new(connectrpc::ConnectError::unavailable(e.to_string()))))?;
@@ -679,7 +717,7 @@ async fn execute(args: Args) -> Result<()> {
                 serde_json::to_string(&status)
                     .map_err(|_| Error::Invalid("cannot encode rollout status"))?
             );
-            return Ok(());
+            Ok(())
         }
         Command::Ingress {
             slots_dir,
@@ -690,7 +728,7 @@ async fn execute(args: Args) -> Result<()> {
             drain_grace_secs,
             health_listen,
         } => {
-            return run_ingress(
+            run_ingress(
                 config,
                 slots_dir,
                 analyzer_sockets_dir,
@@ -701,7 +739,7 @@ async fn execute(args: Args) -> Result<()> {
                 health_listen,
                 signals,
             )
-            .await;
+            .await
         }
         Command::WorkerSupervisor { socket } => {
             let stop = CancellationToken::new();
@@ -723,7 +761,7 @@ async fn execute(args: Args) -> Result<()> {
                     e.to_string(),
                 )))
             })?;
-            return Ok(());
+            Ok(())
         }
         Command::Init => {
             let host = NasHost::initialize(config).await?;
@@ -736,7 +774,7 @@ async fn execute(args: Args) -> Result<()> {
                 Ok(())
             }
             .await;
-            return Error::combine(result, host.close().await);
+            Error::combine(result, host.close().await)
         }
         Command::Run {
             image_tools_config,
@@ -748,8 +786,15 @@ async fn execute(args: Args) -> Result<()> {
             build_digest,
             worker_supervisor_socket,
             drain_grace_secs,
+            health_listen,
             volume_reserve_bytes,
         } => {
+            let env_health_listen = std::env::var("TROVE_NAS_HEALTH_LISTEN").ok();
+            config.health_listen = resolve_nas_health_listen(
+                health_listen,
+                env_health_listen.as_deref(),
+                config.health_listen,
+            )?;
             if !legacy_import_shells.is_empty() {
                 config.legacy_import_shells.extend(legacy_import_shells);
                 config.validate()?;
@@ -870,7 +915,7 @@ async fn execute(args: Args) -> Result<()> {
                     _ = signals.wait() => {}
                 }
             }
-            return Error::combine(result, host.close().await);
+            Error::combine(result, host.close().await)
         }
     }
 }
@@ -981,6 +1026,8 @@ async fn run_ingress(
                         "platform_socket": bound.platform_socket,
                         "management_socket": bound.management_socket,
                         "control_socket": bound.control_socket,
+                        "instance_id": bound.instance_id,
+                        "instance_control_socket": bound.instance_control_socket,
                         "health": health_addr,
                     })
                 );
@@ -1015,6 +1062,8 @@ async fn run_ingress(
                         "platform_socket": bound.platform_socket,
                         "management_socket": bound.management_socket,
                         "control_socket": bound.control_socket,
+                        "instance_id": bound.instance_id,
+                        "instance_control_socket": bound.instance_control_socket,
                         "health": health_addr,
                     })
                 );
@@ -1255,32 +1304,53 @@ fn rolling_subcommands_parse_all_compose_and_deploy_flags() {
         Command::WorkerSupervisor { socket } if socket == PathBuf::from("/slots/worker-supervisor.sock")
     ));
 
-    // transfer-worker (both with and without --config!)
+    // transfer-worker (both with and without --config; requires --transfer-id + --spec-stdin)
     let tw1 = Args::try_parse_from([
         "trove-nas",
         "--config",
         "/config/nas.json",
         "transfer-worker",
-        "--spec-file",
-        "/volume/library/transfers/t1.spec.json",
+        "--transfer-id",
+        "xfer-t1",
+        "--spec-stdin",
     ])
     .unwrap();
     assert!(matches!(
         tw1.command,
-        Command::TransferWorker { spec_file } if spec_file == PathBuf::from("/volume/library/transfers/t1.spec.json")
+        Command::TransferWorker {
+            transfer_id,
+            spec_stdin: true
+        } if transfer_id == "xfer-t1"
     ));
     let tw2 = Args::try_parse_from([
         "trove-nas",
         "transfer-worker",
-        "--spec-file",
-        "/volume/library/transfers/t2.spec.json",
+        "--transfer-id",
+        "xfer-t2",
+        "--spec-stdin",
     ])
     .unwrap();
     assert!(tw2.config.is_none());
     assert!(matches!(
         tw2.command,
-        Command::TransferWorker { spec_file } if spec_file == PathBuf::from("/volume/library/transfers/t2.spec.json")
+        Command::TransferWorker {
+            transfer_id,
+            spec_stdin: true
+        } if transfer_id == "xfer-t2"
     ));
+    assert!(
+        Args::try_parse_from(["trove-nas", "transfer-worker", "--transfer-id", "xfer-t3"])
+            .is_err()
+    );
+    assert!(
+        Args::try_parse_from([
+            "trove-nas",
+            "transfer-worker",
+            "--spec-file",
+            "/volume/library/transfers/t1.spec.json",
+        ])
+        .is_err()
+    );
 }
 
 #[cfg(all(test, unix))]
@@ -2212,4 +2282,93 @@ fn build_variant_embedded_and_volume_reserve_flag_optional() {
         panic!("expected Run");
     };
     assert_eq!(volume_reserve_bytes, Some(1_048_576));
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn nas_run_health_listen_and_ingress_status_socket_cli_resolution() {
+    use trove_host::nas_rollout::Command as RC;
+
+    // 1. CLI parsing for `trove-nas run --health-listen` and loopback validation.
+    let parsed_run = Args::try_parse_from([
+        "trove-nas",
+        "--config",
+        "/config/nas.json",
+        "run",
+        "--slot",
+        "green",
+        "--standby",
+        "--health-listen",
+        "127.0.0.1:18788",
+    ])
+    .unwrap();
+    let Command::Run { health_listen, .. } = parsed_run.command else {
+        panic!("expected Run");
+    };
+    assert_eq!(health_listen, Some("127.0.0.1:18788".parse().unwrap()));
+
+    assert!(
+        Args::try_parse_from([
+            "trove-nas",
+            "--config",
+            "/config/nas.json",
+            "run",
+            "--slot",
+            "green",
+            "--health-listen",
+            "0.0.0.0:18788",
+        ])
+        .is_err(),
+        "non-loopback --health-listen on run must be rejected"
+    );
+
+    // Resolution precedence: CLI > TROVE_NAS_HEALTH_LISTEN > config.health_listen.
+    let cfg_addr: SocketAddr = "127.0.0.1:8788".parse().unwrap();
+    let cli_addr: SocketAddr = "127.0.0.1:18788".parse().unwrap();
+    assert_eq!(
+        resolve_nas_health_listen(Some(cli_addr), Some("127.0.0.1:28788"), cfg_addr).unwrap(),
+        cli_addr
+    );
+    assert_eq!(
+        resolve_nas_health_listen(None, Some("127.0.0.1:28788"), cfg_addr).unwrap(),
+        "127.0.0.1:28788".parse::<SocketAddr>().unwrap()
+    );
+    assert_eq!(
+        resolve_nas_health_listen(None, None, cfg_addr).unwrap(),
+        cfg_addr
+    );
+    assert!(resolve_nas_health_listen(None, Some("0.0.0.0:18788"), cfg_addr).is_err());
+    assert!(resolve_nas_health_listen(None, Some("not-an-addr"), cfg_addr).is_err());
+
+    // 2. `rollout ingress-status --socket <path>` resolves to exact per-instance or shared socket.
+    let priv_sock = "/slots/ingress-instance-01941234-5678-7abc-def0-123456789abc.sock";
+    let parsed_status = parse_rollout(&["ingress-status", "--socket", priv_sock]).unwrap();
+    let Command::Rollout {
+        socket,
+        slots_dir,
+        command,
+    } = parsed_status.command
+    else {
+        panic!("expected Rollout");
+    };
+    assert!(matches!(
+        &command,
+        RC::IngressStatus {
+            control_socket: Some(p)
+        } if p.as_path() == Path::new(priv_sock)
+    ));
+    let (resolved_cmd, resolved_path) = resolve_rollout_command(
+        Path::new("/volume/library"),
+        socket,
+        slots_dir,
+        command,
+        &Pid1Hints::default(),
+    );
+    assert_eq!(resolved_path, PathBuf::from(priv_sock));
+    assert!(matches!(
+        resolved_cmd,
+        RC::IngressStatus {
+            control_socket: Some(p)
+        } if p.as_path() == Path::new(priv_sock)
+    ));
 }

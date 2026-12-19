@@ -7,17 +7,24 @@
 //! against `<cas_root>/writer.epoch`.
 
 use super::common::{
-    decode_base64, encode_base64, ensure_private_dir, is_pid_alive, now_ms, open_private_regular,
-    read_frame, read_frame_sync, record_detached_worker_pidfile, regular_or_missing,
+    MAX_RPC_FRAME_BYTES, decode_base64, encode_base64, ensure_private_dir, is_pid_alive, now_ms,
+    open_private_regular, read_frame, read_frame_sync, record_detached_worker_pidfile_with_id,
     validate_safe_id, verify_pinned_executable, write_frame, write_frame_sync, write_json_atomic,
 };
+use super::policy_bridge::{
+    PolicyBridgeCallError, PolicyBridgeClient, SerializedConnectError, extract_all_retry_after,
+};
+use super::supervisor::{SupervisorRequest, SupervisorResponse, SupervisorRouteEngineLauncher};
 use buffa::Message as _;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs::{self, OpenOptions},
-    io,
-    os::unix::{fs::FileTypeExt, net::UnixStream as StdUnixStream},
+    io::{self, Read},
+    os::unix::{
+        fs::{FileTypeExt, MetadataExt},
+        net::UnixStream as StdUnixStream,
+    },
     path::{Path, PathBuf},
     process::Stdio,
     sync::{
@@ -27,6 +34,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::{
+    io::AsyncWriteExt,
     net::UnixStream,
     sync::{mpsc, oneshot},
     task::JoinSet,
@@ -101,8 +109,8 @@ pub struct TransferState {
     pub error: Option<String>,
     #[serde(default)]
     pub error_code: Option<String>,
-    #[serde(default)]
-    pub retry_after: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub error_retry_after: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub error_details: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -140,7 +148,7 @@ impl std::fmt::Debug for TransferState {
             .field("target_id", &self.target_id)
             .field("error", &self.error)
             .field("error_code", &self.error_code)
-            .field("retry_after", &self.retry_after)
+            .field("error_retry_after", &self.error_retry_after)
             .field("error_details", &self.error_details)
             .field("has_detached_route", &self.detached_route.is_some())
             .field("owner_epoch", &self.owner_epoch)
@@ -251,12 +259,20 @@ pub struct TransferSpec {
     pub artifact: String,
     pub executor: String,
     #[serde(default)]
+    pub executor_binary: Option<PathBuf>,
+    #[serde(default)]
     pub account_id: Option<String>,
+    #[serde(default)]
+    pub branch_id: Option<String>,
     #[serde(default)]
     pub subscription_item_id: Option<String>,
     pub run_kind: String, // "ordinary" | "history" | "exclusive" | "file"
     pub data_root: PathBuf,
     pub cas_root: PathBuf,
+    #[serde(default)]
+    pub policy_bridge_socket: Option<PathBuf>,
+    #[serde(default)]
+    pub policy_slots_dir: Option<PathBuf>,
     #[serde(default)]
     pub capacity_ledger_dir: Option<PathBuf>,
     #[serde(default = "default_capacity_limit")]
@@ -292,6 +308,8 @@ impl std::fmt::Debug for TransferSpec {
             .field("plugin_id", &self.plugin_id)
             .field("artifact", &self.artifact)
             .field("executor", &self.executor)
+            .field("has_executor_binary", &self.executor_binary.is_some())
+            .field("branch_id", &self.branch_id)
             .field("run_kind", &self.run_kind)
             .field("owner_epoch", &self.owner_epoch)
             .finish()
@@ -354,6 +372,18 @@ impl TransferSpec {
             || self.shutdown_timeout_ms == 0
         {
             return Err(TransferError::Invalid("timeouts must be non-zero".into()));
+        }
+        if self.executor != "builtin" {
+            if self.executor_binary.is_none() {
+                return Err(TransferError::Invalid(
+                    "non-builtin executor requires executor_binary".into(),
+                ));
+            }
+            if !matches!(self.plugin, TransferPluginEndpoint::Executable { .. }) {
+                return Err(TransferError::Invalid(
+                    "non-builtin executor requires an executable plugin endpoint".into(),
+                ));
+            }
         }
         match &self.operation {
             TransferOperation::DetachedRead {
@@ -485,28 +515,394 @@ impl TransferSpec {
         self.stage_path().with_extension("chunks")
     }
 
-    /// Exclusive worker lock path under `<data_root>/transfers/` so `<stage_dir>`
-    /// only ever contains canonical `<uuid>.part` and `<uuid>.chunks` entries.
+    /// Exclusive canonical-stage lock path under `<data_root>/transfers/` so
+    /// two workers can NEVER concurrently write the same `<stage_name>` file even
+    /// under distinct `transfer_id`s, while `<stage_dir>` still contains only
+    /// canonical `<uuid>.part` and `<uuid>.chunks` entries.
     pub fn lock_path(&self) -> PathBuf {
-        self.data_root
-            .join("transfers")
-            .join(format!("{}.lock", self.transfer_id))
+        stage_lock_path(&self.data_root, &self.stage_name())
     }
 
-    /// Persist this specification atomically with mode `0600`.
-    pub fn write_to_file(&self, path: &Path) -> Result<(), TransferError> {
-        self.validate()?;
-        write_json_atomic(path, self)?;
+    /// Write a length-prefixed JSON frame of this validated specification to a
+    /// freshly spawned worker's inherited stdin pipe and immediately close it
+    /// so credential-bearing specifications never touch disk.
+    pub async fn write_to_stdin(
+        mut stdin: tokio::process::ChildStdin,
+        spec: &Self,
+    ) -> Result<(), TransferError> {
+        spec.validate()?;
+        let payload = serde_json::to_vec(spec)?;
+        if payload.is_empty() || payload.len() > MAX_RPC_FRAME_BYTES {
+            return Err(TransferError::Invalid(
+                "transfer specification exceeds maximum frame size".into(),
+            ));
+        }
+        let len = u32::try_from(payload.len())
+            .map_err(|_| TransferError::Invalid("transfer specification length overflow".into()))?;
+        let send = async {
+            stdin.write_all(&len.to_be_bytes()).await?;
+            stdin.write_all(&payload).await?;
+            stdin.flush().await?;
+            stdin.shutdown().await?;
+            Ok::<(), io::Error>(())
+        };
+        tokio::time::timeout(Duration::from_secs(5), send)
+            .await
+            .map_err(|_| {
+                TransferError::Io(io::Error::new(
+                    io::ErrorKind::TimedOut,
+                    "timed out delivering transfer spec over stdin pipe",
+                ))
+            })??;
+        drop(stdin);
         Ok(())
     }
 
-    /// Read and validate a transfer specification from a private regular file.
-    pub fn read_from_file(path: &Path) -> Result<Self, TransferError> {
-        regular_or_missing(path)?;
-        let bytes = fs::read(path)?;
-        let spec: Self = serde_json::from_slice(&bytes)?;
+    /// Read and validate a length-prefixed JSON transfer specification from `reader`
+    /// and verify `spec.transfer_id == expected_transfer_id`.
+    pub fn read_from_reader<R: Read>(
+        reader: &mut R,
+        expected_transfer_id: &str,
+    ) -> Result<Self, TransferError> {
+        validate_safe_id(expected_transfer_id, "transfer_id")?;
+        let mut header = [0u8; 4];
+        reader.read_exact(&mut header)?;
+        let len = u32::from_be_bytes(header) as usize;
+        if len == 0 || len > MAX_RPC_FRAME_BYTES {
+            return Err(TransferError::Invalid(
+                "transfer specification frame length out of bounds".into(),
+            ));
+        }
+        let mut buf = vec![0u8; len];
+        reader.read_exact(&mut buf)?;
+        let spec: Self = serde_json::from_slice(&buf)?;
+        if spec.transfer_id != expected_transfer_id {
+            return Err(TransferError::Invalid(format!(
+                "transfer_id mismatch between CLI ({expected_transfer_id}) and stdin spec ({})",
+                spec.transfer_id
+            )));
+        }
         spec.validate()?;
         Ok(spec)
+    }
+
+    /// Read and validate a length-prefixed JSON transfer specification from process stdin.
+    pub fn read_from_stdin(expected_transfer_id: &str) -> Result<Self, TransferError> {
+        let stdin = io::stdin();
+        let mut locked = stdin.lock();
+        Self::read_from_reader(&mut locked, expected_transfer_id)
+    }
+}
+
+/// Canonical stage-keyed lock path (`<data_root>/transfers/stage-<stage_name>.lock`).
+pub fn stage_lock_path(data_root: &Path, stage_name: &str) -> PathBuf {
+    data_root
+        .join("transfers")
+        .join(format!("stage-{stage_name}.lock"))
+}
+
+/// Acquire an exclusive non-blocking `flock` on `lock_path`, verifying that the
+/// locked file descriptor still refers to the current directory entry inode
+/// (defending against concurrent stale-lock pruning).
+pub fn acquire_stage_lock(lock_path: &Path) -> Result<FileLock, TransferError> {
+    if let Some(parent) = lock_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        ensure_private_dir(parent)?;
+    }
+    for _ in 0..8 {
+        let lock_file = open_private_regular(lock_path, true, true, true, false)?;
+        let fd_meta = lock_file.metadata()?;
+        let lock = FileLock::try_exclusive(lock_file).map_err(|error| match error {
+            fs::TryLockError::WouldBlock => {
+                TransferError::StageLocked(lock_path.display().to_string())
+            }
+            fs::TryLockError::Error(io_err) => TransferError::Io(io_err),
+        })?;
+        if let Ok(path_meta) = fs::symlink_metadata(lock_path)
+            && path_meta.dev() == fd_meta.dev()
+            && path_meta.ino() == fd_meta.ino()
+        {
+            return Ok(lock);
+        }
+        drop(lock);
+    }
+    Err(TransferError::Io(io::Error::other(
+        "stage lock inode changed concurrently",
+    )))
+}
+
+/// Return `true` only when `lock_path` is positively unlocked (absent or
+/// immediately lockable). Returns `false` if another writer currently holds the
+/// stage lock or if lock status cannot be verified.
+pub fn is_stage_lock_free(lock_path: &Path) -> bool {
+    match fs::symlink_metadata(lock_path) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return true,
+        Err(_) => return false,
+        Ok(_) => {}
+    }
+    match acquire_stage_lock(lock_path) {
+        Ok(lock) => {
+            drop(lock);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+/// Clean up a detached proxy route lease asynchronously, routing through
+/// `SupervisorRouteEngineLauncher` when the engine is managed by a supervisor.
+pub async fn cleanup_detached_route(lease: &DetachedRouteLease) {
+    if let Some(remote) = lease.remote_engine.as_ref() {
+        let launcher =
+            SupervisorRouteEngineLauncher::for_socket(remote.supervisor_socket.clone());
+        lease.cleanup_with_launcher(Some(&launcher)).await;
+    } else {
+        lease.cleanup().await;
+    }
+}
+
+/// Synchronous counterpart to [`cleanup_detached_route`] for blocking scan/prune paths.
+pub fn cleanup_detached_route_blocking(lease: &DetachedRouteLease) {
+    if let Some(remote) = lease.remote_engine.as_ref()
+        && let Ok(mut stream) = StdUnixStream::connect(&remote.supervisor_socket)
+    {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let req = SupervisorRequest::StopRouteEngine {
+            engine_id: remote.engine_id.clone(),
+        };
+        if write_frame_sync(&mut stream, &req).is_ok() {
+            let _ = read_frame_sync::<SupervisorResponse>(&mut stream);
+        }
+    }
+    lease.cleanup_blocking();
+}
+
+/// One ref-counted detached route lease shared across all live transfers of a job.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobRouteOwnerEntry {
+    pub lease: DetachedRouteLease,
+    pub active_transfer_ids: BTreeSet<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct JobRouteOwnerFile {
+    namespace: String,
+    command_id: String,
+    entries: Vec<JobRouteOwnerEntry>,
+}
+
+struct BlockingExclusiveLock(fs::File);
+
+impl BlockingExclusiveLock {
+    fn acquire(lock_path: &Path) -> io::Result<Self> {
+        let file = open_private_regular(lock_path, true, true, true, false)?;
+        file.lock()?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for BlockingExclusiveLock {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// Atomic `flock`-guarded on-disk reference counter for job-scoped detached
+/// proxy route ownership in direct-spawn (non-supervisor) mode.
+///
+/// Every dependent worker (and host settlement path) removes ONLY its own
+/// `transfer_id` on exit; the LAST holder to empty `active_transfer_ids` receives
+/// the `DetachedRouteLease` and tears down the shared proxy engine exactly once.
+pub struct JobRouteOwnerRegistry;
+
+impl JobRouteOwnerRegistry {
+    fn key_hash(namespace: &str, command_id: &str) -> String {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(namespace.as_bytes());
+        hasher.update(&[0]);
+        hasher.update(command_id.as_bytes());
+        hasher.finalize().to_hex().as_str()[..32].to_owned()
+    }
+
+    fn data_path(transfers_dir: &Path, namespace: &str, command_id: &str) -> PathBuf {
+        let hash = Self::key_hash(namespace, command_id);
+        transfers_dir.join(format!("route-owner-{hash}.json"))
+    }
+
+    fn lock_path_for_data(data_path: &Path) -> PathBuf {
+        data_path.with_extension("lock")
+    }
+
+    fn acquire_owner_lock(lock_path: &Path) -> io::Result<BlockingExclusiveLock> {
+        BlockingExclusiveLock::acquire(lock_path)
+    }
+
+    /// Register `lease` as owned by all `transfer_ids` of `(namespace, command_id)`.
+    /// Returns `Ok(Some(lease))` if `transfer_ids` is empty so the caller cleans it up immediately.
+    pub fn register_job_route(
+        transfers_dir: &Path,
+        namespace: &str,
+        command_id: &str,
+        lease: DetachedRouteLease,
+        transfer_ids: BTreeSet<String>,
+    ) -> io::Result<Option<DetachedRouteLease>> {
+        if transfer_ids.is_empty() {
+            return Ok(Some(lease));
+        }
+        ensure_private_dir(transfers_dir)?;
+        let data_path = Self::data_path(transfers_dir, namespace, command_id);
+        let lock_path = Self::lock_path_for_data(&data_path);
+        let _lock = Self::acquire_owner_lock(&lock_path)?;
+
+        let mut file = match fs::read(&data_path) {
+            Ok(bytes) => serde_json::from_slice::<JobRouteOwnerFile>(&bytes).unwrap_or_else(|_| {
+                JobRouteOwnerFile {
+                    namespace: namespace.to_owned(),
+                    command_id: command_id.to_owned(),
+                    entries: Vec::new(),
+                }
+            }),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => JobRouteOwnerFile {
+                namespace: namespace.to_owned(),
+                command_id: command_id.to_owned(),
+                entries: Vec::new(),
+            },
+            Err(err) => return Err(err),
+        };
+
+        if let Some(existing) = file
+            .entries
+            .iter_mut()
+            .find(|e| e.lease.lease.lease_id == lease.lease.lease_id)
+        {
+            existing.active_transfer_ids.extend(transfer_ids);
+        } else {
+            file.entries.push(JobRouteOwnerEntry {
+                lease,
+                active_transfer_ids: transfer_ids,
+            });
+        }
+        write_json_atomic(&data_path, &file)?;
+        Ok(None)
+    }
+
+    /// Remove `transfer_id` from `(namespace, command_id)`'s active reference set.
+    /// Returns every [`DetachedRouteLease`] whose reference count just dropped to zero.
+    pub fn release_transfer_ref(
+        transfers_dir: &Path,
+        namespace: &str,
+        command_id: &str,
+        transfer_id: &str,
+    ) -> io::Result<Vec<DetachedRouteLease>> {
+        let data_path = Self::data_path(transfers_dir, namespace, command_id);
+        if !data_path.exists() {
+            return Ok(Vec::new());
+        }
+        let lock_path = Self::lock_path_for_data(&data_path);
+        let _lock = Self::acquire_owner_lock(&lock_path)?;
+        let bytes = match fs::read(&data_path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        };
+        let mut file: JobRouteOwnerFile = match serde_json::from_slice(&bytes) {
+            Ok(parsed) => parsed,
+            Err(_) => {
+                let _ = remove_if_present(&data_path);
+                return Ok(Vec::new());
+            }
+        };
+
+        let mut to_cleanup = Vec::new();
+        let mut remaining = Vec::with_capacity(file.entries.len());
+        let mut changed = false;
+        for mut entry in file.entries.drain(..) {
+            if entry.active_transfer_ids.remove(transfer_id) {
+                changed = true;
+            }
+            if entry.active_transfer_ids.is_empty() {
+                changed = true;
+                to_cleanup.push(entry.lease);
+            } else {
+                remaining.push(entry);
+            }
+        }
+        file.entries = remaining;
+
+        if changed {
+            if file.entries.is_empty() {
+                let _ = remove_if_present(&data_path);
+            } else {
+                write_json_atomic(&data_path, &file)?;
+            }
+        }
+        Ok(to_cleanup)
+    }
+
+    /// Prune dead `transfer_id` references across all `route-owner-*.json` files
+    /// under `transfers_dir`, returning leases whose reference set became empty.
+    pub fn reconcile_dead_refs(
+        transfers_dir: &Path,
+        live_transfer_ids: &BTreeSet<String>,
+    ) -> io::Result<Vec<DetachedRouteLease>> {
+        let entries = match fs::read_dir(transfers_dir) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        };
+        let mut to_cleanup = Vec::new();
+        for entry in entries {
+            let entry = entry?;
+            let data_path = entry.path();
+            let Some(name) = data_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.starts_with("route-owner-") || !name.ends_with(".json") {
+                continue;
+            }
+            let lock_path = Self::lock_path_for_data(&data_path);
+            let _lock = Self::acquire_owner_lock(&lock_path)?;
+            let bytes = match fs::read(&data_path) {
+                Ok(bytes) => bytes,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+                Err(err) => return Err(err),
+            };
+            let mut file: JobRouteOwnerFile = match serde_json::from_slice(&bytes) {
+                Ok(parsed) => parsed,
+                Err(_) => {
+                    let _ = remove_if_present(&data_path);
+                    continue;
+                }
+            };
+            let mut remaining = Vec::with_capacity(file.entries.len());
+            let mut changed = false;
+            for mut owner_entry in file.entries.drain(..) {
+                let before = owner_entry.active_transfer_ids.len();
+                owner_entry
+                    .active_transfer_ids
+                    .retain(|id| live_transfer_ids.contains(id));
+                if owner_entry.active_transfer_ids.len() != before {
+                    changed = true;
+                }
+                if owner_entry.active_transfer_ids.is_empty() {
+                    changed = true;
+                    to_cleanup.push(owner_entry.lease);
+                } else {
+                    remaining.push(owner_entry);
+                }
+            }
+            file.entries = remaining;
+            if changed {
+                if file.entries.is_empty() {
+                    let _ = remove_if_present(&data_path);
+                } else {
+                    write_json_atomic(&data_path, &file)?;
+                }
+            }
+        }
+        Ok(to_cleanup)
     }
 }
 
@@ -525,6 +921,7 @@ fn validate_canonical_stage_name(name: &str) -> Result<(), TransferError> {
 }
 
 /// Control RPC request sent over `<data_root>/transfers/<transfer_id>.sock`.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum TransferRequest {
@@ -551,6 +948,7 @@ pub enum TransferRequest {
 }
 
 /// Control RPC response sent over `<data_root>/transfers/<transfer_id>.sock`.
+#[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum TransferResponse {
@@ -570,6 +968,8 @@ pub enum TransferError {
     Remote { code: String, message: String },
     #[error("shared process capacity exhausted")]
     Capacity,
+    #[error("transfer stage lock is already held: {0}")]
+    StageLocked(String),
     #[error("invalid transfer configuration: {0}")]
     Invalid(String),
     #[error("transfer integrity verification failed: {0}")]
@@ -582,7 +982,7 @@ pub enum TransferError {
     PluginRpc {
         code: String,
         message: String,
-        retry_after: Option<String>,
+        retry_after: Vec<String>,
         details: Vec<String>,
     },
     #[error("CAS fence check failed: {0}")]
@@ -617,7 +1017,10 @@ struct WorkerShared {
 
 impl WorkerShared {
     fn persist(&self) -> io::Result<()> {
-        write_json_atomic(&self.manifest_path, &self.state)
+        let mut persisted = self.state.clone();
+        // Never persist bearer lease claim tokens on disk; keep them in worker memory only.
+        persisted.claim_token = None;
+        write_json_atomic(&self.manifest_path, &persisted)
     }
 }
 
@@ -644,20 +1047,20 @@ struct StreamCompleted {
 pub struct TransferWorker;
 
 impl TransferWorker {
-    /// Spawn a detached `trove-nas transfer-worker --spec-file <path>` subprocess directly.
-    /// The spawned child calls `setsid()` on startup so parent exit never kills it.
-    pub fn spawn_detached(spec: &TransferSpec) -> Result<u32, TransferError> {
+    /// Spawn a detached `trove-nas transfer-worker --transfer-id <id> --spec-stdin`
+    /// subprocess directly, streaming the credential-bearing specification over an
+    /// anonymous stdin pipe so no `.spec.json` ever touches disk.
+    pub async fn spawn_detached(spec: &TransferSpec) -> Result<u32, TransferError> {
         spec.validate()?;
         let binary = verify_pinned_executable(&spec.worker_binary)?;
         let transfers_dir = spec.data_root.join("transfers");
         ensure_private_dir(&transfers_dir)?;
-        let spec_path = transfers_dir.join(format!("{}.spec.json", spec.transfer_id));
-        spec.write_to_file(&spec_path)?;
-        let child = tokio::process::Command::new(binary)
+        let mut child = tokio::process::Command::new(binary)
             .arg("transfer-worker")
-            .arg("--spec-file")
-            .arg(&spec_path)
-            .stdin(Stdio::null())
+            .arg("--transfer-id")
+            .arg(&spec.transfer_id)
+            .arg("--spec-stdin")
+            .stdin(Stdio::piped())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .kill_on_drop(false)
@@ -665,8 +1068,15 @@ impl TransferWorker {
         let pid = child
             .id()
             .ok_or_else(|| TransferError::Invalid("spawned transfer worker has no PID".into()))?;
+        let stdin = child.stdin.take().ok_or_else(|| {
+            TransferError::Io(io::Error::other("spawned transfer worker missing stdin pipe"))
+        })?;
+        if let Err(error) = TransferSpec::write_to_stdin(stdin, spec).await {
+            let _ = child.start_kill();
+            return Err(error);
+        }
         if spec.detach_session {
-            record_detached_worker_pidfile(pid, pid);
+            record_detached_worker_pidfile_with_id(pid, pid, Some(&spec.transfer_id));
         }
         Ok(pid)
     }
@@ -692,7 +1102,7 @@ impl TransferWorker {
             let _ = nix::unistd::setsid();
             let pid = std::process::id();
             let pgid = u32::try_from(nix::unistd::getpgrp().as_raw()).unwrap_or(pid);
-            record_detached_worker_pidfile(pid, pgid);
+            record_detached_worker_pidfile_with_id(pid, pgid, Some(&spec.transfer_id));
         }
 
         let (
@@ -757,13 +1167,7 @@ impl TransferWorker {
         );
 
         let lock_path = spec.lock_path();
-        let lock_file = open_private_regular(&lock_path, true, true, true, false)?;
-        let stage_lock = FileLock::try_exclusive(lock_file).map_err(|error| match error {
-            fs::TryLockError::WouldBlock => {
-                TransferError::Invalid("transfer staging lock is already held".into())
-            }
-            fs::TryLockError::Error(io_err) => TransferError::Io(io_err),
-        })?;
+        let stage_lock = acquire_stage_lock(&lock_path)?;
 
         let manifest_path = spec.manifest_path();
         let socket_path = spec.socket_path();
@@ -800,7 +1204,7 @@ impl TransferWorker {
             target_id: initial_target_id,
             error: None,
             error_code: None,
-            retry_after: None,
+            error_retry_after: Vec::new(),
             error_details: Vec::new(),
             detached_route: None,
             owner_epoch: spec.owner_epoch,
@@ -865,10 +1269,17 @@ impl TransferWorker {
                                     let _ = handle.await;
                                 }
                                 let _ = plugin_host.close().await;
-                                cleanup_detached_routes(&shared).await;
+                                cleanup_worker_routes(
+                                    &transfers_dir,
+                                    &spec.namespace,
+                                    &spec.command_id,
+                                    &spec.transfer_id,
+                                    &shared,
+                                )
+                                .await;
                                 release_slot_guard(&mut slot_guard);
+                                cleanup_transfer_files(&stage_path, &chunks_path, &manifest_path);
                                 drop(stage_lock);
-                                cleanup_transfer_files(&stage_path, &chunks_path, &lock_path, &manifest_path);
                                 let state = finalize_state(
                                     &shared,
                                     TransferPhase::Cancelled,
@@ -894,10 +1305,16 @@ impl TransferWorker {
                                     let _ = handle.await;
                                 }
                                 let _ = plugin_host.close().await;
-                                cleanup_detached_routes(&shared).await;
+                                cleanup_worker_routes(
+                                    &transfers_dir,
+                                    &spec.namespace,
+                                    &spec.command_id,
+                                    &spec.transfer_id,
+                                    &shared,
+                                )
+                                .await;
                                 release_slot_guard(&mut slot_guard);
                                 drop(stage_lock);
-                                let _ = remove_if_present(&lock_path);
                                 break Err(TransferError::Invalid("control loop closed unexpectedly".into()));
                             }
                         }
@@ -926,12 +1343,19 @@ impl TransferWorker {
                             Ok(Err(error)) => {
                                 mark_terminating(&shared);
                                 let _ = plugin_host.close().await;
-                                cleanup_detached_routes(&shared).await;
+                                cleanup_worker_routes(
+                                    &transfers_dir,
+                                    &spec.namespace,
+                                    &spec.command_id,
+                                    &spec.transfer_id,
+                                    &shared,
+                                )
+                                .await;
                                 release_slot_guard(&mut slot_guard);
-                                drop(stage_lock);
                                 // If a Cancel command already arrived while winding down, finish cleanly.
                                 if let Ok(ControlCommand::Cancel { writer_epoch, reply }) = cmd_rx.try_recv() {
-                                    cleanup_transfer_files(&stage_path, &chunks_path, &lock_path, &manifest_path);
+                                    cleanup_transfer_files(&stage_path, &chunks_path, &manifest_path);
+                                    drop(stage_lock);
                                     let state = finalize_state(
                                         &shared,
                                         TransferPhase::Cancelled,
@@ -944,13 +1368,13 @@ impl TransferWorker {
                                     let _ = reply.send(TransferResponse::Ok { state: state.clone() });
                                     break Ok(state);
                                 }
-                                let _ = remove_if_present(&lock_path);
-                                // P1 #4: Preserve `.part` and `.chunks` on transient errors so
+                                // Preserve `.part` and `.chunks` on transient errors so
                                 // `weft-ingest::Staging::recover()` resumes from the exact verified
                                 // block offset on retry. Only discard untrusted read suffixes.
                                 if error.is_untrusted_read() {
                                     discard_untrusted_stage(&stage_path, &chunks_path, read_start);
                                 }
+                                drop(stage_lock);
                                 {
                                     let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                                     guard.state.state = TransferPhase::Failed;
@@ -964,8 +1388,11 @@ impl TransferWorker {
                                         } => {
                                             guard.state.error = Some(message.clone());
                                             guard.state.error_code = Some(code.clone());
-                                            guard.state.retry_after = retry_after.clone();
+                                            guard.state.error_retry_after = retry_after.clone();
                                             guard.state.error_details = details.clone();
+                                        }
+                                        TransferError::Fenced { .. } => {
+                                            guard.state.error_code = Some("fenced".into());
                                         }
                                         TransferError::Integrity(_) => {
                                             guard.state.error_code = Some("source_changed".into());
@@ -989,10 +1416,16 @@ impl TransferWorker {
                             Err(join_err) => {
                                 mark_terminating(&shared);
                                 let _ = plugin_host.close().await;
-                                cleanup_detached_routes(&shared).await;
+                                cleanup_worker_routes(
+                                    &transfers_dir,
+                                    &spec.namespace,
+                                    &spec.command_id,
+                                    &spec.transfer_id,
+                                    &shared,
+                                )
+                                .await;
                                 release_slot_guard(&mut slot_guard);
                                 drop(stage_lock);
-                                let _ = remove_if_present(&lock_path);
                                 break Err(TransferError::Plugin(format!(
                                     "transfer execution task panicked: {join_err}"
                                 )));
@@ -1008,15 +1441,17 @@ impl TransferWorker {
                         reply,
                     }) => {
                         let _ = plugin_host.close().await;
-                        cleanup_detached_routes(&shared).await;
+                        cleanup_worker_routes(
+                            &transfers_dir,
+                            &spec.namespace,
+                            &spec.command_id,
+                            &spec.transfer_id,
+                            &shared,
+                        )
+                        .await;
                         release_slot_guard(&mut slot_guard);
+                        cleanup_transfer_files(&stage_path, &chunks_path, &manifest_path);
                         drop(stage_lock);
-                        cleanup_transfer_files(
-                            &stage_path,
-                            &chunks_path,
-                            &lock_path,
-                            &manifest_path,
-                        );
                         let state = finalize_state(
                             &shared,
                             TransferPhase::Acknowledged,
@@ -1036,15 +1471,17 @@ impl TransferWorker {
                         reply,
                     }) => {
                         let _ = plugin_host.close().await;
-                        cleanup_detached_routes(&shared).await;
+                        cleanup_worker_routes(
+                            &transfers_dir,
+                            &spec.namespace,
+                            &spec.command_id,
+                            &spec.transfer_id,
+                            &shared,
+                        )
+                        .await;
                         release_slot_guard(&mut slot_guard);
+                        cleanup_transfer_files(&stage_path, &chunks_path, &manifest_path);
                         drop(stage_lock);
-                        cleanup_transfer_files(
-                            &stage_path,
-                            &chunks_path,
-                            &lock_path,
-                            &manifest_path,
-                        );
                         let state = finalize_state(
                             &shared,
                             TransferPhase::Cancelled,
@@ -1062,10 +1499,16 @@ impl TransferWorker {
                     None => {
                         mark_terminating(&shared);
                         let _ = plugin_host.close().await;
-                        cleanup_detached_routes(&shared).await;
+                        cleanup_worker_routes(
+                            &transfers_dir,
+                            &spec.namespace,
+                            &spec.command_id,
+                            &spec.transfer_id,
+                            &shared,
+                        )
+                        .await;
                         release_slot_guard(&mut slot_guard);
                         drop(stage_lock);
-                        let _ = remove_if_present(&lock_path);
                         break Err(TransferError::Invalid(
                             "control loop closed before acknowledgement".into(),
                         ));
@@ -1093,11 +1536,35 @@ async fn cleanup_detached_routes(shared: &Arc<Mutex<WorkerShared>>) {
         if let Some(route) = guard.state.detached_route.take() {
             routes.push(route);
         }
-        routes.extend(guard.extra_detached_routes.drain(..));
+        routes.append(&mut guard.extra_detached_routes);
         routes
     };
     for route in routes {
-        route.cleanup().await;
+        cleanup_detached_route(&route).await;
+    }
+}
+
+async fn cleanup_worker_routes(
+    transfers_dir: &Path,
+    namespace: &str,
+    command_id: &str,
+    transfer_id: &str,
+    shared: &Arc<Mutex<WorkerShared>>,
+) {
+    cleanup_detached_routes(shared).await;
+    let dir = transfers_dir.to_path_buf();
+    let ns = namespace.to_owned();
+    let cmd = command_id.to_owned();
+    let tid = transfer_id.to_owned();
+    let released = tokio::task::spawn_blocking(move || {
+        JobRouteOwnerRegistry::release_transfer_ref(&dir, &ns, &cmd, &tid)
+    })
+    .await
+    .ok()
+    .and_then(|res| res.ok())
+    .unwrap_or_default();
+    for route in released {
+        cleanup_detached_route(&route).await;
     }
 }
 
@@ -1156,18 +1623,13 @@ fn remove_if_present(path: &Path) -> io::Result<()> {
     }
 }
 
-fn cleanup_transfer_files(
-    stage_path: &Path,
-    chunks_path: &Path,
-    lock_path: &Path,
-    manifest_path: &Path,
-) {
+fn cleanup_transfer_files(stage_path: &Path, chunks_path: &Path, manifest_path: &Path) {
     let _ = remove_if_present(stage_path);
     let _ = remove_if_present(chunks_path);
-    let _ = remove_if_present(lock_path);
     let _ = remove_if_present(manifest_path);
 }
 
+#[allow(clippy::result_large_err)]
 fn validate_writer_epoch(
     file_store: &FileStore,
     observed_owner_epoch: u64,
@@ -1636,15 +2098,6 @@ fn ingest_error_to_transfer(error: weft_ingest::Error) -> TransferError {
     }
 }
 
-fn extract_retry_after(rpc: &connectrpc::ConnectError) -> Option<String> {
-    [rpc.response_headers(), rpc.trailers()]
-        .into_iter()
-        .flat_map(|headers| headers.get_all("retry-after"))
-        .filter_map(|value| value.to_str().ok().map(str::trim))
-        .find(|value| !value.is_empty())
-        .map(str::to_owned)
-}
-
 fn plugin_error_to_transfer(error: weft_plugin_host::Error) -> TransferError {
     match &error {
         weft_plugin_host::Error::Rpc(rpc)
@@ -1655,7 +2108,7 @@ fn plugin_error_to_transfer(error: weft_plugin_host::Error) -> TransferError {
                 .message
                 .clone()
                 .unwrap_or_else(|| rpc.to_string()),
-            retry_after: extract_retry_after(rpc),
+            retry_after: extract_all_retry_after(rpc),
             details: rpc.details.iter().map(|d| d.type_url.clone()).collect(),
         },
         weft_plugin_host::Error::CallCleanup { cause, .. }
@@ -1664,13 +2117,13 @@ fn plugin_error_to_transfer(error: weft_plugin_host::Error) -> TransferError {
         weft_plugin_host::Error::Timeout => TransferError::PluginRpc {
             code: "deadline_exceeded".into(),
             message: "plugin call deadline exceeded".into(),
-            retry_after: None,
+            retry_after: Vec::new(),
             details: Vec::new(),
         },
         weft_plugin_host::Error::Cancelled => TransferError::PluginRpc {
             code: "canceled".into(),
             message: "plugin call cancelled".into(),
-            retry_after: None,
+            retry_after: Vec::new(),
             details: Vec::new(),
         },
         weft_plugin_host::Error::Capacity => TransferError::Capacity,
@@ -1728,31 +2181,108 @@ async fn execute_plugin_transfer(
         }
     };
 
-    let endpoint = match &spec.plugin {
+    let policy_bridge =
+        PolicyBridgeClient::new(spec.policy_bridge_socket.clone(), spec.policy_slots_dir.clone());
+    let branch_id = spec
+        .branch_id
+        .clone()
+        .unwrap_or_else(|| spec.command_id.clone());
+
+    if let Some(bridge) = &policy_bridge {
+        match bridge
+            .admit_read(
+                || {
+                    shared
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .state
+                        .owner_epoch
+                },
+                spec.account_id.as_deref(),
+                &spec.plugin_id,
+                &branch_id,
+                &spec.transfer_id,
+                &cancel,
+            )
+            .await
+        {
+            Ok(()) => {}
+            Err(PolicyBridgeCallError::Denied(err)) => {
+                return Err(TransferError::PluginRpc {
+                    code: err.code,
+                    message: err.message,
+                    retry_after: err.retry_after,
+                    details: err.details,
+                });
+            }
+            Err(PolicyBridgeCallError::Fenced { epoch, message }) => {
+                return Err(TransferError::Fenced {
+                    requested_epoch: epoch,
+                    message,
+                });
+            }
+            Err(PolicyBridgeCallError::Unavailable(message)) => {
+                return Err(TransferError::Plugin(message));
+            }
+            Err(PolicyBridgeCallError::Cancelled) => {
+                return Err(TransferError::Plugin("transfer cancelled".into()));
+            }
+        }
+    }
+
+    let (endpoint, startup_timeout, shutdown_timeout) = match &spec.plugin {
         TransferPluginEndpoint::Executable {
             path,
             args,
             env,
             cwd,
         } => {
-            let verified = verify_pinned_executable(path)?;
-            let mut exec = Executable::new(verified);
-            exec.args = args.iter().map(Into::into).collect();
-            exec.env = env.iter().map(|(k, v)| (k.into(), v.into())).collect();
-            exec.cwd = cwd.clone();
-            Endpoint::Executable(exec)
+            let verified_plugin = verify_pinned_executable(path)?;
+            if spec.executor == "builtin" {
+                let mut exec = Executable::new(verified_plugin);
+                exec.args = args.iter().map(Into::into).collect();
+                exec.env = env.iter().map(|(k, v)| (k.into(), v.into())).collect();
+                exec.cwd = cwd.clone();
+                (
+                    Endpoint::Executable(exec),
+                    Duration::from_millis(spec.startup_timeout_ms),
+                    Duration::from_millis(spec.shutdown_timeout_ms),
+                )
+            } else {
+                let executor_path = spec.executor_binary.as_deref().ok_or_else(|| {
+                    TransferError::Invalid("non-builtin executor requires executor_binary".into())
+                })?;
+                let verified_executor = verify_pinned_executable(executor_path)?;
+                let mut exec = Executable::new(verified_executor);
+                exec.args.push("executor".into());
+                exec.args.push(spec.plugin_id.clone().into());
+                exec.args.push(spec.artifact.clone().into());
+                exec.args.push(verified_plugin.into_os_string());
+                exec.args.extend(args.iter().map(Into::into));
+                exec.env = env.iter().map(|(k, v)| (k.into(), v.into())).collect();
+                exec.cwd = cwd.clone();
+                (
+                    Endpoint::Executable(exec),
+                    Duration::from_millis(spec.startup_timeout_ms)
+                        .saturating_add(Duration::from_secs(5)),
+                    Duration::from_millis(spec.shutdown_timeout_ms)
+                        .saturating_add(Duration::from_secs(2)),
+                )
+            }
         }
-        TransferPluginEndpoint::DevelopmentSocket { socket_path } => {
-            Endpoint::DevelopmentSocket(socket_path.clone())
-        }
+        TransferPluginEndpoint::DevelopmentSocket { socket_path } => (
+            Endpoint::DevelopmentSocket(socket_path.clone()),
+            Duration::from_millis(spec.startup_timeout_ms),
+            Duration::from_millis(spec.shutdown_timeout_ms),
+        ),
     };
 
     let registration = Registration {
         plugin_id: spec.plugin_id.clone(),
         artifact: spec.artifact.clone(),
         endpoint,
-        startup_timeout: Duration::from_millis(spec.startup_timeout_ms),
-        shutdown_timeout: Duration::from_millis(spec.shutdown_timeout_ms),
+        startup_timeout,
+        shutdown_timeout,
     };
 
     let handle = tokio::select! {
@@ -1791,7 +2321,7 @@ async fn execute_plugin_transfer(
         _ => Vec::new(),
     };
 
-    stream_read_to_stage(
+    let result = stream_read_to_stage(
         &handle,
         &attempt,
         target,
@@ -1806,7 +2336,42 @@ async fn execute_plugin_transfer(
         &shared,
         &cancel,
     )
-    .await
+    .await;
+
+    if let Err(TransferError::PluginRpc {
+        code,
+        message,
+        retry_after,
+        details,
+    }) = &result
+        && let Some(bridge) = &policy_bridge
+        && !(cancel.is_cancelled() && code == "canceled")
+    {
+        let _ = bridge
+            .observe_read_failure(
+                || {
+                    shared
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .state
+                        .owner_epoch
+                },
+                spec.account_id.as_deref(),
+                &spec.plugin_id,
+                &branch_id,
+                &spec.transfer_id,
+                SerializedConnectError {
+                    code: code.clone(),
+                    message: message.clone(),
+                    retry_after: retry_after.clone(),
+                    details: details.clone(),
+                },
+                &cancel,
+            )
+            .await;
+    }
+
+    result
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2104,8 +2669,11 @@ impl TransferRegistry {
         };
 
         let mut live = Vec::new();
-        let mut live_sockets = std::collections::BTreeSet::new();
+        let mut live_sockets = BTreeSet::new();
+        let mut live_transfer_ids = BTreeSet::new();
+        let mut live_stage_names = BTreeSet::new();
         let mut orphan_sockets = Vec::new();
+        let mut stage_locks = Vec::new();
 
         for entry in entries {
             let entry = entry?;
@@ -2125,7 +2693,21 @@ impl TransferRegistry {
                 orphan_sockets.push(path);
                 continue;
             }
-            if !meta.is_file() || !name.ends_with(".json") || name.ends_with(".spec.json") {
+            if meta.is_file() && name.starts_with("stage-") && name.ends_with(".lock") {
+                if let Some(stage_name) = name
+                    .strip_prefix("stage-")
+                    .and_then(|rest| rest.strip_suffix(".lock"))
+                {
+                    stage_locks.push((stage_name.to_owned(), path));
+                }
+                continue;
+            }
+            if !meta.is_file()
+                || !name.ends_with(".json")
+                || name.ends_with(".spec.json")
+                || name.starts_with("route-owner-")
+                || name == "handoff-journal.json"
+            {
                 continue;
             }
             let bytes = match fs::read(&path) {
@@ -2146,6 +2728,10 @@ impl TransferRegistry {
                             | TransferPhase::ReadyToPublish
                     ) {
                         live_sockets.insert(fresh_state.socket_path.clone());
+                        live_transfer_ids.insert(fresh_state.transfer_id.clone());
+                        if !fresh_state.stage_name.is_empty() {
+                            live_stage_names.insert(fresh_state.stage_name.clone());
+                        }
                         live.push(fresh_state);
                     }
                 }
@@ -2154,11 +2740,16 @@ impl TransferRegistry {
                         && disk_state.state == TransferPhase::Starting
                     {
                         live_sockets.insert(disk_state.socket_path.clone());
+                        live_transfer_ids.insert(disk_state.transfer_id.clone());
+                        if !disk_state.stage_name.is_empty() {
+                            live_stage_names.insert(disk_state.stage_name.clone());
+                        }
                         live.push(disk_state);
                     } else if !is_pid_alive(disk_state.worker_pid) {
                         prune_dead_socket(&disk_state.socket_path);
                         if let Some(route) = disk_state.detached_route.take() {
-                            route.cleanup_blocking();
+                            cleanup_detached_route_blocking(&route);
+                            disk_state.claim_token = None;
                             let _ = write_json_atomic(&path, &disk_state);
                         }
                     }
@@ -2169,6 +2760,27 @@ impl TransferRegistry {
         for sock_path in orphan_sockets {
             if !live_sockets.contains(&sock_path) && probe_live_status(&sock_path).is_none() {
                 prune_dead_socket(&sock_path);
+            }
+        }
+
+        if let Ok(orphaned_routes) =
+            JobRouteOwnerRegistry::reconcile_dead_refs(transfers_dir, &live_transfer_ids)
+        {
+            for route in orphaned_routes {
+                cleanup_detached_route_blocking(&route);
+            }
+        }
+
+        if let Some(data_root) = transfers_dir.parent() {
+            let staging_dir = data_root.join("staging");
+            for (stage_name, lock_path) in stage_locks {
+                if !live_stage_names.contains(&stage_name)
+                    && !staging_dir.join(&stage_name).exists()
+                    && let Ok(lock) = acquire_stage_lock(&lock_path)
+                {
+                    let _ = remove_if_present(&lock_path);
+                    drop(lock);
+                }
             }
         }
 
@@ -2271,11 +2883,15 @@ mod tests {
             plugin_id: "fixture.streaming".into(),
             artifact: "v1.0.0".into(),
             executor: "builtin".into(),
+            executor_binary: None,
             account_id,
+            branch_id: None,
             subscription_item_id: None,
             run_kind: "file".into(),
             data_root: data_root.to_path_buf(),
             cas_root: cas_root.to_path_buf(),
+            policy_bridge_socket: None,
+            policy_slots_dir: None,
             capacity_ledger_dir: Some(data_root.to_path_buf()),
             capacity_limit: MAX_REGISTERED,
             slot_count: 1,
@@ -2942,6 +3558,8 @@ mod tests {
                                 &RequestCapacity::default(),
                             ));
                         err.trailers_mut()
+                            .append("retry-after", "30".parse().unwrap());
+                        err.trailers_mut()
                             .append("retry-after", "180".parse().unwrap());
                         Err(err)?;
                     }
@@ -3055,24 +3673,29 @@ mod tests {
                 ..
             } => {
                 assert_eq!(code, "resource_exhausted");
-                assert_eq!(retry_after.as_deref(), Some("180"));
+                assert_eq!(retry_after, vec!["30".to_owned(), "180".to_owned()]);
                 assert!(details.iter().any(|d| d == REQUEST_CAPACITY_DETAIL));
             }
             other => panic!("expected PluginRpc 429, got {other:?}"),
         }
 
-        // Critical P1 #4 invariant: `.part` and `.chunks` MUST be preserved on disk,
-        // and the failed manifest MUST preserve full RPC metadata.
+        // Critical invariant: `.part` and `.chunks` MUST be preserved on disk,
+        // and the failed manifest MUST preserve full RPC metadata including ALL Retry-After values
+        // without persisting claim tokens.
         assert!(stage_path.is_file(), ".part must be preserved on transient error");
         assert!(chunks_path.is_file(), ".chunks must be preserved on transient error");
         let failed_manifest: TransferState =
             serde_json::from_slice(&fs::read(&manifest_1).unwrap()).unwrap();
         assert_eq!(failed_manifest.state, TransferPhase::Failed);
+        assert_eq!(failed_manifest.claim_token, None);
         assert_eq!(
             failed_manifest.error_code.as_deref(),
             Some("resource_exhausted")
         );
-        assert_eq!(failed_manifest.retry_after.as_deref(), Some("180"));
+        assert_eq!(
+            failed_manifest.error_retry_after,
+            vec!["30".to_owned(), "180".to_owned()]
+        );
         assert!(
             failed_manifest
                 .error_details
@@ -3146,19 +3769,67 @@ mod tests {
         task_p2.await.unwrap().unwrap();
     }
 
+    #[cfg(target_os = "macos")]
+    fn test_process_start_id(pid: u32) -> Option<String> {
+        let size = std::mem::size_of::<nix::libc::proc_bsdinfo>();
+        let off_sec = std::mem::offset_of!(nix::libc::proc_bsdinfo, pbi_start_tvsec);
+        let off_usec = std::mem::offset_of!(nix::libc::proc_bsdinfo, pbi_start_tvusec);
+        let flavor = nix::libc::PROC_PIDTBSDINFO;
+        let script = format!(
+            "import ctypes, struct, sys; \
+             libc = ctypes.CDLL('/usr/lib/libSystem.B.dylib'); \
+             buf = ctypes.create_string_buffer({size}); \
+             rc = libc.proc_pidinfo({pid}, {flavor}, 0, buf, {size}); \
+             assert rc >= {size}; \
+             sec = struct.unpack_from('@Q', buf.raw, {off_sec})[0]; \
+             usec = struct.unpack_from('@Q', buf.raw, {off_usec})[0]; \
+             sys.stdout.write(f'macos:{{sec}}:{{usec}}')"
+        );
+        let out = std::process::Command::new("python3")
+            .arg("-c")
+            .arg(script)
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        String::from_utf8(out.stdout).ok().filter(|s| !s.is_empty())
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    fn test_process_start_id(pid: u32) -> Option<String> {
+        crate::rolling::common::probe_process_start_id(pid)
+    }
+
     fn spawn_dummy_detached_route(
         root: &Path,
         tag: &str,
     ) -> (DetachedRouteLease, oneshot::Receiver<()>) {
-        let route_dir = root.join(format!("route-dir-{tag}"));
-        let extra_dir = root.join(format!("route-extra-{tag}"));
+        let canonical_root = fs::canonicalize(root).unwrap();
+        let route_dir = canonical_root.join(format!("generation-{tag}"));
+        let extra_dir = canonical_root.join(format!("weft-route-{tag}"));
         ensure_private_dir(&route_dir).unwrap();
         ensure_private_dir(&extra_dir).unwrap();
+        let token = format!("tok-{tag}");
+        for dir in [&route_dir, &extra_dir] {
+            let marker = serde_json::json!({
+                "marker_token": token,
+                "trusted_root": canonical_root,
+                "directory": dir,
+            });
+            fs::write(
+                dir.join(".weft-route-generation.json"),
+                serde_json::to_vec(&marker).unwrap(),
+            )
+            .unwrap();
+        }
         fs::write(route_dir.join("marker.txt"), b"proxy-state").unwrap();
 
         let mut cmd = tokio::process::Command::new("/bin/sh");
         cmd.arg("-c")
-            .arg("exec sleep 60")
+            .arg("trap 'exit 0' TERM INT; while :; do sleep 1; done")
+            .arg("_")
+            .arg(&route_dir)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -3166,6 +3837,7 @@ mod tests {
             .kill_on_drop(false);
         let mut child = cmd.spawn().expect("spawn dummy proxy process");
         let pid = child.id().expect("dummy proxy pid");
+        let start_id = test_process_start_id(pid);
         let (exit_tx, exit_rx) = oneshot::channel();
         tokio::spawn(async move {
             let _ = child.wait().await;
@@ -3187,6 +3859,10 @@ mod tests {
             engine_pgid: Some(pid),
             directory: Some(route_dir),
             extra_socket_dir: Some(extra_dir),
+            trusted_root: Some(canonical_root),
+            marker_token: Some(token),
+            process_start_id: start_id,
+            remote_engine: None,
         };
         (lease, exit_rx)
     }
@@ -3393,5 +4069,399 @@ mod tests {
             plugin_stop.cancel();
             plugin_task.await.unwrap().unwrap();
         }
+    }
+
+    #[test]
+    fn transfer_spec_stdin_frame_roundtrip_and_id_mismatch_rejected() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_root = dir.path().join("data");
+        let cas_root = dir.path().join("cas");
+        let stage_dir = data_root.join("staging");
+        let target = Target {
+            id: "t-stdin".into(),
+            display_name: "stdin.bin".into(),
+            version: "v1".into(),
+            size: Some(64),
+            directory: false,
+            ..Default::default()
+        };
+        let spec = detached_read_spec(
+            "xfer-stdin-01",
+            "cmd-stdin",
+            "req-stdin",
+            1,
+            None,
+            None,
+            &data_root,
+            &cas_root,
+            &stage_dir,
+            test_stage_name(),
+            &dir.path().join("plugin.sock"),
+            &target,
+            0,
+            Some(64),
+            1024,
+            1,
+        );
+        let payload = serde_json::to_vec(&spec).unwrap();
+        let mut framed = Vec::new();
+        framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        framed.extend_from_slice(&payload);
+
+        let decoded =
+            TransferSpec::read_from_reader(&mut framed.as_slice(), "xfer-stdin-01").unwrap();
+        assert_eq!(decoded, spec);
+
+        let mismatch = TransferSpec::read_from_reader(&mut framed.as_slice(), "xfer-other");
+        assert!(matches!(mismatch, Err(TransferError::Invalid(_))));
+    }
+
+    #[tokio::test]
+    async fn canonical_stage_lock_blocks_concurrent_writer_with_distinct_transfer_id() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_root = dir.path().join("data");
+        let cas_root = dir.path().join("cas");
+        let stage_dir = data_root.join("staging");
+        ensure_private_dir(&data_root).unwrap();
+        ensure_private_dir(&cas_root).unwrap();
+        ensure_private_dir(&stage_dir).unwrap();
+
+        let store = FileStore::open(&cas_root).unwrap();
+        store.advance_writer_epoch(None, 1, "host-a").unwrap();
+
+        let first_chunk_sent = CancellationToken::new();
+        let release_rest = CancellationToken::new();
+        let finished = Arc::new(AtomicBool::new(false));
+        let plugin_sock = dir.path().join("plugin-stage-lock.sock");
+        let plugin_stop = weft_plugin_sdk::CancellationToken::new();
+        let plugin_listener = tokio::net::UnixListener::bind(&plugin_sock).unwrap();
+        let plugin_server = Server::new(GatedReadPlugin {
+            chunks: vec![vec![b'A'; 4096], vec![b'B'; 4096]],
+            first_chunk_sent: first_chunk_sent.clone(),
+            release_rest: release_rest.clone(),
+            finished: finished.clone(),
+        })
+        .unwrap();
+        let plugin_task = tokio::spawn({
+            let stop = plugin_stop.clone();
+            async move { plugin_server.serve(plugin_listener, stop).await }
+        });
+
+        let target = Target {
+            id: "stage-lock-target".into(),
+            display_name: "locked.bin".into(),
+            version: "v1".into(),
+            size: Some(8192),
+            directory: false,
+            ..Default::default()
+        };
+        let shared_stage_name = test_stage_name();
+        let spec_1 = detached_read_spec(
+            "xfer-stage-owner-1",
+            "cmd-stage-lock",
+            "req-stage-lock",
+            1,
+            None,
+            None,
+            &data_root,
+            &cas_root,
+            &stage_dir,
+            shared_stage_name.clone(),
+            &plugin_sock,
+            &target,
+            0,
+            Some(8192),
+            16_384,
+            1,
+        );
+        let sock_1 = spec_1.socket_path();
+        let (tx_1, mut rx_1) = watch::channel(TransferPhase::Starting);
+        let worker_1 = tokio::spawn(TransferWorker::run_with_watch(spec_1, Some(tx_1)));
+
+        first_chunk_sent.cancelled().await;
+        rx_1.wait_for(|p| *p == TransferPhase::Running)
+            .await
+            .unwrap();
+
+        // A second worker with a DIFFERENT transfer_id targeting the SAME stage_name MUST fail
+        // immediately with StageLocked instead of corrupting the stage file concurrently.
+        let spec_2 = detached_read_spec(
+            "xfer-stage-owner-2",
+            "cmd-stage-lock",
+            "req-stage-lock",
+            1,
+            None,
+            None,
+            &data_root,
+            &cas_root,
+            &stage_dir,
+            shared_stage_name.clone(),
+            &plugin_sock,
+            &target,
+            0,
+            Some(8192),
+            16_384,
+            1,
+        );
+        let err = TransferWorker::run(spec_2).await.unwrap_err();
+        assert!(
+            matches!(err, TransferError::StageLocked(_)),
+            "expected StageLocked, got {err:?}"
+        );
+        assert!(!is_stage_lock_free(&stage_lock_path(
+            &data_root,
+            &shared_stage_name
+        )));
+
+        release_rest.cancel();
+        rx_1.wait_for(|p| *p == TransferPhase::ReadyToPublish)
+            .await
+            .unwrap();
+        let mut client = TransferClient::connect(&sock_1).await.unwrap();
+        client.ack_published(1).await.unwrap();
+        worker_1.await.unwrap().unwrap();
+        assert!(is_stage_lock_free(&stage_lock_path(
+            &data_root,
+            &shared_stage_name
+        )));
+
+        plugin_stop.cancel();
+        plugin_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn job_route_owner_registry_refcounts_multi_file_workers_until_last_finishes() {
+        let dir = tempfile::tempdir().unwrap();
+        let transfers_dir = dir.path().join("transfers");
+        ensure_private_dir(&transfers_dir).unwrap();
+
+        let (lease, mut exit_rx) = spawn_dummy_detached_route(dir.path(), "multifile");
+        let route_dir = lease.directory.clone().unwrap();
+        let extra_dir = lease.extra_socket_dir.clone().unwrap();
+
+        let ids: BTreeSet<String> = ["xfer-file-1".to_owned(), "xfer-file-2".to_owned()]
+            .into_iter()
+            .collect();
+        let immediate = JobRouteOwnerRegistry::register_job_route(
+            &transfers_dir,
+            "trove",
+            "cmd-multifile",
+            lease.clone(),
+            ids,
+        )
+        .unwrap();
+        assert!(immediate.is_none());
+
+        // Worker 1 finishes: shared proxy MUST NOT be cleaned up yet.
+        let released_1 = JobRouteOwnerRegistry::release_transfer_ref(
+            &transfers_dir,
+            "trove",
+            "cmd-multifile",
+            "xfer-file-1",
+        )
+        .unwrap();
+        assert!(released_1.is_empty());
+        assert!(exit_rx.try_recv().is_err());
+        assert!(route_dir.exists());
+
+        // Worker 2 finishes: refcount hits 0 -> returns lease ONCE for cleanup.
+        let released_2 = JobRouteOwnerRegistry::release_transfer_ref(
+            &transfers_dir,
+            "trove",
+            "cmd-multifile",
+            "xfer-file-2",
+        )
+        .unwrap();
+        assert_eq!(released_2.len(), 1);
+        assert_eq!(released_2[0].lease.lease_id, lease.lease.lease_id);
+        cleanup_detached_route(&released_2[0]).await;
+
+        tokio::time::timeout(Duration::from_secs(5), exit_rx)
+            .await
+            .expect("shared proxy must exit once final worker releases ref")
+            .unwrap();
+        assert!(!route_dir.exists());
+        assert!(!extra_dir.exists());
+    }
+
+    #[tokio::test]
+    async fn detached_transfer_enforces_policy_bridge_admission_and_reports_failures() {
+        use crate::rolling::policy_bridge::{
+            PolicyBridgeHandler, PolicyBridgeRequest, PolicyBridgeResponse, PolicyBridgeServer,
+        };
+        use futures::future::BoxFuture;
+
+        struct RecordingPolicyBridge {
+            deny_admit: AtomicBool,
+            admitted: Mutex<Vec<(u64, Option<String>, String, String, String)>>,
+            observed: Mutex<Vec<(u64, String, Vec<String>)>>,
+        }
+
+        impl PolicyBridgeHandler for RecordingPolicyBridge {
+            fn handle(&self, request: PolicyBridgeRequest) -> BoxFuture<'_, PolicyBridgeResponse> {
+                let response = match request {
+                    PolicyBridgeRequest::AdmitRead {
+                        epoch,
+                        account_id,
+                        provider_id,
+                        branch_id,
+                        transfer_id,
+                    } => {
+                        self.admitted.lock().unwrap().push((
+                            epoch,
+                            account_id,
+                            provider_id,
+                            branch_id,
+                            transfer_id,
+                        ));
+                        if self.deny_admit.load(Ordering::Acquire) {
+                            PolicyBridgeResponse::Denied {
+                                error: SerializedConnectError {
+                                    code: "resource_exhausted".into(),
+                                    message: "account held".into(),
+                                    retry_after: vec!["60".into()],
+                                    details: vec![REQUEST_CAPACITY_DETAIL.into()],
+                                },
+                            }
+                        } else {
+                            PolicyBridgeResponse::Admitted
+                        }
+                    }
+                    PolicyBridgeRequest::ObserveReadFailure {
+                        epoch,
+                        transfer_id,
+                        error,
+                        ..
+                    } => {
+                        self.observed
+                            .lock()
+                            .unwrap()
+                            .push((epoch, transfer_id, error.retry_after));
+                        PolicyBridgeResponse::Observed
+                    }
+                };
+                Box::pin(async move { response })
+            }
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let data_root = dir.path().join("data");
+        let cas_root = dir.path().join("cas");
+        let stage_dir = data_root.join("staging");
+        ensure_private_dir(&data_root).unwrap();
+        ensure_private_dir(&cas_root).unwrap();
+        ensure_private_dir(&stage_dir).unwrap();
+
+        let store = FileStore::open(&cas_root).unwrap();
+        store.advance_writer_epoch(None, 2, "host-b").unwrap();
+
+        let bridge_sock = data_root.join("policy-bridge.sock");
+        let bridge_stop = CancellationToken::new();
+        let handler = Arc::new(RecordingPolicyBridge {
+            deny_admit: AtomicBool::new(true),
+            admitted: Mutex::new(Vec::new()),
+            observed: Mutex::new(Vec::new()),
+        });
+        let bridge_task =
+            PolicyBridgeServer::bind(&bridge_sock, handler.clone(), bridge_stop.clone()).unwrap();
+
+        let target = Target {
+            id: "policy-target".into(),
+            display_name: "policy.bin".into(),
+            version: "v1".into(),
+            size: Some(CHUNK_SIZE as u64 * 2),
+            directory: false,
+            ..Default::default()
+        };
+
+        let account_uuid = uuid::Uuid::now_v7().to_string();
+
+        // Case 1: Denied admission fails closed BEFORE invoking plugin!
+        let mut denied_spec = detached_read_spec(
+            "xfer-policy-denied",
+            "cmd-policy-1",
+            "req-policy-1",
+            1,
+            None,
+            Some(account_uuid.clone()),
+            &data_root,
+            &cas_root,
+            &stage_dir,
+            test_stage_name(),
+            &dir.path().join("missing-plugin.sock"),
+            &target,
+            0,
+            target.size,
+            CHUNK_SIZE as u64 * 4,
+            2,
+        );
+        denied_spec.branch_id = Some("ws-1".into());
+        denied_spec.policy_bridge_socket = Some(bridge_sock.clone());
+
+        let err = TransferWorker::run(denied_spec).await.unwrap_err();
+        match err {
+            TransferError::PluginRpc {
+                code, retry_after, ..
+            } => {
+                assert_eq!(code, "resource_exhausted");
+                assert_eq!(retry_after, vec!["60".to_owned()]);
+            }
+            other => panic!("expected denied PluginRpc, got {other:?}"),
+        }
+        assert_eq!(handler.admitted.lock().unwrap().len(), 1);
+        assert!(handler.observed.lock().unwrap().is_empty());
+
+        // Case 2: Admitted read that hits mid-stream 429 reports ALL Retry-After values immediately.
+        handler.deny_admit.store(false, Ordering::Release);
+        let plugin_sock = dir.path().join("plugin-policy-429.sock");
+        let plugin_stop = weft_plugin_sdk::CancellationToken::new();
+        let plugin_listener = tokio::net::UnixListener::bind(&plugin_sock).unwrap();
+        let plugin_server = Server::new(InterruptingResumePlugin {
+            payload: vec![b'Z'; CHUNK_SIZE * 2],
+            fail_after_bytes: Some(CHUNK_SIZE),
+            observed_requests: Arc::new(Mutex::new(Vec::new())),
+        })
+        .unwrap();
+        let plugin_task = tokio::spawn({
+            let stop = plugin_stop.clone();
+            async move { plugin_server.serve(plugin_listener, stop).await }
+        });
+
+        let mut fail_spec = detached_read_spec(
+            "xfer-policy-fail",
+            "cmd-policy-2",
+            "req-policy-2",
+            1,
+            None,
+            Some(account_uuid),
+            &data_root,
+            &cas_root,
+            &stage_dir,
+            test_stage_name(),
+            &plugin_sock,
+            &target,
+            0,
+            target.size,
+            CHUNK_SIZE as u64 * 4,
+            2,
+        );
+        fail_spec.branch_id = Some("ws-1".into());
+        fail_spec.policy_bridge_socket = Some(bridge_sock.clone());
+
+        let _ = TransferWorker::run(fail_spec).await.unwrap_err();
+        let observed = handler.observed.lock().unwrap().clone();
+        assert_eq!(
+            observed,
+            vec![(
+                2,
+                "xfer-policy-fail".to_owned(),
+                vec!["30".to_owned(), "180".to_owned()]
+            )]
+        );
+
+        plugin_stop.cancel();
+        plugin_task.await.unwrap().unwrap();
+        bridge_stop.cancel();
+        bridge_task.await.unwrap().unwrap();
     }
 }

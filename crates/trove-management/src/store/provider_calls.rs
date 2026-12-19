@@ -51,6 +51,22 @@ impl ActiveHolds {
             .collect()
     }
 
+    fn live_calls_for(
+        &self,
+        workspace: &str,
+        provider: &str,
+        account: &str,
+    ) -> Vec<Arc<ProviderCalls>> {
+        self.live_calls()
+            .into_iter()
+            .filter(|calls| {
+                calls.workspace == workspace
+                    && calls.provider == provider
+                    && calls.account == account
+            })
+            .collect()
+    }
+
     fn scope(&self, key: &str) -> Option<Arc<AccountScope>> {
         self.0
             .lock()
@@ -121,6 +137,45 @@ impl ManagementStore {
         let holds = records::list_active_provider_holds(&self.connection, now).await?;
         self.active_holds.hydrate_entries(holds, now);
         Ok(())
+    }
+
+    /// Return all currently live `ProviderCalls` handles attached to `(workspace, provider, account)`.
+    pub(crate) fn live_provider_calls_for(
+        &self,
+        workspace: &str,
+        provider: &str,
+        account: &str,
+    ) -> Vec<Arc<ProviderCalls>> {
+        self.active_holds
+            .live_calls_for(workspace, provider, account)
+    }
+
+    /// Check whether `(workspace, provider, account)` currently has an active
+    /// provider hold in memory or SQL, returning the remaining wait in milliseconds.
+    pub(crate) async fn check_account_hold(
+        &self,
+        workspace: &str,
+        provider: &str,
+        account: &str,
+    ) -> Result<Option<i64>> {
+        let key = records::provider_hold_key(workspace, provider, account)?;
+        let now = self.now_ms();
+        let mut deadline = self
+            .active_holds
+            .scope(&key)
+            .map(|scope| scope.deadline.load(Ordering::Acquire))
+            .unwrap_or(0);
+        if let Some(sql_until) =
+            records::provider_hold_until(&self.connection, workspace, provider, account).await?
+        {
+            deadline = deadline.max(sql_until);
+            if sql_until > now {
+                let scope = self.active_holds.attach(key, now);
+                scope.deadline.fetch_max(sql_until, Ordering::AcqRel);
+            }
+        }
+        let remaining = deadline.saturating_sub(now);
+        Ok((remaining > 0).then_some(remaining))
     }
 
     /// Drain all live `ProviderCalls` hold writes and close open non-detached
@@ -203,6 +258,10 @@ impl ProviderCalls {
         self.diagnostics
             .register(&self.provider, metadata.diagnostics);
         Ok(())
+    }
+
+    pub(crate) fn has_open_window(&self) -> bool {
+        self.usage.lock().expect("provider usage").is_some()
     }
 
     pub(crate) async fn drain(&self) -> Result<()> {

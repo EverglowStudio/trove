@@ -10,6 +10,7 @@
 
 mod common;
 pub mod ingress;
+pub mod policy_bridge;
 pub mod supervisor;
 pub mod transfer;
 
@@ -18,12 +19,19 @@ pub use ingress::{
     IngressError, IngressHandoffResult, IngressHandoffState, IngressRequest, IngressResponse,
     IngressStatus, IngressSwitchResult, PersistedIngressState, SlotEndpoints,
 };
+pub use policy_bridge::{
+    PolicyBridgeCallError, PolicyBridgeClient, PolicyBridgeHandler, PolicyBridgeRequest,
+    PolicyBridgeResponse, PolicyBridgeServer, SerializedConnectError, extract_all_retry_after,
+    parse_error_code,
+};
 pub use supervisor::{
-    SpawnResult, SupervisorError, SupervisorRequest, SupervisorResponse, SupervisorStatus,
-    TransferSummary, WorkerSupervisor, WorkerSupervisorClient, WorkerSupervisorConfig,
+    RouteEngineLaunchSpec, SpawnResult, SpawnedRouteEngine, SupervisorError, SupervisorRequest,
+    SupervisorResponse, SupervisorRouteEngineLauncher, SupervisorStatus, TransferSummary,
+    WorkerSupervisor, WorkerSupervisorClient, WorkerSupervisorConfig,
 };
 pub use transfer::{
-    TransferClient, TransferError, TransferOperation, TransferPhase, TransferPluginEndpoint,
-    TransferRegistry, TransferRequest, TransferResponse, TransferSpec, TransferState,
-    TransferWorker,
+    JobRouteOwnerEntry, JobRouteOwnerRegistry, TransferClient, TransferError, TransferOperation,
+    TransferPhase, TransferPluginEndpoint, TransferRegistry, TransferRequest, TransferResponse,
+    TransferSpec, TransferState, TransferWorker, acquire_stage_lock, cleanup_detached_route,
+    cleanup_detached_route_blocking, is_stage_lock_free, stage_lock_path,
 };

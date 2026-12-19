@@ -9,7 +9,8 @@
 //! `peer_sync`), and `SCM_RIGHTS` `Ingress` hot self-replacement.
 
 use super::{
-    BuildArtifact, IsolatedEnv, TOKEN, WAIT, WORKSPACE_ID,
+    BuildArtifact, IsolatedEnv, TOKEN, WAIT, WORKSPACE_ID, assert_no_spec_json_files,
+    assert_worker_uses_spec_stdin,
     http_source::{LocalHttpSource, fill_deterministic_bytes},
     is_pid_alive,
     probes::{ProbeConfig, ProbeHarness},
@@ -61,7 +62,7 @@ pub async fn run() {
         .and_then(|v| v.parse().ok())
         .unwrap_or(DEFAULT_LARGE_BYTES);
     assert!(
-        large_bytes >= 4 * 1024 * 1024 && large_bytes % 8 == 0,
+        large_bytes >= 4 * 1024 * 1024 && large_bytes.is_multiple_of(8),
         "TROVE_ROLLING_LARGE_BYTES must be >= 4 MiB and divisible by 8"
     );
     let quarter_bytes = large_bytes / 4;
@@ -73,7 +74,7 @@ pub async fn run() {
     let http_source = LocalHttpSource::start().await;
     let s1_path = format!("/file/{S1_FILE_ID}");
     let s2_path = format!("/file/{S2_FILE_ID}");
-    let s1_gate = http_source.add_stream(&s1_path, 0xA11CE_5101, large_bytes, quarter_bytes);
+    let s1_gate = http_source.add_stream(&s1_path, 0x000A_11CE_5101, large_bytes, quarter_bytes);
     let s2_gate = http_source.add_stream(
         &s2_path,
         0xB0B_5202,
@@ -380,6 +381,9 @@ pub async fn run() {
     assert_eq!(st_at_25.worker_pid, s1_worker_pid);
     assert_eq!(st_at_25.state, TransferPhase::Running);
     assert!(st_at_25.bytes_received >= quarter_bytes);
+    // P0 #1: verify zero `.spec.json` credential files on disk and `--spec-stdin` argv.
+    assert_no_spec_json_files(&env.data_root);
+    assert_worker_uses_spec_stdin(s1_worker_pid, &spawned_s1.transfer_id);
 
     // 6) TRANSITION 1: Host A -> Host B rolling upgrade (`epoch_a -> epoch_b`) with S1 at 25%!
     let t_upgrade_start = Instant::now();
@@ -1061,6 +1065,7 @@ async fn wait_host_inflight_zero(env: &IsolatedEnv, slot: &str) {
     .unwrap_or_else(|_| panic!("timed out waiting for host `{slot}` inflight_requests == 0"));
 }
 
+#[allow(dead_code)]
 pub async fn seed_running_job_for_transfer(
     pg_store: &Arc<Store>,
     node_id: &str,
@@ -1170,11 +1175,15 @@ pub fn build_read_transfer_spec(
         plugin_id: PROVIDER_ID.into(),
         artifact: PROVIDER_ARTIFACT_V1.into(),
         executor: "builtin".into(),
+        executor_binary: None,
+        branch_id: Some(WORKSPACE_ID.to_owned()),
         account_id,
         subscription_item_id,
         run_kind: run_kind.to_owned(),
         data_root: data_root.to_path_buf(),
         cas_root: cas_root.to_path_buf(),
+        policy_bridge_socket: Some(data_root.join("policy-bridge.sock")),
+        policy_slots_dir: None,
         capacity_ledger_dir: Some(data_root.to_path_buf()),
         capacity_limit: 64,
         slot_count: 1,

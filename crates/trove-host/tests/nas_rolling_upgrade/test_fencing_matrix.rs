@@ -7,7 +7,7 @@
 //! 4. Lost worker completion notification (`ReadyToPublish` with no host attached -> Host B
 //!    discovers, seals & publishes exactly once; duplicate settlement is a strict idempotent no-op)
 //!    + P0 #1 / P1 #7 transient first-publish failure preservation & single valid retry releasing
-//!    the worker and capacity slot.
+//!      the worker and capacity slot.
 //! 5. Pre-cutover rate-limit / 429 / `Retry-After` / `ProviderHold` + open `ProviderWindow` +
 //!    `dispatch_fenced` external paid op preservation across A -> B cutover.
 //! 6. P1 #1 Deletion suppression & ownership conflict across cutover (ZERO origin HTTP reads
@@ -32,22 +32,26 @@
 
 use super::{
     IngressEndpoints, IsolatedEnv, ManagedChild, TOKEN, WAIT, WORKSPACE_ID,
+    assert_no_spec_json_files, assert_worker_uses_spec_stdin,
     http_source::{LocalHttpSource, RouteGate, fill_deterministic_bytes, hex_lower},
     is_pid_alive,
     probes::{build_tls_connector, connect_tls_h2},
     provider::{
         P1_EXCL_1080_BYTES, P1_EXCL_1080_ID, P1_EXCL_ORIG_BYTES, P1_EXCL_ORIG_ID,
-        P1_EXCL_TRIGGER_BYTES, P1_EXCL_TRIGGER_ID, P1_EXCLUSION_SUB_TARGET, P1_LOST_NOTIFY_BYTES,
-        P1_LOST_NOTIFY_ID, P1_POST_429_FILE_BYTES, P1_POST_429_FILE_ID,
-        P1_POST_429_SIBLING_SUB_TARGET, P1_POST_429_SUB_TARGET, P1_RESUME_FILE_BYTES,
-        P1_RESUME_FILE_ID, P1_SECONDARY_TAKEOVER_BYTES, P1_SECONDARY_TAKEOVER_ID,
-        P1_UNACK_PRESERVE_BYTES, P1_UNACK_PRESERVE_ID, PROVIDER_ARTIFACT_V1, PROVIDER_ID,
-        RATE_LIMIT_SUB_TARGET, external_format, write_plugins_manifest_with_extra_env,
+        P1_EXCL_TRIGGER_BYTES, P1_EXCL_TRIGGER_ID, P1_EXCLUSION_SUB_TARGET,
+        P1_HELD_READ_FILE_BYTES, P1_HELD_READ_FILE_ID, P1_LOST_NOTIFY_BYTES, P1_LOST_NOTIFY_ID,
+        P1_POST_429_FILE_BYTES, P1_POST_429_FILE_ID, P1_POST_429_SIBLING_SUB_TARGET,
+        P1_POST_429_SUB_TARGET, P1_RESUME_FILE_BYTES, P1_RESUME_FILE_ID,
+        P1_SECONDARY_TAKEOVER_BYTES, P1_SECONDARY_TAKEOVER_ID, P1_UNACK_PRESERVE_BYTES,
+        P1_UNACK_PRESERVE_ID, P1_UNWIND_FILE_BYTES, P1_UNWIND_FILE_ID, PROVIDER_ARTIFACT_V1,
+        PROVIDER_ID, RATE_LIMIT_SUB_TARGET, external_format,
+        write_plugins_manifest_with_extra_env,
     },
     space, stream_file_hashes,
     test_continuous_upgrade::{
-        connect_transfer_with_retry, wait_source_completed, wait_source_sent, wait_supervisor_idle,
-        wait_supervisor_transfer_for_command, wait_transfer_bytes,
+        build_read_transfer_spec, connect_transfer_with_retry, wait_source_completed,
+        wait_source_sent, wait_supervisor_idle, wait_supervisor_transfer_for_command,
+        wait_transfer_bytes,
     },
     uuid,
 };
@@ -77,7 +81,7 @@ use trove_core::library::{
 };
 use trove_host::{
     nas_rollout::Command as RolloutCmd,
-    rolling::{TransferPhase, WorkerSupervisorClient},
+    rolling::{TransferPhase, TransferPluginEndpoint, TransferState, WorkerSupervisorClient},
 };
 use trove_management::{
     ManagementStore,
@@ -115,6 +119,8 @@ const EXCL_1080_SEED: u64 = 0xE0C1_1080;
 const EXCL_TRIGGER_SEED: u64 = 0xE0C1_7777;
 const RESUME_SEED: u64 = 0x4E50_1234;
 const POST_429_SEED: u64 = 0x4290_5678;
+const HELD_READ_SEED: u64 = 0x4E1D_1010;
+const UNWIND_SEED: u64 = 0x0505_ACED;
 const SECONDARY_TAKEOVER_SEED: u64 = 0x5EC0_9ABC;
 
 struct ActiveHostState {
@@ -175,6 +181,18 @@ pub async fn run() {
         P1_POST_429_FILE_BYTES,
         64 * 1024,
     );
+    let _held_read_gate = http_source.add_stream(
+        format!("/file/{P1_HELD_READ_FILE_ID}"),
+        HELD_READ_SEED,
+        P1_HELD_READ_FILE_BYTES,
+        P1_HELD_READ_FILE_BYTES,
+    );
+    let unwind_gate = http_source.add_stream(
+        format!("/file/{P1_UNWIND_FILE_ID}"),
+        UNWIND_SEED,
+        P1_UNWIND_FILE_BYTES,
+        256 * 1024,
+    );
     let secondary_gate = http_source.add_stream(
         format!("/file/{P1_SECONDARY_TAKEOVER_ID}"),
         SECONDARY_TAKEOVER_SEED,
@@ -197,7 +215,7 @@ pub async fn run() {
         "ROLLING_READ_LOG".into(),
         read_log_path.to_string_lossy().into_owned(),
     );
-    let (plugins_file, _provider_wrapper) = write_plugins_manifest_with_extra_env(
+    let (plugins_file, provider_wrapper) = write_plugins_manifest_with_extra_env(
         plugin_temp.path(),
         &http_source.base_url(),
         32 * 1024 * 1024,
@@ -1017,16 +1035,21 @@ pub async fn run() {
     .await;
 
     // =========================================================================
-    // 8) P1 #5 — Post-cutover 429 cooldown E2E (persist, defer sibling, restart)
+    // 8) P1 #5 / P0 #1 / P1 #10 / P1 #11 — Post-cutover multi-value Retry-After
+    //    (0 + 180 -> 180s max), zero .spec.json + --spec-stdin, and PolicyBridge
+    //    account hold + stale-epoch fencing blocking detached Read before fetch
     // =========================================================================
     let (next_active, post_cutover_hold_ms) =
         verify_p1_5_post_cutover_429_cooldown_and_restart(
             &env,
             &store_b,
+            &cas_root,
             &current_exe,
+            &provider_wrapper,
             &sup_sock,
             &http_source,
             &fail_once_dir,
+            &read_log_path,
             &node_id,
             &mut sup_client,
             post_429_gate,
@@ -1060,6 +1083,25 @@ pub async fn run() {
         &current_exe,
         &sup_sock,
         &node_id,
+        active,
+    )
+    .await;
+
+    // =========================================================================
+    // 10b) Stage 2 P1 #5 — Failed `handoff_prepare` unwind reconciles & completes
+    //      a detached transfer instead of stranding it
+    // =========================================================================
+    active = verify_stage2_failed_handoff_prepare_unwind_completes_transfer(
+        &env,
+        &store_b,
+        &cas_root,
+        &current_exe,
+        &sup_sock,
+        &http_source,
+        &fail_once_dir,
+        &node_id,
+        &mut sup_client,
+        unwind_gate,
         active,
     )
     .await;
@@ -1163,6 +1205,10 @@ pub async fn run() {
             "resume_verified_offset_bytes": resume_verified_offset,
             "post_cutover_429_cooldown_persisted_and_deferred": true,
             "post_cutover_hold_until_ms": post_cutover_hold_ms,
+            "multi_value_retry_after_max_preserved": true,
+            "policy_bridge_account_hold_blocked_detached_read_before_fetch": true,
+            "zero_spec_json_and_spec_stdin_verified": true,
+            "failed_handoff_prepare_unwind_completed_transfer": true,
             "secondary_takeover_crash_reclaimed_and_settled_once": true,
             "first_publish_failure_preserved_and_retried_once": true,
             "private_account_sync_across_two_handoffs_verified": true,
@@ -1690,10 +1736,13 @@ async fn verify_p1_4_mid_transfer_disconnect_and_verified_offset_resume(
 async fn verify_p1_5_post_cutover_429_cooldown_and_restart(
     env: &IsolatedEnv,
     store: &Arc<Store>,
+    cas_root: &Path,
     current_exe: &Path,
+    provider_wrapper: &Path,
     sup_sock: &Path,
     http_source: &LocalHttpSource,
     fail_once_dir: &Path,
+    read_log_path: &Path,
     node_id: &str,
     sup_client: &mut WorkerSupervisorClient,
     post_429_gate: RouteGate,
@@ -1747,6 +1796,13 @@ async fn verify_p1_5_post_cutover_429_cooldown_and_restart(
         "p1-post-429-file 64 KiB",
     )
     .await;
+
+    // Stage 2 P0 #1: While the detached transfer is live on Host A, verify ZERO `.spec.json`
+    // credential files exist anywhere under `data_root` AND worker uses `--spec-stdin`!
+    assert_no_spec_json_files(&env.data_root);
+    let live_429_workers = sup_client.status().await.expect("supervisor status").transfers;
+    assert_eq!(live_429_workers.len(), 1);
+    assert_worker_uses_spec_stdin(live_429_workers[0].pid, &live_429_workers[0].transfer_id);
     drop(mgmt_a);
 
     // Cut over Host A -> Host B FIRST while `sub_main` is in-flight (ZERO 429 yet)!
@@ -1760,6 +1816,7 @@ async fn verify_p1_5_post_cutover_429_cooldown_and_restart(
         "sha256:matrix-p1-5-host-b",
     )
     .await;
+    assert_no_spec_json_files(&env.data_root);
 
     // Assert NO ProviderHold exists yet for `acct_p1_5` right after cutover!
     assert!(
@@ -1769,10 +1826,11 @@ async fn verify_p1_5_post_cutover_429_cooldown_and_restart(
         "P1 #5: ProviderHold must NOT exist before post-cutover 429 fires"
     );
 
-    // NOW trigger 429 (`Retry-After: 180` + `REQUEST_CAPACITY_DETAIL`) on the adopted
-    // subscription running on Host B!
+    // Stage 2 P1 #11: NOW trigger 429 with MULTIPLE `retry-after` trailers (`"0"` FIRST,
+    // then `"180"`) + `REQUEST_CAPACITY_DETAIL` on the adopted subscription on Host B!
+    // Must preserve the longer `180s` hold instead of truncating to the first `0` value!
     let marker_429 = fail_once_dir.join(format!("{P1_POST_429_FILE_ID}.429"));
-    fs::write(&marker_429, b"1").expect("plant post-cutover 429 marker");
+    fs::write(&marker_429, b"0,180").expect("plant post-cutover multi-value Retry-After 429 marker");
     post_429_gate.release_all();
 
     let mgmt_b = rpc::connect(&env.slots_dir.join(&host_b.slot).join("management.sock"))
@@ -1790,15 +1848,16 @@ async fn verify_p1_5_post_cutover_429_cooldown_and_restart(
     );
     wait_supervisor_idle(sup_client).await;
 
-    // Verify ProviderHold is durably persisted in PG with >= 120s future deadline!
+    // Verify ProviderHold is durably persisted in PG with >= 120s future deadline
+    // (proving multi-value `Retry-After: 0` + `180` preserved the longer 180s hold)!
     let now_ms = current_epoch_ms();
     let hold_until_ms =
         read_provider_hold_until(store.connection(), WORKSPACE_ID, PROVIDER_ID, &acct_p1_5)
             .await
-            .expect("P1 #5: post-cutover 429 must persist ProviderHold in PG");
+            .expect("P1 #5 / P1 #11: post-cutover 429 must persist ProviderHold in PG");
     assert!(
         hold_until_ms >= now_ms + 120_000,
-        "P1 #5: expected ProviderHold >= 120s ahead, got {}ms",
+        "P1 #11: multi-value Retry-After (0, 180) must preserve >= 120s ProviderHold, got {}ms",
         hold_until_ms - now_ms
     );
 
@@ -1896,6 +1955,146 @@ async fn verify_p1_5_post_cutover_429_cooldown_and_restart(
         "P1 #5: deferred sibling must still have 0 runs after Host B restart"
     );
 
+    // Stage 2 P1 #10: Prove `DataCallPolicy` account hold blocks a detached `TransferWorker`
+    // Read via live `PolicyBridge` BEFORE provider fetch (0 provider reads, 0 HTTP requests)!
+    let count_provider_reads_for = |target: &str| -> usize {
+        fs::read_to_string(read_log_path)
+            .unwrap_or_default()
+            .lines()
+            .filter(|l| l.trim() == target)
+            .count()
+    };
+    let held_http_path = format!("/file/{P1_HELD_READ_FILE_ID}");
+    assert_eq!(count_provider_reads_for(P1_HELD_READ_FILE_ID), 0);
+    assert_eq!(
+        http_source
+            .log_snapshot()
+            .requests_for_path(&held_http_path)
+            .len(),
+        0
+    );
+
+    let held_xfer_id = format!("xfer-p1-10-held-{}", uuid());
+    let mut held_spec = build_read_transfer_spec(
+        &held_xfer_id,
+        &uuid(),
+        "p1-10-held-worker",
+        None,
+        &env.data_root,
+        cas_root,
+        provider_wrapper,
+        &http_source.base_url(),
+        &held_http_path,
+        P1_HELD_READ_FILE_ID,
+        P1_HELD_READ_FILE_BYTES,
+        st_restarted.writer_epoch,
+        Some(acct_p1_5.clone()),
+        None,
+        "file",
+    );
+    held_spec.policy_bridge_socket = Some(env.data_root.join("policy-bridge.sock"));
+    held_spec.policy_slots_dir = Some(env.slots_dir.clone());
+    if let TransferPluginEndpoint::Executable { env: plugin_env, .. } = &mut held_spec.plugin {
+        plugin_env.insert(
+            "ROLLING_READ_LOG".into(),
+            read_log_path.to_string_lossy().into_owned(),
+        );
+    }
+    let held_manifest = held_spec.manifest_path();
+    let _ = sup_client
+        .spawn_transfer(held_spec)
+        .await
+        .expect("spawn detached TransferWorker against held account");
+    wait_supervisor_idle(sup_client).await;
+    assert_no_spec_json_files(&env.data_root);
+
+    let held_state: TransferState = serde_json::from_slice(
+        &fs::read(&held_manifest).expect("read P1 #10 denied transfer manifest"),
+    )
+    .expect("parse P1 #10 denied transfer manifest");
+    assert_eq!(
+        held_state.state,
+        TransferPhase::Failed,
+        "P1 #10: detached Read under active account hold must fail immediately: {held_state:?}"
+    );
+    assert_eq!(
+        held_state.error_code.as_deref(),
+        Some("resource_exhausted"),
+        "P1 #10: PolicyBridge account hold denial must surface resource_exhausted: {held_state:?}"
+    );
+    assert!(
+        !held_state.error_retry_after.is_empty(),
+        "P1 #10: PolicyBridge account hold denial must propagate retry-after: {held_state:?}"
+    );
+    assert_eq!(
+        count_provider_reads_for(P1_HELD_READ_FILE_ID),
+        0,
+        "P1 #10: detached Read under active account hold MUST be blocked BEFORE provider fetch!"
+    );
+    assert_eq!(
+        http_source
+            .log_snapshot()
+            .requests_for_path(&held_http_path)
+            .len(),
+        0,
+        "P1 #10: origin HTTP server MUST receive 0 requests for held detached Read!"
+    );
+    let _ = fs::remove_file(&held_manifest);
+
+    // Stage 2 P1 #10 (stale-epoch check): A stale-epoch detached worker MUST be fenced by
+    // `PolicyBridge` BEFORE provider fetch too!
+    let stale_xfer_id = format!("xfer-p1-10-stale-{}", uuid());
+    let mut stale_spec = build_read_transfer_spec(
+        &stale_xfer_id,
+        &uuid(),
+        "p1-10-stale-worker",
+        None,
+        &env.data_root,
+        cas_root,
+        provider_wrapper,
+        &http_source.base_url(),
+        &held_http_path,
+        P1_HELD_READ_FILE_ID,
+        P1_HELD_READ_FILE_BYTES,
+        st_restarted.writer_epoch.saturating_sub(1),
+        None,
+        None,
+        "file",
+    );
+    stale_spec.policy_bridge_socket = Some(env.data_root.join("policy-bridge.sock"));
+    stale_spec.policy_slots_dir = Some(env.slots_dir.clone());
+    if let TransferPluginEndpoint::Executable { env: plugin_env, .. } = &mut stale_spec.plugin {
+        plugin_env.insert(
+            "ROLLING_READ_LOG".into(),
+            read_log_path.to_string_lossy().into_owned(),
+        );
+    }
+    let stale_manifest = stale_spec.manifest_path();
+    let _ = sup_client
+        .spawn_transfer(stale_spec)
+        .await
+        .expect("spawn stale-epoch detached TransferWorker");
+    wait_supervisor_idle(sup_client).await;
+    let stale_state: TransferState = serde_json::from_slice(
+        &fs::read(&stale_manifest).expect("read stale-epoch fenced transfer manifest"),
+    )
+    .expect("parse stale-epoch fenced transfer manifest");
+    assert_eq!(stale_state.state, TransferPhase::Failed);
+    assert_eq!(
+        stale_state.error_code.as_deref(),
+        Some("fenced"),
+        "P1 #10: stale-epoch PolicyBridge AdmitRead must fail closed with fenced: {stale_state:?}"
+    );
+    assert_eq!(count_provider_reads_for(P1_HELD_READ_FILE_ID), 0);
+    assert_eq!(
+        http_source
+            .log_snapshot()
+            .requests_for_path(&held_http_path)
+            .len(),
+        0
+    );
+    let _ = fs::remove_file(&stale_manifest);
+
     // Disable both P1 #5 subscriptions so background scheduler remains quiet.
     for id in [&sub_main.key.item_id, &sub_sibling.key.item_id] {
         let _ = mgmt_restarted
@@ -1921,6 +2120,229 @@ async fn verify_p1_5_post_cutover_429_cooldown_and_restart(
         },
         hold_after_restart_ms,
     )
+}
+
+/// Stage 2 P1 #5: Prove that a non-fenced failure inside `handoff_prepare` (AFTER
+/// `management.prepare_handoff_for_host` detached a live `TransferWorker` and storage was
+/// temporarily fenced ReadOnly) triggers `unwind_failed_handoff_prepare`, restores Active
+/// ownership, re-attaches & adopts the surviving transfer, and completes + publishes it ONCE
+/// instead of stranding it!
+#[allow(clippy::too_many_arguments)]
+async fn verify_stage2_failed_handoff_prepare_unwind_completes_transfer(
+    env: &IsolatedEnv,
+    store: &Arc<Store>,
+    cas_root: &Path,
+    current_exe: &Path,
+    sup_sock: &Path,
+    http_source: &LocalHttpSource,
+    fail_once_dir: &Path,
+    node_id: &str,
+    sup_client: &mut WorkerSupervisorClient,
+    unwind_gate: RouteGate,
+    active: ActiveHostState,
+) -> ActiveHostState {
+    let slot = active.slot.clone();
+    let _ = env
+        .rollout_cli(
+            Some(&env.slot_platform_socket(&slot)),
+            &["host-demote"],
+            true,
+        )
+        .await;
+    active.child.stop_graceful(WAIT).await;
+
+    let fail_marker = fail_once_dir.join("fail-handoff-prepare-once.flag");
+    let fail_marker_str = fail_marker.to_string_lossy().into_owned();
+    let (host, _) = env
+        .spawn_test_rolling_host_with_extra_env(
+            current_exe,
+            &slot,
+            false,
+            "sha256:matrix-p1-5-unwind-host",
+            Some(sup_sock),
+            5,
+            &[(
+                "TROVE_TEST_FAIL_HANDOFF_PREPARE_ONCE_FILE",
+                fail_marker_str.as_str(),
+            )],
+        )
+        .await;
+    let st_before = env.host_status(&slot).await;
+    assert_eq!(st_before.role, "active");
+    assert!(st_before.holds_root_lock);
+    let host_epoch = st_before.writer_epoch;
+
+    let mgmt = rpc::connect(&env.slots_dir.join(&slot).join("management.sock"))
+        .await
+        .expect("connect management.sock for P1 #5 unwind");
+    let source_id = uuid();
+    mgmt.mutate(api::Mutation {
+        command_id: uuid(),
+        expected_revision: 0,
+        record: Some(api::Record {
+            value: Some(record::Value::Source(Box::new(api::Source {
+                id: source_id.clone(),
+                workspace_id: WORKSPACE_ID.into(),
+                provider: PROVIDER_ID.into(),
+                remote_id: P1_UNWIND_FILE_ID.into(),
+                execution_node_id: node_id.to_owned(),
+                label: "P1 #5 Unwind Source".into(),
+                entry_name: "p1-unwind-file.bin".into(),
+                enabled: true,
+                ..Default::default()
+            }))),
+            ..Default::default()
+        })
+        .into(),
+        ..Default::default()
+    })
+    .await
+    .expect("register P1 #5 unwind source");
+
+    let cmd_unwind = uuid();
+    mgmt.submit_job(api::Submit {
+        start: Some(false),
+        command_id: cmd_unwind.clone(),
+        source_id,
+        artifact: PROVIDER_ARTIFACT_V1.into(),
+        max_file_bytes: P1_UNWIND_FILE_BYTES,
+        ..Default::default()
+    })
+    .await
+    .expect("submit P1 #5 unwind job");
+    mgmt.start_job(api::Start {
+        command_id: cmd_unwind.clone(),
+        account_id: None,
+        anonymous: true,
+        return_on_admission: true,
+        route: Some(api::RouteChoice {
+            selection: Some(api::route_choice::Selection::Direct(true)),
+            ..Default::default()
+        })
+        .into(),
+        ..Default::default()
+    })
+    .await
+    .expect("start P1 #5 unwind job");
+
+    let spawned = wait_supervisor_transfer_for_command(sup_client, &cmd_unwind).await;
+    let worker_pid = spawned.pid;
+    let mut xfer = connect_transfer_with_retry(&spawned.socket_path).await;
+    let unwind_path = format!("/file/{P1_UNWIND_FILE_ID}");
+    wait_source_sent(
+        http_source,
+        &unwind_path,
+        &unwind_gate,
+        256 * 1024,
+        "p1-unwind-file 50%",
+    )
+    .await;
+    let _ = wait_transfer_bytes(&mut xfer, 256 * 1024).await;
+    assert_no_spec_json_files(&env.data_root);
+    assert_worker_uses_spec_stdin(worker_pid, &spawned.transfer_id);
+
+    // Arm one-shot non-fenced failure inside `handoff_prepare`'s `prepare_tail`
+    // (AFTER `management.prepare_handoff_for_host` detaches the running transfer AND
+    // `fence_all_readonly()` fences storage!) and invoke `host-handoff-prepare`.
+    fs::write(&fail_marker, b"1").expect("arm one-shot handoff_prepare failure marker");
+    let _ = env
+        .rollout_cli(
+            Some(&env.slot_platform_socket(&slot)),
+            &["host-handoff-prepare", "30000"],
+            false,
+        )
+        .await;
+    assert!(
+        !fail_marker.exists(),
+        "P1 #5: one-shot handoff_prepare fault marker must have been consumed"
+    );
+
+    // Host MUST have unwound cleanly back to Active with root lock held, same writer epoch,
+    // and adopted_transfers >= 1 reconciling the live detached worker!
+    let st_unwound = env.host_status(&slot).await;
+    assert_eq!(
+        st_unwound.role, "active",
+        "P1 #5: failed handoff_prepare must unwind back to Active role: {st_unwound:?}"
+    );
+    assert!(
+        st_unwound.holds_root_lock,
+        "P1 #5: unwound host must still hold exclusive host.lock"
+    );
+    assert_eq!(
+        st_unwound.writer_epoch, host_epoch,
+        "P1 #5: unwound host must retain its writer_epoch"
+    );
+    assert!(
+        st_unwound.adopted_transfers >= 1,
+        "P1 #5: unwound host must reconcile & adopt the in-flight detached transfer: {st_unwound:?}"
+    );
+    assert!(
+        is_pid_alive(worker_pid),
+        "P1 #5: detached TransferWorker must survive failed handoff_prepare unwind"
+    );
+    let st_xfer = xfer.status().await.expect("unwind transfer status");
+    assert_eq!(st_xfer.worker_pid, worker_pid);
+    assert_eq!(st_xfer.state, TransferPhase::Running);
+    drop(xfer);
+
+    // Release gate -> the unwound host MUST complete & publish the detached transfer ONCE
+    // (NOT strand it in PG/staging)!
+    unwind_gate.release_all();
+    wait_source_completed(http_source, &unwind_path, &unwind_gate, "p1-unwind complete").await;
+    wait_supervisor_idle(sup_client).await;
+
+    let job_key = JobKey {
+        namespace: "trove".into(),
+        command_id: cmd_unwind,
+    };
+    let settled = tokio::time::timeout(WAIT, async {
+        loop {
+            if let Ok(found) = JobStore::new(store).query(&job_key).await
+                && let Ok(full) = found.into_full()
+                && matches!(full.state, JobState::Completed | JobState::Failed)
+            {
+                return full;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .expect("P1 #5: detached transfer must complete after handoff_prepare unwind (not stranded!)");
+    assert_eq!(
+        settled.state,
+        JobState::Completed,
+        "P1 #5: unwound detached transfer must complete cleanly: {settled:?}"
+    );
+    assert_eq!(settled.published_files, 1);
+    assert_eq!(settled.published_bytes, P1_UNWIND_FILE_BYTES);
+
+    // Exact 1 HTTP GET (never restarted!) and exact CAS SHA-256 + BLAKE3 match!
+    let snap = http_source.log_snapshot();
+    let reqs = snap.requests_for_path(&unwind_path);
+    assert_eq!(
+        reqs.len(),
+        1,
+        "P1 #5: unwound transfer must finish over its original single HTTP GET: {reqs:?}"
+    );
+    assert!(reqs[0].completed);
+    let expected_sha = reqs[0].sha256.as_ref().expect("unwind sha256");
+    let expected_b3 = reqs[0].blake3.as_ref().expect("unwind blake3");
+    let cas_path = cas_object_path(cas_root, expected_b3);
+    assert!(cas_path.is_file(), "missing CAS object for unwound transfer");
+    let (cas_len, cas_sha, cas_b3) = stream_file_hashes(&cas_path);
+    assert_eq!(cas_len, P1_UNWIND_FILE_BYTES);
+    assert_eq!(&cas_sha, expected_sha);
+    assert_eq!(&cas_b3, expected_b3);
+    assert_no_spec_json_files(&env.data_root);
+    drop(mgmt);
+
+    ActiveHostState {
+        child: host,
+        slot,
+        epoch: st_unwound.writer_epoch,
+        instance_id: st_unwound.instance_id,
+        has_retained_fault: false,
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1990,7 +2412,7 @@ async fn verify_p1_6_secondary_takeover_crash_between_pg_and_update_lease(
     let (host_b_crashed, _) = env
         .spawn_test_rolling_host(
             current_exe,
-            &host_b_slot,
+            host_b_slot,
             true,
             "sha256:matrix-p1-6-crashed-host-b",
             Some(sup_sock),
@@ -2230,7 +2652,7 @@ async fn verify_p1_8_private_account_rpc_across_two_handoffs(
     let (host_2_child, _) = env
         .spawn_test_rolling_host(
             current_exe,
-            &slot_2,
+            slot_2,
             true,
             "sha256:matrix-p1-8-handoff-1",
             Some(sup_sock),
@@ -2239,7 +2661,7 @@ async fn verify_p1_8_private_account_rpc_across_two_handoffs(
     let epoch_n_str = host_1.epoch.to_string();
     let promoted_2 = env
         .rollout_cli(
-            Some(&env.slot_platform_socket(&slot_2)),
+            Some(&env.slot_platform_socket(slot_2)),
             &[
                 "host-promote",
                 "--expected-prev-epoch",
@@ -2299,7 +2721,7 @@ async fn verify_p1_8_private_account_rpc_across_two_handoffs(
         .await;
     assert_eq!(sw_2["active_slot"], slot_2);
 
-    let mgmt_2 = rpc::connect(&env.slots_dir.join(&slot_2).join("management.sock"))
+    let mgmt_2 = rpc::connect(&env.slots_dir.join(slot_2).join("management.sock"))
         .await
         .expect("connect slot_2 management.sock");
     let peer_2 = Client::peer(&tls_url, &env.tls_cert_string, TOKEN)
@@ -2357,7 +2779,7 @@ async fn verify_p1_8_private_account_rpc_across_two_handoffs(
     // Handoff 2: epoch N+1 -> N+2 (`slot_2` demotes [stays alive], `slot_1` re-promotes!)
     // =========================================================================
     let demoted_2 = env
-        .rollout_cli(Some(&env.slot_platform_socket(&slot_2)), &["host-demote"], true)
+        .rollout_cli(Some(&env.slot_platform_socket(slot_2)), &["host-demote"], true)
         .await;
     assert_eq!(demoted_2["role"], "demoted");
 
@@ -2557,7 +2979,7 @@ async fn verify_p1_9_original_host_repromotion_reloads_disabled_direct(
     let (host_b, _) = env
         .spawn_test_rolling_host(
             current_exe,
-            &slot_b,
+            slot_b,
             true,
             "sha256:matrix-p1-9-host-b",
             Some(sup_sock),
@@ -2566,7 +2988,7 @@ async fn verify_p1_9_original_host_repromotion_reloads_disabled_direct(
     let epoch_a_str = host_a.epoch.to_string();
     let promoted_b = env
         .rollout_cli(
-            Some(&env.slot_platform_socket(&slot_b)),
+            Some(&env.slot_platform_socket(slot_b)),
             &[
                 "host-promote",
                 "--expected-prev-epoch",
@@ -2584,7 +3006,7 @@ async fn verify_p1_9_original_host_repromotion_reloads_disabled_direct(
         .to_owned();
     assert_eq!(promoted_b["writer_epoch"], epoch_b);
 
-    let mgmt_b = rpc::connect(&env.slots_dir.join(&slot_b).join("management.sock"))
+    let mgmt_b = rpc::connect(&env.slots_dir.join(slot_b).join("management.sock"))
         .await
         .expect("connect Host B management.sock for P1 #9");
     mgmt_b
@@ -2614,7 +3036,7 @@ async fn verify_p1_9_original_host_repromotion_reloads_disabled_direct(
     // Demote and stop Host B cleanly.
     drop(mgmt_b);
     let _ = env
-        .rollout_cli(Some(&env.slot_platform_socket(&slot_b)), &["host-demote"], true)
+        .rollout_cli(Some(&env.slot_platform_socket(slot_b)), &["host-demote"], true)
         .await;
     host_b.stop_graceful(WAIT).await;
 

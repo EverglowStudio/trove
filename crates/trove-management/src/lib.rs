@@ -89,7 +89,8 @@ pub use runtime::subscription_pull;
 #[cfg(unix)]
 pub use runtime::versions::{
     DiscoverySourceStats, DiscoveryStats, DiscoveryStatsRow, ExecutorVersion, ExecutorVersions,
-    PluginCapacity, PluginInput, PluginVersion, PluginVersions, StartupTimings,
+    PluginCapacity, PluginInput, PluginVersion, PluginVersionIndex, PluginVersionIndexEntry,
+    PluginVersions, StartupTimings,
 };
 #[cfg(unix)]
 pub use runtime::{
@@ -98,7 +99,7 @@ pub use runtime::{
     OwnerLifecycle, PluginCacheSnapshot, PluginHealth, PluginObserver, provider_views_from_plugins,
 };
 #[cfg(unix)]
-pub use store::ManagementStore;
+pub use store::{ManagementStore, jobs::JobBindingInfo};
 
 #[cfg(unix)]
 pub use store::records::{

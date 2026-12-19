@@ -2717,16 +2717,15 @@ impl ManagementStore {
                 if let Some(until) =
                     records::provider_hold_until(&tx, &row.workspace_id, &row.provider_id, &account)
                         .await?
+                    && until > now
                 {
-                    if until > now {
-                        self.observe_provider_hold(
-                            &row.workspace_id,
-                            &row.provider_id,
-                            &account,
-                            until,
-                        )?;
-                        return Ok(false);
-                    }
+                    self.observe_provider_hold(
+                        &row.workspace_id,
+                        &row.provider_id,
+                        &account,
+                        until,
+                    )?;
+                    return Ok(false);
                 }
                 // A remote pull's binding targets the publisher, not its assignee.
                 let kind = RunKind::recovery(

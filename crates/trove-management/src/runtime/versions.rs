@@ -79,6 +79,55 @@ pub struct PluginVersion {
     pub blockers: Vec<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginVersionIndexEntry {
+    pub plugin_id: String,
+    pub artifact: String,
+    pub release: String,
+    pub current: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginVersionIndex {
+    pub executor: String,
+    pub executors: BTreeSet<String>,
+    pub entries: Vec<PluginVersionIndexEntry>,
+}
+
+impl PluginVersionIndex {
+    /// Read and validate `plugin-versions.json` using `trove-management`'s
+    /// authoritative index schema.
+    pub fn read_file(path: &Path) -> Result<Self> {
+        let bytes = fs::read(path)?;
+        let index: Index = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+        index.validate()?;
+        Ok(Self {
+            executor: index.executor,
+            executors: index.executors,
+            entries: index
+                .entries
+                .into_iter()
+                .map(|entry| PluginVersionIndexEntry {
+                    plugin_id: entry.key.0,
+                    artifact: entry.key.1,
+                    release: entry.release,
+                    current: entry.current,
+                })
+                .collect(),
+        })
+    }
+
+    /// Look up the sealed release name for `(plugin_id, artifact)`, returning
+    /// `None` for base/unversioned entries or missing keys.
+    pub fn release_for(&self, plugin_id: &str, artifact: &str) -> Option<&str> {
+        self.entries
+            .iter()
+            .find(|entry| entry.plugin_id == plugin_id && entry.artifact == artifact)
+            .map(|entry| entry.release.as_str())
+            .filter(|release| !release.is_empty())
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {

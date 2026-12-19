@@ -16,6 +16,7 @@ pub type HandoffRouteSink = Arc<
     dyn Fn(weft_ingest::JobKey, DetachedRouteLease) -> BoxFuture<'static, ()> + Send + Sync,
 >;
 
+#[allow(clippy::large_enum_variant)]
 enum LocalRunOutcome {
     Record(JobRecord),
     HandedOff,

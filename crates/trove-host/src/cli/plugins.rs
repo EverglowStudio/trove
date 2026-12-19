@@ -297,6 +297,15 @@ pub fn load_nas_release_transfer_endpoint(
     Ok((registration.plugin_id, registration.artifact, endpoint))
 }
 
+/// Load and verify a sealed NAS executor release executable by its 64-char SHA-256 digest.
+#[cfg(feature = "nas")]
+pub fn load_nas_executor_binary(
+    plugins_file: &Path,
+    version: &str,
+) -> trove_management::Result<PathBuf> {
+    release::load_executor(plugins_file, version)
+}
+
 fn regular_file(path: &Path) -> Result<()> {
     if !path.is_absolute() || !std::fs::metadata(path)?.is_file() {
         return Err(Error::Invalid("absolute regular startup file required"));

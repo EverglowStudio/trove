@@ -163,7 +163,7 @@ async fn dispatch(
     submitted: Option<&JobRecord>,
     pending: &mut BTreeMap<String, TaskTrackerToken>,
     known_pending_projections: Option<bool>,
-    mut failed_generations: Option<&mut std::collections::BTreeSet<(String, String, String)>>,
+    failed_generations: Option<&mut std::collections::BTreeSet<(String, String, String)>>,
 ) -> Result<bool> {
     if binding.request.incremental.is_some() {
         return Ok(false);
@@ -262,7 +262,7 @@ async fn dispatch(
         // Historical recovery bindings stay `"stored"` at boot until an
         // actively recoverable job actually needs them, then load on demand.
         if manager.ensure_binding_generation(binding).await.is_err() {
-            if let Some(failed) = failed_generations.as_deref_mut() {
+            if let Some(failed) = failed_generations {
                 failed.insert(gen_key);
             }
             return Ok(did_work);
