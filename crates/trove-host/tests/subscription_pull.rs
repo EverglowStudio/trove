@@ -814,3 +814,303 @@ async fn assigned_mac_delivers_over_tls_and_replays_after_expiry_and_compaction(
     Arc::try_unwrap(db).ok().unwrap().close().await.unwrap();
     logging.close().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_cas_subscription_pull_receiver_rejects_unauthorized_other_workspace_blob() {
+    use trove_host::{Config, TroveHost, platform_router_for_workspace};
+    use weft_core::{
+        CancellationToken,
+        client::Client,
+        files::{FileClient, FileError, FileRemote},
+        items::{ApplyItems, ItemContentKind, ItemMutation, ItemSpaceKey},
+        lan::{LanConfig, LanFileAccess, serve_lan_service},
+    };
+
+    const WS_B: &str = "pull-shared-ws-b";
+    const NAS_TOKEN_A: &str = "pull-shared-cas-nas-a-token-0123456789abcdef012345";
+    const NAS_TOKEN_B: &str = "pull-shared-cas-nas-b-token-0123456789abcdef012345";
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let path = dir.path();
+    let host_cfg = |name: &str| Config {
+        files: weft_file_host::Config {
+            data_root: path.join(name),
+            log_filter: "error".into(),
+            ingest: weft_ingest::Config {
+                provider_capacity: Default::default(),
+                lease_ms: 10_000,
+                call_timeout: Duration::from_secs(30),
+                max_staging_bytes: 16 * 1024 * 1024,
+            },
+        },
+        routes: None,
+    };
+
+    let nas_host = TroveHost::initialize(host_cfg("nas")).await.unwrap();
+    let mac_host = TroveHost::initialize(host_cfg("mac")).await.unwrap();
+    let nas_owner = nas_host.files().owner();
+    let mac_owner = mac_host.files().owner();
+    let nas_cas = nas_host.files().files().store();
+    let manager = nas_host.management();
+    let ingest = nas_host.files().ingest();
+
+    // (a) Workspace B holds `secret_b` in NAS's shared CAS and binds it Ready in WS_B.
+    let secret_bytes = b"workspace-b-secret-blob-in-nas-shared-cas".to_vec();
+    let secret_path = path.join("secret-b.bin");
+    std::fs::write(&secret_path, &secret_bytes).unwrap();
+    let secret_manifest = nas_cas.import_file(&secret_path).unwrap();
+    let space_a = ItemSpaceKey {
+        app_id: "trove".into(),
+        workspace_id: SCOPE.into(),
+    };
+    let space_b = ItemSpaceKey {
+        app_id: "trove".into(),
+        workspace_id: WS_B.into(),
+    };
+    let created_b = nas_owner
+        .item_apply(ApplyItems {
+            space: space_b.clone(),
+            command_id: uuid::Uuid::now_v7().to_string(),
+            expected_version: None,
+            mutations: vec![ItemMutation::Create {
+                temp_id: "b".into(),
+                kind: ItemContentKind::File,
+                types: Vec::new(),
+                title: "secret-b.bin".into(),
+                properties: Default::default(),
+                file: Some(ItemFile {
+                    hash: secret_manifest.hash.clone(),
+                    size: secret_manifest.size,
+                    media_type: "application/octet-stream".into(),
+                }),
+            }],
+        })
+        .await
+        .unwrap()
+        .created_items;
+    nas_owner
+        .item_mark_local_ready(space_b.clone(), created_b["b"].clone())
+        .await
+        .unwrap();
+    assert!(!nas_owner
+        .item_has_ready_file_hash(space_a.clone(), secret_manifest.hash.clone())
+        .await
+        .unwrap());
+
+    // Register provider on NAS and enable direct route so scheduler emits a delegated assignment.
+    let authorized_path = path.join("authorized.bin");
+    std::fs::write(&authorized_path, b"legit-payload").unwrap();
+    let (plugin_stop, plugin_task) =
+        register(&manager, path.join("nas-plugin.sock"), &authorized_path, false, None).await;
+    manager
+        .enable_route(trove_management::api::RouteEnable {
+            node_id: "direct".into(),
+            enabled: true,
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+    // (b) Mac staging TLS endpoint rejects `secret_manifest.hash` (only allows an unrelated hash).
+    let mac_stage = FileStore::open(path.join("mac-stage-cas")).unwrap();
+    let mac_authorized = mac_stage.import_file(&authorized_path).unwrap();
+    let mac_tls = Tls::new(MAC_FILES);
+    let mac_listen = listen().await;
+    let mac_port = mac_listen.local_addr().unwrap().port();
+    let allowed_hash_rpc = mac_authorized.hash.clone();
+    let allowed_hash_ticket = mac_authorized.hash.clone();
+    let mac_access = LanFileAccess::with_authorizers(
+        mac_stage.clone(),
+        Arc::new(move |_ctx, hash| {
+            let ok = hash == allowed_hash_rpc;
+            Box::pin(async move {
+                if ok {
+                    Ok(Some("staged-only".into()))
+                } else {
+                    Err(ConnectError::permission_denied(
+                        "blob is not staged for this subscription delivery",
+                    ))
+                }
+            })
+        }),
+        Arc::new(move |hash, scope| {
+            let ok = hash == allowed_hash_ticket && scope == Some("staged-only");
+            Box::pin(async move { ok })
+        }),
+    );
+    let stop = CancellationToken::new();
+    let mac_server = tokio::spawn(serve_lan_service(
+        mac_listen,
+        weft_core::rpc::configured_service(router(&mac_owner)),
+        stop.clone(),
+        mac_tls.config().with_files(mac_access),
+    ));
+
+    // Start real `subscription_pull::Receiver` on NAS + workspace-scoped LAN file servers for WS_A & WS_B.
+    let receiver = Receiver::new(
+        manager.clone(),
+        nas_owner.clone(),
+        SCOPE.into(),
+        mac_owner.identity().into(),
+        WORKER,
+        mac_tls.client(mac_port),
+    )
+    .unwrap();
+    let nas_tls = Tls::new(LIBRARY);
+    let nas_listen = listen().await;
+    let nas_port = nas_listen.local_addr().unwrap().port();
+    let nas_server = tokio::spawn(serve_lan_service(
+        nas_listen,
+        weft_core::rpc::configured_service(receiver.register(router(&nas_owner))),
+        stop.clone(),
+        nas_tls.config(),
+    ));
+
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let cert_pem = cert.pem();
+    let key_pem = signing_key.serialize_pem();
+    let lan_a = LanConfig::from_pem(cert_pem.as_bytes(), key_pem.as_bytes(), NAS_TOKEN_A)
+        .unwrap()
+        .with_workspace_files(nas_cas.clone(), nas_owner.clone(), "trove", SCOPE);
+    let lan_b = LanConfig::from_pem(cert_pem.as_bytes(), key_pem.as_bytes(), NAS_TOKEN_B)
+        .unwrap()
+        .with_workspace_files(nas_cas.clone(), nas_owner.clone(), "trove", WS_B);
+    let file_listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let file_url_a = format!("https://{}", file_listener_a.local_addr().unwrap());
+    let file_listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let file_url_b = format!("https://{}", file_listener_b.local_addr().unwrap());
+    let file_server_a = tokio::spawn(serve_lan_service(
+        file_listener_a,
+        weft_core::rpc::configured_service(platform_router_for_workspace(
+            nas_owner.clone(),
+            SCOPE,
+            Arc::new(|_| Ok(())),
+        )),
+        stop.clone(),
+        lan_a,
+    ));
+    let file_server_b = tokio::spawn(serve_lan_service(
+        file_listener_b,
+        weft_core::rpc::configured_service(platform_router_for_workspace(
+            nas_owner.clone(),
+            WS_B,
+            Arc::new(|_| Ok(())),
+        )),
+        stop.clone(),
+        lan_b,
+    ));
+
+    // Create subscription in WS_A (`SCOPE`) and advance to a file delivery targeting `secret_manifest`!
+    let _sub = ensure(&manager, mac_owner.identity(), "shared-cas-attack").await;
+    manager.start_scheduler(SCOPE);
+    let pull = PullClient::new(
+        nas_tls.client(nas_port),
+        SCOPE.into(),
+        nas_owner.identity().into(),
+        WORKER,
+    )
+    .unwrap();
+    let assignment = claim(&pull).await;
+    assert!(matches!(pull.next(&assignment.proof).await.unwrap(), PullWork::Root));
+    let root_target = source(&entry("shared-cas-attack", 0));
+    pull.record(&assignment.proof, &PullUpdate::Root(root_target.clone()))
+        .await
+        .unwrap();
+    let PullWork::Directory { target: dir_target, .. } =
+        pull.next(&assignment.proof).await.unwrap()
+    else {
+        panic!("expected root directory work");
+    };
+    let forged_target = source(&entry("shared-cas-attack/stolen.bin", secret_manifest.size));
+    pull.record(
+        &assignment.proof,
+        &PullUpdate::Page {
+            directory: dir_target.key(),
+            cursor: Vec::new(),
+            next_cursor: Vec::new(),
+            targets: vec![forged_target.clone()],
+            checkpoints: Vec::new(),
+            candidate_checkpoint: Vec::new(),
+            confirmed_skips: 0,
+            skip_counts: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    let PullWork::File {
+        target,
+        parent_item_id,
+        name,
+    } = pull.next(&assignment.proof).await.unwrap()
+    else {
+        panic!("expected file work");
+    };
+    pull.record(&assignment.proof, &PullUpdate::Resolved(target.clone()))
+        .await
+        .unwrap();
+
+    // (c) Deliver pointing at Workspace B's `(hash, size)` already present in NAS shared CAS:
+    //     Receiver MUST check remote Mac authorization, fail closed with PermissionDenied, and NOT publish!
+    let forged_delivery = assignment.file_delivery(
+        &target,
+        parent_item_id,
+        name,
+        ItemFile {
+            hash: secret_manifest.hash.clone(),
+            size: secret_manifest.size,
+            media_type: "application/octet-stream".into(),
+        },
+    );
+    let err = pull
+        .deliver(&assignment.proof, &forged_delivery)
+        .await
+        .expect_err("subscription_pull receiver must fail closed on unauthorized shared-CAS hit");
+    assert_eq!(err.code, ErrorCode::PermissionDenied);
+
+    // Target MUST NOT have been published and WS_A MUST NOT have Ready access to WS_B's blob!
+    assert!(
+        ingest
+            .jobs()
+            .target(&assignment.proof.key, &target.key())
+            .await
+            .unwrap()
+            .publication
+            .is_none(),
+        "forged shared-CAS delivery must not publish any item"
+    );
+    assert!(!nas_owner
+        .item_has_ready_file_hash(space_a, secret_manifest.hash.clone())
+        .await
+        .unwrap());
+
+    let client_a = Client::peer(&file_url_a, &cert_pem, NAS_TOKEN_A).unwrap();
+    let (ta, ca) = client_a.connection().unwrap();
+    let files_a = FileClient::new(ta, ca);
+    assert!(matches!(
+        files_a.manifest(&secret_manifest.hash).await,
+        Err(FileError::Remote(ref e)) if e.code == ErrorCode::PermissionDenied
+    ));
+
+    let client_b = Client::peer(&file_url_b, &cert_pem, NAS_TOKEN_B).unwrap();
+    let (tb, cb) = client_b.connection().unwrap();
+    let files_b = FileClient::new(tb, cb);
+    assert_eq!(
+        files_b.manifest(&secret_manifest.hash).await.unwrap(),
+        secret_manifest
+    );
+
+    client_a.close().await;
+    client_b.close().await;
+    stop.cancel();
+    let _ = file_server_a.await;
+    let _ = file_server_b.await;
+    let _ = nas_server.await;
+    let _ = mac_server.await;
+    plugin_stop.cancel();
+    let _ = plugin_task.await;
+    drop(receiver);
+    drop(pull);
+    mac_host.close().await.unwrap();
+    nas_host.close().await.unwrap();
+}

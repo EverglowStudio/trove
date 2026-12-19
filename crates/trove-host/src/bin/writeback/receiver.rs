@@ -260,19 +260,58 @@ impl Worker {
             item_id: request.receipt.canonical_item_id.clone(),
         };
         let expected = &request.receipt.file;
+        let expected_manifest = Manifest {
+            hash: expected.hash.clone(),
+            size: expected.size,
+        };
         // Do not persist SelectFile(true): its automatic worker can resume on
         // reopen before this role's expected-node/generation probe. Fixed CAS
         // receive uses the same ManagedFiles queue for current AND old versions.
         self.stage(Stage::Verifying);
-        if !self.verify(expected).await? {
+        let local_verified = self.verify(expected).await?;
+        // Never blindly trust a local shared-CAS hit from another workspace:
+        // unless this exact destination workspace already holds a live authorized
+        // Ready File Item for `expected.hash`, verify directly against the source
+        // peer's `FileService::Manifest` before reusing local CAS OR downloading.
+        let workspace_owns_ready = self
+            .owner
+            .item_has_ready_file_hash(request.space.clone(), expected.hash.clone())
+            .await?;
+        let remote = if !workspace_owns_ready || !local_verified {
+            Some(fixed_file_remote(client.clone(), expected_manifest.clone())?)
+        } else {
+            None
+        };
+        if !workspace_owns_ready {
+            if !local_verified {
+                self.stage(Stage::Receiving);
+            }
+            let remote = remote.as_ref().expect("remote prepared for auth check");
+            let auth = tokio::select! { biased;
+                _ = self.stop.cancelled() => return Err(cancelled()),
+                result = remote.manifest(&expected.hash) => result,
+            };
+            match auth {
+                Ok(manifest) if manifest == expected_manifest => {}
+                Ok(_) => return Err(integrity()),
+                Err(FileError::Remote(err))
+                    if matches!(
+                        err.code,
+                        ErrorCode::PermissionDenied | ErrorCode::Unauthenticated
+                    ) =>
+                {
+                    return Err(weft_core::ConnectError::new(
+                        err.code,
+                        "writeback source file authorization denied",
+                    )
+                    .into());
+                }
+                Err(err) => return Err(err.into()),
+            }
+        }
+        if !local_verified {
             self.stage(Stage::Receiving);
-            let remote = fixed_file_remote(
-                client.clone(),
-                Manifest {
-                    hash: expected.hash.clone(),
-                    size: expected.size,
-                },
-            )?;
+            let remote = remote.expect("remote prepared for download");
             let transfer = self.files.download(remote, &expected.hash).await?;
             let cancel = transfer.cancellation_token();
             let wait = transfer.wait();

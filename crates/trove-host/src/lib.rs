@@ -370,7 +370,7 @@ impl TroveHost {
     /// Immediately revoke one previously issued UDS file workspace grant token and
     /// invalidate every `FileHttp` read ticket bound to that grant.
     pub fn revoke_file_grant(&self, token: &str) -> bool {
-        let Some(scope) = self.file_grants.revoke_token(token) else {
+        let Some(scopes) = self.file_grants.revoke_token(token) else {
             return false;
         };
         if let Some(file_http) = self
@@ -379,7 +379,9 @@ impl TroveHost {
             .expect("Trove host file_http")
             .as_ref()
         {
-            file_http.revoke_scope(&scope);
+            for scope in &scopes {
+                file_http.revoke_scope(scope);
+            }
         }
         true
     }
@@ -387,7 +389,7 @@ impl TroveHost {
     /// Immediately revoke all UDS file grants for `workspace_id` and invalidate
     /// every `FileHttp` read ticket bound to those grants.
     pub fn revoke_file_workspace(&self, workspace_id: &str) -> usize {
-        let scopes = self.file_grants.revoke_workspace(workspace_id);
+        let (revoked_grants, scopes) = self.file_grants.revoke_workspace(workspace_id);
         if let Some(file_http) = self
             .file_http
             .lock()
@@ -399,7 +401,7 @@ impl TroveHost {
             }
             file_http.revoke_scope(workspace_id);
         }
-        scopes.len()
+        revoked_grants
     }
 
     /// Immediately invalidate all issued UDS `FileHttp` read tickets for `hash`

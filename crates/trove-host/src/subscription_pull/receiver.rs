@@ -9,6 +9,7 @@ use trove_management::{
 };
 use weft_core::{
     files::{FileError, Manifest, fixed_file_remote},
+    items::ItemSpaceKey,
     managed_files::{ManagedFileError, ManagedFiles},
     service::Owner,
 };
@@ -16,6 +17,7 @@ use weft_ingest::jobs::{FileDelivery, JobLeaseProof, SubmitJob};
 
 pub struct Receiver {
     management: Arc<Management>,
+    owner: Arc<Owner>,
     files: Arc<ManagedFiles>,
     workspace: String,
     node: String,
@@ -47,6 +49,7 @@ impl Receiver {
         Ok(Arc::new(Self {
             management,
             files: owner.files()?,
+            owner,
             workspace: workspace_id,
             node: mac_node_id,
             worker_token: secret(token)?,
@@ -120,14 +123,35 @@ impl Receiver {
         if matches!(admission, PullAdmission::Acknowledge(_)) {
             return Ok(admission);
         }
+        let dest_space = ItemSpaceKey {
+            app_id: "trove".into(),
+            workspace_id: self.workspace.clone(),
+        };
+        let workspace_owns_ready = self
+            .owner
+            .item_has_ready_file_hash(dest_space, expected.hash.clone())
+            .await?;
+        let remote =
+            fixed_file_remote(self.mac.clone(), expected.clone()).map_err(file_error)?;
+        // Never trust a local shared-CAS hit from another workspace: when the
+        // destination workspace does not already hold an authorized Ready File
+        // Item for this hash, require live peer identity and remote
+        // `FileService::Manifest` authorization before reusing local CAS or downloading.
+        if !workspace_owns_ready {
+            identify(&self.mac, &self.workspace, &self.node).await?;
+            let remote_manifest = remote.manifest(&expected.hash).await.map_err(file_error)?;
+            if &remote_manifest != expected {
+                return Err(ConnectError::data_loss("delivered size or hash differs"));
+            }
+        }
         match self.files.ready_path(&expected.hash).await {
             Ok(_) => {}
             Err(ManagedFileError::File(FileError::Io(e)))
                 if e.kind() == std::io::ErrorKind::NotFound =>
             {
-                identify(&self.mac, &self.workspace, &self.node).await?;
-                let remote =
-                    fixed_file_remote(self.mac.clone(), expected.clone()).map_err(file_error)?;
+                if workspace_owns_ready {
+                    identify(&self.mac, &self.workspace, &self.node).await?;
+                }
                 self.files
                     .download(remote, &expected.hash)
                     .await

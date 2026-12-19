@@ -2044,3 +2044,137 @@ async fn derived_preview_revocation_and_unused_ticket_non_revival_over_nas_lan_a
         .expect("host close timeout")
         .expect("host clean close");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn local_uds_file_grant_revocation_immediately_frees_full_ticket_quota() {
+    use weft_core::{file_http::MAX_READ_TICKETS, files::FileError};
+
+    let dir = tempfile::tempdir_in("/tmp").expect("tempdir");
+    let root = dir.path().canonicalize().expect("canonicalize");
+    let staging = root.join("staging");
+    std::fs::create_dir_all(&staging).expect("staging dir");
+
+    let host = TroveHost::initialize(host_config(root.join("host")))
+        .await
+        .expect("init host");
+
+    let ws_a = seed_workspace(
+        &host,
+        &staging,
+        WS_A,
+        "Quota Work A",
+        "quota-a.jpg",
+        b"quota-workspace-a-payload".to_vec(),
+    )
+    .await;
+    let ws_b = seed_workspace(
+        &host,
+        &staging,
+        WS_B,
+        "Quota Work B",
+        "quota-b.jpg",
+        b"quota-workspace-b-payload".to_vec(),
+    )
+    .await;
+
+    let endpoints = host.listen().expect("listen local daemon UDS");
+    let platform_sock = endpoints.platform.to_str().expect("platform sock utf8");
+
+    let grant_a1 = issue_local_file_grant(&endpoints.management, WS_A)
+        .await
+        .expect("issue grant_a1");
+    let grant_b = issue_local_file_grant(&endpoints.management, WS_B)
+        .await
+        .expect("issue grant_b");
+
+    let client_a1 =
+        Client::unix_with_headers(platform_sock, file_grant_headers(WS_A, &grant_a1).unwrap())
+            .expect("client_a1");
+    let (ta1, ca1) = client_a1.connection().unwrap();
+    let files_a1 = FileClient::new(ta1, ca1);
+
+    let client_b =
+        Client::unix_with_headers(platform_sock, file_grant_headers(WS_B, &grant_b).unwrap())
+            .expect("client_b");
+    let (tb, cb) = client_b.connection().unwrap();
+    let files_b = FileClient::new(tb, cb);
+
+    // 1. Exhaust ALL 1,024 FileHttp ticket slots under Workspace A's grant without accessing any!
+    for i in 0..MAX_READ_TICKETS {
+        files_a1
+            .open_read(&ws_a.file_hash, 300)
+            .await
+            .unwrap_or_else(|e| panic!("expected ticket #{i} under grant_a1 to succeed: {e:?}"));
+    }
+
+    // Confirm the 1,024-ticket quota is genuinely saturated (ticket #1,025 under WS_B fails Busy).
+    let saturated = files_b
+        .open_read(&ws_b.file_hash, 300)
+        .await
+        .err()
+        .expect("ticket #1025 must fail while 1024 tickets are held");
+    assert!(
+        matches!(saturated, FileError::Busy)
+            || matches!(
+                saturated,
+                FileError::Remote(ref e) if e.code == ErrorCode::ResourceExhausted
+            ),
+        "expected ResourceExhausted/Busy at full quota, got {saturated:?}"
+    );
+
+    // 2. Revoke grant_a1 WITHOUT touching any of the 1,024 unused tickets:
+    //    ALL 1,024 composite-scoped tickets must be evicted from FileHttp immediately!
+    assert!(host.revoke_file_grant(&grant_a1));
+
+    let ticket_b = files_b
+        .open_read(&ws_b.file_hash, 300)
+        .await
+        .expect("WS_B must immediately issue a ticket after revoking grant_a1");
+    let (status, body) = send_uds_file_http(&client_b, http::Method::GET, &ticket_b.path).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), ws_b.file_bytes.as_slice());
+
+    // 3. Verify bulk workspace revocation (`revoke_file_workspace`) also immediately frees
+    //    the entire remaining quota AND returns the exact revoked grant count (1, not 1024).
+    let grant_a2 = issue_local_file_grant(&endpoints.management, WS_A)
+        .await
+        .expect("issue grant_a2");
+    let client_a2 =
+        Client::unix_with_headers(platform_sock, file_grant_headers(WS_A, &grant_a2).unwrap())
+            .expect("client_a2");
+    let (ta2, ca2) = client_a2.connection().unwrap();
+    let files_a2 = FileClient::new(ta2, ca2);
+
+    // Fill the remaining 1,023 slots (since `ticket_b` occupies 1 slot).
+    for i in 0..(MAX_READ_TICKETS - 1) {
+        files_a2
+            .open_read(&ws_a.file_hash, 300)
+            .await
+            .unwrap_or_else(|e| panic!("expected ticket #{i} under grant_a2 to succeed: {e:?}"));
+    }
+    assert!(
+        files_b.open_read(&ws_b.file_hash, 300).await.is_err(),
+        "quota must be saturated again before revoke_file_workspace"
+    );
+
+    assert_eq!(
+        host.revoke_file_workspace(WS_A),
+        1,
+        "revoke_file_workspace must return exact number of revoked grants"
+    );
+    let ticket_b2 = files_b
+        .open_read(&ws_b.file_hash, 300)
+        .await
+        .expect("WS_B must immediately issue a ticket after revoke_file_workspace(WS_A)");
+    let (status, body) = send_uds_file_http(&client_b, http::Method::GET, &ticket_b2.path).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), ws_b.file_bytes.as_slice());
+
+    client_a1.close().await;
+    client_a2.close().await;
+    client_b.close().await;
+    tokio::time::timeout(DEADLINE, host.close())
+        .await
+        .expect("host close timeout")
+        .expect("host clean close");
+}

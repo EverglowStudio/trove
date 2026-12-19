@@ -10,7 +10,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 use subtle::ConstantTimeEq;
 use tracing::instrument::WithSubscriber;
@@ -26,6 +26,8 @@ use weft_file_host::FileHost;
 pub use weft_storage::pairings::PairingRoute;
 
 const MAX_FILE_WORKSPACE_GRANTS: usize = 1024;
+const MAX_TRACKED_TICKET_SCOPES_PER_GRANT: usize = 16 * 1024;
+const TICKET_SCOPE_RETENTION: Duration = Duration::from_secs(301);
 const MAX_LOCAL_CONTROL_BYTES: usize = 64 * 1024;
 const LOCAL_CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -379,6 +381,10 @@ struct GrantEntry {
     token_digest: [u8; 32],
     workspace_id: String,
     scope: String,
+    /// Exact composite `BoundLocalTicketScope` strings issued under this grant
+    /// (timestamped for expiry pruning) so grant/workspace revocation immediately
+    /// evicts every matching ticket from `FileHttp`'s bounded quota registry.
+    bound_ticket_scopes: HashMap<String, Instant>,
 }
 
 #[derive(Default)]
@@ -417,9 +423,47 @@ impl FileWorkspaceGrants {
                 token_digest,
                 workspace_id: workspace_id.to_owned(),
                 scope,
+                bound_ticket_scopes: HashMap::new(),
             },
         );
         Ok(token)
+    }
+
+    fn record_ticket_scope(&self, grant_scope: &str, composite_scope: String) -> bool {
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        let Some(digest) = state.by_scope.get(grant_scope).copied() else {
+            return false;
+        };
+        let Some(entry) = state.by_token_digest.get_mut(&digest) else {
+            return false;
+        };
+        let now = Instant::now();
+        entry
+            .bound_ticket_scopes
+            .retain(|_, seen| now.saturating_duration_since(*seen) <= TICKET_SCOPE_RETENTION);
+        if entry.bound_ticket_scopes.len() >= MAX_TRACKED_TICKET_SCOPES_PER_GRANT
+            && !entry.bound_ticket_scopes.contains_key(&composite_scope)
+            && let Some(oldest) = entry
+                .bound_ticket_scopes
+                .iter()
+                .min_by_key(|(_, seen)| **seen)
+                .map(|(k, _)| k.clone())
+        {
+            entry.bound_ticket_scopes.remove(&oldest);
+        }
+        entry.bound_ticket_scopes.insert(composite_scope, now);
+        true
+    }
+
+    fn remove_ticket_scope(&self, grant_scope: &str, composite_scope: &str) {
+        if let Ok(mut state) = self.state.lock()
+            && let Some(digest) = state.by_scope.get(grant_scope).copied()
+            && let Some(entry) = state.by_token_digest.get_mut(&digest)
+        {
+            entry.bound_ticket_scopes.remove(composite_scope);
+        }
     }
 
     fn resolve_token(&self, token: &str) -> Option<(String, String)> {
@@ -442,7 +486,7 @@ impl FileWorkspaceGrants {
         Some(entry.workspace_id.clone())
     }
 
-    pub(crate) fn revoke_token(&self, token: &str) -> Option<String> {
+    pub(crate) fn revoke_token(&self, token: &str) -> Option<Vec<String>> {
         if !is_hex_64(token) {
             return None;
         }
@@ -450,24 +494,30 @@ impl FileWorkspaceGrants {
         let mut state = self.state.lock().expect("Trove host file grants");
         let entry = state.by_token_digest.remove(&digest)?;
         state.by_scope.remove(&entry.scope);
-        Some(entry.scope)
+        let mut scopes = Vec::with_capacity(1 + entry.bound_ticket_scopes.len());
+        scopes.push(entry.scope);
+        scopes.extend(entry.bound_ticket_scopes.into_keys());
+        Some(scopes)
     }
 
-    pub(crate) fn revoke_workspace(&self, workspace_id: &str) -> Vec<String> {
+    pub(crate) fn revoke_workspace(&self, workspace_id: &str) -> (usize, Vec<String>) {
         let mut state = self.state.lock().expect("Trove host file grants");
-        let targets: Vec<([u8; 32], String)> = state
+        let targets: Vec<[u8; 32]> = state
             .by_token_digest
             .iter()
             .filter(|(_, entry)| entry.workspace_id == workspace_id)
-            .map(|(digest, entry)| (*digest, entry.scope.clone()))
+            .map(|(digest, _)| *digest)
             .collect();
-        let mut scopes = Vec::with_capacity(targets.len());
-        for (digest, scope) in targets {
-            state.by_token_digest.remove(&digest);
-            state.by_scope.remove(&scope);
-            scopes.push(scope);
+        let revoked_grants = targets.len();
+        let mut scopes = Vec::with_capacity(revoked_grants);
+        for digest in targets {
+            if let Some(entry) = state.by_token_digest.remove(&digest) {
+                state.by_scope.remove(&entry.scope);
+                scopes.push(entry.scope);
+                scopes.extend(entry.bound_ticket_scopes.into_keys());
+            }
         }
-        scopes
+        (revoked_grants, scopes)
     }
 
     pub(crate) fn clear(&self) {
@@ -893,6 +943,7 @@ fn local_file_authorizer(
 ) -> FileScopeAuthorizer {
     Arc::new(move |ctx, hash| {
         let owner = owner.clone();
+        let grants = grants.clone();
         let hash = hash.to_owned();
         let auth_result = authorize_workspace_grant(ctx, &grants);
         Box::pin(async move {
@@ -912,12 +963,17 @@ fn local_file_authorizer(
                 ));
             };
             let encoded = serde_json::to_string(&BoundLocalTicketScope {
-                grant_scope,
+                grant_scope: grant_scope.clone(),
                 workspace_id: trusted_workspace,
                 space_epoch: auth.space_epoch,
                 lineage: auth.lineage,
             })
             .map_err(|_| ConnectError::internal("failed to encode ticket scope"))?;
+            if !grants.record_ticket_scope(&grant_scope, encoded.clone()) {
+                return Err(ConnectError::permission_denied(
+                    "unknown or revoked file workspace grant",
+                ));
+            }
             Ok(Some(encoded))
         })
     })
@@ -933,7 +989,9 @@ fn local_ticket_authorizer(
 ) -> TicketAuthorizer {
     Arc::new(move |hash, bound_scope| {
         let owner = owner.clone();
+        let grants = grants.clone();
         let hash = hash.to_owned();
+        let raw_scope = bound_scope.map(str::to_owned);
         let parsed = bound_scope
             .and_then(|raw| serde_json::from_str::<BoundLocalTicketScope>(raw).ok())
             .and_then(|bound| {
@@ -952,10 +1010,19 @@ fn local_ticket_authorizer(
                 space_epoch: bound.space_epoch,
                 lineage: bound.lineage,
             };
-            owner
+            match owner
                 .verify_file_hash_authorization(space, hash, expected)
                 .await
-                .unwrap_or(false)
+            {
+                Ok(true) => true,
+                Ok(false) => {
+                    if let Some(raw) = raw_scope.as_deref() {
+                        grants.remove_ticket_scope(&bound.grant_scope, raw);
+                    }
+                    false
+                }
+                Err(_) => false,
+            }
         })
     })
 }
