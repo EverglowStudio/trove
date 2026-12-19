@@ -509,6 +509,7 @@ impl<'a> Node<'a> {
                 Error::Schema => Leaf(Cause::plain("management.schema")),
                 Error::Capacity => Leaf(Cause::plain("management.capacity")),
                 Error::Closed => Leaf(Cause::plain("management.closed")),
+                Error::Fenced => Leaf(Cause::plain("management.fenced")),
                 Error::Database(error) => Leaf(Cause::database("management.database", error)),
                 Error::Job(error) => Next(Self::Job(error)),
                 Error::Ingest(error) => Next(Self::Ingest(error)),
@@ -538,6 +539,7 @@ impl<'a> Node<'a> {
                 use weft_ingest::Error as E;
                 match error {
                     E::Closed => Leaf(Cause::plain("ingest.closed")),
+                    E::Fenced => Leaf(Cause::plain("ingest.fenced")),
                     E::ProviderLost => Leaf(Cause::plain("plugin.crashed")),
                     E::Cancelled => Leaf(Cause::plain("ingest.cancelled")),
                     E::Capacity => Leaf(Cause::plain("ingest.capacity")),
@@ -607,6 +609,7 @@ impl<'a> Node<'a> {
                     E::NotFound => Leaf(Cause::plain("job.not_found")),
                     E::LeaseLost => Leaf(Cause::plain("job.lease_lost")),
                     E::Schema => Leaf(Cause::plain("job.schema")),
+                    E::Fenced => Leaf(Cause::plain("job.fenced")),
                     E::SourceChanged => Leaf(Cause::plain("job.source_changed")),
                     E::Item(error) => Next(Self::Item(error)),
                     E::Cleanup { primary, cleanup } => {
@@ -620,6 +623,7 @@ impl<'a> Node<'a> {
                 match error {
                     E::InvalidDatabase => Leaf(Cause::plain("store.invalid_database")),
                     E::Schema => Leaf(Cause::plain("store.schema")),
+                    E::Fenced => Leaf(Cause::plain("store.fenced")),
                     E::Database(error) => Leaf(Cause::database("store.database", error)),
                     E::BrowserStorage => Leaf(Cause::plain("store.browser_storage")),
                     E::Cleanup { primary, cleanup } => {
@@ -645,6 +649,7 @@ impl<'a> Node<'a> {
                     E::RebuildRequired => "item.rebuild_required",
                     E::PropertyNotIndexed { .. } => "item.property_not_indexed",
                     E::Crdt => "item.crdt",
+                    E::Fenced => "item.fenced",
                     E::Database(error) => return Leaf(Cause::database("item.database", error)),
                 }))
             }
@@ -664,6 +669,7 @@ impl<'a> Node<'a> {
                     E::Invalid(_) => Leaf(Cause::plain("file.invalid")),
                     E::Integrity(_) => Leaf(Cause::plain("file.integrity")),
                     E::Busy => Leaf(Cause::plain("file.busy")),
+                    E::Fenced => Leaf(Cause::plain("file.fenced")),
                     E::Release {
                         stage,
                         state,

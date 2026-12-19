@@ -43,6 +43,8 @@ pub enum Error {
     Capacity,
     #[error("management is closing")]
     Closed,
+    #[error("management writer epoch is fenced")]
+    Fenced,
     #[error("management database operation failed")]
     Database(#[from] weft_storage::DatabaseError),
     #[error(transparent)]
@@ -113,6 +115,7 @@ impl From<weft_storage::ledger::LedgerError> for Error {
             LedgerError::Capacity => Self::Capacity,
             LedgerError::Corrupt | LedgerError::InvalidRevision => Self::Schema,
             LedgerError::Database(db) => Self::from(db),
+            LedgerError::Fenced => Self::Fenced,
             LedgerError::Rollback(both) => both.map(Self::from).into(),
         }
     }
@@ -252,7 +255,11 @@ impl Error {
             },
             Self::Conflict | Self::Evidence(_) => C::Aborted,
             Self::NotFound => C::NotFound,
-            Self::Disabled | Self::Schema | Self::TrashExpired => C::FailedPrecondition,
+            Self::Disabled | Self::Schema | Self::TrashExpired | Self::Fenced => {
+                C::FailedPrecondition
+            }
+            Self::Store(weft_storage::StoreError::Fenced)
+            | Self::Ingest(weft_ingest::Error::Fenced) => C::FailedPrecondition,
             Self::Capacity => C::ResourceExhausted,
             Self::Closed => C::Unavailable,
             Self::Ingest(weft_ingest::Error::Cancelled)
@@ -275,6 +282,7 @@ impl Error {
                 weft_ingest::jobs::JobError::NotFound => C::NotFound,
                 weft_ingest::jobs::JobError::Capacity
                 | weft_ingest::jobs::JobError::FileSizeLimit { .. } => C::ResourceExhausted,
+                weft_ingest::jobs::JobError::Fenced => C::FailedPrecondition,
                 _ => C::Internal,
             },
             Self::Plugin(weft_plugin_host::Error::Rpc(e))
