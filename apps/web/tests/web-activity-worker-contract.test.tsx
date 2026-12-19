@@ -58,6 +58,7 @@ import { JobsActivityPanel } from "@trove/panels";
 import { WEB_CAPABILITY_REASONS } from "../src/capabilities.ts";
 import {
   encodeConnectJsonFrame,
+  mapWireJobToRustRow,
   type ConnectJsonFrameFlags,
 } from "../src/worker/activity-bridge.ts";
 import {
@@ -578,7 +579,7 @@ describe("Web activity worker contract (a): D01/D03 3-target streaming job throu
       rpcLog.push(method);
 
       if (method === "ListJobs") {
-        // Real `management.proto` `Job` JSON ONLY (zero fake `canPause`/`canResume` fields!)
+        // Real `management.proto` `Job` JSON with server-authoritative `canPause`/`canResume`
         return new Response(
           JSON.stringify({
             jobs: [
@@ -594,6 +595,7 @@ describe("Web activity worker contract (a): D01/D03 3-target streaming job throu
                 bytesDoneTotal: "0",
                 targets: 3,
                 publishedFiles: 0,
+                canPause: true,
               },
             ],
           }),
@@ -884,6 +886,7 @@ describe("Web activity worker contract (b): D02 target departure, guards, durabl
                 knownBytes: "314572800",
                 bytesDoneTotal: "0",
                 targets: 3,
+                canPause: true,
               },
             ],
           }),
@@ -963,6 +966,8 @@ describe("Web activity worker contract (b): D02 target departure, guards, durabl
             knownBytes: "314572800",
             bytesDoneTotal: "62914560",
             targets: 3,
+            canPause: false,
+            canResume: true,
           }),
           { status: 200, headers: { "Content-Type": "application/json" } },
         );
@@ -1431,7 +1436,7 @@ describe("Web activity P1 regressions (#1 Rust local visibility, #2 management a
       rpcCalls.push(method);
 
       if (method === "ListJobs") {
-        // ONLY real `management.proto` `Job` fields!
+        // Real `management.proto` `Job` fields with server-authoritative `canPause` / `canResume`!
         return new Response(
           JSON.stringify({
             jobs: [
@@ -1444,6 +1449,7 @@ describe("Web activity P1 regressions (#1 Rust local visibility, #2 management a
                 attempt: 1,
                 revision: 2,
                 targets: 2,
+                canPause: true,
               },
               {
                 commandId: "job-browser-capture",
@@ -1454,6 +1460,7 @@ describe("Web activity P1 regressions (#1 Rust local visibility, #2 management a
                 attempt: 1,
                 revision: 1,
                 targets: 1,
+                // Proto3 JSON omits false `canPause`/`canResume` for non-restartable capture jobs
               },
               {
                 commandId: "job-failed",
@@ -1492,6 +1499,8 @@ describe("Web activity P1 regressions (#1 Rust local visibility, #2 management a
             pausedByUser: true,
             attempt: 1,
             revision: 3,
+            canPause: false,
+            canResume: true,
           }),
           { status: 200, headers: { "Content-Type": "application/json" } },
         );
@@ -1508,6 +1517,8 @@ describe("Web activity P1 regressions (#1 Rust local visibility, #2 management a
             pausedByUser: false,
             attempt: 1,
             revision: 4,
+            canPause: true,
+            canResume: false,
           }),
           { status: 200, headers: { "Content-Type": "application/json" } },
         );
@@ -1829,6 +1840,8 @@ describe("Web activity P1 regressions (#5 re-watch recovery, #6 stale durable gu
                   pausedByUser: true,
                   attempt: 1,
                   revision: 2,
+                  canPause: false,
+                  canResume: true,
                 },
               ],
             }),
@@ -1851,6 +1864,8 @@ describe("Web activity P1 regressions (#5 re-watch recovery, #6 stale durable gu
                 pausedByUser: true,
                 attempt: 1,
                 revision: 2,
+                canPause: false,
+                canResume: true,
               },
             ],
           }),
@@ -1869,6 +1884,8 @@ describe("Web activity P1 regressions (#5 re-watch recovery, #6 stale durable gu
             pausedByUser: false,
             attempt: 2,
             revision: 5,
+            canPause: true,
+            canResume: false,
           }),
           { status: 200, headers: { "Content-Type": "application/json" } },
         );
@@ -2549,6 +2566,603 @@ describe("Web activity worker contract (e): unavailable modes, mid-session 401 r
       await expect(client2.rateWork("work-1", 4)).resolves.toBeDefined();
     } finally {
       await client2.close();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// (f) Authoritative `Job.can_pause` / `Job.can_resume`: UUID one-shot capture
+//     vs restartable subscription (no source-prefix heuristics!)
+// ---------------------------------------------------------------------------
+
+describe("Web activity authoritative can_pause / can_resume: UUID one-shot capture vs restartable subscription", () => {
+  it("consumes proto3 camelCase, snake_case, and omitted defaults fail-closed and strictly obeys server booleans across live streaming & Pause/Resume transitions", async () => {
+    // 1) Pure wire mapping contract: proto3 JSON camelCase, snake_case, and omitted defaults.
+    const uuidCaptureOmitted = mapWireJobToRustRow(
+      {
+        commandId: "cmd-uuid-omitted",
+        sourceId: "01941234-5678-7abc-8def-111111111111",
+        workspaceId: "ws-auth-caps",
+        providerId: "media-sync",
+        state: "running",
+        attempt: 1,
+        revision: 1,
+      },
+      "nas-1",
+      "ws-auth-caps",
+    );
+    expect(uuidCaptureOmitted?.row.supports_pause).toBe(false);
+    expect(uuidCaptureOmitted?.row.supports_resume).toBe(false);
+    expect(uuidCaptureOmitted?.capabilities).toEqual({ canPause: false, canResume: false });
+
+    const snakeCaseRestartable = mapWireJobToRustRow(
+      {
+        command_id: "cmd-snake-paused",
+        source_id: "01941234-5678-7abc-8def-222222222222",
+        workspace_id: "ws-auth-caps",
+        provider_id: "media-sync",
+        state: "paused",
+        can_pause: false,
+        can_resume: true,
+      },
+      "nas-1",
+      "ws-auth-caps",
+    );
+    expect(snakeCaseRestartable?.row.supports_pause).toBe(false);
+    expect(snakeCaseRestartable?.row.supports_resume).toBe(true);
+    expect(snakeCaseRestartable?.capabilities).toEqual({ canPause: false, canResume: true });
+
+    // 2) Full end-to-end Web Worker + JobsActivityPanel flow contrasting:
+    //    - UUID-source one-shot capture (`canPause` omitted / `false`, `canResume: false`)
+    //    - Normal restartable subscription (`canPause: true` while running -> `canResume: true` while paused)
+    //    - Paused disabled subscription (`state: "paused"`, `canPause: false`, `canResume: false`)
+    const rpcCalls: Array<{ readonly method: string; readonly commandId?: string }> = [];
+    const watchStreams = new Map<string, WatchStreamHandle>();
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = url.split("/").pop() ?? "";
+      const body = decodeConnectRequestJson(init?.body);
+      rpcCalls.push({
+        method,
+        ...(typeof body.commandId === "string" ? { commandId: body.commandId } : {}),
+      });
+
+      if (method === "ListJobs") {
+        return new Response(
+          JSON.stringify({
+            jobs: [
+              {
+                // UUID-source one-shot browser capture: same providerId as subscriptions, UUID sourceId,
+                // proto3 JSON omits false `canPause` and `canResume`!
+                commandId: "job-uuid-capture",
+                sourceId: "01941234-5678-7abc-8def-999999999999",
+                workspaceId: "ws-auth-caps",
+                providerId: "media-sync",
+                state: "running",
+                attempt: 1,
+                revision: 1,
+                targets: 1,
+              },
+              {
+                // Restartable subscription job with UUID sourceId and explicit server `canPause: true`!
+                commandId: "job-sub-restartable",
+                sourceId: "01941234-5678-7abc-8def-aaaaaaaaaaaa",
+                workspaceId: "ws-auth-caps",
+                providerId: "media-sync",
+                state: "running",
+                attempt: 1,
+                revision: 2,
+                targets: 2,
+                canPause: true,
+                canResume: false,
+              },
+              {
+                // Paused job whose subscription was disabled -> server sets `canResume: false`!
+                commandId: "job-paused-disabled",
+                sourceId: "01941234-5678-7abc-8def-bbbbbbbbbbbb",
+                workspaceId: "ws-auth-caps",
+                providerId: "media-sync",
+                state: "paused",
+                pausedByUser: true,
+                attempt: 1,
+                revision: 3,
+                targets: 1,
+                canPause: false,
+                canResume: false,
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
+      if (method === "WatchJobProgress") {
+        const cmdId = String(body.commandId ?? "");
+        const created = createControllableConnectStream(cmdId, init?.signal ?? undefined);
+        watchStreams.set(cmdId, created.handle);
+        return created.response;
+      }
+
+      if (method === "PauseJob") {
+        return new Response(
+          JSON.stringify({
+            commandId: body.commandId,
+            sourceId: "01941234-5678-7abc-8def-aaaaaaaaaaaa",
+            workspaceId: "ws-auth-caps",
+            providerId: "media-sync",
+            state: "paused",
+            pausedByUser: true,
+            attempt: 1,
+            revision: 3,
+            canPause: false,
+            canResume: true,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
+      if (method === "ResumeJob") {
+        return new Response(
+          JSON.stringify({
+            commandId: body.commandId,
+            sourceId: "01941234-5678-7abc-8def-aaaaaaaaaaaa",
+            workspaceId: "ws-auth-caps",
+            providerId: "media-sync",
+            state: "pending",
+            pausedByUser: false,
+            attempt: 2,
+            revision: 4,
+            canPause: true,
+            canResume: false,
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
+      return new Response(JSON.stringify({}), { status: 200, headers: { "Content-Type": "application/json" } });
+    };
+
+    const mockBindings = createMockWasmBindings();
+    const backend = createWasmWorkerBackend(mockBindings.bindingsBridge, {
+      fetchImpl,
+      activityStalenessCheckIntervalMs: 0,
+    });
+    const { transport } = createInMemoryWorkerTransport(backend);
+    const client = new TroveUiWorkerClient(transport);
+
+    const render = mountReact(
+      <JobsActivityPanel
+        store={client.activityStore}
+        canControlJobs={true}
+        onIntent={(intent) => {
+          void client.dispatchActivity(intent);
+        }}
+      />,
+    );
+
+    try {
+      await act(async () => {
+        await client.connectHttpsRemote({
+          workspaceId: "ws-auth-caps",
+          url: "https://nas.example.test",
+          token: "tok",
+          managementToken: "mgmt-tok",
+          writable: true,
+          managementAuthorized: true,
+        });
+        await flushMicrotasks(24);
+      });
+
+      // Push live WatchJobProgress frames for BOTH running jobs to prove live streaming
+      // NEVER flips `can_pause` back to `true` on the UUID one-shot capture job!
+      await act(async () => {
+        watchStreams.get("job-uuid-capture")?.pushFrame({
+          observationStatus: "PROGRESS_OBSERVATION_STATUS_LIVE",
+          state: "TASK_STATE_RUNNING",
+          phase: "TASK_PHASE_TRANSFER",
+          attempt: 1,
+          generation: 1,
+          sequence: 1,
+          observationId: "obs-uuid-1",
+          bytesDoneTotal: "1048576",
+          bytesTotal: "10485760",
+          totalKind: "TASK_TOTAL_KIND_EXACT",
+          exactPercent: 10,
+          percent: 10,
+          ratePerSec: 1048576,
+          etaSeconds: 9,
+          waitingReason: "PROGRESS_WAITING_REASON_NONE",
+          targetsKnown: 1,
+          targetsDone: 0,
+          targetsFinal: true,
+          sampledAtMs: 1_700_000_001_000,
+        });
+        await flushMicrotasks(16);
+      });
+
+      const jobs = client.activityStore.getSnapshot().jobs;
+      expect(jobs).toHaveLength(3);
+      const uuidJob = jobs[0]!;
+      const subJob = jobs[1]!;
+      const pausedDisabledJob = jobs[2]!;
+
+      // UUID-source one-shot capture: Pause & Resume strictly suppressed fail-closed!
+      expect(uuidJob.run_command_id).toBe("job-uuid-capture");
+      expect(uuidJob.supports_pause).toBe(false);
+      expect(uuidJob.can_pause).toBe(false);
+      expect(uuidJob.supports_resume).toBe(false);
+      expect(uuidJob.can_resume).toBe(false);
+      expect(uuidJob.supports_cancel).toBe(true);
+
+      // Restartable subscription: Pause allowed while running, Resume false!
+      expect(subJob.run_command_id).toBe("job-sub-restartable");
+      expect(subJob.supports_pause).toBe(true);
+      expect(subJob.can_pause).toBe(true);
+      expect(subJob.supports_resume).toBe(false);
+      expect(subJob.can_resume).toBe(false);
+
+      // Paused disabled subscription: Resume strictly suppressed even while paused!
+      expect(pausedDisabledJob.run_command_id).toBe("job-paused-disabled");
+      expect(pausedDisabledJob.supports_pause).toBe(false);
+      expect(pausedDisabledJob.can_pause).toBe(false);
+      expect(pausedDisabledJob.supports_resume).toBe(false);
+      expect(pausedDisabledJob.can_resume).toBe(false);
+
+      // Verify DOM buttons strictly match authoritative booleans!
+      const rows = render.container.querySelectorAll('[data-testid="progress-row"]');
+      expect(rows).toHaveLength(3);
+      expect(rows[0]?.querySelector('[data-testid="progress-action-pause"]')).toBeNull();
+      expect(rows[0]?.querySelector('[data-testid="progress-action-resume"]')).toBeNull();
+      expect(rows[0]?.querySelector('[data-testid="progress-action-cancel"]')).not.toBeNull();
+
+      expect(rows[1]?.querySelector('[data-testid="progress-action-pause"]')).not.toBeNull();
+      expect(rows[1]?.querySelector('[data-testid="progress-action-resume"]')).toBeNull();
+
+      expect(rows[2]?.querySelector('[data-testid="progress-action-pause"]')).toBeNull();
+      expect(rows[2]?.querySelector('[data-testid="progress-action-resume"]')).toBeNull();
+
+      // Intents for disallowed Pause / Resume MUST reject fail-closed BEFORE hitting network!
+      await act(async () => {
+        await expect(
+          client.dispatchActivity({ kind: "pause_job", run_command_id: "job-uuid-capture" }),
+        ).rejects.toBeInstanceOf(WorkerRpcError);
+        await expect(
+          client.dispatchActivity({ kind: "resume_job", run_command_id: "job-paused-disabled" }),
+        ).rejects.toBeInstanceOf(WorkerRpcError);
+      });
+      expect(rpcCalls.some((c) => c.method === "PauseJob")).toBe(false);
+      expect(rpcCalls.some((c) => c.method === "ResumeJob")).toBe(false);
+
+      // Restartable subscription: Pause -> server flips canPause=false, canResume=true -> Resume -> flips back!
+      await act(async () => {
+        await client.dispatchActivity({ kind: "pause_job", run_command_id: "job-sub-restartable" });
+        await flushMicrotasks(24);
+      });
+      const pausedSub = client.activityStore.getSnapshot().jobs[1]!;
+      expect(pausedSub.progress.state).toBe("paused");
+      expect(pausedSub.can_pause).toBe(false);
+      expect(pausedSub.can_resume).toBe(true);
+      const pausedRows = render.container.querySelectorAll('[data-testid="progress-row"]');
+      expect(pausedRows[1]?.querySelector('[data-testid="progress-action-pause"]')).toBeNull();
+      expect(pausedRows[1]?.querySelector('[data-testid="progress-action-resume"]')).not.toBeNull();
+
+      await act(async () => {
+        await client.dispatchActivity({ kind: "resume_job", run_command_id: "job-sub-restartable" });
+        await flushMicrotasks(24);
+      });
+      const resumedSub = client.activityStore.getSnapshot().jobs[1]!;
+      expect(resumedSub.progress.state).toBe("pending");
+      expect(resumedSub.can_pause).toBe(true);
+      expect(resumedSub.can_resume).toBe(false);
+      const resumedRows = render.container.querySelectorAll('[data-testid="progress-row"]');
+      expect(resumedRows[1]?.querySelector('[data-testid="progress-action-pause"]')).not.toBeNull();
+      expect(resumedRows[1]?.querySelector('[data-testid="progress-action-resume"]')).toBeNull();
+    } finally {
+      for (const s of watchStreams.values()) s.closeClean();
+      render.cleanup();
+      await client.close();
+    }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// (g) D02 First-Expand Contract: Active Targets A & B Arrive Before First
+//     Expand While C Is Queued (`durable_targets_loaded`)
+// ---------------------------------------------------------------------------
+
+describe("Web activity D02 first-expand contract (durable_targets_loaded)", () => {
+  it("loads durable page 1 containing queued C when active samples A & B arrive before first expand, merges live speeds & real names, and loses zero items across collapse & re-expand", async () => {
+    const MiB = 1024 * 1024;
+    let watchHandle: WatchStreamHandle | null = null;
+    const listTargetCursors: string[] = [];
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+      const method = url.split("/").pop() ?? "";
+      const body = decodeConnectRequestJson(init?.body);
+
+      if (method === "ListJobs") {
+        return new Response(
+          JSON.stringify({
+            jobs: [
+              {
+                commandId: "job-d02-expand",
+                sourceId: "feed:d02",
+                workspaceId: "ws-d02",
+                providerId: "media-sync",
+                state: "running",
+                attempt: 1,
+                revision: 1,
+                knownBytes: String(400 * MiB),
+                bytesDoneTotal: String(100 * MiB),
+                // Even if initial durable `targets` count equals active count (2) before discovery finishes,
+                // first expand MUST still fetch durable page 1 because `durable_targets_loaded` is false!
+                targets: 2,
+                directoriesPending: 1,
+                canPause: true,
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
+      if (method === "WatchJobProgress") {
+        const created = createControllableConnectStream(
+          String(body.commandId ?? ""),
+          init?.signal ?? undefined,
+        );
+        watchHandle = created.handle;
+        return created.response;
+      }
+
+      if (method === "ListJobTargets") {
+        const afterKey = String(body.afterTargetKey ?? "");
+        listTargetCursors.push(afterKey);
+        if (afterKey === "") {
+          return new Response(
+            JSON.stringify({
+              targets: [
+                {
+                  targetKey: "t-a",
+                  name: "File A.mp4",
+                  mediaKind: "video",
+                  phase: "source_download",
+                  unit: "bytes",
+                  completed: String(20 * MiB),
+                  total: String(100 * MiB),
+                  totalKind: "TASK_TOTAL_KIND_EXACT",
+                },
+                {
+                  targetKey: "t-b",
+                  name: "Video B.mp4",
+                  mediaKind: "video",
+                  phase: "transfer",
+                  unit: "bytes",
+                  completed: String(30 * MiB),
+                  total: String(120 * MiB),
+                  totalKind: "TASK_TOTAL_KIND_EXACT",
+                },
+                {
+                  targetKey: "t-c",
+                  name: "File C.png",
+                  mediaKind: "image",
+                  phase: "queued",
+                  waitingReason: "PROGRESS_WAITING_REASON_QUEUED",
+                  unit: "bytes",
+                  completed: "0",
+                  total: String(80 * MiB),
+                  totalKind: "TASK_TOTAL_KIND_EXACT",
+                },
+              ],
+              nextTargetKey: "t-c",
+            }),
+            { status: 200, headers: { "Content-Type": "application/json" } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            targets: [
+              {
+                targetKey: "t-d",
+                name: "File D.jpg",
+                mediaKind: "image",
+                phase: "queued",
+                waitingReason: "PROGRESS_WAITING_REASON_QUEUED",
+                unit: "bytes",
+                completed: "0",
+                total: String(100 * MiB),
+                totalKind: "TASK_TOTAL_KIND_EXACT",
+              },
+            ],
+          }),
+          { status: 200, headers: { "Content-Type": "application/json" } },
+        );
+      }
+
+      return new Response(JSON.stringify({}), { status: 200, headers: { "Content-Type": "application/json" } });
+    };
+
+    const mockBindings = createMockWasmBindings();
+    const backend = createWasmWorkerBackend(mockBindings.bindingsBridge, {
+      fetchImpl,
+      activityStalenessCheckIntervalMs: 0,
+    });
+    const { transport } = createInMemoryWorkerTransport(backend);
+    const client = new TroveUiWorkerClient(transport);
+
+    const render = mountReact(
+      <JobsActivityPanel
+        store={client.activityStore}
+        canControlJobs={true}
+        onIntent={(intent) => {
+          void client.dispatchActivity(intent);
+        }}
+      />,
+    );
+
+    try {
+      await act(async () => {
+        await client.connectHttpsRemote({
+          workspaceId: "ws-d02",
+          url: "https://nas.example.test",
+          token: "tok",
+          managementToken: "mgmt-tok",
+          writable: true,
+          managementAuthorized: true,
+        });
+        await flushMicrotasks(24);
+      });
+
+      // Step 1: Active samples for A and B arrive BEFORE first expand (with NO target departures!).
+      expect(watchHandle).not.toBeNull();
+      await act(async () => {
+        watchHandle!.pushFrame({
+          observationStatus: "PROGRESS_OBSERVATION_STATUS_LIVE",
+          state: "TASK_STATE_RUNNING",
+          phase: "TASK_PHASE_TRANSFER",
+          attempt: 1,
+          generation: 1,
+          sequence: 1,
+          observationId: "obs-d02-1",
+          bytesDoneTotal: String(100 * MiB),
+          bytesTotal: String(400 * MiB),
+          totalKind: "TASK_TOTAL_KIND_EXACT",
+          exactPercent: 25,
+          percent: 25,
+          ratePerSec: 12 * MiB,
+          etaSeconds: 25,
+          waitingReason: "PROGRESS_WAITING_REASON_NONE",
+          // Note: `targetsKnown === 2` matches `Object.keys(job.targets).length === 2`!
+          // Only explicit `durable_targets_loaded` tracking guarantees page 1 is still fetched!
+          targetsKnown: 2,
+          targetsDone: 0,
+          targetsFinal: false,
+          sampledAtMs: 1_700_000_005_000,
+          activeTargets: [
+            {
+              targetKey: "t-a",
+              attempt: 1,
+              generation: 1,
+              sequence: 1,
+              observationId: "obs-d02-1",
+              stage: {
+                phase: "TASK_PHASE_SOURCE_DOWNLOAD",
+                unit: "TASK_UNIT_BYTES",
+                completed: String(40 * MiB),
+                total: String(100 * MiB),
+                totalKind: "TASK_TOTAL_KIND_EXACT",
+                percent: 40,
+              },
+              totalKind: "TASK_TOTAL_KIND_EXACT",
+              ratePerSec: 4 * MiB,
+              etaSeconds: 15,
+              waitingReason: "PROGRESS_WAITING_REASON_NONE",
+            },
+            {
+              targetKey: "t-b",
+              attempt: 1,
+              generation: 1,
+              sequence: 1,
+              observationId: "obs-d02-1",
+              stage: {
+                phase: "TASK_PHASE_TRANSFER",
+                unit: "TASK_UNIT_BYTES",
+                completed: String(60 * MiB),
+                total: String(120 * MiB),
+                totalKind: "TASK_TOTAL_KIND_EXACT",
+                percent: 50,
+              },
+              totalKind: "TASK_TOTAL_KIND_EXACT",
+              ratePerSec: 8 * MiB,
+              etaSeconds: 8,
+              waitingReason: "PROGRESS_WAITING_REASON_NONE",
+            },
+          ],
+        });
+        await flushMicrotasks(20);
+      });
+
+      // Before first expand: A & B arrived in `targets`, C is not loaded yet, and ListJobTargets was NOT called!
+      const preExpandJob = client.activityStore.getSnapshot().jobs[0]!;
+      expect(preExpandJob.expanded).toBe(false);
+      expect(Object.keys(preExpandJob.targets).sort()).toEqual(["t-a", "t-b"]);
+      expect(listTargetCursors).toEqual([]);
+
+      // Step 2: First expand MUST fetch durable page 1 containing queued C & real names for A, B!
+      await act(async () => {
+        fireEvent(render.container.querySelector('[data-testid="progress-expand-toggle"]')!, "click");
+        await flushMicrotasks(24);
+      });
+
+      expect(listTargetCursors).toEqual([""]);
+      const expandedJob = client.activityStore.getSnapshot().jobs[0]!;
+      expect(expandedJob.expanded).toBe(true);
+      expect(Object.keys(expandedJob.targets)).toEqual(["t-a", "t-b", "t-c"]);
+      // A & B keep their live active speeds/ETAs AND gain their real durable display names!
+      expect(expandedJob.targets["t-a"]?.name).toBe("File A.mp4");
+      expect(expandedJob.targets["t-a"]?.media_kind).toBe("video");
+      expect(expandedJob.targets["t-a"]?.rate_per_sec).toBe(4 * MiB);
+      expect(expandedJob.targets["t-a"]?.eta_seconds).toBe(15);
+      expect(expandedJob.targets["t-b"]?.name).toBe("Video B.mp4");
+      expect(expandedJob.targets["t-b"]?.media_kind).toBe("video");
+      expect(expandedJob.targets["t-b"]?.rate_per_sec).toBe(8 * MiB);
+      expect(expandedJob.targets["t-b"]?.eta_seconds).toBe(8);
+      // Queued C appears with real display name and queued status!
+      expect(expandedJob.targets["t-c"]?.name).toBe("File C.png");
+      expect(expandedJob.targets["t-c"]?.phase).toBe("queued");
+      expect(expandedJob.targets["t-c"]?.waiting_reason).toBe("queued");
+      expect(expandedJob.has_more_targets).toBe(true);
+
+      // Step 3: Load page 2 (`t-d`), then collapse & re-expand -> ZERO items lost and ZERO clobbering page-1 refetch!
+      await act(async () => {
+        await client.dispatchActivity({ kind: "load_more_targets", run_command_id: "job-d02-expand" });
+        await flushMicrotasks(20);
+      });
+      expect(listTargetCursors).toEqual(["", "t-c"]);
+      expect(Object.keys(client.activityStore.getSnapshot().jobs[0]!.targets)).toEqual([
+        "t-a",
+        "t-b",
+        "t-c",
+        "t-d",
+      ]);
+
+      // Collapse
+      await act(async () => {
+        fireEvent(render.container.querySelector('[data-testid="progress-expand-toggle"]')!, "click");
+        await flushMicrotasks(12);
+      });
+      expect(client.activityStore.getSnapshot().jobs[0]!.expanded).toBe(false);
+
+      // Re-expand
+      await act(async () => {
+        fireEvent(render.container.querySelector('[data-testid="progress-expand-toggle"]')!, "click");
+        await flushMicrotasks(20);
+      });
+      const reExpandedJob = client.activityStore.getSnapshot().jobs[0]!;
+      expect(reExpandedJob.expanded).toBe(true);
+      expect(listTargetCursors).toEqual(["", "t-c"]); // No redundant refetch!
+      expect(Object.keys(reExpandedJob.targets)).toEqual(["t-a", "t-b", "t-c", "t-d"]);
+      expect(reExpandedJob.targets["t-a"]?.name).toBe("File A.mp4");
+      expect(reExpandedJob.targets["t-a"]?.rate_per_sec).toBe(4 * MiB);
+      expect(reExpandedJob.targets["t-b"]?.name).toBe("Video B.mp4");
+      expect(reExpandedJob.targets["t-b"]?.rate_per_sec).toBe(8 * MiB);
+      expect(reExpandedJob.targets["t-c"]?.name).toBe("File C.png");
+      expect(reExpandedJob.targets["t-d"]?.name).toBe("File D.jpg");
+
+      const renderedTargets = render.container.querySelectorAll('[data-testid="progress-target-row"]');
+      expect(renderedTargets).toHaveLength(4);
+      expect(renderedTargets[0]?.textContent).toContain("File A.mp4");
+      expect(renderedTargets[0]?.textContent).toContain("4.0 MiB/s");
+      expect(renderedTargets[1]?.textContent).toContain("Video B.mp4");
+      expect(renderedTargets[1]?.textContent).toContain("8.0 MiB/s");
+      expect(renderedTargets[2]?.textContent).toContain("File C.png");
+      expect(renderedTargets[3]?.textContent).toContain("File D.jpg");
+    } finally {
+      watchHandle?.closeClean();
+      render.cleanup();
+      await client.close();
     }
   });
 });

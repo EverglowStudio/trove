@@ -525,6 +525,7 @@ export function createTestRustActivitySession(
   const activeTargetKeys = new Map<string, Set<string>>();
   const pendingDeparted = new Map<string, Set<string>>();
   const dirtyTargetJobs = new Set<string>();
+  const durableTargetsLoaded = new Set<string>();
 
   interface ObsEntry {
     key: JobObservationKey;
@@ -577,9 +578,9 @@ export function createTestRustActivitySession(
     return {
       ...job,
       supports_cancel: !TERMINAL_STATES.has(s) && s !== "unobserved",
-      supports_pause: s === "pending" || s === "running",
-      supports_resume: s === "paused",
-      supports_retry: s === "failed" || s === "cancelled",
+      supports_pause: job.supports_pause && (s === "pending" || s === "running"),
+      supports_resume: job.supports_resume && s === "paused",
+      supports_retry: false,
     };
   };
 
@@ -700,6 +701,7 @@ export function createTestRustActivitySession(
       activeTargetKeys.delete(id);
       pendingDeparted.delete(id);
       dirtyTargetJobs.delete(id);
+      durableTargetsLoaded.delete(id);
     }
 
     let nextProgress: RustJobProgressView;
@@ -1185,11 +1187,23 @@ export function createTestRustActivitySession(
           pendingDeparted.get(key.run_command_id)?.delete(t.target_key);
           const preservedName =
             t.name === t.target_key && curT && curT.name !== curT.target_key ? curT.name : t.name;
+          const preservedMediaKind =
+            (!t.media_kind || t.media_kind === "file") &&
+            curT &&
+            curT.media_kind &&
+            curT.media_kind !== "file"
+              ? curT.media_kind
+              : t.media_kind;
           jobs.set(key.run_command_id, {
             ...curJob,
             targets: {
               ...curJob.targets,
-              [t.target_key]: { ...t, name: preservedName, awaiting_durable_reconcile: false },
+              [t.target_key]: {
+                ...t,
+                name: preservedName,
+                media_kind: preservedMediaKind,
+                awaiting_durable_reconcile: false,
+              },
             },
           });
         }
@@ -1325,12 +1339,8 @@ export function createTestRustActivitySession(
         const wasDirty =
           expanded &&
           (dirtyTargetJobs.has(id) || (pendingDeparted.get(id)?.size ?? 0) > 0);
-        const needsLoad =
-          expanded &&
-          (Object.keys(job.targets).length === 0 ||
-            Object.keys(job.targets).length < job.progress.targets_known ||
-            job.has_more_targets ||
-            wasDirty);
+        const durableLoaded = durableTargetsLoaded.has(id);
+        const needsLoad = expanded && (!durableLoaded || wasDirty);
         jobs.set(id, { ...job, expanded });
         if (needsLoad) {
           dispatchTargetReconcile(id, "");
@@ -1538,9 +1548,13 @@ export function createTestRustActivitySession(
           reply.next_target_key && reply.next_target_key.length > 0
             ? reply.next_target_key
             : undefined;
+        durableTargetsLoaded.add(reply.run_command_id);
+        const sortedTargetEntries = Object.entries(nextTargets).sort(([a], [b]) =>
+          a < b ? -1 : a > b ? 1 : 0,
+        );
         jobs.set(reply.run_command_id, {
           ...job,
-          targets: nextTargets,
+          targets: Object.fromEntries(sortedTargetEntries),
           ...(nextCur !== undefined ? { next_target_cursor: nextCur } : {}),
           has_more_targets: nextCur !== undefined,
         });

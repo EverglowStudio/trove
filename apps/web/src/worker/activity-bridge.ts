@@ -370,6 +370,11 @@ export interface ActivityExecutorAttachHooks {
   readonly onAuthRevoked: (error: UiError) => void;
 }
 
+export interface AuthoritativeJobCapabilities {
+  readonly canPause: boolean;
+  readonly canResume: boolean;
+}
+
 export interface WebManagementActivityExecutor {
   /**
    * Fail-closed management auth probe against the remote `ManagementService`.
@@ -392,8 +397,10 @@ export interface WebManagementActivityExecutor {
     snapshot: ActivitySnapshot,
     pendingWork: readonly PendingActivityWorkDirective[],
   ) => void;
-  /** Whether a job is known to be non-resumable (e.g. one-shot `trove.browser` capture). */
-  readonly isNonResumableJob: (runCommandId: string, providerId?: string) => boolean;
+  /** Server-authoritative `(can_pause, can_resume)` booleans from the latest `management.proto` `Job` response. */
+  readonly getAuthoritativeJobCapabilities: (
+    runCommandId: string,
+  ) => AuthoritativeJobCapabilities | null;
   /** Drive one deterministic `TickStaleness` dispatch into Rust `TroveUiActivity`. */
   readonly tickStaleness: () => Promise<void>;
   /**
@@ -454,38 +461,6 @@ function isTerminalState(state: ObservedJobState): boolean {
 
 function isExecutingState(state: ObservedJobState): boolean {
   return EXECUTING_JOB_STATES.has(state);
-}
-
-/**
- * Derive non-resumable job classification fail-closed ONLY from real
- * `management.proto` `Job` fields (`provider_id`, `source_id`).
- *
- * One-shot browser capture jobs (`provider_id = "trove.browser"` or `source_id`
- * capture descriptors) reject `ResumeJob` in `trove-management` without fresh
- * capture material, so Pause & Resume controls MUST be suppressed fail-closed.
- */
-export function isNonResumableJobKind(
-  providerId: string | null | undefined,
-  sourceId?: string | null,
-): boolean {
-  const provider = (providerId ?? "").trim().toLowerCase();
-  if (
-    provider === "trove.browser" ||
-    provider.startsWith("trove.browser.") ||
-    provider === "browser-capture" ||
-    provider === "browser_capture"
-  ) {
-    return true;
-  }
-  const source = (sourceId ?? "").trim().toLowerCase();
-  if (
-    source.startsWith("browser:") ||
-    source.startsWith("capture:") ||
-    source.startsWith("trove.browser:")
-  ) {
-    return true;
-  }
-  return false;
 }
 
 function normalizeObservedJobState(raw: unknown): ObservedJobState {
@@ -947,14 +922,15 @@ export function mapWireDurableTargetToRust(raw: unknown): RustJobTargetRowState 
  * Translate a real `management.proto` `Job` JSON object into a strict
  * `serde(deny_unknown_fields)` Rust `JobRowState`.
  *
- * Uses ONLY real `management.proto` `Job` fields (never assumes nonexistent
- * `canPause`/`canResume` wire fields) and sets `supports_retry: false`.
+ * Strictly consumes server-authoritative `canPause`/`can_pause` and
+ * `canResume`/`can_resume` booleans fail-closed (proto3 JSON omits `false`)
+ * and sets `supports_retry: false`.
  */
 export function mapWireJobToRustRow(
   raw: unknown,
   nodeId: string,
   workspaceId: string,
-): { readonly row: RustJobRowState; readonly sourceId: string | null } | null {
+): { readonly row: RustJobRowState; readonly capabilities: AuthoritativeJobCapabilities } | null {
   if (!isObject(raw)) return null;
   const runCommandId = parseOptionalString(getField(raw, "commandId", "command_id"));
   if (!runCommandId) return null;
@@ -962,7 +938,6 @@ export function mapWireJobToRustRow(
   const jobWorkspaceId =
     parseOptionalString(getField(raw, "workspaceId", "workspace_id")) ?? workspaceId;
   const providerId = parseOptionalString(getField(raw, "providerId", "provider_id")) ?? "";
-  const sourceId = parseOptionalString(getField(raw, "sourceId", "source_id"));
   const state = normalizeObservedJobState(getField(raw, "state"));
   const attempt = parseSafeNonNegativeInt(getField(raw, "attempt")) ?? 0;
   const durableRevision = parseSafeNonNegativeInt(getField(raw, "revision"));
@@ -995,7 +970,11 @@ export function mapWireJobToRustRow(
 
   const targetsKnown = parseSafeNonNegativeInt(getField(raw, "targets")) ?? 0;
   const errorId = parseOptionalString(getField(raw, "errorId", "error_id"));
-  const nonResumable = isNonResumableJobKind(providerId, sourceId);
+  const serverCanPause = Boolean(getField(raw, "canPause", "can_pause") ?? false);
+  const serverCanResume = Boolean(getField(raw, "canResume", "can_resume") ?? false);
+  const canPause =
+    !isTerminalState(state) && (state === "pending" || state === "running") && serverCanPause;
+  const canResume = !isTerminalState(state) && state === "paused" && serverCanResume;
 
   const row: RustJobRowState = {
     run_command_id: runCommandId,
@@ -1035,15 +1014,15 @@ export function mapWireJobToRustRow(
     expanded: false,
     targets: {},
     has_more_targets: targetsKnown > 0,
-    supports_pause: !nonResumable && (state === "pending" || state === "running"),
-    supports_resume: !nonResumable && state === "paused",
+    supports_pause: canPause,
+    supports_resume: canResume,
     supports_cancel: !isTerminalState(state) && state !== "unobserved",
     // Real `Job` proto carries no replay parameters for `StartJob` — NEVER advertise bare retry!
     supports_retry: false,
     ...(errorId !== null ? { error_id: errorId } : {}),
   };
 
-  return { row, sourceId };
+  return { row, capabilities: { canPause, canResume } };
 }
 
 /**
@@ -1401,7 +1380,9 @@ export function parseAndProjectRustActivitySnapshot(
   rawJson: string,
   options: {
     readonly canControlJobs: boolean;
-    readonly isNonResumableJob: (runCommandId: string, providerId: string) => boolean;
+    readonly getAuthoritativeJobCapabilities?: (
+      runCommandId: string,
+    ) => AuthoritativeJobCapabilities | null;
   },
 ): {
   readonly snapshot: ActivitySnapshot;
@@ -1411,23 +1392,30 @@ export function parseAndProjectRustActivitySnapshot(
   const pendingWork = Array.isArray(parsed.pending_work) ? parsed.pending_work : [];
   const effectiveControl =
     options.canControlJobs && (parsed.can_control_jobs ?? true);
+  const hasAuthoritativeLookup = typeof options.getAuthoritativeJobCapabilities === "function";
 
   const jobs: JobRowState[] = (parsed.jobs ?? []).map((job) => {
-    const nonResumable = options.isNonResumableJob(job.run_command_id, job.provider_id);
     const state = job.progress.state;
     const terminal = isTerminalState(state);
+    const authCaps = hasAuthoritativeLookup
+      ? options.getAuthoritativeJobCapabilities!(job.run_command_id)
+      : null;
+    const serverCanPause = hasAuthoritativeLookup
+      ? Boolean(authCaps?.canPause ?? false)
+      : Boolean(job.supports_pause && (job.can_pause ?? true));
+    const serverCanResume = hasAuthoritativeLookup
+      ? Boolean(authCaps?.canResume ?? false)
+      : Boolean(job.supports_resume && (job.can_resume ?? true));
 
     const canPause =
       effectiveControl &&
-      !nonResumable &&
       !terminal &&
-      job.supports_pause &&
+      serverCanPause &&
       (state === "pending" || state === "running");
     const canResume =
       effectiveControl &&
-      !nonResumable &&
       !terminal &&
-      job.supports_resume &&
+      serverCanResume &&
       state === "paused";
     const canCancel =
       effectiveControl &&
@@ -1578,7 +1566,7 @@ export function createWebManagementActivityExecutor(
   let completedListGeneration = 0;
   let controlEpochCounter = 0;
   const durableFreshnessByJob = new Map<string, DurableFreshnessGuard>();
-  const nonResumableJobIds = new Set<string>();
+  const authoritativeCapabilitiesByJob = new Map<string, AuthoritativeJobCapabilities>();
   const panelWatchedKeys = new Map<string, JobObservationKey>();
   const lastSeenStateByJob = new Map<string, ObservedJobState>();
   const lastReacquiredListGenByJob = new Map<string, number>();
@@ -1693,10 +1681,11 @@ export function createWebManagementActivityExecutor(
     }
   }
 
-  function recordJobMetadata(row: RustJobRowState, sourceId: string | null, bumpControlEpoch: boolean): void {
-    if (isNonResumableJobKind(row.provider_id, sourceId)) {
-      nonResumableJobIds.add(row.run_command_id);
-    }
+  function recordJobMetadata(
+    row: RustJobRowState,
+    capabilities: AuthoritativeJobCapabilities,
+    bumpControlEpoch: boolean,
+  ): void {
     const incomingAttempt = row.progress.watermark.attempt;
     const incomingRevision = row.durable_revision ?? 0;
     const prev = durableFreshnessByJob.get(row.run_command_id);
@@ -1711,6 +1700,7 @@ export function createWebManagementActivityExecutor(
       (incomingAttempt === prev.attempt && incomingRevision >= prev.revision);
 
     if (isFresherOrEqual) {
+      authoritativeCapabilitiesByJob.set(row.run_command_id, capabilities);
       durableFreshnessByJob.set(row.run_command_id, {
         attempt: Math.max(incomingAttempt, prev?.attempt ?? 0),
         revision:
@@ -2113,7 +2103,7 @@ export function createWebManagementActivityExecutor(
                 if (fresher) {
                   rows.push(fresher.row);
                 } else {
-                  recordJobMetadata(mapped.row, mapped.sourceId, false);
+                  recordJobMetadata(mapped.row, mapped.capabilities, false);
                   rows.push(mapped.row);
                 }
               }
@@ -2159,7 +2149,7 @@ export function createWebManagementActivityExecutor(
               });
               return;
             }
-            recordJobMetadata(mapped.row, mapped.sourceId, false);
+            recordJobMetadata(mapped.row, mapped.capabilities, false);
             await deliverCompleteWork(session, taskId, {
               kind: "durable_job_loaded",
               key: work.key,
@@ -2276,7 +2266,7 @@ export function createWebManagementActivityExecutor(
               await stopStreamAndAwait(observationKeyId(key));
             }
 
-            recordJobMetadata(mapped.row, mapped.sourceId, true);
+            recordJobMetadata(mapped.row, mapped.capabilities, true);
             await deliverCompleteWork(session, taskId, {
               kind: "job_control_applied",
               job: mapped.row,
@@ -2376,7 +2366,7 @@ export function createWebManagementActivityExecutor(
           lastSeenStateByJob.delete(runCommandId);
           lastReacquiredListGenByJob.delete(runCommandId);
           durableFreshnessByJob.delete(runCommandId);
-          nonResumableJobIds.delete(runCommandId);
+          authoritativeCapabilitiesByJob.delete(runCommandId);
         }
         void trackTask(
           deliverIntent(session, {
@@ -2584,7 +2574,7 @@ export function createWebManagementActivityExecutor(
       lastSeenStateByJob.clear();
       lastReacquiredListGenByJob.clear();
       durableFreshnessByJob.clear();
-      nonResumableJobIds.clear();
+      authoritativeCapabilitiesByJob.clear();
       attachedSession = null;
       attachedHooks = null;
     })();
@@ -2596,8 +2586,8 @@ export function createWebManagementActivityExecutor(
     verifyAuthorization,
     attach,
     syncFromRustSnapshot,
-    isNonResumableJob: (runCommandId: string, providerId?: string) =>
-      nonResumableJobIds.has(runCommandId) || isNonResumableJobKind(providerId),
+    getAuthoritativeJobCapabilities: (runCommandId: string) =>
+      authoritativeCapabilitiesByJob.get(runCommandId) ?? null,
     tickStaleness,
     close,
   };

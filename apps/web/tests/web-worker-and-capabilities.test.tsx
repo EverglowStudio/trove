@@ -1355,7 +1355,7 @@ describe("Real createWasmWorkerBackend live activity plumbing & OPFS vs HTTPS ho
       requests.push({ url, headers: headersRecord, method: rpcMethod });
 
       if (rpcMethod === "ListJobs") {
-        // Real `management.proto` `Job` fields ONLY (no fabricated `canPause`/`canResume` fields!)
+        // Real `management.proto` `Job` fields including server-authoritative `canPause`/`canResume`
         return new Response(
           JSON.stringify({
             jobs: [
@@ -1371,6 +1371,8 @@ describe("Real createWasmWorkerBackend live activity plumbing & OPFS vs HTTPS ho
                 bytesDoneTotal: "104857600",
                 targets: 2,
                 publishedFiles: 0,
+                canPause: currentJobState === "running" || currentJobState === "pending",
+                canResume: currentJobState === "paused",
               },
             ],
           }),
@@ -1465,6 +1467,8 @@ describe("Real createWasmWorkerBackend live activity plumbing & OPFS vs HTTPS ho
             knownBytes: "419430400",
             bytesDoneTotal: "104857600",
             targets: 2,
+            canPause: false,
+            canResume: true,
           }),
           { status: 200, headers: { "Content-Type": "application/json" } },
         );
@@ -1485,6 +1489,8 @@ describe("Real createWasmWorkerBackend live activity plumbing & OPFS vs HTTPS ho
             knownBytes: "419430400",
             bytesDoneTotal: "104857600",
             targets: 2,
+            canPause: true,
+            canResume: false,
           }),
           { status: 200, headers: { "Content-Type": "application/json" } },
         );

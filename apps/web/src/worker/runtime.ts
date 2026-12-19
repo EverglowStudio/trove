@@ -45,7 +45,6 @@ import {
   WEB_CAPABILITY_REASONS,
 } from "../capabilities.ts";
 import {
-  isNonResumableJobKind,
   parseAndProjectRustActivitySnapshot,
   type PendingActivityWorkDirective,
   type WebManagementActivityExecutor,
@@ -1009,9 +1008,12 @@ export class TroveWorkerRuntime {
       const matrix = this.currentCapabilities();
       const projectedActivity = parseAndProjectRustActivitySnapshot(envelope.json, {
         canControlJobs: matrix.jobControls.allowed,
-        isNonResumableJob: (runCommandId, providerId) =>
-          this.activityExecutor?.isNonResumableJob(runCommandId, providerId) ??
-          isNonResumableJobKind(providerId),
+        ...(this.activityExecutor
+          ? {
+              getAuthoritativeJobCapabilities: (runCommandId) =>
+                this.activityExecutor?.getAuthoritativeJobCapabilities(runCommandId) ?? null,
+            }
+          : {}),
       });
       parsed = projectedActivity.snapshot as WorkerSnapshotMap[K];
       activityPendingWork = projectedActivity.pendingWork;
@@ -2266,27 +2268,26 @@ export class TroveWorkerRuntime {
           `Job "${intent.run_command_id}" was not found`,
         );
       }
-      const nonResumable =
-        this.activityExecutor?.isNonResumableJob(
-          targetJob.run_command_id,
-          targetJob.provider_id,
-        ) ?? isNonResumableJobKind(targetJob.provider_id);
       if (intent.kind === "pause_job") {
-        if (nonResumable || !targetJob.supports_pause) {
+        if (!targetJob.supports_pause || targetJob.can_pause === false) {
           throw new HostCapabilityError(
             "failed_precondition",
             "Pause is not supported for this job",
           );
         }
       } else if (intent.kind === "resume_job") {
-        if (nonResumable || !targetJob.supports_resume || targetJob.progress.state !== "paused") {
+        if (
+          !targetJob.supports_resume ||
+          targetJob.can_resume === false ||
+          targetJob.progress.state !== "paused"
+        ) {
           throw new HostCapabilityError(
             "failed_precondition",
             "Resume is not supported for this job",
           );
         }
       } else if (intent.kind === "cancel_job") {
-        if (!targetJob.supports_cancel) {
+        if (!targetJob.supports_cancel || targetJob.can_cancel === false) {
           throw new HostCapabilityError(
             "failed_precondition",
             "Cancel is not supported for this job",
