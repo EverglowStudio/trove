@@ -294,6 +294,7 @@ impl Error {
             ) => C::FailedPrecondition,
             Self::Capacity => C::ResourceExhausted,
             Self::Closed => C::Unavailable,
+            Self::Ingest(weft_ingest::Error::HandedOff) => C::Aborted,
             Self::Ingest(weft_ingest::Error::Cancelled)
             | Self::Plugin(weft_plugin_host::Error::Cancelled)
             | Self::Ingest(weft_ingest::Error::Provider(weft_plugin_host::Error::Cancelled)) => {
@@ -322,6 +323,24 @@ impl Error {
             Self::Route(_) => C::Unavailable,
             _ => C::Internal,
         }
+    }
+
+    /// True when the operation stopped cleanly due to cancellation, close, lease loss,
+    /// or detached transfer handoff rather than an independent failure.
+    pub fn interrupted(&self) -> bool {
+        matches!(
+            self,
+            Self::Ingest(
+                weft_ingest::Error::Cancelled
+                    | weft_ingest::Error::HandedOff
+                    | weft_ingest::Error::Closed
+                    | weft_ingest::Error::Job(weft_ingest::jobs::JobError::LeaseLost)
+                    | weft_ingest::Error::Provider(
+                        weft_plugin_host::Error::Cancelled | weft_plugin_host::Error::StaleAttempt
+                    )
+            )
+        ) || matches!(self, Self::Ingest(weft_ingest::Error::Cas(error))
+            if matches!(error.as_ref(), weft_core::managed_files::ManagedFileError::File(weft_core::files::FileError::Cancelled)))
     }
 }
 

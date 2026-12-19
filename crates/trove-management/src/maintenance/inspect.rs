@@ -55,10 +55,9 @@ pub(super) async fn references(
 }
 
 impl ManagementStore {
-    pub(super) async fn is_referenced(&self, hash: &str) -> Result<bool> {
+    pub(crate) async fn is_referenced(&self, hash: &str) -> Result<bool> {
         let tx = self.begin().await?;
         let result = async {
-            weft_storage::lock_file_lifecycle(&tx).await?;
             let items =
                 match weft_storage::Store::item_file_obligations_in_transaction(&tx, hash, PAGE)
                     .await

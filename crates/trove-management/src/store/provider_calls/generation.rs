@@ -22,7 +22,7 @@ pub(super) struct AccountScope {
 }
 
 pub(super) struct Usage {
-    shared: Arc<SharedWindow>,
+    shared: Option<Arc<SharedWindow>>,
     pub(super) dispatched: AtomicBool,
 }
 
@@ -160,10 +160,26 @@ impl ProviderCalls {
         };
         *current = Arc::downgrade(&shared);
         *self.usage.lock().expect("provider usage") = Some(Arc::new(Usage {
-            shared,
+            shared: Some(shared),
             dispatched: AtomicBool::new(false),
         }));
         Ok(None)
+    }
+
+    /// Attach an adopted job's call policy without blocking on the prior host's
+    /// closed `ProviderWindow` or conflicting with a paired sibling's window on
+    /// the replacement host. Still enforces 429 `ProviderHold` deadlines on
+    /// `admit()` and persists any new 429 holds via `failed()` + `drain()`.
+    pub(crate) fn enter_adopted_window(&self) -> Result<()> {
+        let mut usage = self.usage.lock().expect("provider usage");
+        if usage.is_some() {
+            return Err(Error::Conflict);
+        }
+        *usage = Some(Arc::new(Usage {
+            shared: None,
+            dispatched: AtomicBool::new(false),
+        }));
+        Ok(())
     }
 
     pub(crate) async fn release_window(&self) -> Result<()> {
@@ -171,7 +187,9 @@ impl ProviderCalls {
         let Some(usage) = self.usage.lock().expect("provider usage").take() else {
             return Ok(());
         };
-        let shared = &usage.shared;
+        let Some(shared) = usage.shared.as_ref() else {
+            return Ok(());
+        };
         // Only a holder that dispatched can advance the last possible request.
         if usage.dispatched.load(Ordering::Acquire) {
             shared.used_until_ms.fetch_max(

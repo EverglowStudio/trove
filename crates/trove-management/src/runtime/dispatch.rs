@@ -11,6 +11,7 @@ pub(super) enum Recovery {
     Plugin(String),
     Placement,
     Restored(std::collections::BTreeSet<String>),
+    Adopted,
 }
 
 pub(super) enum Command {
@@ -96,7 +97,9 @@ async fn recover(
         Recovery::Plugin(id) => store::jobs::RecoverySqlFilter::Plugin(id),
         Recovery::Placement => store::jobs::RecoverySqlFilter::Placement,
         Recovery::Restored(ids) => store::jobs::RecoverySqlFilter::Restored(ids),
+        Recovery::Adopted => store::jobs::RecoverySqlFilter::Adopted,
     };
+    let adopted_claim_ids = manager.adopted_claim_ids();
     let has_catalog = manager.store.has_catalog();
     let mut after = String::new();
     let mut recovered = 0u64;
@@ -109,7 +112,13 @@ async fn recover(
         }
         let (page, next) = manager
             .store
-            .recoverable_bindings_page(&after, store::MAX_PAGE, filter, has_catalog)
+            .recoverable_bindings_page_with_adopted(
+                &after,
+                store::MAX_PAGE,
+                filter,
+                has_catalog,
+                &adopted_claim_ids,
+            )
             .await?;
         for item in page {
             if manager.is_epoch_stopped() {
@@ -117,10 +126,8 @@ async fn recover(
             }
             let result = async {
                 let recoverable = item?;
-                if manager
-                    .store
-                    .is_command_adopted(&recoverable.binding.request.key.command_id)
-                {
+                let id = &recoverable.binding.request.key.command_id;
+                if manager.store.is_command_adopted(id) && !manager.has_adopted_claim(id) {
                     return Ok(false);
                 }
                 dispatch(
@@ -162,7 +169,8 @@ async fn dispatch(
         return Ok(false);
     }
     let id = &binding.request.key.command_id;
-    if manager.store.is_command_adopted(id) {
+    let has_adopted_claim = manager.has_adopted_claim(id);
+    if manager.store.is_command_adopted(id) && !has_adopted_claim {
         return Ok(false);
     }
     if manager
@@ -227,7 +235,8 @@ async fn dispatch(
     if snapshot.paused_by_user {
         return Ok(did_work);
     }
-    let download = matches!(snapshot.state, JobState::Pending | JobState::Paused);
+    let download = matches!(snapshot.state, JobState::Pending | JobState::Paused)
+        || (snapshot.state == JobState::Running && has_adopted_claim);
     let tail = snapshot.state == JobState::Completed
         && binding
             .placement
@@ -285,7 +294,6 @@ async fn dispatch(
             Some(execution::DispatchedJob {
                 previous,
                 scratch: None,
-                run_kind: Some("file"),
             }),
         )
         .await

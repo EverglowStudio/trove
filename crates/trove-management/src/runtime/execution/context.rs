@@ -1,8 +1,8 @@
 //! Transient ordinary Job context, owned by the existing execution and weft-ingest claim.
 use super::*;
 use tokio::sync::watch;
-use weft_plugin_host::Attempt;
-use weft_route::{AcquireRoute, RoutePermit, RouteSelection};
+use weft_plugin_host::{Attempt, DataCallPolicy};
+use weft_route::{AcquireRoute, DetachedRouteLease, RoutePermit, RouteSelection};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum SubscriptionExecution {
@@ -16,6 +16,7 @@ pub(crate) struct Preparation {
     plugin_id: String,
     request: Start,
     subscription: Option<SubscriptionExecution>,
+    adopted: bool,
     pub(super) calls: Option<Arc<store::provider_calls::ProviderCalls>>,
     credential_revision: std::sync::OnceLock<u64>,
     state: Mutex<State>,
@@ -30,10 +31,6 @@ struct State {
 }
 
 impl Preparation {
-    pub(super) fn account_id(&self) -> Option<&str> {
-        self.request.account_id.as_deref()
-    }
-
     pub(super) fn subscription_account(&self) -> Option<&str> {
         self.calls.as_ref().and(self.request.account_id.as_deref())
     }
@@ -44,6 +41,7 @@ impl Preparation {
         plugin_id: String,
         request: Start,
         subscription: Option<SubscriptionExecution>,
+        adopted: bool,
     ) -> Self {
         Self {
             store,
@@ -51,6 +49,7 @@ impl Preparation {
             plugin_id,
             request,
             subscription,
+            adopted,
             calls: None,
             credential_revision: Default::default(),
             state: Mutex::default(),
@@ -144,6 +143,30 @@ impl Preparation {
                     .routes
                     .as_ref()
                     .ok_or(Error::Invalid("route runtime is not attached"))?;
+                if self.adopted {
+                    // Reclaim the prior host's persisted route attempt fence for this
+                    // exact adopted attempt before acquiring a replacement host route.
+                    // The outgoing host is already fenced by the monotonic writer epoch.
+                    tokio::select! { biased;
+                        _ = stopped.cancelled() => {
+                            return Err(Error::Ingest(weft_ingest::Error::Cancelled));
+                        }
+                        retired = routes.retire_attempt(
+                            self.plugin_id.clone(),
+                            invocation.request_id.clone(),
+                            invocation.attempt,
+                        ) => {
+                            retired.map_err(|error| {
+                                if matches!(error, RouteError::Cancelled) && stopped.is_cancelled()
+                                {
+                                    Error::Ingest(weft_ingest::Error::Cancelled)
+                                } else {
+                                    error.into()
+                                }
+                            })?;
+                        }
+                    }
+                }
                 // Cancel acquisition without linking an admitted permit to
                 // weft-ingest's writer stop: SDK cleanup and weft-ingest completion still need
                 // the route until the execution's explicit Release ACK.
@@ -247,6 +270,40 @@ impl Preparation {
         }
     }
 
+    /// Detach the active route permit for rolling handoff without revoking or
+    /// terminating its proxy engine, and drain provider-call hold writes cleanly.
+    pub(crate) async fn detach_for_handoff(&self) -> (Result<Option<DetachedRouteLease>>, Result<()>) {
+        let permit = self.state.lock().expect("job context").permit.take();
+        let detached = match permit {
+            Some(permit) => permit
+                .detach_for_handoff()
+                .await
+                .map(Some)
+                .map_err(Error::from),
+            None => Ok(None),
+        };
+        let calls = match &self.calls {
+            Some(calls) => match calls.drain().await {
+                Err(error) if error.is_fenced() => Ok(()),
+                other => other,
+            },
+            None => Ok(()),
+        };
+        (detached, calls)
+    }
+
+    /// Record any primary provider RPC failure (such as a 429 / Retry-After
+    /// returned from a detached file reader) into `ProviderCalls` before
+    /// draining so `ProviderHold` updates immediately in memory and SQL.
+    pub(super) fn record_provider_failure(&self, error: &Error) {
+        let Some(calls) = &self.calls else {
+            return;
+        };
+        if let Some(rpc) = primary_provider_rpc(error) {
+            calls.failed(rpc);
+        }
+    }
+
     pub(crate) async fn release_and_retire(&self) -> Result<()> {
         let permit = self.state.lock().expect("job context").permit.take();
         match permit {
@@ -345,6 +402,34 @@ fn retry_scan_requires_the_exact_local_credential_at_execution() {
     }
 }
 
+fn primary_provider_rpc(error: &Error) -> Option<&connectrpc::ConnectError> {
+    fn from_host(error: &weft_plugin_host::Error) -> Option<&connectrpc::ConnectError> {
+        match error {
+            weft_plugin_host::Error::Rpc(rpc) | weft_plugin_host::Error::RemoteTimeout(rpc) => {
+                Some(rpc.as_ref())
+            }
+            weft_plugin_host::Error::CallCleanup { cause, .. }
+            | weft_plugin_host::Error::CallObservation { cause, .. } => from_host(cause),
+            _ => None,
+        }
+    }
+    fn from_ingest(error: &weft_ingest::Error) -> Option<&connectrpc::ConnectError> {
+        if !error.is_provider_failure() {
+            return None;
+        }
+        match error {
+            weft_ingest::Error::Provider(host) => from_host(host),
+            weft_ingest::Error::Cleanup { cause, .. } => from_ingest(cause),
+            _ => None,
+        }
+    }
+    match error {
+        Error::Ingest(ingest) => from_ingest(ingest),
+        Error::Cleanup { cause, .. } => primary_provider_rpc(cause),
+        _ => None,
+    }
+}
+
 fn current(attempt: &Attempt, stopped: &CancellationToken) -> Result<()> {
     if stopped.is_cancelled() {
         return Err(Error::Ingest(weft_ingest::Error::Cancelled));
@@ -425,6 +510,7 @@ impl Management {
                 .incremental
                 .is_some()
                 .then_some(SubscriptionExecution::Pull),
+            false,
         );
         let result = async {
             let context = prep

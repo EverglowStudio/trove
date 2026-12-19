@@ -1961,6 +1961,7 @@ async fn subscription_run_namespace_isolation_and_credential_keys_have_zero_coll
             ..Default::default()
         },
         Some(crate::runtime::execution::context::SubscriptionExecution::Pull),
+        false,
     );
     let attempt = Attempt::new(id(), 1).unwrap();
     let merged = prep

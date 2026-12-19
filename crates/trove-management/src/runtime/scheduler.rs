@@ -931,6 +931,17 @@ impl Management {
         {
             return Ok(Some(frozen));
         }
+        if frozen.adopted
+            && self
+                .plugins
+                .lock()
+                .await
+                .current
+                .get(&frozen.provider)
+                .is_some_and(|plugin| self.supports_pair(plugin))
+        {
+            return Ok(Some(frozen));
+        }
         Ok(None)
     }
 
@@ -1235,7 +1246,8 @@ impl Management {
                     state
                 };
                 if let Some(active) = &state.active_command_id {
-                    if self.store.is_command_adopted(active) {
+                    let is_adopted_claim = self.has_adopted_claim(active);
+                    if self.store.is_command_adopted(active) && !is_adopted_claim {
                         if let Some(mut guard) = account_guard.take() {
                             guard.suppress_wake();
                         }
@@ -1285,7 +1297,8 @@ impl Management {
                     };
                     if needs_local_slot {
                         let frozen = storage::selectors(&run)?;
-                        if let Some(account) = frozen.account_id.as_deref()
+                        if !is_adopted_claim
+                            && let Some(account) = frozen.account_id.as_deref()
                             && let Some(until) = store::records::provider_hold_until(
                                 &self.store.connection,
                                 &state.workspace_id,
@@ -1678,23 +1691,12 @@ impl Management {
                         .await;
                 }
                 let previous = self.ingest.jobs().query_with_transfer(&key).await?;
-                let run_kind = match account_guard.as_ref().map(|guard| guard.kind) {
-                    Some(RunKind::Ordinary) => "ordinary",
-                    Some(RunKind::History) => "history",
-                    Some(RunKind::Exclusive | RunKind::ReserveAutoCancelPull) => "exclusive",
-                    None if automatic_history => "history",
-                    None => "ordinary",
-                };
                 let execution = match self
                     .start_file(
                         start,
                         None,
                         Some(binding),
-                        Some(execution::DispatchedJob {
-                            previous,
-                            scratch,
-                            run_kind: Some(run_kind),
-                        }),
+                        Some(execution::DispatchedJob { previous, scratch }),
                     )
                     .await
                 {
@@ -1766,6 +1768,11 @@ impl Management {
                     }
                     return Ok(CheckOutcome::Pending);
                 }
+                // Local execution of this adopted claim has finished without handoff;
+                // remove it from the adopted-command skip set before projection and
+                // settlement so any transient projection retry (e.g. concurrent Catalog
+                // CAS conflict) is immediately eligible on the next scheduler tick.
+                self.store.unregister_adopted_command(&run.command_id);
                 // Only this scheduler can dispatch the local subscription. Its worker
                 // has joined, and pull assignments exclude the local node. Recheck
                 // after the join because the worker may have acquired a lease.
@@ -2073,6 +2080,8 @@ impl Management {
             .expect("management admission")
             .executions
             .remove(&run.command_id);
+        let _ = self.take_adopted_claim(&run.command_id);
+        self.store.unregister_adopted_command(&run.command_id);
         if let Some(mut guard) = account_guard {
             guard.suppress_wake();
             guard.release();

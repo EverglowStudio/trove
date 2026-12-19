@@ -144,7 +144,7 @@ impl AuthenticatedLookupBinder for ManagementAccountLookupBinder {
                 .management
                 .routes_runtime()
                 .ok_or(Error::Invalid("route runtime is not attached"))?;
-            
+
             let provider_id = &descriptor.provider.provider_id;
             let (account_revision, account, live_cred_rev, cred_bytes) = tokio::select! { biased;
                 _ = cancel.cancelled() => return Err(Error::Ingest(weft_ingest::Error::Cancelled)),

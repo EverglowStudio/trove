@@ -89,6 +89,7 @@ pub(crate) enum RecoverySqlFilter<'a> {
     Plugin(&'a str),
     Placement,
     Restored(&'a std::collections::BTreeSet<String>),
+    Adopted,
 }
 
 pub(crate) struct RecoverableBinding {
@@ -453,12 +454,27 @@ impl ManagementStore {
         filter: RecoverySqlFilter<'_>,
         has_catalog: bool,
     ) -> Result<(Vec<Result<RecoverableBinding>>, Option<String>)> {
+        let empty = std::collections::BTreeSet::new();
+        self.recoverable_bindings_page_with_adopted(after, limit, filter, has_catalog, &empty)
+            .await
+    }
+
+    /// Variant of [`Self::recoverable_bindings_page`] that also includes adopted
+    /// `Running` non-subscription jobs whose live claims are registered on this host.
+    pub(crate) async fn recoverable_bindings_page_with_adopted(
+        &self,
+        after: &str,
+        limit: u32,
+        filter: RecoverySqlFilter<'_>,
+        has_catalog: bool,
+        adopted_claim_ids: &std::collections::BTreeSet<String>,
+    ) -> Result<(Vec<Result<RecoverableBinding>>, Option<String>)> {
         use sea_orm::sea_query::{Alias, CaseStatement, Cond, JoinType, Order, Query};
         if limit == 0 || limit > MAX_PAGE {
             return Err(Error::Invalid("invalid recovery page limit"));
         }
-        if let RecoverySqlFilter::Restored(ids) = filter
-            && ids.is_empty()
+        if matches!(filter, RecoverySqlFilter::Restored(ids) if ids.is_empty())
+            || (matches!(filter, RecoverySqlFilter::Adopted) && adopted_claim_ids.is_empty())
         {
             return Ok((Vec::new(), None));
         }
@@ -497,6 +513,17 @@ impl ManagementStore {
                     .add(Expr::col(("b", "release_phase")).is_not_null())
                     .add(Expr::col(("b", "output_hash")).is_null()),
             );
+        if !adopted_claim_ids.is_empty() {
+            actionable = actionable.add(
+                Cond::all()
+                    .add(Expr::col(("j", "paused_by_user")).eq(false))
+                    .add(Expr::col(("j", "state")).eq("running"))
+                    .add(
+                        Expr::col(("b", "command_id"))
+                            .is_in(adopted_claim_ids.iter().cloned().collect::<Vec<_>>()),
+                    ),
+            );
+        }
         if has_catalog {
             actionable = actionable.add(
                 Cond::all()
@@ -555,6 +582,12 @@ impl ManagementStore {
             }
             RecoverySqlFilter::Placement => {
                 query.and_where(Expr::col(("b", "release_phase")).is_not_null());
+            }
+            RecoverySqlFilter::Adopted => {
+                query.and_where(
+                    Expr::col(("b", "command_id"))
+                        .is_in(adopted_claim_ids.iter().cloned().collect::<Vec<_>>()),
+                );
             }
         }
 

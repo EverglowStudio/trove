@@ -7,7 +7,7 @@ mod controls;
 mod dispatch;
 mod drain;
 pub use drain::DrainStatus;
-pub use execution::{DetachedTransferExecutor, DetachedTransferOutcome, DetachedTransferRequest};
+pub use execution::HandoffRouteSink;
 pub(crate) mod lifecycle;
 pub use lifecycle::OwnerLifecycle;
 pub use scheduler::{AdoptedAccountGuard, AdoptedRunKind};
@@ -221,11 +221,17 @@ fn owned_with_origin<T: Clone + Send + Sync + 'static>(
         async move {
             let (mut failure, label) =
                 Failure::record_for(error, operation, job.as_ref().map(|job| &job.log));
+            let benign_handoff = failure.cause.is_fenced()
+                || matches!(
+                    &failure.cause,
+                    Error::Ingest(weft_ingest::Error::HandedOff)
+                );
             let mut persisted = None;
-            if let Some(job) = &job {
+            if !benign_handoff && let Some(job) = &job {
                 match job.persist(&label, &failure).await {
                     Ok(true) => persisted = Some(&job.log),
                     Ok(false) => {}
+                    Err(cleanup) if cleanup.is_fenced() => {}
                     Err(cleanup) => {
                         failure = Failure::record(
                             Error::Cleanup {
@@ -237,7 +243,7 @@ fn owned_with_origin<T: Clone + Send + Sync + 'static>(
                     }
                 }
             }
-            if !storage_exhausted(&failure.cause) {
+            if !benign_handoff && !storage_exhausted(&failure.cause) {
                 let mut failures = failures.lock().expect("management failure");
                 if withdrawal
                     && matches!(&failure.cause, Error::Ingest(error) if error.is_provider_failure())
@@ -338,8 +344,8 @@ pub struct Management {
     pub(crate) last_scheduler_workspace: Mutex<Option<String>>,
     lifecycle_lock: tokio::sync::Mutex<()>,
     pub(crate) owner_gate: lifecycle::OwnerGenerationGate,
-    detached_transfer_executor:
-        std::sync::RwLock<Option<Arc<dyn execution::DetachedTransferExecutor>>>,
+    handoff_route_sink: Arc<std::sync::RwLock<Option<execution::HandoffRouteSink>>>,
+    adopted_claims: Mutex<BTreeMap<String, weft_ingest::jobs::JobClaim>>,
     #[cfg(test)]
     pub(crate) version_commit_hook: Mutex<
         Option<
@@ -438,28 +444,128 @@ impl Management {
         self.current_active_token()
     }
 
-    /// Install a host-owned [`DetachedTransferExecutor`] so local resumable
-    /// jobs submitted or scheduled through `Management` delegate transfer
-    /// execution to detached transfer workers while keeping admission, account
-    /// lanes, `ProviderCalls`, credentials, route acquisition, and `weft_ingest`
-    /// job claims intact.
-    pub fn set_detached_transfer_executor(
-        &self,
-        executor: Arc<dyn execution::DetachedTransferExecutor>,
-    ) {
+    /// Install or clear a host-owned [`HandoffRouteSink`] invoked when an active
+    /// ingest execution detaches cleanly on rolling handoff (`Error::HandedOff`),
+    /// transferring its live [`weft_route::DetachedRouteLease`] without closing
+    /// the underlying proxy engine or TCP connection.
+    pub fn set_handoff_route_sink(&self, sink: Option<execution::HandoffRouteSink>) {
         *self
-            .detached_transfer_executor
+            .handoff_route_sink
             .write()
-            .expect("detached transfer executor") = Some(executor);
+            .expect("handoff route sink") = sink;
     }
 
-    pub(crate) fn detached_transfer_executor(
+    /// Replace the adopted job-claim table with live claims adopted from an
+    /// outgoing host generation so `Management` resumes each job through
+    /// `weft_ingest::IngestRuntime::start_adopted_resumable`.
+    pub fn install_adopted_claims(&self, claims: Vec<weft_ingest::jobs::JobClaim>) {
+        let mut table = self.adopted_claims.lock().expect("adopted job claims");
+        table.clear();
+        let mut adopted_ids = self
+            .store
+            .adopted_commands
+            .lock()
+            .expect("adopted commands");
+        for claim in claims {
+            let command_id = claim.snapshot().request.key.command_id.clone();
+            adopted_ids.insert(command_id.clone());
+            table.insert(command_id, claim);
+        }
+    }
+
+    /// Register one adopted live [`weft_ingest::jobs::JobClaim`] for resumption
+    /// through `weft_ingest::IngestRuntime::start_adopted_resumable`.
+    pub fn register_adopted_claim(&self, claim: weft_ingest::jobs::JobClaim) {
+        let command_id = claim.snapshot().request.key.command_id.clone();
+        self.store
+            .adopted_commands
+            .lock()
+            .expect("adopted commands")
+            .insert(command_id.clone());
+        self.adopted_claims
+            .lock()
+            .expect("adopted job claims")
+            .insert(command_id, claim);
+    }
+
+    /// Return `true` when `command_id` currently has an installed adopted claim
+    /// waiting to be resumed through `start_adopted_resumable`.
+    pub fn has_adopted_claim(&self, command_id: &str) -> bool {
+        self.adopted_claims
+            .lock()
+            .expect("adopted job claims")
+            .contains_key(command_id)
+    }
+
+    pub(crate) fn take_adopted_claim(&self, command_id: &str) -> Option<weft_ingest::jobs::JobClaim> {
+        self.adopted_claims
+            .lock()
+            .expect("adopted job claims")
+            .remove(command_id)
+    }
+
+    pub(crate) fn adopted_claim_ids(&self) -> std::collections::BTreeSet<String> {
+        self.adopted_claims
+            .lock()
+            .expect("adopted job claims")
+            .keys()
+            .cloned()
+            .collect()
+    }
+
+    fn adopted_job_keys(&self) -> std::collections::BTreeSet<weft_ingest::JobKey> {
+        let mut keys = std::collections::BTreeSet::new();
+        for claim in self
+            .adopted_claims
+            .lock()
+            .expect("adopted job claims")
+            .values()
+        {
+            keys.insert(claim.snapshot().request.key.clone());
+        }
+        for command_id in self
+            .store
+            .adopted_commands
+            .lock()
+            .expect("adopted commands")
+            .iter()
+        {
+            if let Ok(key) = store::job_key(command_id) {
+                keys.insert(key);
+            }
+        }
+        keys
+    }
+
+    fn clear_adopted_claims(&self) {
+        self.adopted_claims
+            .lock()
+            .expect("adopted job claims")
+            .clear();
+    }
+
+    /// Wake the subscription scheduler and trigger direct-job dispatch recovery
+    /// for any installed adopted claims.
+    pub async fn resume_adopted_jobs(&self) -> Result<u64> {
+        let _work = self.continue_work()?;
+        self.store.schedule_changed.notify_one();
+        self.dispatch_restored(dispatch::Recovery::Adopted).await
+    }
+
+    /// Install live adopted claims and promote this `Management` instance to
+    /// active ownership at monotonic writer epoch `epoch`.
+    pub async fn activate_owner_with_adopted(
         &self,
-    ) -> Option<Arc<dyn execution::DetachedTransferExecutor>> {
-        self.detached_transfer_executor
-            .read()
-            .expect("detached transfer executor")
-            .clone()
+        workspace_id: &str,
+        epoch: u64,
+        adopted_claims: Vec<weft_ingest::jobs::JobClaim>,
+    ) -> Result<ActivationReport> {
+        let adopted_ids: std::collections::BTreeSet<String> = adopted_claims
+            .iter()
+            .map(|claim| claim.snapshot().request.key.command_id.clone())
+            .collect();
+        self.install_adopted_claims(adopted_claims);
+        self.activate_owner(workspace_id, epoch, &adopted_ids).await
     }
 
     pub(crate) fn acquire_owner_generation_guard(&self) -> Result<lifecycle::OwnerGenerationGuard> {
@@ -732,7 +838,8 @@ impl Management {
             last_scheduler_workspace: Mutex::new(None),
             lifecycle_lock: tokio::sync::Mutex::new(()),
             owner_gate,
-            detached_transfer_executor: std::sync::RwLock::new(None),
+            handoff_route_sink: Arc::new(std::sync::RwLock::new(None)),
+            adopted_claims: Mutex::new(BTreeMap::new()),
             #[cfg(test)]
             version_commit_hook: Mutex::new(None),
             #[cfg(test)]
@@ -923,16 +1030,74 @@ impl Management {
             });
         let (epoch, draining_gen) = self.owner_gate.begin_preparing_handoff()?;
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
-        {
+        let in_flight_executions: Vec<(String, Execution)> = {
             let mut admission = self.admission.lock().expect("management admission");
             if admission.closed {
                 let _ = self.owner_gate.transition_to_demoted();
                 return Err(Error::Closed);
             }
             admission.paused = true;
+            admission
+                .executions
+                .iter()
+                .filter(|(_, execution)| execution.done.completed().is_none())
+                .map(|(id, execution)| {
+                    execution.progress.draining();
+                    // Wake pre-claim waits (scratch/backoff/window) without
+                    // cancelling already-claimed ingest attempts.
+                    execution.pause.cancel();
+                    (id.clone(), execution.clone())
+                })
+                .collect()
+        };
+        // Stop admitting new scheduled/dispatched work before signalling handoff
+        // on `IngestRuntime`, while keeping already-spawned tasks alive to drain.
+        if let Some(token) = self
+            .active_token
+            .lock()
+            .expect("management active token")
+            .take()
+        {
+            token.cancel();
         }
         self.cancel_enrichment_runs();
+        // Signal handoff on `IngestRuntime` so detached-read jobs return
+        // `Error::HandedOff` and detach their proxy route leases cleanly BEFORE
+        // awaiting background loops and in-flight direct executions.
+        if let Err(error) = self.ingest.deactivate_writer_for_handoff().await {
+            let err: Error = error.into();
+            if err.is_fenced() || matches!(err, Error::Closed) {
+                let _ = self.owner_gate.transition_to_demoted();
+            } else {
+                let _ = self
+                    .ingest
+                    .activate_writer(&std::collections::BTreeSet::new(), &self.adopted_job_keys())
+                    .await;
+                let _ = self.restore_active_owner_loops(epoch, saved_workspace.as_deref());
+            }
+            return Err(err);
+        }
         let loops_stopped = self.stop_active_loops(Some(deadline)).await;
+        let mut executions_stopped = true;
+        let mut handed_off_keys = self.adopted_job_keys();
+        for (id, execution) in in_flight_executions {
+            let joined = match tokio::time::timeout_at(deadline, self.join_owned(execution.done.clone())).await {
+                Ok(()) => true,
+                Err(_) => false,
+            };
+            if !joined {
+                executions_stopped = false;
+            } else if execution.is_handed_off() {
+                if let Ok(key) = store::job_key(&id) {
+                    handed_off_keys.insert(key);
+                }
+                self.admission
+                    .lock()
+                    .expect("management admission")
+                    .executions
+                    .remove(&id);
+            }
+        }
         // Drain every in-flight generation-scoped sidecar/version mutation
         // (`plugin-versions.json` commits and `enrichment.sqlite` writes/workers)
         // BEFORE closing `enrichment.sqlite` or returning to release `host.lock`.
@@ -1003,6 +1168,7 @@ impl Management {
                 active_external,
                 active_billing,
                 drained_cleanly: loops_stopped
+                    && executions_stopped
                     && active_external == 0
                     && active_billing == 0
                     && !maintenance_busy
@@ -1017,6 +1183,10 @@ impl Management {
                 if err.is_fenced() {
                     let _ = self.owner_gate.transition_to_demoted();
                 } else {
+                    let _ = self
+                        .ingest
+                        .activate_writer(&std::collections::BTreeSet::new(), &handed_off_keys)
+                        .await;
                     let _ = self.restore_active_owner_loops(epoch, saved_workspace.as_deref());
                 }
                 Err(err)
@@ -1065,7 +1235,20 @@ impl Management {
         if let Some(generation) = prior {
             generation.drain().await;
         }
-        self.restore_active_owner_loops(epoch, Some(workspace_id))
+        let skip_keys = self.adopted_job_keys();
+        match self
+            .ingest
+            .activate_writer(&std::collections::BTreeSet::new(), &skip_keys)
+            .await
+        {
+            Ok(()) | Err(weft_ingest::Error::Invalid("ingest writer is already active")) => {}
+            Err(error) => return Err(error.into()),
+        }
+        self.restore_active_owner_loops(epoch, Some(workspace_id))?;
+        if !self.adopted_claim_ids().is_empty() {
+            let _ = self.dispatch_restored(dispatch::Recovery::Adopted).await?;
+        }
+        Ok(())
     }
 
     /// Promote a standby or demoted `Management` instance to active ownership
@@ -1104,7 +1287,9 @@ impl Management {
         // so 429 / Retry-After deadlines from previous generations stay enforced.
         self.store.paid_inventory.clear();
         self.store.hydrate_active_holds().await?;
-        self.store.set_adopted_commands(adopted_command_ids);
+        let mut all_adopted = adopted_command_ids.clone();
+        all_adopted.extend(self.adopted_claim_ids());
+        self.store.set_adopted_commands(&all_adopted);
 
         // Safe post-fence recovery under the newly active writer epoch.
         self.store.recover_dispatches_on_owner_start().await?;
@@ -1141,14 +1326,25 @@ impl Management {
             .lock()
             .expect("placement recovery")
             .is_some();
-        let restored_bindings = match if !plugin_ids.is_empty() {
-            self.dispatch_restored(dispatch::Recovery::Restored(plugin_ids))
-                .await
-        } else if has_placement_recovery {
-            self.dispatch_restored(dispatch::Recovery::Placement).await
-        } else {
-            Ok(0)
-        } {
+        let has_adopted_claims = !self.adopted_claim_ids().is_empty();
+        let restored_bindings = match async {
+            let mut count = if !plugin_ids.is_empty() {
+                self.dispatch_restored(dispatch::Recovery::Restored(plugin_ids))
+                    .await?
+            } else if has_placement_recovery {
+                self.dispatch_restored(dispatch::Recovery::Placement)
+                    .await?
+            } else {
+                0
+            };
+            if has_adopted_claims && !self.adopted_claim_ids().is_empty() {
+                count = count.saturating_add(
+                    self.dispatch_restored(dispatch::Recovery::Adopted).await?,
+                );
+            }
+            Ok::<_, Error>(count)
+        }
+        .await {
             Ok(count) => count,
             Err(err) => {
                 self.admission.lock().expect("management admission").paused = true;
@@ -1234,6 +1430,7 @@ impl Management {
             generation.drain().await;
         }
         self.close_enrichment().await;
+        self.clear_adopted_claims();
         self.store.clear_adopted_state();
         self.store
             .set_writer_fence(weft_storage::WriterFence::ReadOnly);
