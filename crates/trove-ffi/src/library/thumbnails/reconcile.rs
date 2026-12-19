@@ -82,6 +82,7 @@ async fn read(
 ) -> Result<Loaded> {
     backing.verify_pairing_live(&library.space()).await?;
     let before = library.state().await?;
+    backing.verify_pairing_live(&library.space()).await?;
     let page = query(library, parent, anchor).await?;
     if page.entries.len() > LIBRARY_PAGE_SIZE as usize {
         return Err(LibraryError::Integrity);
@@ -97,6 +98,7 @@ async fn read(
             let file = source.file.as_ref().ok_or(LibraryError::Integrity)?;
             verify_file(
                 client,
+                backing,
                 &library.space(),
                 &source.item_id,
                 &ItemFile {
@@ -107,7 +109,7 @@ async fn read(
             )
             .await?;
             if let Some((item, file)) = &row.output {
-                verify_file(client, &library.space(), item, file).await?;
+                verify_file(client, backing, &library.space(), item, file).await?;
             }
             Ok(source.clone())
         }
@@ -121,6 +123,7 @@ async fn read(
         }
         validated.push((row.id, result));
     }
+    backing.verify_pairing_live(&library.space()).await?;
     let after = library.state().await?;
     if !same_stamp(&before, &after) {
         return Err(LibraryError::NotReady);

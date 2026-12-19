@@ -1821,6 +1821,50 @@ pub struct ViewSnapshot {
 }
 
 impl ViewSnapshot {
+    /// Enforce view-level read-only ceiling and capability gates for row action execution.
+    pub fn check_row_action_allowed(&self, action_key: &str) -> Result<(), UiError> {
+        use crate::action_center::canonical_category_for_action_key;
+
+        let is_write = canonical_category_for_action_key(action_key)
+            .is_none_or(|category| category.is_write());
+        if self.read_only_ceiling && is_write {
+            return Err(UiError::permission_denied(format!(
+                "cannot execute mutating row action `{action_key}` while view `{}` is read-only",
+                self.view_id
+            )));
+        }
+        if matches!(
+            action_key,
+            "work.rate"
+                | "work.clearRating"
+                | "work.clear_rating"
+                | "work.undoRating"
+                | "work.undo_rating"
+                | "rate_work"
+        ) && !self.capabilities.can_rate
+        {
+            return Err(UiError::permission_denied(format!(
+                "view `{}` does not allow rating action `{action_key}`",
+                self.view_id
+            )));
+        }
+        if matches!(action_key, "view.save" | "view.write" | "view.delete")
+            && !self.capabilities.can_edit_view
+        {
+            return Err(UiError::permission_denied(format!(
+                "view `{}` does not allow view write action `{action_key}`",
+                self.view_id
+            )));
+        }
+        if action_key == "view.rerandomize" && !self.capabilities.can_rerandomize {
+            return Err(UiError::permission_denied(format!(
+                "view `{}` does not allow re-randomize action",
+                self.view_id
+            )));
+        }
+        Ok(())
+    }
+
     /// Build a typed `ActionCenter` `ActionIntent` for a row's enabled `available_actions` entry (A05).
     pub fn build_row_action_intent(
         &self,
@@ -1831,6 +1875,7 @@ impl ViewSnapshot {
         expected_version: Option<ItemVersion>,
         active_filter_may_exclude: bool,
     ) -> Result<crate::action_center::ActionIntent, UiError> {
+        self.check_row_action_allowed(action_key)?;
         let row = self
             .rows
             .iter()
@@ -3308,7 +3353,7 @@ impl Feature for ViewSession {
     type Metric = ViewMetric;
 
     fn view(&self) -> Self::View {
-        let (sections, rows) = self.stitched_sections_and_rows();
+        let (sections, mut rows) = self.stitched_sections_and_rows();
         let has_previous = self.pages.front().is_some_and(|p| p.has_previous);
         let has_next = self.pages.back().is_some_and(|p| p.has_more);
         let effective = self.effective_spec();
@@ -3330,6 +3375,45 @@ impl Feature for ViewSession {
             capabilities.can_edit_view = false;
             capabilities.can_rerandomize = false;
         }
+        let apply_action_caps = |row: &mut ViewRow| {
+            use crate::action_center::canonical_category_for_action_key;
+            for action in &mut row.available_actions {
+                if !action.enabled {
+                    continue;
+                }
+                let is_write = canonical_category_for_action_key(&action.key)
+                    .is_none_or(|category| category.is_write());
+                if self.read_only_ceiling && is_write {
+                    action.enabled = false;
+                    action.disabled_reason = Some("read_only_ceiling".into());
+                } else if matches!(
+                    action.key.as_str(),
+                    "work.rate"
+                        | "work.clearRating"
+                        | "work.clear_rating"
+                        | "work.undoRating"
+                        | "work.undo_rating"
+                        | "rate_work"
+                ) && !capabilities.can_rate
+                {
+                    action.enabled = false;
+                    action.disabled_reason = Some("rating_not_allowed".into());
+                } else if matches!(
+                    action.key.as_str(),
+                    "view.save" | "view.write" | "view.delete"
+                ) && !capabilities.can_edit_view
+                {
+                    action.enabled = false;
+                    action.disabled_reason = Some("view_write_not_allowed".into());
+                } else if action.key == "view.rerandomize" && !capabilities.can_rerandomize {
+                    action.enabled = false;
+                    action.disabled_reason = Some("rerandomize_not_allowed".into());
+                }
+            }
+        };
+        for row in &mut rows {
+            apply_action_caps(row);
+        }
         let random_order_rules = random_order_rules_for_spec(&effective);
         let list_columns = if self.search.is_active {
             self.list_column_prefs.layout_for_width(self.available_width)
@@ -3337,7 +3421,7 @@ impl Feature for ViewSession {
             self.list_column_prefs
                 .layout_for_spec_and_width(&effective, self.available_width)
         };
-        let column_navigator = if self.search.is_active
+        let mut column_navigator = if self.search.is_active
             && (self.layout == ViewLayout::Column || self.column_navigator.is_some())
         {
             Some(self.projected_search_column_navigator(&rows, has_previous, has_next))
@@ -3346,6 +3430,16 @@ impl Feature for ViewSession {
                 .as_ref()
                 .map(|nav| nav.snapshot(self.available_width))
         };
+        if let Some(nav) = &mut column_navigator {
+            for col in &mut nav.columns {
+                for row in &mut col.rows {
+                    apply_action_caps(row);
+                }
+            }
+            if let Some(insp) = &mut nav.inspector_file {
+                apply_action_caps(insp);
+            }
+        }
         ViewSnapshot {
             session_id: self.session_id.clone(),
             view_id: self.view_id.clone(),
@@ -5308,5 +5402,147 @@ mod test_store_tests {
         );
 
         s.finish();
+    }
+
+    #[test]
+    fn build_row_action_intent_enforces_view_read_only_ceiling_and_capabilities() {
+        use rust_state::{Effect, Store};
+
+        let spec = app_builtin_views()
+            .into_iter()
+            .find(|p| p.id == "recent_imports")
+            .unwrap()
+            .spec;
+        let mut store = Store::new(ViewSession::new("sess-ro-row", "recent_imports", spec));
+        let tx_load = store.send(ViewIntent::RequestPage {
+            direction: PageRequestDirection::Initial,
+        });
+        let task_id = tx_load
+            .step
+            .effects
+            .iter()
+            .find_map(|e| match e {
+                Effect::Run { id, .. } => Some(*id),
+                _ => None,
+            })
+            .expect("refresh emits page load");
+        let row = ViewRow {
+            row_id: "w-ro-1".into(),
+            item_id: Some("w-ro-1".into()),
+            work_id: Some("w-ro-1".into()),
+            binding: None,
+            group_path: Vec::new(),
+            sort_keys: Vec::new(),
+            title: "Work RO".into(),
+            subtitle: None,
+            fields: Vec::new(),
+            badges: Vec::new(),
+            media_ref: None,
+            available_actions: vec![
+                AvailableAction {
+                    key: "work.rate".into(),
+                    scope: ActionScope::Row,
+                    input: Some("stars".into()),
+                    enabled: true,
+                    disabled_reason: None,
+                },
+                AvailableAction {
+                    key: "work.open".into(),
+                    scope: ActionScope::Row,
+                    input: None,
+                    enabled: true,
+                    disabled_reason: None,
+                },
+            ],
+            highlighted_member_ids: Vec::new(),
+            current_rating100: Some(60),
+            work_version: Some(vec![trove_core::ItemPeerVersion {
+                peer_id: 1,
+                counter: 1,
+            }]),
+        };
+        let tx_ready = store.receive(
+            task_id,
+            ViewReply::PageLoaded {
+                generation: tx_load.view.generation,
+                direction: PageRequestDirection::Initial,
+                read_version: ItemReadVersion {
+                    epoch: "ep-ro".into(),
+                    change_head: 1,
+                },
+                page: ResidentPage {
+                    sections: Vec::new(),
+                    rows: vec![row],
+                    next_cursor: None,
+                    prev_cursor: None,
+                    has_more: false,
+                    has_previous: false,
+                    verified_definition_version: None,
+                },
+                total_rows: 1,
+                anchor_row_id: None,
+                directory_mount: None,
+            },
+        );
+        // Writable view allows work.rate
+        assert!(
+            tx_ready
+                .view
+                .build_row_action_intent(
+                    "w-ro-1",
+                    "work.rate",
+                    "cmd-ok".into(),
+                    Some(serde_json::json!({ "stars": 4 })),
+                    None,
+                    false,
+                )
+                .is_ok()
+        );
+
+        // Read-only ceiling rejects work.rate with PermissionDenied and disables mutating actions
+        let tx_ro = store.send(ViewIntent::SetReadOnlyCeiling { read_only: true });
+        assert!(tx_ro.view.read_only_ceiling);
+        assert!(!tx_ro.view.capabilities.can_rate);
+        let rate_action = tx_ro.view.rows[0]
+            .available_actions
+            .iter()
+            .find(|a| a.key == "work.rate")
+            .unwrap();
+        assert!(!rate_action.enabled);
+        let err = tx_ro
+            .view
+            .build_row_action_intent(
+                "w-ro-1",
+                "work.rate",
+                "cmd-blocked".into(),
+                Some(serde_json::json!({ "stars": 4 })),
+                None,
+                false,
+            )
+            .expect_err("read-only view must deny mutating row action");
+        assert_eq!(err.code, UiErrorCode::PermissionDenied);
+
+        // Read-only view still allows ReadNav action
+        assert!(
+            tx_ro
+                .view
+                .build_row_action_intent("w-ro-1", "work.open", "cmd-open".into(), None, None, false)
+                .is_ok()
+        );
+
+        // Writable snapshot with capabilities.can_rate == false ALSO denies rating with PermissionDenied
+        let mut no_rate_snap = tx_ready.view.clone();
+        no_rate_snap.capabilities.can_rate = false;
+        let err2 = no_rate_snap
+            .build_row_action_intent(
+                "w-ro-1",
+                "work.rate",
+                "cmd-no-cap".into(),
+                Some(serde_json::json!({ "stars": 4 })),
+                None,
+                false,
+            )
+            .expect_err("view without can_rate must deny work.rate");
+        assert_eq!(err2.code, UiErrorCode::PermissionDenied);
     }
 }

@@ -2,7 +2,7 @@
 
 pub mod capture;
 #[cfg(unix)]
-mod authorized;
+pub(crate) mod authorized;
 #[cfg(unix)]
 pub(crate) mod daemon;
 mod directory;
@@ -19,7 +19,7 @@ mod preview;
 #[cfg(unix)]
 mod ready;
 pub mod remux;
-mod runtime;
+pub(crate) mod runtime;
 pub mod thumbnails;
 pub mod types;
 pub mod web;
@@ -232,6 +232,14 @@ impl TroveLibrary {
 
     pub(crate) async fn verify_pairing_live(&self) -> Result<(), LibraryError> {
         self.inner.verify_pairing_live().await
+    }
+
+    pub(crate) async fn verify_pairing_live_ui(&self) -> Result<(), trove_ui::UiError> {
+        self.inner.verify_pairing_live_ui().await
+    }
+
+    pub(crate) fn backing_identity(&self) -> runtime::LibraryBackingIdentity {
+        self.inner.backing_identity()
     }
 
     pub(crate) fn same_backing_target(&self, other: &Self) -> bool {

@@ -323,6 +323,7 @@ fn current(shared: &Shared, key: &Key, cancel: &CancellationToken) -> Result<Opt
 async fn verified(
     shared: &Shared,
     client: &Client,
+    backing: &Backing,
     space: &ItemSpaceKey,
     key: &Key,
     cancel: &CancellationToken,
@@ -337,9 +338,16 @@ async fn verified(
             }
             continue;
         };
-        verify_file(client, space, &key.source.item_id, &expected(&key.source)?).await?;
+        verify_file(
+            client,
+            backing,
+            space,
+            &key.source.item_id,
+            &expected(&key.source)?,
+        )
+        .await?;
         if let Some((item, file)) = publication {
-            verify_file(client, space, item, file).await?;
+            verify_file(client, backing, space, item, file).await?;
         }
         if current(shared, key, cancel)? == Some(generation) {
             return Ok(generation);
@@ -349,10 +357,12 @@ async fn verified(
 
 pub(in crate::library) async fn verify_file(
     client: &Client,
+    backing: &Backing,
     space: &ItemSpaceKey,
     item: &str,
     file: &ItemFile,
 ) -> Result<()> {
+    backing.verify_pairing_live(space).await?;
     let actual = client
         .item_get_file_meta(GetItem {
             space: space.clone(),
@@ -374,7 +384,7 @@ async fn prepare(
     cancel: &CancellationToken,
     reservation: Reservation,
 ) -> std::result::Result<(), Failure> {
-    verified(shared, client, space, key, cancel, None)
+    verified(shared, client, backing, space, key, cancel, None)
         .await
         .map_err(Failure::new)?;
     let request = PreviewRequest::Thumbnail(ThumbnailRequest {
@@ -386,6 +396,7 @@ async fn prepare(
     verified(
         shared,
         client,
+        backing,
         space,
         key,
         cancel,
@@ -413,6 +424,7 @@ async fn prepare(
         let generation = match verified(
             shared,
             client,
+            backing,
             space,
             key,
             cancel,

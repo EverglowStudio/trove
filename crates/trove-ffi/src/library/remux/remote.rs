@@ -49,6 +49,7 @@ impl Failure {
 pub(super) async fn execute(
     shared: &Shared,
     client: &Client,
+    backing: &crate::library::runtime::Backing,
     original: &TroveLibraryMedia,
     request: RemoteRemuxRequest,
     cancel: &CancellationToken,
@@ -57,7 +58,7 @@ pub(super) async fn execute(
     let work = run(client, request, cancel);
     tokio::pin!(work);
     let result = tokio::select! { biased;
-        error = source_changed(shared, client, original, &source) => {
+        error = source_changed(shared, client, backing, original, &source) => {
             cancel.cancel();
             let error = match error {
                 LibraryError::Closed | LibraryError::Cancelled => LibraryError::Cancelled,
@@ -91,6 +92,7 @@ pub(super) async fn execute(
 async fn source_changed(
     shared: &Shared,
     client: &Client,
+    backing: &crate::library::runtime::Backing,
     original: &TroveLibraryMedia,
     source: &VideoSourceRequest,
 ) -> LibraryError {
@@ -98,6 +100,9 @@ async fn source_changed(
     let mut generation = shared.lock().directory().generation;
     let space = trove_core::library::Library::new(client.clone(), &source.workspace_id).space();
     loop {
+        if let Err(error) = backing.verify_pairing_live(&space).await {
+            return error;
+        }
         // Watch uses the existing Library owner. A publication of a different Item does not
         // invalidate this source; a changed source cancels and joins the same accepted work.
         match client
@@ -111,8 +116,15 @@ async fn source_changed(
             Ok(_) => return LibraryError::VersionChanged,
             Err(error) => return error.into(),
         }
-        if let Err(error) =
-            super::output::check_page(shared, client, original, &source.workspace_id).await
+        if let Err(error) = super::output::check_page(
+            shared,
+            client,
+            backing,
+            &space,
+            original,
+            &source.workspace_id,
+        )
+        .await
         {
             return error;
         }

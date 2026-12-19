@@ -34,12 +34,13 @@ pub(in crate::library) async fn prepare_probe(
     let work = async {
         let _foreground = shared.foreground(&cancel).await?;
         current(shared, revision, &original)?;
-        backing.verify_pairing_live(&space).await?;
-        check_source(client, &space, &request).await?;
+        check_source(client, backing, &space, &request).await?;
         current(shared, revision, &original)?;
+        backing.verify_pairing_live(&space).await?;
         let result = remote::execute(
             shared,
             client,
+            backing,
             &original,
             RemoteRemuxRequest::Probe(request.clone()),
             &cancel,
@@ -52,8 +53,8 @@ pub(in crate::library) async fn prepare_probe(
             return Err(LibraryError::Integrity);
         }
         current(shared, revision, &original)?;
-        check_source(client, &space, &request).await?;
-        check_page(shared, client, &original, &request.workspace_id).await?;
+        check_source(client, backing, &space, &request).await?;
+        check_page(shared, client, backing, &space, &original, &request.workspace_id).await?;
         current(shared, revision, &original)?;
         Ok(receipt)
     };
@@ -93,12 +94,13 @@ pub(in crate::library) async fn prepare_remux(
     let control = async {
         let foreground = shared.foreground(&cancel).await?;
         current(shared, revision, original)?;
-        backing.verify_pairing_live(&space).await?;
-        check_source(client, &space, &request.source).await?;
+        check_source(client, backing, &space, &request.source).await?;
         current(shared, revision, original)?;
+        backing.verify_pairing_live(&space).await?;
         let result = remote::execute(
             shared,
             client,
+            backing,
             original,
             RemoteRemuxRequest::Remux(request.clone()),
             &cancel,
@@ -108,18 +110,27 @@ pub(in crate::library) async fn prepare_remux(
             return Err(LibraryError::Integrity);
         };
         current(shared, revision, original)?;
-        check_source(client, &space, &request.source).await?;
+        check_source(client, backing, &space, &request.source).await?;
         let get = GetItem {
             space: space.clone(),
             item_id: ready.output_item_id.clone(),
         };
+        backing.verify_pairing_live(&space).await?;
         let file = client.item_get_file_meta(get.clone()).await?;
         if file != ready.published_file {
             return Err(LibraryError::VersionChanged);
         }
         // The publication lookup may overlap a source mutation; pin it again after both reads.
-        check_source(client, &space, &request.source).await?;
-        check_page(shared, client, original, &request.source.workspace_id).await?;
+        check_source(client, backing, &space, &request.source).await?;
+        check_page(
+            shared,
+            client,
+            backing,
+            &space,
+            original,
+            &request.source.workspace_id,
+        )
+        .await?;
         current(shared, revision, original)?;
         Ok((foreground, get, file))
     };
@@ -137,8 +148,8 @@ pub(in crate::library) async fn prepare_remux(
     if observer.is_closed() {
         return Err(LibraryError::Cancelled);
     }
+    check_source(client, backing, &space, &request.source).await?;
     backing.verify_pairing_live(&space).await?;
-    check_source(client, &space, &request.source).await?;
     if client.item_get_file_meta(get.clone()).await? != file {
         return Err(LibraryError::VersionChanged);
     }
@@ -204,12 +215,21 @@ pub(in crate::library) async fn prepare_remux(
         if observer.is_closed() {
             return Err(LibraryError::Cancelled);
         }
-        check_source(client, &space, &request.source).await?;
+        check_source(client, backing, &space, &request.source).await?;
+        backing.verify_pairing_live(&space).await?;
         if client.item_get_file_meta(get).await? != published_file {
             return Err(LibraryError::VersionChanged);
         }
-        check_source(client, &space, &request.source).await?;
-        check_page(shared, client, original, &request.source.workspace_id).await?;
+        check_source(client, backing, &space, &request.source).await?;
+        check_page(
+            shared,
+            client,
+            backing,
+            &space,
+            original,
+            &request.source.workspace_id,
+        )
+        .await?;
         shared.current(revision)?;
         if observer.is_closed() {
             return Err(LibraryError::Cancelled);
@@ -293,9 +313,11 @@ fn source(space: &ItemSpaceKey, original: &TroveLibraryMedia) -> VideoSourceRequ
 
 async fn check_source(
     client: &Client,
+    backing: &Backing,
     space: &ItemSpaceKey,
     request: &VideoSourceRequest,
 ) -> Result<()> {
+    backing.verify_pairing_live(space).await?;
     let actual = client
         .item_get_file_meta(GetItem {
             space: space.clone(),
@@ -311,10 +333,13 @@ async fn check_source(
 pub(super) async fn check_page(
     shared: &Shared,
     client: &Client,
+    backing: &Backing,
+    space: &ItemSpaceKey,
     original: &TroveLibraryMedia,
     workspace: &str,
 ) -> Result<()> {
     use trove_core::library::{ItemChildrenAnchor, Library};
+    backing.verify_pairing_live(space).await?;
     let revision = original.inner.revision;
     shared.current(revision)?;
     let (parent, anchor) = {

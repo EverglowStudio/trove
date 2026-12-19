@@ -7800,13 +7800,21 @@ const FAULT_PASS_THROUGH: u8 = 0;
 const FAULT_COMMIT_THEN_DROP_NEXT_APPLY: u8 = 1;
 const FAULT_TRANSIENT_UNAVAILABLE: u8 = 2;
 const FAULT_TRANSIENT_RESOURCE_EXHAUSTED: u8 = 3;
+const FAULT_CORRUPT_MANIFEST_IDENTITY: u8 = 4;
+
+const UDS_FAULT_PASS_THROUGH: u8 = 0;
+const UDS_FAULT_DROP_CONNECTION: u8 = 1;
+const UDS_FAULT_RETURN_CONNECT_UNKNOWN: u8 = 2;
 
 /// Launch a real loopback HTTP/2 Connect server backed by `remote_owner` with deterministic
-/// fault injection (`CommitThenDropNextApply`, `TransientUnavailable`, `ResourceExhausted`).
-async fn spawn_fault_injecting_loopback_rpc(
+/// fault injection (`CommitThenDropNextApply`, `TransientUnavailable`, `ResourceExhausted`,
+/// `CorruptManifestIdentity`) and an optional request counter.
+async fn spawn_counted_fault_injecting_loopback_rpc(
     remote_owner: Arc<weft_core::service::Owner>,
+    file_store: Option<weft_core::files::FileStore>,
     workspace: &'static str,
     fault_mode: Arc<std::sync::atomic::AtomicU8>,
+    request_count: Option<Arc<std::sync::atomic::AtomicUsize>>,
 ) -> (String, weft_core::CancellationToken, tokio::task::JoinHandle<()>) {
     use http_body_util::{Either, Full};
     use hyper_util::{
@@ -7827,6 +7835,14 @@ async fn spawn_fault_injecting_loopback_rpc(
         workspace,
     ));
     let rpc_service = weft_core::rpc::configured_service(router);
+    let (file_http, file_service) = match file_store {
+        Some(store) => {
+            let fhttp = weft_core::file_http::FileHttp::new(store.clone());
+            let fsvc = weft_core::files::service_with_http(store, fhttp.clone());
+            (Some(fhttp), Some(fsvc))
+        }
+        None => (None, None),
+    };
     let stop = weft_core::CancellationToken::new();
     let stop_task = stop.clone();
 
@@ -7840,22 +7856,31 @@ async fn spawn_fault_injecting_loopback_rpc(
                 accepted = listener.accept() => {
                     let Ok((stream, _)) = accepted else { break };
                     let svc = rpc_service.clone();
+                    let fsvc = file_service.clone();
+                    let fhttp = file_http.clone();
                     let mode = fault_mode.clone();
+                    let counter = request_count.clone();
                     let conn_stop = stop_task.clone();
                     conns.spawn(async move {
                         let hyper_svc = hyper::service::service_fn(move |req: http::Request<hyper::body::Incoming>| {
                             let mut svc = svc.clone();
+                            let fsvc = fsvc.clone();
+                            let fhttp = fhttp.clone();
                             let mode = mode.clone();
+                            let counter = counter.clone();
                             async move {
+                                if let Some(ref c) = counter {
+                                    c.fetch_add(1, Ordering::SeqCst);
+                                }
                                 let path = req.uri().path().to_owned();
                                 let cur = mode.load(Ordering::Acquire);
                                 if cur == FAULT_TRANSIENT_UNAVAILABLE {
                                     let resp = http::Response::builder()
                                         .status(http::StatusCode::SERVICE_UNAVAILABLE)
                                         .header(http::header::CONTENT_TYPE, "application/json")
-                                        .body(Either::Left(Full::new(bytes::Bytes::from_static(
+                                        .body(Either::Left(Either::Left(Full::new(bytes::Bytes::from_static(
                                             br#"{"code":"unavailable","message":"simulated transient outage"}"#,
-                                        ))))
+                                        )))))
                                         .unwrap();
                                     return Ok::<_, std::convert::Infallible>(resp);
                                 }
@@ -7863,9 +7888,27 @@ async fn spawn_fault_injecting_loopback_rpc(
                                     let resp = http::Response::builder()
                                         .status(http::StatusCode::TOO_MANY_REQUESTS)
                                         .header(http::header::CONTENT_TYPE, "application/json")
-                                        .body(Either::Left(Full::new(bytes::Bytes::from_static(
+                                        .body(Either::Left(Either::Left(Full::new(bytes::Bytes::from_static(
                                             br#"{"code":"resource_exhausted","message":"simulated rate limit"}"#,
-                                        ))))
+                                        )))))
+                                        .unwrap();
+                                    return Ok::<_, std::convert::Infallible>(resp);
+                                }
+                                if cur == FAULT_CORRUPT_MANIFEST_IDENTITY
+                                    && path.ends_with("/weft.files.v1.FileService/Manifest")
+                                {
+                                    // Valid protobuf FileManifest { hash: "000...000", size: 16 }
+                                    // whose hash differs from requested hash -> triggers FileError::Integrity!
+                                    let mut payload = Vec::with_capacity(68);
+                                    payload.push(0x0a); // field 1 (string hash)
+                                    payload.push(64);
+                                    payload.extend_from_slice(&[b'0'; 64]);
+                                    payload.push(0x10); // field 2 (uint64 size)
+                                    payload.push(16);
+                                    let resp = http::Response::builder()
+                                        .status(http::StatusCode::OK)
+                                        .header(http::header::CONTENT_TYPE, "application/proto")
+                                        .body(Either::Left(Either::Left(Full::new(bytes::Bytes::from(payload)))))
                                         .unwrap();
                                     return Ok::<_, std::convert::Infallible>(resp);
                                 }
@@ -7885,11 +7928,30 @@ async fn spawn_fault_injecting_loopback_rpc(
                                     let resp = http::Response::builder()
                                         .status(http::StatusCode::SERVICE_UNAVAILABLE)
                                         .header(http::header::CONTENT_TYPE, "application/json")
-                                        .body(Either::Left(Full::new(bytes::Bytes::from_static(
+                                        .body(Either::Left(Either::Left(Full::new(bytes::Bytes::from_static(
                                             br#"{"code":"unavailable","message":"response dropped after server commit"}"#,
-                                        ))))
+                                        )))))
                                         .unwrap();
                                     return Ok::<_, std::convert::Infallible>(resp);
+                                }
+                                if path.starts_with("/weft/files/")
+                                    && let Some(http_files) = fhttp
+                                {
+                                    let resp = http_files.handle(req).await;
+                                    return Ok::<_, std::convert::Infallible>(
+                                        resp.map(|b| Either::Left(Either::Right(b))),
+                                    );
+                                }
+                                if path.starts_with("/weft.files.v1.FileService/")
+                                    && let Some(mut file_svc) = fsvc
+                                {
+                                    let upstream = file_svc
+                                        .call(req)
+                                        .await
+                                        .expect("infallible file connect service");
+                                    return Ok::<_, std::convert::Infallible>(
+                                        upstream.map(Either::Right),
+                                    );
                                 }
                                 let upstream = svc.call(req).await.expect("infallible connect service");
                                 Ok::<_, std::convert::Infallible>(upstream.map(Either::Right))
@@ -7916,14 +7978,28 @@ async fn spawn_fault_injecting_loopback_rpc(
     (url, stop, handle)
 }
 
+async fn spawn_fault_injecting_loopback_rpc(
+    remote_owner: Arc<weft_core::service::Owner>,
+    workspace: &'static str,
+    fault_mode: Arc<std::sync::atomic::AtomicU8>,
+) -> (String, weft_core::CancellationToken, tokio::task::JoinHandle<()>) {
+    spawn_counted_fault_injecting_loopback_rpc(remote_owner, None, workspace, fault_mode, None)
+        .await
+}
+
 /// Launch a fault-injecting Unix socket proxy in front of `target_sock` (`management.sock`).
-/// When `reject_transient` is true, immediately closes incoming connections (triggering
-/// `ConnectError::unavailable` -> `LibraryError::Unavailable` during pairing pre-checks).
+/// Supports pass-through, connection drop (`ConnectError::unavailable`), and Connect HTTP
+/// `ErrorCode::Unknown` responses during pairing pre-checks.
 async fn spawn_fault_injecting_uds_proxy(
     proxy_sock: PathBuf,
     target_sock: PathBuf,
-    reject_transient: Arc<std::sync::atomic::AtomicBool>,
+    fault_mode: Arc<std::sync::atomic::AtomicU8>,
 ) -> (weft_core::CancellationToken, tokio::task::JoinHandle<()>) {
+    use http_body_util::Full;
+    use hyper_util::{
+        rt::{TokioExecutor, TokioIo},
+        server::conn::auto::Builder as AutoBuilder,
+    };
     use std::sync::atomic::Ordering;
     let _ = std::fs::remove_file(&proxy_sock);
     let listener = tokio::net::UnixListener::bind(&proxy_sock).expect("bind uds proxy");
@@ -7939,8 +8015,37 @@ async fn spawn_fault_injecting_uds_proxy(
                 Some(_) = conns.join_next() => {},
                 accepted = listener.accept() => {
                     let Ok((mut client, _)) = accepted else { break };
-                    if reject_transient.load(Ordering::Acquire) {
+                    let mode = fault_mode.load(Ordering::Acquire);
+                    if mode == UDS_FAULT_DROP_CONNECTION {
                         drop(client);
+                        continue;
+                    }
+                    if mode == UDS_FAULT_RETURN_CONNECT_UNKNOWN {
+                        let conn_stop = stop_task.clone();
+                        conns.spawn(async move {
+                            let hyper_svc = hyper::service::service_fn(
+                                |_req: http::Request<hyper::body::Incoming>| async move {
+                                    let resp = http::Response::builder()
+                                        .status(http::StatusCode::INTERNAL_SERVER_ERROR)
+                                        .header(http::header::CONTENT_TYPE, "application/json")
+                                        .body(Full::new(bytes::Bytes::from_static(
+                                            br#"{"code":"unknown","message":"injected unknown pairing precheck error"}"#,
+                                        )))
+                                        .unwrap();
+                                    Ok::<_, std::convert::Infallible>(resp)
+                                },
+                            );
+                            let builder = AutoBuilder::new(TokioExecutor::new());
+                            let conn = builder.serve_connection(TokioIo::new(client), hyper_svc);
+                            tokio::pin!(conn);
+                            tokio::select! {
+                                _ = &mut conn => {},
+                                _ = conn_stop.cancelled() => {
+                                    conn.as_mut().graceful_shutdown();
+                                    let _ = conn.await;
+                                }
+                            }
+                        });
                         continue;
                     }
                     let target = target_sock.clone();
@@ -7961,7 +8066,7 @@ async fn spawn_fault_injecting_uds_proxy(
 
 #[tokio::test]
 async fn action_center_reconcile_transient_precheck_and_view_editor_save_as_ledger() {
-    use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+    use std::sync::atomic::{AtomicU8, Ordering};
 
     let tmp = tempfile::tempdir().expect("tempdir");
     let remote_root = tmp.path().join("f03-remote");
@@ -8048,7 +8153,7 @@ async fn action_center_reconcile_transient_precheck_and_view_editor_save_as_ledg
         .await
         .expect("register loopback pairing");
 
-    let mgmt_fault = Arc::new(AtomicBool::new(false));
+    let mgmt_fault = Arc::new(AtomicU8::new(UDS_FAULT_PASS_THROUGH));
     let (proxy_stop, proxy_task) = spawn_fault_injecting_uds_proxy(
         mgmt_proxy_sock.clone(),
         local_endpoints.management.clone(),
@@ -8133,7 +8238,7 @@ async fn action_center_reconcile_transient_precheck_and_view_editor_save_as_ledg
     );
 
     // 1st reconciliation attempt: transient Unavailable during pairing pre-check!
-    mgmt_fault.store(true, Ordering::Release);
+    mgmt_fault.store(UDS_FAULT_DROP_CONNECTION, Ordering::Release);
     let mut ac_facts = ac.facts();
     ac.dispatch_json(serde_json::to_string(&ActionIntent::ReconcilePending).unwrap())
         .await
@@ -8165,8 +8270,39 @@ async fn action_center_reconcile_transient_precheck_and_view_editor_save_as_ledg
         "W2 MUST NOT prematurely dispatch after transient pairing pre-check error"
     );
 
+    // 1b reconciliation attempt: Connect ErrorCode::Unknown during pairing pre-check!
+    mgmt_fault.store(UDS_FAULT_RETURN_CONNECT_UNKNOWN, Ordering::Release);
+    ac.dispatch_json(serde_json::to_string(&ActionIntent::ReconcilePending).unwrap())
+        .await
+        .expect("dispatch ReconcilePending during pairing Connect Unknown error");
+    tokio::time::timeout(DEADLINE, async {
+        while let Some(Ok(ev)) = ac_facts.next().await {
+            if ev.kind == "awaiting_reconcile" && ev.json.contains(&cmd_w1) {
+                return;
+            }
+        }
+        panic!("expected awaiting_reconcile fact on Connect ErrorCode::Unknown pairing pre-check");
+    })
+    .await
+    .expect("wait awaiting_reconcile after pairing Connect Unknown");
+    let snap_after_pairing_unknown: ActionCenterSnapshot =
+        serde_json::from_str(&ac.snapshot().unwrap().json).unwrap();
+    assert!(
+        matches!(
+            snap_after_pairing_unknown.commands[&cmd_w1].status,
+            CommandStatus::UnknownAwaitingReconcile { .. }
+        ),
+        "Connect ErrorCode::Unknown during pairing pre-check MUST keep W1 UnknownAwaitingReconcile: {:?}",
+        snap_after_pairing_unknown.commands[&cmd_w1].status
+    );
+    assert_eq!(
+        snap_after_pairing_unknown.commands[&cmd_w2].status,
+        CommandStatus::Queued,
+        "W2 MUST remain Queued when pairing pre-check returns Connect ErrorCode::Unknown"
+    );
+
     // 2nd reconciliation attempt: pairing OK, receipt RPC hits transient ResourceExhausted!
-    mgmt_fault.store(false, Ordering::Release);
+    mgmt_fault.store(UDS_FAULT_PASS_THROUGH, Ordering::Release);
     rpc_fault.store(FAULT_TRANSIENT_RESOURCE_EXHAUSTED, Ordering::Release);
     ac.dispatch_json(serde_json::to_string(&ActionIntent::ReconcilePending).unwrap())
         .await
@@ -8324,10 +8460,23 @@ async fn action_center_reconcile_transient_precheck_and_view_editor_save_as_ledg
         .collect();
     assert_eq!(after_reconcile.len(), 1);
     assert_eq!(after_reconcile[0].item_id, committed_view_id);
-    assert_eq!(
-        app.export_pending_save_as_ledger_json()
+    let cleared_ledger_val: serde_json::Value = serde_json::from_str(
+        &app.export_pending_save_as_ledger_json()
             .expect("export cleared ledger"),
-        "[]"
+    )
+    .expect("parse cleared ledger json");
+    assert_eq!(cleared_ledger_val["version"].as_u64(), Some(1));
+    assert!(
+        !cleared_ledger_val["library_identity"]
+            .as_str()
+            .unwrap_or("")
+            .is_empty()
+    );
+    assert_eq!(
+        cleared_ledger_val["entries"]
+            .as_array()
+            .map(Vec::len),
+        Some(0)
     );
     let _ = editor2.close().await;
 
@@ -8648,10 +8797,63 @@ async fn media_stage_restore_zero_position_guard_and_settled_flow() {
     .await;
     assert_eq!(read_ws_pos(&ws), 0);
 
-    drop(ws_states);
     drop(stage3_states);
     let report3 = drive_media_stage_close_with_host_acks(&stage3).await;
     assert!(report3.clean, "stage3 close: {report3:?}");
+
+    // Late RestorePositionSettled after an explicit user Seek(0) on the SAME media_generation
+    // MUST be ignored as a stale no-op (never overwriting 0 back to 83_000)!
+    let stage4 = app.open_media_stage(media_pane_id.clone()).expect("open stage4");
+    stage4
+        .bind_workspace(ws.clone(), split_tab_id.clone(), true)
+        .expect("bind stage4 to workspace");
+    let mut stage4_states = stage4.states();
+    stage4
+        .dispatch_json(
+            serde_json::to_string(&MediaStageIntent::RestoreTarget {
+                target: target.clone(),
+                position_ms: 83_000,
+            })
+            .unwrap(),
+        )
+        .await
+        .expect("dispatch RestoreTarget on stage4");
+    let (_, restored_again) = wait_envelope(&mut stage4_states, |v: &serde_json::Value| {
+        v["active_media_generation"].as_u64() == Some(1)
+            && v["restore_pending_position_ms"].as_u64() == Some(83_000)
+    })
+    .await;
+    assert_eq!(restored_again["position_ms"].as_u64(), Some(83_000));
+    stage4
+        .dispatch_json(serde_json::to_string(&MediaStageIntent::Seek { target_ms: 0 }).unwrap())
+        .await
+        .expect("explicit Seek(0) before late settle");
+    let late_settled_env = stage4
+        .restore_position_settled(1, 83_000)
+        .await
+        .expect("late restore_position_settled");
+    let late_settled_val: serde_json::Value =
+        serde_json::from_str(&late_settled_env.json).unwrap();
+    assert_eq!(
+        late_settled_val["position_ms"].as_u64(),
+        Some(0),
+        "late RestorePositionSettled must NEVER overwrite explicit Seek(0)"
+    );
+    assert_eq!(late_settled_val["position_is_explicit"].as_bool(), Some(true));
+    assert!(late_settled_val["restore_pending_position_ms"].is_null());
+    let _ = wait_envelope(&mut ws_states, |snap: &WorkspaceSnapshot| {
+        snap.tabs
+            .get(&split_tab_id)
+            .and_then(|t| t.root.find_pane(&media_pane_id))
+            .is_some_and(|p| matches!(p.kind, PaneKind::Media(ref m) if m.position_ms == 0))
+    })
+    .await;
+    assert_eq!(read_ws_pos(&ws), 0);
+
+    drop(ws_states);
+    drop(stage4_states);
+    let report4 = drive_media_stage_close_with_host_acks(&stage4).await;
+    assert!(report4.clean, "stage4 close: {report4:?}");
     let app_close = app.close().await;
     assert!(app_close.clean, "app close: {app_close:?}");
     let lib_close = library.close().await;
@@ -9140,6 +9342,140 @@ async fn ffi_s2b_view_bridges_rerandomize_row_actions_versioned_rating_and_viewp
         serde_json::from_str(&ctx_view.viewport_anchor_json().unwrap().unwrap()).unwrap();
     assert_eq!(ctx_anchor["pixel_offset"].as_f64(), Some(24.5));
 
+    // 5. Enforce BOTH View AND App read-only permissions on `dispatch_view_row_action`!
+    //    Writable App + Read-Only View -> PermissionDenied & zero server mutations.
+    let v1_cur_snap: ViewSnapshot = serde_json::from_str(&v1.snapshot().unwrap().json).unwrap();
+    let target_work_id = v1_cur_snap
+        .rows
+        .first()
+        .expect("v1 has rows on page 1")
+        .row_id
+        .clone();
+    let rating_before_ro = lib_direct
+        .get(target_work_id.clone())
+        .await
+        .expect("get work before ro test")
+        .properties
+        .get(RATING100)
+        .and_then(|v| v.as_i64());
+    v1.set_read_only_ceiling(true)
+        .await
+        .expect("set view read-only ceiling");
+    let ro_view_err = app
+        .dispatch_view_row_action(
+            v1.clone(),
+            target_work_id.clone(),
+            "work.rate".into(),
+            "cmd-ro-view-blocked".into(),
+            Some("{\"stars\":1}".into()),
+        )
+        .await
+        .expect_err("read-only view on writable app MUST deny dispatch_view_row_action");
+    assert!(
+        matches!(ro_view_err, UiFfiError::PermissionDenied { .. }),
+        "expected PermissionDenied for read-only view, got {ro_view_err:?}"
+    );
+    assert_eq!(
+        lib_direct
+            .get(target_work_id.clone())
+            .await
+            .unwrap()
+            .properties
+            .get(RATING100)
+            .and_then(|v| v.as_i64()),
+        rating_before_ro,
+        "read-only view denial must perform zero mutations"
+    );
+    v1.set_read_only_ceiling(false)
+        .await
+        .expect("lift view read-only ceiling");
+
+    // Read-Only App + Writable View -> PermissionDenied & zero server mutations.
+    app.set_read_only_ceiling(true)
+        .await
+        .expect("set app read-only ceiling");
+    let ro_app_err = app
+        .dispatch_view_row_action(
+            v1.clone(),
+            target_work_id.clone(),
+            "work.rate".into(),
+            "cmd-ro-app-blocked".into(),
+            Some("{\"stars\":1}".into()),
+        )
+        .await
+        .expect_err("read-only app MUST deny dispatch_view_row_action");
+    assert!(
+        matches!(ro_app_err, UiFfiError::PermissionDenied { .. }),
+        "expected PermissionDenied for read-only app, got {ro_app_err:?}"
+    );
+    app.set_read_only_ceiling(false)
+        .await
+        .expect("lift app read-only ceiling");
+
+    // 6. Fresh TroveUiApp WITHOUT caller holding any `Arc<TroveUiActionCenter>` MUST retain its
+    //    shared ActionCenter strongly so `app.dispatch_view_row_action(...)` commits cleanly!
+    let app_no_ac = TroveUiApp::from_library(library.clone(), "mac-no-ac".into(), None)
+        .expect("open app_no_ac");
+    let standalone_view = app_no_ac
+        .open_view("sess-standalone".into(), custom_view_id.clone(), None)
+        .await
+        .expect("open standalone_view");
+    let mut standalone_states = standalone_view.states();
+    standalone_view
+        .dispatch_json(
+            serde_json::to_string(&ViewIntent::RequestPage {
+                direction: PageRequestDirection::Initial,
+            })
+            .unwrap(),
+        )
+        .await
+        .expect("load standalone_view initial page");
+    let (_, standalone_ready) = wait_envelope(&mut standalone_states, |s: &ViewSnapshot| {
+        s.phase == ViewPhase::Ready && !s.rows.is_empty()
+    })
+    .await;
+    let standalone_row_id = standalone_ready.rows[0].row_id.clone();
+    app_no_ac
+        .dispatch_view_row_action(
+            standalone_view.clone(),
+            standalone_row_id.clone(),
+            "work.rate".into(),
+            "cmd-retained-ac-write".into(),
+            Some("{\"stars\":3}".into()),
+        )
+        .await
+        .expect("dispatch_view_row_action without caller holding ActionCenter");
+    let (_, standalone_after) = wait_envelope(&mut standalone_states, |s: &ViewSnapshot| {
+        s.rows
+            .iter()
+            .find(|r| r.row_id == standalone_row_id)
+            .and_then(|r| r.current_rating100)
+            == Some(60)
+    })
+    .await;
+    assert_eq!(
+        standalone_after
+            .rows
+            .iter()
+            .find(|r| r.row_id == standalone_row_id)
+            .and_then(|r| r.current_rating100),
+        Some(60)
+    );
+    assert_eq!(
+        lib_direct
+            .get(standalone_row_id.clone())
+            .await
+            .unwrap()
+            .properties
+            .get(RATING100)
+            .and_then(|v| v.as_i64()),
+        Some(60),
+        "retained ActionCenter must commit row action on server without caller holding handle"
+    );
+    drop(standalone_states);
+    let no_ac_close = app_no_ac.close().await;
+    assert!(no_ac_close.clean, "app_no_ac close: {no_ac_close:?}");
+
     drop(ac_states);
     drop(search_states);
     drop(v2_states);
@@ -9151,4 +9487,598 @@ async fn ffi_s2b_view_bridges_rerandomize_row_actions_versioned_rating_and_viewp
     drop(lib_direct);
     drop(owner);
     host.close().await.expect("close host");
+}
+
+#[tokio::test]
+async fn native_pair_single_fetch_zero_rpc_after_revoke_and_integrity_slot_recycle() {
+    use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let peer_a_root = tmp.path().join("peer-a");
+    let peer_b_root = tmp.path().join("peer-b");
+    let local_root = tmp.path().join("local-native");
+
+    // 1. Seed Peer A (behind a request-counting + fault-injecting loopback RPC server) and Peer B.
+    let peer_a_host = TroveHost::initialize(host_config(peer_a_root))
+        .await
+        .expect("init peer A host");
+    let peer_b_host = TroveHost::initialize(host_config(peer_b_root))
+        .await
+        .expect("init peer B host");
+
+    let img_path = tmp.path().join("sample.png");
+    let img_bytes = generate_multichunk_png(512, 512, 1);
+    std::fs::write(&img_path, &img_bytes).unwrap();
+    let manifest_a = peer_a_host
+        .files()
+        .files()
+        .import_file(&img_path)
+        .await
+        .expect("import image on peer A");
+    let peer_a_owner = peer_a_host.files().owner();
+    let peer_a_lib = trove_core::library::Library::local(peer_a_owner.clone(), WS_P0);
+    let created = peer_a_lib
+        .apply(
+            uuid::Uuid::now_v7().to_string(),
+            None,
+            vec![ItemMutation::Create {
+                temp_id: "img1".into(),
+                kind: ItemContentKind::File,
+                types: Vec::new(),
+                title: "sample.png".into(),
+                properties: Default::default(),
+                file: Some(ItemFile {
+                    hash: manifest_a.hash.clone(),
+                    size: manifest_a.size,
+                    media_type: "image/png".into(),
+                }),
+            }],
+        )
+        .await
+        .expect("create image item on peer A");
+    let item_id = created.created_items.get("img1").unwrap().clone();
+
+    let peer_a_file_store =
+        weft_core::files::FileStore::open(peer_a_host.files().root().join("cas"))
+            .expect("open peer A CAS store");
+    let fault_a = Arc::new(AtomicU8::new(FAULT_PASS_THROUGH));
+    let rpc_count_a = Arc::new(AtomicUsize::new(0));
+    let (url_a, stop_a, task_a) = spawn_counted_fault_injecting_loopback_rpc(
+        peer_a_owner.clone(),
+        Some(peer_a_file_store),
+        WS_P0,
+        fault_a.clone(),
+        Some(rpc_count_a.clone()),
+    )
+    .await;
+    let fault_b = Arc::new(AtomicU8::new(FAULT_PASS_THROUGH));
+    let (url_b, stop_b, task_b) = spawn_counted_fault_injecting_loopback_rpc(
+        peer_b_host.files().owner(),
+        None,
+        WS_P0,
+        fault_b.clone(),
+        None,
+    )
+    .await;
+
+    // 2. Register local pairing pointing to Peer A and open via TroveLibrary::open_existing.
+    let token_a = "pair-token-peer-a-0123456789abcdef0123456789abcdef".to_owned();
+    let token_b = "pair-token-peer-b-fedcba9876543210fedcba9876543210".to_owned();
+    let local_seed_host = TroveHost::initialize(host_config(local_root.clone()))
+        .await
+        .expect("init local native host");
+    let make_pair_req = |base_url: String, token: String, enabled: bool| {
+        weft_core::proto::weft::items::v1::PairRequest {
+            scope: Some(weft_core::proto::weft::items::v1::ItemSpaceKey {
+                app_id: "trove".into(),
+                workspace_id: WS_P0.into(),
+                ..Default::default()
+            })
+            .into(),
+            pairing_id: "pair-single-fetch".into(),
+            base_url,
+            trusted_cert_pem: String::new(),
+            bearer_token: token,
+            enabled,
+            ssh_loopback: true,
+            ..Default::default()
+        }
+    };
+    local_seed_host
+        .files()
+        .owner()
+        .item_pair(make_pair_req(url_a.clone(), token_a.clone(), true))
+        .await
+        .expect("register peer A pairing");
+    local_seed_host.close().await.expect("close seed host");
+
+    let lib = TroveLibrary::open_existing(
+        local_root.to_string_lossy().to_string(),
+        WS_P0.into(),
+        LibraryLocation::Pair {
+            pairing_id: "pair-single-fetch".into(),
+        },
+    )
+    .await
+    .expect("open_existing paired native library");
+    let local_host = lib.native_host().expect("native_host");
+    let page = lib.snapshot();
+    let entry = page
+        .entries
+        .iter()
+        .find(|e| e.item_id == item_id)
+        .expect("find image entry")
+        .clone();
+
+    // =========================================================================
+    // Part A (P1-1): Repeated FileError::Integrity failures trigger revoke_and_close
+    //                and recycle media slots so >5 failures NEVER hit LibraryError::Busy!
+    // =========================================================================
+    for round in 0..7u32 {
+        fault_a.store(FAULT_PASS_THROUGH, Ordering::Release);
+        let media = lib
+            .open_item(item_id.clone(), manifest_a.hash.clone(), manifest_a.size)
+            .await
+            .unwrap_or_else(|err| panic!("round {round} open_item must not hit Busy: {err:?}"));
+        let read_ok = read_media_slice(&media, 0, 8)
+            .await
+            .expect("initial read before manifest integrity fault");
+        assert_eq!(&read_ok[..], &img_bytes[..8]);
+
+        // Inject tampered manifest identity -> FileClient::manifest returns FileError::Integrity!
+        fault_a.store(FAULT_CORRUPT_MANIFEST_IDENTITY, Ordering::Release);
+        let err = read_media_slice(&media, 0, 8)
+            .await
+            .expect_err("manifest integrity tamper must fail read");
+        assert_eq!(
+            err,
+            MediaError::Integrity,
+            "FileError::Integrity must preserve MediaError::Integrity (round {round})"
+        );
+        // Wait for revoke_and_close to settle on the media session WITHOUT caller calling close()!
+        let mut states = media.media().states();
+        tokio::time::timeout(DEADLINE, async {
+            while let Some(Ok(st)) = states.next().await {
+                if st.close_result.is_some() {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("revoke_and_close must close session on Integrity mismatch");
+        drop(states);
+        // Explicitly do NOT call media.close(); drop handle and keep looping past 5-slot cap!
+        drop(media);
+    }
+    fault_a.store(FAULT_PASS_THROUGH, Ordering::Release);
+    let recovered_media = lib
+        .open_item(item_id.clone(), manifest_a.hash.clone(), manifest_a.size)
+        .await
+        .expect("8th open after 7 Integrity revocations must succeed without Busy");
+    assert_eq!(
+        &read_media_slice(&recovered_media, 0, 8).await.unwrap()[..],
+        &img_bytes[..8]
+    );
+
+    // =========================================================================
+    // Part B (P0-1): Rotating stored pairing A -> B immediately fails live auth
+    //                (single fetched record bound both client & expected snapshot).
+    // =========================================================================
+    local_host
+        .files()
+        .owner()
+        .item_pair(make_pair_req(url_b.clone(), token_b.clone(), true))
+        .await
+        .expect("rotate pairing A -> B");
+    assert!(
+        read_media_slice(&recovered_media, 0, 8).await.is_err(),
+        "rotating stored pairing A -> B must fail open media handle immediately"
+    );
+    let _ = recovered_media.close().await;
+
+    // Restore exact Peer A record so we can set up active Image + Thumbnail handles for Part C.
+    local_host
+        .files()
+        .owner()
+        .item_pair(make_pair_req(url_a.clone(), token_a.clone(), true))
+        .await
+        .expect("restore peer A pairing");
+
+    // =========================================================================
+    // Part C (P0-2): Disabling local pairing stops ALL remote RPCs across
+    //                Image selection, Thumbnail window, and Media reads (ZERO RPCs!).
+    // =========================================================================
+    let img_orig = lib
+        .open_item(item_id.clone(), manifest_a.hash.clone(), manifest_a.size)
+        .await
+        .expect("open original for image selection");
+    let img_sel = lib
+        .select_image(img_orig.clone())
+        .expect("select_image on paired native library");
+
+    // Disable local pairing while Peer A's bearer token remains 100% valid!
+    local_host
+        .files()
+        .owner()
+        .item_pair(make_pair_req(url_a.clone(), token_a.clone(), false))
+        .await
+        .expect("disable local pairing");
+
+    // Reset remote RPC spy counter to ZERO right after local pairing is disabled!
+    rpc_count_a.store(0, Ordering::SeqCst);
+
+    // 1. Image selection `prepare_preview()` MUST fail with PermissionDenied before ANY remote RPC!
+    let img_preview_err = img_sel
+        .prepare_preview()
+        .await
+        .err()
+        .expect("image prepare_preview must fail after local pairing disable");
+    assert_eq!(
+        img_preview_err,
+        LibraryError::PermissionDenied,
+        "image::control::prepare must fail on local pairing check before remote item_get_file_meta"
+    );
+
+    // 2. Thumbnail window `set_visible_thumbnails` -> `thumbnails::control::prepare()` MUST fail
+    //    the thumbnail row with PermissionDenied before ANY remote RPC!
+    let thumb_epoch = lib
+        .set_visible_thumbnails(page.revision, vec![entry.clone()])
+        .expect("set_visible_thumbnails");
+    assert!(thumb_epoch > 0);
+    let mut lib_states = lib.states();
+    tokio::time::timeout(DEADLINE, async {
+        loop {
+            let snap = lib.snapshot();
+            if snap.thumbnails.visible_epoch == thumb_epoch
+                && snap.thumbnails.rows.iter().any(|row| {
+                    row.phase == trove_ffi::LibraryThumbnailPhase::Failed
+                        && row.error == Some(LibraryError::PermissionDenied)
+                })
+            {
+                return;
+            }
+            if lib_states.next().await.is_none() {
+                panic!("library state stream ended before thumbnail PermissionDenied");
+            }
+        }
+    })
+    .await
+    .expect("thumbnail row must fail with PermissionDenied on local pairing check");
+    drop(lib_states);
+
+    // 3. Library refresh, reopen, and open media read MUST fail closed with ZERO remote RPCs!
+    let refresh_err = lib
+        .refresh()
+        .await
+        .expect_err("refresh must fail closed after local pairing disable");
+    assert_eq!(refresh_err, LibraryError::PermissionDenied);
+    let open_err = lib
+        .open_media_target(LibraryMediaOpenTarget {
+            item_id: item_id.clone(),
+            entry_id: String::new(),
+            display_name: "sample.png".into(),
+            expected_hash: manifest_a.hash.clone(),
+            expected_size: manifest_a.size,
+            media_type: "image/png".into(),
+        })
+        .await
+        .err()
+        .expect("open_media_target must fail closed after local pairing disable");
+    assert_eq!(open_err, LibraryError::PermissionDenied);
+    assert!(read_media_slice(&img_orig, 0, 8).await.is_err());
+
+    // Wait briefly so any background thumbnail/image validation tasks settle and verify ZERO RPCs!
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert_eq!(
+        rpc_count_a.load(Ordering::SeqCst),
+        0,
+        "ZERO remote RPCs may be sent to Peer A after local pairing is disabled"
+    );
+
+    let _ = img_sel.owned_cancel_and_wait().await;
+    let _ = lib.close_thumbnails().await;
+    let _ = img_orig.close().await;
+    let _ = lib.close().await;
+    stop_a.cancel();
+    stop_b.cancel();
+    let _ = task_a.await;
+    let _ = task_b.await;
+    drop(peer_a_lib);
+    drop(peer_a_owner);
+    peer_a_host.close().await.expect("close peer A");
+    peer_b_host.close().await.expect("close peer B");
+}
+
+#[tokio::test]
+async fn save_as_ledger_concurrent_editors_and_cross_library_isolation() {
+    use std::sync::atomic::{AtomicU8, Ordering};
+
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let lib_a_root = tmp.path().join("ledger-lib-a");
+    let lib_b_root = tmp.path().join("ledger-lib-b");
+    let local_a_root = tmp.path().join("ledger-local-a");
+
+    // 1. Seed Library A behind fault-injecting loopback RPC so Save-As can drop receipts cleanly.
+    let remote_a = TroveHost::initialize(host_config(lib_a_root))
+        .await
+        .expect("init remote A");
+    let owner_a = remote_a.files().owner();
+    let core_a = trove_core::library::Library::local(owner_a.clone(), WS_P0);
+    core_a.catalog().initialize().await.expect("init catalog A");
+    core_a.view_store().initialize().await.expect("init view_store A");
+    let mut base_spec = trove_ui::driver::resolve_view_reference(&core_a, "recent_imports")
+        .await
+        .expect("resolve base view")
+        .spec;
+    base_spec.name = "Concurrent Source".into();
+    let src_created = core_a
+        .view_store()
+        .create(uuid::Uuid::now_v7().to_string(), None, base_spec, false)
+        .await
+        .expect("create source view");
+    let src_view_id = src_created.created_items[trove_core::library::views::CREATED_VIEW].clone();
+
+    let fault_a = Arc::new(AtomicU8::new(FAULT_PASS_THROUGH));
+    let (url_a, stop_a, task_a) =
+        spawn_fault_injecting_loopback_rpc(owner_a.clone(), WS_P0, fault_a.clone()).await;
+
+    let token_a = "ledger-token-a-0123456789abcdef0123456789abcdef0123".to_owned();
+    let seed_local_a = TroveHost::initialize(host_config(local_a_root.clone()))
+        .await
+        .expect("init local A");
+    seed_local_a
+        .files()
+        .owner()
+        .item_pair(weft_core::proto::weft::items::v1::PairRequest {
+            scope: Some(weft_core::proto::weft::items::v1::ItemSpaceKey {
+                app_id: "trove".into(),
+                workspace_id: WS_P0.into(),
+                ..Default::default()
+            })
+            .into(),
+            pairing_id: "ledger-peer-a".into(),
+            base_url: url_a.clone(),
+            trusted_cert_pem: String::new(),
+            bearer_token: token_a,
+            enabled: true,
+            ssh_loopback: true,
+            ..Default::default()
+        })
+        .await
+        .expect("pair local A");
+    seed_local_a.close().await.expect("close seed local A");
+
+    let lib_a = TroveLibrary::open_existing(
+        local_a_root.to_string_lossy().to_string(),
+        WS_P0.into(),
+        LibraryLocation::Pair {
+            pairing_id: "ledger-peer-a".into(),
+        },
+    )
+    .await
+    .expect("open paired lib A");
+    let app_a = TroveUiApp::from_library(lib_a.clone(), "node-a".into(), None)
+        .expect("create app A");
+
+    // =========================================================================
+    // Part A (P1-3): Two concurrent same-source editors (A -> C1, B -> C2).
+    //   Settling C1 and closing Editor A late NEVER wipes C2 or resurrects C1!
+    // =========================================================================
+    let editor_a = app_a
+        .open_view_editor(Some(src_view_id.clone()), false)
+        .await
+        .expect("open editor A");
+    let editor_b = app_a
+        .open_view_editor(Some(src_view_id.clone()), false)
+        .await
+        .expect("open editor B");
+    let mut a_states = editor_a.states();
+    let mut b_states = editor_b.states();
+
+    // Editor A issues SaveAs(C1) -> commits on server, drops response -> Unknown.
+    fault_a.store(FAULT_COMMIT_THEN_DROP_NEXT_APPLY, Ordering::Release);
+    editor_a
+        .dispatch_json(
+            serde_json::to_string(&ViewEditorIntent::SaveAs {
+                new_name: "Concurrent Copy A".into(),
+                command_id: Some("cmd-concurrent-c1".into()),
+            })
+            .unwrap(),
+        )
+        .await
+        .expect("editor A SaveAs C1");
+    let _ = wait_envelope(&mut a_states, |s: &ViewEditorSnapshot| {
+        s.pending_save_as
+            .as_ref()
+            .is_some_and(|p| p.command_id == "cmd-concurrent-c1" && p.awaiting_reconcile)
+    })
+    .await;
+
+    // Editor B concurrently issues SaveAs(C2) on the EXACT same source -> commits, drops -> Unknown.
+    fault_a.store(FAULT_COMMIT_THEN_DROP_NEXT_APPLY, Ordering::Release);
+    editor_b
+        .dispatch_json(
+            serde_json::to_string(&ViewEditorIntent::SaveAs {
+                new_name: "Concurrent Copy B".into(),
+                command_id: Some("cmd-concurrent-c2".into()),
+            })
+            .unwrap(),
+        )
+        .await
+        .expect("editor B SaveAs C2");
+    let _ = wait_envelope(&mut b_states, |s: &ViewEditorSnapshot| {
+        s.pending_save_as
+            .as_ref()
+            .is_some_and(|p| p.command_id == "cmd-concurrent-c2" && p.awaiting_reconcile)
+    })
+    .await;
+
+    // Ledger MUST contain BOTH C1 and C2 simultaneously!
+    let both_json = app_a
+        .export_pending_save_as_ledger_json()
+        .expect("export ledger with both C1 and C2");
+    assert!(both_json.contains("cmd-concurrent-c1"));
+    assert!(both_json.contains("cmd-concurrent-c2"));
+
+    // Editor A reconciles C1 -> Saved! Then Editor A closes cleanly.
+    editor_a
+        .reconcile_pending_save_as()
+        .await
+        .expect("reconcile C1 on editor A");
+    let _ = wait_envelope(&mut a_states, |s: &ViewEditorSnapshot| {
+        matches!(s.phase, ViewEditorPhase::Saved) && s.pending_save_as.is_none()
+    })
+    .await;
+    drop(a_states);
+    assert!(editor_a.close().await.clean);
+    drop(editor_a);
+
+    // After Editor A settled C1 and closed late: C1 MUST NOT be resurrected AND C2 MUST survive!
+    let after_a_json = app_a
+        .export_pending_save_as_ledger_json()
+        .expect("export ledger after A close");
+    assert!(
+        !after_a_json.contains("cmd-concurrent-c1"),
+        "settled C1 must NEVER be resurrected by late close: {after_a_json}"
+    );
+    assert!(
+        after_a_json.contains("cmd-concurrent-c2"),
+        "Editor B's unresolved C2 must NOT be wiped by Editor A settling C1: {after_a_json}"
+    );
+
+    // Close & drop Editor B; reopen fresh Editor C -> MUST hydrate C2 and reconcile cleanly!
+    drop(b_states);
+    assert!(editor_b.close().await.clean);
+    drop(editor_b);
+
+    let editor_c = app_a
+        .open_view_editor(Some(src_view_id.clone()), false)
+        .await
+        .expect("open editor C");
+    let hydrated_c: trove_ui::PendingSaveAsCommand = serde_json::from_str(
+        &editor_c
+            .pending_save_as_json()
+            .expect("pending_save_as_json")
+            .expect("editor C must hydrate C2"),
+    )
+    .unwrap();
+    assert_eq!(hydrated_c.command_id, "cmd-concurrent-c2");
+    let mut c_states = editor_c.states();
+    editor_c
+        .reconcile_pending_save_as()
+        .await
+        .expect("reconcile C2 on editor C");
+    let _ = wait_envelope(&mut c_states, |s: &ViewEditorSnapshot| {
+        matches!(s.phase, ViewEditorPhase::Saved) && s.pending_save_as.is_none()
+    })
+    .await;
+    drop(c_states);
+    let _ = editor_c.close().await;
+
+    // Verify strictly ONE Copy A and strictly ONE Copy B exist in Library A!
+    let views_a = trove_ui::driver::list_persisted_views(&core_a)
+        .await
+        .expect("list views A");
+    assert_eq!(
+        views_a
+            .iter()
+            .filter(|v| v.spec.name == "Concurrent Copy A")
+            .count(),
+        1
+    );
+    assert_eq!(
+        views_a
+            .iter()
+            .filter(|v| v.spec.name == "Concurrent Copy B")
+            .count(),
+        1
+    );
+
+    // =========================================================================
+    // Part B (P1-4): Independent Library B with SAME workspace name ("default")
+    //   MUST reject importing Library A's exported Save-As ledger fail-closed!
+    // =========================================================================
+    let draft_editor_a = app_a
+        .open_view_editor(None, false)
+        .await
+        .expect("open fresh draft editor on A");
+    let mut draft_a_states = draft_editor_a.states();
+    fault_a.store(FAULT_COMMIT_THEN_DROP_NEXT_APPLY, Ordering::Release);
+    draft_editor_a
+        .dispatch_json(
+            serde_json::to_string(&ViewEditorIntent::SaveAs {
+                new_name: "Lib A Foreign Draft".into(),
+                command_id: Some("cmd-lib-a-foreign-draft".into()),
+            })
+            .unwrap(),
+        )
+        .await
+        .expect("draft SaveAs on A");
+    let _ = wait_envelope(&mut draft_a_states, |s: &ViewEditorSnapshot| {
+        s.pending_save_as
+            .as_ref()
+            .is_some_and(|p| p.command_id == "cmd-lib-a-foreign-draft" && p.awaiting_reconcile)
+    })
+    .await;
+    let exported_from_a = app_a
+        .export_pending_save_as_ledger_json()
+        .expect("export ledger from A");
+    assert!(exported_from_a.contains("cmd-lib-a-foreign-draft"));
+    drop(draft_a_states);
+    let _ = draft_editor_a.close().await;
+
+    // Open completely independent local Library B with the EXACT same workspace name (`WS_P0`)!
+    let lib_b = TroveLibrary::initialize_local(
+        lib_b_root.to_string_lossy().to_string(),
+        WS_P0.into(),
+    )
+    .await
+    .expect("initialize independent library B");
+    let host_b = lib_b.native_host().expect("host B");
+    let core_b = trove_core::library::Library::local(host_b.files().owner(), WS_P0);
+    core_b.catalog().initialize().await.expect("init catalog B");
+    core_b
+        .view_store()
+        .initialize()
+        .await
+        .expect("init view_store B");
+    let app_b = TroveUiApp::from_library(lib_b.clone(), "node-a".into(), None)
+        .expect("create app B with identical workspace & node_id");
+
+    let import_err = app_b
+        .restore_pending_save_as_ledger_json(exported_from_a)
+        .expect_err("importing Library A's ledger into Library B MUST fail closed");
+    assert!(
+        matches!(import_err, UiFfiError::PermissionDenied { .. }),
+        "expected PermissionDenied on cross-library ledger import, got {import_err:?}"
+    );
+    let draft_editor_b = app_b
+        .open_view_editor(None, false)
+        .await
+        .expect("open draft editor on B");
+    assert!(
+        draft_editor_b
+            .pending_save_as_json()
+            .expect("pending_save_as_json on B")
+            .is_none(),
+        "Library B must NOT hydrate any foreign pending Save-As command"
+    );
+    let _ = draft_editor_b.close().await;
+    let views_b = trove_ui::driver::list_persisted_views(&core_b)
+        .await
+        .expect("list views B");
+    assert!(
+        views_b.is_empty(),
+        "Library B must have ZERO views created from Library A's ledger"
+    );
+
+    let _ = app_b.close().await;
+    let _ = lib_b.close().await;
+    let _ = app_a.close().await;
+    let _ = lib_a.close().await;
+    stop_a.cancel();
+    let _ = task_a.await;
+    drop(core_a);
+    drop(owner_a);
+    remote_a.close().await.expect("close remote A");
 }

@@ -66,6 +66,7 @@ pub(crate) enum LibraryBackingIdentity {
         root: std::path::PathBuf,
         workspace: String,
         pairing_id: String,
+        base_url: String,
     },
     #[cfg(unix)]
     DaemonLocal {
@@ -112,6 +113,22 @@ impl Backing {
         }
     }
 
+    pub(super) async fn verify_pairing_live_ui(
+        &self,
+        space: &ItemSpaceKey,
+    ) -> std::result::Result<(), trove_ui::UiError> {
+        match self {
+            #[cfg(unix)]
+            Self::Native(native) => native.verify_pairing_active_ui(space).await,
+            #[cfg(unix)]
+            Self::Daemon(daemon) => daemon.verify_pairing_active_ui().await,
+            Self::Web(_) => {
+                let _ = space;
+                Ok(())
+            }
+        }
+    }
+
     pub(super) fn identity(&self, workspace: &str) -> LibraryBackingIdentity {
         match self {
             #[cfg(unix)]
@@ -126,6 +143,7 @@ impl Backing {
                     root: native.root_path(),
                     workspace: workspace.to_owned(),
                     pairing_id: pairing_id.clone(),
+                    base_url: native.pairing_base_url().unwrap_or_default(),
                 },
             },
             #[cfg(unix)]
@@ -380,6 +398,23 @@ impl Runtime {
             return Err(LibraryError::Closed);
         }
         self.backing.verify_pairing_live(&self.space).await
+    }
+
+    pub(crate) async fn verify_pairing_live_ui(
+        &self,
+    ) -> std::result::Result<(), trove_ui::UiError> {
+        if self.is_closed() {
+            return Err(trove_ui::UiError::new(
+                trove_ui::UiErrorCode::Closed,
+                "library session closed",
+            ));
+        }
+        self.backing.verify_pairing_live_ui(&self.space).await
+    }
+
+    #[cfg(test)]
+    pub(super) fn backing(&self) -> &Backing {
+        &self.backing
     }
 
     pub(crate) fn backing_identity(&self) -> LibraryBackingIdentity {

@@ -32,24 +32,24 @@ use trove_core::library::{
     },
 };
 use trove_ui::{
-    ActionCenter, ActionCenterSnapshot, ActionIntent, ActionReply, ActionWork, ActivityIntent,
-    ActivityReply, ActivitySession, ActivitySnapshot, ActivityWork, BatchViewOpenContext,
-    BoundaryNotice, BuiltinViewAlias, Capabilities, CommandPersistenceStore, CommandReceipt,
-    ConnectionIntent, ConnectionPhase, ConnectionReply, ConnectionSession, ConnectionSnapshot,
-    ConnectionWork, DirectoryMountContext, EditorPermissions, InMemoryCommandStore,
-    InspectorIntent, InspectorReply, InspectorSession, InspectorSnapshot, InspectorWork,
-    JobRowState, JobsBadge, LayoutChrome, ListColumnPreferences, MediaItemKind, MediaOpenTarget,
-    MediaPaneBinding, MediaSequenceSource, MediaSequenceWindow, MediaStageClosePhase,
-    MediaStageError, MediaStageErrorKind, MediaStageFact, MediaStageIntent, MediaStageReply,
-    MediaStageSession, MediaStageSnapshot, MediaStageWork, OutputLease, PageRequestDirection,
-    PendingSaveAsCommand, PendingSaveAsKey, PendingSaveAsLedger, PlaybackIntent, PlaybackState,
+    ActionCategory, ActionCenter, ActionCenterSnapshot, ActionIntent, ActionReply, ActionWork,
+    ActivityIntent, ActivityReply, ActivitySession, ActivitySnapshot, ActivityWork,
+    BatchViewOpenContext, BoundaryNotice, BuiltinViewAlias, Capabilities, CommandPersistenceStore,
+    CommandReceipt, ConnectionIntent, ConnectionPhase, ConnectionReply, ConnectionSession,
+    ConnectionSnapshot, ConnectionWork, DirectoryMountContext, EditorPermissions,
+    InMemoryCommandStore, InspectorIntent, InspectorReply, InspectorSession, InspectorSnapshot,
+    InspectorWork, JobRowState, JobsBadge, LayoutChrome, ListColumnPreferences, MediaItemKind,
+    MediaOpenTarget, MediaPaneBinding, MediaSequenceSource, MediaSequenceWindow,
+    MediaStageClosePhase, MediaStageError, MediaStageErrorKind, MediaStageFact, MediaStageIntent,
+    MediaStageReply, MediaStageSession, MediaStageSnapshot, MediaStageWork, OutputLease,
+    PageRequestDirection, PendingSaveAsCommand, PendingSaveAsKey, PlaybackIntent, PlaybackState,
     ReconcileOutcome, Rect, ResourceBudget, SyncCommitRecord, SyncCommitState, ThumbnailIntent,
     ThumbnailKey, ThumbnailReply, ThumbnailWindowSession, ThumbnailWindowSnapshot, ThumbnailWork,
     UiError, UiErrorCode, VIEW_PAGE_SIZE, ViewEditorIntent, ViewEditorPhase, ViewEditorReply,
     ViewEditorSession, ViewEditorSnapshot, ViewEditorWork, ViewIntent, ViewReference, ViewReply,
     ViewSession, ViewSnapshot, ViewThisBatchState, ViewWork, WorkspaceIntent, WorkspaceReply,
     WorkspaceSession, WorkspaceSnapshot, WorkspaceWork, build_batch_view_context,
-    build_batch_works_view_spec, compute_layout_with_stacks,
+    build_batch_works_view_spec, canonical_category_for_action_key, compute_layout_with_stacks,
     driver::{
         CANONICAL_BUILTIN_SIMILAR_SEED, CommitSettlementCheck, SyncWatermarkSnapshot,
         check_commit_settled, confirm_remote_watermark_snapshot,
@@ -60,7 +60,7 @@ use trove_ui::{
         query_remote_watermark_confirmation, read_consistent_view_record,
         resolve_media_sequence_for_source, resolve_view_reference,
     },
-    is_uncertain_save_as_error, query_depends_on_rating,
+    is_uncertain_save_as_error, query_depends_on_rating, random_seed_fingerprint,
 };
 use weft_core::{ConnectError, ErrorCode, client::Client};
 
@@ -824,18 +824,306 @@ struct TrackedCommitEntry {
     confirmed_watermark: Option<String>,
 }
 
+fn push_len_prefixed(buf: &mut String, part: &str) {
+    buf.push_str(&part.len().to_string());
+    buf.push(':');
+    buf.push_str(part);
+    buf.push(';');
+}
+
+fn compute_library_identity(identity: &crate::library::runtime::LibraryBackingIdentity) -> String {
+    use crate::library::runtime::LibraryBackingIdentity;
+
+    let mut canonical = String::new();
+    match identity {
+        #[cfg(unix)]
+        LibraryBackingIdentity::NativeLocal {
+            owner_identity,
+            root,
+            workspace,
+        } => {
+            push_len_prefixed(&mut canonical, "native-local");
+            push_len_prefixed(&mut canonical, owner_identity);
+            push_len_prefixed(&mut canonical, &root.to_string_lossy());
+            push_len_prefixed(&mut canonical, workspace);
+        }
+        #[cfg(unix)]
+        LibraryBackingIdentity::NativePair {
+            owner_identity,
+            root,
+            workspace,
+            pairing_id,
+            base_url,
+        } => {
+            push_len_prefixed(&mut canonical, "native-pair");
+            push_len_prefixed(&mut canonical, owner_identity);
+            push_len_prefixed(&mut canonical, &root.to_string_lossy());
+            push_len_prefixed(&mut canonical, workspace);
+            push_len_prefixed(&mut canonical, pairing_id);
+            push_len_prefixed(&mut canonical, base_url);
+        }
+        #[cfg(unix)]
+        LibraryBackingIdentity::DaemonLocal {
+            platform_sock,
+            workspace,
+        } => {
+            push_len_prefixed(&mut canonical, "daemon-local");
+            push_len_prefixed(&mut canonical, &platform_sock.to_string_lossy());
+            push_len_prefixed(&mut canonical, workspace);
+        }
+        #[cfg(unix)]
+        LibraryBackingIdentity::DaemonPair {
+            management_sock,
+            workspace,
+            pairing_id,
+            base_url,
+        } => {
+            push_len_prefixed(&mut canonical, "daemon-pair");
+            push_len_prefixed(&mut canonical, &management_sock.to_string_lossy());
+            push_len_prefixed(&mut canonical, workspace);
+            push_len_prefixed(&mut canonical, pairing_id);
+            push_len_prefixed(&mut canonical, base_url);
+        }
+        LibraryBackingIdentity::WebPeer { origin, workspace } => {
+            push_len_prefixed(&mut canonical, "web-peer");
+            push_len_prefixed(&mut canonical, origin);
+            push_len_prefixed(&mut canonical, workspace);
+        }
+        #[cfg(target_arch = "wasm32")]
+        LibraryBackingIdentity::WebOpfs {
+            owner_identity,
+            workspace,
+        } => {
+            push_len_prefixed(&mut canonical, "web-opfs");
+            push_len_prefixed(&mut canonical, owner_identity);
+            push_len_prefixed(&mut canonical, workspace);
+        }
+    }
+    format!(
+        "lib:v1:{}{}{}{}",
+        random_seed_fingerprint(&format!("p0:{canonical}")),
+        random_seed_fingerprint(&format!("p1:{canonical}")),
+        random_seed_fingerprint(&format!("p2:{canonical}")),
+        random_seed_fingerprint(&format!("p3:{canonical}")),
+    )
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SaveAsLedgerRecord {
+    key: PendingSaveAsKey,
+    command: PendingSaveAsCommand,
+    #[serde(default)]
+    seq: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ExportedSaveAsLedgerWire {
+    version: u32,
+    library_identity: String,
+    workspace_id: String,
+    entries: Vec<SaveAsLedgerRecord>,
+}
+
+#[derive(Default)]
+struct SaveAsLedgerState {
+    entries: BTreeMap<String, SaveAsLedgerRecord>,
+    settled_command_ids: BTreeSet<String>,
+    next_seq: u64,
+}
+
+/// Atomic, `command_id`-keyed Save-As ledger scoped to a single library identity.
+///
+/// Multiple concurrent editors on the same `(workspace_id, source_item_id)` never overwrite or
+/// wipe each other's distinct unresolved `command_id`s, and late `close()` / `Drop` calls can
+/// never resurrect an already-settled `command_id`.
+#[derive(Clone, Default)]
+struct SaveAsLedgerStore {
+    inner: Arc<Mutex<SaveAsLedgerState>>,
+}
+
+impl SaveAsLedgerStore {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn is_settled(&self, command_id: &str) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .settled_command_ids
+            .contains(command_id)
+    }
+
+    fn get_for_key(&self, key: &PendingSaveAsKey) -> Option<PendingSaveAsCommand> {
+        let state = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        state
+            .entries
+            .values()
+            .filter(|rec| rec.key == *key)
+            .min_by_key(|rec| rec.seq)
+            .map(|rec| rec.command.clone())
+    }
+
+    fn record_in_flight(&self, key: PendingSaveAsKey, command: PendingSaveAsCommand) {
+        if command.command_id.trim().is_empty() {
+            return;
+        }
+        let mut state = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        if state.settled_command_ids.contains(&command.command_id) {
+            return;
+        }
+        if let Some(existing) = state.entries.get_mut(&command.command_id) {
+            existing.key = key;
+            existing.command = command;
+        } else {
+            state.next_seq = state.next_seq.saturating_add(1);
+            let seq = state.next_seq;
+            state.entries.insert(
+                command.command_id.clone(),
+                SaveAsLedgerRecord { key, command, seq },
+            );
+        }
+    }
+
+    fn mark_uncertain(&self, command_id: &str, reason: String) {
+        let mut state = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        if state.settled_command_ids.contains(command_id) {
+            return;
+        }
+        if let Some(existing) = state.entries.get_mut(command_id) {
+            existing.command.awaiting_reconcile = true;
+            existing.command.reason = Some(reason);
+        }
+    }
+
+    fn settle_command_id(&self, command_id: &str) {
+        let mut state = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        state.entries.remove(command_id);
+        state.settled_command_ids.insert(command_id.to_owned());
+    }
+
+    fn retain_on_close(&self, key: PendingSaveAsKey, mut command: PendingSaveAsCommand) {
+        if command.command_id.trim().is_empty() {
+            return;
+        }
+        let mut state = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        if state.settled_command_ids.contains(&command.command_id) {
+            return;
+        }
+        command.awaiting_reconcile = true;
+        if let Some(existing) = state.entries.get_mut(&command.command_id) {
+            existing.command.awaiting_reconcile = true;
+            if existing.command.reason.is_none() {
+                existing.command.reason = command.reason;
+            }
+        } else {
+            state.next_seq = state.next_seq.saturating_add(1);
+            let seq = state.next_seq;
+            state.entries.insert(
+                command.command_id.clone(),
+                SaveAsLedgerRecord { key, command, seq },
+            );
+        }
+    }
+
+    fn export_json(&self, library_identity: &str, workspace_id: &str) -> Result<String, UiFfiError> {
+        let mut entries: Vec<SaveAsLedgerRecord> = {
+            let state = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+            state.entries.values().cloned().collect()
+        };
+        entries.sort_by_key(|rec| rec.seq);
+        serde_json::to_string(&ExportedSaveAsLedgerWire {
+            version: 1,
+            library_identity: library_identity.to_owned(),
+            workspace_id: workspace_id.to_owned(),
+            entries,
+        })
+        .map_err(UiFfiError::serialization)
+    }
+
+    fn restore_json(
+        &self,
+        expected_library_identity: &str,
+        expected_workspace_id: &str,
+        ledger_json: &str,
+    ) -> Result<(), UiFfiError> {
+        let wire: ExportedSaveAsLedgerWire =
+            serde_json::from_str(ledger_json).map_err(UiFfiError::invalid_json)?;
+        if wire.version != 1 {
+            return Err(UiFfiError::invalid_input(format!(
+                "unsupported pending save-as ledger version {}",
+                wire.version
+            )));
+        }
+        if wire.library_identity != expected_library_identity
+            || wire.workspace_id != expected_workspace_id
+        {
+            return Err(UiFfiError::PermissionDenied {
+                message: "pending save-as ledger belongs to a different library or workspace"
+                    .into(),
+            });
+        }
+        for entry in &wire.entries {
+            if entry.key.workspace_id != expected_workspace_id {
+                return Err(UiFfiError::PermissionDenied {
+                    message: "pending save-as ledger entry workspace mismatch".into(),
+                });
+            }
+            if entry.command.command_id.trim().is_empty() {
+                return Err(UiFfiError::invalid_input(
+                    "pending save-as ledger entry has empty command_id",
+                ));
+            }
+            let source_matches = match (&entry.command.source_item_id, &entry.key.source_item_id) {
+                (Some(cmd_src), Some(key_src)) => cmd_src == key_src,
+                (None, None) => true,
+                (None, Some(key_src)) => key_src.starts_with("builtin:"),
+                (Some(_), None) => false,
+            };
+            if !source_matches {
+                return Err(UiFfiError::invalid_input(
+                    "pending save-as ledger entry source_item_id does not match key",
+                ));
+            }
+        }
+        let mut state = self.inner.lock().unwrap_or_else(|err| err.into_inner());
+        for mut entry in wire.entries {
+            if state.settled_command_ids.contains(&entry.command.command_id) {
+                continue;
+            }
+            if let Some(existing) = state.entries.get_mut(&entry.command.command_id) {
+                existing.command.awaiting_reconcile =
+                    existing.command.awaiting_reconcile || entry.command.awaiting_reconcile;
+                if existing.command.reason.is_none() {
+                    existing.command.reason = entry.command.reason;
+                }
+            } else {
+                state.next_seq = state.next_seq.saturating_add(1);
+                entry.seq = state.next_seq;
+                state
+                    .entries
+                    .insert(entry.command.command_id.clone(), entry);
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Cross-session coordinator shared weakly/downward by `TroveUiApp` and session drivers
 /// without forming `Arc` cycles back to `TroveUiApp`.
 struct AppCoordinator {
     node_id: String,
     workspace_id: String,
+    library_identity: String,
     library_is_remote: bool,
     library: Arc<TroveLibrary>,
     core_library: Arc<Library>,
     registry: Arc<ChildRegistry>,
     target_state: Mutex<AppTargetState>,
     tracked_commits: Arc<Mutex<BTreeMap<String, TrackedCommitEntry>>>,
-    save_as_ledger: PendingSaveAsLedger,
+    save_as_ledger: SaveAsLedgerStore,
     #[cfg(unix)]
     next_mgmt_handle_id: AtomicU64,
 }
@@ -849,10 +1137,7 @@ impl AppCoordinator {
     }
 
     async fn verify_library_pairing_ui(&self) -> Result<(), UiError> {
-        self.library
-            .verify_pairing_live()
-            .await
-            .map_err(map_library_error_to_ui_error)
+        self.library.verify_pairing_live_ui().await
     }
 
     #[cfg(unix)]
@@ -1150,6 +1435,7 @@ pub struct TroveUiApp {
     registry: Arc<ChildRegistry>,
     coordinator: Arc<AppCoordinator>,
     action_center_init: Mutex<()>,
+    retained_action_center: Arc<Mutex<Option<Arc<TroveUiActionCenter>>>>,
     close_report: Mutex<Option<watch::Receiver<Option<UiCloseReport>>>>,
 }
 
@@ -1188,9 +1474,11 @@ impl TroveUiApp {
         let local_management_authorized = library.has_management_sock();
         let library_is_remote = library.is_remote_media();
         let workspace_id = library.workspace_id().to_owned();
+        let library_identity = compute_library_identity(&library.backing_identity());
         let coordinator = Arc::new(AppCoordinator {
             node_id: normalized_node.clone(),
             workspace_id,
+            library_identity,
             library_is_remote,
             library: library.clone(),
             core_library: core_library.clone(),
@@ -1207,7 +1495,7 @@ impl TroveUiApp {
                 can_write_views: true,
             }),
             tracked_commits: Arc::new(Mutex::new(BTreeMap::new())),
-            save_as_ledger: PendingSaveAsLedger::new(),
+            save_as_ledger: SaveAsLedgerStore::new(),
             #[cfg(unix)]
             next_mgmt_handle_id: AtomicU64::new(1),
         });
@@ -1233,6 +1521,7 @@ impl TroveUiApp {
             registry,
             coordinator,
             action_center_init: Mutex::new(()),
+            retained_action_center: Arc::new(Mutex::new(None)),
             close_report: Mutex::new(None),
         }))
     }
@@ -1630,6 +1919,10 @@ impl TroveUiApp {
                 .and_then(|weak| weak.upgrade())
                 && existing.session.snapshot().is_ok()
             {
+                *self
+                    .retained_action_center
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner()) = Some(existing.clone());
                 return Ok(existing);
             }
         }
@@ -1743,6 +2036,10 @@ impl TroveUiApp {
                 session: Arc::downgrade(&erased),
             });
             state.action_center = Some(Arc::downgrade(&handle));
+            *self
+                .retained_action_center
+                .lock()
+                .unwrap_or_else(|err| err.into_inner()) = Some(handle.clone());
         }
         Ok(handle)
     }
@@ -1812,7 +2109,7 @@ impl TroveUiApp {
 
         // Rehydrate any unresolved/uncertain Save-As command retained across prior editor close/drop.
         let save_as_ledger = self.coordinator.save_as_ledger.clone();
-        if let Some(retained) = save_as_ledger.get(&ledger_key) {
+        if let Some(retained) = save_as_ledger.get_for_key(&ledger_key) {
             initial = initial.with_pending_save_as(Some(retained));
         }
 
@@ -1846,15 +2143,14 @@ impl TroveUiApp {
                     | ViewEditorWork::SaveAsView { command_id, .. } => Some(command_id.clone()),
                     ViewEditorWork::RunIsolatedPreview { .. } => None,
                 };
-                let is_save_as = matches!(work, ViewEditorWork::SaveAsView { .. });
-                if let ViewEditorWork::SaveAsView {
+                let save_as_cmd_id = if let ViewEditorWork::SaveAsView {
                     ref command_id,
                     ref source_item_id,
                     ref new_name,
                     ref spec,
                 } = work
                 {
-                    ledger.record(
+                    ledger.record_in_flight(
                         key.clone(),
                         PendingSaveAsCommand {
                             command_id: command_id.clone(),
@@ -1865,24 +2161,23 @@ impl TroveUiApp {
                             reason: Some("in_flight_save_as".into()),
                         },
                     );
-                }
+                    Some(command_id.clone())
+                } else {
+                    None
+                };
                 async move {
                     if let Err(error) = coord.verify_library_pairing_ui().await {
-                        if is_save_as {
+                        if let Some(ref cmd_id) = save_as_cmd_id {
                             if is_transient_reconcile_error(&error) {
                                 let normalized = if error.code == UiErrorCode::ResourceExhausted {
                                     UiError::new(UiErrorCode::Unavailable, error.message.clone())
                                 } else {
                                     error
                                 };
-                                if let Some(mut cur) = ledger.get(&key) {
-                                    cur.awaiting_reconcile = true;
-                                    cur.reason = Some(normalized.message.clone());
-                                    ledger.record(key.clone(), cur);
-                                }
+                                ledger.mark_uncertain(cmd_id, normalized.message.clone());
                                 return Some(ViewEditorReply::SaveFailed { error: normalized });
                             }
-                            ledger.clear(&key);
+                            ledger.settle_command_id(cmd_id);
                         }
                         return Some(match work {
                             ViewEditorWork::RunIsolatedPreview { .. } => {
@@ -1906,7 +2201,9 @@ impl TroveUiApp {
                         ViewEditorWork::SaveAsView { spec, .. } => {
                             let live_perms = coord.editor_permissions(can_publish_mounts);
                             if let Err(error) = live_perms.check_save_allowed(spec, false) {
-                                ledger.clear(&key);
+                                if let Some(ref cmd_id) = save_as_cmd_id {
+                                    ledger.settle_command_id(cmd_id);
+                                }
                                 return Some(ViewEditorReply::SaveFailed { error });
                             }
                         }
@@ -1914,7 +2211,8 @@ impl TroveUiApp {
                     }
                     let reply = match execute_view_editor_work(&lib, work).await {
                         ViewEditorReply::SaveFailed { error }
-                            if is_save_as && error.code == UiErrorCode::ResourceExhausted =>
+                            if save_as_cmd_id.is_some()
+                                && error.code == UiErrorCode::ResourceExhausted =>
                         {
                             ViewEditorReply::SaveFailed {
                                 error: UiError::new(UiErrorCode::Unavailable, error.message),
@@ -1922,22 +2220,18 @@ impl TroveUiApp {
                         }
                         other => other,
                     };
-                    if is_save_as {
+                    if let Some(ref cmd_id) = save_as_cmd_id {
                         match &reply {
                             ViewEditorReply::SavedAs { .. } => {
-                                ledger.clear(&key);
+                                ledger.settle_command_id(cmd_id);
                             }
                             ViewEditorReply::SaveFailed { error } => {
                                 if is_uncertain_save_as_error(error)
                                     || is_transient_reconcile_error(error)
                                 {
-                                    if let Some(mut cur) = ledger.get(&key) {
-                                        cur.awaiting_reconcile = true;
-                                        cur.reason = Some(error.message.clone());
-                                        ledger.record(key.clone(), cur);
-                                    }
+                                    ledger.mark_uncertain(cmd_id, error.message.clone());
                                 } else {
-                                    ledger.clear(&key);
+                                    ledger.settle_command_id(cmd_id);
                                 }
                             }
                             _ => {}
@@ -3000,24 +3294,24 @@ impl TroveUiApp {
     }
 
     /// Export all unresolved Save-As command entries retained in this app's shared ledger as JSON
-    /// for optional persistence across process restarts.
+    /// scoped to this library's stable identity for safe persistence across process restarts.
     pub fn export_pending_save_as_ledger_json(&self) -> Result<String, UiFfiError> {
         let _guard = self.registry.enter_factory(&self.library)?;
-        self.coordinator
-            .save_as_ledger
-            .to_json()
-            .map_err(UiFfiError::from)
+        self.coordinator.save_as_ledger.export_json(
+            &self.coordinator.library_identity,
+            &self.coordinator.workspace_id,
+        )
     }
 
     /// Restore previously persisted unresolved Save-As command entries into this app's shared
-    /// ledger so newly opened view editors automatically recover the original `command_id`.
+    /// ledger after verifying the exported ledger's stable library identity and workspace match.
     pub fn restore_pending_save_as_ledger_json(&self, ledger_json: String) -> Result<(), UiFfiError> {
         let _guard = self.registry.enter_factory(&self.library)?;
-        let parsed = PendingSaveAsLedger::from_json(&ledger_json).map_err(UiFfiError::from)?;
-        for (key, command) in parsed.all_pending() {
-            self.coordinator.save_as_ledger.record(key, command);
-        }
-        Ok(())
+        self.coordinator.save_as_ledger.restore_json(
+            &self.coordinator.library_identity,
+            &self.coordinator.workspace_id,
+            &ledger_json,
+        )
     }
 
     /// Open any fixed-version file Item directly via the underlying `TroveLibrary::open_media_target`.
@@ -3055,11 +3349,20 @@ impl TroveUiApp {
                 let registry = self.registry.clone();
                 let coordinator = self.coordinator.clone();
                 let ui_client = self.ui_client.clone();
+                let retained_action_center = self.retained_action_center.clone();
                 let handle = rust_runtime::spawn(async move {
                     // Wait for every in-flight factory to either register or drain its rejected child.
                     registry.wait_factories_drained().await;
                     let mut errors = Vec::new();
-                    let live_children = registry.take_all_for_close();
+                    let mut live_children = registry.take_all_for_close();
+                    if let Some(ac) = retained_action_center
+                        .lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .take()
+                    {
+                        let erased: Arc<dyn ClosableSession> = ac;
+                        push_unique_session(&mut live_children, erased);
+                    }
                     let child_reports =
                         join_all(live_children.iter().map(|c| c.close_erased())).await;
                     for report in child_reports {
@@ -3731,25 +4034,6 @@ fn default_mime_for_kind(kind: MediaItemKind) -> &'static str {
         MediaItemKind::Video => "video/mp4",
         MediaItemKind::Audio => "audio/mpeg",
         MediaItemKind::Comic | MediaItemKind::Other => "application/octet-stream",
-    }
-}
-
-fn map_library_error_to_ui_error(err: LibraryError) -> UiError {
-    match err {
-        LibraryError::Closed => UiError::new(UiErrorCode::Closed, "library session closed"),
-        LibraryError::Busy => UiError::new(UiErrorCode::ResourceExhausted, err.to_string()),
-        LibraryError::Cancelled => UiError::new(UiErrorCode::Cancelled, err.to_string()),
-        LibraryError::InvalidInput => UiError::invalid_argument(err.to_string()),
-        LibraryError::NotFound => UiError::new(UiErrorCode::NotFound, err.to_string()),
-        LibraryError::PermissionDenied => {
-            UiError::permission_denied("local daemon pairing disabled or revoked")
-        }
-        LibraryError::VersionChanged => {
-            UiError::new(UiErrorCode::VersionChanged, err.to_string())
-        }
-        LibraryError::Unavailable => UiError::new(UiErrorCode::Unavailable, err.to_string()),
-        LibraryError::Unsupported => UiError::new(UiErrorCode::Unsupported, err.to_string()),
-        other => UiError::new(UiErrorCode::Internal, other.to_string()),
     }
 }
 
@@ -4487,6 +4771,42 @@ impl TroveUiActionCenter {
             ));
         }
         self.coordinator.verify_library_pairing_ffi().await?;
+        let snapshot = view.session.current_view()?;
+        // Enforce BOTH App-level AND View-level read-only and capability permissions fail-closed.
+        let category = canonical_category_for_action_key(&action_key);
+        let is_write = category.is_none_or(|c| c.is_write());
+        if self.coordinator.read_only_ceiling() && is_write {
+            return Err(UiFfiError::PermissionDenied {
+                message: format!(
+                    "cannot execute mutating row action `{action_key}` while app read-only ceiling is active"
+                ),
+            });
+        }
+        if matches!(
+            action_key.as_str(),
+            "view.save" | "view.write" | "view.delete" | "view.rerandomize"
+        ) && !self.coordinator.can_write_views()
+        {
+            return Err(UiFfiError::PermissionDenied {
+                message: format!("app does not allow view write action `{action_key}`"),
+            });
+        }
+        if matches!(
+            category,
+            Some(ActionCategory::ConfigManage | ActionCategory::TaskControl)
+        ) {
+            let caps = self.coordinator.capabilities();
+            if !caps.local_management && !caps.remote_management {
+                return Err(UiFfiError::PermissionDenied {
+                    message: format!(
+                        "management authorization is required for row action `{action_key}`"
+                    ),
+                });
+            }
+        }
+        snapshot
+            .check_row_action_allowed(&action_key)
+            .map_err(UiFfiError::from)?;
         let payload = match payload_json {
             Some(json) if !json.trim().is_empty() => {
                 serde_json::from_str::<serde_json::Value>(&json)
@@ -4494,7 +4814,6 @@ impl TroveUiActionCenter {
             }
             _ => serde_json::Value::Null,
         };
-        let snapshot = view.session.current_view()?;
         let mut intent = prepare_view_row_action_intent(
             &self.core_library,
             &snapshot,
@@ -4564,7 +4883,7 @@ pub struct TroveUiViewEditor {
     session: FactSession<ViewEditorSession>,
     coordinator: Arc<AppCoordinator>,
     requested_can_publish_mounts: bool,
-    ledger: PendingSaveAsLedger,
+    ledger: SaveAsLedgerStore,
     ledger_key: PendingSaveAsKey,
 }
 
@@ -4643,7 +4962,8 @@ impl TroveUiViewEditor {
             .current_view()
             .ok()
             .and_then(|v| v.pending_save_as)
-            .or_else(|| self.ledger.get(&self.ledger_key));
+            .filter(|cmd| !self.ledger.is_settled(&cmd.command_id))
+            .or_else(|| self.ledger.get_for_key(&self.ledger_key));
         match pending {
             Some(cmd) => serde_json::to_string(&cmd)
                 .map(Some)
@@ -4659,7 +4979,8 @@ impl TroveUiViewEditor {
                 if let Ok(view) = self.session.current_view()
                     && let Some(pending) = view.pending_save_as
                 {
-                    self.ledger.record(self.ledger_key.clone(), pending);
+                    self.ledger
+                        .retain_on_close(self.ledger_key.clone(), pending);
                 }
                 self.session.shutdown().await
             })
@@ -4676,11 +4997,11 @@ impl ClosableSession for TroveUiViewEditor {
 impl Drop for TroveUiViewEditor {
     fn drop(&mut self) {
         if let Ok(view) = self.session.current_view()
-            && let Some(mut pending) = view.pending_save_as
+            && let Some(pending) = view.pending_save_as
             && (pending.awaiting_reconcile || matches!(view.phase, ViewEditorPhase::Saving))
         {
-            pending.awaiting_reconcile = true;
-            self.ledger.record(self.ledger_key.clone(), pending);
+            self.ledger
+                .retain_on_close(self.ledger_key.clone(), pending);
         }
         self.session.cancel();
     }
@@ -6185,5 +6506,100 @@ impl ClosableSession for TroveUiManagement {
 impl Drop for TroveUiManagement {
     fn drop(&mut self) {
         self.inner.cancel();
+    }
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+
+    fn sample_save_as_cmd(
+        command_id: &str,
+        source_item_id: Option<&str>,
+        new_name: &str,
+    ) -> PendingSaveAsCommand {
+        let mut spec = app_builtin_views_with_refs(
+            &AppBuiltinMountRefs::default(),
+            CANONICAL_BUILTIN_SIMILAR_SEED.to_owned(),
+        )
+        .into_iter()
+        .next()
+        .expect("builtin view preset")
+        .spec;
+        spec.name = new_name.to_owned();
+        PendingSaveAsCommand {
+            command_id: command_id.to_owned(),
+            source_item_id: source_item_id.map(str::to_owned),
+            new_name: new_name.to_owned(),
+            spec,
+            awaiting_reconcile: false,
+            reason: None,
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pairing_precheck_unknown_connect_error_classifies_as_reconcile_unknown() {
+        let ui_err = crate::library::authorized::map_pairing_connect_error_to_ui(
+            ConnectError::new(ErrorCode::Unknown, "transient unknown transport error"),
+        );
+        assert_eq!(ui_err.code, UiErrorCode::OutcomeUnknown);
+        assert!(matches!(
+            classify_reconcile_precheck_error(ui_err),
+            ReconcileOutcome::Unknown { .. }
+        ));
+
+        let revoked_err = crate::library::authorized::map_pairing_connect_error_to_ui(
+            ConnectError::failed_precondition("pairing is disabled"),
+        );
+        assert_eq!(revoked_err.code, UiErrorCode::PermissionDenied);
+        assert!(matches!(
+            classify_reconcile_precheck_error(revoked_err),
+            ReconcileOutcome::ConfirmedFailed { .. }
+        ));
+    }
+
+    #[test]
+    fn save_as_ledger_atomic_command_id_isolation_and_library_identity_guard() {
+        let store = SaveAsLedgerStore::new();
+        let key = PendingSaveAsKey::new("default", Some("view-src-1".into()));
+
+        // Concurrent editors A (C1) and B (C2) on the exact same source never overwrite each other.
+        let c1 = sample_save_as_cmd("cmd-c1", Some("view-src-1"), "Copy A");
+        let c2 = sample_save_as_cmd("cmd-c2", Some("view-src-1"), "Copy B");
+        store.record_in_flight(key.clone(), c1.clone());
+        store.mark_uncertain("cmd-c1", "timeout".into());
+        store.record_in_flight(key.clone(), c2.clone());
+        store.mark_uncertain("cmd-c2", "timeout".into());
+
+        // Settling A's C1 removes ONLY C1; B's C2 remains intact!
+        store.settle_command_id("cmd-c1");
+        assert!(store.is_settled("cmd-c1"));
+        let remaining = store.get_for_key(&key).expect("C2 must remain intact");
+        assert_eq!(remaining.command_id, "cmd-c2");
+
+        // Late close/Drop on Editor A holding stale C1 MUST NOT resurrect C1 or overwrite C2!
+        store.retain_on_close(key.clone(), c1);
+        let after_late_close = store.get_for_key(&key).expect("C2 still intact");
+        assert_eq!(after_late_close.command_id, "cmd-c2");
+
+        // Export scoped to library A; restoring into library B (same workspace!) fails closed.
+        let exported = store.export_json("lib:v1:aaa", "default").unwrap();
+        let target_b = SaveAsLedgerStore::new();
+        let err = target_b
+            .restore_json("lib:v1:bbb", "default", &exported)
+            .expect_err("foreign library ledger must fail closed");
+        assert!(matches!(err, UiFfiError::PermissionDenied { .. }));
+        assert!(target_b.get_for_key(&key).is_none());
+
+        // Restoring into matching library A succeeds and preserves C2.
+        let target_a = SaveAsLedgerStore::new();
+        target_a
+            .restore_json("lib:v1:aaa", "default", &exported)
+            .expect("matching library identity restores cleanly");
+        assert_eq!(
+            target_a.get_for_key(&key).map(|c| c.command_id),
+            Some("cmd-c2".into())
+        );
     }
 }

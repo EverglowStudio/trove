@@ -44,25 +44,25 @@ async fn real_source_metadata_requires_the_entire_expected_item_file() {
         expected,
     };
     assert_eq!(
-        check_source(&client, &library.space(), &request).await,
+        check_source_metadata(&client, &library.space(), &request).await,
         Ok(())
     );
     let mut changed = request.clone();
     changed.expected.media_type = "image/png".into();
     assert_eq!(
-        check_source(&client, &library.space(), &changed).await,
+        check_source_metadata(&client, &library.space(), &changed).await,
         Err(LibraryError::VersionChanged)
     );
     let mut changed = request.clone();
     changed.expected.size += 1;
     assert_eq!(
-        check_source(&client, &library.space(), &changed).await,
+        check_source_metadata(&client, &library.space(), &changed).await,
         Err(LibraryError::VersionChanged)
     );
     let mut changed = request.clone();
     changed.expected.hash = "0".repeat(64);
     assert_eq!(
-        check_source(&client, &library.space(), &changed).await,
+        check_source_metadata(&client, &library.space(), &changed).await,
         Err(LibraryError::VersionChanged)
     );
     assert_eq!(

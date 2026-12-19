@@ -76,6 +76,20 @@ impl Native {
         Ok(())
     }
 
+    pub(super) async fn verify_pairing_active_ui(
+        &self,
+        space: &ItemSpaceKey,
+    ) -> std::result::Result<(), trove_ui::UiError> {
+        if let Some(auth) = self.live_pairing_auth(space) {
+            auth.verify_active_ui_timed().await?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn pairing_base_url(&self) -> Option<String> {
+        self.expected_pairing.as_ref().map(|p| p.base_url.clone())
+    }
+
     pub(super) fn owner_identity(&self) -> String {
         self.host.get().files().owner().identity().to_owned()
     }
@@ -161,14 +175,31 @@ fn validate(workspace: &str, location: &LibraryLocation) -> Result<()> {
     Ok(())
 }
 
+fn paired_client_from_record_fields(
+    route: &str,
+    base_url: &str,
+    trusted_cert_pem: &str,
+    bearer_token: &str,
+) -> std::result::Result<Client, weft_core::ConnectError> {
+    match route {
+        "https" => Client::peer(base_url, trusted_cert_pem, bearer_token),
+        "ssh_loopback" => Client::authenticated_loopback(base_url, bearer_token),
+        _ => Err(weft_core::ConnectError::unimplemented(
+            "unsupported pairing route",
+        )),
+    }
+}
+
 pub(super) async fn assemble(
     host: Host,
     workspace: String,
     location: LibraryLocation,
 ) -> Result<Arc<TroveLibrary>> {
-    let base = Client::direct(host.get().files().owner());
-    let expected_pairing = match &location {
-        LibraryLocation::Local => None,
+    // Construct BOTH the live remote Client and the NativePairingExpectation snapshot from a
+    // SINGLE `paired_record` fetch so concurrent A -> B -> A updates can never cause the active
+    // client transport and live revalidation target to diverge.
+    let (client, expected_pairing) = match &location {
+        LibraryLocation::Local => (Client::direct(host.get().files().owner()), None),
         LibraryLocation::Pair { pairing_id } => {
             let record = match host
                 .get()
@@ -179,47 +210,42 @@ pub(super) async fn assemble(
             {
                 Ok(record) => record,
                 Err(error) => {
-                    base.close().await;
                     host.close().await;
                     return Err(map_pairing_error(error));
                 }
             };
-            Some(NativePairingExpectation {
+            let route = record.route.as_str();
+            let client = match paired_client_from_record_fields(
+                route,
+                &record.base_url,
+                &record.trusted_cert_pem,
+                &record.bearer_token,
+            ) {
+                Ok(client) => client,
+                Err(error) => {
+                    host.close().await;
+                    return Err(error.into());
+                }
+            };
+            let http = client.connection().is_some_and(|(transport, config)| {
+                matches!(transport, Transport::Http(_))
+                    && matches!(config.base_uri().scheme_str(), Some("http" | "https"))
+            });
+            if !http {
+                client.close().await;
+                host.close().await;
+                return Err(LibraryError::Unsupported);
+            }
+            let expected = NativePairingExpectation {
                 pairing_id: pairing_id.clone(),
-                route: record.route.as_str(),
+                route,
                 base_url: record.base_url,
                 bearer_token: record.bearer_token,
                 trusted_cert_pem: record.trusted_cert_pem,
-            })
+            };
+            (client, Some(expected))
         }
     };
-    let client = match &location {
-        LibraryLocation::Local => Ok(base.clone()),
-        LibraryLocation::Pair { pairing_id } => base
-            .via_pair("trove", &workspace, pairing_id)
-            .await
-            .map_err(Into::into),
-    };
-    let client = match client {
-        Ok(client) => client,
-        Err(error) => {
-            base.close().await;
-            host.close().await;
-            return Err(error);
-        }
-    };
-    if matches!(location, LibraryLocation::Pair { .. }) {
-        base.close().await;
-        let http = client.connection().is_some_and(|(transport, config)| {
-            matches!(transport, Transport::Http(_))
-                && matches!(config.base_uri().scheme_str(), Some("http" | "https"))
-        });
-        if !http {
-            client.close().await;
-            host.close().await;
-            return Err(LibraryError::Unsupported);
-        }
-    }
     // This private media cache is disjoint from CAS, staging, mount-cache and derivation scratch.
     let cache_root = host.get().files().root().join("media-cache");
     let cache =

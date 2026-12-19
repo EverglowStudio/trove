@@ -1818,6 +1818,12 @@ impl Feature for MediaStageSession {
                         });
                         return;
                     }
+                    // If the restore guard was already disarmed (for example by an explicit user
+                    // Seek(0) or an earlier settlement), treat any late RestorePositionSettled as
+                    // a stale no-op so it can NEVER overwrite the explicit user position!
+                    if self.restore_pending_position_ms.is_none() {
+                        return;
+                    }
                     self.restore_pending_position_ms = None;
                     self.restore_seek_dispatched_generation = None;
                     self.position_ms = *position_ms;
@@ -2452,5 +2458,49 @@ mod test_store_tests {
         );
 
         s.finish();
+    }
+
+    #[test]
+    fn late_restore_position_settled_never_overwrites_explicit_user_seek_zero() {
+        use rust_state::Store;
+
+        let mut store = Store::new(MediaStageSession::new("pane-restore-seek"));
+        let target = MediaOpenTarget {
+            session_id: "view-1".into(),
+            query_generation: 1,
+            row_id: "row-1".into(),
+            title: "clip.mp4".into(),
+            work_id: Some("work-1".into()),
+            artifact_id: None,
+            binding_id: None,
+            file_id: "file-1".into(),
+            expected_hash: "hash-1".into(),
+            expected_size: 4096,
+            alias_occurrence: None,
+            media_kind: MediaItemKind::Video,
+        };
+        let tx_restore = store.send(MediaStageIntent::RestoreTarget {
+            target,
+            position_ms: 83_000,
+        });
+        let media_gen = tx_restore.view.media_generation;
+        assert_eq!(tx_restore.view.restore_pending_position_ms, Some(83_000));
+        assert_eq!(tx_restore.view.position_ms, 83_000);
+        assert!(!tx_restore.view.position_is_explicit);
+
+        // User explicitly seeks to 0 BEFORE restore settles -> disarms restore guard!
+        let tx_seek = store.send(MediaStageIntent::Seek { target_ms: 0 });
+        assert_eq!(tx_seek.view.restore_pending_position_ms, None);
+        assert_eq!(tx_seek.view.position_ms, 0);
+        assert!(tx_seek.view.position_is_explicit);
+
+        // Late RestorePositionSettled for the same media_generation MUST be ignored as a no-op!
+        let tx_late = store.send(MediaStageIntent::RestorePositionSettled {
+            media_generation: media_gen,
+            position_ms: 83_000,
+        });
+        assert_eq!(tx_late.view.position_ms, 0);
+        assert!(tx_late.view.position_is_explicit);
+        assert_eq!(tx_late.view.restore_pending_position_ms, None);
     }
 }

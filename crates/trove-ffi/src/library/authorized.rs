@@ -81,7 +81,7 @@ pub(super) enum LivePairingAuth {
 }
 
 impl LivePairingAuth {
-    pub(super) async fn verify_active(&self) -> Result<()> {
+    async fn verify_active_raw(&self) -> std::result::Result<(), ConnectError> {
         match self {
             Self::Daemon {
                 management_sock,
@@ -91,10 +91,11 @@ impl LivePairingAuth {
             } => {
                 let live =
                     trove_host::resolve_local_paired_endpoint(management_sock, workspace, pairing_id)
-                        .await
-                        .map_err(map_pairing_error)?;
+                        .await?;
                 if live != *expected {
-                    return Err(LibraryError::PermissionDenied);
+                    return Err(ConnectError::permission_denied(
+                        "local daemon pairing endpoint changed or was rotated",
+                    ));
                 }
                 Ok(())
             }
@@ -107,28 +108,58 @@ impl LivePairingAuth {
                 expected_token,
                 expected_cert,
             } => {
-                let host = host.upgrade().ok_or(LibraryError::Closed)?;
+                let Some(host) = host.upgrade() else {
+                    return Err(ConnectError::aborted("local host is closed"));
+                };
                 let live = host
                     .files()
                     .owner()
                     .paired_record(&space.app_id, &space.workspace_id, pairing_id)
-                    .await
-                    .map_err(map_pairing_error)?;
+                    .await?;
                 if live.route.as_str() != *expected_route
                     || live.base_url != *expected_url
                     || live.bearer_token != *expected_token
                     || live.trusted_cert_pem != *expected_cert
                 {
-                    return Err(LibraryError::PermissionDenied);
+                    return Err(ConnectError::permission_denied(
+                        "local native pairing record changed or was rotated",
+                    ));
                 }
                 Ok(())
             }
         }
     }
 
+    pub(super) async fn verify_active(&self) -> Result<()> {
+        match self {
+            Self::Native { host, .. } if host.upgrade().is_none() => Err(LibraryError::Closed),
+            _ => self.verify_active_raw().await.map_err(map_pairing_error),
+        }
+    }
+
     pub(super) async fn verify_active_timed(&self) -> Result<()> {
         let timed = tokio::time::timeout(LIVE_AUTH_TIMEOUT, self.verify_active());
         timed.await.map_err(|_| LibraryError::Unavailable)?
+    }
+
+    pub(super) async fn verify_active_ui_timed(&self) -> std::result::Result<(), trove_ui::UiError> {
+        if let Self::Native { host, .. } = self
+            && host.upgrade().is_none()
+        {
+            return Err(trove_ui::UiError::new(
+                trove_ui::UiErrorCode::Closed,
+                "library session closed",
+            ));
+        }
+        let timed = tokio::time::timeout(LIVE_AUTH_TIMEOUT, self.verify_active_raw());
+        match timed.await {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(error)) => Err(map_pairing_connect_error_to_ui(error)),
+            Err(_) => Err(trove_ui::UiError::new(
+                trove_ui::UiErrorCode::DeadlineExceeded,
+                "local pairing authorization check timed out",
+            )),
+        }
     }
 }
 
@@ -138,7 +169,31 @@ pub(super) fn map_pairing_error(error: ConnectError) -> LibraryError {
         | ErrorCode::NotFound
         | ErrorCode::PermissionDenied
         | ErrorCode::Unauthenticated => LibraryError::PermissionDenied,
+        ErrorCode::Unknown => LibraryError::Unavailable,
         _ => LibraryError::from(error),
+    }
+}
+
+pub(crate) fn map_pairing_connect_error_to_ui(error: ConnectError) -> trove_ui::UiError {
+    use trove_ui::{UiError, UiErrorCode};
+
+    match error.code {
+        ErrorCode::FailedPrecondition
+        | ErrorCode::NotFound
+        | ErrorCode::PermissionDenied
+        | ErrorCode::Unauthenticated => {
+            UiError::permission_denied("local pairing disabled, revoked, or rotated")
+        }
+        ErrorCode::Unknown => UiError::new(UiErrorCode::OutcomeUnknown, error.to_string()),
+        ErrorCode::Unavailable => UiError::new(UiErrorCode::Unavailable, error.to_string()),
+        ErrorCode::DeadlineExceeded => {
+            UiError::new(UiErrorCode::DeadlineExceeded, error.to_string())
+        }
+        ErrorCode::ResourceExhausted => {
+            UiError::new(UiErrorCode::ResourceExhausted, error.to_string())
+        }
+        ErrorCode::Canceled => UiError::new(UiErrorCode::Cancelled, error.to_string()),
+        _ => UiError::from(error),
     }
 }
 
@@ -154,6 +209,10 @@ pub(super) fn cache_error(error: CacheError) -> LibraryError {
         CacheError::Http(_) => LibraryError::Unavailable,
         CacheError::Source(ref source) => match source.as_ref() {
             FileError::Remote(connect) => LibraryError::from(connect.clone()),
+            FileError::Integrity(_) => LibraryError::Integrity,
+            FileError::Cancelled => LibraryError::Cancelled,
+            FileError::Invalid(_) => LibraryError::InvalidInput,
+            FileError::Busy => LibraryError::Busy,
             _ => LibraryError::Storage,
         },
         _ => LibraryError::Storage,
@@ -200,6 +259,10 @@ pub(super) async fn verify_file_authorized(
                     FileError::Remote(connect) => connect,
                     FileError::Cancelled => ConnectError::canceled("file authorization cancelled"),
                     FileError::Invalid(msg) => ConnectError::invalid_argument(msg),
+                    FileError::Integrity(msg) => ConnectError::new(ErrorCode::DataLoss, msg),
+                    FileError::Busy => {
+                        ConnectError::resource_exhausted("file authorization busy")
+                    }
                     _ => ConnectError::unavailable("file authorization check failed"),
                 })
             })
@@ -361,7 +424,18 @@ impl MediaSource for AuthorizedCacheSource {
                 self.revoke_and_close().await;
                 return Err(MediaError::Io);
             }
-            let read = self.inner.read_at(offset, length, cancel).await?;
+            let read = match self.inner.read_at(offset, length, cancel).await {
+                Ok(read) => read,
+                Err(err) => {
+                    if matches!(
+                        err,
+                        MediaError::Integrity | MediaError::Closed | MediaError::SourceChanged
+                    ) {
+                        self.revoke_and_close().await;
+                    }
+                    return Err(err);
+                }
+            };
             if self.revoked.load(Ordering::Acquire) {
                 self.revoke_and_close().await;
                 return Err(MediaError::Io);

@@ -53,8 +53,7 @@ pub(super) async fn prepare(
             media_type: info.file.media_type.clone(),
         },
     };
-    backing.verify_pairing_live(&space).await?;
-    check_source(client, &space, &request).await?;
+    check_source(client, backing, &space, &request).await?;
     shared.original(revision, &original)?;
     if observer.is_closed() {
         return Err(LibraryError::Cancelled);
@@ -74,7 +73,7 @@ pub(super) async fn prepare(
         };
         let ready = owned(shared, revision, &original, observer, &cancel, work).await?;
         shared.original(revision, &original)?;
-        check_source(client, &space, &request).await?;
+        check_source(client, backing, &space, &request).await?;
         if ready.request.source.hash != request.expected.hash
             || ready.request.source.size != request.expected.size
             || ready.request.source.version != request.expected.hash
@@ -99,15 +98,16 @@ pub(super) async fn prepare(
         }
         return super::ready::prepare(shared, native, client, space, original, ready).await;
     }
+    backing.verify_pairing_live(&space).await?;
     let work = remote::thumbnail(shared, client, request.clone(), &cancel);
     let ready = owned(shared, revision, &original, observer, &cancel, work).await?;
     shared.original(revision, &original)?;
-    backing.verify_pairing_live(&space).await?;
-    check_source(client, &space, &request).await?;
+    check_source(client, backing, &space, &request).await?;
     let get = GetItem {
-        space,
+        space: space.clone(),
         item_id: ready.output_item_id,
     };
+    backing.verify_pairing_live(&space).await?;
     let mut file = client.item_get_file_meta(get.clone()).await?;
     // Compare the original publication metadata before applying the recipe MIME.
     if file != ready.published_file {
@@ -183,6 +183,16 @@ pub(super) async fn prepare(
 }
 
 async fn check_source(
+    client: &Client,
+    backing: &Backing,
+    space: &ItemSpaceKey,
+    request: &ThumbnailRequest,
+) -> Result<()> {
+    backing.verify_pairing_live(space).await?;
+    check_source_metadata(client, space, request).await
+}
+
+async fn check_source_metadata(
     client: &Client,
     space: &ItemSpaceKey,
     request: &ThumbnailRequest,

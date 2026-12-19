@@ -431,7 +431,9 @@ async fn load_page(
         {
             return Err(LibraryError::NotReady);
         }
+        backing.verify_pairing_live(&library.space()).await?;
         let page = library.children(parent, after, LIBRARY_PAGE_SIZE).await?;
+        backing.verify_pairing_live(&library.space()).await?;
         let stamp = library.state().await?;
         if !directory::same_stamp(&before, &stamp) {
             return Err(LibraryError::NotReady);

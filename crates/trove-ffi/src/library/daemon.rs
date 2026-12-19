@@ -302,6 +302,13 @@ impl Daemon {
         Ok(())
     }
 
+    pub async fn verify_pairing_active_ui(&self) -> std::result::Result<(), trove_ui::UiError> {
+        if let Some(auth) = &self.pairing_auth {
+            auth.verify_active_ui_timed().await?;
+        }
+        Ok(())
+    }
+
     pub async fn open_item(
         &self,
         client: &Client,

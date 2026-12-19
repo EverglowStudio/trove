@@ -28,8 +28,9 @@ pub(super) async fn run(selection: Arc<Selection>, client: Client, backing: Arc<
                 let generation = state.preview().validation_generation;
                 let selection = selection.clone();
                 let client = client.clone();
+                let backing = backing.clone();
                 validation = Some(Box::pin(async move {
-                    (generation, source(&selection, &client).await)
+                    (generation, source(&selection, &client, &backing).await)
                 }));
             }
             if !state.preview().closing()
@@ -83,7 +84,12 @@ pub(super) fn validated(selection: &Selection, generation: u64, result: Result<(
     );
 }
 
-pub(super) async fn source(selection: &Selection, client: &Client) -> Result<()> {
+pub(super) async fn source(
+    selection: &Selection,
+    client: &Client,
+    backing: &Backing,
+) -> Result<()> {
+    backing.verify_pairing_live(&selection.key.space).await?;
     let actual = client
         .item_get_file_meta(GetItem {
             space: selection.key.space.clone(),
@@ -99,6 +105,7 @@ pub(super) async fn source(selection: &Selection, client: &Client) -> Result<()>
 async fn verified_generation(
     selection: &Selection,
     client: &Client,
+    backing: &Backing,
     kind: DemandKind,
     cancel: &CancellationToken,
     publication: Option<(&str, &ItemFile)>,
@@ -122,11 +129,12 @@ async fn verified_generation(
             }
             continue;
         };
-        if let Err(error) = source(selection, client).await {
+        if let Err(error) = source(selection, client, backing).await {
             selection.invalidate(error);
             return Err(error);
         }
         if let Some((item_id, expected)) = publication {
+            backing.verify_pairing_live(&selection.key.space).await?;
             let actual = client
                 .item_get_file_meta(GetItem {
                     space: selection.key.space.clone(),
@@ -210,7 +218,7 @@ async fn prepare(
     // Held through actual control settlement and any replacement-media join.
     let _foreground = parent.foreground(cancel).await.map_err(Failure::new)?;
     let request = request(selection, kind).map_err(Failure::new)?;
-    verified_generation(selection, client, kind, cancel, None)
+    verified_generation(selection, client, backing, kind, cancel, None)
         .await
         .map_err(Failure::new)?;
     let publication = derive(selection, client, backing, request, cancel)
@@ -223,6 +231,7 @@ async fn prepare(
     verified_generation(
         selection,
         client,
+        backing,
         kind,
         cancel,
         Some((&publication.item_id, &publication.file)),
@@ -264,6 +273,7 @@ async fn prepare(
     let generation = verified_generation(
         selection,
         client,
+        backing,
         kind,
         cancel,
         Some((&publication.item_id, &publication.file)),
@@ -388,6 +398,7 @@ async fn execute(
                         match verified_generation(
                             &selection,
                             &client,
+                            &backing,
                             kind,
                             &cancel,
                             Some((&prepared.item_id, &prepared.file)),
