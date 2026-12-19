@@ -51,13 +51,21 @@ use {
 };
 
 #[cfg(unix)]
+pub const BUILD_VARIANT: &str = match option_env!("TROVE_NAS_BUILD_VARIANT") {
+    Some(v) => v,
+    None => "default",
+};
+#[cfg(unix)]
 const DEFAULT_DRAIN_GRACE_SECS: u64 = 30;
 #[cfg(unix)]
 const DEFAULT_HOLD_MS: u64 = 5_000;
 
 #[cfg(unix)]
 #[derive(Parser)]
-#[command(about = "Trove NAS PG/CAS role; private file configuration only")]
+#[command(
+    about = "Trove NAS PG/CAS role; private file configuration only",
+    version = BUILD_VARIANT
+)]
 struct Args {
     #[arg(long)]
     config: Option<PathBuf>,
@@ -222,6 +230,9 @@ enum Command {
         /// Graceful drain budget in seconds for rolling mode listeners (default: 30).
         #[arg(long)]
         drain_grace_secs: Option<u64>,
+        /// Optional rolling-mode volume free-space reserve override in bytes for isolated CI/dev disks.
+        #[arg(long, hide = true)]
+        volume_reserve_bytes: Option<u64>,
     },
     /// Run the stable L7 TLS reverse proxy and client UDS forwarder for dual-slot rolling upgrades.
     Ingress {
@@ -737,6 +748,7 @@ async fn execute(args: Args) -> Result<()> {
             build_digest,
             worker_supervisor_socket,
             drain_grace_secs,
+            volume_reserve_bytes,
         } => {
             if !legacy_import_shells.is_empty() {
                 config.legacy_import_shells.extend(legacy_import_shells);
@@ -802,6 +814,7 @@ async fn execute(args: Args) -> Result<()> {
                         drain_grace_secs.unwrap_or(DEFAULT_DRAIN_GRACE_SECS).max(1),
                     ),
                     shared_capacity_limit: None,
+                    volume_reserve_bytes,
                 };
                 NasHost::open_rolling(config, options, image_tools, video_tools).await?
             } else {
@@ -816,6 +829,7 @@ async fn execute(args: Args) -> Result<()> {
 
             let result: Result<()> = async {
                 host.logging().install_global()?;
+                tracing::info!(build_variant = BUILD_VARIANT, "trove-nas host ready");
                 // A real PG/Management query must work before announcing readiness.
                 host.management().routes().await?;
                 let endpoints = host
@@ -842,6 +856,7 @@ async fn execute(args: Args) -> Result<()> {
                     }
                     if let Some(slot) = &endpoints.slot {
                         obj.insert("slot".into(), serde_json::json!(slot));
+                        obj.insert("build_variant".into(), serde_json::json!(BUILD_VARIANT));
                     }
                 }
                 println!("{ready_json}");
@@ -2172,4 +2187,29 @@ async fn ingress_coexists_with_distinct_health_ports_across_two_consecutive_hand
     file_backend.await.unwrap();
     mgmt_backend.await.unwrap();
     plat_backend.await.unwrap();
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn build_variant_embedded_and_volume_reserve_flag_optional() {
+    assert!(!BUILD_VARIANT.is_empty());
+    let parsed = Args::try_parse_from([
+        "trove-nas",
+        "--config",
+        "/config/nas.json",
+        "run",
+        "--slot",
+        "blue",
+        "--volume-reserve-bytes",
+        "1048576",
+    ])
+    .unwrap();
+    let Command::Run {
+        volume_reserve_bytes,
+        ..
+    } = parsed.command
+    else {
+        panic!("expected Run");
+    };
+    assert_eq!(volume_reserve_bytes, Some(1_048_576));
 }

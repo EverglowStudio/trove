@@ -81,6 +81,7 @@ pub struct RollingOptions {
     pub worker_supervisor_socket: Option<PathBuf>,
     pub drain_grace: Duration,
     pub shared_capacity_limit: Option<usize>,
+    pub volume_reserve_bytes: Option<u64>,
 }
 
 impl RollingOptions {
@@ -102,6 +103,11 @@ impl RollingOptions {
             && limit == 0
         {
             return Err(Error::Invalid("shared_capacity_limit must be positive"));
+        }
+        if let Some(reserve) = self.volume_reserve_bytes
+            && reserve == 0
+        {
+            return Err(Error::Invalid("volume_reserve_bytes must be positive"));
         }
         Ok(())
     }
@@ -256,6 +262,7 @@ pub(super) struct RollingController {
     slot: String,
     instance_id: String,
     build_digest: String,
+    binary_sha256: String,
     worker_binary: PathBuf,
     shared_capacity_limit: usize,
     config: Config,
@@ -394,11 +401,12 @@ impl RollingController {
         options.validate()?;
 
         let instance_id = uuid::Uuid::now_v7().to_string();
+        let binary_sha256 = compute_current_exe_build_digest();
         let build_digest = options
             .build_digest
             .clone()
             .filter(|v| !v.trim().is_empty())
-            .unwrap_or_else(compute_current_exe_build_digest);
+            .unwrap_or_else(|| binary_sha256.clone());
         let worker_binary = resolve_worker_binary()?;
 
         let input = config.clone();
@@ -522,8 +530,27 @@ impl RollingController {
         });
         let download_root = layout.root.clone();
         let volume = config.volume.clone();
-        let admission: weft_ingest::DownloadAdmission =
-            Arc::new(move || volume.admit(&download_root));
+        let volume_reserve_override = options.volume_reserve_bytes;
+        let admission: weft_ingest::DownloadAdmission = Arc::new(move || {
+            if let Some(reserve) = volume_reserve_override {
+                volume.check_layout(&download_root).map_err(|_| {
+                    weft_core::ConnectError::failed_precondition("NAS storage volume mismatch")
+                })?;
+                let stat = nix::sys::statvfs::statvfs(&download_root).map_err(|_| {
+                    weft_core::ConnectError::unavailable("NAS volume capacity unavailable")
+                })?;
+                let available =
+                    u128::from(stat.blocks_available()) * u128::from(stat.fragment_size());
+                if available < u128::from(reserve) {
+                    return Err(weft_core::ConnectError::resource_exhausted(
+                        "NAS volume is below its free space reserve",
+                    ));
+                }
+                Ok(())
+            } else {
+                volume.admit(&download_root)
+            }
+        });
 
         let ingest = Arc::new(
             IngestRuntime::open_standby(
@@ -559,17 +586,16 @@ impl RollingController {
         }
         let volume_root = layout.root.parent().unwrap_or(&layout.root);
         let scratch_location = trove_management::scratch::resolve_scratch_location(volume_root);
-        #[cfg(not(test))]
-        let scratch_policy = trove_management::scratch::ScratchPolicy::default();
+        let mut scratch_policy = trove_management::scratch::ScratchPolicy::default();
+        if let Some(reserve) = options.volume_reserve_bytes {
+            scratch_policy.min_headroom_bytes = scratch_policy.min_headroom_bytes.min(reserve);
+            scratch_policy.safety_margin_bytes = 0;
+        }
         #[cfg(test)]
-        let scratch_policy = {
-            let mut policy = trove_management::scratch::ScratchPolicy::default();
-            if let Some(reserve) = config.volume.test_reserve {
-                policy.min_headroom_bytes = policy.min_headroom_bytes.min(reserve);
-                policy.safety_margin_bytes = 0;
-            }
-            policy
-        };
+        if let Some(reserve) = config.volume.test_reserve {
+            scratch_policy.min_headroom_bytes = scratch_policy.min_headroom_bytes.min(reserve);
+            scratch_policy.safety_margin_bytes = 0;
+        }
         let scratch_admission = trove_management::scratch::ScratchAdmission::new(
             scratch_location.clone(),
             scratch_policy,
@@ -672,6 +698,7 @@ impl RollingController {
             slot: options.slot.clone(),
             instance_id,
             build_digest,
+            binary_sha256,
             worker_binary,
             shared_capacity_limit: ledger_limit,
             config: config.clone(),
@@ -988,6 +1015,7 @@ impl RollingController {
             active_connections: self.attribution.active_connections(),
             db_writer_epoch: st.last_observed_pg_epoch,
             db_writer_holder_id: st.last_observed_pg_holder_id.clone(),
+            binary_sha256: self.binary_sha256.clone(),
         }
     }
 

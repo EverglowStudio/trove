@@ -98,6 +98,20 @@ async fn rolling_media_analyzer_continuity_and_self_upgrade() {
     nas_rolling_upgrade::test_media_analyzer::run().await;
 }
 
+/// Self-exec local HTTP `CONNECT` proxy engine subprocess launched by Test 5 for real
+/// `DetachedRouteLease` proxy continuity and single-cleanup verification.
+#[test]
+#[ignore = "Local HTTP CONNECT proxy subprocess launched by rolling acceptance Test 5"]
+fn rolling_proxy_engine() {
+    tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .thread_stack_size(8 * 1024 * 1024)
+        .enable_all()
+        .build()
+        .expect("build rolling_proxy_engine runtime")
+        .block_on(nas_rolling_upgrade::test_multi_item_proxy_service::run_proxy_engine_process());
+}
+
 /// Plan Acceptance Row 7 + Line 24:
 /// 65 consecutive real lock-holding host rotations alternating `blue` / `green` with
 /// monotonic epochs, distinct instances/PIDs, 0 leaked processes, global
@@ -107,4 +121,16 @@ async fn rolling_media_analyzer_continuity_and_self_upgrade() {
 #[ignore = "requires isolated TROVE_TEST_DATABASE_URL_FILE pointing to empty PostgreSQL"]
 async fn rolling_sixty_five_consecutive_rotations_capacity_and_cold_start() {
     nas_rolling_upgrade::test_rotations_capacity::run().await;
+}
+
+/// Wave F3-A Test 5 (Evidence Gaps #2 & #3):
+/// Real Docker PG 18 + real `trove-nas` + real `Ingress` + real `WorkerSupervisor`
+/// verification of P0 multi-item / multi-page / empty-dir / confirmed-skip / failed-last-item
+/// parity (Ordinary + History/Backfill), P1 #3 real HTTP CONNECT proxy + `DetachedRouteLease`
+/// single-cleanup continuity, and P1 Deploy #6 long media stream (> `drain_grace`) +
+/// real `ffprobe`/`ffmpeg` remux + new preview ticket + peer sync continuity.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[ignore = "requires isolated TROVE_TEST_DATABASE_URL_FILE pointing to empty PostgreSQL"]
+async fn rolling_multi_item_parity_proxy_and_long_media_continuity() {
+    nas_rolling_upgrade::test_multi_item_proxy_service::run().await;
 }

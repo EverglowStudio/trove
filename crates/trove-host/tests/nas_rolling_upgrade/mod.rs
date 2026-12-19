@@ -7,6 +7,7 @@ pub mod provider;
 pub mod test_continuous_upgrade;
 pub mod test_fencing_matrix;
 pub mod test_media_analyzer;
+pub mod test_multi_item_proxy_service;
 pub mod test_rotations_capacity;
 
 use crate::{NasHost, RollingOptions, config};
@@ -109,6 +110,13 @@ impl ManagedChild {
         self.pid
     }
 
+    /// Send SIGTERM without waiting so callers can concurrently verify active stream drain.
+    pub fn send_sigterm(&self) {
+        if let Ok(raw) = i32::try_from(self.pid) {
+            let _ = kill(Pid::from_raw(raw), Signal::SIGTERM);
+        }
+    }
+
     /// Read stdout lines until a JSON object line is emitted (ignoring Rust test harness banner lines).
     pub async fn read_json_line(&mut self, timeout: Duration) -> Value {
         let reader = self
@@ -209,6 +217,62 @@ impl ManagedChild {
             self.pid
         );
     }
+
+    /// Immediately terminate this host process AND any direct child processes (such as
+    /// host-resident plugins) with SIGKILL, simulating container OOMKill / `docker kill`
+    /// without touching `WorkerSupervisor`'s detached `TransferWorker` sessions.
+    pub async fn kill_hard_with_children(mut self) {
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let children = direct_child_pids(self.pid);
+        let _ = child.kill().await;
+        for cpid in &children {
+            if let Ok(raw) = i32::try_from(*cpid) {
+                let _ = kill(Pid::from_raw(raw), Signal::SIGKILL);
+            }
+        }
+        let _ = child.wait().await;
+        for cpid in &children {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while is_pid_alive(*cpid) && tokio::time::Instant::now() < deadline {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }
+        assert!(
+            !is_pid_alive(self.pid),
+            "{} pid {} still alive after kill_hard_with_children",
+            self.label,
+            self.pid
+        );
+    }
+}
+
+fn direct_child_pids(parent_pid: u32) -> Vec<u32> {
+    let Ok(out) = std::process::Command::new("ps")
+        .args(["-eo", "pid=,ppid="])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !out.status.success() {
+        return Vec::new();
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut children = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(pid_s), Some(ppid_s)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if let (Ok(pid), Ok(ppid)) = (pid_s.parse::<u32>(), ppid_s.parse::<u32>())
+            && ppid == parent_pid
+            && pid > 1
+        {
+            children.push(pid);
+        }
+    }
+    children
 }
 
 impl Drop for ManagedChild {
@@ -397,6 +461,15 @@ impl IsolatedEnv {
 
     /// Spawn the REAL `trove-nas ingress` binary and wait for its bound endpoints JSON.
     pub async fn spawn_ingress(&self, initial_slot: &str) -> (ManagedChild, IngressEndpoints) {
+        self.spawn_ingress_with_drain_grace(initial_slot, 5).await
+    }
+
+    /// Spawn the REAL `trove-nas ingress` binary with an explicit drain grace budget.
+    pub async fn spawn_ingress_with_drain_grace(
+        &self,
+        initial_slot: &str,
+        drain_grace_secs: u64,
+    ) -> (ManagedChild, IngressEndpoints) {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_trove-nas"));
         cmd.arg("--config")
             .arg(&self.config_path)
@@ -410,7 +483,7 @@ impl IsolatedEnv {
             .arg("--initial-slot")
             .arg(initial_slot)
             .arg("--drain-grace-secs")
-            .arg("5");
+            .arg(drain_grace_secs.to_string());
         let mut child = ManagedChild::spawn("trove-nas-ingress", cmd);
         let ready = child.read_json_line(WAIT).await;
         assert_eq!(ready["ingress"], json!(true));
@@ -503,6 +576,26 @@ impl IsolatedEnv {
         build_digest: &str,
         supervisor_socket: Option<&Path>,
     ) -> (ManagedChild, Value) {
+        self.spawn_test_rolling_host_with_drain_grace(
+            binary,
+            slot,
+            standby,
+            build_digest,
+            supervisor_socket,
+            5,
+        )
+        .await
+    }
+
+    pub async fn spawn_test_rolling_host_with_drain_grace(
+        &self,
+        binary: &Path,
+        slot: &str,
+        standby: bool,
+        build_digest: &str,
+        supervisor_socket: Option<&Path>,
+        drain_grace_secs: u64,
+    ) -> (ManagedChild, Value) {
         let mut cmd = Command::new(binary);
         cmd.arg("--exact")
             .arg("rolling_host_proc")
@@ -513,7 +606,7 @@ impl IsolatedEnv {
             .env("ROLLING_HOST_STANDBY", if standby { "1" } else { "0" })
             .env("ROLLING_HOST_SLOTS_DIR", &self.slots_dir)
             .env("ROLLING_HOST_BUILD_DIGEST", build_digest)
-            .env("ROLLING_HOST_DRAIN_GRACE_SECS", "5")
+            .env("ROLLING_HOST_DRAIN_GRACE_SECS", drain_grace_secs.to_string())
             .env("TROVE_NAS_WORKER_BINARY", env!("CARGO_BIN_EXE_trove-nas"));
         if let Some(sup) = supervisor_socket {
             cmd.env("ROLLING_HOST_SUPERVISOR_SOCKET", sup);
@@ -532,6 +625,27 @@ impl IsolatedEnv {
         build_digest: &str,
         supervisor_socket: Option<&Path>,
     ) -> (ManagedChild, Value) {
+        self.spawn_real_trove_nas_host_with_drain_grace(
+            binary,
+            slot,
+            standby,
+            build_digest,
+            supervisor_socket,
+            5,
+        )
+        .await
+    }
+
+    /// Spawn the REAL `trove-nas run --slot ...` product executable with an explicit drain grace.
+    pub async fn spawn_real_trove_nas_host_with_drain_grace(
+        &self,
+        binary: &Path,
+        slot: &str,
+        standby: bool,
+        build_digest: &str,
+        supervisor_socket: Option<&Path>,
+        drain_grace_secs: u64,
+    ) -> (ManagedChild, Value) {
         let mut cmd = Command::new(binary);
         cmd.arg("--config")
             .arg(&self.config_path)
@@ -543,7 +657,9 @@ impl IsolatedEnv {
             .arg("--build-digest")
             .arg(build_digest)
             .arg("--drain-grace-secs")
-            .arg("5");
+            .arg(drain_grace_secs.to_string())
+            .arg("--volume-reserve-bytes")
+            .arg("1048576");
         if standby {
             cmd.arg("--standby");
         }
@@ -553,6 +669,43 @@ impl IsolatedEnv {
         let mut child = ManagedChild::spawn(format!("trove-nas-{slot}"), cmd);
         let ready = child.read_json_line(WAIT).await;
         (child, ready)
+    }
+
+    /// Spawn a host process for a resolved [`BuildArtifact`] (real `trove-nas` or fallback test host).
+    pub async fn spawn_build_host(
+        &self,
+        artifact: &BuildArtifact,
+        slot: &str,
+        standby: bool,
+        build_digest_override: Option<&str>,
+        supervisor_socket: Option<&Path>,
+        drain_grace_secs: u64,
+    ) -> (ManagedChild, Value) {
+        let digest = build_digest_override.unwrap_or(&artifact.label);
+        match artifact.kind {
+            BuildKind::RealTroveNas => {
+                self.spawn_real_trove_nas_host_with_drain_grace(
+                    &artifact.path,
+                    slot,
+                    standby,
+                    digest,
+                    supervisor_socket,
+                    drain_grace_secs,
+                )
+                .await
+            }
+            BuildKind::TestRollingHost => {
+                self.spawn_test_rolling_host_with_drain_grace(
+                    &artifact.path,
+                    slot,
+                    standby,
+                    digest,
+                    supervisor_socket,
+                    drain_grace_secs,
+                )
+                .await
+            }
+        }
     }
 
     /// Execute the REAL `trove-nas --config ... rollout ...` CLI subcommand and assert success/failure.
@@ -617,6 +770,112 @@ impl IsolatedEnv {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuildKind {
+    RealTroveNas,
+    TestRollingHost,
+}
+
+#[derive(Clone, Debug)]
+pub struct BuildArtifact {
+    pub path: PathBuf,
+    pub kind: BuildKind,
+    pub sha256_digest: String,
+    pub label: String,
+}
+
+/// Compute the `"sha256:<64-hex>"` digest of a file on disk matching `HostStatus::binary_sha256`.
+pub fn file_sha256_digest(path: &Path) -> String {
+    let (_, sha_hex, _) = stream_file_hashes(path);
+    format!("sha256:{sha_hex}")
+}
+
+/// Verify that two hosts are genuinely running distinct compiled executables based on
+/// their unspoofable `binary_sha256` digests (ignoring overridable `--build-digest` labels).
+pub fn verify_distinct_binary(host_a: &HostStatus, host_b: &HostStatus) -> Result<(), String> {
+    for (name, st) in [("host_a", host_a), ("host_b", host_b)] {
+        if !st.binary_sha256.starts_with("sha256:") || st.binary_sha256.len() != 7 + 64 {
+            return Err(format!(
+                "{name} has invalid binary_sha256 digest: {:?}",
+                st.binary_sha256
+            ));
+        }
+    }
+    if host_a.binary_sha256 == host_b.binary_sha256 {
+        return Err(format!(
+            "hosts share identical binary_sha256 {} despite labels {:?} vs {:?}",
+            host_a.binary_sha256, host_a.build_digest, host_b.build_digest
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve two genuinely distinct compiled executables for Build A and Build B.
+///
+/// When `TROVE_ROLLING_BUILD_A_BIN` and `TROVE_ROLLING_BUILD_B_BIN` are provided (e.g.
+/// via `rollout_check.py`), both builds are real `trove-nas` executables compiled with
+/// distinct `TROVE_NAS_BUILD_VARIANT` values. In standalone `cargo test`, falls back to
+/// real `CARGO_BIN_EXE_trove-nas` for Build A and the distinct compiled contract binary
+/// (`rolling_host_proc`) for Build B so `binary_sha256` is always strictly distinct.
+pub fn resolve_two_distinct_builds(env: &IsolatedEnv) -> (BuildArtifact, BuildArtifact, bool) {
+    let env_a = std::env::var_os("TROVE_ROLLING_BUILD_A_BIN")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+    let env_b = std::env::var_os("TROVE_ROLLING_BUILD_B_BIN")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from);
+
+    if let (Some(path_a), Some(path_b)) = (env_a, env_b) {
+        let sha_a = file_sha256_digest(&path_a);
+        let sha_b = file_sha256_digest(&path_b);
+        assert_ne!(
+            sha_a, sha_b,
+            "TROVE_ROLLING_BUILD_A_BIN and TROVE_ROLLING_BUILD_B_BIN must have distinct SHA-256 digests"
+        );
+        return (
+            BuildArtifact {
+                path: path_a,
+                kind: BuildKind::RealTroveNas,
+                sha256_digest: sha_a,
+                label: "sha256:build-a-trove-nas-1111111111111111".into(),
+            },
+            BuildArtifact {
+                path: path_b,
+                kind: BuildKind::RealTroveNas,
+                sha256_digest: sha_b,
+                label: "sha256:build-b-trove-nas-2222222222222222".into(),
+            },
+            true,
+        );
+    }
+
+    let nas_bin = PathBuf::from(env!("CARGO_BIN_EXE_trove-nas"));
+    let test_exe = std::env::current_exe().expect("current test binary");
+    let build_a_path = env.stage_build_binary("build-a-trove-nas", &nas_bin);
+    let build_b_path = env.stage_build_binary("build-b-test-host", &test_exe);
+    let sha_a = file_sha256_digest(&build_a_path);
+    let sha_b = file_sha256_digest(&build_b_path);
+    assert_ne!(
+        sha_a, sha_b,
+        "fallback build-a (trove-nas) and build-b (contract binary) must have distinct SHA-256 digests"
+    );
+    (
+        BuildArtifact {
+            path: build_a_path,
+            kind: BuildKind::RealTroveNas,
+            sha256_digest: sha_a,
+            label: "sha256:build-a-trove-nas-1111111111111111".into(),
+        },
+        BuildArtifact {
+            path: build_b_path,
+            kind: BuildKind::TestRollingHost,
+            sha256_digest: sha_b,
+            label: "sha256:build-b-test-host-2222222222222222".into(),
+        },
+        false,
+    )
+}
+
 #[derive(Clone, Debug)]
 pub struct IngressEndpoints {
     pub listen: SocketAddr,
@@ -656,6 +915,7 @@ pub async fn run_rolling_host_process() {
         worker_supervisor_socket,
         drain_grace: Duration::from_secs(drain_grace_secs.max(1)),
         shared_capacity_limit: None,
+        volume_reserve_bytes: None,
     };
 
     let host = NasHost::open_rolling(cfg, options, None, None)

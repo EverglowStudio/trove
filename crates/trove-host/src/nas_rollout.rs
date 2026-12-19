@@ -60,6 +60,8 @@ pub struct HostStatus {
     pub db_writer_epoch: u64,
     #[serde(default)]
     pub db_writer_holder_id: String,
+    #[serde(default)]
+    pub binary_sha256: String,
 }
 
 /// Authoritative writer epoch and holder reported directly from PostgreSQL `weft_metadata`.
@@ -171,17 +173,14 @@ pub trait HostRolloutController: Send + Sync {
     }
 }
 
-/// Compute and cache the SHA-256 build digest of the current executable binary.
+/// Compute and cache the unspoofable SHA-256 digest of the current executable binary.
+///
+/// Always hashes `std::env::current_exe()` directly and never honors environment
+/// overrides or `--build-digest` labels.
 pub fn compute_current_exe_build_digest() -> String {
     static DIGEST: OnceLock<String> = OnceLock::new();
     DIGEST
         .get_or_init(|| {
-            if let Ok(env_digest) = std::env::var("TROVE_NAS_BUILD_DIGEST") {
-                let trimmed = env_digest.trim();
-                if !trimmed.is_empty() {
-                    return trimmed.to_owned();
-                }
-            }
             let hash_exe = || -> std::io::Result<String> {
                 let path = std::env::current_exe()?;
                 let mut file = File::open(path)?;
@@ -292,6 +291,7 @@ impl Control {
             active_connections: 0,
             db_writer_epoch: 1,
             db_writer_holder_id: self.default_instance_id.clone(),
+            binary_sha256: self.default_build_digest.clone(),
         }
     }
 
@@ -1329,6 +1329,7 @@ impl From<HostStatus> for api::HostRolloutStatus {
             active_connections: value.active_connections,
             db_writer_epoch: value.db_writer_epoch,
             db_writer_holder_id: value.db_writer_holder_id,
+            binary_sha256: value.binary_sha256,
             ..Default::default()
         }
     }
@@ -1382,6 +1383,7 @@ impl TryFrom<api::HostRolloutStatus> for HostStatus {
             active_connections: value.active_connections,
             db_writer_epoch: value.db_writer_epoch,
             db_writer_holder_id: value.db_writer_holder_id,
+            binary_sha256: value.binary_sha256,
         })
     }
 }
@@ -1944,6 +1946,8 @@ fn host_status_and_transfer_report_json_match_deploy_schema_after_wire_round_tri
         active_connections: 4,
         db_writer_epoch: 8,
         db_writer_holder_id: "inst-blue-00".into(),
+        binary_sha256: "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+            .into(),
     };
     let encoded = api::HostRolloutStatus::from(status.clone()).encode_to_vec();
     let decoded = api::HostRolloutStatus::decode_from_slice(&encoded).unwrap();
@@ -1966,7 +1970,8 @@ fn host_status_and_transfer_report_json_match_deploy_schema_after_wire_round_tri
             "inflight_requests": 3,
             "active_connections": 4,
             "db_writer_epoch": 8,
-            "db_writer_holder_id": "inst-blue-00"
+            "db_writer_holder_id": "inst-blue-00",
+            "binary_sha256": "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
         })
     );
 
@@ -2175,6 +2180,7 @@ async fn host_rollout_rpcs_require_local_socket_and_round_trip_controller() {
             active_connections: 0,
             db_writer_epoch: 4,
             db_writer_holder_id: "inst-old".into(),
+            binary_sha256: compute_current_exe_build_digest(),
         }),
     });
     let socket = root.join("platform.sock");
@@ -2226,6 +2232,9 @@ async fn host_rollout_rpcs_require_local_socket_and_round_trip_controller() {
     assert!(st0.standby_ready);
     assert_eq!(st0.db_writer_epoch, 4);
     assert_eq!(st0.db_writer_holder_id, "inst-old");
+    assert_eq!(st0.binary_sha256, compute_current_exe_build_digest());
+    assert!(st0.binary_sha256.starts_with("sha256:"));
+    assert_eq!(st0.binary_sha256.len(), 7 + 64);
 
     let Output::HostEpoch(ep0) = Command::HostEpoch.execute(socket.clone()).await.unwrap() else {
         panic!("expected HostEpoch output");

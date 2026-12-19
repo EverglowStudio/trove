@@ -1,8 +1,11 @@
 //! Continuous concurrent client probes hitting `Ingress` TLS (`FileHttp` Range reads using
-//! a Host-A-issued capability ticket), `Ingress` `platform.sock` (Catalog reads), and
-//! `Ingress` `management.sock` (Management `routes` queries) across all rolling transitions.
+//! a Host-A-issued capability ticket), `Ingress` `platform.sock` (Catalog reads),
+//! `Ingress` `management.sock` (Management `list_plugins` queries), and `Ingress` TLS
+//! Peer Sync (`PeerService::identify` + `ItemService::item_state`) across ALL rolling
+//! host transitions AND `Ingress` `SCM_RIGHTS` hot self-replacement without EVER pausing.
 
 use bytes::Bytes;
+use connectrpc::client::{ClientConfig, Http2Connection};
 use http::{Request, StatusCode};
 use http_body_util::{BodyExt as _, Full};
 use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -10,15 +13,12 @@ use std::{
     collections::BTreeSet,
     net::SocketAddr,
     path::PathBuf,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
 use tokio::{
     net::TcpStream,
-    sync::watch,
+    sync::{Notify, watch},
     task::JoinHandle,
 };
 use tokio_rustls::{
@@ -34,9 +34,54 @@ use weft_core::{
     client::Client,
     files::FileClient,
     items::{GetItem, ItemSpaceKey},
+    peer::PeerScope,
 };
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct InterfaceProbeReport {
+    pub samples: u64,
+    pub failures: u64,
+    pub timeouts: u64,
+    pub max_gap_ms: u64,
+    pub p95_latency_ms: u64,
+    pub max_ttfb_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_failure: Option<String>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct RangeProbeReport {
+    pub samples: u64,
+    pub failures: u64,
+    pub timeouts: u64,
+    pub mismatches: u64,
+    pub max_gap_ms: u64,
+    pub p95_latency_ms: u64,
+    pub max_ttfb_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_failure: Option<String>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct PeerSyncProbeReport {
+    pub samples: u64,
+    pub failures: u64,
+    pub timeouts: u64,
+    pub max_gap_ms: u64,
+    pub p95_latency_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first_failure: Option<String>,
+}
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct InterfacesReport {
+    pub catalog_uds: InterfaceProbeReport,
+    pub management_uds: InterfaceProbeReport,
+    pub tls_range: RangeProbeReport,
+    pub peer_sync: PeerSyncProbeReport,
+}
 
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct ProbeReport {
@@ -44,6 +89,7 @@ pub struct ProbeReport {
     pub range_samples: u64,
     pub catalog_samples: u64,
     pub management_samples: u64,
+    pub peer_sync_samples: u64,
     pub failures: u64,
     pub timeouts: u64,
     pub range_mismatches: u64,
@@ -53,91 +99,209 @@ pub struct ProbeReport {
     pub observed_instances: BTreeSet<String>,
     pub observed_builds: BTreeSet<String>,
     pub observed_epochs: BTreeSet<u64>,
+    pub interfaces: InterfacesReport,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub first_failure: Option<String>,
 }
 
-struct SharedMetrics {
-    range_samples: u64,
-    catalog_samples: u64,
-    management_samples: u64,
+struct InterfaceSeries {
+    samples: u64,
     failures: u64,
     timeouts: u64,
-    range_mismatches: u64,
+    mismatches: u64,
     last_success: Option<Instant>,
-    max_success_gap_ms: u64,
+    max_gap_ms: u64,
     latencies_ms: Vec<u64>,
     max_ttfb_ms: u64,
-    observed_instances: BTreeSet<String>,
-    observed_builds: BTreeSet<String>,
-    observed_epochs: BTreeSet<u64>,
     first_failure: Option<String>,
+    in_flight_started_at: Option<Instant>,
 }
 
-impl SharedMetrics {
+impl InterfaceSeries {
     fn new() -> Self {
         Self {
-            range_samples: 0,
-            catalog_samples: 0,
-            management_samples: 0,
+            samples: 0,
             failures: 0,
             timeouts: 0,
-            range_mismatches: 0,
+            mismatches: 0,
             last_success: None,
-            max_success_gap_ms: 0,
-            latencies_ms: Vec::with_capacity(4096),
+            max_gap_ms: 0,
+            latencies_ms: Vec::with_capacity(2048),
             max_ttfb_ms: 0,
-            observed_instances: BTreeSet::new(),
-            observed_builds: BTreeSet::new(),
-            observed_epochs: BTreeSet::new(),
             first_failure: None,
+            in_flight_started_at: None,
         }
     }
 
-    fn record_success(&mut self, now: Instant, latency_ms: u64) {
+    fn record_success(&mut self, now: Instant, latency_ms: u64, ttfb_ms: u64) {
+        self.samples += 1;
         if let Some(prev) = self.last_success {
             let gap = now.saturating_duration_since(prev).as_millis() as u64;
-            if gap > self.max_success_gap_ms {
-                self.max_success_gap_ms = gap;
+            if gap > self.max_gap_ms {
+                self.max_gap_ms = gap;
             }
         }
         self.last_success = Some(now);
         self.latencies_ms.push(latency_ms);
+        if ttfb_ms > self.max_ttfb_ms {
+            self.max_ttfb_ms = ttfb_ms;
+        }
     }
 
-    fn record_failure(&mut self, timeout: bool, detail: String) {
+    fn record_failure(&mut self, timeout: bool, mismatch: bool, detail: String) {
         self.failures += 1;
         if timeout {
             self.timeouts += 1;
+        }
+        if mismatch {
+            self.mismatches += 1;
         }
         if self.first_failure.is_none() {
             self.first_failure = Some(detail);
         }
     }
 
-    fn snapshot(&self) -> ProbeReport {
-        let mut sorted = self.latencies_ms.clone();
-        sorted.sort_unstable();
-        let p95 = if sorted.is_empty() {
-            0
-        } else {
-            let idx = ((sorted.len() - 1) * 95) / 100;
-            sorted[idx]
-        };
-        ProbeReport {
-            total_samples: self.range_samples + self.catalog_samples + self.management_samples,
-            range_samples: self.range_samples,
-            catalog_samples: self.catalog_samples,
-            management_samples: self.management_samples,
+    fn p95_latency_ms(&self) -> u64 {
+        percentile_95(&self.latencies_ms)
+    }
+
+    fn to_interface_report(&self) -> InterfaceProbeReport {
+        InterfaceProbeReport {
+            samples: self.samples,
             failures: self.failures,
             timeouts: self.timeouts,
-            range_mismatches: self.range_mismatches,
-            max_success_gap_ms: self.max_success_gap_ms,
-            p95_latency_ms: p95,
+            max_gap_ms: self.max_gap_ms,
+            p95_latency_ms: self.p95_latency_ms(),
             max_ttfb_ms: self.max_ttfb_ms,
+            first_failure: self.first_failure.clone(),
+        }
+    }
+
+    fn to_range_report(&self) -> RangeProbeReport {
+        RangeProbeReport {
+            samples: self.samples,
+            failures: self.failures,
+            timeouts: self.timeouts,
+            mismatches: self.mismatches,
+            max_gap_ms: self.max_gap_ms,
+            p95_latency_ms: self.p95_latency_ms(),
+            max_ttfb_ms: self.max_ttfb_ms,
+            first_failure: self.first_failure.clone(),
+        }
+    }
+
+    fn to_peer_sync_report(&self) -> PeerSyncProbeReport {
+        PeerSyncProbeReport {
+            samples: self.samples,
+            failures: self.failures,
+            timeouts: self.timeouts,
+            max_gap_ms: self.max_gap_ms,
+            p95_latency_ms: self.p95_latency_ms(),
+            first_failure: self.first_failure.clone(),
+        }
+    }
+}
+
+fn percentile_95(values: &[u64]) -> u64 {
+    if values.is_empty() {
+        return 0;
+    }
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable();
+    let idx = ((sorted.len() - 1) * 95) / 100;
+    sorted[idx]
+}
+
+struct SharedMetrics {
+    catalog_uds: InterfaceSeries,
+    management_uds: InterfaceSeries,
+    tls_range: InterfaceSeries,
+    peer_sync: InterfaceSeries,
+    observed_instances: BTreeSet<String>,
+    observed_builds: BTreeSet<String>,
+    observed_epochs: BTreeSet<u64>,
+}
+
+impl SharedMetrics {
+    fn new() -> Self {
+        Self {
+            catalog_uds: InterfaceSeries::new(),
+            management_uds: InterfaceSeries::new(),
+            tls_range: InterfaceSeries::new(),
+            peer_sync: InterfaceSeries::new(),
+            observed_instances: BTreeSet::new(),
+            observed_builds: BTreeSet::new(),
+            observed_epochs: BTreeSet::new(),
+        }
+    }
+
+    fn snapshot(&self) -> ProbeReport {
+        let catalog_rep = self.catalog_uds.to_interface_report();
+        let mgmt_rep = self.management_uds.to_interface_report();
+        let range_rep = self.tls_range.to_range_report();
+        let peer_rep = self.peer_sync.to_peer_sync_report();
+
+        let total_samples =
+            catalog_rep.samples + mgmt_rep.samples + range_rep.samples + peer_rep.samples;
+        let failures =
+            catalog_rep.failures + mgmt_rep.failures + range_rep.failures + peer_rep.failures;
+        let timeouts =
+            catalog_rep.timeouts + mgmt_rep.timeouts + range_rep.timeouts + peer_rep.timeouts;
+        let max_success_gap_ms = [
+            catalog_rep.max_gap_ms,
+            mgmt_rep.max_gap_ms,
+            range_rep.max_gap_ms,
+            peer_rep.max_gap_ms,
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+        let max_ttfb_ms = [
+            catalog_rep.max_ttfb_ms,
+            mgmt_rep.max_ttfb_ms,
+            range_rep.max_ttfb_ms,
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+        let p95_latency_ms = [
+            catalog_rep.p95_latency_ms,
+            mgmt_rep.p95_latency_ms,
+            range_rep.p95_latency_ms,
+            peer_rep.p95_latency_ms,
+        ]
+        .into_iter()
+        .max()
+        .unwrap_or(0);
+        let first_failure = catalog_rep
+            .first_failure
+            .clone()
+            .or_else(|| mgmt_rep.first_failure.clone())
+            .or_else(|| range_rep.first_failure.clone())
+            .or_else(|| peer_rep.first_failure.clone());
+
+        ProbeReport {
+            total_samples,
+            range_samples: range_rep.samples,
+            catalog_samples: catalog_rep.samples,
+            management_samples: mgmt_rep.samples,
+            peer_sync_samples: peer_rep.samples,
+            failures,
+            timeouts,
+            range_mismatches: range_rep.mismatches,
+            max_success_gap_ms,
+            p95_latency_ms,
+            max_ttfb_ms,
             observed_instances: self.observed_instances.clone(),
             observed_builds: self.observed_builds.clone(),
             observed_epochs: self.observed_epochs.clone(),
-            first_failure: self.first_failure.clone(),
+            interfaces: InterfacesReport {
+                catalog_uds: catalog_rep,
+                management_uds: mgmt_rep,
+                tls_range: range_rep,
+                peer_sync: peer_rep,
+            },
+            first_failure,
         }
     }
 }
@@ -147,6 +311,7 @@ pub struct ProbeConfig {
     pub tls_cert_pem: Vec<u8>,
     pub tls_cert_string: String,
     pub library_token: String,
+    pub expected_node_id: String,
     pub ticket_path: String,
     pub media_bytes: Arc<Vec<u8>>,
     pub media_hash: String,
@@ -158,10 +323,12 @@ pub struct ProbeConfig {
 
 pub struct ProbeHarness {
     metrics: Arc<Mutex<SharedMetrics>>,
+    uds_activity: Arc<Notify>,
     stop: CancellationToken,
-    fresh_tls: Arc<AtomicBool>,
-    pause_uds: Arc<watch::Sender<bool>>,
     range_count_tx: watch::Sender<u64>,
+    catalog_count_tx: watch::Sender<u64>,
+    management_count_tx: watch::Sender<u64>,
+    peer_sync_count_tx: watch::Sender<u64>,
     epoch_tx: watch::Sender<u64>,
     tasks: Vec<JoinHandle<()>>,
 }
@@ -169,12 +336,13 @@ pub struct ProbeHarness {
 impl ProbeHarness {
     pub async fn start(cfg: ProbeConfig) -> Self {
         let metrics = Arc::new(Mutex::new(SharedMetrics::new()));
+        let uds_activity = Arc::new(Notify::new());
         let stop = CancellationToken::new();
         let ticket_path = Arc::new(std::sync::RwLock::new(cfg.ticket_path));
-        let fresh_tls = Arc::new(AtomicBool::new(false));
-        let (pause_uds_tx, pause_uds_rx) = watch::channel(false);
-        let pause_uds = Arc::new(pause_uds_tx);
         let (range_count_tx, _) = watch::channel(0u64);
+        let (catalog_count_tx, _) = watch::channel(0u64);
+        let (management_count_tx, _) = watch::channel(0u64);
+        let (peer_sync_count_tx, _) = watch::channel(0u64);
         let (epoch_tx, _) = watch::channel(0u64);
 
         let connector = build_tls_connector(&cfg.tls_cert_pem);
@@ -185,7 +353,6 @@ impl ProbeHarness {
             ticket_path.clone(),
             cfg.media_bytes,
             metrics.clone(),
-            fresh_tls.clone(),
             range_count_tx.clone(),
             epoch_tx.clone(),
             stop.clone(),
@@ -196,8 +363,8 @@ impl ProbeHarness {
         // renew before expiry after Host A's ticket has already survived A -> B cutover.
         let refresh_task = tokio::spawn(run_ticket_refresh_loop(
             cfg.ingress_listen,
-            cfg.tls_cert_string,
-            cfg.library_token,
+            cfg.tls_cert_string.clone(),
+            cfg.library_token.clone(),
             cfg.media_hash.clone(),
             ticket_path,
             stop.clone(),
@@ -205,56 +372,87 @@ impl ProbeHarness {
 
         let catalog_task = tokio::spawn(run_catalog_probe_loop(
             cfg.ingress_platform_sock,
-            cfg.space,
+            cfg.space.clone(),
             cfg.media_item_id,
             cfg.media_hash,
             metrics.clone(),
-            pause_uds_rx.clone(),
+            uds_activity.clone(),
+            catalog_count_tx.clone(),
             stop.clone(),
         ));
 
         let mgmt_task = tokio::spawn(run_management_probe_loop(
             cfg.ingress_management_sock,
             metrics.clone(),
-            pause_uds_rx,
+            uds_activity.clone(),
+            management_count_tx.clone(),
+            stop.clone(),
+        ));
+
+        let peer_sync_task = tokio::spawn(run_peer_sync_probe_loop(
+            cfg.ingress_listen,
+            cfg.tls_cert_string,
+            cfg.library_token,
+            cfg.expected_node_id,
+            cfg.space,
+            metrics.clone(),
+            peer_sync_count_tx.clone(),
             stop.clone(),
         ));
 
         Self {
             metrics,
+            uds_activity,
             stop,
-            fresh_tls,
-            pause_uds,
             range_count_tx,
+            catalog_count_tx,
+            management_count_tx,
+            peer_sync_count_tx,
             epoch_tx,
-            tasks: vec![range_task, refresh_task, catalog_task, mgmt_task],
+            tasks: vec![
+                range_task,
+                refresh_task,
+                catalog_task,
+                mgmt_task,
+                peer_sync_task,
+            ],
         }
-    }
-
-    /// Switch TLS range probes to fresh per-request TLS H2 connections so old `Ingress`
-    /// drains to 0 connections immediately after `SCM_RIGHTS` handoff while probes continue
-    /// nonstop against the exact same external TLS port.
-    pub fn set_fresh_tls_mode(&self, enabled: bool) {
-        self.fresh_tls.store(enabled, Ordering::Release);
-    }
-
-    /// Pause/resume persistent UDS probes cleanly around `SCM_RIGHTS` ingress handoff so
-    /// `old_ingress` drains its UDS clients to 0 without waiting for `drain_grace`.
-    pub fn set_pause_uds(&self, paused: bool) {
-        let _ = self.pause_uds.send(paused);
     }
 
     pub fn range_samples(&self) -> u64 {
         *self.range_count_tx.borrow()
     }
 
+    pub fn catalog_samples(&self) -> u64 {
+        *self.catalog_count_tx.borrow()
+    }
+
+    pub fn management_samples(&self) -> u64 {
+        *self.management_count_tx.borrow()
+    }
+
+    pub fn peer_sync_samples(&self) -> u64 {
+        *self.peer_sync_count_tx.borrow()
+    }
+
     /// Deterministically wait until at least `target` Range probes have succeeded.
     pub async fn wait_range_samples(&self, target: u64) {
-        let mut rx = self.range_count_tx.subscribe();
-        tokio::time::timeout(Duration::from_secs(30), rx.wait_for(|&n| n >= target))
-            .await
-            .expect("timed out waiting for range probe samples")
-            .expect("range probe channel closed");
+        wait_counter(&self.range_count_tx, target, "range").await;
+    }
+
+    /// Deterministically wait until at least `target` Catalog UDS probes have succeeded.
+    pub async fn wait_catalog_samples(&self, target: u64) {
+        wait_counter(&self.catalog_count_tx, target, "catalog_uds").await;
+    }
+
+    /// Deterministically wait until at least `target` Management UDS probes have succeeded.
+    pub async fn wait_management_samples(&self, target: u64) {
+        wait_counter(&self.management_count_tx, target, "management_uds").await;
+    }
+
+    /// Deterministically wait until at least `target` Peer Sync TLS probes have succeeded.
+    pub async fn wait_peer_sync_samples(&self, target: u64) {
+        wait_counter(&self.peer_sync_count_tx, target, "peer_sync").await;
     }
 
     /// Deterministically wait until Range probes observe `expected_epoch` from the active host.
@@ -269,14 +467,52 @@ impl ProbeHarness {
         .expect("epoch channel closed");
     }
 
+    /// Wait (bounded by `max_wait`) for any UDS probe request that started strictly before
+    /// `hold_engaged_at` to finish on the outgoing backend without ever pausing the probes.
+    ///
+    /// Any request started at or after `hold_engaged_at` is guaranteed to be held safely in
+    /// `Ingress` (never reaching the doomed host). A pre-hold request that raced into Ingress
+    /// right after `set_hold` is likewise parked in Ingress and bounded cleanly by `max_wait`.
+    pub async fn wait_pre_hold_uds_settled(&self, hold_engaged_at: Instant, max_wait: Duration) {
+        let _ = tokio::time::timeout(max_wait, async {
+            loop {
+                let notified = self.uds_activity.notified();
+                let pre_hold_active = {
+                    let guard = self.metrics.lock().unwrap();
+                    let cat_pre = guard
+                        .catalog_uds
+                        .in_flight_started_at
+                        .is_some_and(|t| t < hold_engaged_at);
+                    let mgmt_pre = guard
+                        .management_uds
+                        .in_flight_started_at
+                        .is_some_and(|t| t < hold_engaged_at);
+                    cat_pre || mgmt_pre
+                };
+                if !pre_hold_active {
+                    return;
+                }
+                notified.await;
+            }
+        })
+        .await;
+    }
+
     pub async fn stop(mut self) -> ProbeReport {
         self.stop.cancel();
-        let _ = self.pause_uds.send(false);
         for task in self.tasks.drain(..) {
             let _ = task.await;
         }
         self.metrics.lock().unwrap().snapshot()
     }
+}
+
+async fn wait_counter(tx: &watch::Sender<u64>, target: u64, label: &str) {
+    let mut rx = tx.subscribe();
+    tokio::time::timeout(Duration::from_secs(30), rx.wait_for(|&n| n >= target))
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {label} probe samples >= {target}"))
+        .unwrap_or_else(|_| panic!("{label} probe channel closed"));
 }
 
 impl Drop for ProbeHarness {
@@ -285,7 +521,7 @@ impl Drop for ProbeHarness {
     }
 }
 
-fn build_tls_connector(ca_pem: &[u8]) -> TlsConnector {
+pub fn build_tls_connector(ca_pem: &[u8]) -> TlsConnector {
     let mut roots = rustls::RootCertStore::empty();
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_slice_iter(ca_pem)
         .collect::<Result<Vec<_>, _>>()
@@ -331,7 +567,7 @@ async fn run_ticket_refresh_loop(
     }
 }
 
-async fn connect_tls_h2(
+pub async fn connect_tls_h2(
     addr: SocketAddr,
     connector: &TlsConnector,
 ) -> Result<hyper::client::conn::http2::SendRequest<Full<Bytes>>, String> {
@@ -384,7 +620,6 @@ async fn run_range_probe_loop(
     ticket_path: Arc<std::sync::RwLock<String>>,
     media_bytes: Arc<Vec<u8>>,
     metrics: Arc<Mutex<SharedMetrics>>,
-    fresh_tls: Arc<AtomicBool>,
     range_count_tx: watch::Sender<u64>,
     epoch_tx: watch::Sender<u64>,
     stop: CancellationToken,
@@ -412,40 +647,46 @@ async fn run_range_probe_loop(
         let end = start + span - 1;
         let current_ticket = ticket_path.read().unwrap().clone();
         let uri = format!("https://localhost{current_ticket}");
-        let req = Request::builder()
-            .method("GET")
-            .uri(uri)
-            .header("range", format!("bytes={start}-{end}"))
-            .body(Full::new(Bytes::new()))
-            .expect("build range request");
-
-        let use_fresh = fresh_tls.load(Ordering::Acquire);
-        if use_fresh {
-            persistent = None;
-        }
+        let range_val = format!("bytes={start}-{end}");
 
         let started = Instant::now();
         let outcome = tokio::time::timeout(PROBE_TIMEOUT, async {
-            let mut sender = if use_fresh {
-                connect_tls_h2(addr, &connector).await?
-            } else {
-                let need_new = match persistent.as_mut() {
-                    Some(existing) if !existing.is_closed() => existing.ready().await.is_err(),
-                    _ => true,
-                };
-                if need_new {
-                    persistent = Some(connect_tls_h2(addr, &connector).await?);
-                }
-                persistent.as_ref().expect("persistent h2 sender").clone()
+            let mut reused = true;
+            let need_new = match persistent.as_mut() {
+                Some(existing) if !existing.is_closed() => existing.ready().await.is_err(),
+                _ => true,
             };
-            sender
-                .ready()
-                .await
-                .map_err(|e| format!("h2 sender ready: {e}"))?;
-            let resp = sender
-                .send_request(req)
-                .await
-                .map_err(|e| format!("h2 range send: {e}"))?;
+            if need_new {
+                reused = false;
+                persistent = Some(connect_tls_h2(addr, &connector).await?);
+            }
+            let make_req = || {
+                Request::builder()
+                    .method("GET")
+                    .uri(&uri)
+                    .header("range", &range_val)
+                    .body(Full::new(Bytes::new()))
+                    .expect("build range request")
+            };
+            let mut sender = persistent.as_ref().expect("persistent h2 sender").clone();
+            let resp = match sender.send_request(make_req()).await {
+                Ok(resp) => resp,
+                // RFC 9113 GOAWAY on a reused connection means the outgoing ingress closed the
+                // idle stream cleanly before processing; dial ingress-next on a fresh socket.
+                Err(err) if reused && (err.is_closed() || err.is_canceled()) => {
+                    let mut fresh = connect_tls_h2(addr, &connector).await?;
+                    persistent = Some(fresh.clone());
+                    fresh
+                        .ready()
+                        .await
+                        .map_err(|e| format!("h2 fresh ready: {e}"))?;
+                    fresh
+                        .send_request(make_req())
+                        .await
+                        .map_err(|e| format!("h2 range send after goaway: {e}"))?
+                }
+                Err(err) => return Err(format!("h2 range send: {err}")),
+            };
             let ttfb_ms = started.elapsed().as_millis() as u64;
             let status = resp.status();
             let instance = resp
@@ -488,11 +729,7 @@ async fn run_range_probe_loop(
                     && body.as_ref() == &media_bytes[start..=end];
                 let mut guard = metrics.lock().unwrap();
                 if bytes_match {
-                    guard.range_samples += 1;
-                    guard.record_success(now, latency_ms);
-                    if ttfb_ms > guard.max_ttfb_ms {
-                        guard.max_ttfb_ms = ttfb_ms;
-                    }
+                    guard.tls_range.record_success(now, latency_ms, ttfb_ms);
                     if let Some(id) = instance {
                         guard.observed_instances.insert(id);
                     }
@@ -503,13 +740,13 @@ async fn run_range_probe_loop(
                         guard.observed_epochs.insert(ep);
                         let _ = epoch_tx.send(ep);
                     }
-                    let count = guard.range_samples;
+                    let count = guard.tls_range.samples;
                     drop(guard);
                     let _ = range_count_tx.send(count);
                 } else {
-                    guard.range_mismatches += 1;
-                    guard.record_failure(
+                    guard.tls_range.record_failure(
                         false,
+                        true,
                         format!(
                             "range mismatch status={status} cr={content_range:?} expected={expected_cr} len={}",
                             body.len()
@@ -520,32 +757,36 @@ async fn run_range_probe_loop(
             Ok(Err(err)) => {
                 if !stop.is_cancelled() {
                     persistent = None;
-                    metrics
-                        .lock()
-                        .unwrap()
-                        .record_failure(false, format!("range probe error: {err}"));
+                    metrics.lock().unwrap().tls_range.record_failure(
+                        false,
+                        false,
+                        format!("range probe error: {err}"),
+                    );
                 }
             }
             Err(_) => {
                 if !stop.is_cancelled() {
                     persistent = None;
-                    metrics
-                        .lock()
-                        .unwrap()
-                        .record_failure(true, "range probe timeout".into());
+                    metrics.lock().unwrap().tls_range.record_failure(
+                        true,
+                        false,
+                        "range probe timeout".into(),
+                    );
                 }
             }
         }
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn run_catalog_probe_loop(
     platform_sock: PathBuf,
     space: ItemSpaceKey,
     item_id: String,
     expected_hash: String,
     metrics: Arc<Mutex<SharedMetrics>>,
-    mut pause_uds: watch::Receiver<bool>,
+    uds_activity: Arc<Notify>,
+    catalog_count_tx: watch::Sender<u64>,
     stop: CancellationToken,
 ) {
     let mut client: Option<Client> = None;
@@ -553,45 +794,26 @@ async fn run_catalog_probe_loop(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     while !stop.is_cancelled() {
-        if *pause_uds.borrow_and_update() {
-            if let Some(c) = client.take() {
-                c.close().await;
-            }
-            tokio::select! {
-                biased;
-                _ = stop.cancelled() => break,
-                changed = pause_uds.changed() => {
-                    if changed.is_err() {
-                        break;
-                    }
-                    continue;
-                }
-            }
-        }
         tokio::select! {
             biased;
             _ = stop.cancelled() => break,
-            changed = pause_uds.changed() => {
-                if changed.is_err() {
-                    break;
-                }
-                continue;
-            }
             _ = ticker.tick() => {}
         }
         if client.is_none() {
             match Client::unix(platform_sock.to_str().expect("utf8 platform sock")) {
                 Ok(c) => client = Some(c),
                 Err(e) => {
-                    metrics
-                        .lock()
-                        .unwrap()
-                        .record_failure(false, format!("catalog client open: {e}"));
+                    metrics.lock().unwrap().catalog_uds.record_failure(
+                        false,
+                        false,
+                        format!("catalog client open: {e}"),
+                    );
                     continue;
                 }
             }
         }
         let started = Instant::now();
+        metrics.lock().unwrap().catalog_uds.in_flight_started_at = Some(started);
         let req = GetItem {
             space: space.clone(),
             item_id: item_id.clone(),
@@ -603,6 +825,8 @@ async fn run_catalog_probe_loop(
         .await;
         let now = Instant::now();
         let latency_ms = started.elapsed().as_millis() as u64;
+        metrics.lock().unwrap().catalog_uds.in_flight_started_at = None;
+        uds_activity.notify_waiters();
         match res {
             Ok(Ok(item)) => {
                 let ok = item
@@ -612,26 +836,40 @@ async fn run_catalog_probe_loop(
                     .is_some_and(|f| f.hash == expected_hash);
                 let mut guard = metrics.lock().unwrap();
                 if ok {
-                    guard.catalog_samples += 1;
-                    guard.record_success(now, latency_ms);
+                    guard.catalog_uds.record_success(now, latency_ms, latency_ms);
+                    let count = guard.catalog_uds.samples;
+                    drop(guard);
+                    let _ = catalog_count_tx.send(count);
                 } else {
-                    guard.record_failure(false, "catalog item file hash mismatch".into());
+                    guard.catalog_uds.record_failure(
+                        false,
+                        false,
+                        "catalog item file hash mismatch".into(),
+                    );
                 }
             }
             Ok(Err(err)) => {
-                if !stop.is_cancelled() && !*pause_uds.borrow() {
-                    metrics
-                        .lock()
-                        .unwrap()
-                        .record_failure(false, format!("catalog probe error: {err}"));
+                if !stop.is_cancelled() {
+                    if let Some(old) = client.take() {
+                        old.close().await;
+                    }
+                    metrics.lock().unwrap().catalog_uds.record_failure(
+                        false,
+                        false,
+                        format!("catalog probe error: {err}"),
+                    );
                 }
             }
             Err(_) => {
-                if !stop.is_cancelled() && !*pause_uds.borrow() {
-                    metrics
-                        .lock()
-                        .unwrap()
-                        .record_failure(true, "catalog probe timeout".into());
+                if !stop.is_cancelled() {
+                    if let Some(old) = client.take() {
+                        old.close().await;
+                    }
+                    metrics.lock().unwrap().catalog_uds.record_failure(
+                        true,
+                        false,
+                        "catalog probe timeout".into(),
+                    );
                 }
             }
         }
@@ -641,10 +879,24 @@ async fn run_catalog_probe_loop(
     }
 }
 
+fn build_lazy_management_client(management_sock: &PathBuf) -> rpc::UnixClient {
+    let uri: http::Uri = "http://trove.management"
+        .parse()
+        .expect("constant authority");
+    let connection = Http2Connection::lazy_unix(management_sock, uri.clone()).shared(16);
+    api::ManagementServiceClient::new(
+        connection,
+        ClientConfig::new(uri)
+            .with_default_max_message_size(rpc::MAX_CONTROL_BYTES * 2)
+            .with_default_element_memory_limit(rpc::MAX_CONTROL_BYTES * 4),
+    )
+}
+
 async fn run_management_probe_loop(
     management_sock: PathBuf,
     metrics: Arc<Mutex<SharedMetrics>>,
-    mut pause_uds: watch::Receiver<bool>,
+    uds_activity: Arc<Notify>,
+    management_count_tx: watch::Sender<u64>,
     stop: CancellationToken,
 ) {
     let mut client: Option<rpc::UnixClient> = None;
@@ -652,45 +904,16 @@ async fn run_management_probe_loop(
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     while !stop.is_cancelled() {
-        if *pause_uds.borrow_and_update() {
-            client = None;
-            tokio::select! {
-                biased;
-                _ = stop.cancelled() => break,
-                changed = pause_uds.changed() => {
-                    if changed.is_err() {
-                        break;
-                    }
-                    continue;
-                }
-            }
-        }
         tokio::select! {
             biased;
             _ = stop.cancelled() => break,
-            changed = pause_uds.changed() => {
-                if changed.is_err() {
-                    break;
-                }
-                continue;
-            }
             _ = ticker.tick() => {}
         }
         if client.is_none() {
-            match rpc::connect(&management_sock).await {
-                Ok(c) => client = Some(c),
-                Err(e) => {
-                    if !stop.is_cancelled() && !*pause_uds.borrow() {
-                        metrics
-                            .lock()
-                            .unwrap()
-                            .record_failure(false, format!("management connect: {e}"));
-                    }
-                    continue;
-                }
-            }
+            client = Some(build_lazy_management_client(&management_sock));
         }
         let started = Instant::now();
+        metrics.lock().unwrap().management_uds.in_flight_started_at = Some(started);
         let res = tokio::time::timeout(
             PROBE_TIMEOUT,
             client
@@ -701,30 +924,150 @@ async fn run_management_probe_loop(
         .await;
         let now = Instant::now();
         let latency_ms = started.elapsed().as_millis() as u64;
+        metrics.lock().unwrap().management_uds.in_flight_started_at = None;
+        uds_activity.notify_waiters();
         match res {
             Ok(Ok(_)) => {
                 let mut guard = metrics.lock().unwrap();
-                guard.management_samples += 1;
-                guard.record_success(now, latency_ms);
+                guard
+                    .management_uds
+                    .record_success(now, latency_ms, latency_ms);
+                let count = guard.management_uds.samples;
+                drop(guard);
+                let _ = management_count_tx.send(count);
             }
             Ok(Err(err)) => {
-                if !stop.is_cancelled() && !*pause_uds.borrow() {
+                if !stop.is_cancelled() {
                     client = None;
-                    metrics
-                        .lock()
-                        .unwrap()
-                        .record_failure(false, format!("management probe error: {err}"));
+                    metrics.lock().unwrap().management_uds.record_failure(
+                        false,
+                        false,
+                        format!("management probe error: {err}"),
+                    );
                 }
             }
             Err(_) => {
-                if !stop.is_cancelled() && !*pause_uds.borrow() {
+                if !stop.is_cancelled() {
                     client = None;
-                    metrics
-                        .lock()
-                        .unwrap()
-                        .record_failure(true, "management probe timeout".into());
+                    metrics.lock().unwrap().management_uds.record_failure(
+                        true,
+                        false,
+                        "management probe timeout".into(),
+                    );
                 }
             }
         }
+    }
+}
+
+async fn run_peer_sync_probe_loop(
+    ingress_listen: SocketAddr,
+    tls_cert_string: String,
+    library_token: String,
+    expected_node_id: String,
+    space: ItemSpaceKey,
+    metrics: Arc<Mutex<SharedMetrics>>,
+    peer_sync_count_tx: watch::Sender<u64>,
+    stop: CancellationToken,
+) {
+    let tls_url = format!("https://{ingress_listen}");
+    let scope = PeerScope {
+        app_id: space.app_id.clone(),
+        workspace_id: space.workspace_id.clone(),
+    };
+    let mut client: Option<Client> = None;
+    let mut last_version: u64 = 0;
+    let mut step = 0u64;
+    let mut ticker = tokio::time::interval(Duration::from_millis(40));
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    while !stop.is_cancelled() {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => break,
+            _ = ticker.tick() => {}
+        }
+        if client.is_none() {
+            match Client::peer(&tls_url, &tls_cert_string, &library_token) {
+                Ok(c) => client = Some(c),
+                Err(e) => {
+                    metrics.lock().unwrap().peer_sync.record_failure(
+                        false,
+                        false,
+                        format!("peer sync client open: {e}"),
+                    );
+                    continue;
+                }
+            }
+        }
+        step = step.wrapping_add(1);
+        let started = Instant::now();
+        let outcome = tokio::time::timeout(PROBE_TIMEOUT, async {
+            let c = client.as_ref().expect("peer sync client");
+            if step % 2 == 1 {
+                let ident = c
+                    .peer_identity(scope.clone())
+                    .await
+                    .map_err(|e| format!("peer_identity: {e}"))?;
+                if ident.node_id != expected_node_id {
+                    return Err(format!(
+                        "peer node_id mismatch: got {} expected {}",
+                        ident.node_id, expected_node_id
+                    ));
+                }
+            } else {
+                let st = c
+                    .item_state(space.clone())
+                    .await
+                    .map_err(|e| format!("item_state: {e}"))?;
+                if st.head < last_version {
+                    return Err(format!(
+                        "peer item_state head regressed: {} < {last_version}",
+                        st.head
+                    ));
+                }
+                last_version = st.head;
+            }
+            Ok::<(), String>(())
+        })
+        .await;
+        let now = Instant::now();
+        let latency_ms = started.elapsed().as_millis() as u64;
+        match outcome {
+            Ok(Ok(())) => {
+                let mut guard = metrics.lock().unwrap();
+                guard.peer_sync.record_success(now, latency_ms, latency_ms);
+                let count = guard.peer_sync.samples;
+                drop(guard);
+                let _ = peer_sync_count_tx.send(count);
+            }
+            Ok(Err(err)) => {
+                if !stop.is_cancelled() {
+                    if let Some(old) = client.take() {
+                        old.close().await;
+                    }
+                    metrics.lock().unwrap().peer_sync.record_failure(
+                        false,
+                        false,
+                        format!("peer_sync probe error: {err}"),
+                    );
+                }
+            }
+            Err(_) => {
+                if !stop.is_cancelled() {
+                    if let Some(old) = client.take() {
+                        old.close().await;
+                    }
+                    metrics.lock().unwrap().peer_sync.record_failure(
+                        true,
+                        false,
+                        "peer_sync probe timeout".into(),
+                    );
+                }
+            }
+        }
+    }
+    if let Some(c) = client.take() {
+        c.close().await;
     }
 }

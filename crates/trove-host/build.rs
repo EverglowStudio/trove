@@ -1,4 +1,5 @@
 fn main() {
+    println!("cargo:rerun-if-env-changed=TROVE_NAS_BUILD_VARIANT");
     if std::env::var_os("CARGO_FEATURE_NAS").is_some() {
         println!("cargo:rerun-if-changed=proto/nas_rollout.proto");
         connectrpc_build::Config::new()
