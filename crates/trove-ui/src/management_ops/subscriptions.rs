@@ -147,6 +147,9 @@ pub struct SubscriptionRowState {
     /// Plane 2: Server schedule & next-run effective route.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub next_check_at_ms: Option<i64>,
+    /// Canonical next scheduled run timestamp (mirrors `next_check_at_ms` for UI callers).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_run_at_ms: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub blocked_reason: Option<String>,
     pub effective_route: EffectiveRouteDisplay,
@@ -291,11 +294,17 @@ pub struct PaidSyncPreviewState {
     /// Rust-computed expiry flag evaluated against the authoritative Rust clock (Wave 3B P0 #5).
     #[serde(default)]
     pub is_expired: bool,
-    /// Rust-computed eligibility for `pause_missing`: strictly `complete && !is_expired` (Wave 3B P0 #5).
+    /// Rust-computed eligibility for `pause_missing`: strictly `complete && indeterminate_count == 0 && !is_expired` (C03).
     #[serde(default)]
     pub can_apply_pause_missing: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incomplete_reason: Option<String>,
+    /// Number of remote inventory entries whose paid/ownership state could not be determined (C03).
+    #[serde(default)]
+    pub indeterminate_count: u64,
+    /// Structured warnings reported by the paid-subscription preview analyzer (C03).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub items: Vec<PaidSyncPreviewItemState>,
     pub added_count: u64,
     pub existing_count: u64,
@@ -317,9 +326,9 @@ impl PaidSyncPreviewState {
                 "paid subscription preview expired; fetch a fresh preview",
             ));
         }
-        if pause_missing && !self.complete {
+        if pause_missing && (!self.complete || self.indeterminate_count > 0) {
             return Err(UiError::failed_precondition(
-                "cannot pause missing subscriptions from an incomplete paid-sync preview",
+                "cannot pause missing subscriptions from an incomplete or indeterminate paid-sync preview",
             ));
         }
         Ok(())
@@ -535,6 +544,14 @@ pub enum SubscriptionOpsWork {
         workspace_id: String,
         subscription_id: String,
     },
+    /// Targeted Plane 2/4 stats refresh triggered when a subscription's live run settles so
+    /// final counts and next scheduled run update in place without overwriting Plane 1 config (F04).
+    RefreshSubscriptionStats {
+        node_id: String,
+        workspace_id: String,
+        provider_id: String,
+        subscription_id: String,
+    },
 }
 
 /// Replies returned to `SubscriptionOps`.
@@ -583,6 +600,22 @@ pub enum SubscriptionOpsReply {
         subscription_id: String,
         runs: Vec<SettledRunSummary>,
     },
+    /// Targeted Plane 2/4 refresh result updating settled run summary, quarantine counts,
+    /// history, and next run schedule in place without touching Plane 1 `draft` config (F04).
+    SubscriptionStatsRefreshed {
+        subscription_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        revision: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_check_at_ms: Option<i64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        blocked_reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_settled_run: Option<SettledRunSummary>,
+        settled_quarantine_count: u64,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        run_history: Vec<SettledRunSummary>,
+    },
     Failed {
         provider_id: Option<String>,
         error: UiError,
@@ -610,6 +643,12 @@ pub enum SubscriptionOpsFact {
     },
     PaidSyncRejected {
         reason: String,
+    },
+    /// Emitted when targeted final-stats refresh updates Plane 2/4 on a settled subscription row.
+    SubscriptionStatsSettled {
+        subscription_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command_id: Option<String>,
     },
     Closed,
 }
@@ -662,6 +701,8 @@ pub struct SubscriptionOps {
     paid_sync_preview_slot: Option<TaskId>,
     /// Separate non-replaceable in-flight command map for submitted `ApplyPaidSync` writes (P1-21).
     paid_sync_apply_tasks: BTreeMap<String, (String, TaskId)>,
+    /// Coalesced per-subscription targeted final-stats refresh slots triggered on run settlement (F04).
+    settlement_refresh_slots: BTreeMap<String, TaskId>,
     /// Dedicated per-subscription RunNow tracking independent of paginated rows (P1-20).
     run_now_tracker: BTreeMap<String, TrackedRunNow>,
     last_clock_ms: u64,
@@ -682,6 +723,7 @@ impl SubscriptionOps {
             group_page_slots: BTreeMap::new(),
             paid_sync_preview_slot: None,
             paid_sync_apply_tasks: BTreeMap::new(),
+            settlement_refresh_slots: BTreeMap::new(),
             run_now_tracker: BTreeMap::new(),
             last_clock_ms: 0,
             loading_groups: false,
@@ -713,6 +755,11 @@ impl SubscriptionOps {
     }
 
     fn apply_tracked_run_now_to_row(&self, row: &mut SubscriptionRowState) {
+        if row.next_run_at_ms.is_none() && row.next_check_at_ms.is_some() {
+            row.next_run_at_ms = row.next_check_at_ms;
+        } else if row.next_check_at_ms.is_none() && row.next_run_at_ms.is_some() {
+            row.next_check_at_ms = row.next_run_at_ms;
+        }
         if let Some(tracked) = self.run_now_tracker.get(&row.subscription_id) {
             row.run_now = Some(tracked.state.clone());
             if let Some(run_cmd) = tracked.state.run_command_id()
@@ -778,7 +825,8 @@ impl Feature for SubscriptionOps {
         let paid_sync_preview = self.paid_sync_preview.clone().map(|mut pv| {
             let now_ms = self.effective_clock_ms(&pv);
             pv.is_expired = pv.is_expired(now_ms);
-            pv.can_apply_pause_missing = pv.complete && !pv.is_expired;
+            pv.can_apply_pause_missing =
+                pv.complete && pv.indeterminate_count == 0 && !pv.is_expired;
             pv
         });
         SubscriptionOpsSnapshot {
@@ -1101,13 +1149,18 @@ impl Feature for SubscriptionOps {
                 } => {
                     // Updates ONLY transient live progress on the matching row —
                     // NEVER writes back into `draft` and NEVER erases `last_settled_run` (F04)!
+                    // On run settlement, trigger a targeted Plane 2/4 final-stats refresh while
+                    // clearing transient live active values so prior stats remain until final
+                    // settled counts arrive and update in place without overwriting config!
                     if *settled {
                         if let Some(tracked) = self.run_now_tracker.get(subscription_id)
                             && tracked.state.run_command_id().is_some()
                         {
                             self.run_now_tracker.remove(subscription_id);
                         }
+                        let mut provider_id_for_refresh = None;
                         if let Some(row) = self.find_row_mut(subscription_id) {
+                            provider_id_for_refresh = Some(row.draft.source_provider.clone());
                             row.live_progress = None;
                             row.active_run_command_id = None;
                             row.active_route_choice = None;
@@ -1118,6 +1171,21 @@ impl Feature for SubscriptionOps {
                             {
                                 row.run_now = None;
                             }
+                        }
+                        if let Some(provider_id) = provider_id_for_refresh {
+                            if let Some(old_slot) =
+                                self.settlement_refresh_slots.remove(subscription_id)
+                            {
+                                cx.cancel(old_slot);
+                            }
+                            let task = cx.run(SubscriptionOpsWork::RefreshSubscriptionStats {
+                                node_id: self.node_id.clone(),
+                                workspace_id: self.workspace_id.clone(),
+                                provider_id,
+                                subscription_id: subscription_id.clone(),
+                            });
+                            self.settlement_refresh_slots
+                                .insert(subscription_id.clone(), task);
                         }
                     } else if let Some(row) = self.find_row_mut(subscription_id) {
                         if let Some(live) = progress {
@@ -1236,6 +1304,9 @@ impl Feature for SubscriptionOps {
                         cx.cancel(task);
                     }
                     for (_, task) in std::mem::take(&mut self.paid_sync_apply_tasks).into_values() {
+                        cx.cancel(task);
+                    }
+                    for task in std::mem::take(&mut self.settlement_refresh_slots).into_values() {
                         cx.cancel(task);
                     }
                     for tracked in std::mem::take(&mut self.run_now_tracker).into_values() {
@@ -1527,6 +1598,39 @@ impl Feature for SubscriptionOps {
                     if let Some(row) = self.find_row_mut(subscription_id) {
                         row.run_history = runs.clone();
                     }
+                }
+                SubscriptionOpsReply::SubscriptionStatsRefreshed {
+                    subscription_id,
+                    revision,
+                    next_check_at_ms,
+                    blocked_reason,
+                    last_settled_run,
+                    settled_quarantine_count,
+                    run_history,
+                } => {
+                    if self.settlement_refresh_slots.get(subscription_id) == Some(id) {
+                        self.settlement_refresh_slots.remove(subscription_id);
+                    }
+                    if let Some(row) = self.find_row_mut(subscription_id) {
+                        // Update Plane 2 & Plane 4 stats in place — NEVER overwrite Plane 1 `draft` config!
+                        if let Some(rev) = revision {
+                            row.revision = row.revision.max(*rev);
+                        }
+                        row.next_check_at_ms = *next_check_at_ms;
+                        row.next_run_at_ms = *next_check_at_ms;
+                        row.blocked_reason = blocked_reason.clone();
+                        if let Some(settled) = last_settled_run {
+                            row.last_settled_run = Some(settled.clone());
+                        }
+                        row.settled_quarantine_count = *settled_quarantine_count;
+                        if !run_history.is_empty() {
+                            row.run_history = run_history.clone();
+                        }
+                    }
+                    cx.fact(SubscriptionOpsFact::SubscriptionStatsSettled {
+                        subscription_id: subscription_id.clone(),
+                        command_id: last_settled_run.as_ref().map(|r| r.command_id.clone()),
+                    });
                 }
                 SubscriptionOpsReply::Failed { provider_id, error } => {
                     if self.groups_slot == Some(*id) {

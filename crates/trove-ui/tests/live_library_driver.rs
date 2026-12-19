@@ -5,7 +5,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use futures::StreamExt;
-use rust_state::{ActorError, BoxStream, Published};
+use rust_state::{ActorError, BoxStream, Feature, Published};
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
 use trove_core::library::{
@@ -13,9 +13,10 @@ use trove_core::library::{
     ItemRef, Library,
     catalog::{
         self, ARTIFACT_FILE_RELATION, ARTIFACT_TYPE, AUTHOR_TYPE, AUTHORED_RELATION,
-        COLLECTION_TYPE, CONFIRMED_PROPERTY, FILE_TYPE, IN_COLLECTION_RELATION, PERSON_TYPE,
-        SIMILARITY_CLUSTER_TYPE, SIMILARITY_MEMBER_RELATION, SOURCE_PROPERTY, TAG_TYPE,
-        WORK_ARTIFACT_RELATION, WORK_TAG_RELATION, WORK_TYPE,
+        COLLECTION_TYPE, CONFIRMED_PROPERTY, FILE_TYPE, IN_COLLECTION_RELATION,
+        LOCATED_AT_RELATION, PERSON_TYPE, SIMILARITY_CLUSTER_TYPE, SIMILARITY_MEMBER_RELATION,
+        SOURCE_LOCATION_TYPE, SOURCE_PROPERTY, TAG_TYPE, WORK_ARTIFACT_RELATION,
+        WORK_TAG_RELATION, WORK_TYPE,
         facts::{
             IS_PREFERRED, MEDIA_ANALYSIS_VERSION, MEDIA_BITRATE_BPS, MEDIA_CLARITY_GRADE,
             MEDIA_CLARITY_SCORE, MEDIA_EFFECTIVE_RESOLUTION, MEDIA_KIND, MEDIA_MIME, MEDIA_ROLE,
@@ -23,7 +24,8 @@ use trove_core::library::{
             SIM_CLARITY_GRADE, SIM_CLARITY_SCORE, SIM_CLUSTER_KEY, SIM_CLUSTER_NUM,
             SIM_EFFECTIVE_RESOLUTION, SIM_MEDIA_KIND, SIM_MEMBER_COUNT, SIM_RANK,
             SIM_RECLAIMABLE_BYTES, SIM_SAVINGS_500MB_2GB, SIM_SAVINGS_BAND, SIM_SORT_ORDINAL,
-            SIM_TIER, SIM_TIER_EXACT, SOURCE_PROVIDER, TimeField, VARIANT_KEY,
+            SIM_TIER, SIM_TIER_EXACT, SOURCE_PARENT_DIR, SOURCE_PROVIDER, SOURCE_REL_PATH,
+            TimeField, VARIANT_KEY,
         },
         projection::{RatingPatch, WorkMetadataPatch},
         search::{
@@ -32,23 +34,33 @@ use trove_core::library::{
         },
     },
     views::{
-        AppPredicate, FieldFormat, FieldOp, OrderKind, ViewFieldDisplay, ViewRecord, ViewSpec,
+        AppPredicate, CREATED_VIEW, FieldFormat, FieldOp, NativeViewLayout, OrderDirection,
+        OrderKind, ProviderViewSpec, ScopedOrder, ViewFieldDisplay, ViewQueryRequest, ViewRecord,
+        ViewSpec,
         engine::canonical_random_key_hex,
-        presets::{SIMILAR_MEDIA_VIEW_VERSION, app_builtin_views, similar_media_program},
+        presets::{
+            self, SIMILAR_MEDIA_VIEW_VERSION, app_builtin_views, similar_media_program,
+        },
     },
 };
 use trove_ui::{
     action_center::*,
+    connection::*,
     driver::{
-        LiveActionCenter, LiveInspectorSession, LiveViewEditorSession, LiveViewSession,
-        execute_view_editor_work, execute_view_work, read_consistent_view_record,
+        LiveActionCenter, LiveConnectionSession, LiveInspectorSession, LiveViewEditorSession,
+        LiveViewSession, check_commit_settled, classify_reconcile_connect_error,
+        execute_view_editor_work, execute_view_work, fulfill_media_stage_boundary_request,
+        propagate_rerandomize_to_sibling_views, propagate_work_rating_to_views,
+        query_view_page_prefer_store, read_consistent_view_record,
+        resolve_media_sequence_for_source, resolve_view_reference,
     },
     error::{MediaItemKind, UiErrorCode},
     inspector::*,
+    media_stage::*,
     view_editor::*,
     view_session::*,
 };
-use weft_core::service::Owner;
+use weft_core::{ConnectError, service::Owner};
 
 const MIB: u64 = 1024 * 1024;
 /// 2026-12-16T08:00:00Z in epoch milliseconds.
@@ -653,6 +665,7 @@ async fn live_view_editor_preview_save_occ_conflict_and_save_as() {
     // SaveAs creates a new independent view with mount stripped!
     editor
         .dispatch(ViewEditorIntent::SaveAs {
+            command_id: None,
             new_name: "Independent Copy".into(),
         })
         .await
@@ -2093,6 +2106,1680 @@ async fn live_batch_works_view_displays_only_authorized_imported_works() {
     assert_eq!(returned_ids.len(), 2);
     assert!(returned_ids.contains(w1.as_str()));
     assert!(returned_ids.contains(w3.as_str()));
+
+    session.close().await.unwrap();
+}
+
+// ============================================================================
+// 14. Built-in Directory & Preset Alias Resolution (native, imported-file, stash, similar)
+// ============================================================================
+
+#[allow(clippy::too_many_arguments)]
+async fn seed_located_work_file(
+    library: &Library,
+    title: &str,
+    provider: &str,
+    import_ms: i64,
+    rating100: Option<i64>,
+    file_name: &str,
+    source_rel_path: Option<(&str, &str)>,
+) -> (String, String, String) {
+    let hash = blake3::hash(format!("loc:{provider}:{title}:{file_name}").as_bytes())
+        .to_hex()
+        .to_string();
+    let mut work_props: ItemProperties = [
+        (SOURCE_PROVIDER.into(), provider.into()),
+        (TimeField::Published.property().into(), import_ms.into()),
+    ]
+    .into();
+    if let Some(r) = rating100 {
+        work_props.insert(RATING100.into(), r.into());
+    }
+    let pres = serde_json::to_value(PresentationFacts {
+        original_name: Some(file_name.into()),
+        ..Default::default()
+    })
+    .unwrap();
+    let art_props: ItemProperties = [
+        (SOURCE_PROVIDER.into(), provider.into()),
+        (MEDIA_KIND.into(), "image".into()),
+        (MEDIA_MIME.into(), "image/jpeg".into()),
+        (MEDIA_ROLE.into(), "primary".into()),
+        (TimeField::LatestImport.property().into(), import_ms.into()),
+        (PRESENTATION_FACTS.into(), pres.clone()),
+    ]
+    .into();
+    let mut muts = vec![
+        ItemMutation::Create {
+            temp_id: "w".into(),
+            kind: ItemContentKind::Metadata,
+            types: vec![catalog::CATALOG_TYPE.into(), WORK_TYPE.into()],
+            title: title.into(),
+            properties: work_props,
+            file: None,
+        },
+        ItemMutation::Create {
+            temp_id: "a".into(),
+            kind: ItemContentKind::Metadata,
+            types: vec![catalog::CATALOG_TYPE.into(), ARTIFACT_TYPE.into()],
+            title: file_name.into(),
+            properties: art_props,
+            file: None,
+        },
+        ItemMutation::Create {
+            temp_id: "f".into(),
+            kind: ItemContentKind::File,
+            types: vec![FILE_TYPE.into()],
+            title: file_name.into(),
+            properties: Default::default(),
+            file: Some(ItemFile {
+                hash,
+                size: 4096,
+                media_type: "image/jpeg".into(),
+            }),
+        },
+        ItemMutation::Link {
+            temp_id: "wa".into(),
+            parent: ItemRef::Temp("w".into()),
+            child: ItemRef::Temp("a".into()),
+            relation: WORK_ARTIFACT_RELATION.into(),
+            types: Vec::new(),
+            name: String::new(),
+            properties: [
+                (SOURCE_PROPERTY.into(), "fixture".into()),
+                (CONFIRMED_PROPERTY.into(), true.into()),
+            ]
+            .into(),
+            order: ItemOrderTarget::End,
+        },
+        ItemMutation::Link {
+            temp_id: "af".into(),
+            parent: ItemRef::Temp("a".into()),
+            child: ItemRef::Temp("f".into()),
+            relation: ARTIFACT_FILE_RELATION.into(),
+            types: Vec::new(),
+            name: String::new(),
+            properties: [
+                (SOURCE_PROPERTY.into(), "fixture".into()),
+                (CONFIRMED_PROPERTY.into(), true.into()),
+                (MEDIA_ROLE.into(), "primary".into()),
+                (VARIANT_KEY.into(), "original".into()),
+                (IS_PREFERRED.into(), true.into()),
+                (PRESENTATION_FACTS.into(), pres),
+            ]
+            .into(),
+            order: ItemOrderTarget::End,
+        },
+    ];
+    if let Some((parent_dir, rel_path)) = source_rel_path {
+        muts.push(ItemMutation::Create {
+            temp_id: "loc".into(),
+            kind: ItemContentKind::Metadata,
+            types: vec![SOURCE_LOCATION_TYPE.into()],
+            title: file_name.into(),
+            properties: [
+                (SOURCE_PROVIDER.into(), provider.into()),
+                (SOURCE_PARENT_DIR.into(), parent_dir.into()),
+                (SOURCE_REL_PATH.into(), rel_path.into()),
+            ]
+            .into(),
+            file: None,
+        });
+        muts.push(ItemMutation::Link {
+            temp_id: "aloc".into(),
+            parent: ItemRef::Temp("a".into()),
+            child: ItemRef::Temp("loc".into()),
+            relation: LOCATED_AT_RELATION.into(),
+            types: Vec::new(),
+            name: String::new(),
+            properties: Default::default(),
+            order: ItemOrderTarget::End,
+        });
+    }
+    let res = library.apply(new_id(), None, muts).await.unwrap();
+    (
+        res.created_items["w"].clone(),
+        res.created_items["a"].clone(),
+        res.created_items["f"].clone(),
+    )
+}
+
+#[tokio::test]
+async fn live_builtin_alias_resolution_native_imported_file_stash_and_similar() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_owner, library) = open_local_library(&dir, "live-aliases").await;
+
+    let providers = vec![ProviderViewSpec {
+        id: "stash".into(),
+        label: "Stash %2F".into(),
+        short_code: None,
+        layout: NativeViewLayout::SourceTree,
+        creator_role: None,
+        group_as_work_in_date_type: false,
+        date_keep_videos_flat: false,
+        date_source_label: None,
+        date_creator_split_at: None,
+    }];
+    let native_def = presets::native_with_providers(&providers);
+    let native_query = presets::registry().unwrap().compile(&native_def.query).unwrap();
+
+    // Seed local imported-files entry, Stash %2F/data entry, and a Similar cluster.
+    let _ = seed_located_work_file(
+        &library,
+        "Imported Clip",
+        "local",
+        DAY_TODAY_MS,
+        Some(80),
+        "clip.jpg",
+        Some(("imported-files/2025", "imported-files/2025/clip.jpg")),
+    )
+    .await;
+    let _ = seed_located_work_file(
+        &library,
+        "Stash Archive",
+        "stash",
+        DAY_TODAY_MS + 1_000,
+        None,
+        "archive.jpg",
+        Some(("data", "data/archive.jpg")),
+    )
+    .await;
+    let sf1 = seed_sim_file(&library, "alias-sim-1.mp4", 900 * MIB, 95).await;
+    let sf2 = seed_sim_file(&library, "alias-sim-2.mp4", 700 * MIB, 80).await;
+    let mut c_muts = vec![ItemMutation::Create {
+        temp_id: "c".into(),
+        kind: ItemContentKind::Metadata,
+        types: vec![SIMILARITY_CLUSTER_TYPE.into()],
+        title: "alias-cluster".into(),
+        properties: [
+            (SIM_TIER.into(), SIM_TIER_EXACT.into()),
+            (SIM_SAVINGS_BAND.into(), SIM_SAVINGS_500MB_2GB.into()),
+            (SIM_MEMBER_COUNT.into(), 2i64.into()),
+            (
+                SIM_RECLAIMABLE_BYTES.into(),
+                i64::try_from(700 * MIB).unwrap().into(),
+            ),
+            (SIM_CLUSTER_KEY.into(), "alias-cluster".into()),
+            (SIM_CLUSTER_NUM.into(), 1i64.into()),
+            (SIM_ALGO_VERSION.into(), 3i64.into()),
+            (SIM_MEDIA_KIND.into(), "video".into()),
+        ]
+        .into(),
+        file: None,
+    }];
+    for (idx, fid) in [&sf1, &sf2].iter().enumerate() {
+        c_muts.push(ItemMutation::Link {
+            temp_id: format!("m{idx}"),
+            parent: ItemRef::Temp("c".into()),
+            child: ItemRef::Id((*fid).clone()),
+            relation: SIMILARITY_MEMBER_RELATION.into(),
+            types: Vec::new(),
+            name: String::new(),
+            properties: [
+                (SIM_RANK.into(), (idx as i64 + 1).into()),
+                (SIM_SORT_ORDINAL.into(), (idx as i64 + 1).into()),
+                (SIM_CLARITY_SCORE.into(), (95 - idx as i64 * 10).into()),
+                (SIM_CLARITY_GRADE.into(), "high".into()),
+                (SIM_EFFECTIVE_RESOLUTION.into(), (1920 * 1080).into()),
+            ]
+            .into(),
+            order: ItemOrderTarget::End,
+        });
+    }
+    library.apply(new_id(), None, c_muts).await.unwrap();
+
+    // Persist ONLY `native` mount (`subroot = []`) and verify `native`, `imported-file`,
+    // `stash` (`Stash %2F/data`), `rated`, `recent_imports`, and `similar` ALL open cleanly
+    // by ACTUAL built-in alias strings (NEVER failing with `InvalidArgument`!).
+    let native_spec = ViewSpec::for_mount(
+        "native",
+        native_def.clone(),
+        native_query.clone(),
+        Vec::new(),
+        false,
+    );
+    library
+        .view_store()
+        .create(new_id(), None, native_spec, true)
+        .await
+        .unwrap();
+
+    // 1. Open `native` by alias string
+    let native_sess = LiveViewSession::start_by_ref("s-native", "native", library.clone())
+        .await
+        .expect("resolve & start `native` alias");
+    let mut nu = native_sess.updates();
+    native_sess
+        .dispatch(ViewIntent::RequestPage {
+            direction: PageRequestDirection::Initial,
+        })
+        .await
+        .unwrap();
+    let n_snap = wait_until(&mut nu, |v| v.phase == ViewPhase::Ready).await;
+    assert!(n_snap.rows.iter().any(|r| r.title == "local"));
+    assert!(n_snap.rows.iter().any(|r| r.title == "Stash %2F"));
+    native_sess.close().await.unwrap();
+
+    // 2. Open `imported-file` directly with non-UUID alias `view_id = "imported-file"`!
+    let imp_sess = LiveViewSession::start(
+        "s-imported",
+        "imported-file",
+        preset_spec("imported_file"),
+        library.clone(),
+    )
+    .unwrap();
+    let mut iu = imp_sess.updates();
+    imp_sess
+        .dispatch(ViewIntent::RequestPage {
+            direction: PageRequestDirection::Initial,
+        })
+        .await
+        .unwrap();
+    let i_snap = wait_until(&mut iu, |v| v.phase == ViewPhase::Ready).await;
+    assert!(
+        i_snap.rows.iter().any(|r| r.title == "2025"),
+        "imported-file alias must resolve to `imported-files` subroot containing `2025`, got {:?}",
+        i_snap.rows.iter().map(|r| &r.title).collect::<Vec<_>>()
+    );
+    imp_sess.close().await.unwrap();
+
+    // 3. Open `stash` by alias -> resolves `Stash %2F/data` containing `archive.jpg`!
+    let stash_sess = LiveViewSession::start_by_ref("s-stash", "stash", library.clone())
+        .await
+        .expect("resolve & start `stash` alias");
+    let mut su = stash_sess.updates();
+    stash_sess
+        .dispatch(ViewIntent::RequestPage {
+            direction: PageRequestDirection::Initial,
+        })
+        .await
+        .unwrap();
+    let s_snap = wait_until(&mut su, |v| v.phase == ViewPhase::Ready).await;
+    assert!(
+        s_snap.rows.iter().any(|r| r.title == "archive.jpg"),
+        "stash alias must resolve to `Stash %2F/data` containing `archive.jpg`, got {:?}",
+        s_snap.rows.iter().map(|r| &r.title).collect::<Vec<_>>()
+    );
+    stash_sess.close().await.unwrap();
+
+    // 4. Persist a dedicated `stash` view with `mount.subroot = ["Stash %2F", "data"]` and confirm
+    // opening via `"stash"` does NOT double-walk the subroot!
+    let stash_mount_spec = ViewSpec::for_mount(
+        "stash",
+        native_def,
+        native_query,
+        vec!["Stash %2F".into(), "data".into()],
+        false,
+    );
+    library
+        .view_store()
+        .create(new_id(), None, stash_mount_spec, true)
+        .await
+        .unwrap();
+    let stash_dedup = LiveViewSession::start(
+        "s-stash-dedup",
+        "stash",
+        preset_spec("stash"),
+        library.clone(),
+    )
+    .unwrap();
+    let mut sdu = stash_dedup.updates();
+    stash_dedup
+        .dispatch(ViewIntent::RequestPage {
+            direction: PageRequestDirection::Initial,
+        })
+        .await
+        .unwrap();
+    let sd_snap = wait_until(&mut sdu, |v| v.phase == ViewPhase::Ready).await;
+    assert!(sd_snap.rows.iter().any(|r| r.title == "archive.jpg"));
+    stash_dedup.close().await.unwrap();
+
+    // 5. Open `similar` and `rated` by alias strings!
+    let sim_sess = LiveViewSession::start_by_ref("s-similar", "similar", library.clone())
+        .await
+        .expect("resolve & start `similar` alias");
+    let mut simu = sim_sess.updates();
+    sim_sess
+        .dispatch(ViewIntent::RequestPage {
+            direction: PageRequestDirection::Initial,
+        })
+        .await
+        .unwrap();
+    let sim_snap = wait_until(&mut simu, |v| v.phase == ViewPhase::Ready).await;
+    assert_eq!(sim_snap.rows.len(), 2);
+    sim_sess.close().await.unwrap();
+
+    let rated_res = resolve_view_reference(&library, "rated").await.unwrap();
+    assert_eq!(
+        rated_res.reference,
+        ViewReference::BuiltinAlias {
+            alias: BuiltinViewAlias::Rated
+        }
+    );
+}
+
+// ============================================================================
+// 15. Unified First-Member (Opposite Import vs Artifact-ID Order) & Search `media_ref`
+// ============================================================================
+
+#[tokio::test]
+async fn live_opposite_import_vs_artifact_order_open_media_and_search_media_ref() {
+    let dir = tempfile::tempdir().unwrap();
+    let (owner, library) = open_local_library(&dir, "live-first-member").await;
+
+    // Create a Work with TWO unpaged images where the LATER-created artifact (larger UUIDv7
+    // Artifact ID!) has an EARLIER `LatestImport` timestamp than the earlier-created artifact!
+    // Unified `order_work_artifacts` / `select_primary_work_member` MUST pick the earlier import
+    // consistently in BOTH Works view row projection AND `ResolveOpenMedia` (NEVER `VersionChanged`!).
+    let hash_late_id = blake3::hash(b"earlier-import-larger-uuid").to_hex().to_string();
+    let hash_early_id = blake3::hash(b"later-import-smaller-uuid").to_hex().to_string();
+    let res1 = library
+        .apply(
+            new_id(),
+            None,
+            vec![
+                ItemMutation::Create {
+                    temp_id: "w".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![catalog::CATALOG_TYPE.into(), WORK_TYPE.into()],
+                    title: "Opposite Order Gallery".into(),
+                    properties: [(SOURCE_PROVIDER.into(), "fixture".into())].into(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "a_smaller_uuid".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![catalog::CATALOG_TYPE.into(), ARTIFACT_TYPE.into()],
+                    title: "Later Import Smaller ID".into(),
+                    properties: [
+                        (MEDIA_KIND.into(), "image".into()),
+                        (MEDIA_MIME.into(), "image/jpeg".into()),
+                        (MEDIA_ROLE.into(), "primary".into()),
+                        (TimeField::LatestImport.property().into(), (DAY_TODAY_MS + 5_000).into()),
+                    ]
+                    .into(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "f_later_import".into(),
+                    kind: ItemContentKind::File,
+                    types: vec![FILE_TYPE.into()],
+                    title: "later_import.jpg".into(),
+                    properties: Default::default(),
+                    file: Some(ItemFile {
+                        hash: hash_early_id,
+                        size: 1111,
+                        media_type: "image/jpeg".into(),
+                    }),
+                },
+                ItemMutation::Link {
+                    temp_id: "wa1".into(),
+                    parent: ItemRef::Temp("w".into()),
+                    child: ItemRef::Temp("a_smaller_uuid".into()),
+                    relation: WORK_ARTIFACT_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: [(CONFIRMED_PROPERTY.into(), true.into())].into(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "af1".into(),
+                    parent: ItemRef::Temp("a_smaller_uuid".into()),
+                    child: ItemRef::Temp("f_later_import".into()),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: [
+                        (CONFIRMED_PROPERTY.into(), true.into()),
+                        (IS_PREFERRED.into(), true.into()),
+                    ]
+                    .into(),
+                    order: ItemOrderTarget::End,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let work_id = res1.created_items["w"].clone();
+    let a_smaller_uuid = res1.created_items["a_smaller_uuid"].clone();
+
+    // Second apply creates a strictly larger UUIDv7 Artifact ID with an EARLIER import timestamp!
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let res2 = library
+        .apply(
+            new_id(),
+            None,
+            vec![
+                ItemMutation::Create {
+                    temp_id: "a_larger_uuid".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![catalog::CATALOG_TYPE.into(), ARTIFACT_TYPE.into()],
+                    title: "Earlier Import Larger ID".into(),
+                    properties: [
+                        (MEDIA_KIND.into(), "image".into()),
+                        (MEDIA_MIME.into(), "image/png".into()),
+                        (MEDIA_ROLE.into(), "primary".into()),
+                        (TimeField::LatestImport.property().into(), DAY_YESTERDAY_MS.into()),
+                    ]
+                    .into(),
+                    file: None,
+                },
+                ItemMutation::Create {
+                    temp_id: "f_earlier_import".into(),
+                    kind: ItemContentKind::File,
+                    types: vec![FILE_TYPE.into()],
+                    title: "earlier_import.png".into(),
+                    properties: Default::default(),
+                    file: Some(ItemFile {
+                        hash: hash_late_id.clone(),
+                        size: 2222,
+                        media_type: "image/png".into(),
+                    }),
+                },
+                ItemMutation::Link {
+                    temp_id: "wa2".into(),
+                    parent: ItemRef::Id(work_id.clone()),
+                    child: ItemRef::Temp("a_larger_uuid".into()),
+                    relation: WORK_ARTIFACT_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: [(CONFIRMED_PROPERTY.into(), true.into())].into(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "af2".into(),
+                    parent: ItemRef::Temp("a_larger_uuid".into()),
+                    child: ItemRef::Temp("f_earlier_import".into()),
+                    relation: ARTIFACT_FILE_RELATION.into(),
+                    types: Vec::new(),
+                    name: "earlier_import.png".into(),
+                    properties: [
+                        (CONFIRMED_PROPERTY.into(), true.into()),
+                        (IS_PREFERRED.into(), true.into()),
+                    ]
+                    .into(),
+                    order: ItemOrderTarget::End,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let a_larger_uuid = res2.created_items["a_larger_uuid"].clone();
+    let f_earlier_import = res2.created_items["f_earlier_import"].clone();
+    assert!(
+        a_larger_uuid > a_smaller_uuid,
+        "artifact UUIDs must be opposite to import-time order"
+    );
+
+    let session = LiveViewSession::start(
+        "s-opposite",
+        "recent_imports",
+        preset_spec("recent_imports"),
+        library.clone(),
+    )
+    .unwrap();
+    let mut updates = session.updates();
+    session
+        .dispatch(ViewIntent::RequestPage {
+            direction: PageRequestDirection::Initial,
+        })
+        .await
+        .unwrap();
+    let snap = wait_until(&mut updates, |v| v.phase == ViewPhase::Ready).await;
+    let row = snap
+        .rows
+        .iter()
+        .find(|r| r.work_id.as_deref() == Some(work_id.as_str()))
+        .unwrap();
+    assert_eq!(
+        row.binding.as_ref().and_then(|b| b.file_id.as_deref()),
+        Some(f_earlier_import.as_str()),
+        "row primary member must follow unified order_work_artifacts (earlier import wins)"
+    );
+
+    // Double-click the Work title -> MUST resolve cleanly without false VersionChanged!
+    session
+        .dispatch(ViewIntent::OpenMedia {
+            row_id: row.row_id.clone(),
+            member_index: None,
+        })
+        .await
+        .unwrap();
+    let opened = wait_until(&mut updates, |v| {
+        v.resolved_media.is_some() || v.media_error.is_some()
+    })
+    .await;
+    assert_eq!(opened.media_error, None, "must NEVER false-report VersionChanged");
+    let target = opened.resolved_media.expect("MediaOpenReady target");
+    assert_eq!(target.file_id, f_earlier_import);
+    assert_eq!(target.artifact_id.as_deref(), Some(a_larger_uuid.as_str()));
+    assert_eq!(target.expected_hash, hash_late_id);
+
+    // Search hits for both the Work AND the File MUST populate `media_ref`!
+    warm_search_until_ready(&owner, library.space(), None)
+        .await
+        .unwrap();
+    session.dispatch(ViewIntent::EnterSearch).await.unwrap();
+    session
+        .dispatch(ViewIntent::UpdateSearchText {
+            text: "Opposite Order Gallery".into(),
+        })
+        .await
+        .unwrap();
+    let search_work = wait_until(&mut updates, |v| {
+        v.search.is_active && v.phase == ViewPhase::Ready && !v.rows.is_empty()
+    })
+    .await;
+    let work_hit = search_work
+        .rows
+        .iter()
+        .find(|r| r.work_id.as_deref() == Some(work_id.as_str()))
+        .expect("Work search hit must appear");
+    let work_media_ref = work_hit
+        .media_ref
+        .as_ref()
+        .expect("Work search hit MUST populate media_ref");
+    assert_eq!(work_media_ref.media_kind, MediaItemKind::Image);
+    assert!(!work_media_ref.expected_hash.is_empty());
+
+    session
+        .dispatch(ViewIntent::UpdateSearchText {
+            text: "earlier_import.png".into(),
+        })
+        .await
+        .unwrap();
+    let search_file = wait_until(&mut updates, |v| {
+        v.search.is_active
+            && v.phase == ViewPhase::Ready
+            && v.rows.iter().any(|r| r.item_id.as_deref() == Some(f_earlier_import.as_str()))
+    })
+    .await;
+    let file_hit = search_file
+        .rows
+        .iter()
+        .find(|r| r.item_id.as_deref() == Some(f_earlier_import.as_str()))
+        .unwrap();
+    let file_media_ref = file_hit
+        .media_ref
+        .as_ref()
+        .expect("File search hit MUST populate media_ref");
+    assert_eq!(file_media_ref.file_id, f_earlier_import);
+    assert_eq!(file_media_ref.expected_hash, hash_late_id);
+
+    session.close().await.unwrap();
+}
+
+// ============================================================================
+// 16. Continuous Rust Media Sequences: 2-Image+1-Video Work, Cross-Page, Search, Alias, Similar
+// ============================================================================
+
+#[tokio::test]
+async fn live_continuous_media_sequence_across_work_members_pages_search_alias_and_similar() {
+    let dir = tempfile::tempdir().unwrap();
+    let (owner, library) = open_local_library(&dir, "live-sequences").await;
+
+    // Work 1: 2 images + 1 video (3 visible content members!)
+    let (w1, _, w1_files) = seed_work_with_artifacts(
+        &library,
+        "Alpha Mixed Work",
+        Some(100),
+        vec![
+            SeededArtifactSpec {
+                title: "Page 1 Image",
+                media_kind: "image",
+                media_mime: "image/jpeg",
+                page_ordinal: 1,
+                latest_import_ms: Some(DAY_TODAY_MS),
+                first_import_ms: Some(DAY_TODAY_MS),
+                representations: vec![("alpha-1.jpg", "orig", true, 1000)],
+            },
+            SeededArtifactSpec {
+                title: "Page 2 Image",
+                media_kind: "image",
+                media_mime: "image/png",
+                page_ordinal: 2,
+                latest_import_ms: Some(DAY_TODAY_MS + 100),
+                first_import_ms: Some(DAY_TODAY_MS + 100),
+                representations: vec![("alpha-2.png", "orig", true, 2000)],
+            },
+            SeededArtifactSpec {
+                title: "Page 3 Video",
+                media_kind: "video",
+                media_mime: "video/mp4",
+                page_ordinal: 3,
+                latest_import_ms: Some(DAY_TODAY_MS + 200),
+                first_import_ms: Some(DAY_TODAY_MS + 200),
+                representations: vec![("alpha-3.mp4", "orig", true, 9000)],
+            },
+        ],
+    )
+    .await;
+    // Work 2: 1 image
+    let (w2, _, w2_files) = seed_work_with_artifacts(
+        &library,
+        "Beta Single Work",
+        Some(80),
+        vec![SeededArtifactSpec {
+            title: "Beta Image",
+            media_kind: "image",
+            media_mime: "image/jpeg",
+            page_ordinal: 1,
+            latest_import_ms: Some(DAY_TODAY_MS - 1_000),
+            first_import_ms: Some(DAY_TODAY_MS - 1_000),
+            representations: vec![("beta-1.jpg", "orig", true, 1500)],
+        }],
+    )
+    .await;
+    // Work 3: 2 images (will sit on page 2 when page_limit = 2!)
+    let (w3, _, w3_files) = seed_work_with_artifacts(
+        &library,
+        "Gamma Page2 Work",
+        Some(60),
+        vec![
+            SeededArtifactSpec {
+                title: "Gamma Image 1",
+                media_kind: "image",
+                media_mime: "image/jpeg",
+                page_ordinal: 1,
+                latest_import_ms: Some(DAY_YESTERDAY_MS),
+                first_import_ms: Some(DAY_YESTERDAY_MS),
+                representations: vec![("gamma-1.jpg", "orig", true, 1200)],
+            },
+            SeededArtifactSpec {
+                title: "Gamma Image 2",
+                media_kind: "image",
+                media_mime: "image/jpeg",
+                page_ordinal: 2,
+                latest_import_ms: Some(DAY_YESTERDAY_MS + 100),
+                first_import_ms: Some(DAY_YESTERDAY_MS + 100),
+                representations: vec![("gamma-2.jpg", "orig", true, 1300)],
+            },
+        ],
+    )
+    .await;
+
+    // Deterministic title-ASC Works view: [Alpha, Beta] on page 1, [Gamma] on page 2!
+    let mut rated_spec = preset_spec("rated");
+    rated_spec.query.orders = vec![ScopedOrder::field(
+        std::iter::empty::<&str>(),
+        "work.title",
+        OrderDirection::Asc,
+    )];
+
+    // 1. Work View with page_limit = 2: step forward across members, across Work boundary,
+    // AND across page boundary (Next) then back (Prev)!
+    let anchor = resolve_media_sequence_for_source(
+        &library,
+        "seq-view",
+        1,
+        MediaSequenceSource::View {
+            view_id: "rated".into(),
+            spec: Box::new(rated_spec.clone()),
+            scope: ItemQueryScope::All,
+            read_version: None,
+            batch_member_ids: Vec::new(),
+        },
+        Some(&w1),
+        None,
+        None,
+        2,
+    )
+    .await
+    .expect("resolve page-1 sequence");
+    assert_eq!((anchor.group_index, anchor.member_index), (0, 0));
+    assert!(anchor.window.has_next_page);
+    assert!(!anchor.window.has_prev_page);
+
+    let mut stage = rust_state::Store::new(MediaStageSession::new("pane-seq"));
+    let _ = stage.send(MediaStageIntent::OpenPagedSequence {
+        window: Box::new(anchor.window),
+        group_index: anchor.group_index,
+        member_index: anchor.member_index,
+    });
+    assert_eq!(stage.state().current_target().unwrap().file_id, w1_files[0]);
+
+    // Step within Work 1: img1 -> img2 -> vid1 (media_kind == Video)!
+    let _ = stage.send(MediaStageIntent::NavigateNextItem);
+    assert_eq!(stage.state().current_target().unwrap().file_id, w1_files[1]);
+    let _ = stage.send(MediaStageIntent::NavigateNextItem);
+    assert_eq!(stage.state().current_target().unwrap().file_id, w1_files[2]);
+    assert_eq!(
+        stage.state().current_target().unwrap().media_kind,
+        MediaItemKind::Video
+    );
+
+    // Step across Work boundary into Work 2's first member:
+    let _ = stage.send(MediaStageIntent::NavigateNextItem);
+    assert_eq!(stage.state().current_target().unwrap().file_id, w2_files[0]);
+    assert_eq!(
+        stage.state().current_target().unwrap().work_id.as_deref(),
+        Some(w2.as_str())
+    );
+
+    // Step past page-1 boundary -> SequenceBoundaryRequested(Next) -> fulfill -> lands on Work 3 member 0!
+    let at_edge = stage.send(MediaStageIntent::NavigateNextItem);
+    let req_fact = at_edge
+        .step
+        .facts
+        .iter()
+        .find(|f| matches!(f, MediaStageFact::SequenceBoundaryRequested { .. }))
+        .expect("must request next page at window boundary");
+    let boundary_intent =
+        fulfill_media_stage_boundary_request(&library, "seq-view", 1, req_fact, 2)
+            .await
+            .expect("must return ApplySequenceBoundary");
+    let _ = stage.send(boundary_intent);
+    assert_eq!(stage.state().current_target().unwrap().file_id, w3_files[0]);
+    assert_eq!(
+        stage.state().current_target().unwrap().work_id.as_deref(),
+        Some(w3.as_str())
+    );
+    let _ = stage.send(MediaStageIntent::NavigateNextItem);
+    assert_eq!(stage.state().current_target().unwrap().file_id, w3_files[1]);
+
+    // Step backward across Work boundaries: Gamma[1] -> Gamma[0] -> Beta[0] -> Alpha[2] (LAST member of Work 1)!
+    let _ = stage.send(MediaStageIntent::NavigatePrevItem);
+    assert_eq!(stage.state().current_target().unwrap().file_id, w3_files[0]);
+    let _ = stage.send(MediaStageIntent::NavigatePrevItem);
+    assert_eq!(stage.state().current_target().unwrap().file_id, w2_files[0]);
+    let _ = stage.send(MediaStageIntent::NavigatePrevItem);
+    assert_eq!(
+        stage.state().current_target().unwrap().file_id,
+        w1_files[2],
+        "Left across Work boundary MUST land on previous Work's LAST member (video)"
+    );
+
+    // Up/Down jumps directly between adjacent Works' first members!
+    let _ = stage.send(MediaStageIntent::NavigateNextWork);
+    assert_eq!(stage.state().current_target().unwrap().file_id, w2_files[0]);
+    let _ = stage.send(MediaStageIntent::NavigatePrevWork);
+    assert_eq!(stage.state().current_target().unwrap().file_id, w1_files[0]);
+
+    // 2. Backward cross-page fetch: open anchored on page 2 (Work 3), press Up/Left -> fetches Prev page!
+    let page2_anchor = resolve_media_sequence_for_source(
+        &library,
+        "seq-prev",
+        2,
+        MediaSequenceSource::View {
+            view_id: "rated".into(),
+            spec: Box::new(rated_spec),
+            scope: ItemQueryScope::All,
+            read_version: None,
+            batch_member_ids: Vec::new(),
+        },
+        Some(&w3),
+        None,
+        None,
+        2,
+    )
+    .await
+    .expect("resolve page-2 sequence");
+    assert!(page2_anchor.window.has_prev_page);
+    let mut stage_prev = rust_state::Store::new(MediaStageSession::new("pane-seq-prev"));
+    let _ = stage_prev.send(MediaStageIntent::OpenPagedSequence {
+        window: Box::new(page2_anchor.window),
+        group_index: page2_anchor.group_index,
+        member_index: page2_anchor.member_index,
+    });
+    let prev_edge = stage_prev.send(MediaStageIntent::NavigatePrevItem);
+    let prev_fact = prev_edge
+        .step
+        .facts
+        .iter()
+        .find(|f| matches!(f, MediaStageFact::SequenceBoundaryRequested { .. }))
+        .expect("must request prev page at window start");
+    let prev_intent =
+        fulfill_media_stage_boundary_request(&library, "seq-prev", 2, prev_fact, 2)
+            .await
+            .unwrap();
+    let _ = stage_prev.send(prev_intent);
+    assert_eq!(
+        stage_prev.state().current_target().unwrap().file_id,
+        w2_files[0],
+        "Prev boundary fetch must land on previous Work's last member"
+    );
+
+    // 3. Search source anchored on Alpha Mixed Work includes ALL 3 content members!
+    warm_search_until_ready(&owner, library.space(), None)
+        .await
+        .unwrap();
+    let search_seq = resolve_media_sequence_for_source(
+        &library,
+        "seq-search",
+        3,
+        MediaSequenceSource::Search {
+            query_text: "Alpha Mixed Work".into(),
+            scope: ItemQueryScope::All,
+        },
+        Some(&w1),
+        None,
+        None,
+        16,
+    )
+    .await
+    .expect("resolve search media sequence");
+    match &search_seq.window.sequence {
+        MediaSequence::Works { groups } => {
+            let g = groups.iter().find(|g| g.work_id == w1).unwrap();
+            assert_eq!(g.members.len(), 3);
+            assert_eq!(g.members[2].media_kind, MediaItemKind::Video);
+        }
+        other => panic!("expected Works sequence for search hits, got {other:?}"),
+    }
+
+    // 4. SimilarCluster source resolves all cluster members in canonical clarity order!
+    let sf_hi = seed_sim_file(&library, "cluster-hi.mp4", 900 * MIB, 98).await;
+    let sf_lo = seed_sim_file(&library, "cluster-lo.mp4", 600 * MIB, 75).await;
+    let c_res = library
+        .apply(
+            new_id(),
+            None,
+            vec![
+                ItemMutation::Create {
+                    temp_id: "cl".into(),
+                    kind: ItemContentKind::Metadata,
+                    types: vec![SIMILARITY_CLUSTER_TYPE.into()],
+                    title: "seq-sim-cluster".into(),
+                    properties: [
+                        (SIM_TIER.into(), SIM_TIER_EXACT.into()),
+                        (SIM_SAVINGS_BAND.into(), SIM_SAVINGS_500MB_2GB.into()),
+                        (SIM_MEMBER_COUNT.into(), 2i64.into()),
+                        (SIM_RECLAIMABLE_BYTES.into(), i64::try_from(600 * MIB).unwrap().into()),
+                        (SIM_CLUSTER_KEY.into(), "seq-sim-cluster".into()),
+                        (SIM_CLUSTER_NUM.into(), 1i64.into()),
+                        (SIM_ALGO_VERSION.into(), 3i64.into()),
+                        (SIM_MEDIA_KIND.into(), "video".into()),
+                    ]
+                    .into(),
+                    file: None,
+                },
+                ItemMutation::Link {
+                    temp_id: "m0".into(),
+                    parent: ItemRef::Temp("cl".into()),
+                    child: ItemRef::Id(sf_hi.clone()),
+                    relation: SIMILARITY_MEMBER_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: [
+                        (SIM_RANK.into(), 1i64.into()),
+                        (SIM_SORT_ORDINAL.into(), 1i64.into()),
+                        (SIM_CLARITY_SCORE.into(), 98i64.into()),
+                        (SIM_CLARITY_GRADE.into(), "high".into()),
+                        (SIM_EFFECTIVE_RESOLUTION.into(), (1920 * 1080).into()),
+                    ]
+                    .into(),
+                    order: ItemOrderTarget::End,
+                },
+                ItemMutation::Link {
+                    temp_id: "m1".into(),
+                    parent: ItemRef::Temp("cl".into()),
+                    child: ItemRef::Id(sf_lo.clone()),
+                    relation: SIMILARITY_MEMBER_RELATION.into(),
+                    types: Vec::new(),
+                    name: String::new(),
+                    properties: [
+                        (SIM_RANK.into(), 2i64.into()),
+                        (SIM_SORT_ORDINAL.into(), 2i64.into()),
+                        (SIM_CLARITY_SCORE.into(), 75i64.into()),
+                        (SIM_CLARITY_GRADE.into(), "medium".into()),
+                        (SIM_EFFECTIVE_RESOLUTION.into(), (1280 * 720).into()),
+                    ]
+                    .into(),
+                    order: ItemOrderTarget::End,
+                },
+            ],
+        )
+        .await
+        .unwrap();
+    let cluster_id = c_res.created_items["cl"].clone();
+    let sim_seq = resolve_media_sequence_for_source(
+        &library,
+        "seq-sim",
+        4,
+        MediaSequenceSource::SimilarCluster {
+            cluster_id,
+            scope: ItemQueryScope::All,
+            read_version: None,
+        },
+        None,
+        None,
+        Some(&sf_hi),
+        16,
+    )
+    .await
+    .expect("resolve similar cluster sequence");
+    match &sim_seq.window.sequence {
+        MediaSequence::SimilarClusters { clusters } => {
+            assert_eq!(clusters.len(), 1);
+            assert_eq!(clusters[0].members.len(), 2);
+            assert_eq!(clusters[0].members[0].target.file_id, sf_hi);
+            assert_eq!(clusters[0].members[1].target.file_id, sf_lo);
+        }
+        other => panic!("expected SimilarClusters sequence, got {other:?}"),
+    }
+
+    // 5. Directory/Alias source: open directory mount with two files via `MediaSequenceSource::View`
+    // using a built-in directory alias!
+    let (mount_def, mount_query) = similar_media_program().unwrap();
+    let dir_spec = ViewSpec::for_mount(
+        "Exact Similar Dir",
+        mount_def,
+        mount_query,
+        vec![SIM_TIER_EXACT.into(), SIM_SAVINGS_500MB_2GB.into()],
+        false,
+    );
+    let dir_created = library
+        .view_store()
+        .create(new_id(), None, dir_spec.clone(), true)
+        .await
+        .unwrap();
+    let dir_view_id = dir_created.created_items[CREATED_VIEW].clone();
+    let dir_seq = resolve_media_sequence_for_source(
+        &library,
+        "seq-dir",
+        5,
+        MediaSequenceSource::View {
+            view_id: dir_view_id,
+            spec: Box::new(dir_spec),
+            scope: ItemQueryScope::All,
+            read_version: None,
+            batch_member_ids: Vec::new(),
+        },
+        None,
+        None,
+        Some(&sf_hi),
+        16,
+    )
+    .await
+    .expect("resolve directory media sequence");
+    match &dir_seq.window.sequence {
+        MediaSequence::Flat { items } => {
+            assert_eq!(items.len(), 2);
+        }
+        other => panic!("expected Flat sequence for directory mount, got {other:?}"),
+    }
+}
+
+// ============================================================================
+// 17. End-to-End `view.rerandomize` Persistence (G02/E05) & Dual-View Rating Refilter (A06/F02)
+// ============================================================================
+
+#[tokio::test]
+async fn live_view_rerandomize_persists_seed_refreshes_sibling_and_rejects_old_cursor() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_owner, library) = open_local_library(&dir, "live-rerand-e2e").await;
+
+    // Seed 6 similar clusters so page_size=2 yields multiple cursors and distinct random orders!
+    let mut first_file = String::new();
+    for i in 1..=6u32 {
+        let f1 = seed_sim_file(&library, &format!("rr-{i}-a.mp4"), 900 * MIB, 95).await;
+        let f2 = seed_sim_file(&library, &format!("rr-{i}-b.mp4"), 700 * MIB, 80).await;
+        if i == 1 {
+            first_file = f1.clone();
+        }
+        let mut muts = vec![ItemMutation::Create {
+            temp_id: "c".into(),
+            kind: ItemContentKind::Metadata,
+            types: vec![SIMILARITY_CLUSTER_TYPE.into()],
+            title: format!("rr-cluster-{i}"),
+            properties: [
+                (SIM_TIER.into(), SIM_TIER_EXACT.into()),
+                (SIM_SAVINGS_BAND.into(), SIM_SAVINGS_500MB_2GB.into()),
+                (SIM_MEMBER_COUNT.into(), 2i64.into()),
+                (SIM_RECLAIMABLE_BYTES.into(), i64::try_from(700 * MIB).unwrap().into()),
+                (SIM_CLUSTER_KEY.into(), format!("rr-cluster-{i}").into()),
+                (SIM_CLUSTER_NUM.into(), i64::from(i).into()),
+                (SIM_ALGO_VERSION.into(), 3i64.into()),
+                (SIM_MEDIA_KIND.into(), "video".into()),
+            ]
+            .into(),
+            file: None,
+        }];
+        for (idx, fid) in [&f1, &f2].iter().enumerate() {
+            muts.push(ItemMutation::Link {
+                temp_id: format!("m{idx}"),
+                parent: ItemRef::Temp("c".into()),
+                child: ItemRef::Id((*fid).clone()),
+                relation: SIMILARITY_MEMBER_RELATION.into(),
+                types: Vec::new(),
+                name: String::new(),
+                properties: [
+                    (SIM_RANK.into(), (idx as i64 + 1).into()),
+                    (SIM_SORT_ORDINAL.into(), (idx as i64 + 1).into()),
+                    (SIM_CLARITY_SCORE.into(), (95 - idx as i64 * 10).into()),
+                    (SIM_CLARITY_GRADE.into(), "high".into()),
+                    (SIM_EFFECTIVE_RESOLUTION.into(), (1920 * 1080).into()),
+                ]
+                .into(),
+                order: ItemOrderTarget::End,
+            });
+        }
+        library.apply(new_id(), None, muts).await.unwrap();
+    }
+
+    let mut sim_spec = preset_spec("similar");
+    for rule in &mut sim_spec.query.orders {
+        if let OrderKind::Random { seed } = &mut rule.kind {
+            *seed = "seed-initial-001".into();
+        }
+    }
+    let created = library
+        .view_store()
+        .create(new_id(), None, sim_spec.clone(), true)
+        .await
+        .unwrap();
+    let view_id = created.created_items[CREATED_VIEW].clone();
+
+    // Capture an old cursor under the initial seed (`seed-initial-001`).
+    let old_page = query_view_page_prefer_store(
+        &library,
+        &sim_spec,
+        ViewQueryRequest {
+            limit: 4,
+            ..Default::default()
+        },
+        &[],
+    )
+    .await
+    .unwrap();
+    let old_cursor = old_page.next_cursor.clone().expect("must have next cursor");
+
+    // Open TWO sibling LiveViewSessions on the same persisted view + an active MediaStageSession!
+    let sess_a = LiveViewSession::start("sim-a", view_id.clone(), sim_spec.clone(), library.clone())
+        .unwrap();
+    let sess_b = LiveViewSession::start("sim-b", view_id.clone(), sim_spec.clone(), library.clone())
+        .unwrap();
+    let mut ua = sess_a.updates();
+    let mut ub = sess_b.updates();
+    for s in [&sess_a, &sess_b] {
+        s.dispatch(ViewIntent::RequestPage {
+            direction: PageRequestDirection::Initial,
+        })
+        .await
+        .unwrap();
+    }
+    let init_a = wait_until(&mut ua, |v| v.phase == ViewPhase::Ready).await;
+    let init_b = wait_until(&mut ub, |v| v.phase == ViewPhase::Ready).await;
+    assert_eq!(init_a.rows.len(), 12);
+    assert_eq!(init_b.rows.len(), 12);
+
+    // MediaStageSession actively playing `first_file`!
+    let mut stage = rust_state::Store::new(MediaStageSession::new("pane-rr"));
+    let _ = stage.send(MediaStageIntent::OpenTarget {
+        target: MediaOpenTarget {
+            session_id: "sim-a".into(),
+            query_generation: init_a.generation,
+            row_id: init_a.rows[0].row_id.clone(),
+            title: "Active Playing Video".into(),
+            work_id: None,
+            artifact_id: None,
+            binding_id: None,
+            file_id: first_file.clone(),
+            expected_hash: "h".into(),
+            expected_size: 100,
+            alias_occurrence: None,
+            media_kind: MediaItemKind::Video,
+        },
+    });
+    let _ = stage.send(MediaStageIntent::Play);
+    let playing_gen = stage.state().media_generation();
+
+    // Trigger end-to-end `view.rerandomize` on Session A!
+    let prev_gen_a = init_a.generation;
+    sess_a
+        .dispatch(ViewIntent::RunAction {
+            action_key: "view.rerandomize".into(),
+            row_id: None,
+            command_id: "cmd-rerand-e2e".into(),
+            payload: json!({ "new_seed": "seed-updated-999" }),
+        })
+        .await
+        .unwrap();
+    let after_a = wait_until(&mut ua, |v| {
+        v.generation > prev_gen_a && v.pending_actions.is_empty() && v.phase == ViewPhase::Ready
+    })
+    .await;
+    assert_eq!(after_a.rows.len(), 12);
+
+    // Persisted `trove:view` MUST now store `seed-updated-999`!
+    let reloaded = library.view_store().get(view_id.clone()).await.unwrap();
+    let persisted_seed = reloaded
+        .spec
+        .query
+        .orders
+        .iter()
+        .find_map(|o| match &o.kind {
+            OrderKind::Random { seed } => Some(seed.as_str()),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(persisted_seed, "seed-updated-999");
+
+    // Old cursor from `seed-initial-001` MUST be rejected under the new persisted spec!
+    let stale_cursor_err = query_view_page_prefer_store(
+        &library,
+        &reloaded.spec,
+        ViewQueryRequest {
+            cursor: Some(old_cursor),
+            limit: 4,
+            ..Default::default()
+        },
+        &[],
+    )
+    .await
+    .expect_err("old cursor from previous random seed must be rejected");
+    assert_eq!(stale_cursor_err.code, weft_core::ErrorCode::InvalidArgument);
+    assert!(
+        stale_cursor_err
+            .message
+            .as_deref()
+            .is_some_and(|m| m.contains("random seed change")),
+        "expected random seed change cursor rejection, got: {:?}",
+        stale_cursor_err.message
+    );
+
+    // Propagate to sibling Session B -> Session B refreshes to exact same order as Session A!
+    let prev_gen_b = init_b.generation;
+    propagate_rerandomize_to_sibling_views(
+        &[&sess_a, &sess_b],
+        "sim-a",
+        &view_id,
+        &reloaded.spec,
+        vec!["similarity".into(), "savingsBand".into()],
+    )
+    .await
+    .unwrap();
+    let after_b = wait_until(&mut ub, |v| {
+        v.generation > prev_gen_b && v.phase == ViewPhase::Ready
+    })
+    .await;
+    let ids_a: Vec<&str> = after_a.rows.iter().map(|r| r.row_id.as_str()).collect();
+    let ids_b: Vec<&str> = after_b.rows.iter().map(|r| r.row_id.as_str()).collect();
+    assert_eq!(ids_a, ids_b, "sibling view session must converge to identical re-randomized order");
+
+    // Active playback in MediaStageSession remained completely undisturbed!
+    assert_eq!(stage.state().media_generation(), playing_gen);
+    assert_eq!(stage.state().current_target().unwrap().file_id, first_file);
+    assert_eq!(stage.state().view().playback_state, PlaybackState::Playing);
+
+    sess_a.close().await.unwrap();
+    sess_b.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_authoritative_rating_refilter_resort_unrated_and_rated_open_simultaneously() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_owner, library) = open_local_library(&dir, "live-rating-dual").await;
+
+    let (w1, _, _) = seed_work_with_artifacts(
+        &library,
+        "Work Unrated One",
+        None,
+        vec![SeededArtifactSpec {
+            title: "u1",
+            media_kind: "image",
+            media_mime: "image/jpeg",
+            page_ordinal: 1,
+            latest_import_ms: Some(DAY_TODAY_MS + 2_000),
+            first_import_ms: Some(DAY_TODAY_MS + 2_000),
+            representations: vec![("u1.jpg", "orig", true, 512)],
+        }],
+    )
+    .await;
+    let (w2, _, _) = seed_work_with_artifacts(
+        &library,
+        "Work Unrated Two",
+        None,
+        vec![SeededArtifactSpec {
+            title: "u2",
+            media_kind: "image",
+            media_mime: "image/jpeg",
+            page_ordinal: 1,
+            latest_import_ms: Some(DAY_TODAY_MS + 1_000),
+            first_import_ms: Some(DAY_TODAY_MS + 1_000),
+            representations: vec![("u2.jpg", "orig", true, 512)],
+        }],
+    )
+    .await;
+    let (w3, _, _) = seed_work_with_artifacts(
+        &library,
+        "Work Already Rated",
+        Some(60),
+        vec![SeededArtifactSpec {
+            title: "r3",
+            media_kind: "image",
+            media_mime: "image/jpeg",
+            page_ordinal: 1,
+            latest_import_ms: Some(DAY_YESTERDAY_MS),
+            first_import_ms: Some(DAY_YESTERDAY_MS),
+            representations: vec![("r3.jpg", "orig", true, 512)],
+        }],
+    )
+    .await;
+
+    // Build BOTH `unrated` (`work.rating100 Missing`) AND `rated` (`work.rating100 Present`,
+    // sorted by `work.rating100 Desc`) open simultaneously!
+    let mut unrated_spec = preset_spec("rated");
+    unrated_spec.name = "Unrated".into();
+    unrated_spec.query.predicate = Some(AppPredicate::missing("work.rating100"));
+    unrated_spec.query.orders = vec![ScopedOrder::field(
+        std::iter::empty::<&str>(),
+        "work.latestImport",
+        OrderDirection::Desc,
+    )];
+
+    let mut rated_spec = preset_spec("rated");
+    rated_spec.query.predicate = Some(AppPredicate::present("work.rating100"));
+    rated_spec.query.orders = vec![ScopedOrder::field(
+        std::iter::empty::<&str>(),
+        "work.rating100",
+        OrderDirection::Desc,
+    )];
+
+    let unrated_sess = LiveViewSession::start("s-unrated", "unrated", unrated_spec, library.clone())
+        .unwrap();
+    let rated_sess = LiveViewSession::start("s-rated", "rated", rated_spec, library.clone())
+        .unwrap();
+    let actions = LiveActionCenter::start(library.clone()).unwrap();
+
+    let mut u_unrated = unrated_sess.updates();
+    let mut u_rated = rated_sess.updates();
+    let mut u_actions = actions.updates();
+
+    unrated_sess
+        .dispatch(ViewIntent::RequestPage {
+            direction: PageRequestDirection::Initial,
+        })
+        .await
+        .unwrap();
+    rated_sess
+        .dispatch(ViewIntent::RequestPage {
+            direction: PageRequestDirection::Initial,
+        })
+        .await
+        .unwrap();
+    let init_unrated = wait_until(&mut u_unrated, |v| v.phase == ViewPhase::Ready).await;
+    let init_rated = wait_until(&mut u_rated, |v| v.phase == ViewPhase::Ready).await;
+    assert_eq!(init_unrated.rows.len(), 2);
+    assert_eq!(init_rated.rows.len(), 1);
+    assert_eq!(init_rated.rows[0].work_id.as_deref(), Some(w3.as_str()));
+
+    // Anchor unrated view on W1 so we verify neighbor anchor preservation when W1 leaves unrated!
+    unrated_sess
+        .dispatch(ViewIntent::Select {
+            row_id: Some(w1.clone()),
+        })
+        .await
+        .unwrap();
+    let _ = wait_until(&mut u_unrated, |v| v.selection.as_deref() == Some(w1.as_str())).await;
+
+    // Rate W1 to 5 stars (100) via LiveActionCenter!
+    actions
+        .dispatch(ActionIntent::RateWork {
+            command_id: "cmd-rate-dual-1".into(),
+            work_id: w1.clone(),
+            binding_id: None,
+            input: WorkRatingInput::Stars { stars: 5 },
+            previous_rating100: None,
+            expected_version: None,
+            active_filter_may_exclude: true,
+        })
+        .await
+        .unwrap();
+    let act_done = wait_until(&mut u_actions, |v| {
+        v.commands
+            .get("cmd-rate-dual-1")
+            .is_some_and(|c| matches!(c.status, CommandStatus::Succeeded { .. }))
+    })
+    .await;
+    let undo_token = act_done.latest_undo.clone().expect("rating must produce undo token");
+
+    // Propagate rating commit to BOTH open views:
+    propagate_work_rating_to_views(&[&unrated_sess, &rated_sess], &w1, Some(100))
+        .await
+        .unwrap();
+
+    // 1. W1 MUST be removed from `unrated`, preserving anchor on surviving neighbor W2!
+    let unrated_after = wait_until(&mut u_unrated, |v| {
+        v.phase == ViewPhase::Ready && v.rows.len() == 1
+    })
+    .await;
+    assert_eq!(unrated_after.rows[0].work_id.as_deref(), Some(w2.as_str()));
+    assert_eq!(
+        unrated_after.anchor.as_ref().map(|a| a.row_id.as_str()),
+        Some(w2.as_str()),
+        "anchor must preserve surviving neighbor W2 when W1 leaves `unrated`"
+    );
+
+    // 2. W1 MUST be inserted and resorted to position 0 (100 > 60) in `rated`!
+    let rated_after = wait_until(&mut u_rated, |v| {
+        v.phase == ViewPhase::Ready && v.rows.len() == 2
+    })
+    .await;
+    assert_eq!(rated_after.rows[0].work_id.as_deref(), Some(w1.as_str()));
+    assert_eq!(rated_after.rows[1].work_id.as_deref(), Some(w3.as_str()));
+
+    // 3. Undo rating -> W1 returns to `unrated` and leaves `rated` cleanly!
+    actions
+        .dispatch(ActionIntent::DispatchUndo {
+            new_command_id: "cmd-undo-dual-1".into(),
+            undo_token,
+        })
+        .await
+        .unwrap();
+    let _ = wait_until(&mut u_actions, |v| {
+        v.commands
+            .get("cmd-undo-dual-1")
+            .is_some_and(|c| matches!(c.status, CommandStatus::Succeeded { .. }))
+    })
+    .await;
+    propagate_work_rating_to_views(&[&unrated_sess, &rated_sess], &w1, None)
+        .await
+        .unwrap();
+
+    let unrated_undone = wait_until(&mut u_unrated, |v| {
+        v.phase == ViewPhase::Ready && v.rows.len() == 2
+    })
+    .await;
+    assert!(
+        unrated_undone
+            .rows
+            .iter()
+            .any(|r| r.work_id.as_deref() == Some(w1.as_str()))
+    );
+    let rated_undone = wait_until(&mut u_rated, |v| {
+        v.phase == ViewPhase::Ready && v.rows.len() == 1
+    })
+    .await;
+    assert_eq!(rated_undone.rows[0].work_id.as_deref(), Some(w3.as_str()));
+
+    unrated_sess.close().await.unwrap();
+    rated_sess.close().await.unwrap();
+    actions.close().await.unwrap();
+}
+
+// ============================================================================
+// 18. Offline Sync Status (E01), Reconcile Unknown Classification, & Save-As Retry Idempotency
+// ============================================================================
+
+#[tokio::test]
+async fn live_offline_sync_watermark_reconcile_unknown_and_save_as_retry_idempotency() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_owner_local, local_lib) = open_local_library(&dir, "live-sync-local").await;
+    let (_owner_unsynced, unsynced_remote_lib) = open_local_library(&dir, "live-sync-remote").await;
+
+    let (w1, _, _) = seed_work_with_artifacts(
+        &local_lib,
+        "Offline Rated Work",
+        None,
+        vec![SeededArtifactSpec {
+            title: "o1",
+            media_kind: "image",
+            media_mime: "image/jpeg",
+            page_ordinal: 1,
+            latest_import_ms: Some(DAY_TODAY_MS),
+            first_import_ms: Some(DAY_TODAY_MS),
+            representations: vec![("o1.jpg", "orig", true, 512)],
+        }],
+    )
+    .await;
+
+    // 1. Offline Sync Status (E01): rating receipt feeds LiveConnectionSession, stays PendingSync
+    // against an unsynced remote library, and settles truthfully once watermark dominates!
+    let actions = LiveActionCenter::start(local_lib.clone()).unwrap();
+    let conn = LiveConnectionSession::start(
+        "node-local",
+        "live-sync-local",
+        Capabilities {
+            local_library: true,
+            search_ready: true,
+            ..Capabilities::none()
+        },
+        local_lib.clone(),
+    )
+    .unwrap();
+    let mut act_u = actions.updates();
+    let mut conn_u = conn.updates();
+
+    actions
+        .dispatch(ActionIntent::RateWork {
+            command_id: "cmd-offline-rate".into(),
+            work_id: w1.clone(),
+            binding_id: None,
+            input: WorkRatingInput::Stars { stars: 4 },
+            previous_rating100: None,
+            expected_version: None,
+            active_filter_may_exclude: false,
+        })
+        .await
+        .unwrap();
+    let act_snap = wait_until(&mut act_u, |v| {
+        v.commands
+            .get("cmd-offline-rate")
+            .is_some_and(|c| matches!(c.status, CommandStatus::Succeeded { .. }))
+    })
+    .await;
+    let receipt = match &act_snap.commands["cmd-offline-rate"].status {
+        CommandStatus::Succeeded { receipt } => receipt.as_ref().clone(),
+        _ => unreachable!(),
+    };
+    assert!(conn.record_action_receipt(&receipt, true).await.unwrap());
+    let recorded = wait_until(&mut conn_u, |v| {
+        v.sync_commits.contains_key("cmd-offline-rate")
+    })
+    .await;
+    assert!(matches!(
+        recorded.sync_commits["cmd-offline-rate"].state,
+        SyncCommitState::PendingSync { .. }
+    ));
+
+    // Against an unsynced remote peer -> `settled == false`!
+    let check_unsynced = conn
+        .check_commit_settled("cmd-offline-rate", Some(&unsynced_remote_lib))
+        .await
+        .unwrap();
+    assert!(!check_unsynced.settled);
+    assert!(
+        conn.poll_remote_watermarks(&unsynced_remote_lib)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+
+    // Against a peer whose applied_version dominates local_version -> `settled == true` & promotes to RemoteConfirmed!
+    let check_settled = check_commit_settled(
+        &local_lib,
+        "cmd-offline-rate",
+        receipt.confirmed_version.as_ref(),
+    )
+    .await
+    .unwrap();
+    assert!(check_settled.settled);
+    let confirmed = conn.poll_remote_watermarks(&local_lib).await.unwrap();
+    assert_eq!(confirmed, vec!["cmd-offline-rate".to_owned()]);
+    let synced_snap = wait_until(&mut conn_u, |v| {
+        matches!(
+            v.sync_commits["cmd-offline-rate"].state,
+            SyncCommitState::RemoteConfirmed { .. }
+        )
+    })
+    .await;
+    assert!(synced_snap.remote_confirmed_watermark.is_some());
+
+    // 2. Transient reconciliation errors classify as `ReconcileOutcome::Unknown` (NOT Failed)!
+    assert!(matches!(
+        classify_reconcile_connect_error(ConnectError::unavailable("transient drop")),
+        ReconcileOutcome::Unknown { .. }
+    ));
+    assert!(matches!(
+        classify_reconcile_connect_error(ConnectError::deadline_exceeded("rpc timeout")),
+        ReconcileOutcome::Unknown { .. }
+    ));
+    assert!(matches!(
+        classify_reconcile_connect_error(ConnectError::aborted("conflict")),
+        ReconcileOutcome::Conflict { .. }
+    ));
+    assert!(matches!(
+        classify_reconcile_connect_error(ConnectError::permission_denied("denied")),
+        ReconcileOutcome::ConfirmedFailed { .. }
+    ));
+
+    // 3. Save-As retry idempotency: disconnect after DB write + retry with same `command_id`
+    // creates strictly ONE saved view (exact same UUID, zero duplicates)!
+    let base_spec = preset_spec("rated");
+    let created = local_lib
+        .view_store()
+        .create(new_id(), None, base_spec.clone(), true)
+        .await
+        .unwrap();
+    let source_id = created.created_items[CREATED_VIEW].clone();
+
+    let first_reply = execute_view_editor_work(
+        &local_lib,
+        ViewEditorWork::SaveAsView {
+            command_id: "cmd-save-as-retry-42".into(),
+            source_item_id: Some(source_id.clone()),
+            new_name: "Unique Retry Copy".into(),
+            spec: Box::new(base_spec.clone()),
+        },
+    )
+    .await;
+    let first_id = match first_reply {
+        ViewEditorReply::SavedAs { record, .. } => record.item_id,
+        other => panic!("expected SavedAs, got {other:?}"),
+    };
+
+    // Simulate client disconnect before receiving receipt, then retrying with exact same command_id!
+    let retry_reply = execute_view_editor_work(
+        &local_lib,
+        ViewEditorWork::SaveAsView {
+            command_id: "cmd-save-as-retry-42".into(),
+            source_item_id: Some(source_id),
+            new_name: "Unique Retry Copy".into(),
+            spec: Box::new(base_spec),
+        },
+    )
+    .await;
+    let retry_id = match retry_reply {
+        ViewEditorReply::SavedAs { record, .. } => record.item_id,
+        other => panic!("expected idempotent SavedAs on retry, got {other:?}"),
+    };
+    assert_eq!(first_id, retry_id, "Save-As retry must return the exact same UUID");
+
+    let all_views = local_lib.view_store().list(String::new(), 64).await.unwrap();
+    let matching_count = all_views
+        .entries
+        .iter()
+        .filter(|e| e.spec.name == "Unique Retry Copy")
+        .count();
+    assert_eq!(matching_count, 1, "Save-As retry MUST create strictly ONE saved view");
+
+    actions.close().await.unwrap();
+    conn.close().await.unwrap();
+}
+
+// ============================================================================
+// 19. D06 Batch View: Newly Added Member Highlight on Existing Work & Pending-Sync Context
+// ============================================================================
+
+#[tokio::test]
+async fn live_batch_view_highlights_newly_added_member_on_existing_work_and_surfaces_pending_sync() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_owner, library) = open_local_library(&dir, "live-batch-d06").await;
+
+    // Existing Work gained 1 new image (`f_new`) alongside pre-existing image (`f_old`).
+    let (w1, _, files) = seed_work_with_artifacts(
+        &library,
+        "Existing Work With New Member",
+        None,
+        vec![
+            SeededArtifactSpec {
+                title: "Pre-existing Image",
+                media_kind: "image",
+                media_mime: "image/jpeg",
+                page_ordinal: 1,
+                latest_import_ms: Some(DAY_YESTERDAY_MS),
+                first_import_ms: Some(DAY_YESTERDAY_MS),
+                representations: vec![("old.jpg", "orig", true, 512)],
+            },
+            SeededArtifactSpec {
+                title: "Newly Added Batch Image",
+                media_kind: "image",
+                media_mime: "image/png",
+                page_ordinal: 2,
+                latest_import_ms: Some(DAY_TODAY_MS),
+                first_import_ms: Some(DAY_TODAY_MS),
+                representations: vec![("new-batch.png", "orig", true, 1024)],
+            },
+        ],
+    )
+    .await;
+    let f_new = files[1].clone();
+
+    let (spec, ctx) = build_batch_view_context(
+        "run-batch-d06",
+        std::slice::from_ref(&w1),
+        std::slice::from_ref(&f_new),
+        &["file-still-syncing".into()],
+    )
+    .unwrap();
+    assert!(ctx.has_pending_sync);
+
+    let session = LiveViewSession::start_with_batch_context(
+        "live-batch-d06",
+        spec.clone(),
+        ctx.clone(),
+        library.clone(),
+    )
+    .unwrap();
+    let mut updates = session.updates();
+    session
+        .dispatch(ViewIntent::RequestPage {
+            direction: PageRequestDirection::Initial,
+        })
+        .await
+        .unwrap();
+    let snap = wait_until(&mut updates, |v| v.phase == ViewPhase::Ready).await;
+    assert_eq!(snap.rows.len(), 1);
+    let row = &snap.rows[0];
+    assert_eq!(row.highlighted_member_ids, vec![f_new.clone()]);
+    assert!(row.badges.iter().any(|b| b.key == "batch.new_member"));
+    let snap_ctx = snap.batch_context.as_ref().expect("batch_context must be surfaced");
+    assert!(snap_ctx.has_pending_sync);
+    assert_eq!(snap_ctx.pending_sync_file_ids, vec!["file-still-syncing".to_owned()]);
+
+    // Opening the Batch media sequence on W1 automatically focuses the newly added member `f_new`!
+    let batch_seq = resolve_media_sequence_for_source(
+        &library,
+        "live-batch-d06",
+        1,
+        MediaSequenceSource::Batch {
+            context: Box::new(ctx),
+            spec: Box::new(spec),
+            scope: ItemQueryScope::All,
+            read_version: None,
+        },
+        Some(&w1),
+        None,
+        None,
+        16,
+    )
+    .await
+    .unwrap();
+    assert_eq!(batch_seq.group_index, 0);
+    assert_eq!(
+        batch_seq.member_index, 1,
+        "batch sequence anchor must highlight newly added member index 1"
+    );
+    assert_eq!(
+        batch_seq
+            .window
+            .sequence
+            .get(batch_seq.group_index, batch_seq.member_index)
+            .unwrap()
+            .file_id,
+        f_new
+    );
 
     session.close().await.unwrap();
 }

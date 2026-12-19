@@ -1,7 +1,11 @@
 //! Workspace tabs, 3-state sidebar pinning, pane-tree operations, exact layout solver,
 //! progressive narrow degradation, tab recovery, and dual-playback audio ownership.
 
-use crate::error::{MediaItemKind, PaneId, SplitId, TabId, ViewSessionId};
+use crate::{
+    error::{MediaItemKind, PaneId, SplitId, TabId, UiError, ViewSessionId},
+    media_stage::{MediaOpenTarget, MediaStageSnapshot, PlaybackState},
+    view_session::{BatchViewOpenContext, ViewReference},
+};
 use rust_state::{Context, Feature, Input};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -100,6 +104,17 @@ pub struct ViewPaneContext {
     pub anchor: Option<ViewAnchor>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub search_query: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_context: Option<BatchViewOpenContext>,
+}
+
+impl ViewPaneContext {
+    /// Parse this view pane's `view_id` into an explicit typed `ViewReference`
+    /// (`PersistedItem` UUID vs `BuiltinAlias` vs `Batch`) without ever probing UUID item
+    /// storage with a built-in alias string.
+    pub fn view_reference(&self) -> Result<ViewReference, UiError> {
+        ViewReference::parse(&self.view_id)
+    }
 }
 
 /// State of a library view leaf pane.
@@ -138,6 +153,44 @@ pub struct MediaPaneBinding {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub alias_occurrence: Option<String>,
     pub media_kind: MediaItemKind,
+}
+
+impl From<&MediaOpenTarget> for MediaPaneBinding {
+    fn from(target: &MediaOpenTarget) -> Self {
+        Self {
+            title: target.title.clone(),
+            row_id: target.row_id.clone(),
+            work_id: target.work_id.clone(),
+            artifact_id: target.artifact_id.clone(),
+            binding_id: target.binding_id.clone(),
+            file_id: target.file_id.clone(),
+            expected_hash: target.expected_hash.clone(),
+            expected_size: target.expected_size,
+            alias_occurrence: target.alias_occurrence.clone(),
+            media_kind: target.media_kind,
+        }
+    }
+}
+
+impl MediaStageSnapshot {
+    /// Build a `WorkspaceIntent::UpdateMediaStageState` bridging this stage snapshot's
+    /// active binding, `media_kind`, position, and playback state into `WorkspaceSession` (B04/B05).
+    pub fn to_workspace_stage_update(
+        &self,
+        tab_id: impl Into<String>,
+        activate_audio: bool,
+    ) -> Option<WorkspaceIntent> {
+        let target = self.current_target.as_ref()?;
+        Some(WorkspaceIntent::UpdateMediaStageState {
+            tab_id: tab_id.into(),
+            pane_id: self.pane_id.clone(),
+            binding: Some(MediaPaneBinding::from(target)),
+            media_kind: target.media_kind,
+            position_ms: self.position_ms,
+            is_playing: matches!(self.playback_state, PlaybackState::Playing),
+            activate_audio,
+        })
+    }
 }
 
 /// State of a media player leaf pane.
@@ -1113,6 +1166,20 @@ pub enum WorkspaceIntent {
         pane_id: PaneId,
         media_kind: MediaItemKind,
     },
+    /// Synchronize full media stage state (binding, `media_kind`, position, playback, and optional
+    /// audio activation) whenever `MediaStageSession` steps between items (e.g. `Image <-> Video`)
+    /// or pauses/resumes, updating audio ownership and persisting video binding + pause position (B04/B05).
+    UpdateMediaStageState {
+        tab_id: TabId,
+        pane_id: PaneId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        binding: Option<MediaPaneBinding>,
+        media_kind: MediaItemKind,
+        position_ms: u64,
+        is_playing: bool,
+        #[serde(default)]
+        activate_audio: bool,
+    },
     /// Focus a pane. Focusing a list/view pane NEVER transfers `active_audio_pane_id`.
     FocusPane {
         tab_id: TabId,
@@ -1450,6 +1517,16 @@ impl WorkspaceSession {
 
     pub fn tab(&self, tab_id: &str) -> Option<&WorkspaceTab> {
         self.tabs.get(tab_id)
+    }
+
+    /// Parse the primary view reference of `tab_id` into an explicit typed `ViewReference`.
+    pub fn view_reference_for_tab(&self, tab_id: &str) -> Option<Result<ViewReference, UiError>> {
+        let tab = self.tabs.get(tab_id)?;
+        let raw_view_id = match &tab.kind {
+            TabKind::Independent { view_id } => view_id.as_str(),
+            TabKind::Split { source_view_id, .. } => source_view_id.as_str(),
+        };
+        Some(ViewReference::parse(raw_view_id))
     }
 
     pub fn active_audio_pane_id(&self) -> Option<&str> {
@@ -2077,12 +2154,24 @@ impl Feature for WorkspaceSession {
                     position_ms,
                     is_playing,
                 } => {
+                    let mut became_playing_audio = false;
+                    let mut became_paused = false;
                     if let Some(tab) = self.tabs.get_mut(tab_id)
                         && let Some(media) =
                             tab.root.find_pane_mut(pane_id).and_then(Pane::as_media_mut)
                     {
+                        let was_playing = media.is_playing;
+                        let supports_audio = media.media_kind().supports_audio();
                         media.position_ms = *position_ms;
-                        media.is_playing = *is_playing;
+                        media.is_playing = *is_playing && supports_audio;
+                        became_playing_audio = !was_playing && media.is_playing && supports_audio;
+                        became_paused = was_playing && !media.is_playing;
+                    }
+                    if became_playing_audio {
+                        self.activate_audio_inner(tab_id, pane_id, cx);
+                    }
+                    if became_paused {
+                        self.persist_snapshot(cx);
                     }
                 }
                 WorkspaceIntent::UpdateMediaKind {
@@ -2090,12 +2179,22 @@ impl Feature for WorkspaceSession {
                     pane_id,
                     media_kind,
                 } => {
+                    let mut changed = false;
+                    let mut playing_audio = false;
                     if let Some(tab) = self.tabs.get_mut(tab_id)
                         && let Some(media) =
                             tab.root.find_pane_mut(pane_id).and_then(Pane::as_media_mut)
-                        && let Some(binding) = &mut media.binding
                     {
-                        binding.media_kind = *media_kind;
+                        if let Some(binding) = &mut media.binding {
+                            changed = binding.media_kind != *media_kind;
+                            binding.media_kind = *media_kind;
+                        }
+                        if !media_kind.supports_audio() {
+                            media.is_playing = false;
+                            media.was_playing_before_leave = false;
+                        } else {
+                            playing_audio = media.is_playing;
+                        }
                     }
                     if !media_kind.supports_audio() {
                         cx.run(WorkspaceWork::StopAudioTrack {
@@ -2108,6 +2207,94 @@ impl Feature for WorkspaceSession {
                                 active_pane_id: None,
                             });
                         }
+                    } else if playing_audio {
+                        self.activate_audio_inner(tab_id, pane_id, cx);
+                    }
+                    if changed {
+                        self.persist_snapshot(cx);
+                    }
+                }
+                WorkspaceIntent::UpdateMediaStageState {
+                    tab_id,
+                    pane_id,
+                    binding,
+                    media_kind,
+                    position_ms,
+                    is_playing,
+                    activate_audio,
+                } => {
+                    let mut found = false;
+                    let mut should_persist = false;
+                    let mut became_playing = false;
+                    let mut kind_changed = false;
+                    if let Some(tab) = self.tabs.get_mut(tab_id) {
+                        let is_split = matches!(tab.kind, TabKind::Split { .. });
+                        let mut new_tab_title = None;
+                        if let Some(media) =
+                            tab.root.find_pane_mut(pane_id).and_then(Pane::as_media_mut)
+                        {
+                            found = true;
+                            let prev_kind = media.media_kind();
+                            let prev_playing = media.is_playing;
+                            let prev_position = media.position_ms;
+                            let binding_changed = match binding {
+                                Some(next_raw) => {
+                                    let mut next = next_raw.clone();
+                                    next.media_kind = *media_kind;
+                                    let diff = media.binding.as_ref() != Some(&next);
+                                    if diff && is_split {
+                                        new_tab_title = Some(next.title.clone());
+                                    }
+                                    media.binding = Some(next);
+                                    diff
+                                }
+                                None => {
+                                    if let Some(existing) = &mut media.binding {
+                                        let diff = existing.media_kind != *media_kind;
+                                        existing.media_kind = *media_kind;
+                                        diff
+                                    } else {
+                                        false
+                                    }
+                                }
+                            };
+                            kind_changed = prev_kind != *media_kind;
+                            media.position_ms = *position_ms;
+                            if media_kind.supports_audio() {
+                                media.is_playing = *is_playing;
+                                became_playing = !prev_playing && *is_playing;
+                            } else {
+                                media.is_playing = false;
+                                media.was_playing_before_leave = false;
+                            }
+                            let paused_position_changed =
+                                !media.is_playing && (prev_playing || prev_position != *position_ms);
+                            should_persist =
+                                binding_changed || kind_changed || paused_position_changed;
+                        }
+                        if let Some(title) = new_tab_title {
+                            tab.title = title;
+                        }
+                    }
+                    if !found {
+                        return;
+                    }
+                    if !media_kind.supports_audio() {
+                        cx.run(WorkspaceWork::StopAudioTrack {
+                            pane_id: pane_id.clone(),
+                        });
+                        if self.active_audio_pane_id.as_deref() == Some(pane_id.as_str()) {
+                            let prev = self.active_audio_pane_id.take();
+                            cx.fact(WorkspaceFact::AudioOwnerChanged {
+                                previous_pane_id: prev,
+                                active_pane_id: None,
+                            });
+                        }
+                    } else if *activate_audio || became_playing || (*is_playing && kind_changed) {
+                        self.activate_audio_inner(tab_id, pane_id, cx);
+                    }
+                    if should_persist {
+                        self.persist_snapshot(cx);
                     }
                 }
                 WorkspaceIntent::FocusPane { tab_id, pane_id } => {

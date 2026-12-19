@@ -12,34 +12,61 @@ use std::collections::BTreeSet;
 use trove_core::library::{
     ItemVersion,
     views::{
-        ActionRegistry, AppPredicate, FieldOp, FieldRegistry, MountDiffPreview, OrderDirection,
-        OrderKind, ScopedOrder, TimeRangePredicate, ViewActionSpec, ViewFieldDisplay, ViewLayout,
-        ViewMountSpec, ViewPresentation, ViewRecord, ViewSource, ViewSourceKind, ViewSpec,
-        generate_random_seed, validate_view_spec,
+        ActionCategory as RegistryActionCategory, ActionRegistry, AppPredicate, FieldOp,
+        FieldRegistry, MountDiffPreview, OrderDirection, OrderKind, ScopedOrder,
+        TimeRangePredicate, ViewActionSpec, ViewFieldDisplay, ViewLayout, ViewMountSpec,
+        ViewPresentation, ViewRecord, ViewSource, ViewSourceKind, ViewSpec, generate_random_seed,
+        validate_view_spec,
     },
 };
 
 /// Editor authorization flags used to reject unauthorized fields/actions before save (A05, F03).
+///
+/// Defaults to least-privilege library-only permissions (`can_publish_mounts: false`,
+/// `allow_management_actions: false`, no `management.*` grants) so callers without explicit
+/// management authorization can never bind management actions or publish mounts by default.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EditorPermissions {
     pub can_write_views: bool,
     pub can_publish_mounts: bool,
+    #[serde(default)]
+    pub allow_management_actions: bool,
     pub granted_action_permissions: BTreeSet<String>,
     pub denied_field_keys: BTreeSet<String>,
 }
 
+/// Alias exposing editor permissions under capability terminology for FFI/host callers.
+pub type EditorCapabilities = EditorPermissions;
+
 impl Default for EditorPermissions {
     fn default() -> Self {
-        Self::full_local()
+        Self::library_only()
     }
 }
 
 impl EditorPermissions {
+    /// Least-privilege default for a library-authorized session without management authorization.
+    pub fn library_only() -> Self {
+        Self {
+            can_write_views: true,
+            can_publish_mounts: false,
+            allow_management_actions: false,
+            granted_action_permissions: ["library.read", "library.write", "view.write"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
+            denied_field_keys: BTreeSet::new(),
+        }
+    }
+
+    /// Full local permissions including mount publication and management actions.
+    /// Construct only when explicit management authorization is present.
     pub fn full_local() -> Self {
         Self {
             can_write_views: true,
             can_publish_mounts: true,
+            allow_management_actions: true,
             granted_action_permissions: [
                 "library.read",
                 "library.write",
@@ -54,10 +81,36 @@ impl EditorPermissions {
         }
     }
 
+    /// Derive least-privilege editor permissions directly from live connection capabilities.
+    pub fn from_capabilities(
+        caps: crate::connection::Capabilities,
+        can_write_views: bool,
+        can_publish_mounts: bool,
+    ) -> Self {
+        let has_management = caps.local_management || caps.remote_management;
+        let mut granted: BTreeSet<String> = ["library.read"].into_iter().map(str::to_owned).collect();
+        if can_write_views {
+            granted.insert("library.write".into());
+            granted.insert("view.write".into());
+        }
+        if has_management {
+            granted.insert("management.read".into());
+            granted.insert("management.write".into());
+        }
+        Self {
+            can_write_views,
+            can_publish_mounts: can_publish_mounts && has_management,
+            allow_management_actions: has_management,
+            granted_action_permissions: granted,
+            denied_field_keys: BTreeSet::new(),
+        }
+    }
+
     pub fn read_only() -> Self {
         Self {
             can_write_views: false,
             can_publish_mounts: false,
+            allow_management_actions: false,
             granted_action_permissions: ["library.read"].into_iter().map(str::to_owned).collect(),
             denied_field_keys: BTreeSet::new(),
         }
@@ -310,8 +363,14 @@ pub enum ViewEditorIntent {
         resolved_spec: Box<ViewSpec>,
     },
     /// Save an independent copy under a new ID, stripping `mount`/publish and opening an Unpinned tab.
+    ///
+    /// When `command_id` is omitted, `ViewEditorSession` assigns one idempotent command ID and
+    /// reuses it across retries of the same Save-As draft so disconnect-after-commit never creates
+    /// duplicate saved views (F03).
     SaveAs {
         new_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        command_id: Option<String>,
     },
     /// Discard isolated draft and cancel any in-flight preview cleanly.
     Cancel,
@@ -334,6 +393,7 @@ pub enum ViewEditorWork {
         enabled: bool,
     },
     SaveAsView {
+        command_id: String,
         source_item_id: Option<String>,
         new_name: String,
         spec: Box<ViewSpec>,
@@ -441,6 +501,9 @@ pub struct ViewEditorSession {
     last_successful_preview: Option<MountPreviewProof>,
     confirmed_mount: Option<(Option<String>, Option<ItemVersion>)>,
     last_rerandomized_scope: Option<Vec<String>>,
+    /// Retained `(command_id, new_name, normalized_spec)` for idempotent Save-As retries
+    /// across transport disconnects or timeouts (F03).
+    pending_save_as_command: Option<(String, String, ViewSpec)>,
     preview_slot: Option<TaskId>,
     save_slot: Option<TaskId>,
 }
@@ -470,6 +533,7 @@ impl ViewEditorSession {
             last_successful_preview: None,
             confirmed_mount: None,
             last_rerandomized_scope: None,
+            pending_save_as_command: None,
             preview_slot: None,
             save_slot: None,
         };
@@ -501,6 +565,7 @@ impl ViewEditorSession {
             last_successful_preview: None,
             confirmed_mount: None,
             last_rerandomized_scope: None,
+            pending_save_as_command: None,
             preview_slot: None,
             save_slot: None,
         };
@@ -577,6 +642,58 @@ impl ViewEditorSession {
         impact
     }
 
+    fn validate_fields_and_actions(&self, spec: &ViewSpec, errors: &mut Vec<String>) {
+        // Enforce permission checks on denied fields and bound actions (A05, F03).
+        let actions_reg = ActionRegistry::builtin();
+        for f in &spec.presentation.fields {
+            if self.permissions.denied_field_keys.contains(&f.key) {
+                errors.push(format!(
+                    "permission denied for presentation field `{}`",
+                    f.key
+                ));
+            }
+        }
+        for key in &spec.presentation.inspector {
+            if self.permissions.denied_field_keys.contains(key) {
+                errors.push(format!("permission denied for inspector field `{key}`"));
+            }
+        }
+        if let Some(pred) = &spec.query.predicate {
+            let mut pred_fields = Vec::new();
+            collect_all_predicate_fields(pred, &mut pred_fields);
+            for key in pred_fields {
+                if self.permissions.denied_field_keys.contains(&key) {
+                    errors.push(format!("permission denied for filter field `{key}`"));
+                }
+            }
+        }
+        for act in &spec.actions {
+            if let Some(desc) = actions_reg.get(&act.key) {
+                let is_management_action = matches!(
+                    desc.category,
+                    RegistryActionCategory::ManagementConfig | RegistryActionCategory::JobControl
+                ) || desc.required_permission.starts_with("management.");
+                if is_management_action && !self.permissions.allow_management_actions {
+                    errors.push(format!(
+                        "permission denied for management action `{}` (management authorization required)",
+                        act.key
+                    ));
+                } else if !self
+                    .permissions
+                    .granted_action_permissions
+                    .contains(desc.required_permission)
+                {
+                    errors.push(format!(
+                        "permission denied for action `{}` (requires `{}`)",
+                        act.key, desc.required_permission
+                    ));
+                }
+            } else {
+                errors.push(format!("unregistered action `{}`", act.key));
+            }
+        }
+    }
+
     fn recompute_validation(&mut self) {
         self.validation_errors.clear();
         self.invalidated_order_indices = self
@@ -594,51 +711,9 @@ impl ViewEditorSession {
             self.validation_errors.push(err.to_string());
         }
 
-        // Enforce permission checks on denied fields, actions, and mount publish (A05, F03).
-        let actions_reg = ActionRegistry::builtin();
-        for f in &self.draft.presentation.fields {
-            if self.permissions.denied_field_keys.contains(&f.key) {
-                self.validation_errors.push(format!(
-                    "permission denied for presentation field `{}`",
-                    f.key
-                ));
-            }
-        }
-        for key in &self.draft.presentation.inspector {
-            if self.permissions.denied_field_keys.contains(key) {
-                self.validation_errors.push(format!(
-                    "permission denied for inspector field `{key}`"
-                ));
-            }
-        }
-        if let Some(pred) = &self.draft.query.predicate {
-            let mut pred_fields = Vec::new();
-            collect_all_predicate_fields(pred, &mut pred_fields);
-            for key in pred_fields {
-                if self.permissions.denied_field_keys.contains(&key) {
-                    self.validation_errors.push(format!(
-                        "permission denied for filter field `{key}`"
-                    ));
-                }
-            }
-        }
-        for act in &self.draft.actions {
-            if let Some(desc) = actions_reg.get(&act.key) {
-                if !self
-                    .permissions
-                    .granted_action_permissions
-                    .contains(desc.required_permission)
-                {
-                    self.validation_errors.push(format!(
-                        "permission denied for action `{}` (requires `{}`)",
-                        act.key, desc.required_permission
-                    ));
-                }
-            } else {
-                self.validation_errors
-                    .push(format!("unregistered action `{}`", act.key));
-            }
-        }
+        let mut perm_errors = Vec::new();
+        self.validate_fields_and_actions(&self.draft, &mut perm_errors);
+        self.validation_errors.extend(perm_errors);
 
         let orig_digest = self.baseline_mount_digest();
         let draft_digest = self.draft.mount_plan_digest();
@@ -1247,18 +1322,46 @@ impl Feature for ViewEditorSession {
                     self.phase = ViewEditorPhase::Editing;
                     let _ = self.validate_and_dispatch_save(command_id.clone(), cx);
                 }
-                ViewEditorIntent::SaveAs { new_name } => {
+                ViewEditorIntent::SaveAs {
+                    new_name,
+                    command_id,
+                } => {
                     let copy_spec = self.build_save_as_spec(new_name.clone());
+                    let mut errors = Vec::new();
                     if let Err(err) = validate_view_spec(&copy_spec) {
-                        cx.fact(ViewEditorFact::ValidationBlocked {
-                            errors: vec![err.to_string()],
-                        });
+                        errors.push(err.to_string());
+                    }
+                    self.validate_fields_and_actions(&copy_spec, &mut errors);
+                    if !errors.is_empty() {
+                        cx.fact(ViewEditorFact::ValidationBlocked { errors });
                         return;
                     }
+                    let explicit_cmd = command_id
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned);
+                    let chosen_command_id = if let Some(cmd) = explicit_cmd {
+                        self.pending_save_as_command =
+                            Some((cmd.clone(), new_name.clone(), copy_spec.clone()));
+                        cmd
+                    } else if let Some((existing_cmd, existing_name, existing_spec)) =
+                        &self.pending_save_as_command
+                        && existing_name == new_name
+                        && existing_spec == &copy_spec
+                    {
+                        existing_cmd.clone()
+                    } else {
+                        let cmd = format!("trove:view:save-as:{}", uuid::Uuid::now_v7());
+                        self.pending_save_as_command =
+                            Some((cmd.clone(), new_name.clone(), copy_spec.clone()));
+                        cmd
+                    };
                     self.phase = ViewEditorPhase::Saving;
                     cx.run_latest(
                         &mut self.save_slot,
                         ViewEditorWork::SaveAsView {
+                            command_id: chosen_command_id,
                             source_item_id: self.original_item_id.clone(),
                             new_name: new_name.clone(),
                             spec: Box::new(copy_spec),
@@ -1273,6 +1376,7 @@ impl Feature for ViewEditorSession {
                     self.in_flight_preview = None;
                     self.last_successful_preview = None;
                     self.confirmed_mount = None;
+                    self.pending_save_as_command = None;
                     self.phase = ViewEditorPhase::Cancelled;
                     cx.fact(ViewEditorFact::Cancelled);
                 }
@@ -1388,6 +1492,7 @@ impl Feature for ViewEditorSession {
                         return;
                     }
                     self.save_slot = None;
+                    self.pending_save_as_command = None;
                     self.phase = ViewEditorPhase::Saved;
                     cx.fact(ViewEditorFact::SavedAsNewView {
                         item_id: record.item_id.clone(),

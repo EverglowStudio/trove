@@ -7,12 +7,22 @@ pub mod library;
 pub mod management;
 
 pub use library::{
-    ActionSnapshot, LiveActionCenter, LiveInspectorSession, LiveViewEditorSession, LiveViewSession,
-    build_media_sequence_from_page, collect_requested_display_fields, execute_action_work,
-    execute_action_work_with_store, execute_inspector_work, execute_view_editor_work,
-    execute_view_work, project_directory_page_to_rows, project_query_page_to_resident,
-    project_query_page_to_resident_with_fields, project_search_page_to_resident,
-    read_consistent_view_record,
+    ActionSnapshot, CommitSettlementCheck, LiveActionCenter, LiveConnectionSession,
+    LiveInspectorSession, LiveViewEditorSession, LiveViewSession, ResolvedMediaSequenceAnchor,
+    ResolvedViewReference, SequenceBoundaryPage, SyncWatermarkSnapshot,
+    build_media_sequence_from_page, check_commit_settled, classify_reconcile_connect_error,
+    collect_requested_display_fields, connection_intent_for_action_receipt,
+    connection_intent_for_view_save, execute_action_work, execute_action_work_with_store,
+    execute_connection_work, execute_inspector_work, execute_view_editor_work, execute_view_work,
+    fetch_media_sequence_boundary, fulfill_media_stage_boundary_request,
+    hydrate_search_page_to_resident, item_version_dominates, list_persisted_views,
+    project_directory_page_to_rows, project_query_page_to_resident,
+    project_query_page_to_resident_with_context, project_query_page_to_resident_with_fields,
+    project_search_page_to_resident, propagate_rerandomize_to_sibling_views,
+    propagate_work_rating_to_views, query_library_sync_watermark,
+    query_remote_watermark_confirmation, query_view_page_prefer_store, read_consistent_view_record,
+    resolve_media_sequence_for_source, resolve_similar_cluster_members_prefer_store,
+    resolve_view_reference, resolve_work_members_prefer_store,
 };
 #[cfg(not(target_arch = "wasm32"))]
 pub use management::{

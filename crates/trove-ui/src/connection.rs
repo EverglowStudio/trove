@@ -76,6 +76,17 @@ pub enum SyncCommitState {
     },
 }
 
+impl SyncCommitState {
+    pub fn local_version(&self) -> &ItemVersion {
+        match self {
+            Self::LocalSaved { local_version }
+            | Self::PendingSync { local_version }
+            | Self::RemoteConfirmed { local_version, .. }
+            | Self::Conflict { local_version, .. } => local_version,
+        }
+    }
+}
+
 /// Tracked commit entry stored by `ConnectionSession`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -247,6 +258,16 @@ pub enum ConnectionFact {
         route_generation: u64,
         workspace_id: String,
     },
+    LocalCommitRecorded {
+        commit_id: String,
+        #[serde(with = "crate::item_version_serde")]
+        local_version: ItemVersion,
+        remote_sync_configured: bool,
+    },
+    RemoteWatermarkConfirmed {
+        commit_ids: Vec<String>,
+        watermark: String,
+    },
     RemoteWatermarkRejected {
         reason: String,
     },
@@ -311,6 +332,21 @@ impl ConnectionSession {
 
     pub fn capabilities(&self) -> Capabilities {
         self.capabilities
+    }
+
+    /// Return all tracked commits that have not yet received remote confirmation
+    /// (`LocalSaved` or `PendingSync`).
+    pub fn unconfirmed_commits(&self) -> BTreeMap<String, SyncCommitRecord> {
+        self.sync_commits
+            .iter()
+            .filter(|(_, rec)| {
+                matches!(
+                    rec.state,
+                    SyncCommitState::LocalSaved { .. } | SyncCommitState::PendingSync { .. }
+                )
+            })
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
     }
 
     fn invalidate_route_inner(
@@ -459,7 +495,11 @@ impl Feature for ConnectionSession {
                         out.push(ConnectionMetric::Disconnected);
                     }
                 }
-                ConnectionFact::RemoteWatermarkRejected { .. } => {}
+                ConnectionFact::RemoteWatermarkConfirmed { .. } => {
+                    out.push(ConnectionMetric::RemoteWatermarkConfirmed);
+                }
+                ConnectionFact::LocalCommitRecorded { .. }
+                | ConnectionFact::RemoteWatermarkRejected { .. } => {}
             }
         }
         out
@@ -542,6 +582,11 @@ impl Feature for ConnectionSession {
                             updated_at_ms: cx.now_ms(),
                         },
                     );
+                    cx.fact(ConnectionFact::LocalCommitRecorded {
+                        commit_id: commit_id.clone(),
+                        local_version: local_version.clone(),
+                        remote_sync_configured: *remote_sync_configured,
+                    });
                 }
                 ConnectionIntent::MarkPendingSync { commit_id } => {
                     if let Some(record) = self.sync_commits.get_mut(commit_id)
@@ -568,6 +613,7 @@ impl Feature for ConnectionSession {
                     }
                     self.remote_confirmed_watermark = Some(trimmed.to_owned());
                     let now = cx.now_ms();
+                    let mut confirmed = Vec::new();
                     for commit_id in commit_ids {
                         if let Some(record) = self.sync_commits.get_mut(commit_id) {
                             let local_version = match &record.state {
@@ -584,9 +630,14 @@ impl Feature for ConnectionSession {
                                     confirmed_watermark: trimmed.to_owned(),
                                 };
                                 record.updated_at_ms = now;
+                                confirmed.push(commit_id.clone());
                             }
                         }
                     }
+                    cx.fact(ConnectionFact::RemoteWatermarkConfirmed {
+                        commit_ids: confirmed,
+                        watermark: trimmed.to_owned(),
+                    });
                 }
                 ConnectionIntent::RecordSyncConflict {
                     commit_id,

@@ -105,6 +105,7 @@ fn sample_row(id: &str, work_id: Option<&str>, rating100: Option<i64>, is_dir: b
                 duration_ms: Some(12_000),
             })
         },
+        highlighted_member_ids: Vec::new(),
         available_actions: vec![AvailableAction {
             key: "work.rate".into(),
             scope: ActionScope::Row,
@@ -2016,6 +2017,7 @@ fn view_editor_isolated_draft_validation_mount_confirm_occ_and_save_as() {
 
     // SaveAs strips mount and emits SavedAsNewView { open_unpinned_tab: true }!
     let save_as = store.send(ViewEditorIntent::SaveAs {
+        command_id: None,
         new_name: "My Random Copy".into(),
     });
     let save_as_tid = match &save_as.step.effects[0] {
@@ -2617,6 +2619,7 @@ fn management_subscription_ops_groups_run_now_and_paid_sync() {
                 revision: 1,
                 draft: good_draft,
                 next_check_at_ms: Some(1_000_000),
+                next_run_at_ms: Some(1_000_000),
                 blocked_reason: None,
                 effective_route: EffectiveRouteDisplay {
                     source: EffectiveRouteSource::SubscriptionConfig,
@@ -2751,6 +2754,8 @@ fn management_subscription_ops_groups_run_now_and_paid_sync() {
                     is_expired: false,
                     can_apply_pause_missing: false,
                     incomplete_reason: Some("page truncated".into()),
+                    indeterminate_count: 0,
+                    warnings: Vec::new(),
                     items: Vec::new(),
                     added_count: 2,
                     existing_count: 1,
@@ -3244,7 +3249,7 @@ fn view_editor_published_mount_permission_confirmation_and_conflict_rebase_gates
     // a matching successful preview BEFORE `ConfirmMountChanges` succeeds.
     let mut new_auth = Store::new(ViewEditorSession::for_new_spec(
         new_spec.clone(),
-        EditorPermissions::default(),
+        EditorPermissions::full_local(),
     ));
     assert!(new_auth.state().view().mount_plan_changed);
     assert!(new_auth.state().view().mount_confirmation_required);
@@ -3366,7 +3371,7 @@ fn view_editor_published_mount_permission_confirmation_and_conflict_rebase_gates
     let mut existing = Store::new(ViewEditorSession::from_record(
         &record,
         Some(ver(5)),
-        EditorPermissions::default(),
+        EditorPermissions::full_local(),
     ));
     let _ = existing.send(ViewEditorIntent::SetMount {
         mount: Some(Box::new(published_mount.clone())),
@@ -4602,6 +4607,7 @@ fn subscriptions_run_now_failure_refresh_persistence_and_mismatched_receipt() {
         revision: 5,
         draft: sample_subscription_draft("provider-a", acct, "creator-rn"),
         next_check_at_ms: None,
+        next_run_at_ms: None,
         blocked_reason: None,
         effective_route: EffectiveRouteDisplay {
             source: EffectiveRouteSource::SubscriptionConfig,
@@ -4781,6 +4787,8 @@ fn subscriptions_paid_sync_preview_clear_binding_and_non_replaceable_apply() {
         is_expired: false,
         can_apply_pause_missing: false,
         incomplete_reason: None,
+        indeterminate_count: 0,
+        warnings: Vec::new(),
         items: Vec::new(),
         added_count: 1,
         existing_count: 0,
@@ -5930,6 +5938,7 @@ fn management_ops_exposes_authoritative_eligibility_and_batch_counts() {
                 revision: 2,
                 draft: sample_subscription_draft("provider-a", acct, "creator-1"),
                 next_check_at_ms: None,
+                next_run_at_ms: None,
                 blocked_reason: None,
                 effective_route: EffectiveRouteDisplay {
                     source: EffectiveRouteSource::SubscriptionConfig,
@@ -6034,6 +6043,8 @@ fn management_ops_exposes_authoritative_eligibility_and_batch_counts() {
                     is_expired: false,
                     can_apply_pause_missing: false,
                     incomplete_reason: None,
+                    indeterminate_count: 0,
+                    warnings: Vec::new(),
                     items: Vec::new(),
                     added_count: 1,
                     existing_count: 0,
@@ -6258,6 +6269,1062 @@ fn activity_focus_or_load_job_fetches_absent_job_and_expands_it() {
         } if run_command_id == "job-offpage-42"
     )));
 }
+
+// ============================================================================
+// 19. Queued Write Capability Downgrade (P0-3) & ReconcileOutcome::Unknown
+// ============================================================================
+
+#[test]
+fn action_center_queued_write_rejected_on_read_only_downgrade_while_in_flight_reconciles() {
+    let mut store = Store::new(ActionCenter::new());
+
+    // Queue two different ratings for the SAME Work:
+    // cmd-1 dispatches immediately (`Pending`); cmd-2 queues behind it (`Queued`).
+    let q1 = store.send(ActionIntent::RateWork {
+        command_id: "cmd-rate-1".into(),
+        work_id: "w-downgrade".into(),
+        binding_id: None,
+        input: WorkRatingInput::Stars { stars: 4 },
+        previous_rating100: None,
+        expected_version: Some(ver(1)),
+        active_filter_may_exclude: false,
+    });
+    let cmd1_tid = match &q1.step.effects[0] {
+        Effect::Run {
+            id,
+            work: ActionWork::ExecuteWorkRating { command_id, .. },
+        } if command_id == "cmd-rate-1" => *id,
+        other => panic!("expected ExecuteWorkRating for cmd-rate-1, got {other:?}"),
+    };
+
+    let q2 = store.send(ActionIntent::RateWork {
+        command_id: "cmd-rate-2".into(),
+        work_id: "w-downgrade".into(),
+        binding_id: None,
+        input: WorkRatingInput::Stars { stars: 5 },
+        previous_rating100: Some(80),
+        expected_version: Some(ver(1)),
+        active_filter_may_exclude: false,
+    });
+    assert!(
+        q2.step.effects.is_empty(),
+        "second rating for same work must wait in queue"
+    );
+    assert_eq!(
+        q2.view.commands["cmd-rate-2"].status,
+        CommandStatus::Queued
+    );
+
+    // Downgrade capability to read-only BEFORE cmd-1 completes:
+    // - cmd-2 (Queued, not yet dispatched) MUST be rejected with PermissionDenied before write layer!
+    // - cmd-1 (already Pending in flight) MUST remain eligible for completion/reconciliation!
+    let downgraded = store.send(ActionIntent::SetReadOnlyCeiling { read_only: true });
+    assert!(
+        downgraded.step.effects.is_empty(),
+        "read-only downgrade must NEVER dispatch cmd-rate-2 to write layer"
+    );
+    assert!(downgraded.step.facts.iter().any(|f| matches!(
+        f,
+        ActionFact::CommandRejected {
+            command_id,
+            error,
+            ..
+        } if command_id == "cmd-rate-2" && error.code == UiErrorCode::PermissionDenied
+    )));
+    assert!(matches!(
+        &downgraded.view.commands["cmd-rate-2"].status,
+        CommandStatus::Failed { error } if error.code == UiErrorCode::PermissionDenied
+    ));
+    assert_eq!(
+        downgraded.view.commands["cmd-rate-1"].status,
+        CommandStatus::Pending,
+        "already-in-flight cmd-rate-1 must remain active for completion/reconciliation"
+    );
+
+    // First command fails with a valid version -> queue drains WITHOUT executing cmd-rate-2!
+    let fail1 = store.receive(
+        cmd1_tid,
+        ActionReply::Failed {
+            command_id: "cmd-rate-1".into(),
+            error: UiError::version_changed("stale expected_version"),
+        },
+    );
+    assert!(
+        !fail1.step.effects.iter().any(|e| matches!(
+            e,
+            Effect::Run {
+                work: ActionWork::ExecuteWorkRating { command_id, .. },
+                ..
+            } if command_id == "cmd-rate-2"
+        )),
+        "cmd-rate-2 must NEVER reach the write layer even after cmd-rate-1 settles"
+    );
+    assert!(matches!(
+        &fail1.view.commands["cmd-rate-1"].status,
+        CommandStatus::Failed { error } if error.code == UiErrorCode::VersionChanged
+    ));
+
+    // Now test in-flight command reconciling cleanly under read-only ceiling + transient Unknown:
+    let _ = store.send(ActionIntent::SetReadOnlyCeiling { read_only: false });
+    let q3 = store.send(ActionIntent::RateWork {
+        command_id: "cmd-inflight-recon".into(),
+        work_id: "w-recon".into(),
+        binding_id: None,
+        input: WorkRatingInput::Stars { stars: 3 },
+        previous_rating100: None,
+        expected_version: Some(ver(2)),
+        active_filter_may_exclude: false,
+    });
+    assert!(matches!(
+        &q3.step.effects[0],
+        Effect::Run {
+            work: ActionWork::ExecuteWorkRating { command_id, .. },
+            ..
+        } if command_id == "cmd-inflight-recon"
+    ));
+
+    // Queue a second write on w-recon, then interrupt connection AND switch to read_only: true!
+    let _ = store.send(ActionIntent::RateWork {
+        command_id: "cmd-blocked-behind-recon".into(),
+        work_id: "w-recon".into(),
+        binding_id: None,
+        input: WorkRatingInput::Stars { stars: 5 },
+        previous_rating100: Some(60),
+        expected_version: Some(ver(2)),
+        active_filter_may_exclude: false,
+    });
+    let _ = store.send(ActionIntent::ConnectionInterrupted {
+        reason: "offline".into(),
+    });
+    let ro = store.send(ActionIntent::SetReadOnlyCeiling { read_only: true });
+    assert!(matches!(
+        &ro.view.commands["cmd-blocked-behind-recon"].status,
+        CommandStatus::Failed { error } if error.code == UiErrorCode::PermissionDenied
+    ));
+    assert!(matches!(
+        &ro.view.commands["cmd-inflight-recon"].status,
+        CommandStatus::UnknownAwaitingReconcile { .. }
+    ));
+
+    // Reconcile under read_only: true -> transient ReconcileOutcome::Unknown keeps entity held
+    // and preserves the EXACT original command_id for retry!
+    let rec1 = store.send(ActionIntent::ReconcilePending);
+    let rec1_tid = rec1
+        .step
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Run {
+                id,
+                work: ActionWork::ReconcileCommand { command_id, .. },
+            } if command_id == "cmd-inflight-recon" => Some(*id),
+            _ => None,
+        })
+        .expect("in-flight UnknownAwaitingReconcile command must remain reconcilable under read-only");
+    let still_unknown = store.receive(
+        rec1_tid,
+        ActionReply::Reconciled {
+            command_id: "cmd-inflight-recon".into(),
+            outcome: ReconcileOutcome::Unknown {
+                reason: "temporary network timeout".into(),
+            },
+        },
+    );
+    assert!(matches!(
+        &still_unknown.view.commands["cmd-inflight-recon"].status,
+        CommandStatus::UnknownAwaitingReconcile { .. }
+    ));
+    assert_eq!(
+        still_unknown
+            .view
+            .active_by_entity
+            .get("w-recon")
+            .map(String::as_str),
+        Some("cmd-inflight-recon"),
+        "transient Unknown must keep entity queue held"
+    );
+
+    // Retry reconciliation succeeds -> receipt confirmed cleanly under read-only ceiling!
+    let rec2 = store.send(ActionIntent::ReconcilePending);
+    let rec2_tid = rec2
+        .step
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Run {
+                id,
+                work: ActionWork::ReconcileCommand { command_id, .. },
+            } if command_id == "cmd-inflight-recon" => Some(*id),
+            _ => None,
+        })
+        .expect("retry reconciliation must preserve original command_id");
+    let settled = store.receive(
+        rec2_tid,
+        ActionReply::Reconciled {
+            command_id: "cmd-inflight-recon".into(),
+            outcome: ReconcileOutcome::ConfirmedSucceeded {
+                receipt: Box::new(CommandReceipt {
+                    command_id: "cmd-inflight-recon".into(),
+                    confirmed_version: Some(ver(3)),
+                    new_rating100: Some(60),
+                    rating_cleared: false,
+                    skipped_locked_fields: Vec::new(),
+                    undo_token: None,
+                    detail: None,
+                }),
+            },
+        },
+    );
+    assert!(matches!(
+        &settled.view.commands["cmd-inflight-recon"].status,
+        CommandStatus::Succeeded { .. }
+    ));
+    assert!(settled.view.active_by_entity.is_empty());
+}
+
+// ============================================================================
+// 20. ViewEditor Least-Privilege Permissions (F03) & Save-As Command-ID Reuse
+// ============================================================================
+
+#[test]
+fn view_editor_default_permissions_least_privilege_blocks_management_actions_and_reuses_save_as_command_id() {
+    let default_perms = EditorCapabilities::default();
+    assert!(!default_perms.allow_management_actions);
+    assert!(!default_perms.can_publish_mounts);
+    assert!(
+        !default_perms
+            .granted_action_permissions
+            .iter()
+            .any(|p| p.starts_with("management.")),
+        "default editor permissions must NOT grant management.* permissions"
+    );
+
+    // Attempting to bind a management action without management auth MUST be rejected cleanly!
+    let mut spec = preset_spec("subscriptions");
+    spec.actions.push(trove_core::library::views::ViewActionSpec::new(
+        "subscription.runNow",
+        ActionScope::Row,
+    ));
+
+    let mut restricted = Store::new(ViewEditorSession::for_new_spec(
+        spec.clone(),
+        EditorCapabilities::default(),
+    ));
+    assert!(
+        restricted
+            .state()
+            .view()
+            .validation_errors
+            .iter()
+            .any(|e| e.contains("permission denied for management action")),
+        "management action without management auth must fail validation with permission denied"
+    );
+    let save_blocked = restricted.send(ViewEditorIntent::Save {
+        command_id: "cmd-mgmt-blocked".into(),
+    });
+    assert!(save_blocked.step.effects.is_empty());
+    assert!(save_blocked.step.facts.iter().any(|f| matches!(
+        f,
+        ViewEditorFact::ValidationBlocked { errors }
+            if errors.iter().any(|e| e.contains("permission denied for management action"))
+    )));
+    let save_as_blocked = restricted.send(ViewEditorIntent::SaveAs {
+        command_id: None,
+        new_name: "Escalated Copy".into(),
+    });
+    assert!(save_as_blocked.step.effects.is_empty());
+
+    // With explicit management authorization (`full_local`), the same action validates cleanly.
+    let authorized = Store::new(ViewEditorSession::for_new_spec(
+        spec,
+        EditorCapabilities::full_local(),
+    ));
+    assert!(authorized.state().view().validation_errors.is_empty());
+
+    // Save-As retry idempotency: retrying SaveAs after a failed attempt reuses the EXACT same command_id!
+    let mut editor = Store::new(ViewEditorSession::for_new_spec(
+        preset_spec("recent_imports"),
+        EditorCapabilities::default(),
+    ));
+    let first_attempt = editor.send(ViewEditorIntent::SaveAs {
+        command_id: None,
+        new_name: "Idempotent Copy".into(),
+    });
+    let (tid1, cmd_id_1) = match &first_attempt.step.effects[0] {
+        Effect::Run {
+            id,
+            work: ViewEditorWork::SaveAsView { command_id, .. },
+        } => (*id, command_id.clone()),
+        other => panic!("expected SaveAsView, got {other:?}"),
+    };
+    assert!(!cmd_id_1.is_empty());
+
+    // Simulate disconnect-after-write failure before receipt arrives.
+    let _ = editor.receive(
+        tid1,
+        ViewEditorReply::SaveFailed {
+            error: UiError::new(UiErrorCode::Unavailable, "connection dropped after commit"),
+        },
+    );
+
+    // Retry SaveAs for the same name/spec -> MUST reuse exact original command_id!
+    let retry_attempt = editor.send(ViewEditorIntent::SaveAs {
+        command_id: None,
+        new_name: "Idempotent Copy".into(),
+    });
+    let cmd_id_2 = match &retry_attempt.step.effects[0] {
+        Effect::Run {
+            work: ViewEditorWork::SaveAsView { command_id, .. },
+            ..
+        } => command_id.clone(),
+        other => panic!("expected retry SaveAsView, got {other:?}"),
+    };
+    assert_eq!(
+        cmd_id_1, cmd_id_2,
+        "SaveAs retry must deterministically reuse original command_id so zero duplicates are created"
+    );
+}
+
+// ============================================================================
+// 21. Media Stage Image <-> Video Transitions, Audio Routing & Recovery (B04/B05)
+// ============================================================================
+
+#[test]
+fn workspace_media_stage_image_to_video_transition_routes_audio_and_persists_pause_position() {
+    let mut ws = Store::new(WorkspaceSession::new("ws-b04-b05"));
+
+    // Spawn Split Tab A playing Video A (owns active audio).
+    let mut pane_ids = Vec::new();
+    ws.state()
+        .tab(TAB_RECENT_IMPORTS)
+        .unwrap()
+        .root
+        .collect_pane_ids(&mut pane_ids);
+    let recent_pane = pane_ids[0].clone();
+    let dc_a = ws.send(WorkspaceIntent::DoubleClickMedia {
+        tab_id: TAB_RECENT_IMPORTS.into(),
+        pane_id: recent_pane.clone(),
+        media: sample_media_binding("w-a", "vid-a", "Video A", MediaItemKind::Video),
+    });
+    let (tab_a, media_a) = dc_a
+        .step
+        .facts
+        .iter()
+        .find_map(|f| match f {
+            WorkspaceFact::SplitTabSpawned {
+                tab_id,
+                media_pane_id,
+                ..
+            } => Some((tab_id.clone(), media_pane_id.clone())),
+            _ => None,
+        })
+        .unwrap();
+    let _ = ws.send(WorkspaceIntent::ActivateAudioPane {
+        tab_id: tab_a.clone(),
+        pane_id: media_a.clone(),
+    });
+    assert_eq!(ws.state().active_audio_pane_id(), Some(media_a.as_str()));
+
+    // Spawn Split Tab B starting on Image 1 of a 2-image + 1-video Work!
+    let _ = ws.send(WorkspaceIntent::SelectTab {
+        tab_id: TAB_RECENT_IMPORTS.into(),
+    });
+    let dc_b = ws.send(WorkspaceIntent::DoubleClickMedia {
+        tab_id: TAB_RECENT_IMPORTS.into(),
+        pane_id: recent_pane,
+        media: sample_media_binding("w-mix", "img-1", "Mix Image 1", MediaItemKind::Image),
+    });
+    let (tab_b, media_b) = dc_b
+        .step
+        .facts
+        .iter()
+        .find_map(|f| match f {
+            WorkspaceFact::SplitTabSpawned {
+                tab_id,
+                media_pane_id,
+                ..
+            } => Some((tab_id.clone(), media_pane_id.clone())),
+            _ => None,
+        })
+        .unwrap();
+
+    // Drive MediaStageSession on Tab B: Open Image 1 -> step Image 2 -> step Video 1!
+    let mut stage = Store::new(MediaStageSession::new(media_b.clone()));
+    let seq = MediaSequence::Works {
+        groups: vec![WorkMediaGroup {
+            work_id: "w-mix".into(),
+            title: "Mixed Work".into(),
+            rating100: None,
+            members: vec![
+                MediaOpenTarget {
+                    session_id: "vs-mix".into(),
+                    query_generation: 1,
+                    row_id: "w-mix".into(),
+                    title: "Mix Image 1".into(),
+                    work_id: Some("w-mix".into()),
+                    artifact_id: Some("a-1".into()),
+                    binding_id: Some("b-1".into()),
+                    file_id: "img-1".into(),
+                    expected_hash: "h-1".into(),
+                    expected_size: 100,
+                    alias_occurrence: None,
+                    media_kind: MediaItemKind::Image,
+                },
+                MediaOpenTarget {
+                    session_id: "vs-mix".into(),
+                    query_generation: 1,
+                    row_id: "w-mix".into(),
+                    title: "Mix Image 2".into(),
+                    work_id: Some("w-mix".into()),
+                    artifact_id: Some("a-2".into()),
+                    binding_id: Some("b-2".into()),
+                    file_id: "img-2".into(),
+                    expected_hash: "h-2".into(),
+                    expected_size: 200,
+                    alias_occurrence: None,
+                    media_kind: MediaItemKind::Image,
+                },
+                MediaOpenTarget {
+                    session_id: "vs-mix".into(),
+                    query_generation: 1,
+                    row_id: "w-mix".into(),
+                    title: "Mix Video 1".into(),
+                    work_id: Some("w-mix".into()),
+                    artifact_id: Some("a-3".into()),
+                    binding_id: Some("b-3".into()),
+                    file_id: "vid-1".into(),
+                    expected_hash: "h-3".into(),
+                    expected_size: 5000,
+                    alias_occurrence: None,
+                    media_kind: MediaItemKind::Video,
+                },
+            ],
+        }],
+    };
+    let _ = stage.send(MediaStageIntent::OpenSequence {
+        sequence: seq,
+        group_index: 0,
+        member_index: 0,
+    });
+    let _ = stage.send(MediaStageIntent::NavigateNextItem);
+    let to_video = stage.send(MediaStageIntent::NavigateNextItem);
+    assert!(to_video.step.facts.iter().any(|f| matches!(
+        f,
+        MediaStageFact::ItemSwitched {
+            file_id,
+            media_kind: MediaItemKind::Video,
+            ..
+        } if file_id == "vid-1"
+    )));
+
+    // Enable manual mute on media_b BEFORE activating audio to verify manual mute ALWAYS wins!
+    let _ = ws.send(WorkspaceIntent::SetMediaUserMuted {
+        tab_id: tab_b.clone(),
+        pane_id: media_b.clone(),
+        muted: true,
+    });
+
+    // Play video on stage & sync to WorkspaceSession:
+    let played = stage.send(MediaStageIntent::Play);
+    let stage_update = played
+        .view
+        .to_workspace_stage_update(tab_b.clone(), true)
+        .expect("stage snapshot must produce workspace stage update");
+    let ws_video = ws.send(stage_update);
+    assert_eq!(ws.state().active_audio_pane_id(), Some(media_b.as_str()));
+
+    let audio_ops: Vec<&WorkspaceWork> = ws_video
+        .step
+        .effects
+        .iter()
+        .filter_map(|e| match e {
+            Effect::Run { work, .. }
+                if matches!(
+                    work,
+                    WorkspaceWork::MuteAudioPane { .. } | WorkspaceWork::ApplyAudioState { .. }
+                ) =>
+            {
+                Some(work)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(audio_ops.len(), 2);
+    assert_eq!(
+        audio_ops[0],
+        &WorkspaceWork::MuteAudioPane {
+            pane_id: media_a.clone(),
+        },
+        "previous active video player MUST be muted BEFORE applying audio to new video pane"
+    );
+    assert_eq!(
+        audio_ops[1],
+        &WorkspaceWork::ApplyAudioState {
+            pane_id: media_b.clone(),
+            volume: 1.0,
+            effective_muted: true,
+        },
+        "manual mute MUST remain enforced when stepping Image -> Video and owning audio"
+    );
+
+    // Seek to 01:23 (83_000 ms), pause, and sync into WorkspaceSession -> persisted cleanly!
+    let media_gen = stage.state().media_generation();
+    let _ = stage.send(MediaStageIntent::ObservePosition {
+        media_generation: media_gen,
+        position_ms: 83_000,
+        duration_ms: Some(180_000),
+    });
+    let paused = stage.send(MediaStageIntent::Pause);
+    let pause_update = paused
+        .view
+        .to_workspace_stage_update(tab_b.clone(), false)
+        .unwrap();
+    let ws_paused = ws.send(pause_update);
+    let persisted_snapshot = ws_paused
+        .step
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Run {
+                work: WorkspaceWork::PersistWorkspace { snapshot },
+                ..
+            } => Some((**snapshot).clone()),
+            _ => None,
+        })
+        .expect("pausing video at 01:23 must persist workspace snapshot");
+
+    // Switch away to another tab and back: video binding & 83_000ms pause position survive!
+    let _ = ws.send(WorkspaceIntent::SelectTab {
+        tab_id: TAB_RATED.into(),
+    });
+    let returned = ws.send(WorkspaceIntent::SelectTab {
+        tab_id: tab_b.clone(),
+    });
+    let restored_media_tab = returned.view.tabs[&tab_b]
+        .root
+        .find_pane(&media_b)
+        .and_then(Pane::as_media)
+        .unwrap();
+    assert_eq!(restored_media_tab.media_kind(), MediaItemKind::Video);
+    assert_eq!(
+        restored_media_tab.binding.as_ref().unwrap().file_id,
+        "vid-1"
+    );
+    assert_eq!(restored_media_tab.position_ms, 83_000);
+    assert!(!restored_media_tab.is_playing);
+
+    // Full app restart recovery from persisted snapshot preserves video binding + 01:23 paused!
+    let restarted = WorkspaceSession::from_persisted_snapshot(persisted_snapshot);
+    let recovered_pane = restarted
+        .tab(&tab_b)
+        .unwrap()
+        .root
+        .find_pane(&media_b)
+        .and_then(Pane::as_media)
+        .unwrap();
+    assert_eq!(recovered_pane.media_kind(), MediaItemKind::Video);
+    assert_eq!(recovered_pane.binding.as_ref().unwrap().file_id, "vid-1");
+    assert_eq!(recovered_pane.position_ms, 83_000);
+    assert!(!recovered_pane.is_playing);
+}
+
+// ============================================================================
+// 22. Management Ops: Live-Observed Cancel, Target Departure Reconcile,
+//     500ms Heartbeats (Live + Stalled), Subscription Settlement Stats, C03
+// ============================================================================
+
+#[test]
+fn activity_live_observed_run_cancel_target_departure_reconcile_and_heartbeat_stalled() {
+    let mut store = Store::new(ActivitySession::new("node-1", "ws-1"));
+    let key = JobObservationKey {
+        node_id: "node-1".into(),
+        workspace_id: "ws-1".into(),
+        namespace: CANONICAL_OBSERVATION_NAMESPACE.into(),
+        run_command_id: "job-obs-cancel".into(),
+    };
+    let _ = store.dispatch_at(
+        1000,
+        Input::Send(ActivityIntent::AcquireObservation {
+            key: key.clone(),
+            observer_id: "jobs-panel".into(),
+        }),
+    );
+
+    let mk_target = |k: &str, seq: u64, done: u64, rate: Option<f64>, sealed: bool| JobTargetRowState {
+        target_key: k.into(),
+        name: format!("File {k}"),
+        media_kind: "image".into(),
+        directory: false,
+        watermark: ObservationWatermark {
+            attempt: 1,
+            generation: 1,
+            sequence: seq,
+            stage_instance: 1,
+            observation_id: "obs-1".into(),
+        },
+        phase: if sealed { "done".into() } else { "download".into() },
+        unit: "bytes".into(),
+        completed: done,
+        total: Some(1000),
+        total_kind: TotalKind::Exact,
+        percent: Some((done as f64 / 1000.0) * 100.0),
+        rate_per_sec: rate,
+        eta_seconds: rate.map(|_| 5),
+        eta_basis: "ewma".into(),
+        waiting_reason: WaitingReason::None,
+        bytes_retried: 0,
+        sealed,
+        projected: sealed,
+        excluded: false,
+        observation_stale: false,
+        failure_label: None,
+        stage_meters: Vec::new(),
+    };
+
+    // Frame 1 at t=1000: job discovered ONLY via live stream with targets A & B active!
+    let f1 = store.dispatch_at(
+        1000,
+        Input::Send(ActivityIntent::ReceiveProgressFrame {
+            key: key.clone(),
+            progress: Box::new(JobProgressView {
+                watermark: ObservationWatermark {
+                    attempt: 1,
+                    generation: 1,
+                    sequence: 1,
+                    stage_instance: 1,
+                    observation_id: "obs-1".into(),
+                },
+                observation_status: ObservationLifecycleStatus::Live,
+                state: ObservedJobState::Running,
+                phase: "download".into(),
+                completed: 400,
+                total: Some(2000),
+                total_kind: TotalKind::Exact,
+                exact_percent: Some(20.0),
+                display_percent: Some(20),
+                rate_per_sec: Some(200.0),
+                eta_seconds: Some(8),
+                last_sample_at_ms: 1000,
+                ..JobProgressView::default()
+            }),
+            active_targets: vec![
+                mk_target("target-A", 1, 200, Some(100.0), false),
+                mk_target("target-B", 1, 200, Some(100.0), false),
+            ],
+        }),
+    );
+    let job_row = f1
+        .view
+        .jobs
+        .iter()
+        .find(|j| j.run_command_id == "job-obs-cancel")
+        .unwrap();
+    assert!(
+        job_row.supports_cancel,
+        "active run discovered via live stream MUST allow cancel when management capability permits"
+    );
+
+    // Expand job so target departure triggers immediate durable target reconciliation.
+    let _ = store.dispatch_at(
+        1050,
+        Input::Send(ActivityIntent::SetJobExpanded {
+            run_command_id: "job-obs-cancel".into(),
+            expanded: true,
+        }),
+    );
+
+    // Frame 2 at t=1500: target A completes & leaves `active_targets` while B continues!
+    let f2 = store.dispatch_at(
+        1500,
+        Input::Send(ActivityIntent::ReceiveProgressFrame {
+            key: key.clone(),
+            progress: Box::new(JobProgressView {
+                watermark: ObservationWatermark {
+                    attempt: 1,
+                    generation: 1,
+                    sequence: 2,
+                    stage_instance: 1,
+                    observation_id: "obs-1".into(),
+                },
+                observation_status: ObservationLifecycleStatus::Live,
+                state: ObservedJobState::Running,
+                phase: "download".into(),
+                completed: 1400,
+                total: Some(2000),
+                total_kind: TotalKind::Exact,
+                exact_percent: Some(70.0),
+                display_percent: Some(70),
+                rate_per_sec: Some(250.0),
+                eta_seconds: Some(2),
+                last_sample_at_ms: 1500,
+                ..JobProgressView::default()
+            }),
+            active_targets: vec![mk_target("target-B", 2, 400, Some(250.0), false)],
+        }),
+    );
+    let job_after_a = f2
+        .view
+        .jobs
+        .iter()
+        .find(|j| j.run_command_id == "job-obs-cancel")
+        .unwrap();
+    let target_a = &job_after_a.targets["target-A"];
+    assert!(target_a.sealed);
+    assert_eq!(target_a.rate_per_sec, None, "stale speed on completed target A must be cleared");
+    assert_eq!(target_a.eta_seconds, None, "stale ETA on completed target A must be cleared");
+
+    // Durable ListJobTargets reconcile was triggered! Feed durable page 1 (with watermark gen=0)
+    // and page 2 (`append: true`) -> terminal target A MUST be accepted and survive pagination
+    // AND collapse/expand while active target B keeps its live rate!
+    let recon_tid = f2
+        .step
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Run {
+                id,
+                work: ActivityWork::ListJobTargets { run_command_id, .. },
+            } if run_command_id == "job-obs-cancel" => Some(*id),
+            _ => None,
+        })
+        .expect("departed target A must trigger durable ListJobTargets reconcile");
+    let mut durable_a = mk_target("target-A", 0, 1000, None, true);
+    durable_a.watermark = ObservationWatermark::default();
+    let mut durable_b = mk_target("target-B", 0, 100, None, false);
+    durable_b.watermark = ObservationWatermark::default();
+    let p1 = store.receive(
+        recon_tid,
+        ActivityReply::TargetsLoaded {
+            run_command_id: "job-obs-cancel".into(),
+            targets: vec![durable_a.clone(), durable_b],
+            next_target_key: Some("target-B".into()),
+            append: false,
+        },
+    );
+    let j_p1 = &p1.view.jobs[0];
+    assert_eq!(j_p1.targets["target-A"].completed, 1000);
+    assert!(j_p1.targets["target-A"].projected);
+    assert_eq!(j_p1.targets["target-A"].rate_per_sec, None);
+    assert_eq!(
+        j_p1.targets["target-B"].rate_per_sec,
+        Some(250.0),
+        "durable target page must not clobber live metering on active target B"
+    );
+
+    // Paginate to page 2 -> target A terminal counts preserved!
+    let more = store.send(ActivityIntent::LoadMoreTargets {
+        run_command_id: "job-obs-cancel".into(),
+    });
+    let more_tid = match &more.step.effects[0] {
+        Effect::Run { id, .. } => *id,
+        other => panic!("expected ListJobTargets page 2, got {other:?}"),
+    };
+    let mut durable_c = mk_target("target-C", 0, 500, None, true);
+    durable_c.watermark = ObservationWatermark::default();
+    let p2 = store.receive(
+        more_tid,
+        ActivityReply::TargetsLoaded {
+            run_command_id: "job-obs-cancel".into(),
+            targets: vec![durable_c],
+            next_target_key: None,
+            append: true,
+        },
+    );
+    assert_eq!(p2.view.jobs[0].targets["target-A"].completed, 1000);
+    assert_eq!(p2.view.jobs[0].targets["target-C"].completed, 500);
+
+    // Collapse & expand -> terminal counts preserved!
+    let _ = store.send(ActivityIntent::SetJobExpanded {
+        run_command_id: "job-obs-cancel".into(),
+        expanded: false,
+    });
+    let reexpanded = store.send(ActivityIntent::SetJobExpanded {
+        run_command_id: "job-obs-cancel".into(),
+        expanded: true,
+    });
+    assert_eq!(reexpanded.view.jobs[0].targets["target-A"].completed, 1000);
+
+    // 500ms server heartbeats at 0 B/s MUST remain Live + Stalled (NEVER Disconnected)!
+    for (seq, ts) in [(3u64, 2000u64), (4, 2500), (5, 3000)] {
+        let hb = store.dispatch_at(
+            ts,
+            Input::Send(ActivityIntent::ReceiveProgressFrame {
+                key: key.clone(),
+                progress: Box::new(JobProgressView {
+                    watermark: ObservationWatermark {
+                        attempt: 1,
+                        generation: 1,
+                        sequence: seq,
+                        stage_instance: 1,
+                        observation_id: "obs-1".into(),
+                    },
+                    observation_status: ObservationLifecycleStatus::Live,
+                    state: ObservedJobState::Running,
+                    phase: "download".into(),
+                    completed: 1400,
+                    total: Some(2000),
+                    total_kind: TotalKind::Exact,
+                    exact_percent: Some(70.0),
+                    display_percent: Some(70),
+                    rate_per_sec: Some(0.0),
+                    eta_seconds: None,
+                    waiting_reason: WaitingReason::None,
+                    last_sample_at_ms: ts,
+                    ..JobProgressView::default()
+                }),
+                active_targets: vec![mk_target("target-B", seq, 400, Some(0.0), false)],
+            }),
+        );
+        let ticked = store.dispatch_at(ts + 400, Input::Send(ActivityIntent::TickStaleness));
+        let j = &ticked.view.jobs[0];
+        assert!(!j.progress.observation_stale, "500ms heartbeat must not mark stale");
+        assert_eq!(j.progress.observation_status, ObservationLifecycleStatus::Live);
+        assert_eq!(j.progress.waiting_reason, WaitingReason::Stalled);
+        let _ = hb;
+    }
+
+    // Genuine stream silence >= 1000ms after last heartbeat at t=3000 -> Disconnected!
+    let silent = store.dispatch_at(
+        3000 + OBSERVATION_STALE_AFTER_MS,
+        Input::Send(ActivityIntent::TickStaleness),
+    );
+    assert!(silent.view.jobs[0].progress.observation_stale);
+    assert_eq!(
+        silent.view.jobs[0].progress.waiting_reason,
+        WaitingReason::Disconnected
+    );
+
+    // Cancelling the live-observed active run emits ActivityWork::CancelJob when permitted,
+    // and is blocked once management capability is revoked!
+    let cancel_ok = store.send(ActivityIntent::CancelJob {
+        run_command_id: "job-obs-cancel".into(),
+    });
+    assert!(cancel_ok.step.effects.iter().any(|e| matches!(
+        e,
+        Effect::Run {
+            work: ActivityWork::CancelJob { run_command_id, .. },
+            ..
+        } if run_command_id == "job-obs-cancel"
+    )));
+    let _ = store.send(ActivityIntent::SetManagementCapabilities {
+        can_control_jobs: false,
+    });
+    let cancel_denied = store.send(ActivityIntent::CancelJob {
+        run_command_id: "job-obs-cancel".into(),
+    });
+    assert!(cancel_denied.step.effects.is_empty());
+}
+
+#[test]
+fn subscriptions_settlement_refreshes_final_stats_in_place_and_surfaces_next_run_and_indeterminate_warnings() {
+    let mut store = Store::new(SubscriptionOps::new("node-1", "ws-1"));
+    let acct = "01950000-0000-7000-8000-0000000000f1";
+
+    let lg = store.send(SubscriptionOpsIntent::LoadProviderGroups);
+    let lg_tid = match &lg.step.effects[0] {
+        Effect::Run { id, .. } => *id,
+        _ => panic!("expected ListProviderGroups"),
+    };
+    let _ = store.receive(
+        lg_tid,
+        SubscriptionOpsReply::ProviderGroupsLoaded {
+            node_id: Some("node-1".into()),
+            groups: vec![sample_provider_group("provider-a", vec![(acct, true)])],
+        },
+    );
+
+    let mut original_draft = sample_subscription_draft("provider-a", acct, "creator-settle");
+    original_draft.title = "Custom User Title".into();
+    let prior_settled = SettledRunSummary {
+        command_id: "run-prev".into(),
+        started_at_ms: 1_000,
+        finished_at_ms: Some(2_000),
+        state: "completed".into(),
+        published: 3,
+        failed: 0,
+        skipped: 1,
+        projection_quarantined: 0,
+        diagnostic_label: None,
+    };
+
+    let gp = store.send(SubscriptionOpsIntent::LoadGroupPage {
+        provider_id: "provider-a".into(),
+        reset: true,
+    });
+    let gp_tid = match &gp.step.effects[0] {
+        Effect::Run { id, .. } => *id,
+        _ => panic!("expected ListGroupSubscriptions"),
+    };
+    let _ = store.receive(
+        gp_tid,
+        SubscriptionOpsReply::GroupPageLoaded {
+            provider_id: "provider-a".into(),
+            entries: vec![SubscriptionRowState {
+                subscription_id: "sub-settle".into(),
+                revision: 4,
+                draft: original_draft.clone(),
+                next_check_at_ms: Some(5_000_000),
+                next_run_at_ms: Some(5_000_000),
+                blocked_reason: None,
+                effective_route: EffectiveRouteDisplay {
+                    source: EffectiveRouteSource::SubscriptionConfig,
+                    choice: Some(RouteChoiceValue::Direct),
+                    ready: true,
+                    unavailable_reason: None,
+                },
+                active_run_command_id: Some("run-next".into()),
+                active_route_choice: Some(RouteChoiceValue::Direct),
+                live_progress: Some(SubscriptionLiveProgress {
+                    run_command_id: "run-next".into(),
+                    phase: "download".into(),
+                    percent: Some(60),
+                    rate_per_sec: Some(120.0),
+                    eta_seconds: Some(3),
+                    stale: false,
+                }),
+                run_now: None,
+                can_withdraw_pending: false,
+                can_cancel_active_job: true,
+                observation_key: None,
+                last_settled_run: Some(prior_settled.clone()),
+                settled_quarantine_count: 0,
+                run_history: vec![prior_settled.clone()],
+            }],
+            next_cursor: None,
+            append: false,
+        },
+    );
+
+    // Settlement clears live values while KEEPING prior stats until final stats arrive,
+    // and immediately triggers targeted `RefreshSubscriptionStats`!
+    let settled = store.send(SubscriptionOpsIntent::SyncLiveProgress {
+        subscription_id: "sub-settle".into(),
+        progress: None,
+        settled: true,
+    });
+    let row_before_refresh = &settled.view.groups[0].entries[0];
+    assert!(row_before_refresh.live_progress.is_none());
+    assert!(row_before_refresh.active_run_command_id.is_none());
+    assert_eq!(
+        row_before_refresh.last_settled_run.as_ref().map(|r| r.published),
+        Some(3),
+        "prior settled stats must remain visible until final stats refresh completes"
+    );
+    let refresh_tid = settled
+        .step
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Run {
+                id,
+                work:
+                    SubscriptionOpsWork::RefreshSubscriptionStats {
+                        subscription_id,
+                        provider_id,
+                        ..
+                    },
+            } if subscription_id == "sub-settle" && provider_id == "provider-a" => Some(*id),
+            _ => None,
+        })
+        .expect("settlement must trigger targeted RefreshSubscriptionStats");
+
+    let final_run = SettledRunSummary {
+        command_id: "run-next".into(),
+        started_at_ms: 3_000,
+        finished_at_ms: Some(4_500),
+        state: "completed".into(),
+        published: 7,
+        failed: 0,
+        skipped: 2,
+        projection_quarantined: 1,
+        diagnostic_label: None,
+    };
+    let refreshed = store.receive(
+        refresh_tid,
+        SubscriptionOpsReply::SubscriptionStatsRefreshed {
+            subscription_id: "sub-settle".into(),
+            revision: Some(5),
+            next_check_at_ms: Some(9_999_000),
+            blocked_reason: None,
+            last_settled_run: Some(final_run.clone()),
+            settled_quarantine_count: 1,
+            run_history: vec![final_run, prior_settled],
+        },
+    );
+    let row_after = &refreshed.view.groups[0].entries[0];
+    assert_eq!(row_after.last_settled_run.as_ref().unwrap().published, 7);
+    assert_eq!(row_after.settled_quarantine_count, 1);
+    assert_eq!(row_after.next_check_at_ms, Some(9_999_000));
+    assert_eq!(row_after.next_run_at_ms, Some(9_999_000));
+    assert_eq!(
+        row_after.draft, original_draft,
+        "targeted stats refresh must NEVER overwrite Plane 1 subscription config"
+    );
+
+    // C03: Paid-sync preview surfacing `indeterminate_count` & `warnings` blocks `pause_missing`!
+    let pv_req = store.send(SubscriptionOpsIntent::RequestPaidSyncPreview {
+        provider_id: "provider-a".into(),
+        account_id: acct.into(),
+        route: RouteChoiceValue::Direct,
+    });
+    let pv_tid = match &pv_req.step.effects[0] {
+        Effect::Run { id, .. } => *id,
+        _ => panic!("expected PreviewPaidSync"),
+    };
+    let loaded_pv = store.dispatch_at(
+        1_000,
+        Input::Receive {
+            id: pv_tid,
+            reply: SubscriptionOpsReply::PaidSyncPreviewLoaded {
+                preview: Box::new(PaidSyncPreviewState {
+                    preview_id: "pv-indet".into(),
+                    node_id: "node-1".into(),
+                    workspace_id: "ws-1".into(),
+                    provider: "provider-a".into(),
+                    account_id: acct.into(),
+                    batch_id: "b-indet".into(),
+                    rule_version: 1,
+                    created_at_ms: 1_000,
+                    expires_at_ms: 9_000,
+                    complete: true,
+                    is_expired: false,
+                    can_apply_pause_missing: false,
+                    incomplete_reason: None,
+                    indeterminate_count: 2,
+                    warnings: vec!["2 indeterminate membership rows".into()],
+                    items: Vec::new(),
+                    added_count: 1,
+                    existing_count: 0,
+                    conflict_count: 0,
+                    may_pause_count: 1,
+                    last_receipt: None,
+                }),
+            },
+        },
+    );
+    let pv = loaded_pv.view.paid_sync_preview.as_ref().unwrap();
+    assert_eq!(pv.indeterminate_count, 2);
+    assert_eq!(pv.warnings, vec!["2 indeterminate membership rows".to_owned()]);
+    assert!(
+        !pv.can_apply_pause_missing,
+        "indeterminate_count > 0 MUST withhold pause_missing eligibility"
+    );
+    let rej = store.dispatch_at(
+        2_000,
+        Input::Send(SubscriptionOpsIntent::ConfirmApplyPaidSync {
+            command_id: "cmd-indet-apply".into(),
+            preview_id: "pv-indet".into(),
+            account_id: acct.into(),
+            pause_missing: true,
+        }),
+    );
+    assert!(rej.step.effects.is_empty());
+    assert!(rej.step.facts.iter().any(|f| matches!(
+        f,
+        SubscriptionOpsFact::PaidSyncRejected { .. }
+    )));
+}
+
 
 #[test]
 fn batch_works_view_spec_chunks_large_work_id_lists_validly() {

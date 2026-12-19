@@ -182,10 +182,11 @@ pub use management_ops::{
     mask_route_subscription_label, resolve_effective_route, validate_subscription_draft,
 };
 pub use media_stage::{
-    BoundaryNotice, MediaOpenTarget, MediaSequence, MediaStageClosePhase, MediaStageCloseReport,
-    MediaStageError, MediaStageErrorKind, MediaStageFact, MediaStageIntent, MediaStageMetric,
-    MediaStageReply, MediaStageSession, MediaStageSnapshot, MediaStageWork, PlaybackIntent,
-    PlaybackState, SimilarClusterMediaGroup, SimilarMediaEntry, WorkMediaGroup,
+    BoundaryNotice, MediaNavigationStep, MediaOpenTarget, MediaSequence, MediaSequenceSource,
+    MediaSequenceWindow, MediaStageClosePhase, MediaStageCloseReport, MediaStageError,
+    MediaStageErrorKind, MediaStageFact, MediaStageIntent, MediaStageMetric, MediaStageReply,
+    MediaStageSession, MediaStageSnapshot, MediaStageWork, PlaybackIntent, PlaybackState,
+    SequenceContinuationDirection, SimilarClusterMediaGroup, SimilarMediaEntry, WorkMediaGroup,
 };
 pub use thumbnails::{
     CacheEntry, DEFAULT_CACHE_LOW_WATERMARK_BYTES, DEFAULT_MAX_ACTIVE_PLAYERS,
@@ -196,20 +197,21 @@ pub use thumbnails::{
     ThumbnailWindowSession, ThumbnailWindowSnapshot, ThumbnailWork,
 };
 pub use view_editor::{
-    ConflictResolution, EditorPermissions, OrderTargetDescription, SourceChangeImpact,
-    ViewEditorFact, ViewEditorIntent, ViewEditorMetric, ViewEditorPhase, ViewEditorReply,
-    ViewEditorSession, ViewEditorSnapshot, ViewEditorWork, ViewPreviewResult,
+    ConflictResolution, EditorCapabilities, EditorPermissions, OrderTargetDescription,
+    SourceChangeImpact, ViewEditorFact, ViewEditorIntent, ViewEditorMetric, ViewEditorPhase,
+    ViewEditorReply, ViewEditorSession, ViewEditorSnapshot, ViewEditorWork, ViewPreviewResult,
     canonical_item_version_digest, describe_order_targets,
 };
 pub use view_session::{
-    AvailableAction, Badge, BadgeTone, ColumnNavigator, ColumnNavigatorSnapshot,
-    ColumnSelectOutcome, ColumnState, DirectoryMountContext, FieldDisplayValue,
-    ListColumnPreferences, ListColumnSpec, ListColumnsLayoutSnapshot, MAX_RESIDENT_PAGES,
-    MAX_SEARCH_CHECKPOINTS, MediaRef, OpenedColumnRequest, PageRequestDirection, RefreshNotice,
-    ResidentPage, RowBinding, RowFieldValue, SearchReadinessPhase, SearchRestoreContext,
-    SearchUiState, SectionSnapshot, SortDirection, VIEW_PAGE_SIZE, ViewCapabilities, ViewFact,
-    ViewIntent, ViewMetric, ViewPhase, ViewReply, ViewRow, ViewSession, ViewSnapshot, ViewWork,
-    build_batch_works_view_spec,
+    AvailableAction, Badge, BadgeTone, BatchViewOpenContext, BuiltinViewAlias, ColumnNavigator,
+    ColumnNavigatorSnapshot, ColumnSelectOutcome, ColumnState, DirectoryMountContext,
+    FieldDisplayValue, ListColumnPreferences, ListColumnSpec, ListColumnsLayoutSnapshot,
+    MAX_RESIDENT_PAGES, MAX_SEARCH_CHECKPOINTS, MediaRef, OpenedColumnRequest,
+    PageRequestDirection, RefreshNotice, ResidentPage, RowBinding, RowFieldValue,
+    SearchReadinessPhase, SearchRestoreContext, SearchUiState, SectionSnapshot, SortDirection,
+    VIEW_PAGE_SIZE, ViewCapabilities, ViewFact, ViewIntent, ViewMetric, ViewPhase, ViewReference,
+    ViewReply, ViewRow, ViewSession, ViewSnapshot, ViewWork, build_batch_view_context,
+    build_batch_works_view_spec, evaluate_rating_predicate_match, query_depends_on_rating,
 };
 pub use workspace::{
     ComputedDivider, ComputedLayout, ComputedPaneLayout, DEFAULT_EQUAL_RATIO,

@@ -109,6 +109,9 @@ pub trait ManagementBackend: Send + Sync + 'static {
     fn list_jobs(&self, req: JobPage) -> BoxFuture<'_, Result<api::Jobs, ConnectError>>;
     fn get_job(&self, req: JobKey) -> BoxFuture<'_, Result<Job, ConnectError>>;
     fn pause_job(&self, req: JobKey) -> BoxFuture<'_, Result<Job, ConnectError>>;
+    fn resume_job(&self, _req: JobKey) -> BoxFuture<'_, Result<Job, ConnectError>> {
+        Box::pin(async { Err(ConnectError::unimplemented("resume_job")) })
+    }
     fn cancel_job(&self, req: JobKey) -> BoxFuture<'_, Result<Job, ConnectError>>;
     fn list_job_targets(
         &self,
@@ -350,6 +353,15 @@ impl ManagementBackend for Arc<trove_management::Management> {
                 .pause_in_workspace(&req.command_id, req.workspace_id.as_deref())
                 .await
                 .map_err(|e| mgmt_err(e, "pause_job"))
+        })
+    }
+
+    fn resume_job(&self, req: JobKey) -> BoxFuture<'_, Result<Job, ConnectError>> {
+        Box::pin(async move {
+            self.as_ref()
+                .resume_in_workspace(&req.command_id, req.workspace_id.as_deref())
+                .await
+                .map_err(|e| mgmt_err(e, "resume_job"))
         })
     }
 
@@ -624,6 +636,14 @@ impl ManagementBackend for ManagementServiceClient<Transport> {
     fn pause_job(&self, req: JobKey) -> BoxFuture<'_, Result<Job, ConnectError>> {
         Box::pin(async move {
             Ok(ManagementServiceClient::pause_job(self, req)
+                .await?
+                .into_owned())
+        })
+    }
+
+    fn resume_job(&self, req: JobKey) -> BoxFuture<'_, Result<Job, ConnectError>> {
+        Box::pin(async move {
+            Ok(ManagementServiceClient::resume_job(self, req)
                 .await?
                 .into_owned())
         })
@@ -914,6 +934,7 @@ fn wire_subscription_entry_to_row(entry: SubscriptionEntry) -> Result<Subscripti
         revision: entry.revision,
         draft,
         next_check_at_ms,
+        next_run_at_ms: next_check_at_ms,
         blocked_reason,
         effective_route,
         active_run_command_id: entry.active_run_command_id.or(runtime_active),
@@ -995,6 +1016,8 @@ fn wire_paid_preview_to_state(preview: PaidSubscriptionPreview) -> PaidSyncPrevi
         is_expired: false,
         can_apply_pause_missing: false,
         incomplete_reason: preview.incomplete_reason,
+        indeterminate_count: preview.indeterminate_count,
+        warnings: preview.warnings,
         items,
         added_count: preview.added_count,
         existing_count: preview.existing_count,
@@ -1817,6 +1840,115 @@ pub async fn execute_subscription_work<B: ManagementBackend>(
                 },
             }
         }
+        SubscriptionOpsWork::RefreshSubscriptionStats {
+            workspace_id,
+            provider_id,
+            subscription_id,
+            ..
+        } => {
+            // Find the updated subscription entry in its provider group so Plane 2/4
+            // (`next_check_at_ms`, `next_run_at_ms`, `blocked_reason`, `last_settled_run`,
+            // `settled_quarantine_count`) update cleanly without touching Plane 1 `draft` config.
+            let mut matched_row: Option<SubscriptionRowState> = None;
+            let mut after = String::new();
+            for _ in 0..32 {
+                match backend
+                    .list_subscriptions(ListSubscriptionsRequest {
+                        workspace_id: workspace_id.clone(),
+                        provider: Some(provider_id.clone()),
+                        after: after.clone(),
+                        limit: 128,
+                        ..Default::default()
+                    })
+                    .await
+                {
+                    Ok(resp) => {
+                        for entry in resp.entries {
+                            let id = entry
+                                .key
+                                .as_option()
+                                .map(|k| k.item_id.as_str())
+                                .unwrap_or_default();
+                            if id == subscription_id {
+                                if let Ok(row) = wire_subscription_entry_to_row(entry) {
+                                    matched_row = Some(row);
+                                }
+                                break;
+                            }
+                        }
+                        if matched_row.is_some() || resp.next.is_empty() {
+                            break;
+                        }
+                        after = resp.next;
+                    }
+                    Err(err) => {
+                        return SubscriptionOpsReply::Failed {
+                            provider_id: Some(provider_id),
+                            error: UiError::from(err),
+                        };
+                    }
+                }
+            }
+
+            let run_history = match backend
+                .list_subscription_runs(SubscriptionHistoryRequest {
+                    key: Some(SubscriptionKey {
+                        workspace_id,
+                        item_id: subscription_id.clone(),
+                        ..Default::default()
+                    })
+                    .into(),
+                    after: String::new(),
+                    limit: 32,
+                    newest_first: true,
+                    ..Default::default()
+                })
+                .await
+            {
+                Ok(hist) => hist
+                    .runs
+                    .into_iter()
+                    .map(|r| SettledRunSummary {
+                        command_id: r.command_id,
+                        started_at_ms: r.started_at_ms,
+                        finished_at_ms: r.finished_at_ms,
+                        state: r.state,
+                        published: r.published,
+                        failed: r.failed,
+                        skipped: r.skipped,
+                        projection_quarantined: 0,
+                        diagnostic_label: r.diagnostic_label,
+                    })
+                    .collect(),
+                Err(_) => Vec::new(),
+            };
+
+            let fallback_settled = run_history
+                .iter()
+                .find(|r| r.finished_at_ms.is_some())
+                .cloned();
+            let (revision, next_check_at_ms, blocked_reason, last_settled_run, settled_quarantine_count) =
+                match matched_row {
+                    Some(row) => (
+                        Some(row.revision),
+                        row.next_check_at_ms,
+                        row.blocked_reason,
+                        row.last_settled_run.or(fallback_settled),
+                        row.settled_quarantine_count,
+                    ),
+                    None => (None, None, None, fallback_settled, 0),
+                };
+
+            SubscriptionOpsReply::SubscriptionStatsRefreshed {
+                subscription_id,
+                revision,
+                next_check_at_ms,
+                blocked_reason,
+                last_settled_run,
+                settled_quarantine_count,
+                run_history,
+            }
+        }
     }
 }
 
@@ -2393,9 +2525,26 @@ impl<B: ManagementBackend> ManagementOpsDriver<B> {
                                 },
                             }
                         }
-                        ActivityWork::ResumeJob { .. } => ActivityReply::Failed {
-                            error: UiError::unsupported("job resume requires host start parameters"),
-                        },
+                        ActivityWork::ResumeJob {
+                            workspace_id,
+                            run_command_id,
+                        } => {
+                            match b
+                                .resume_job(JobKey {
+                                    command_id: run_command_id,
+                                    workspace_id: Some(workspace_id),
+                                    ..Default::default()
+                                })
+                                .await
+                            {
+                                Ok(job) => ActivityReply::JobControlApplied {
+                                    job: Box::new(wire_job_to_row(&nid, job)),
+                                },
+                                Err(err) => ActivityReply::Failed {
+                                    error: UiError::from(err),
+                                },
+                            }
+                        }
                         ActivityWork::CancelJob {
                             workspace_id,
                             run_command_id,
@@ -3462,6 +3611,20 @@ mod tests {
             Box::pin(async { Err(ConnectError::unimplemented("stub")) })
         }
 
+        fn resume_job(&self, req: JobKey) -> BoxFuture<'_, Result<Job, ConnectError>> {
+            let resumed = {
+                let mut map = self.jobs.lock().unwrap();
+                map.get_mut(&req.command_id).map(|job| {
+                    job.state = "running".into();
+                    job.revision = Some(job.revision.unwrap_or(1).saturating_add(1));
+                    job.clone()
+                })
+            };
+            Box::pin(async move {
+                resumed.ok_or_else(|| ConnectError::not_found("job not found"))
+            })
+        }
+
         fn cancel_job(&self, _req: JobKey) -> BoxFuture<'_, Result<Job, ConnectError>> {
             Box::pin(async { Err(ConnectError::unimplemented("stub")) })
         }
@@ -3970,6 +4133,179 @@ mod tests {
             focused.focused_run_command_id.as_deref(),
             Some("job-offpage-9")
         );
+
+        driver.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn management_driver_resumes_paused_job_refreshes_settled_stats_and_maps_paid_preview_warnings() {
+        let raw_backend = RichStubManagementBackend::new();
+        raw_backend.jobs.lock().unwrap().insert(
+            "job-paused-1".into(),
+            Job {
+                command_id: "job-paused-1".into(),
+                workspace_id: "ws-1".into(),
+                provider_id: "provider-a".into(),
+                state: "paused".into(),
+                revision: Some(2),
+                attempt: Some(1),
+                ..Default::default()
+            },
+        );
+        let draft = SubscriptionDraft {
+            kind: SubscriptionKind::PublicIdentity,
+            title: "Creator Nine".into(),
+            external_id: ExternalId {
+                namespace: "creator".into(),
+                value: "c-9".into(),
+            },
+            source_provider: "provider-a".into(),
+            config: SubscriptionConfig {
+                enabled: true,
+                interval_secs: 3600,
+                filters: SubscriptionFilters::default(),
+                route_policy: SubscriptionRoute::Direct,
+                execution_node_id: "node-1".into(),
+                parent_item_id: None,
+                account_ref: None,
+                initial_window: None,
+            },
+        };
+        raw_backend.subscriptions.lock().unwrap().push(SubscriptionEntry {
+            key: SubscriptionKey {
+                workspace_id: "ws-1".into(),
+                item_id: "sub-stats".into(),
+                ..Default::default()
+            }
+            .into(),
+            revision: 9,
+            draft_json: serde_json::to_vec(&draft).unwrap(),
+            runtime: api::SubscriptionRuntimeState {
+                next_check_at_ms: Some(12_345_000),
+                ..Default::default()
+            }
+            .into(),
+            last_settled_run: SubscriptionLastRun {
+                command_id: "run-final-9".into(),
+                started_at_ms: 1000,
+                finished_at_ms: Some(2000),
+                state: "completed".into(),
+                published: 11,
+                failed: 0,
+                skipped: 2,
+                projection_quarantined: 1,
+                diagnostic_label: None,
+                ..Default::default()
+            }
+            .into(),
+            settled_quarantine_count: Some(1),
+            ..Default::default()
+        });
+
+        let backend = Arc::new(raw_backend);
+
+        // 1. `execute_subscription_work(RefreshSubscriptionStats)` returns Plane 2/4 final stats!
+        let stats_reply = execute_subscription_work(
+            backend.as_ref(),
+            SubscriptionOpsWork::RefreshSubscriptionStats {
+                node_id: "node-1".into(),
+                workspace_id: "ws-1".into(),
+                provider_id: "provider-a".into(),
+                subscription_id: "sub-stats".into(),
+            },
+        )
+        .await;
+        match stats_reply {
+            SubscriptionOpsReply::SubscriptionStatsRefreshed {
+                subscription_id,
+                revision,
+                next_check_at_ms,
+                last_settled_run,
+                settled_quarantine_count,
+                ..
+            } => {
+                assert_eq!(subscription_id, "sub-stats");
+                assert_eq!(revision, Some(9));
+                assert_eq!(next_check_at_ms, Some(12_345_000));
+                assert_eq!(settled_quarantine_count, 1);
+                assert_eq!(last_settled_run.unwrap().published, 11);
+            }
+            other => panic!("expected SubscriptionStatsRefreshed, got {other:?}"),
+        }
+
+        // 2. `wire_paid_preview_to_state` maps `indeterminate_count` and `warnings` cleanly!
+        let mapped_preview = wire_paid_preview_to_state(PaidSubscriptionPreview {
+            preview_id: "pv-c03".into(),
+            node_id: "node-1".into(),
+            workspace_id: "ws-1".into(),
+            provider: "provider-a".into(),
+            account_id: "acct-1".into(),
+            batch_id: "batch-1".into(),
+            rule_version: 1,
+            created_at_ms: 1000,
+            expires_at_ms: 9000,
+            complete: true,
+            indeterminate_count: 3,
+            warnings: vec!["3 indeterminate rows".into()],
+            ..Default::default()
+        });
+        assert_eq!(mapped_preview.indeterminate_count, 3);
+        assert_eq!(mapped_preview.warnings, vec!["3 indeterminate rows".to_owned()]);
+
+        // 3. Real `resume_job` through `ManagementOpsDriver` transitions paused job to Running!
+        let driver = ManagementOpsDriver::start("node-1", "ws-1", backend, None).unwrap();
+        let mut act_updates = driver.activity_updates();
+        driver
+            .dispatch_activity(ActivityIntent::FocusOrLoadJob {
+                run_command_id: "job-paused-1".into(),
+            })
+            .await
+            .unwrap();
+        let loaded = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(item) = act_updates.next().await {
+                let view = item.unwrap().view;
+                if view
+                    .jobs
+                    .iter()
+                    .any(|j| j.run_command_id == "job-paused-1" && j.supports_resume)
+                {
+                    return view;
+                }
+            }
+            panic!("paused job did not load");
+        })
+        .await
+        .unwrap();
+        assert_eq!(loaded.jobs[0].progress.state, ObservedJobState::Paused);
+
+        driver
+            .dispatch_activity(ActivityIntent::ResumeJob {
+                run_command_id: "job-paused-1".into(),
+            })
+            .await
+            .unwrap();
+        let resumed = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(item) = act_updates.next().await {
+                let view = item.unwrap().view;
+                if let Some(job) = view.jobs.iter().find(|j| j.run_command_id == "job-paused-1")
+                    && job.progress.state == ObservedJobState::Running
+                {
+                    return view;
+                }
+            }
+            panic!("ResumeJob did not transition paused job back to Running");
+        })
+        .await
+        .unwrap();
+        assert!(resumed.last_error.is_none());
+        let job_row = resumed
+            .jobs
+            .iter()
+            .find(|j| j.run_command_id == "job-paused-1")
+            .unwrap();
+        assert_eq!(job_row.durable_revision, Some(3));
+        assert!(job_row.supports_pause);
+        assert!(!job_row.supports_resume);
 
         driver.close().await.unwrap();
     }

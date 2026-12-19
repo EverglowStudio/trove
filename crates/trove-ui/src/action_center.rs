@@ -497,6 +497,10 @@ pub enum ReconcileOutcome {
     Conflict { error: UiError },
     NotFoundOnServer,
     StillPending,
+    /// Transient transport/timeout/unavailable failure during reconciliation.
+    /// Keeps the command in `UnknownAwaitingReconcile`, preserves the original `command_id`,
+    /// and retains the per-entity serialization lock until reconciliation succeeds.
+    Unknown { reason: String },
 }
 
 /// Business facts emitted by `ActionCenter`.
@@ -708,9 +712,92 @@ impl ActionCenter {
         }
     }
 
-    fn start_command(&mut self, command_id: &str, cx: &mut Context<ActionWork, ActionFact>) {
-        let Some(rec) = self.commands.get_mut(command_id) else {
+    fn blocked_by_read_only(&self, category: ActionCategory, action_key: &str) -> bool {
+        if !self.read_only_ceiling {
+            return false;
+        }
+        let canonical = canonical_category_for_action_key(action_key);
+        category.is_write() || canonical != Some(ActionCategory::ReadNav)
+    }
+
+    fn reject_queued_writes_for_read_only(&mut self, cx: &mut Context<ActionWork, ActionFact>) {
+        if !self.read_only_ceiling {
             return;
+        }
+        let now = cx.now_ms();
+        let mut empty_entities = Vec::new();
+        for (entity_id, queue) in &mut self.entity_queues {
+            let mut kept = VecDeque::with_capacity(queue.len());
+            while let Some(cmd_id) = queue.pop_front() {
+                let should_reject = self.commands.get(&cmd_id).is_some_and(|rec| {
+                    matches!(rec.status, CommandStatus::Queued)
+                        && (rec.category.is_write()
+                            || canonical_category_for_action_key(&rec.action_key)
+                                != Some(ActionCategory::ReadNav))
+                });
+                if should_reject {
+                    if let Some(rec) = self.commands.get_mut(&cmd_id) {
+                        let action_key = rec.action_key.clone();
+                        let error = UiError::permission_denied(format!(
+                            "action `{action_key}` rejected: read-only ceiling activated before dispatch"
+                        ));
+                        rec.status = CommandStatus::Failed {
+                            error: error.clone(),
+                        };
+                        rec.updated_at_ms = now;
+                        cx.fact(ActionFact::CommandRejected {
+                            command_id: cmd_id,
+                            action_key,
+                            error,
+                        });
+                    }
+                } else {
+                    kept.push_back(cmd_id);
+                }
+            }
+            *queue = kept;
+            if queue.is_empty() {
+                empty_entities.push(entity_id.clone());
+            }
+        }
+        for entity_id in empty_entities {
+            self.entity_queues.remove(&entity_id);
+        }
+    }
+
+    fn start_command(&mut self, command_id: &str, cx: &mut Context<ActionWork, ActionFact>) -> bool {
+        let Some((category, action_key, is_queued)) = self.commands.get(command_id).map(|rec| {
+            (
+                rec.category,
+                rec.action_key.clone(),
+                matches!(rec.status, CommandStatus::Queued),
+            )
+        }) else {
+            return false;
+        };
+        if !is_queued {
+            return false;
+        }
+        if self.blocked_by_read_only(category, &action_key) {
+            let error = UiError::permission_denied(format!(
+                "action `{action_key}` rejected before dispatch: read-only ceiling is active"
+            ));
+            if let Some(rec) = self.commands.get_mut(command_id) {
+                rec.status = CommandStatus::Failed {
+                    error: error.clone(),
+                };
+                rec.updated_at_ms = cx.now_ms();
+            }
+            cx.fact(ActionFact::CommandRejected {
+                command_id: command_id.to_owned(),
+                action_key,
+                error,
+            });
+            return false;
+        }
+
+        let Some(rec) = self.commands.get_mut(command_id) else {
+            return false;
         };
         rec.status = CommandStatus::Pending;
         rec.updated_at_ms = cx.now_ms();
@@ -737,6 +824,7 @@ impl ActionCenter {
         };
         let task = cx.run(work);
         self.active_tasks.insert(command_id.to_owned(), task);
+        true
     }
 
     fn release_entity_and_pump(
@@ -771,8 +859,11 @@ impl ActionCenter {
                 .get(&next_id)
                 .is_some_and(|rec| matches!(rec.status, CommandStatus::Queued));
             if is_queued {
-                self.start_command(&next_id, cx);
-                break;
+                if self.start_command(&next_id, cx) {
+                    break;
+                }
+                // Queued write rejected by read-only ceiling; continue draining queue.
+                continue;
             }
             // If a restored command was waiting behind another restored command on the same entity,
             // promote it to hold the entity slot without re-dispatching an uncertain write.
@@ -918,9 +1009,9 @@ impl Feature for ActionCenter {
     fn metrics(
         &self,
         input: &Input<Self::Intent, Self::Reply>,
-        _step: &rust_state::Step<Self::Work, Self::Fact>,
+        step: &rust_state::Step<Self::Work, Self::Fact>,
     ) -> Vec<Self::Metric> {
-        match input {
+        let mut out = match input {
             Input::Send(ActionIntent::Dispatch { .. } | ActionIntent::RateWork { .. }) => {
                 vec![ActionMetric::CommandDispatched]
             }
@@ -942,7 +1033,16 @@ impl Feature for ActionCenter {
                 ..
             } => vec![ActionMetric::CommandReconciled],
             _ => Vec::new(),
+        };
+        if step
+            .facts
+            .iter()
+            .any(|f| matches!(f, ActionFact::CommandRejected { .. }))
+            && !out.contains(&ActionMetric::CommandFailed)
+        {
+            out.push(ActionMetric::CommandFailed);
         }
+        out
     }
 
     fn reduce(
@@ -992,6 +1092,12 @@ impl Feature for ActionCenter {
             Input::Send(intent) => match intent {
                 ActionIntent::SetReadOnlyCeiling { read_only } => {
                     self.read_only_ceiling = *read_only;
+                    if *read_only {
+                        // Reject NOT-YET-DISPATCHED queued writes immediately while keeping
+                        // already-in-flight (`Pending`) and `UnknownAwaitingReconcile` commands
+                        // eligible for receipt reconciliation.
+                        self.reject_queued_writes_for_read_only(cx);
+                    }
                 }
                 ActionIntent::Dispatch {
                     command_id,
@@ -1385,6 +1491,11 @@ impl Feature for ActionCenter {
                                 "command still pending on server".into(),
                                 cx,
                             );
+                        }
+                        ReconcileOutcome::Unknown { reason } => {
+                            // Transient reconciliation error: keep the entity queue held and
+                            // preserve the original `command_id` for a subsequent reconcile retry.
+                            self.mark_unknown(command_id, reason.clone(), cx);
                         }
                     }
                 }

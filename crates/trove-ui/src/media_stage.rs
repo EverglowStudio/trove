@@ -4,10 +4,16 @@
 //! frame/error rejection, in-place retry on read errors, and a strict multi-phase idempotent
 //! close drain (`Idle -> DrainingReads -> StoppingAudio -> ReleasingSurfaces -> AwaitingBackendAck -> AwaitingRustClose -> Closed`).
 
-use crate::error::{MediaItemKind, PaneId, UiError, UiErrorCode, ViewSessionId};
+use crate::{
+    error::{MediaItemKind, PaneId, UiError, UiErrorCode, ViewSessionId},
+    view_session::{BatchViewOpenContext, DirectoryMountContext},
+};
 use rust_state::{Context, Feature, Input, TaskId};
 use serde::{Deserialize, Serialize};
-use trove_core::library::views::SimilarWorkBinding;
+use trove_core::library::{
+    ItemQueryScope, ItemReadVersion,
+    views::{DirectoryKey, SimilarWorkBinding, ViewSpec},
+};
 
 fn default_true() -> bool {
     true
@@ -196,6 +202,296 @@ impl MediaSequence {
         }
         None
     }
+
+    /// Merge a newly fetched boundary page into this resident sequence while deduplicating
+    /// overlapping items/groups and computing cursor shifts when prepending.
+    fn merge_boundary(
+        &mut self,
+        direction: SequenceContinuationDirection,
+        incoming: Self,
+    ) -> SequenceMergeOutcome {
+        if matches!(self, Self::Empty) {
+            let added = incoming.total_items();
+            *self = incoming;
+            return SequenceMergeOutcome {
+                added_entries: added,
+                group_shift: 0,
+                first_group_member_shift: 0,
+            };
+        }
+        match (self, incoming) {
+            (Self::Works { groups }, Self::Works { groups: incoming_groups }) => {
+                let fresh: Vec<WorkMediaGroup> = incoming_groups
+                    .into_iter()
+                    .filter(|g| {
+                        !g.members.is_empty()
+                            && !groups.iter().any(|existing| existing.work_id == g.work_id)
+                    })
+                    .collect();
+                let added = fresh.len();
+                match direction {
+                    SequenceContinuationDirection::Next => {
+                        groups.extend(fresh);
+                        SequenceMergeOutcome {
+                            added_entries: added,
+                            group_shift: 0,
+                            first_group_member_shift: 0,
+                        }
+                    }
+                    SequenceContinuationDirection::Prev => {
+                        let mut merged = fresh;
+                        merged.append(groups);
+                        *groups = merged;
+                        SequenceMergeOutcome {
+                            added_entries: added,
+                            group_shift: added,
+                            first_group_member_shift: 0,
+                        }
+                    }
+                }
+            }
+            (
+                Self::SimilarClusters { clusters },
+                Self::SimilarClusters {
+                    clusters: incoming_clusters,
+                },
+            ) => match direction {
+                SequenceContinuationDirection::Next => {
+                    let mut added = 0usize;
+                    for mut cluster in incoming_clusters {
+                        if cluster.members.is_empty() {
+                            continue;
+                        }
+                        if let Some(last) = clusters.last_mut()
+                            && last.cluster_id == cluster.cluster_id
+                        {
+                            for member in cluster.members {
+                                if !last
+                                    .members
+                                    .iter()
+                                    .any(|m| m.target.same_identity(&member.target))
+                                {
+                                    last.members.push(member);
+                                    added += 1;
+                                }
+                            }
+                        } else if !clusters.iter().any(|c| c.cluster_id == cluster.cluster_id) {
+                            added += cluster.members.len();
+                            clusters.push(cluster);
+                        } else {
+                            // Cluster already exists elsewhere; merge any missing members in place.
+                            if let Some(existing) =
+                                clusters.iter_mut().find(|c| c.cluster_id == cluster.cluster_id)
+                            {
+                                for member in cluster.members.drain(..) {
+                                    if !existing
+                                        .members
+                                        .iter()
+                                        .any(|m| m.target.same_identity(&member.target))
+                                    {
+                                        existing.members.push(member);
+                                        added += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    SequenceMergeOutcome {
+                        added_entries: added,
+                        group_shift: 0,
+                        first_group_member_shift: 0,
+                    }
+                }
+                SequenceContinuationDirection::Prev => {
+                    let mut prepend_clusters = Vec::new();
+                    let mut first_group_member_shift = 0usize;
+                    let mut added = 0usize;
+                    for cluster in incoming_clusters {
+                        if cluster.members.is_empty() {
+                            continue;
+                        }
+                        if let Some(first) = clusters.first_mut()
+                            && first.cluster_id == cluster.cluster_id
+                        {
+                            let mut new_members = Vec::new();
+                            for member in cluster.members {
+                                if !first
+                                    .members
+                                    .iter()
+                                    .any(|m| m.target.same_identity(&member.target))
+                                {
+                                    new_members.push(member);
+                                }
+                            }
+                            let delta = new_members.len();
+                            if delta > 0 {
+                                new_members.append(&mut first.members);
+                                first.members = new_members;
+                                first_group_member_shift += delta;
+                                added += delta;
+                            }
+                        } else if !clusters.iter().any(|c| c.cluster_id == cluster.cluster_id)
+                            && !prepend_clusters
+                                .iter()
+                                .any(|c: &SimilarClusterMediaGroup| c.cluster_id == cluster.cluster_id)
+                        {
+                            added += cluster.members.len();
+                            prepend_clusters.push(cluster);
+                        }
+                    }
+                    let group_shift = prepend_clusters.len();
+                    if group_shift > 0 {
+                        prepend_clusters.append(clusters);
+                        *clusters = prepend_clusters;
+                    }
+                    SequenceMergeOutcome {
+                        added_entries: added,
+                        group_shift,
+                        first_group_member_shift,
+                    }
+                }
+            },
+            (Self::Flat { items }, Self::Flat { items: incoming_items }) => {
+                let fresh: Vec<MediaOpenTarget> = incoming_items
+                    .into_iter()
+                    .filter(|cand| !items.iter().any(|existing| existing.same_identity(cand)))
+                    .collect();
+                let added = fresh.len();
+                match direction {
+                    SequenceContinuationDirection::Next => {
+                        items.extend(fresh);
+                        SequenceMergeOutcome {
+                            added_entries: added,
+                            group_shift: 0,
+                            first_group_member_shift: 0,
+                        }
+                    }
+                    SequenceContinuationDirection::Prev => {
+                        let mut merged = fresh;
+                        merged.append(items);
+                        *items = merged;
+                        SequenceMergeOutcome {
+                            added_entries: added,
+                            group_shift: 0,
+                            first_group_member_shift: added,
+                        }
+                    }
+                }
+            }
+            _ => SequenceMergeOutcome::default(),
+        }
+    }
+
+    pub fn total_items(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Works { groups } => groups.iter().map(|g| g.members.len()).sum(),
+            Self::SimilarClusters { clusters } => clusters.iter().map(|c| c.members.len()).sum(),
+            Self::Flat { items } => items.len(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct SequenceMergeOutcome {
+    added_entries: usize,
+    group_shift: usize,
+    first_group_member_shift: usize,
+}
+
+/// Direction for fetching an adjacent sequence page at a resident window boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SequenceContinuationDirection {
+    Prev,
+    Next,
+}
+
+/// User navigation step deferred across a boundary page fetch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaNavigationStep {
+    PrevWork,
+    NextWork,
+    PrevItem,
+    NextItem,
+}
+
+/// Rust-backed origin of a `MediaSequenceWindow` enabling continuous bidirectional
+/// boundary continuation across view pages, search hits, directory mounts, similar clusters,
+/// and batch results.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MediaSequenceSource {
+    View {
+        view_id: String,
+        spec: Box<ViewSpec>,
+        scope: ItemQueryScope,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        read_version: Option<ItemReadVersion>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        batch_member_ids: Vec<String>,
+    },
+    Search {
+        query_text: String,
+        scope: ItemQueryScope,
+    },
+    Directory {
+        view_id: String,
+        mount: Box<DirectoryMountContext>,
+        directory_key: DirectoryKey,
+        scope: ItemQueryScope,
+    },
+    SimilarCluster {
+        cluster_id: String,
+        scope: ItemQueryScope,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        read_version: Option<ItemReadVersion>,
+    },
+    Batch {
+        context: Box<BatchViewOpenContext>,
+        spec: Box<ViewSpec>,
+        scope: ItemQueryScope,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        read_version: Option<ItemReadVersion>,
+    },
+}
+
+/// A resident media sequence window together with its Rust continuation source and cursors.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MediaSequenceWindow {
+    pub sequence: MediaSequence,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<Box<MediaSequenceSource>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prev_cursor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_cursor: Option<String>,
+    #[serde(default)]
+    pub has_prev_page: bool,
+    #[serde(default)]
+    pub has_next_page: bool,
+}
+
+impl MediaSequenceWindow {
+    pub fn from_sequence(sequence: MediaSequence) -> Self {
+        Self {
+            sequence,
+            source: None,
+            prev_cursor: None,
+            next_cursor: None,
+            has_prev_page: false,
+            has_next_page: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct PendingBoundaryRequest {
+    request_id: u64,
+    direction: SequenceContinuationDirection,
+    step: MediaNavigationStep,
 }
 
 /// Typed read/media error kinds surfaced in place without skipping to another work (§07).
@@ -311,6 +607,12 @@ pub struct MediaStageSnapshot {
     pub last_rendered_frame_generation: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boundary_notice: Option<BoundaryNotice>,
+    #[serde(default)]
+    pub has_prev_page: bool,
+    #[serde(default)]
+    pub has_next_page: bool,
+    #[serde(default)]
+    pub loading_boundary: bool,
     pub close_phase: MediaStageClosePhase,
 }
 
@@ -324,6 +626,12 @@ pub enum MediaStageIntent {
         group_index: usize,
         member_index: usize,
     },
+    /// Open a Rust-backed paged sequence window with bidirectional boundary continuation cursors.
+    OpenPagedSequence {
+        window: Box<MediaSequenceWindow>,
+        group_index: usize,
+        member_index: usize,
+    },
     /// Open one explicit fixed-version target directly (starts Paused on first open).
     OpenTarget {
         target: MediaOpenTarget,
@@ -332,6 +640,27 @@ pub enum MediaStageIntent {
     /// interrupting the currently playing item or losing playback position (§07, G02)!
     UpdateSequence {
         sequence: MediaSequence,
+    },
+    /// Refresh underlying paged sequence window & continuation cursors without interrupting playback.
+    UpdateSequenceWindow {
+        window: Box<MediaSequenceWindow>,
+    },
+    /// Apply a boundary page fetched by the Rust library driver and complete the pending step.
+    ApplySequenceBoundary {
+        request_id: u64,
+        direction: SequenceContinuationDirection,
+        page: MediaSequence,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prev_cursor: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_cursor: Option<String>,
+        has_more_in_direction: bool,
+    },
+    /// Report a failed boundary fetch without interrupting current playback or losing position.
+    SequenceBoundaryFailed {
+        request_id: u64,
+        direction: SequenceContinuationDirection,
+        error: UiError,
     },
     /// Up arrow: previous Work/cluster's first member (B03).
     NavigatePrevWork,
@@ -481,7 +810,7 @@ pub enum MediaStageReply {
 }
 
 /// Facts emitted by `MediaStageSession`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum MediaStageFact {
     ItemSwitched {
@@ -489,7 +818,24 @@ pub enum MediaStageFact {
         media_generation: u64,
         file_id: String,
         work_id: Option<String>,
+        media_kind: MediaItemKind,
         preserved_intent: PlaybackIntent,
+    },
+    /// Emitted when navigation reaches the edge of the resident window and more pages exist
+    /// in the backing Rust `MediaSequenceSource`.
+    SequenceBoundaryRequested {
+        pane_id: PaneId,
+        request_id: u64,
+        direction: SequenceContinuationDirection,
+        source: Box<MediaSequenceSource>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cursor: Option<String>,
+    },
+    SequenceBoundaryLoadFailed {
+        pane_id: PaneId,
+        request_id: u64,
+        direction: SequenceContinuationDirection,
+        error: UiError,
     },
     StaleObservationRejected {
         pane_id: PaneId,
@@ -525,6 +871,13 @@ pub enum MediaStageMetric {
 pub struct MediaStageSession {
     pane_id: PaneId,
     sequence: MediaSequence,
+    sequence_source: Option<Box<MediaSequenceSource>>,
+    prev_page_cursor: Option<String>,
+    next_page_cursor: Option<String>,
+    has_prev_page: bool,
+    has_next_page: bool,
+    boundary_request_seq: u64,
+    pending_boundary_request: Option<PendingBoundaryRequest>,
     current_target: Option<MediaOpenTarget>,
     group_index: Option<usize>,
     member_index: Option<usize>,
@@ -559,6 +912,13 @@ impl MediaStageSession {
         Self {
             pane_id: pane_id.clone(),
             sequence: MediaSequence::Empty,
+            sequence_source: None,
+            prev_page_cursor: None,
+            next_page_cursor: None,
+            has_prev_page: false,
+            has_next_page: false,
+            boundary_request_seq: 0,
+            pending_boundary_request: None,
             current_target: None,
             group_index: None,
             member_index: None,
@@ -599,6 +959,14 @@ impl MediaStageSession {
 
     pub fn current_target(&self) -> Option<&MediaOpenTarget> {
         self.current_target.as_ref()
+    }
+
+    pub fn sequence(&self) -> &MediaSequence {
+        &self.sequence
+    }
+
+    pub fn sequence_source(&self) -> Option<&MediaSequenceSource> {
+        self.sequence_source.as_deref()
     }
 
     pub fn close_phase(&self) -> &MediaStageClosePhase {
@@ -708,6 +1076,7 @@ impl MediaStageSession {
 
         let file_id = target.file_id.clone();
         let work_id = target.work_id.clone();
+        let media_kind = target.media_kind;
         self.current_target = Some(target.clone());
 
         // When replacing an already-open generation, serialize the replacement `OpenMedia`
@@ -719,6 +1088,7 @@ impl MediaStageSession {
             media_generation: self.media_generation,
             file_id,
             work_id,
+            media_kind,
             preserved_intent: self.playback_intent,
         });
     }
@@ -727,6 +1097,67 @@ impl MediaStageSession {
         match (self.group_index, self.member_index) {
             (Some(g), Some(m)) => Some((g, m)),
             _ => self.detached_anchor,
+        }
+    }
+
+    fn request_boundary_or_hit(
+        &mut self,
+        direction: SequenceContinuationDirection,
+        step: MediaNavigationStep,
+        cx: &mut Context<MediaStageWork, MediaStageFact>,
+    ) {
+        let (has_page, cursor) = match direction {
+            SequenceContinuationDirection::Next => (self.has_next_page, self.next_page_cursor.clone()),
+            SequenceContinuationDirection::Prev => (self.has_prev_page, self.prev_page_cursor.clone()),
+        };
+        if has_page && let Some(source) = self.sequence_source.clone() {
+            if let Some(pending) = self.pending_boundary_request
+                && pending.direction == direction
+            {
+                self.pending_boundary_request = Some(PendingBoundaryRequest {
+                    request_id: pending.request_id,
+                    direction,
+                    step,
+                });
+                return;
+            }
+            self.boundary_request_seq = self.boundary_request_seq.saturating_add(1);
+            let request_id = self.boundary_request_seq;
+            self.pending_boundary_request = Some(PendingBoundaryRequest {
+                request_id,
+                direction,
+                step,
+            });
+            cx.fact(MediaStageFact::SequenceBoundaryRequested {
+                pane_id: self.pane_id.clone(),
+                request_id,
+                direction,
+                source,
+                cursor,
+            });
+            return;
+        }
+        let notice = match direction {
+            SequenceContinuationDirection::Prev => BoundaryNotice::StartOfSequence,
+            SequenceContinuationDirection::Next => BoundaryNotice::EndOfSequence,
+        };
+        self.boundary_notice = Some(notice);
+        cx.fact(MediaStageFact::HitBoundary {
+            pane_id: self.pane_id.clone(),
+            notice,
+        });
+    }
+
+    fn execute_navigation_step(
+        &mut self,
+        step: MediaNavigationStep,
+        cx: &mut Context<MediaStageWork, MediaStageFact>,
+    ) {
+        match step {
+            MediaNavigationStep::PrevWork => self.navigate_work(false, cx),
+            MediaNavigationStep::NextWork => self.navigate_work(true, cx),
+            MediaNavigationStep::PrevItem => self.navigate_item(false, cx),
+            MediaNavigationStep::NextItem => self.navigate_item(true, cx),
         }
     }
 
@@ -751,11 +1182,11 @@ impl MediaStageSession {
                     return;
                 }
             }
-            self.boundary_notice = Some(BoundaryNotice::EndOfSequence);
-            cx.fact(MediaStageFact::HitBoundary {
-                pane_id: self.pane_id.clone(),
-                notice: BoundaryNotice::EndOfSequence,
-            });
+            self.request_boundary_or_hit(
+                SequenceContinuationDirection::Next,
+                MediaNavigationStep::NextWork,
+                cx,
+            );
         } else {
             for prev_g in (0..cur_g).rev() {
                 if let Some(target) = self.sequence.get(prev_g, 0).cloned() {
@@ -763,11 +1194,11 @@ impl MediaStageSession {
                     return;
                 }
             }
-            self.boundary_notice = Some(BoundaryNotice::StartOfSequence);
-            cx.fact(MediaStageFact::HitBoundary {
-                pane_id: self.pane_id.clone(),
-                notice: BoundaryNotice::StartOfSequence,
-            });
+            self.request_boundary_or_hit(
+                SequenceContinuationDirection::Prev,
+                MediaNavigationStep::PrevWork,
+                cx,
+            );
         }
     }
 
@@ -800,11 +1231,11 @@ impl MediaStageSession {
                     return;
                 }
             }
-            self.boundary_notice = Some(BoundaryNotice::EndOfSequence);
-            cx.fact(MediaStageFact::HitBoundary {
-                pane_id: self.pane_id.clone(),
-                notice: BoundaryNotice::EndOfSequence,
-            });
+            self.request_boundary_or_hit(
+                SequenceContinuationDirection::Next,
+                MediaNavigationStep::NextItem,
+                cx,
+            );
         } else {
             if cur_m > 0
                 && let Some(target) = self.sequence.get(cur_g, cur_m - 1).cloned()
@@ -822,11 +1253,11 @@ impl MediaStageSession {
                     return;
                 }
             }
-            self.boundary_notice = Some(BoundaryNotice::StartOfSequence);
-            cx.fact(MediaStageFact::HitBoundary {
-                pane_id: self.pane_id.clone(),
-                notice: BoundaryNotice::StartOfSequence,
-            });
+            self.request_boundary_or_hit(
+                SequenceContinuationDirection::Prev,
+                MediaNavigationStep::PrevItem,
+                cx,
+            );
         }
     }
 }
@@ -856,6 +1287,9 @@ impl Feature for MediaStageSession {
             user_muted: self.user_muted,
             last_rendered_frame_generation: self.last_rendered_frame_generation,
             boundary_notice: self.boundary_notice,
+            has_prev_page: self.has_prev_page,
+            has_next_page: self.has_next_page,
+            loading_boundary: self.pending_boundary_request.is_some(),
             close_phase: self.close_phase.clone(),
         }
     }
@@ -1025,6 +1459,35 @@ impl Feature for MediaStageSession {
                 } => {
                     let is_first = self.current_target.is_none();
                     self.sequence = sequence.clone();
+                    self.sequence_source = None;
+                    self.prev_page_cursor = None;
+                    self.next_page_cursor = None;
+                    self.has_prev_page = false;
+                    self.has_next_page = false;
+                    self.pending_boundary_request = None;
+                    if let Some(target) = self.sequence.get(*group_index, *member_index).cloned() {
+                        self.switch_to_target(
+                            target,
+                            Some(*group_index),
+                            Some(*member_index),
+                            is_first,
+                            cx,
+                        );
+                    }
+                }
+                MediaStageIntent::OpenPagedSequence {
+                    window,
+                    group_index,
+                    member_index,
+                } => {
+                    let is_first = self.current_target.is_none();
+                    self.sequence = window.sequence.clone();
+                    self.sequence_source = window.source.clone();
+                    self.prev_page_cursor = window.prev_cursor.clone();
+                    self.next_page_cursor = window.next_cursor.clone();
+                    self.has_prev_page = window.has_prev_page;
+                    self.has_next_page = window.has_next_page;
+                    self.pending_boundary_request = None;
                     if let Some(target) = self.sequence.get(*group_index, *member_index).cloned() {
                         self.switch_to_target(
                             target,
@@ -1043,6 +1506,12 @@ impl Feature for MediaStageSession {
                         self.sequence = MediaSequence::Flat {
                             items: vec![target.clone()],
                         };
+                        self.sequence_source = None;
+                        self.prev_page_cursor = None;
+                        self.next_page_cursor = None;
+                        self.has_prev_page = false;
+                        self.has_next_page = false;
+                        self.pending_boundary_request = None;
                         self.switch_to_target(target.clone(), Some(0), Some(0), is_first, cx);
                     }
                 }
@@ -1051,6 +1520,7 @@ impl Feature for MediaStageSession {
                     // Re-resolve cursor indices by stable identity for future successor navigation.
                     let prev_cursor = self.effective_cursor();
                     self.sequence = sequence.clone();
+                    self.pending_boundary_request = None;
                     if let Some(cur) = &self.current_target {
                         if let Some((g, m)) = self.sequence.locate(cur) {
                             self.group_index = Some(g);
@@ -1075,6 +1545,113 @@ impl Feature for MediaStageSession {
                             });
                         }
                     }
+                }
+                MediaStageIntent::UpdateSequenceWindow { window } => {
+                    let prev_cursor = self.effective_cursor();
+                    self.sequence = window.sequence.clone();
+                    self.sequence_source = window.source.clone();
+                    self.prev_page_cursor = window.prev_cursor.clone();
+                    self.next_page_cursor = window.next_cursor.clone();
+                    self.has_prev_page = window.has_prev_page;
+                    self.has_next_page = window.has_next_page;
+                    self.pending_boundary_request = None;
+                    if let Some(cur) = &self.current_target {
+                        if let Some((g, m)) = self.sequence.locate(cur) {
+                            self.group_index = Some(g);
+                            self.member_index = Some(m);
+                            self.detached_anchor = None;
+                        } else {
+                            self.group_index = None;
+                            self.member_index = None;
+                            self.detached_anchor = prev_cursor.and_then(|(g, m)| {
+                                let gc = self.sequence.group_count();
+                                if gc == 0 {
+                                    return None;
+                                }
+                                let cg = g.min(gc - 1);
+                                let mc = self.sequence.member_count(cg);
+                                if mc == 0 {
+                                    self.sequence.first_non_empty_group()
+                                } else {
+                                    Some((cg, m.min(mc - 1)))
+                                }
+                            });
+                        }
+                    }
+                }
+                MediaStageIntent::ApplySequenceBoundary {
+                    request_id,
+                    direction,
+                    page,
+                    prev_cursor,
+                    next_cursor,
+                    has_more_in_direction,
+                } => {
+                    let Some(pending) = self.pending_boundary_request else {
+                        return;
+                    };
+                    if pending.request_id != *request_id || pending.direction != *direction {
+                        return;
+                    }
+                    self.pending_boundary_request = None;
+                    let outcome = self.sequence.merge_boundary(*direction, page.clone());
+                    match direction {
+                        SequenceContinuationDirection::Prev => {
+                            self.prev_page_cursor = prev_cursor.clone();
+                            self.has_prev_page = *has_more_in_direction;
+                            if let Some(g) = &mut self.group_index {
+                                if *g == 0 && outcome.first_group_member_shift > 0
+                                    && let Some(m) = &mut self.member_index
+                                {
+                                    *m = m.saturating_add(outcome.first_group_member_shift);
+                                }
+                                *g = g.saturating_add(outcome.group_shift);
+                            } else if let Some((g, m)) = &mut self.detached_anchor {
+                                if *g == 0 && outcome.first_group_member_shift > 0 {
+                                    *m = m.saturating_add(outcome.first_group_member_shift);
+                                }
+                                *g = g.saturating_add(outcome.group_shift);
+                            }
+                        }
+                        SequenceContinuationDirection::Next => {
+                            self.next_page_cursor = next_cursor.clone();
+                            self.has_next_page = *has_more_in_direction;
+                        }
+                    }
+                    if outcome.added_entries > 0 {
+                        self.execute_navigation_step(pending.step, cx);
+                    } else if *has_more_in_direction {
+                        self.request_boundary_or_hit(*direction, pending.step, cx);
+                    } else {
+                        let notice = match direction {
+                            SequenceContinuationDirection::Prev => BoundaryNotice::StartOfSequence,
+                            SequenceContinuationDirection::Next => BoundaryNotice::EndOfSequence,
+                        };
+                        self.boundary_notice = Some(notice);
+                        cx.fact(MediaStageFact::HitBoundary {
+                            pane_id: self.pane_id.clone(),
+                            notice,
+                        });
+                    }
+                }
+                MediaStageIntent::SequenceBoundaryFailed {
+                    request_id,
+                    direction,
+                    error,
+                } => {
+                    if self
+                        .pending_boundary_request
+                        .is_none_or(|p| p.request_id != *request_id || p.direction != *direction)
+                    {
+                        return;
+                    }
+                    self.pending_boundary_request = None;
+                    cx.fact(MediaStageFact::SequenceBoundaryLoadFailed {
+                        pane_id: self.pane_id.clone(),
+                        request_id: *request_id,
+                        direction: *direction,
+                        error: error.clone(),
+                    });
                 }
                 MediaStageIntent::NavigatePrevWork => self.navigate_work(false, cx),
                 MediaStageIntent::NavigateNextWork => self.navigate_work(true, cx),
@@ -1232,6 +1809,7 @@ impl Feature for MediaStageSession {
                     self.active_native_generation = None;
                     self.active_native_audio = false;
                     self.pending_open = None;
+                    self.pending_boundary_request = None;
                     self.playback_state = PlaybackState::Paused;
                     self.close_phase = MediaStageClosePhase::DrainingReads;
                     cx.run_latest(

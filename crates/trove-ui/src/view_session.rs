@@ -10,18 +10,292 @@ use rust_state::{Context, Feature, Input, TaskId};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use trove_core::library::{
-    ItemQueryScope, ItemReadVersion,
+    ItemQueryScope, ItemReadVersion, ItemVersion,
     views::{
         ActionScope, AppPredicate, AppViewQuery, CursorSortKey, DEFAULT_PAGE_SIZE, DirectoryKey,
         EntryIdentity, FieldFormat, FieldOp, FieldOrigin, FieldRegistry, OrderDirection, OrderKind,
         ScopedOrder, VIEW_SPEC_VERSION, ViewActionSpec, ViewAnchor, ViewFieldDisplay,
         ViewGeneration, ViewLayout, ViewPresentation, ViewRef, ViewSource, ViewSourceKind,
-        ViewSpec, validate_view_spec,
+        ViewSpec, generate_random_seed, validate_view_spec,
     },
 };
 
 /// Canonical sort direction alias used by typed `ViewIntent::SortByField`.
 pub type SortDirection = OrderDirection;
+
+/// Built-in sidebar & preset view aliases resolved explicitly without passing non-UUID
+/// keys to `get_item` (`weft-storage` rejects non-UUID keys with `InvalidArgument`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BuiltinViewAlias {
+    Subscriptions,
+    RecentImports,
+    Rated,
+    Native,
+    ImportedFile,
+    Stash,
+    Similar,
+}
+
+impl BuiltinViewAlias {
+    /// Parse a sidebar or preset alias string into its canonical `BuiltinViewAlias`.
+    pub fn from_alias(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "subscriptions" => Some(Self::Subscriptions),
+            "recent_imports" | "recent-imports" => Some(Self::RecentImports),
+            "rated" => Some(Self::Rated),
+            "native" => Some(Self::Native),
+            "imported-file" | "imported_file" => Some(Self::ImportedFile),
+            "stash" => Some(Self::Stash),
+            "similar" => Some(Self::Similar),
+            _ => None,
+        }
+    }
+
+    /// Canonical sidebar tab ID matching `crate::workspace::TAB_*`.
+    pub const fn canonical_id(self) -> &'static str {
+        match self {
+            Self::Subscriptions => "subscriptions",
+            Self::RecentImports => "recent_imports",
+            Self::Rated => "rated",
+            Self::Native => "native",
+            Self::ImportedFile => "imported-file",
+            Self::Stash => "stash",
+            Self::Similar => "similar",
+        }
+    }
+
+    /// Preset ID in `trove_core::library::views::presets::app_builtin_views`.
+    pub const fn preset_id(self) -> &'static str {
+        match self {
+            Self::Subscriptions => "subscriptions",
+            Self::RecentImports => "recent_imports",
+            Self::Rated => "rated",
+            Self::Native => "native",
+            Self::ImportedFile => "imported_file",
+            Self::Stash => "stash",
+            Self::Similar => "similar",
+        }
+    }
+
+    /// Default directory subroot path for built-in directory mount aliases.
+    pub fn default_subroot(self) -> Vec<String> {
+        match self {
+            Self::ImportedFile => vec!["imported-files".into()],
+            Self::Stash => vec!["Stash %2F".into(), "data".into()],
+            _ => Vec::new(),
+        }
+    }
+
+    pub const fn is_directory(self) -> bool {
+        matches!(self, Self::Native | Self::ImportedFile | Self::Stash)
+    }
+}
+
+/// Explicit typed view reference distinguishing persisted UUID items from built-in aliases
+/// and ephemeral batch result views.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum ViewReference {
+    PersistedItem { item_id: String },
+    BuiltinAlias { alias: BuiltinViewAlias },
+    Batch { run_command_id: String },
+}
+
+impl ViewReference {
+    /// Classify a raw `view_id` string strictly by UUID validity or known alias/batch prefix.
+    pub fn parse(raw: &str) -> Result<Self, UiError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Err(UiError::invalid_argument("view reference must not be empty"));
+        }
+        if uuid::Uuid::parse_str(trimmed).is_ok() {
+            return Ok(Self::PersistedItem {
+                item_id: trimmed.to_owned(),
+            });
+        }
+        if let Some(alias) = BuiltinViewAlias::from_alias(trimmed) {
+            return Ok(Self::BuiltinAlias { alias });
+        }
+        if let Some(run_id) = trimmed.strip_prefix("batch:")
+            && !run_id.trim().is_empty()
+        {
+            return Ok(Self::Batch {
+                run_command_id: run_id.trim().to_owned(),
+            });
+        }
+        Err(UiError::not_found(format!(
+            "unknown view reference `{trimmed}` (expected persisted UUID, built-in alias, or batch:<run_id>)"
+        )))
+    }
+
+    pub fn is_valid_uuid(raw: &str) -> bool {
+        uuid::Uuid::parse_str(raw.trim()).is_ok()
+    }
+}
+
+/// Context attached when opening a "View This Batch" Works view (D06):
+/// carries exact deduplicated `work_ids`, exact added/updated `batch_member_ids`
+/// (file/artifact IDs imported by this run so an existing Work highlights the newly
+/// added member), and pending-sync visibility status.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BatchViewOpenContext {
+    pub run_command_id: String,
+    pub work_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub batch_member_ids: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_sync_file_ids: Vec<String>,
+    #[serde(default)]
+    pub has_pending_sync: bool,
+}
+
+/// Construct both the validated batch `ViewSpec` and its rich `BatchViewOpenContext`
+/// carrying `batch_member_ids` and pending-sync file IDs (D06).
+pub fn build_batch_view_context(
+    run_command_id: &str,
+    work_ids: &[String],
+    batch_member_ids: &[String],
+    pending_sync_file_ids: &[String],
+) -> Result<(ViewSpec, BatchViewOpenContext), UiError> {
+    let spec = build_batch_works_view_spec(run_command_id, work_ids)?;
+    let dedup = |vals: &[String]| -> Vec<String> {
+        let mut seen = BTreeSet::new();
+        let mut out = Vec::new();
+        for raw in vals {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+                out.push(trimmed.to_owned());
+            }
+        }
+        out
+    };
+    let clean_works = dedup(work_ids);
+    let clean_members = dedup(batch_member_ids);
+    let clean_pending = dedup(pending_sync_file_ids);
+    let has_pending_sync = !clean_pending.is_empty();
+    let ctx = BatchViewOpenContext {
+        run_command_id: run_command_id.trim().to_owned(),
+        work_ids: clean_works,
+        batch_member_ids: clean_members,
+        pending_sync_file_ids: clean_pending,
+        has_pending_sync,
+    };
+    Ok((spec, ctx))
+}
+
+/// Return true if `query`'s filter predicate, groups, or sort orders depend on `work.rating100`.
+pub fn query_depends_on_rating(query: &AppViewQuery) -> bool {
+    if query
+        .predicate
+        .as_ref()
+        .is_some_and(predicate_references_rating)
+    {
+        return true;
+    }
+    if query.groups.iter().any(|g| g == "work.rating100") {
+        return true;
+    }
+    query.orders.iter().any(|order| {
+        matches!(
+            &order.kind,
+            OrderKind::Field { field, .. } if field == "work.rating100"
+        )
+    })
+}
+
+fn predicate_references_rating(pred: &AppPredicate) -> bool {
+    match pred {
+        AppPredicate::All(a) => a.all.iter().any(predicate_references_rating),
+        AppPredicate::Any(a) => a.any.iter().any(predicate_references_rating),
+        AppPredicate::Not(n) => predicate_references_rating(&n.not),
+        AppPredicate::Field(fp) => fp.field == "work.rating100",
+        AppPredicate::TimeRange(_) => false,
+    }
+}
+
+/// Evaluate whether a `work.rating100` value satisfies the rating clauses of `predicate`:
+/// - `Some(false)`: definitively excluded by the view's predicate (e.g., rated item in `unrated`,
+///   unrated item in `rated`, or rating < 80 in a `>= 80` view).
+/// - `Some(true)`: satisfies all rating clauses (and there are no non-rating clauses that could fail).
+/// - `None`: indeterminate from rating alone (no rating clause or mixed with non-rating clauses).
+pub fn evaluate_rating_predicate_match(
+    predicate: Option<&AppPredicate>,
+    rating100: Option<i64>,
+) -> Option<bool> {
+    let pred = predicate?;
+    eval_rating_pred(pred, rating100)
+}
+
+fn eval_rating_pred(pred: &AppPredicate, rating100: Option<i64>) -> Option<bool> {
+    match pred {
+        AppPredicate::All(a) => {
+            let mut saw_unknown = false;
+            for child in &a.all {
+                match eval_rating_pred(child, rating100) {
+                    Some(false) => return Some(false),
+                    Some(true) => {}
+                    None => saw_unknown = true,
+                }
+            }
+            if saw_unknown { None } else { Some(true) }
+        }
+        AppPredicate::Any(a) => {
+            let mut saw_unknown = false;
+            for child in &a.any {
+                match eval_rating_pred(child, rating100) {
+                    Some(true) => return Some(true),
+                    Some(false) => {}
+                    None => saw_unknown = true,
+                }
+            }
+            if saw_unknown { None } else { Some(false) }
+        }
+        AppPredicate::Not(n) => eval_rating_pred(&n.not, rating100).map(|b| !b),
+        AppPredicate::TimeRange(_) => None,
+        AppPredicate::Field(fp) => {
+            if fp.field != "work.rating100" {
+                return None;
+            }
+            let matched = match fp.op {
+                FieldOp::Present => rating100.is_some(),
+                FieldOp::Missing => rating100.is_none(),
+                FieldOp::Eq => match (rating100, fp.value.as_ref().and_then(|v| v.as_i64())) {
+                    (Some(actual), Some(target)) => actual == target,
+                    _ => false,
+                },
+                FieldOp::Ne => match (rating100, fp.value.as_ref().and_then(|v| v.as_i64())) {
+                    (Some(actual), Some(target)) => actual != target,
+                    (None, Some(_)) => true,
+                    _ => false,
+                },
+                FieldOp::Gt => match (rating100, fp.value.as_ref().and_then(|v| v.as_i64())) {
+                    (Some(actual), Some(target)) => actual > target,
+                    _ => false,
+                },
+                FieldOp::Gte => match (rating100, fp.value.as_ref().and_then(|v| v.as_i64())) {
+                    (Some(actual), Some(target)) => actual >= target,
+                    _ => false,
+                },
+                FieldOp::Lt => match (rating100, fp.value.as_ref().and_then(|v| v.as_i64())) {
+                    (Some(actual), Some(target)) => actual < target,
+                    _ => false,
+                },
+                FieldOp::Lte => match (rating100, fp.value.as_ref().and_then(|v| v.as_i64())) {
+                    (Some(actual), Some(target)) => actual <= target,
+                    _ => false,
+                },
+                FieldOp::In => match (rating100, fp.value.as_ref().and_then(|v| v.as_array())) {
+                    (Some(actual), Some(arr)) => arr.iter().any(|v| v.as_i64() == Some(actual)),
+                    _ => false,
+                },
+                FieldOp::Contains => false,
+            };
+            Some(matched)
+        }
+    }
+}
 
 const MAX_IN_PREDICATE_ITEMS: usize = 128;
 
@@ -406,6 +680,9 @@ pub struct ViewRow {
     pub media_ref: Option<MediaRef>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub available_actions: Vec<AvailableAction>,
+    /// File/artifact member IDs highlighted on this row (e.g. newly added member in a batch view, D06).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub highlighted_member_ids: Vec<String>,
 }
 
 /// Readiness state returned alongside a search query (A04).
@@ -859,6 +1136,8 @@ pub struct ViewSnapshot {
     pub resolved_media: Option<MediaOpenTarget>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub media_error: Option<UiError>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub batch_context: Option<BatchViewOpenContext>,
 }
 
 /// Intents driving `ViewSession` (§06).
@@ -958,6 +1237,18 @@ pub enum ViewIntent {
     SaveDefinition {
         spec: Box<ViewSpec>,
     },
+    /// Apply an externally updated view definition (e.g. sibling session persisted a new
+    /// re-randomize seed), invalidating stale cursors and refreshing without interrupting playback.
+    DefinitionRefreshed {
+        view_id: String,
+        spec: Box<ViewSpec>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rerandomized_scope: Option<Vec<String>>,
+    },
+    /// Attach or update batch-view highlight & pending-sync context (D06).
+    SetBatchContext {
+        context: Option<BatchViewOpenContext>,
+    },
     RunAction {
         action_key: String,
         row_id: Option<String>,
@@ -993,6 +1284,23 @@ pub enum ViewWork {
         display_fields: Vec<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         directory_mount: Option<Box<DirectoryMountContext>>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        batch_member_ids: Vec<String>,
+    },
+    /// Persist a fresh random seed for `order_index` on `trove:view` with OCC version check,
+    /// invalidate old cursors, and return the refreshed first page (G02, E05).
+    ReRandomizeView {
+        session_id: ViewSessionId,
+        view_id: String,
+        generation: u64,
+        command_id: String,
+        spec: Box<ViewSpec>,
+        order_index: usize,
+        new_seed: String,
+        scope: ItemQueryScope,
+        limit: u32,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        display_fields: Vec<String>,
     },
     ExecuteSearch {
         session_id: ViewSessionId,
@@ -1100,6 +1408,26 @@ pub enum ViewReply {
         generation: u64,
         row_count: usize,
     },
+    /// Durable re-randomize commit succeeded and refreshed the initial page under the new seed.
+    ReRandomized {
+        generation: u64,
+        command_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        persisted_view_id: Option<String>,
+        updated_spec: Box<ViewSpec>,
+        rerandomized_scope: Vec<String>,
+        new_seed: String,
+        #[serde(with = "crate::item_version_serde")]
+        new_version: ItemVersion,
+        read_version: ItemReadVersion,
+        page: ResidentPage,
+        total_rows: u64,
+    },
+    ReRandomizeFailed {
+        generation: u64,
+        command_id: String,
+        error: UiError,
+    },
 }
 
 /// Business facts emitted by `ViewSession`.
@@ -1119,6 +1447,30 @@ pub enum ViewFact {
         command_id: String,
         action_key: String,
         row_id: Option<String>,
+    },
+    ActionFailed {
+        session_id: ViewSessionId,
+        command_id: String,
+        action_key: String,
+        error: UiError,
+    },
+    /// Emitted once a re-randomize seed is durably persisted to `trove:view` so sibling
+    /// sessions on the same view refresh cleanly while active playback is preserved (G02, E05).
+    ViewReRandomized {
+        session_id: ViewSessionId,
+        view_id: String,
+        command_id: String,
+        scope: Vec<String>,
+        new_seed: String,
+        #[serde(with = "crate::item_version_serde")]
+        new_version: ItemVersion,
+    },
+    /// Emitted when a rating update excludes a Work from this view's filter predicate while
+    /// explicitly preserving any active playback of that Work (A06, F02).
+    WorkExcludedByFilter {
+        session_id: ViewSessionId,
+        work_id: String,
+        retain_playback: bool,
     },
     /// Published ONLY after `ResolveOpenMedia` succeeds against live Library/Catalog (P1-17).
     MediaOpenReady {
@@ -1200,8 +1552,11 @@ pub struct ViewSession {
     preview_slot: Option<TaskId>,
     /// Replaceable media open resolution slot.
     media_resolve_slot: Option<TaskId>,
+    /// Replaceable durable re-randomize slot.
+    rerandomize_slot: Option<TaskId>,
     resolved_media: Option<MediaOpenTarget>,
     media_error: Option<UiError>,
+    batch_context: Option<BatchViewOpenContext>,
     closed: bool,
 }
 
@@ -1260,10 +1615,28 @@ impl ViewSession {
             prefetch_slot: None,
             preview_slot: None,
             media_resolve_slot: None,
+            rerandomize_slot: None,
             resolved_media: None,
             media_error: None,
+            batch_context: None,
             closed: false,
         }
+    }
+
+    pub fn batch_context(&self) -> Option<&BatchViewOpenContext> {
+        self.batch_context.as_ref()
+    }
+
+    pub fn with_batch_context(mut self, context: BatchViewOpenContext) -> Self {
+        self.batch_context = Some(context);
+        self
+    }
+
+    fn batch_member_ids(&self) -> Vec<String> {
+        self.batch_context
+            .as_ref()
+            .map(|c| c.batch_member_ids.clone())
+            .unwrap_or_default()
     }
 
     pub fn directory_mount(&self) -> Option<&DirectoryMountContext> {
@@ -1419,6 +1792,7 @@ impl ViewSession {
         cx.cancel_slot(&mut self.prefetch_slot);
         cx.cancel_slot(&mut self.preview_slot);
         cx.cancel_slot(&mut self.media_resolve_slot);
+        cx.cancel_slot(&mut self.rerandomize_slot);
 
         let generation = self.bump_generation();
         self.pages.clear();
@@ -1519,6 +1893,7 @@ impl ViewSession {
         self.phase = ViewPhase::Loading;
         let effective = self.effective_spec();
         let display_fields = self.requested_display_fields(&effective);
+        let batch_member_ids = self.batch_member_ids();
         let work = ViewWork::QueryPage {
             session_id: self.session_id.clone(),
             view_id: self.view_id.clone(),
@@ -1531,6 +1906,7 @@ impl ViewSession {
             limit: VIEW_PAGE_SIZE,
             display_fields,
             directory_mount: None,
+            batch_member_ids,
         };
         cx.run_latest(&mut self.primary_query_slot, work);
     }
@@ -1648,6 +2024,7 @@ impl Feature for ViewSession {
             list_columns: self.list_column_prefs.layout_for_width(self.available_width),
             resolved_media: self.resolved_media.clone(),
             media_error: self.media_error.clone(),
+            batch_context: self.batch_context.clone(),
         }
     }
 
@@ -1894,6 +2271,7 @@ impl Feature for ViewSession {
                         } else {
                             let effective = self.effective_spec();
                             let display_fields = self.requested_display_fields(&effective);
+                            let batch_member_ids = self.batch_member_ids();
                             ViewWork::QueryPage {
                                 session_id: self.session_id.clone(),
                                 view_id: self.view_id.clone(),
@@ -1906,6 +2284,7 @@ impl Feature for ViewSession {
                                 limit: VIEW_PAGE_SIZE,
                                 display_fields,
                                 directory_mount: self.directory_mount.clone().map(Box::new),
+                                batch_member_ids,
                             }
                         };
                         let id = cx.run(work);
@@ -1966,6 +2345,7 @@ impl Feature for ViewSession {
                         }
                         let effective = self.effective_spec();
                         let display_fields = self.requested_display_fields(&effective);
+                        let batch_member_ids = self.batch_member_ids();
                         let work = ViewWork::QueryPage {
                             session_id: self.session_id.clone(),
                             view_id: self.view_id.clone(),
@@ -1978,6 +2358,7 @@ impl Feature for ViewSession {
                             limit: VIEW_PAGE_SIZE,
                             display_fields,
                             directory_mount: self.directory_mount.clone().map(Box::new),
+                            batch_member_ids,
                         };
                         let id = cx.run(work);
                         self.prev_page_slot = Some((cursor, id));
@@ -2296,41 +2677,143 @@ impl Feature for ViewSession {
                     new_rating100,
                     removed_from_filter,
                 } => {
-                    // Only touch rows matching `work_id`, preserving anchor and unrelated rows (A06, F02)!
+                    // Authoritatively evaluate this view's filter predicate & sort rules for rating
+                    // changes while preserving neighbor anchor and active playback (A06, F02).
+                    let effective = self.effective_spec();
+                    let rating_sensitive = query_depends_on_rating(&effective.query);
+                    let predicate_match = evaluate_rating_predicate_match(
+                        effective.query.predicate.as_ref(),
+                        *new_rating100,
+                    );
+                    let excluded = *removed_from_filter || predicate_match == Some(false);
+
+                    let flat_rows: Vec<(String, Option<String>, Vec<CursorSortKey>)> = self
+                        .pages
+                        .iter()
+                        .flat_map(|p| {
+                            p.rows.iter().map(|r| {
+                                (r.row_id.clone(), r.work_id.clone(), r.sort_keys.clone())
+                            })
+                        })
+                        .collect();
+                    let present_index = flat_rows
+                        .iter()
+                        .position(|(_, wid, _)| wid.as_deref() == Some(work_id.as_str()));
+
                     let mut touched = false;
-                    for page in &mut self.pages {
-                        for row in &mut page.rows {
-                            if row.work_id.as_deref() == Some(work_id.as_str()) {
-                                touched = true;
-                                let mut updated_rating = false;
-                                for field in &mut row.fields {
-                                    if field.key == "work.rating100"
-                                        || field.key == "dir.rating100"
-                                        || field.key == "search.rating100"
-                                    {
-                                        updated_rating = true;
-                                        field.value = match new_rating100 {
-                                            Some(v) => FieldDisplayValue::Rating100 { value: *v },
-                                            None => FieldDisplayValue::Empty,
-                                        };
-                                    }
-                                }
-                                if !updated_rating
-                                    && let Some(v) = new_rating100
-                                {
-                                    row.fields.push(RowFieldValue {
-                                        key: "work.rating100".into(),
-                                        format: FieldFormat::Rating,
-                                        value: FieldDisplayValue::Rating100 { value: *v },
+                    if excluded {
+                        if let Some(removed_idx) = present_index {
+                            touched = true;
+                            // Preserve a surviving neighbor anchor if anchor/selection pointed at the excluded work.
+                            let anchor_points_to_removed = self.anchor.as_ref().is_some_and(|a| {
+                                flat_rows.iter().any(|(rid, wid, _)| {
+                                    rid == &a.row_id && wid.as_deref() == Some(work_id.as_str())
+                                })
+                            });
+                            if anchor_points_to_removed {
+                                let neighbor = flat_rows
+                                    .iter()
+                                    .skip(removed_idx + 1)
+                                    .find(|(_, wid, _)| wid.as_deref() != Some(work_id.as_str()))
+                                    .or_else(|| {
+                                        flat_rows
+                                            .iter()
+                                            .take(removed_idx)
+                                            .rev()
+                                            .find(|(_, wid, _)| {
+                                                wid.as_deref() != Some(work_id.as_str())
+                                            })
                                     });
+                                self.anchor = neighbor.map(|(rid, _, keys)| ViewAnchor {
+                                    row_id: rid.clone(),
+                                    last_known_keys: (!keys.is_empty()).then(|| keys.clone()),
+                                });
+                            }
+                            if self.selection.as_ref().is_some_and(|sel| {
+                                flat_rows.iter().any(|(rid, wid, _)| {
+                                    rid == sel && wid.as_deref() == Some(work_id.as_str())
+                                })
+                            }) {
+                                self.selection = None;
+                            }
+
+                            let mut removed_count: u64 = 0;
+                            for page in &mut self.pages {
+                                let before = page.rows.len();
+                                page.rows
+                                    .retain(|row| row.work_id.as_deref() != Some(work_id.as_str()));
+                                removed_count = removed_count
+                                    .saturating_add(before.saturating_sub(page.rows.len()) as u64);
+                            }
+                            self.pages.retain(|p| !p.rows.is_empty());
+                            self.total_rows = self.total_rows.saturating_sub(removed_count);
+                            if self.pages.is_empty() && matches!(self.phase, ViewPhase::Ready) {
+                                self.phase = ViewPhase::Empty;
+                            }
+                            cx.fact(ViewFact::WorkExcludedByFilter {
+                                session_id: self.session_id.clone(),
+                                work_id: work_id.clone(),
+                                retain_playback: true,
+                            });
+                        }
+                    } else {
+                        for page in &mut self.pages {
+                            for row in &mut page.rows {
+                                if row.work_id.as_deref() == Some(work_id.as_str()) {
+                                    touched = true;
+                                    let mut updated_rating = false;
+                                    for field in &mut row.fields {
+                                        if field.key == "work.rating100"
+                                            || field.key == "dir.rating100"
+                                            || field.key == "search.rating100"
+                                        {
+                                            updated_rating = true;
+                                            field.value = match new_rating100 {
+                                                Some(v) => {
+                                                    FieldDisplayValue::Rating100 { value: *v }
+                                                }
+                                                None => FieldDisplayValue::Empty,
+                                            };
+                                        }
+                                    }
+                                    if !updated_rating
+                                        && let Some(v) = new_rating100
+                                    {
+                                        row.fields.push(RowFieldValue {
+                                            key: "work.rating100".into(),
+                                            format: FieldFormat::Rating,
+                                            value: FieldDisplayValue::Rating100 { value: *v },
+                                        });
+                                    }
                                 }
                             }
                         }
                     }
-                    if *removed_from_filter && touched {
-                        self.refresh_notice = Some(RefreshNotice::CursorInvalidated);
-                    }
-                    if touched {
+
+                    // If this view filters, groups, or sorts by rating (e.g. `unrated`, `rated`,
+                    // top-rated), authoritatively re-query so insertions, exclusions, and rank
+                    // changes settle cleanly against the store while keeping anchor stable.
+                    let can_requery = !self.search.is_active
+                        && matches!(
+                            effective.source.kind(),
+                            ViewSourceKind::Works | ViewSourceKind::Similar
+                        )
+                        && !matches!(
+                            self.phase,
+                            ViewPhase::Idle | ViewPhase::Closed | ViewPhase::PermissionDenied
+                        );
+                    if (rating_sensitive || excluded) && can_requery {
+                        let dir = match self.anchor.clone() {
+                            Some(anchor) => PageRequestDirection::Relocate {
+                                anchor: ViewAnchor {
+                                    row_id: anchor.row_id,
+                                    last_known_keys: None,
+                                },
+                            },
+                            None => PageRequestDirection::Initial,
+                        };
+                        self.dispatch_primary_query(dir, cx);
+                    } else if touched {
                         self.revision = self.revision.saturating_add(1);
                     }
                 }
@@ -2368,11 +2851,38 @@ impl Feature for ViewSession {
                     };
                     self.dispatch_primary_query(dir, cx);
                 }
+                ViewIntent::DefinitionRefreshed {
+                    view_id,
+                    spec,
+                    rerandomized_scope,
+                } => {
+                    if !view_id.trim().is_empty() {
+                        self.view_id = view_id.clone();
+                    }
+                    self.spec = (**spec).clone();
+                    if rerandomized_scope.is_some() {
+                        self.query_override = None;
+                    }
+                    self.refresh_notice = Some(RefreshNotice::DefinitionUpdated {
+                        view_id: self.view_id.clone(),
+                    });
+                    // Old cursors are invalid under the new definition/seed; reload initial page
+                    // while preserving any active playback in `MediaStageSession`.
+                    if !self.search.is_active {
+                        self.dispatch_primary_query(PageRequestDirection::Initial, cx);
+                    } else {
+                        self.revision = self.revision.saturating_add(1);
+                    }
+                }
+                ViewIntent::SetBatchContext { context } => {
+                    self.batch_context = context.clone();
+                    self.revision = self.revision.saturating_add(1);
+                }
                 ViewIntent::RunAction {
                     action_key,
                     row_id,
                     command_id,
-                    ..
+                    payload,
                 } => {
                     if !self.pending_actions.contains(command_id) {
                         self.pending_actions.push(command_id.clone());
@@ -2384,6 +2894,90 @@ impl Feature for ViewSession {
                         action_key: action_key.clone(),
                         row_id: row_id.clone(),
                     });
+
+                    if matches!(action_key.as_str(), "view.rerandomize" | "rerandomize") {
+                        let effective = self.effective_spec();
+                        let requested_index = payload
+                            .get("order_index")
+                            .and_then(|v| v.as_u64())
+                            .map(|idx| idx as usize);
+                        let requested_scope: Option<Vec<String>> = payload
+                            .get("scope")
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_owned))
+                                    .collect()
+                            });
+                        let order_index = requested_index
+                            .filter(|&idx| {
+                                effective
+                                    .query
+                                    .orders
+                                    .get(idx)
+                                    .is_some_and(|o| matches!(o.kind, OrderKind::Random { .. }))
+                            })
+                            .or_else(|| {
+                                requested_scope.as_ref().and_then(|scope| {
+                                    effective.query.orders.iter().position(|o| {
+                                        o.scope == *scope
+                                            && matches!(o.kind, OrderKind::Random { .. })
+                                    })
+                                })
+                            })
+                            .or_else(|| {
+                                effective
+                                    .query
+                                    .orders
+                                    .iter()
+                                    .position(|o| matches!(o.kind, OrderKind::Random { .. }))
+                            });
+                        let Some(order_index) = order_index else {
+                            self.pending_actions.retain(|id| id != command_id);
+                            cx.fact(ViewFact::ActionFailed {
+                                session_id: self.session_id.clone(),
+                                command_id: command_id.clone(),
+                                action_key: action_key.clone(),
+                                error: UiError::invalid_argument(
+                                    "view has no random order rule to re-randomize",
+                                ),
+                            });
+                            return;
+                        };
+                        let existing_seed = match &effective.query.orders[order_index].kind {
+                            OrderKind::Random { seed } => seed.as_str(),
+                            _ => "",
+                        };
+                        let mut new_seed = payload
+                            .get("new_seed")
+                            .and_then(|v| v.as_str())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_owned)
+                            .unwrap_or_else(generate_random_seed);
+                        if new_seed == existing_seed {
+                            new_seed = generate_random_seed();
+                        }
+                        self.cancel_page_slots(cx);
+                        cx.cancel_slot(&mut self.primary_query_slot);
+                        let generation = self.bump_generation();
+                        let display_fields = self.requested_display_fields(&effective);
+                        cx.run_latest(
+                            &mut self.rerandomize_slot,
+                            ViewWork::ReRandomizeView {
+                                session_id: self.session_id.clone(),
+                                view_id: self.view_id.clone(),
+                                generation,
+                                command_id: command_id.clone(),
+                                spec: Box::new(effective),
+                                order_index,
+                                new_seed,
+                                scope: self.scope.clone(),
+                                limit: VIEW_PAGE_SIZE,
+                                display_fields,
+                            },
+                        );
+                    }
                 }
                 ViewIntent::ActionSettled { command_id } => {
                     self.pending_actions.retain(|id| id != command_id);
@@ -2411,6 +3005,7 @@ impl Feature for ViewSession {
                     cx.cancel_slot(&mut self.prefetch_slot);
                     cx.cancel_slot(&mut self.preview_slot);
                     cx.cancel_slot(&mut self.media_resolve_slot);
+                    cx.cancel_slot(&mut self.rerandomize_slot);
                     if let Some(nav) = &mut self.column_navigator {
                         for col in &mut nav.columns {
                             if let Some(task) = col.pending_task.take() {
@@ -2723,6 +3318,90 @@ impl Feature for ViewSession {
                     if self.preview_slot == Some(*id) {
                         self.preview_slot = None;
                     }
+                }
+                ViewReply::ReRandomized {
+                    generation,
+                    command_id,
+                    persisted_view_id,
+                    updated_spec,
+                    rerandomized_scope,
+                    new_seed,
+                    new_version,
+                    read_version,
+                    page,
+                    total_rows,
+                } => {
+                    if self.rerandomize_slot == Some(*id) {
+                        self.rerandomize_slot = None;
+                    }
+                    self.pending_actions.retain(|cid| cid != command_id);
+                    if *generation != self.generation {
+                        return;
+                    }
+                    self.cancel_page_slots(cx);
+                    cx.cancel_slot(&mut self.primary_query_slot);
+                    if let Some(vid) = persisted_view_id
+                        && !vid.trim().is_empty()
+                    {
+                        self.view_id = vid.clone();
+                    }
+                    self.spec = (**updated_spec).clone();
+                    self.query_override = None;
+                    // Advance generation so any stale cursors from the old seed are strictly rejected.
+                    let _ = self.bump_generation();
+                    self.read_version = Some(read_version.clone());
+                    self.total_rows = *total_rows;
+                    self.refresh_notice = None;
+                    self.pages.clear();
+                    if !page.rows.is_empty() {
+                        self.pages.push_back(page.clone());
+                    }
+                    self.phase = if self.pages.is_empty() {
+                        ViewPhase::Empty
+                    } else {
+                        ViewPhase::Ready
+                    };
+                    cx.fact(ViewFact::ViewReRandomized {
+                        session_id: self.session_id.clone(),
+                        view_id: self.view_id.clone(),
+                        command_id: command_id.clone(),
+                        scope: rerandomized_scope.clone(),
+                        new_seed: new_seed.clone(),
+                        new_version: new_version.clone(),
+                    });
+                }
+                ViewReply::ReRandomizeFailed {
+                    generation,
+                    command_id,
+                    error,
+                } => {
+                    if self.rerandomize_slot == Some(*id) {
+                        self.rerandomize_slot = None;
+                    }
+                    self.pending_actions.retain(|cid| cid != command_id);
+                    if *generation != self.generation {
+                        return;
+                    }
+                    if matches!(
+                        error.code,
+                        UiErrorCode::PermissionDenied | UiErrorCode::Unauthenticated
+                    ) {
+                        self.handle_authorization_revoked(cx);
+                    } else if matches!(
+                        error.code,
+                        UiErrorCode::VersionChanged | UiErrorCode::Conflict
+                    ) {
+                        self.refresh_notice = Some(RefreshNotice::CursorInvalidated);
+                        self.revision = self.revision.saturating_add(1);
+                    } else {
+                        self.revision = self.revision.saturating_add(1);
+                    }
+                    cx.fact(ViewFact::ActionFailed {
+                        session_id: self.session_id.clone(),
+                        command_id: command_id.clone(),
+                        action_key: "view.rerandomize".into(),
+                        error: error.clone(),
+                    });
                 }
             },
         }

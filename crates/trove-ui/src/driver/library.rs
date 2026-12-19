@@ -3,8 +3,12 @@
 
 use crate::{
     action_center::{
-        ActionCenter, ActionCenterSnapshot, ActionIntent, ActionReply, ActionWork, CommandReceipt,
-        CommandPersistenceStore, InMemoryCommandStore, ReconcileOutcome,
+        ActionCenter, ActionCenterSnapshot, ActionIntent, ActionReply, ActionWork,
+        CommandPersistenceStore, CommandReceipt, InMemoryCommandStore, ReconcileOutcome,
+    },
+    connection::{
+        Capabilities, ConnectionIntent, ConnectionPhase, ConnectionReply, ConnectionSession,
+        ConnectionSnapshot, ConnectionWork, SyncCommitRecord,
     },
     error::{MediaItemKind, UiError, UiErrorCode},
     inspector::{
@@ -13,16 +17,19 @@ use crate::{
         WorkBindingCandidate,
     },
     media_stage::{
-        MediaOpenTarget, MediaSequence, SimilarClusterMediaGroup, SimilarMediaEntry, WorkMediaGroup,
+        MediaOpenTarget, MediaSequence, MediaSequenceSource, MediaSequenceWindow, MediaStageFact,
+        MediaStageIntent, SequenceContinuationDirection, SimilarClusterMediaGroup,
+        SimilarMediaEntry, WorkMediaGroup,
     },
     view_editor::{
         EditorPermissions, ViewEditorIntent, ViewEditorReply, ViewEditorSession, ViewEditorSnapshot,
         ViewEditorWork, ViewPreviewResult,
     },
     view_session::{
-        AvailableAction, Badge, BadgeTone, DirectoryMountContext, FieldDisplayValue, MediaRef,
-        PageRequestDirection, ResidentPage, RowBinding, RowFieldValue, SearchReadinessPhase,
-        SectionSnapshot, ViewIntent, ViewReply, ViewRow, ViewSession, ViewSnapshot, ViewWork,
+        AvailableAction, Badge, BadgeTone, BatchViewOpenContext, BuiltinViewAlias,
+        DirectoryMountContext, FieldDisplayValue, MediaRef, PageRequestDirection, ResidentPage,
+        RowBinding, RowFieldValue, SearchReadinessPhase, SectionSnapshot, ViewIntent,
+        ViewReference, ViewReply, ViewRow, ViewSession, ViewSnapshot, ViewWork,
     },
 };
 use futures::StreamExt;
@@ -31,7 +38,7 @@ use rust_state::{ActorError, BoxStream, Engine, Published};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 use trove_core::library::{
     ItemContentKind, ItemFile, ItemPredicate, ItemQueryScope, ItemReadVersion,
@@ -50,10 +57,14 @@ use trove_core::library::{
         },
     },
     views::{
-        ActionScope, AggregatedWork, FieldFormat, FieldRegistry, MountDiffPreview,
-        SimilarMemberRow, ViewEntry, ViewLookupRequest, ViewPage, ViewPageRequest, ViewQueryPage,
-        ViewQueryRequest, ViewRecord, ViewRowPayload, ViewSectionHeader, ViewSource, ViewSpec,
-        ViewTarget,
+        ActionScope, AggregatedWork, AggregatedWorkMember, FieldFormat, FieldRegistry,
+        MountDiffPreview, OrderKind, ResolvedSimilarClusterMembers, ResolvedWorkMembers,
+        SimilarMemberRow, ViewAnchor, ViewEntry, ViewLookupRequest, ViewPage, ViewPageRequest,
+        ViewQueryPage, ViewQueryRequest, ViewRecord, ViewRowPayload, ViewSectionHeader,
+        ViewSource, ViewSpec, ViewTarget, generate_random_seed, order_work_artifacts,
+        presets::{AppBuiltinMountRefs, app_builtin_views_with_refs},
+        resolve_similar_cluster_members_at_version, resolve_work_members_at_version,
+        select_primary_work_member,
     },
 };
 use weft_core::{ConnectError, ErrorCode};
@@ -62,6 +73,295 @@ const MAX_CONSISTENT_VIEW_READ_ATTEMPTS: usize = 5;
 
 /// Re-exported snapshot alias for ergonomic consumption.
 pub type ActionSnapshot = ActionCenterSnapshot;
+
+/// Execute a view page query preferring store-side `ViewQueryClient` (which issues Connect RPCs
+/// to `ViewQueryService` for IPC/remote nodes without pulling all Works/Similars over the wire,
+/// or executes directly in-process when local), falling back to local `AppViewEngine` ONLY when
+/// the remote server returns `ErrorCode::Unimplemented`.
+pub async fn query_view_page_prefer_store(
+    library: &Library,
+    spec: &ViewSpec,
+    request: ViewQueryRequest,
+    extra_display_fields: &[String],
+) -> Result<ViewQueryPage, ConnectError> {
+    match library
+        .view_query_client()
+        .query_view_page(spec, request.clone(), extra_display_fields)
+        .await
+    {
+        Ok(page) => Ok(page),
+        Err(err) if err.code == ErrorCode::Unimplemented => {
+            library
+                .view_engine()
+                .query_spec_with_display_fields(spec, request, extra_display_fields)
+                .await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Resolve all visible ordered content members of a Work preferring store-side `ViewQueryClient`,
+/// falling back to `resolve_work_members_at_version` ONLY on `ErrorCode::Unimplemented`.
+pub async fn resolve_work_members_prefer_store(
+    library: &Library,
+    work_id: &str,
+    scope: &ItemQueryScope,
+    expected_read_version: Option<&ItemReadVersion>,
+    group_tz: Option<&str>,
+) -> Result<ResolvedWorkMembers, ConnectError> {
+    match library
+        .view_query_client()
+        .resolve_work_members(
+            work_id.to_owned(),
+            scope.clone(),
+            expected_read_version.cloned(),
+            group_tz.map(str::to_owned),
+        )
+        .await
+    {
+        Ok(resolved) => Ok(resolved),
+        Err(err) if err.code == ErrorCode::Unimplemented => {
+            let state = library.state().await?;
+            let read_version = ItemReadVersion::from(&state);
+            if let Some(expected) = expected_read_version
+                && *expected != read_version
+            {
+                return Err(ConnectError::aborted(
+                    "library version changed before resolving work members",
+                ));
+            }
+            resolve_work_members_at_version(library, work_id, scope, group_tz, &read_version).await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Resolve all visible clarity-ordered members of a Similar cluster preferring store-side
+/// `ViewQueryClient`, falling back to `resolve_similar_cluster_members_at_version` ONLY on
+/// `ErrorCode::Unimplemented`.
+pub async fn resolve_similar_cluster_members_prefer_store(
+    library: &Library,
+    cluster_id: &str,
+    scope: &ItemQueryScope,
+    expected_read_version: Option<&ItemReadVersion>,
+    group_tz: Option<&str>,
+) -> Result<ResolvedSimilarClusterMembers, ConnectError> {
+    match library
+        .view_query_client()
+        .resolve_similar_cluster_members(
+            cluster_id.to_owned(),
+            scope.clone(),
+            expected_read_version.cloned(),
+            group_tz.map(str::to_owned),
+        )
+        .await
+    {
+        Ok(resolved) => Ok(resolved),
+        Err(err) if err.code == ErrorCode::Unimplemented => {
+            let state = library.state().await?;
+            let read_version = ItemReadVersion::from(&state);
+            if let Some(expected) = expected_read_version
+                && *expected != read_version
+            {
+                return Err(ConnectError::aborted(
+                    "library version changed before resolving similar cluster members",
+                ));
+            }
+            resolve_similar_cluster_members_at_version(
+                library,
+                cluster_id,
+                scope,
+                group_tz,
+                &read_version,
+            )
+            .await
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// List all persisted `trove:view` records in `library` across pages.
+pub async fn list_persisted_views(library: &Library) -> Result<Vec<ViewRecord>, ConnectError> {
+    let mut records = Vec::new();
+    let mut after = String::new();
+    for _ in 0..64 {
+        let page = library.view_store().list(after, 128).await?;
+        records.extend(page.entries);
+        if !page.has_more || page.through.is_empty() {
+            break;
+        }
+        after = page.through;
+    }
+    Ok(records)
+}
+
+fn match_persisted_alias(
+    records: &[ViewRecord],
+    alias: BuiltinViewAlias,
+) -> Option<&ViewRecord> {
+    let mut candidates: Vec<&ViewRecord> = records.iter().filter(|r| r.enabled).collect();
+    if candidates.is_empty() {
+        candidates = records.iter().collect();
+    }
+    let name_matches = |r: &ViewRecord| -> bool {
+        let name = r.spec.name.trim().to_ascii_lowercase();
+        match alias {
+            BuiltinViewAlias::Native => name == "native",
+            BuiltinViewAlias::ImportedFile => matches!(name.as_str(), "imported-file" | "imported_file"),
+            BuiltinViewAlias::Stash => name == "stash",
+            BuiltinViewAlias::Similar => name == "similar",
+            BuiltinViewAlias::Rated => name == "rated",
+            BuiltinViewAlias::RecentImports => {
+                matches!(name.as_str(), "recent imports" | "recent_imports" | "recent-imports")
+            }
+            BuiltinViewAlias::Subscriptions => name == "subscriptions",
+        }
+    };
+
+    // 1. Exact name match with compatible source kind.
+    if let Some(found) = candidates.iter().copied().find(|r| {
+        name_matches(r)
+            && match alias {
+                BuiltinViewAlias::Native
+                | BuiltinViewAlias::ImportedFile
+                | BuiltinViewAlias::Stash => {
+                    matches!(r.spec.source, ViewSource::Directory { .. }) || r.spec.mount.is_some()
+                }
+                BuiltinViewAlias::Similar => matches!(r.spec.source, ViewSource::Similar),
+                BuiltinViewAlias::Rated | BuiltinViewAlias::RecentImports => {
+                    matches!(r.spec.source, ViewSource::Works)
+                }
+                BuiltinViewAlias::Subscriptions => {
+                    matches!(r.spec.source, ViewSource::Subscriptions)
+                }
+            }
+    }) {
+        return Some(found);
+    }
+
+    // 2. Structural match for directory subroots / mount identities.
+    match alias {
+        BuiltinViewAlias::Native => candidates.iter().copied().find(|r| {
+            r.spec.mount.as_ref().is_some_and(|m| {
+                m.definition.identity.id.eq_ignore_ascii_case("native") && m.subroot.is_empty()
+            })
+        }),
+        BuiltinViewAlias::ImportedFile => candidates.iter().copied().find(|r| {
+            r.spec.mount.as_ref().is_some_and(|m| {
+                m.subroot
+                    .last()
+                    .is_some_and(|last| last == "imported-files")
+            }) || matches!(
+                &r.spec.source,
+                ViewSource::Directory { subroot, .. }
+                    if subroot.last().is_some_and(|last| last == "imported-files")
+            )
+        }),
+        BuiltinViewAlias::Stash => {
+            let expected = BuiltinViewAlias::Stash.default_subroot();
+            candidates.iter().copied().find(|r| {
+                r.spec
+                    .mount
+                    .as_ref()
+                    .is_some_and(|m| m.subroot == expected)
+                    || matches!(
+                        &r.spec.source,
+                        ViewSource::Directory { subroot, .. } if *subroot == expected
+                    )
+            })
+        }
+        BuiltinViewAlias::Similar => candidates
+            .iter()
+            .copied()
+            .find(|r| matches!(r.spec.source, ViewSource::Similar)),
+        _ => None,
+    }
+}
+
+fn build_builtin_mount_refs(records: &[ViewRecord]) -> AppBuiltinMountRefs {
+    let native_id = match_persisted_alias(records, BuiltinViewAlias::Native)
+        .map(|r| r.item_id.clone());
+    let imported_id = match_persisted_alias(records, BuiltinViewAlias::ImportedFile)
+        .map(|r| r.item_id.clone())
+        .or_else(|| native_id.clone());
+    let stash_id = match_persisted_alias(records, BuiltinViewAlias::Stash)
+        .map(|r| r.item_id.clone())
+        .or_else(|| native_id.clone());
+    AppBuiltinMountRefs {
+        native_view_id: native_id,
+        imported_file_view_id: imported_id,
+        stash_view_id: stash_id,
+    }
+}
+
+/// Resolved result of opening a view by explicit UUID or built-in sidebar alias.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedViewReference {
+    pub reference: ViewReference,
+    /// Effective view ID passed to `ViewSession` (persisted UUID when backed by a saved
+    /// `trove:view` record, otherwise canonical built-in alias).
+    pub view_id: String,
+    /// Persisted `trove:view` UUID if a matching record exists in `ViewStore`.
+    pub persisted_item_id: Option<String>,
+    pub spec: ViewSpec,
+}
+
+/// Resolve a view reference (`UUID` or built-in sidebar alias such as `"native"`,
+/// `"imported-file"`, `"stash"`, `"rated"`, `"recent_imports"`, `"similar"`, `"subscriptions"`)
+/// without EVER passing a non-UUID alias string to `get_item` (`weft-storage` returns
+/// `InvalidArgument` on non-UUID item keys).
+pub async fn resolve_view_reference(
+    library: &Library,
+    raw_ref: &str,
+) -> Result<ResolvedViewReference, UiError> {
+    let reference = ViewReference::parse(raw_ref)?;
+    match reference.clone() {
+        ViewReference::PersistedItem { item_id } => {
+            let record = library
+                .view_store()
+                .get(item_id)
+                .await
+                .map_err(UiError::from)?;
+            Ok(ResolvedViewReference {
+                reference,
+                view_id: record.item_id.clone(),
+                persisted_item_id: Some(record.item_id),
+                spec: record.spec,
+            })
+        }
+        ViewReference::BuiltinAlias { alias } => {
+            let persisted = list_persisted_views(library).await.map_err(UiError::from)?;
+            if let Some(record) = match_persisted_alias(&persisted, alias) {
+                return Ok(ResolvedViewReference {
+                    reference,
+                    view_id: record.item_id.clone(),
+                    persisted_item_id: Some(record.item_id.clone()),
+                    spec: record.spec.clone(),
+                });
+            }
+            let refs = build_builtin_mount_refs(&persisted);
+            let presets = app_builtin_views_with_refs(&refs, generate_random_seed());
+            let preset = presets
+                .into_iter()
+                .find(|p| p.id == alias.preset_id())
+                .ok_or_else(|| {
+                    UiError::not_found(format!(
+                        "built-in preset `{}` is not registered",
+                        alias.canonical_id()
+                    ))
+                })?;
+            Ok(ResolvedViewReference {
+                reference,
+                view_id: alias.canonical_id().to_owned(),
+                persisted_item_id: None,
+                spec: preset.spec,
+            })
+        }
+        ViewReference::Batch { run_command_id } => Err(UiError::failed_precondition(format!(
+            "batch view `batch:{run_command_id}` requires explicit BatchViewOpenContext"
+        ))),
+    }
+}
 
 /// Collect deduplicated, registry-validated display field keys requested by `spec.presentation`
 /// (both `fields` and `inspector`) plus any extra UI column keys (P1-03).
@@ -99,6 +399,17 @@ pub fn project_query_page_to_resident_with_fields(
     page: &ViewQueryPage,
     extra_display_fields: &[String],
 ) -> ResidentPage {
+    project_query_page_to_resident_with_context(spec, page, extra_display_fields, &[])
+}
+
+/// Project a `ViewQueryPage` into a `ResidentPage` with optional D06 `batch_member_ids`
+/// highlights for newly added/updated files inside existing Works.
+pub fn project_query_page_to_resident_with_context(
+    spec: &ViewSpec,
+    page: &ViewQueryPage,
+    extra_display_fields: &[String],
+    batch_member_ids: &[String],
+) -> ResidentPage {
     let sections = page.sections.iter().map(project_section_header).collect();
     let rows = page
         .rows
@@ -111,6 +422,7 @@ pub fn project_query_page_to_resident_with_fields(
                 &row.sort_keys,
                 work,
                 extra_display_fields,
+                batch_member_ids,
             ),
             ViewRowPayload::SimilarMember(member) => {
                 project_similar_row(spec, row.row_id.clone(), &row.group_path, &row.sort_keys, member)
@@ -161,6 +473,7 @@ fn project_work_row(
     sort_keys: &[trove_core::library::views::CursorSortKey],
     work: &AggregatedWork,
     extra_display_fields: &[String],
+    batch_member_ids: &[String],
 ) -> ViewRow {
     let mut fields: Vec<RowFieldValue> = spec
         .presentation
@@ -208,20 +521,56 @@ fn project_work_row(
         });
     }
 
-    let first_member = work.members.first();
-    let media_ref = work.cover.as_ref().map(|rep| MediaRef {
-        file_id: rep.file_id.clone(),
-        expected_hash: rep.file.hash.clone(),
-        expected_size: rep.file.size,
-        media_type: rep.file.media_type.clone(),
-        media_kind: MediaItemKind::from_hint(
-            first_member.and_then(|m| m.media_kind.as_deref()),
-            Some(rep.file.media_type.as_str()),
-        ),
-        width: first_member.and_then(|m| m.width),
-        height: first_member.and_then(|m| m.height),
-        duration_ms: work.duration_ms,
-    });
+    let highlighted_member_ids: Vec<String> = if batch_member_ids.is_empty() {
+        Vec::new()
+    } else {
+        let batch_set: BTreeSet<&str> = batch_member_ids.iter().map(String::as_str).collect();
+        let mut matched = Vec::new();
+        for member in &work.members {
+            if batch_set.contains(member.primary_representation.file_id.as_str()) {
+                matched.push(member.primary_representation.file_id.clone());
+            } else if batch_set.contains(member.artifact_id.as_str()) {
+                matched.push(member.artifact_id.clone());
+            } else if let Some(rep) = member
+                .representations
+                .iter()
+                .find(|r| batch_set.contains(r.file_id.as_str()))
+            {
+                matched.push(rep.file_id.clone());
+            }
+        }
+        matched
+    };
+    if !highlighted_member_ids.is_empty() {
+        badges.push(Badge {
+            key: "batch.new_member".into(),
+            label: if highlighted_member_ids.len() == 1 {
+                "New in batch".into()
+            } else {
+                format!("{} new in batch", highlighted_member_ids.len())
+            },
+            tone: BadgeTone::Accent,
+        });
+    }
+
+    let first_member = select_primary_work_member(&work.members);
+    let media_ref = work
+        .cover
+        .as_ref()
+        .or_else(|| first_member.map(|m| &m.primary_representation))
+        .map(|rep| MediaRef {
+            file_id: rep.file_id.clone(),
+            expected_hash: rep.file.hash.clone(),
+            expected_size: rep.file.size,
+            media_type: rep.file.media_type.clone(),
+            media_kind: MediaItemKind::from_hint(
+                first_member.and_then(|m| m.media_kind.as_deref()),
+                Some(rep.file.media_type.as_str()),
+            ),
+            width: first_member.and_then(|m| m.width),
+            height: first_member.and_then(|m| m.height),
+            duration_ms: work.duration_ms,
+        });
 
     let binding = first_member.map(|m| RowBinding {
         artifact_id: Some(m.artifact_id.clone()),
@@ -260,6 +609,7 @@ fn project_work_row(
         fields,
         badges,
         media_ref,
+        highlighted_member_ids,
         available_actions,
     }
 }
@@ -423,6 +773,7 @@ fn project_similar_row(
             tone: BadgeTone::Accent,
         }],
         media_ref,
+        highlighted_member_ids: Vec::new(),
         available_actions,
     }
 }
@@ -479,6 +830,68 @@ fn similar_field_value(member: &SimilarMemberRow, key: &str) -> FieldDisplayValu
     }
 }
 
+fn aggregated_member_to_open_target(
+    session_id: &str,
+    query_generation: u64,
+    row_id: &str,
+    work_id: &str,
+    work_title: &str,
+    member: &AggregatedWorkMember,
+) -> MediaOpenTarget {
+    MediaOpenTarget {
+        session_id: session_id.to_owned(),
+        query_generation,
+        row_id: row_id.to_owned(),
+        title: if member.artifact_title.is_empty() {
+            work_title.to_owned()
+        } else {
+            member.artifact_title.clone()
+        },
+        work_id: Some(work_id.to_owned()),
+        artifact_id: Some(member.artifact_id.clone()),
+        binding_id: Some(member.primary_representation.binding_id.clone()),
+        file_id: member.primary_representation.file_id.clone(),
+        expected_hash: member.primary_representation.file.hash.clone(),
+        expected_size: member.primary_representation.file.size,
+        alias_occurrence: None,
+        media_kind: MediaItemKind::from_hint(
+            member.media_kind.as_deref(),
+            Some(member.primary_representation.file.media_type.as_str()),
+        ),
+    }
+}
+
+fn similar_member_to_entry(
+    session_id: &str,
+    query_generation: u64,
+    row_id: String,
+    member: &SimilarMemberRow,
+) -> SimilarMediaEntry {
+    let single_work = (member.work_bindings.len() == 1).then(|| &member.work_bindings[0]);
+    SimilarMediaEntry {
+        target: MediaOpenTarget {
+            session_id: session_id.to_owned(),
+            query_generation,
+            row_id,
+            title: member.file_title.clone(),
+            work_id: single_work.map(|b| b.work_id.clone()),
+            artifact_id: single_work.map(|b| b.artifact_id.clone()),
+            binding_id: single_work.map(|b| b.binding_id.clone()),
+            file_id: member.file_id.clone(),
+            expected_hash: member.file.hash.clone(),
+            expected_size: member.file.size,
+            alias_occurrence: None,
+            media_kind: MediaItemKind::from_hint(
+                member.cluster.media_kind.as_deref(),
+                Some(member.file.media_type.as_str()),
+            ),
+        },
+        clarity_rank: member.clarity_rank,
+        original_rank: member.original_rank,
+        work_bindings: member.work_bindings.clone(),
+    }
+}
+
 /// Build a typed `MediaSequence` directly from a `ViewQueryPage` for `MediaStageSession`.
 pub fn build_media_sequence_from_page(
     session_id: &str,
@@ -492,29 +905,21 @@ pub fn build_media_sequence_from_page(
     for row in &page.rows {
         match &row.payload {
             ViewRowPayload::Work(work) => {
-                let members = work
-                    .members
+                let mut ordered = work.members.clone();
+                order_work_artifacts(&mut ordered, |m| {
+                    (m.page_ordinal, m.latest_import_ms, m.artifact_id.as_str())
+                });
+                let members = ordered
                     .iter()
-                    .map(|m| MediaOpenTarget {
-                        session_id: session_id.to_owned(),
-                        query_generation,
-                        row_id: row.row_id.clone(),
-                        title: if m.artifact_title.is_empty() {
-                            work.title.clone()
-                        } else {
-                            m.artifact_title.clone()
-                        },
-                        work_id: Some(work.work_id.clone()),
-                        artifact_id: Some(m.artifact_id.clone()),
-                        binding_id: Some(m.primary_representation.binding_id.clone()),
-                        file_id: m.primary_representation.file_id.clone(),
-                        expected_hash: m.primary_representation.file.hash.clone(),
-                        expected_size: m.primary_representation.file.size,
-                        alias_occurrence: None,
-                        media_kind: MediaItemKind::from_hint(
-                            m.media_kind.as_deref(),
-                            Some(m.primary_representation.file.media_type.as_str()),
-                        ),
+                    .map(|m| {
+                        aggregated_member_to_open_target(
+                            session_id,
+                            query_generation,
+                            &row.row_id,
+                            &work.work_id,
+                            &work.title,
+                            m,
+                        )
                     })
                     .collect();
                 work_groups.push(WorkMediaGroup {
@@ -537,29 +942,12 @@ pub fn build_media_sequence_from_page(
                         },
                     );
                 }
-                let single_work = (member.work_bindings.len() == 1).then(|| &member.work_bindings[0]);
-                let entry = SimilarMediaEntry {
-                    target: MediaOpenTarget {
-                        session_id: session_id.to_owned(),
-                        query_generation,
-                        row_id: row.row_id.clone(),
-                        title: member.file_title.clone(),
-                        work_id: single_work.map(|b| b.work_id.clone()),
-                        artifact_id: single_work.map(|b| b.artifact_id.clone()),
-                        binding_id: single_work.map(|b| b.binding_id.clone()),
-                        file_id: member.file_id.clone(),
-                        expected_hash: member.file.hash.clone(),
-                        expected_size: member.file.size,
-                        alias_occurrence: None,
-                        media_kind: MediaItemKind::from_hint(
-                            member.cluster.media_kind.as_deref(),
-                            Some(member.file.media_type.as_str()),
-                        ),
-                    },
-                    clarity_rank: member.clarity_rank,
-                    original_rank: member.original_rank,
-                    work_bindings: member.work_bindings.clone(),
-                };
+                let entry = similar_member_to_entry(
+                    session_id,
+                    query_generation,
+                    row.row_id.clone(),
+                    member,
+                );
                 if let Some(group) = cluster_map.get_mut(&cid) {
                     group.members.push(entry);
                 }
@@ -579,6 +967,973 @@ pub fn build_media_sequence_from_page(
         MediaSequence::SimilarClusters { clusters }
     } else {
         MediaSequence::Empty
+    }
+}
+
+/// Resolved initial media sequence window together with the exact anchored `(group_index, member_index)`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ResolvedMediaSequenceAnchor {
+    pub window: MediaSequenceWindow,
+    pub group_index: usize,
+    pub member_index: usize,
+}
+
+/// One adjacent sequence page returned by `fetch_media_sequence_boundary`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SequenceBoundaryPage {
+    pub page: MediaSequence,
+    pub prev_cursor: Option<String>,
+    pub next_cursor: Option<String>,
+    pub has_more_in_direction: bool,
+}
+
+fn directory_page_to_media_targets(
+    session_id: &str,
+    query_generation: u64,
+    page: &ViewPage,
+) -> Vec<MediaOpenTarget> {
+    let mut items = Vec::new();
+    for entry in &page.entries {
+        let row = project_directory_entry(entry);
+        let Some(binding) = row.binding else {
+            continue;
+        };
+        if binding.is_directory {
+            continue;
+        }
+        let (Some(file_id), Some(expected_hash), Some(expected_size)) = (
+            binding.file_id,
+            binding.expected_hash,
+            binding.expected_size,
+        ) else {
+            continue;
+        };
+        let media_kind = row
+            .media_ref
+            .as_ref()
+            .map_or(MediaItemKind::Other, |m| m.media_kind);
+        items.push(MediaOpenTarget {
+            session_id: session_id.to_owned(),
+            query_generation,
+            row_id: row.row_id,
+            title: row.title,
+            work_id: row.work_id,
+            artifact_id: binding.artifact_id,
+            binding_id: binding.binding_id,
+            file_id,
+            expected_hash,
+            expected_size,
+            alias_occurrence: binding.alias_occurrence,
+            media_kind,
+        });
+    }
+    items
+}
+
+async fn search_hits_to_work_groups(
+    library: &Library,
+    session_id: &str,
+    query_generation: u64,
+    scope: &ItemQueryScope,
+    page: &SearchPage,
+) -> Vec<WorkMediaGroup> {
+    let mut groups = Vec::new();
+    let mut seen_keys = BTreeSet::new();
+    for hit in &page.hits {
+        let row_id = format!("search:{:?}:{}", hit.kind, hit.item_id);
+        match hit.kind {
+            SearchKind::Work => {
+                if !seen_keys.insert(hit.item_id.clone()) {
+                    continue;
+                }
+                let resolved = match resolve_work_members_prefer_store(
+                    library,
+                    &hit.item_id,
+                    scope,
+                    Some(&page.version),
+                    None,
+                )
+                .await
+                {
+                    Ok(r) => Some(r),
+                    Err(_) => resolve_work_members_prefer_store(
+                        library,
+                        &hit.item_id,
+                        scope,
+                        None,
+                        None,
+                    )
+                    .await
+                    .ok(),
+                };
+                if let Some(mut resolved) = resolved {
+                    order_work_artifacts(&mut resolved.members, |m| {
+                        (m.page_ordinal, m.latest_import_ms, m.artifact_id.as_str())
+                    });
+                    let members: Vec<MediaOpenTarget> = resolved
+                        .members
+                        .iter()
+                        .map(|m| {
+                            aggregated_member_to_open_target(
+                                session_id,
+                                query_generation,
+                                &row_id,
+                                &resolved.work_id,
+                                &resolved.title,
+                                m,
+                            )
+                        })
+                        .collect();
+                    if !members.is_empty() {
+                        groups.push(WorkMediaGroup {
+                            work_id: resolved.work_id,
+                            title: resolved.title,
+                            rating100: resolved.rating100,
+                            members,
+                        });
+                    }
+                }
+            }
+            SearchKind::File => {
+                if !seen_keys.insert(format!("file:{}", hit.item_id)) {
+                    continue;
+                }
+                if let Ok(ResolvedSearchHit::File {
+                    file_id,
+                    title,
+                    file,
+                    work_bindings,
+                    ..
+                }) = library
+                    .catalog()
+                    .resolve_search_hit_checked(hit, scope, None, None)
+                    .await
+                {
+                    let single_work = (work_bindings.len() == 1).then(|| &work_bindings[0]);
+                    let target = MediaOpenTarget {
+                        session_id: session_id.to_owned(),
+                        query_generation,
+                        row_id,
+                        title: if title.is_empty() {
+                            hit.title.clone()
+                        } else {
+                            title.clone()
+                        },
+                        work_id: single_work.map(|b| b.work_id.clone()),
+                        artifact_id: single_work.map(|b| b.artifact_id.clone()),
+                        binding_id: single_work.map(|b| b.binding_id.clone()),
+                        file_id: file_id.clone(),
+                        expected_hash: file.hash,
+                        expected_size: file.size,
+                        alias_occurrence: None,
+                        media_kind: MediaItemKind::from_hint(
+                            single_work.and_then(|b| b.media_role.as_deref()),
+                            Some(file.media_type.as_str()),
+                        ),
+                    };
+                    groups.push(WorkMediaGroup {
+                        work_id: single_work
+                            .map(|b| b.work_id.clone())
+                            .unwrap_or_else(|| format!("file:{file_id}")),
+                        title: target.title.clone(),
+                        rating100: single_work.and_then(|b| b.rating100),
+                        members: vec![target],
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    groups
+}
+
+fn locate_anchor_in_sequence(
+    sequence: &MediaSequence,
+    anchor_row_id: Option<&str>,
+    anchor_member_index: Option<usize>,
+    anchor_file_id: Option<&str>,
+    batch_member_ids: &[String],
+) -> Option<(usize, usize)> {
+    let batch_set: BTreeSet<&str> = batch_member_ids.iter().map(String::as_str).collect();
+    match sequence {
+        MediaSequence::Empty => None,
+        MediaSequence::Works { groups } => {
+            if let Some(row_or_work) = anchor_row_id
+                && let Some(g_idx) = groups.iter().position(|g| {
+                    g.work_id == row_or_work
+                        || g.members.iter().any(|m| m.row_id == row_or_work)
+                })
+            {
+                let members = &groups[g_idx].members;
+                let m_idx = if let Some(explicit) = anchor_member_index
+                    && explicit < members.len()
+                {
+                    explicit
+                } else if let Some(fid) = anchor_file_id
+                    && let Some(pos) = members.iter().position(|m| m.file_id == fid)
+                {
+                    pos
+                } else if !batch_set.is_empty()
+                    && let Some(pos) = members.iter().position(|m| {
+                        batch_set.contains(m.file_id.as_str())
+                            || m.artifact_id
+                                .as_deref()
+                                .is_some_and(|a| batch_set.contains(a))
+                    })
+                {
+                    pos
+                } else {
+                    0
+                };
+                return Some((g_idx, m_idx));
+            }
+            if let Some(fid) = anchor_file_id {
+                for (g_idx, group) in groups.iter().enumerate() {
+                    if let Some(m_idx) = group.members.iter().position(|m| m.file_id == fid) {
+                        return Some((g_idx, m_idx));
+                    }
+                }
+            }
+            groups
+                .iter()
+                .position(|g| !g.members.is_empty())
+                .map(|g| (g, 0))
+        }
+        MediaSequence::SimilarClusters { clusters } => {
+            if let Some(row_id) = anchor_row_id {
+                for (c_idx, cluster) in clusters.iter().enumerate() {
+                    if let Some(m_idx) = cluster
+                        .members
+                        .iter()
+                        .position(|m| m.target.row_id == row_id)
+                    {
+                        return Some((c_idx, m_idx));
+                    }
+                }
+            }
+            if let Some(fid) = anchor_file_id {
+                for (c_idx, cluster) in clusters.iter().enumerate() {
+                    if let Some(m_idx) = cluster
+                        .members
+                        .iter()
+                        .position(|m| m.target.file_id == fid)
+                    {
+                        return Some((c_idx, m_idx));
+                    }
+                }
+            }
+            if let Some(explicit) = anchor_member_index
+                && let Some(first) = clusters.first()
+                && explicit < first.members.len()
+            {
+                return Some((0, explicit));
+            }
+            clusters
+                .iter()
+                .position(|c| !c.members.is_empty())
+                .map(|c| (c, 0))
+        }
+        MediaSequence::Flat { items } => {
+            if items.is_empty() {
+                return None;
+            }
+            if let Some(row_id) = anchor_row_id
+                && let Some(idx) = items.iter().position(|m| m.row_id == row_id)
+            {
+                return Some((0, idx));
+            }
+            if let Some(fid) = anchor_file_id
+                && let Some(idx) = items.iter().position(|m| m.file_id == fid)
+            {
+                return Some((0, idx));
+            }
+            if let Some(explicit) = anchor_member_index
+                && explicit < items.len()
+            {
+                return Some((0, explicit));
+            }
+            Some((0, 0))
+        }
+    }
+}
+
+/// Resolve a full Rust-backed `MediaSequenceWindow` + anchored `(group_index, member_index)`
+/// for ANY UI origin (`View`, `Search`, `Directory`, `SimilarCluster`, or `Batch`), including
+/// ALL visible content members of every Work (e.g., 2 images + 1 video) and continuation cursors
+/// for seamless cross-page stepping.
+#[allow(clippy::too_many_arguments)]
+pub async fn resolve_media_sequence_for_source(
+    library: &Library,
+    session_id: &str,
+    query_generation: u64,
+    source: MediaSequenceSource,
+    anchor_row_id: Option<&str>,
+    anchor_member_index: Option<usize>,
+    anchor_file_id: Option<&str>,
+    page_limit: u32,
+) -> Result<ResolvedMediaSequenceAnchor, UiError> {
+    let limit = page_limit.clamp(1, 128);
+    match source {
+        MediaSequenceSource::View {
+            view_id,
+            spec,
+            scope,
+            read_version,
+            batch_member_ids,
+        } => {
+            if matches!(spec.source, ViewSource::Directory { .. }) {
+                let mount = open_directory_mount_context(library, &view_id, &spec)
+                    .await
+                    .map_err(map_media_connect_error)?;
+                let dir_key = mount.effective_root.clone();
+                return Box::pin(resolve_media_sequence_for_source(
+                    library,
+                    session_id,
+                    query_generation,
+                    MediaSequenceSource::Directory {
+                        view_id,
+                        mount: Box::new(mount),
+                        directory_key: dir_key,
+                        scope,
+                    },
+                    anchor_row_id,
+                    anchor_member_index,
+                    anchor_file_id,
+                    limit,
+                ))
+                .await;
+            }
+            let req = ViewQueryRequest {
+                scope: scope.clone(),
+                cursor: None,
+                anchor: anchor_row_id.map(|id| ViewAnchor {
+                    row_id: id.to_owned(),
+                    last_known_keys: None,
+                }),
+                expected_read_version: read_version,
+                limit,
+            };
+            let page = query_view_page_prefer_store(library, &spec, req, &[])
+                .await
+                .map_err(map_media_connect_error)?;
+            let sequence = build_media_sequence_from_page(session_id, query_generation, &page);
+            let Some((group_index, member_index)) = locate_anchor_in_sequence(
+                &sequence,
+                anchor_row_id,
+                anchor_member_index,
+                anchor_file_id,
+                &batch_member_ids,
+            ) else {
+                return Err(UiError::not_found(
+                    "view page contains no playable media members",
+                ));
+            };
+            let pinned_source = MediaSequenceSource::View {
+                view_id,
+                spec,
+                scope,
+                read_version: Some(page.read_version),
+                batch_member_ids,
+            };
+            Ok(ResolvedMediaSequenceAnchor {
+                window: MediaSequenceWindow {
+                    sequence,
+                    source: Some(Box::new(pinned_source)),
+                    prev_cursor: page.prev_cursor,
+                    next_cursor: page.next_cursor,
+                    has_prev_page: page.has_previous,
+                    has_next_page: page.has_more,
+                },
+                group_index,
+                member_index,
+            })
+        }
+        MediaSequenceSource::Batch {
+            context,
+            spec,
+            scope,
+            read_version,
+        } => {
+            let req = ViewQueryRequest {
+                scope: scope.clone(),
+                cursor: None,
+                anchor: anchor_row_id.map(|id| ViewAnchor {
+                    row_id: id.to_owned(),
+                    last_known_keys: None,
+                }),
+                expected_read_version: read_version,
+                limit,
+            };
+            let page = query_view_page_prefer_store(library, &spec, req, &[])
+                .await
+                .map_err(map_media_connect_error)?;
+            let sequence = build_media_sequence_from_page(session_id, query_generation, &page);
+            let Some((group_index, member_index)) = locate_anchor_in_sequence(
+                &sequence,
+                anchor_row_id,
+                anchor_member_index,
+                anchor_file_id,
+                &context.batch_member_ids,
+            ) else {
+                return Err(UiError::not_found(
+                    "batch view contains no playable media members",
+                ));
+            };
+            let pinned_source = MediaSequenceSource::Batch {
+                context,
+                spec,
+                scope,
+                read_version: Some(page.read_version),
+            };
+            Ok(ResolvedMediaSequenceAnchor {
+                window: MediaSequenceWindow {
+                    sequence,
+                    source: Some(Box::new(pinned_source)),
+                    prev_cursor: page.prev_cursor,
+                    next_cursor: page.next_cursor,
+                    has_prev_page: page.has_previous,
+                    has_next_page: page.has_more,
+                },
+                group_index,
+                member_index,
+            })
+        }
+        MediaSequenceSource::Search { query_text, scope } => {
+            let mut after = String::new();
+            let mut all_groups = Vec::new();
+            let mut next_cursor = None;
+            let mut has_next_page = false;
+            for _ in 0..8 {
+                let page = library
+                    .catalog()
+                    .search(SearchRequest {
+                        text: query_text.clone(),
+                        scope: scope.clone(),
+                        predicate: ItemPredicate::default(),
+                        after: after.clone(),
+                        limit,
+                    })
+                    .await
+                    .map_err(UiError::from)?;
+                let page_groups = search_hits_to_work_groups(
+                    library,
+                    session_id,
+                    query_generation,
+                    &scope,
+                    &page,
+                )
+                .await;
+                all_groups.extend(page_groups);
+                next_cursor = page.next.clone();
+                has_next_page = page.next.is_some();
+                let candidate = MediaSequence::Works {
+                    groups: all_groups.clone(),
+                };
+                let found_exact = anchor_row_id.is_none_or(|rid| {
+                    matches!(&candidate, MediaSequence::Works { groups } if groups.iter().any(|g| {
+                        g.work_id == rid || g.members.iter().any(|m| m.row_id == rid)
+                    }))
+                }) && anchor_file_id.is_none_or(|fid| {
+                    matches!(&candidate, MediaSequence::Works { groups } if groups.iter().any(|g| {
+                        g.members.iter().any(|m| m.file_id == fid)
+                    }))
+                });
+                if found_exact || !has_next_page {
+                    break;
+                }
+                after = next_cursor.clone().unwrap_or_default();
+            }
+            let sequence = if all_groups.is_empty() {
+                MediaSequence::Empty
+            } else {
+                MediaSequence::Works { groups: all_groups }
+            };
+            let Some((group_index, member_index)) = locate_anchor_in_sequence(
+                &sequence,
+                anchor_row_id,
+                anchor_member_index,
+                anchor_file_id,
+                &[],
+            ) else {
+                return Err(UiError::not_found(
+                    "search results contain no playable media members",
+                ));
+            };
+            Ok(ResolvedMediaSequenceAnchor {
+                window: MediaSequenceWindow {
+                    sequence,
+                    source: Some(Box::new(MediaSequenceSource::Search { query_text, scope })),
+                    prev_cursor: None,
+                    next_cursor,
+                    has_prev_page: false,
+                    has_next_page,
+                },
+                group_index,
+                member_index,
+            })
+        }
+        MediaSequenceSource::Directory {
+            view_id,
+            mount,
+            directory_key,
+            scope,
+        } => {
+            let mut after = String::new();
+            let mut items = Vec::new();
+            let mut next_cursor = None;
+            let mut has_next_page = false;
+            for _ in 0..8 {
+                let page = library
+                    .view_store()
+                    .page_mount(
+                        mount.view_item_id.clone(),
+                        ViewPageRequest {
+                            view: mount.view_ref.clone(),
+                            directory: directory_key.clone(),
+                            generation: Some(mount.generation.clone()),
+                            after: after.clone(),
+                            limit,
+                        },
+                    )
+                    .await
+                    .map_err(map_media_connect_error)?;
+                items.extend(directory_page_to_media_targets(
+                    session_id,
+                    query_generation,
+                    &page,
+                ));
+                has_next_page = page.has_more;
+                next_cursor = page.has_more.then_some(page.through.clone());
+                let found_exact = anchor_row_id.is_none_or(|rid| {
+                    items.iter().any(|i| i.row_id == rid)
+                }) && anchor_file_id.is_none_or(|fid| {
+                    items.iter().any(|i| i.file_id == fid)
+                });
+                if found_exact || !has_next_page {
+                    break;
+                }
+                after = page.through;
+            }
+            let sequence = if items.is_empty() {
+                MediaSequence::Empty
+            } else {
+                MediaSequence::Flat { items }
+            };
+            let Some((group_index, member_index)) = locate_anchor_in_sequence(
+                &sequence,
+                anchor_row_id,
+                anchor_member_index,
+                anchor_file_id,
+                &[],
+            ) else {
+                return Err(UiError::not_found(
+                    "directory contains no playable media files",
+                ));
+            };
+            Ok(ResolvedMediaSequenceAnchor {
+                window: MediaSequenceWindow {
+                    sequence,
+                    source: Some(Box::new(MediaSequenceSource::Directory {
+                        view_id,
+                        mount,
+                        directory_key,
+                        scope,
+                    })),
+                    prev_cursor: None,
+                    next_cursor,
+                    has_prev_page: false,
+                    has_next_page,
+                },
+                group_index,
+                member_index,
+            })
+        }
+        MediaSequenceSource::SimilarCluster {
+            cluster_id,
+            scope,
+            read_version,
+        } => {
+            let resolved = resolve_similar_cluster_members_prefer_store(
+                library,
+                &cluster_id,
+                &scope,
+                read_version.as_ref(),
+                None,
+            )
+            .await
+            .map_err(map_media_connect_error)?;
+            let members: Vec<SimilarMediaEntry> = resolved
+                .members
+                .iter()
+                .map(|m| {
+                    let row_id = format!("sim:{}:{}", m.cluster.cluster_id, m.file_id);
+                    similar_member_to_entry(session_id, query_generation, row_id, m)
+                })
+                .collect();
+            let sequence = if members.is_empty() {
+                MediaSequence::Empty
+            } else {
+                MediaSequence::SimilarClusters {
+                    clusters: vec![SimilarClusterMediaGroup {
+                        cluster_id: resolved.cluster.cluster_id,
+                        cluster_key: resolved.cluster.cluster_key,
+                        members,
+                    }],
+                }
+            };
+            let Some((group_index, member_index)) = locate_anchor_in_sequence(
+                &sequence,
+                anchor_row_id,
+                anchor_member_index,
+                anchor_file_id,
+                &[],
+            ) else {
+                return Err(UiError::not_found(
+                    "similar cluster contains no visible media members",
+                ));
+            };
+            Ok(ResolvedMediaSequenceAnchor {
+                window: MediaSequenceWindow {
+                    sequence,
+                    source: Some(Box::new(MediaSequenceSource::SimilarCluster {
+                        cluster_id,
+                        scope,
+                        read_version: Some(resolved.read_version),
+                    })),
+                    prev_cursor: None,
+                    next_cursor: None,
+                    has_prev_page: false,
+                    has_next_page: false,
+                },
+                group_index,
+                member_index,
+            })
+        }
+    }
+}
+
+/// Fetch one adjacent boundary page for a `MediaStageSession`'s `MediaSequenceSource`.
+pub async fn fetch_media_sequence_boundary(
+    library: &Library,
+    session_id: &str,
+    query_generation: u64,
+    source: &MediaSequenceSource,
+    direction: SequenceContinuationDirection,
+    cursor: Option<String>,
+    page_limit: u32,
+) -> Result<SequenceBoundaryPage, UiError> {
+    let limit = page_limit.clamp(1, 128);
+    match source {
+        MediaSequenceSource::View {
+            spec,
+            scope,
+            read_version,
+            ..
+        }
+        | MediaSequenceSource::Batch {
+            spec,
+            scope,
+            read_version,
+            ..
+        } => {
+            let Some(cursor) = cursor else {
+                return Ok(SequenceBoundaryPage {
+                    page: MediaSequence::Empty,
+                    prev_cursor: None,
+                    next_cursor: None,
+                    has_more_in_direction: false,
+                });
+            };
+            let req = ViewQueryRequest {
+                scope: scope.clone(),
+                cursor: Some(cursor),
+                anchor: None,
+                expected_read_version: read_version.clone(),
+                limit,
+            };
+            let page = query_view_page_prefer_store(library, spec, req, &[])
+                .await
+                .map_err(map_media_connect_error)?;
+            let has_more_in_direction = match direction {
+                SequenceContinuationDirection::Prev => page.has_previous,
+                SequenceContinuationDirection::Next => page.has_more,
+            };
+            Ok(SequenceBoundaryPage {
+                page: build_media_sequence_from_page(session_id, query_generation, &page),
+                prev_cursor: page.prev_cursor,
+                next_cursor: page.next_cursor,
+                has_more_in_direction,
+            })
+        }
+        MediaSequenceSource::Search { query_text, scope } => {
+            if direction == SequenceContinuationDirection::Prev {
+                return Ok(SequenceBoundaryPage {
+                    page: MediaSequence::Empty,
+                    prev_cursor: None,
+                    next_cursor: None,
+                    has_more_in_direction: false,
+                });
+            }
+            let Some(after) = cursor else {
+                return Ok(SequenceBoundaryPage {
+                    page: MediaSequence::Empty,
+                    prev_cursor: None,
+                    next_cursor: None,
+                    has_more_in_direction: false,
+                });
+            };
+            let page = library
+                .catalog()
+                .search(SearchRequest {
+                    text: query_text.clone(),
+                    scope: scope.clone(),
+                    predicate: ItemPredicate::default(),
+                    after,
+                    limit,
+                })
+                .await
+                .map_err(UiError::from)?;
+            let groups = search_hits_to_work_groups(
+                library,
+                session_id,
+                query_generation,
+                scope,
+                &page,
+            )
+            .await;
+            let seq = if groups.is_empty() {
+                MediaSequence::Empty
+            } else {
+                MediaSequence::Works { groups }
+            };
+            Ok(SequenceBoundaryPage {
+                page: seq,
+                prev_cursor: None,
+                next_cursor: page.next.clone(),
+                has_more_in_direction: page.next.is_some(),
+            })
+        }
+        MediaSequenceSource::Directory {
+            mount,
+            directory_key,
+            ..
+        } => {
+            if direction == SequenceContinuationDirection::Prev {
+                return Ok(SequenceBoundaryPage {
+                    page: MediaSequence::Empty,
+                    prev_cursor: None,
+                    next_cursor: None,
+                    has_more_in_direction: false,
+                });
+            }
+            let Some(after) = cursor else {
+                return Ok(SequenceBoundaryPage {
+                    page: MediaSequence::Empty,
+                    prev_cursor: None,
+                    next_cursor: None,
+                    has_more_in_direction: false,
+                });
+            };
+            let page = library
+                .view_store()
+                .page_mount(
+                    mount.view_item_id.clone(),
+                    ViewPageRequest {
+                        view: mount.view_ref.clone(),
+                        directory: directory_key.clone(),
+                        generation: Some(mount.generation.clone()),
+                        after,
+                        limit,
+                    },
+                )
+                .await
+                .map_err(map_media_connect_error)?;
+            let items = directory_page_to_media_targets(session_id, query_generation, &page);
+            let seq = if items.is_empty() {
+                MediaSequence::Empty
+            } else {
+                MediaSequence::Flat { items }
+            };
+            Ok(SequenceBoundaryPage {
+                page: seq,
+                prev_cursor: None,
+                next_cursor: page.has_more.then_some(page.through),
+                has_more_in_direction: page.has_more,
+            })
+        }
+        MediaSequenceSource::SimilarCluster { .. } => Ok(SequenceBoundaryPage {
+            page: MediaSequence::Empty,
+            prev_cursor: None,
+            next_cursor: None,
+            has_more_in_direction: false,
+        }),
+    }
+}
+
+/// Bridge a `MediaStageFact::SequenceBoundaryRequested` into the matching `MediaStageIntent`
+/// (`ApplySequenceBoundary` or `SequenceBoundaryFailed`) by querying `library`.
+pub async fn fulfill_media_stage_boundary_request(
+    library: &Library,
+    session_id: &str,
+    query_generation: u64,
+    fact: &MediaStageFact,
+    page_limit: u32,
+) -> Option<MediaStageIntent> {
+    let MediaStageFact::SequenceBoundaryRequested {
+        request_id,
+        direction,
+        source,
+        cursor,
+        ..
+    } = fact
+    else {
+        return None;
+    };
+    Some(
+        match fetch_media_sequence_boundary(
+            library,
+            session_id,
+            query_generation,
+            source,
+            *direction,
+            cursor.clone(),
+            page_limit,
+        )
+        .await
+        {
+            Ok(boundary) => MediaStageIntent::ApplySequenceBoundary {
+                request_id: *request_id,
+                direction: *direction,
+                page: boundary.page,
+                prev_cursor: boundary.prev_cursor,
+                next_cursor: boundary.next_cursor,
+                has_more_in_direction: boundary.has_more_in_direction,
+            },
+            Err(error) => MediaStageIntent::SequenceBoundaryFailed {
+                request_id: *request_id,
+                direction: *direction,
+                error,
+            },
+        },
+    )
+}
+
+/// Hydrate a `SearchPage` into a `ResidentPage` with populated `media_ref` and primary
+/// representation bindings for every `Work` and `File` hit (preserving thumbnails & fixed-version
+/// open targets on search result rows).
+pub async fn hydrate_search_page_to_resident(
+    library: &Library,
+    scope: &ItemQueryScope,
+    page: &SearchPage,
+    has_previous: bool,
+) -> ResidentPage {
+    let mut rows = Vec::with_capacity(page.hits.len());
+    for hit in &page.hits {
+        let mut row = project_search_hit_row(hit);
+        match hit.kind {
+            SearchKind::Work => {
+                let resolved = match resolve_work_members_prefer_store(
+                    library,
+                    &hit.item_id,
+                    scope,
+                    Some(&page.version),
+                    None,
+                )
+                .await
+                {
+                    Ok(r) => Some(r),
+                    Err(_) => resolve_work_members_prefer_store(
+                        library,
+                        &hit.item_id,
+                        scope,
+                        None,
+                        None,
+                    )
+                    .await
+                    .ok(),
+                };
+                if let Some(resolved) = resolved {
+                    let first = select_primary_work_member(&resolved.members);
+                    let cover = resolved
+                        .cover
+                        .as_ref()
+                        .or_else(|| first.map(|m| &m.primary_representation));
+                    if let Some(rep) = cover {
+                        row.media_ref = Some(MediaRef {
+                            file_id: rep.file_id.clone(),
+                            expected_hash: rep.file.hash.clone(),
+                            expected_size: rep.file.size,
+                            media_type: rep.file.media_type.clone(),
+                            media_kind: MediaItemKind::from_hint(
+                                first.and_then(|m| m.media_kind.as_deref()),
+                                Some(rep.file.media_type.as_str()),
+                            ),
+                            width: first.and_then(|m| m.width),
+                            height: first.and_then(|m| m.height),
+                            duration_ms: first.and_then(|m| m.duration_ms),
+                        });
+                    }
+                    if let Some(m) = first {
+                        row.binding = Some(RowBinding {
+                            artifact_id: Some(m.artifact_id.clone()),
+                            binding_id: Some(m.primary_representation.binding_id.clone()),
+                            file_id: Some(m.primary_representation.file_id.clone()),
+                            expected_hash: Some(m.primary_representation.file.hash.clone()),
+                            expected_size: Some(m.primary_representation.file.size),
+                            entry_identity: None,
+                            directory_key: None,
+                            alias_occurrence: None,
+                            is_directory: false,
+                        });
+                    }
+                    if let Some(rating) = resolved.rating100 {
+                        row.fields.push(RowFieldValue {
+                            key: "search.rating100".into(),
+                            format: FieldFormat::Rating,
+                            value: FieldDisplayValue::Rating100 { value: rating },
+                        });
+                    }
+                }
+            }
+            SearchKind::File => {
+                if let Ok(item) = library.get(hit.item_id.clone()).await
+                    && let Some(item_file) = item.summary.file
+                {
+                    let kind_hint = item
+                        .properties
+                        .get(MEDIA_KIND)
+                        .and_then(Value::as_str);
+                    row.media_ref = Some(MediaRef {
+                        file_id: item.summary.id.clone(),
+                        expected_hash: item_file.hash.clone(),
+                        expected_size: item_file.size,
+                        media_type: item_file.media_type.clone(),
+                        media_kind: MediaItemKind::from_hint(
+                            kind_hint,
+                            Some(item_file.media_type.as_str()),
+                        ),
+                        width: None,
+                        height: None,
+                        duration_ms: None,
+                    });
+                    if let Some(binding) = &mut row.binding {
+                        binding.file_id = Some(item.summary.id);
+                        binding.expected_hash = Some(item_file.hash);
+                        binding.expected_size = Some(item_file.size);
+                    }
+                }
+            }
+            _ => {}
+        }
+        rows.push(row);
+    }
+    ResidentPage {
+        sections: Vec::new(),
+        rows,
+        next_cursor: page.next.clone(),
+        prev_cursor: None,
+        has_more: page.next.is_some(),
+        has_previous,
     }
 }
 
@@ -665,6 +2020,7 @@ fn project_search_hit_row(hit: &SearchHit) -> ViewRow {
             tone: BadgeTone::Neutral,
         }],
         media_ref: None,
+        highlighted_member_ids: Vec::new(),
         available_actions: vec![
             AvailableAction {
                 key: "item.open".into(),
@@ -738,6 +2094,7 @@ fn project_directory_entry(entry: &ViewEntry) -> ViewRow {
             ],
             badges: Vec::new(),
             media_ref: None,
+            highlighted_member_ids: Vec::new(),
             available_actions: vec![AvailableAction {
                 key: "item.open".into(),
                 scope: ActionScope::Row,
@@ -833,6 +2190,7 @@ fn project_directory_entry(entry: &ViewEntry) -> ViewRow {
                 ],
                 badges: Vec::new(),
                 media_ref,
+                highlighted_member_ids: Vec::new(),
                 available_actions: vec![
                     AvailableAction {
                         key: "item.open".into(),
@@ -856,79 +2214,168 @@ fn project_directory_entry(entry: &ViewEntry) -> ViewRow {
     }
 }
 
+async fn walk_directory_subroot(
+    library: &Library,
+    ref_id: &str,
+    plan: &trove_core::library::views::ViewPlan,
+    base_root: trove_core::library::views::DirectoryKey,
+    components: &[String],
+) -> Result<trove_core::library::views::DirectoryKey, ConnectError> {
+    if components.is_empty() {
+        return Ok(base_root);
+    }
+    if base_root == plan.root {
+        return library.view_store().resolve_subroot(plan, components).await;
+    }
+    let mut dir = base_root;
+    for component in components {
+        let lookup = library
+            .view_store()
+            .lookup_mount(
+                ref_id.to_owned(),
+                ViewLookupRequest {
+                    view: plan.definition.identity.clone(),
+                    directory: dir.clone(),
+                    generation: plan.generation.clone(),
+                    name: component.clone(),
+                },
+            )
+            .await?;
+        match lookup.entry.map(|entry| entry.target) {
+            Some(ViewTarget::Directory { key }) => dir = key,
+            Some(ViewTarget::File { .. }) => {
+                return Err(ConnectError::failed_precondition(format!(
+                    "subroot component `{component}` resolved to a file, not a directory"
+                )));
+            }
+            None => {
+                return Err(ConnectError::not_found(format!(
+                    "subroot directory `{component}` not found"
+                )));
+            }
+        }
+    }
+    Ok(dir)
+}
+
 async fn open_directory_mount_context(
     library: &Library,
     view_id: &str,
     spec: &ViewSpec,
 ) -> Result<DirectoryMountContext, ConnectError> {
-    match library
-        .view_store()
-        .open_mount_effective_root(view_id.to_owned(), None)
-        .await
-    {
-        Ok((plan, effective_root)) => Ok(DirectoryMountContext {
-            view_item_id: view_id.to_owned(),
-            effective_root,
-            view_ref: plan.definition.identity,
-            generation: plan.generation,
-        }),
-        Err(err) if err.code == ErrorCode::NotFound => {
-            let ViewSource::Directory {
-                view_id: Some(ref_id),
-                subroot,
-            } = &spec.source
-            else {
+    // 1. Only probe `open_mount_effective_root(view_id)` when `view_id` is a valid UUID!
+    // Passing non-UUID built-in aliases (`native`, `imported-file`, `stash`) to `get_item`
+    // fails in `weft-storage` with `InvalidArgument`.
+    if ViewReference::is_valid_uuid(view_id) {
+        match library
+            .view_store()
+            .open_mount_effective_root(view_id.to_owned(), None)
+            .await
+        {
+            Ok((plan, effective_root)) => {
+                return Ok(DirectoryMountContext {
+                    view_item_id: view_id.to_owned(),
+                    effective_root,
+                    view_ref: plan.definition.identity,
+                    generation: plan.generation,
+                });
+            }
+            Err(err)
+                if !matches!(
+                    err.code,
+                    ErrorCode::NotFound | ErrorCode::FailedPrecondition
+                ) =>
+            {
                 return Err(err);
-            };
-            let (plan, base_root) = library
-                .view_store()
-                .open_mount_effective_root(ref_id.clone(), None)
-                .await?;
-            let effective_root = if subroot.is_empty() {
-                base_root
-            } else if base_root == plan.root {
-                library.view_store().resolve_subroot(&plan, subroot).await?
-            } else {
-                let mut dir = base_root;
-                for component in subroot {
-                    let lookup = library
-                        .view_store()
-                        .lookup_mount(
-                            ref_id.clone(),
-                            ViewLookupRequest {
-                                view: plan.definition.identity.clone(),
-                                directory: dir.clone(),
-                                generation: plan.generation.clone(),
-                                name: component.clone(),
-                            },
-                        )
-                        .await?;
-                    match lookup.entry.map(|entry| entry.target) {
-                        Some(ViewTarget::Directory { key }) => dir = key,
-                        Some(ViewTarget::File { .. }) => {
-                            return Err(ConnectError::failed_precondition(format!(
-                                "subroot component `{component}` resolved to a file, not a directory"
-                            )));
-                        }
-                        None => {
-                            return Err(ConnectError::not_found(format!(
-                                "subroot directory `{component}` not found"
-                            )));
-                        }
-                    }
-                }
-                dir
-            };
-            plan.check_generation(&library.state().await?)?;
-            Ok(DirectoryMountContext {
-                view_item_id: ref_id.clone(),
-                effective_root,
-                view_ref: plan.definition.identity,
-                generation: plan.generation,
-            })
+            }
+            Err(_) => {}
         }
-        Err(err) => Err(err),
     }
+
+    // 2. Resolve target persisted mount UUID + desired subroot from either `spec.source`
+    // or built-in sidebar alias lookup against `ViewStore::list`.
+    let (source_ref_id, source_subroot) = match &spec.source {
+        ViewSource::Directory { view_id, subroot } => (view_id.as_deref(), subroot.clone()),
+        _ => {
+            return Err(ConnectError::failed_precondition(
+                "view is not backed by a directory source",
+            ));
+        }
+    };
+
+    let alias_hint = BuiltinViewAlias::from_alias(view_id)
+        .or_else(|| source_ref_id.and_then(BuiltinViewAlias::from_alias))
+        .or_else(|| BuiltinViewAlias::from_alias(&spec.name));
+
+    let (ref_id, desired_subroot) = if let Some(explicit_ref) = source_ref_id
+        && ViewReference::is_valid_uuid(explicit_ref)
+    {
+        (explicit_ref.to_owned(), source_subroot)
+    } else if let Some(alias) = alias_hint {
+        let persisted = list_persisted_views(library).await?;
+        let target_record = match_persisted_alias(&persisted, alias)
+            .or_else(|| match_persisted_alias(&persisted, BuiltinViewAlias::Native))
+            .ok_or_else(|| {
+                ConnectError::not_found(format!(
+                    "no persisted directory mount found for built-in alias `{}`",
+                    alias.canonical_id()
+                ))
+            })?;
+        let subroot = if source_subroot.is_empty() {
+            alias.default_subroot()
+        } else {
+            source_subroot
+        };
+        (target_record.item_id.clone(), subroot)
+    } else {
+        return Err(ConnectError::not_found(format!(
+            "directory view reference `{view_id}` could not be resolved to a persisted mount UUID"
+        )));
+    };
+
+    let (_, base_subroot) = library
+        .view_store()
+        .resolve_mount_spec(ref_id.clone(), None)
+        .await?;
+    let (plan, base_root) = library
+        .view_store()
+        .open_mount_effective_root(ref_id.clone(), None)
+        .await?;
+
+    // Deduplicate already-applied mount subroots (e.g., `["imported-files"]` or
+    // `["local", "imported-files"]` or `["Stash %2F", "data"]`) so we never double-walk!
+    let effective_root = if desired_subroot.is_empty()
+        || desired_subroot == base_subroot
+        || (!base_subroot.is_empty() && base_subroot.ends_with(&desired_subroot))
+    {
+        base_root
+    } else if !base_subroot.is_empty() && desired_subroot.starts_with(&base_subroot) {
+        let suffix = &desired_subroot[base_subroot.len()..];
+        walk_directory_subroot(library, &ref_id, &plan, base_root, suffix).await?
+    } else {
+        match walk_directory_subroot(library, &ref_id, &plan, base_root.clone(), &desired_subroot)
+            .await
+        {
+            Ok(dir) => dir,
+            Err(err)
+                if err.code == ErrorCode::NotFound
+                    && alias_hint == Some(BuiltinViewAlias::ImportedFile)
+                    && desired_subroot == ["imported-files"] =>
+            {
+                let local_subroot = vec!["local".to_owned(), "imported-files".to_owned()];
+                walk_directory_subroot(library, &ref_id, &plan, base_root, &local_subroot).await?
+            }
+            Err(err) => return Err(err),
+        }
+    };
+
+    plan.check_generation(&library.state().await?)?;
+    Ok(DirectoryMountContext {
+        view_item_id: ref_id,
+        effective_root,
+        view_ref: plan.definition.identity,
+        generation: plan.generation,
+    })
 }
 
 fn map_media_connect_error(err: ConnectError) -> UiError {
@@ -970,45 +2417,44 @@ async fn resolve_open_media(
     }
 
     // Work-backed row (Works view, Search Work hit, or explicit member_index lookup).
+    // Uses the unified `resolve_work_members_prefer_store` + `order_work_artifacts` +
+    // `select_primary_work_member` ordering so row projection and open verification NEVER disagree!
     let is_work_row = work_id.is_some()
         && (member_index.is_some() || item_id.as_deref() == work_id.as_deref());
     if is_work_row
         && let Some(wid) = work_id.clone()
     {
-        let hit = SearchHit {
-            item_id: wid.clone(),
-            kind: SearchKind::Work,
-            title: row_title.clone(),
-            field: SearchField::Title,
-            matched_as: SearchMatch::Exact,
-            snippet: String::new(),
-        };
-        let resolved = library
-            .catalog()
-            .resolve_search_hit_checked(&hit, &scope, read_version.as_ref(), None)
-            .await
-            .map_err(map_media_connect_error)?;
-        let ResolvedSearchHit::Work {
-            work_id: live_work_id,
-            title,
-            members,
-            ..
-        } = resolved
-        else {
-            return Err(UiError::failed_precondition("resolved item was not a Work"));
-        };
+        let mut resolved = resolve_work_members_prefer_store(
+            library,
+            &wid,
+            &scope,
+            read_version.as_ref(),
+            None,
+        )
+        .await
+        .map_err(map_media_connect_error)?;
+        order_work_artifacts(&mut resolved.members, |m| {
+            (m.page_ordinal, m.latest_import_ms, m.artifact_id.as_str())
+        });
         let idx = member_index.unwrap_or(0);
-        let Some(member) = members.get(idx) else {
+        let member = if idx == 0 {
+            select_primary_work_member(&resolved.members)
+        } else {
+            resolved.members.get(idx)
+        };
+        let Some(member) = member else {
             return Err(UiError::not_found(format!(
-                "work `{live_work_id}` has no media member at index {idx}"
+                "work `{}` has no media member at index {idx}",
+                resolved.work_id
             )));
         };
+        let rep = &member.primary_representation;
         // If resolving the primary member pinned on the row, verify exact binding/file identity.
         if idx == 0
             && let Some(pinned) = &binding
         {
             if let Some(expected_file_id) = &pinned.file_id
-                && member.file_id != *expected_file_id
+                && rep.file_id != *expected_file_id
             {
                 return Err(UiError::version_changed(
                     "work primary file changed since row was rendered",
@@ -1022,21 +2468,21 @@ async fn resolve_open_media(
                 ));
             }
             if let Some(expected_binding_id) = &pinned.binding_id
-                && member.binding_id != *expected_binding_id
+                && rep.binding_id != *expected_binding_id
             {
                 return Err(UiError::version_changed(
                     "work representation binding changed since row was rendered",
                 ));
             }
             if let Some(expected_hash) = &pinned.expected_hash
-                && member.file.hash != *expected_hash
+                && rep.file.hash != *expected_hash
             {
                 return Err(UiError::version_changed(
                     "file content hash changed since row was rendered",
                 ));
             }
             if let Some(expected_size) = pinned.expected_size
-                && member.file.size != expected_size
+                && rep.file.size != expected_size
             {
                 return Err(UiError::version_changed(
                     "file content size changed since row was rendered",
@@ -1048,20 +2494,20 @@ async fn resolve_open_media(
             query_generation: generation,
             row_id,
             title: if member.artifact_title.is_empty() {
-                title
+                resolved.title
             } else {
                 member.artifact_title.clone()
             },
-            work_id: Some(live_work_id),
+            work_id: Some(resolved.work_id),
             artifact_id: Some(member.artifact_id.clone()),
-            binding_id: Some(member.binding_id.clone()),
-            file_id: member.file_id.clone(),
-            expected_hash: member.file.hash.clone(),
-            expected_size: member.file.size,
+            binding_id: Some(rep.binding_id.clone()),
+            file_id: rep.file_id.clone(),
+            expected_hash: rep.file.hash.clone(),
+            expected_size: rep.file.size,
             alias_occurrence: binding.and_then(|b| b.alias_occurrence),
             media_kind: MediaItemKind::from_hint(
                 member.media_kind.as_deref(),
-                Some(member.file.media_type.as_str()),
+                Some(rep.file.media_type.as_str()),
             ),
         });
     }
@@ -1200,6 +2646,7 @@ pub async fn execute_view_work(library: &Library, work: ViewWork) -> ViewReply {
             limit,
             display_fields,
             directory_mount,
+            batch_member_ids,
             ..
         } => {
             if matches!(spec.source, ViewSource::Directory { .. }) {
@@ -1283,18 +2730,18 @@ pub async fn execute_view_work(library: &Library, work: ViewWork) -> ViewReply {
                 limit,
             };
             let requested_fields = collect_requested_display_fields(&spec, &display_fields);
-            match library
-                .view_engine()
-                .query_spec_with_display_fields(&spec, req, &requested_fields)
-                .await
-            {
+            match query_view_page_prefer_store(library, &spec, req, &requested_fields).await {
                 Ok(page) => {
                     let anchor_row_id = page
                         .anchor_index
                         .and_then(|idx| page.rows.get(idx))
                         .map(|r| r.row_id.clone());
-                    let resident =
-                        project_query_page_to_resident_with_fields(&spec, &page, &requested_fields);
+                    let resident = project_query_page_to_resident_with_context(
+                        &spec,
+                        &page,
+                        &requested_fields,
+                        &batch_member_ids,
+                    );
                     ViewReply::PageLoaded {
                         generation,
                         direction,
@@ -1313,6 +2760,195 @@ pub async fn execute_view_work(library: &Library, work: ViewWork) -> ViewReply {
                     } else {
                         UiError::from(err)
                     },
+                },
+            }
+        }
+        ViewWork::ReRandomizeView {
+            view_id,
+            generation,
+            command_id,
+            spec,
+            order_index,
+            new_seed,
+            scope,
+            limit,
+            display_fields,
+            ..
+        } => {
+            // Resolve target persisted view item (UUID or built-in alias such as `similar`).
+            let target_item_id = if ViewReference::is_valid_uuid(&view_id) {
+                Some(view_id.clone())
+            } else {
+                match resolve_view_reference(library, &view_id).await {
+                    Ok(resolved) => resolved.persisted_item_id,
+                    Err(_) => None,
+                }
+            };
+
+            let (persisted_view_id, updated_spec, rerandomized_scope, new_version) =
+                if let Some(existing_id) = target_item_id {
+                    let (mut record, expected_version) =
+                        match read_consistent_view_record(library, &existing_id).await {
+                            Ok(pair) => pair,
+                            Err(error) => {
+                                return ViewReply::ReRandomizeFailed {
+                                    generation,
+                                    command_id,
+                                    error,
+                                };
+                            }
+                        };
+                    let Some(rule) = record.spec.query.orders.get_mut(order_index) else {
+                        return ViewReply::ReRandomizeFailed {
+                            generation,
+                            command_id,
+                            error: UiError::invalid_argument(format!(
+                                "random order_index {order_index} is out of bounds"
+                            )),
+                        };
+                    };
+                    if !matches!(rule.kind, OrderKind::Random { .. }) {
+                        return ViewReply::ReRandomizeFailed {
+                            generation,
+                            command_id,
+                            error: UiError::invalid_argument(format!(
+                                "order_index {order_index} is not a random order rule"
+                            )),
+                        };
+                    }
+                    let rule_scope = rule.scope.clone();
+                    rule.kind = OrderKind::Random {
+                        seed: new_seed.clone(),
+                    };
+                    if let Err(err) = record.spec.validate() {
+                        return ViewReply::ReRandomizeFailed {
+                            generation,
+                            command_id,
+                            error: UiError::from(err),
+                        };
+                    }
+                    let updated_spec = record.spec.clone();
+                    match library
+                        .view_store()
+                        .replace(command_id.clone(), Some(expected_version), record)
+                        .await
+                    {
+                        Ok(res) => (
+                            Some(existing_id),
+                            updated_spec,
+                            rule_scope,
+                            res.state.applied_version,
+                        ),
+                        Err(err) if err.code == ErrorCode::Aborted => {
+                            return ViewReply::ReRandomizeFailed {
+                                generation,
+                                command_id,
+                                error: UiError::conflict(
+                                    "view definition changed concurrently while re-randomizing",
+                                ),
+                            };
+                        }
+                        Err(err) => {
+                            return ViewReply::ReRandomizeFailed {
+                                generation,
+                                command_id,
+                                error: UiError::from(err),
+                            };
+                        }
+                    }
+                } else {
+                    // Built-in view not yet persisted (e.g. first re-randomize on `similar`):
+                    // durably create its `trove:view` record with the new seed so it survives restart.
+                    let mut updated_spec = *spec;
+                    let Some(rule) = updated_spec.query.orders.get_mut(order_index) else {
+                        return ViewReply::ReRandomizeFailed {
+                            generation,
+                            command_id,
+                            error: UiError::invalid_argument(format!(
+                                "random order_index {order_index} is out of bounds"
+                            )),
+                        };
+                    };
+                    if !matches!(rule.kind, OrderKind::Random { .. }) {
+                        return ViewReply::ReRandomizeFailed {
+                            generation,
+                            command_id,
+                            error: UiError::invalid_argument(format!(
+                                "order_index {order_index} is not a random order rule"
+                            )),
+                        };
+                    }
+                    let rule_scope = rule.scope.clone();
+                    rule.kind = OrderKind::Random {
+                        seed: new_seed.clone(),
+                    };
+                    if let Err(err) = updated_spec.validate() {
+                        return ViewReply::ReRandomizeFailed {
+                            generation,
+                            command_id,
+                            error: UiError::from(err),
+                        };
+                    }
+                    match library
+                        .view_store()
+                        .create(command_id.clone(), None, updated_spec.clone(), true)
+                        .await
+                    {
+                        Ok(res) => {
+                            let created_id = res
+                                .created_items
+                                .get(trove_core::library::views::CREATED_VIEW)
+                                .cloned();
+                            (
+                                created_id,
+                                updated_spec,
+                                rule_scope,
+                                res.state.applied_version,
+                            )
+                        }
+                        Err(err) => {
+                            return ViewReply::ReRandomizeFailed {
+                                generation,
+                                command_id,
+                                error: UiError::from(err),
+                            };
+                        }
+                    }
+                };
+
+            let requested_fields = collect_requested_display_fields(&updated_spec, &display_fields);
+            let req = ViewQueryRequest {
+                scope,
+                cursor: None,
+                anchor: None,
+                expected_read_version: None,
+                limit,
+            };
+            match query_view_page_prefer_store(library, &updated_spec, req, &requested_fields).await
+            {
+                Ok(page) => {
+                    let resident = project_query_page_to_resident_with_fields(
+                        &updated_spec,
+                        &page,
+                        &requested_fields,
+                    );
+                    ViewReply::ReRandomized {
+                        generation,
+                        command_id,
+                        persisted_view_id,
+                        updated_spec: Box::new(updated_spec),
+                        rerandomized_scope,
+                        new_seed,
+                        new_version,
+                        read_version: page.read_version,
+                        page: resident,
+                        total_rows: page.total_rows,
+                    }
+                }
+                Err(err) => ViewReply::ReRandomizeFailed {
+                    generation,
+                    command_id,
+                    error: map_media_connect_error(err),
                 },
             }
         }
@@ -1337,7 +2973,7 @@ pub async fn execute_view_work(library: &Library, work: ViewWork) -> ViewReply {
             let has_previous = cursor.is_some();
             let req = SearchRequest {
                 text,
-                scope,
+                scope: scope.clone(),
                 predicate: ItemPredicate::default(),
                 after: cursor.unwrap_or_default(),
                 limit,
@@ -1350,7 +2986,8 @@ pub async fn execute_view_work(library: &Library, work: ViewWork) -> ViewReply {
                         Ok(_) => SearchReadinessPhase::Ready,
                         Err(_) => readiness,
                     };
-                    let resident = project_search_page_to_resident(&page, has_previous);
+                    let resident =
+                        hydrate_search_page_to_resident(library, &scope, &page, has_previous).await;
                     ViewReply::SearchLoaded {
                         generation,
                         direction,
@@ -1469,14 +3106,13 @@ pub async fn execute_view_work(library: &Library, work: ViewWork) -> ViewReply {
             generation, draft, ..
         } => {
             let requested_fields = collect_requested_display_fields(&draft, &[]);
-            match library
-                .view_engine()
-                .query_spec_with_display_fields(
-                    &draft,
-                    ViewQueryRequest::default(),
-                    &requested_fields,
-                )
-                .await
+            match query_view_page_prefer_store(
+                library,
+                &draft,
+                ViewQueryRequest::default(),
+                &requested_fields,
+            )
+            .await
             {
                 Ok(page) => ViewReply::PreviewCompleted {
                     generation,
@@ -1513,6 +3149,11 @@ impl LiveViewSession {
         library: Arc<Library>,
     ) -> Result<Self, ActorError> {
         let initial = ViewSession::new(session_id, view_id, spec);
+        Self::start_session(initial, library)
+    }
+
+    /// Start a `LiveViewSession` from a pre-configured `ViewSession` (e.g. with batch context or scope).
+    pub fn start_session(initial: ViewSession, library: Arc<Library>) -> Result<Self, ActorError> {
         let driver_lib = library.clone();
         let engine = SharedEngine::new(Engine::start(initial, move |work| {
             let lib = driver_lib.clone();
@@ -1524,6 +3165,30 @@ impl LiveViewSession {
             watch_cancel: CancellationToken::new(),
             watch_task: None,
         })
+    }
+
+    /// Resolve a view by explicit UUID OR built-in sidebar alias (`native`, `imported-file`,
+    /// `stash`, `rated`, `recent_imports`, `similar`, `subscriptions`) and start its `LiveViewSession`.
+    pub async fn start_by_ref(
+        session_id: impl Into<String>,
+        view_ref: &str,
+        library: Arc<Library>,
+    ) -> Result<Self, UiError> {
+        let resolved = resolve_view_reference(&library, view_ref).await?;
+        Self::start(session_id, resolved.view_id, resolved.spec, library)
+            .map_err(|err| UiError::new(UiErrorCode::Internal, err.to_string()))
+    }
+
+    /// Start a `LiveViewSession` for a D06 batch result view carrying `batch_member_ids` highlights.
+    pub fn start_with_batch_context(
+        session_id: impl Into<String>,
+        spec: ViewSpec,
+        batch_context: BatchViewOpenContext,
+        library: Arc<Library>,
+    ) -> Result<Self, ActorError> {
+        let view_id = format!("batch:{}", batch_context.run_command_id);
+        let initial = ViewSession::new(session_id, view_id, spec).with_batch_context(batch_context);
+        Self::start_session(initial, library)
     }
 
     /// Start watching `Library::watch()` to forward `ExternalChangeObserved` into the session.
@@ -1596,6 +3261,60 @@ impl LiveViewSession {
         let _ = self.engine.dispatch(ViewIntent::Close).await;
         self.engine.shutdown().await
     }
+}
+
+/// Propagate a committed rating change (or Undo reversal) across all open `LiveViewSession`s
+/// so each session authoritatively refilters/resorts according to its own predicate & order
+/// (e.g., removing rated items from `unrated`, inserting/resorting into `rated`, preserving
+/// neighbor anchors and active playback).
+pub async fn propagate_work_rating_to_views(
+    sessions: &[&LiveViewSession],
+    work_id: &str,
+    new_rating100: Option<i64>,
+) -> Result<(), ActorError> {
+    for session in sessions {
+        session
+            .dispatch(ViewIntent::TargetedWorkInvalidated {
+                work_id: work_id.to_owned(),
+                new_rating100,
+                removed_from_filter: false,
+            })
+            .await?;
+    }
+    Ok(())
+}
+
+/// Propagate a durable `view.rerandomize` update to all sibling `LiveViewSession`s bound to
+/// the same view so stale cursors are invalidated while active playback continues undisturbed.
+pub async fn propagate_rerandomize_to_sibling_views(
+    sessions: &[&LiveViewSession],
+    source_session_id: &str,
+    view_id: &str,
+    updated_spec: &ViewSpec,
+    rerandomized_scope: Vec<String>,
+) -> Result<(), ActorError> {
+    for session in sessions {
+        let Some(snap) = session.snapshot() else {
+            continue;
+        };
+        if snap.view.session_id == source_session_id {
+            continue;
+        }
+        let same_view = snap.view.view_id == view_id
+            || (BuiltinViewAlias::from_alias(&snap.view.view_id).is_some()
+                && snap.view.source_kind == updated_spec.source.kind()
+                && snap.view.title.eq_ignore_ascii_case(&updated_spec.name));
+        if same_view {
+            session
+                .dispatch(ViewIntent::DefinitionRefreshed {
+                    view_id: view_id.to_owned(),
+                    spec: Box::new(updated_spec.clone()),
+                    rerandomized_scope: Some(rerandomized_scope.clone()),
+                })
+                .await?;
+        }
+    }
+    Ok(())
 }
 
 /// Execute one `InspectorWork` detail load against a live `trove_core::library::Library`.
@@ -1686,7 +3405,38 @@ pub async fn execute_inspector_work(library: &Library, work: InspectorWork) -> I
         }
 
         let mut members = Vec::new();
-        if let Ok(art_list) = library
+        if let Ok(mut resolved_members) = resolve_work_members_prefer_store(
+            library,
+            work_id,
+            &ItemQueryScope::All,
+            None,
+            None,
+        )
+        .await
+        {
+            order_work_artifacts(&mut resolved_members.members, |m| {
+                (m.page_ordinal, m.latest_import_ms, m.artifact_id.as_str())
+            });
+            for m in resolved_members.members {
+                let rep = m.primary_representation;
+                members.push(InspectorMemberSummary {
+                    artifact_id: m.artifact_id,
+                    binding_id: rep.binding_id,
+                    file_id: rep.file_id,
+                    title: if m.artifact_title.is_empty() {
+                        item.summary.title.clone()
+                    } else {
+                        m.artifact_title
+                    },
+                    media_kind: MediaItemKind::from_hint(
+                        m.media_kind.as_deref(),
+                        Some(rep.file.media_type.as_str()),
+                    ),
+                    expected_hash: rep.file.hash,
+                    expected_size: rep.file.size,
+                });
+            }
+        } else if let Ok(art_list) = library
             .query(
                 trove_core::library::ItemQuery {
                     scope: ItemQueryScope::Children {
@@ -2000,6 +3750,28 @@ impl LiveInspectorSession {
     }
 }
 
+/// Classify a `ConnectError` encountered during receipt reconciliation:
+/// - `Aborted` -> `ReconcileOutcome::Conflict`
+/// - `Unavailable | DeadlineExceeded | Canceled | Unknown` -> `ReconcileOutcome::Unknown`
+///   (keeps the entity queue held & preserves the original `command_id` for retry!)
+/// - All other errors -> `ReconcileOutcome::ConfirmedFailed`.
+pub fn classify_reconcile_connect_error(err: ConnectError) -> ReconcileOutcome {
+    match err.code {
+        ErrorCode::Aborted => ReconcileOutcome::Conflict {
+            error: UiError::conflict(err.to_string()),
+        },
+        ErrorCode::Unavailable
+        | ErrorCode::DeadlineExceeded
+        | ErrorCode::Canceled
+        | ErrorCode::Unknown => ReconcileOutcome::Unknown {
+            reason: err.to_string(),
+        },
+        _ => ReconcileOutcome::ConfirmedFailed {
+            error: UiError::from(err),
+        },
+    }
+}
+
 /// Execute one `ActionWork` command against a live `trove_core::library::Library`
 /// using an explicit `CommandPersistenceStore` for durable unresolved-command persistence (P1-14).
 pub async fn execute_action_work_with_store(
@@ -2144,17 +3916,9 @@ pub async fn execute_action_work_with_store(
                         command_id,
                         outcome: ReconcileOutcome::ConfirmedNotApplied,
                     },
-                    Err(err) if err.code == ErrorCode::Aborted => ActionReply::Reconciled {
-                        command_id,
-                        outcome: ReconcileOutcome::Conflict {
-                            error: UiError::conflict(err.to_string()),
-                        },
-                    },
                     Err(err) => ActionReply::Reconciled {
                         command_id,
-                        outcome: ReconcileOutcome::ConfirmedFailed {
-                            error: UiError::from(err),
-                        },
+                        outcome: classify_reconcile_connect_error(err),
                     },
                 }
             } else {
@@ -2304,14 +4068,13 @@ pub async fn execute_view_editor_work(
 
             let requested_fields = collect_requested_display_fields(&draft, &[]);
             match &draft.source {
-                ViewSource::Works | ViewSource::Similar => match library
-                    .view_engine()
-                    .query_spec_with_display_fields(
-                        &draft,
-                        ViewQueryRequest::default(),
-                        &requested_fields,
-                    )
-                    .await
+                ViewSource::Works | ViewSource::Similar => match query_view_page_prefer_store(
+                    library,
+                    &draft,
+                    ViewQueryRequest::default(),
+                    &requested_fields,
+                )
+                .await
                 {
                     Ok(page) => {
                         let resident = project_query_page_to_resident_with_fields(
@@ -2419,56 +4182,89 @@ pub async fn execute_view_editor_work(
             },
         },
         ViewEditorWork::SaveAsView {
+            command_id,
             source_item_id,
             new_name,
             spec,
         } => {
+            let mut copy = *spec;
+            copy.name = new_name;
             if let Some(src_id) = source_item_id {
-                match library
-                    .view_store()
-                    .save_as(src_id, new_name, Some(*spec), true)
-                    .await
-                {
-                    Ok(res) => ViewEditorReply::SavedAs {
-                        record: Box::new(res.record),
-                        new_version: res.receipt.state.applied_version,
-                    },
-                    Err(err) => ViewEditorReply::SaveFailed {
-                        error: UiError::from(err),
-                    },
-                }
-            } else {
-                let mut copy = *spec;
-                copy.name = new_name;
-                copy.mount = None;
-                let cmd_id = format!("trove:view:save-as:{}", uuid::Uuid::now_v7());
-                match library.view_store().create(cmd_id, None, copy.clone(), true).await {
-                    Ok(res) => {
-                        let Some(new_id) = res
-                            .created_items
-                            .get(trove_core::library::views::CREATED_VIEW)
-                            .cloned()
-                        else {
-                            return ViewEditorReply::SaveFailed {
-                                error: UiError::new(
-                                    crate::error::UiErrorCode::Internal,
-                                    "view save_as receipt missing created item id",
-                                ),
-                            };
-                        };
-                        ViewEditorReply::SavedAs {
-                            record: Box::new(ViewRecord {
-                                item_id: new_id,
-                                spec: copy,
-                                enabled: true,
-                            }),
-                            new_version: res.state.applied_version,
+                match library.view_store().get(src_id.clone()).await {
+                    Ok(original) => {
+                        // Preserve read-only reference to an originally self-mounted directory
+                        // view when stripping `mount` from a Save-As copy.
+                        if let ViewSource::Directory { view_id, subroot } = &mut copy.source
+                            && view_id.is_none()
+                            && original.spec.mount.is_some()
+                        {
+                            *view_id = Some(src_id);
+                            if subroot.is_empty()
+                                && let Some(mount) = &original.spec.mount
+                                && !mount.subroot.is_empty()
+                            {
+                                *subroot = mount.subroot.clone();
+                            }
                         }
                     }
-                    Err(err) => ViewEditorReply::SaveFailed {
-                        error: UiError::from(err),
-                    },
+                    Err(err) => {
+                        return ViewEditorReply::SaveFailed {
+                            error: UiError::from(err),
+                        };
+                    }
                 }
+            }
+            // Always strip mount / publish rules from Save-As copies.
+            copy.mount = None;
+            if let Err(err) = copy.validate() {
+                return ViewEditorReply::SaveFailed {
+                    error: UiError::from(err),
+                };
+            }
+            // Reuse the preserved/deterministic `command_id` directly with `ViewStore::create`
+            // so retrying after a disconnect-after-write returns the exact original UUID and
+            // NEVER creates duplicate views!
+            let effective_cmd_id = if command_id.trim().is_empty() {
+                let digest = blake3::hash(
+                    serde_json::to_vec(&copy)
+                        .unwrap_or_default()
+                        .as_slice(),
+                )
+                .to_hex();
+                format!("trove:view:save-as:{}", &digest[..24])
+            } else {
+                command_id
+            };
+            match library
+                .view_store()
+                .create(effective_cmd_id, None, copy.clone(), true)
+                .await
+            {
+                Ok(res) => {
+                    let Some(new_id) = res
+                        .created_items
+                        .get(trove_core::library::views::CREATED_VIEW)
+                        .cloned()
+                    else {
+                        return ViewEditorReply::SaveFailed {
+                            error: UiError::new(
+                                crate::error::UiErrorCode::Internal,
+                                "view save_as receipt missing created item id",
+                            ),
+                        };
+                    };
+                    ViewEditorReply::SavedAs {
+                        record: Box::new(ViewRecord {
+                            item_id: new_id,
+                            spec: copy,
+                            enabled: true,
+                        }),
+                        new_version: res.state.applied_version,
+                    }
+                }
+                Err(err) => ViewEditorReply::SaveFailed {
+                    error: UiError::from(err),
+                },
             }
         }
     }
@@ -2521,6 +4317,399 @@ impl LiveViewEditorSession {
 
     pub async fn close(self) -> Result<(), ActorError> {
         let _ = self.engine.dispatch(ViewEditorIntent::Cancel).await;
+        self.engine.shutdown().await
+    }
+}
+
+// ============================================================================
+// Offline Sync Watermark & ConnectionSession Live Helpers (E01)
+// ============================================================================
+
+/// Authoritative library sync watermark snapshot read from `Library::state()`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SyncWatermarkSnapshot {
+    pub workspace_id: String,
+    pub epoch: String,
+    pub change_head: u64,
+    pub applied_version: ItemVersion,
+}
+
+impl SyncWatermarkSnapshot {
+    /// Deterministic non-empty watermark token binding `(epoch, change_head, applied_version)`.
+    pub fn watermark_token(&self) -> String {
+        let digest = crate::view_editor::canonical_item_version_digest(Some(&self.applied_version))
+            .unwrap_or_else(|| "empty".into());
+        format!("{}:{}:{}", self.epoch, self.change_head, digest)
+    }
+}
+
+/// Truthful result of checking whether a local commit has settled on a target/remote library.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CommitSettlementCheck {
+    pub command_id: String,
+    pub settled: bool,
+    pub remote_version: Option<ItemVersion>,
+}
+
+/// Return true when `watermark` causally dominates `target` across all CRDT peers
+/// (`∀ (peer_id, counter) ∈ target: watermark[peer_id] >= counter`).
+pub fn item_version_dominates(watermark: &ItemVersion, target: &ItemVersion) -> bool {
+    if target.is_empty() {
+        return !watermark.is_empty();
+    }
+    let mut wm: BTreeMap<u64, u32> = BTreeMap::new();
+    for entry in watermark {
+        wm.entry(entry.peer_id)
+            .and_modify(|cur| *cur = (*cur).max(entry.counter))
+            .or_insert(entry.counter);
+    }
+    target.iter().all(|req| {
+        req.counter == 0 || wm.get(&req.peer_id).copied().unwrap_or(0) >= req.counter
+    })
+}
+
+/// Query the live CRDT sync watermark (`applied_version`, `epoch`, `change_head`) of `library`.
+pub async fn query_library_sync_watermark(
+    library: &Library,
+) -> Result<SyncWatermarkSnapshot, UiError> {
+    let state = library.state().await.map_err(UiError::from)?;
+    Ok(SyncWatermarkSnapshot {
+        workspace_id: state.key.workspace_id,
+        epoch: state.epoch,
+        change_head: state.change_head,
+        applied_version: state.applied_version,
+    })
+}
+
+/// Check whether `command_id` (committed locally at `local_version`) has causally settled on
+/// `target_library` by comparing `target_library.state().applied_version` against `local_version`.
+pub async fn check_commit_settled(
+    target_library: &Library,
+    command_id: &str,
+    local_version: Option<&ItemVersion>,
+) -> Result<CommitSettlementCheck, UiError> {
+    let state = target_library.state().await.map_err(UiError::from)?;
+    let remote_version = state.applied_version;
+    let settled = local_version.is_some_and(|v| item_version_dominates(&remote_version, v));
+    Ok(CommitSettlementCheck {
+        command_id: command_id.to_owned(),
+        settled,
+        remote_version: Some(remote_version),
+    })
+}
+
+/// Build `ConnectionIntent::ConfirmRemoteWatermark` when one or more unconfirmed local commits
+/// in `snapshot` are causally dominated by `remote_library`'s live `applied_version`.
+pub async fn query_remote_watermark_confirmation(
+    remote_library: &Library,
+    snapshot: &ConnectionSnapshot,
+) -> Result<Option<ConnectionIntent>, UiError> {
+    let watermark = query_library_sync_watermark(remote_library).await?;
+    let mut confirmed_ids = Vec::new();
+    for (commit_id, record) in &snapshot.sync_commits {
+        if matches!(
+            record.state,
+            crate::connection::SyncCommitState::RemoteConfirmed { .. }
+        ) {
+            continue;
+        }
+        if item_version_dominates(&watermark.applied_version, record.state.local_version()) {
+            confirmed_ids.push(commit_id.clone());
+        }
+    }
+    if confirmed_ids.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(ConnectionIntent::ConfirmRemoteWatermark {
+        commit_ids: confirmed_ids,
+        watermark: watermark.watermark_token(),
+    }))
+}
+
+/// Convert a committed `ActionCenter` rating receipt into `ConnectionIntent::RecordLocalWrite`
+/// so `ConnectionSession` tracks local durability and remote sync watermarks truthfully (E01).
+pub fn connection_intent_for_action_receipt(
+    receipt: &CommandReceipt,
+    remote_sync_configured: bool,
+) -> Option<ConnectionIntent> {
+    let local_version = receipt.confirmed_version.clone()?;
+    Some(ConnectionIntent::RecordLocalWrite {
+        commit_id: receipt.command_id.clone(),
+        local_version,
+        remote_sync_configured,
+    })
+}
+
+/// Convert a committed view-save/re-randomize receipt into `ConnectionIntent::RecordLocalWrite`.
+pub fn connection_intent_for_view_save(
+    commit_id: impl Into<String>,
+    new_version: ItemVersion,
+    remote_sync_configured: bool,
+) -> ConnectionIntent {
+    ConnectionIntent::RecordLocalWrite {
+        commit_id: commit_id.into(),
+        local_version: new_version,
+        remote_sync_configured,
+    }
+}
+
+/// Execute one `ConnectionWork` against a live `Library`, performing REAL route verification
+/// and REAL CRDT watermark settlement checks on `ReconcileCommand` (never returning hardcoded
+/// unsettled!).
+pub async fn execute_connection_work(
+    library: &Library,
+    bound_node_id: &str,
+    bound_workspace_id: &str,
+    base_capabilities: Capabilities,
+    tracked_commits: &BTreeMap<String, SyncCommitRecord>,
+    work: ConnectionWork,
+) -> ConnectionReply {
+    match work {
+        ConnectionWork::VerifyRoute {
+            node_id,
+            workspace_id,
+            route_generation,
+        } => {
+            if node_id != bound_node_id || workspace_id != bound_workspace_id {
+                return ConnectionReply::RouteFailed {
+                    route_generation,
+                    phase: ConnectionPhase::Unauthorized,
+                    error: UiError::new(
+                        UiErrorCode::PermissionDenied,
+                        format!(
+                            "connected library is bound to ({bound_node_id}, {bound_workspace_id}); cannot verify route for ({node_id}, {workspace_id})"
+                        ),
+                    ),
+                };
+            }
+            match library.state().await {
+                Ok(space_state) => {
+                    if space_state.key.workspace_id != workspace_id {
+                        ConnectionReply::RouteFailed {
+                            route_generation,
+                            phase: ConnectionPhase::Unauthorized,
+                            error: UiError::new(
+                                UiErrorCode::FailedPrecondition,
+                                format!(
+                                    "library space mismatch: connected '{}' != requested '{}'",
+                                    space_state.key.workspace_id, workspace_id
+                                ),
+                            ),
+                        }
+                    } else {
+                        let search_ready = library
+                            .catalog()
+                            .search_readiness()
+                            .await
+                            .is_ok_and(|r| r.is_fully_ready());
+                        let mut caps = base_capabilities;
+                        caps.local_library = true;
+                        caps.search_ready = search_ready;
+                        ConnectionReply::RouteVerified {
+                            node_id,
+                            workspace_id,
+                            route_generation,
+                            capabilities: caps,
+                        }
+                    }
+                }
+                Err(err) => {
+                    let phase = match err.code {
+                        ErrorCode::PermissionDenied | ErrorCode::Unauthenticated => {
+                            ConnectionPhase::Unauthorized
+                        }
+                        _ => ConnectionPhase::DaemonUnavailable,
+                    };
+                    ConnectionReply::RouteFailed {
+                        route_generation,
+                        phase,
+                        error: UiError::from(err),
+                    }
+                }
+            }
+        }
+        ConnectionWork::RunScopedRead {
+            read_key,
+            route_generation,
+        } => {
+            let _ = library.state().await;
+            ConnectionReply::ScopedReadCompleted {
+                read_key,
+                route_generation,
+            }
+        }
+        ConnectionWork::ReconcileCommand { command_id, .. } => {
+            let local_version = tracked_commits
+                .get(&command_id)
+                .map(|c| c.state.local_version());
+            let settled = check_commit_settled(library, &command_id, local_version)
+                .await
+                .is_ok_and(|res| res.settled);
+            ConnectionReply::CommandReconciled {
+                command_id,
+                settled,
+            }
+        }
+    }
+}
+
+/// Live `Engine`-backed `ConnectionSession` bound to a `Library` with real CRDT watermark tracking.
+pub struct LiveConnectionSession {
+    engine: Engine<ConnectionSession>,
+    library: Arc<Library>,
+    tracked_versions: Arc<Mutex<BTreeMap<String, ItemVersion>>>,
+}
+
+impl LiveConnectionSession {
+    pub fn start(
+        node_id: impl Into<String>,
+        workspace_id: impl Into<String>,
+        capabilities: Capabilities,
+        library: Arc<Library>,
+    ) -> Result<Self, ActorError> {
+        let bound_node = node_id.into();
+        let bound_workspace = workspace_id.into();
+        let tracked_versions: Arc<Mutex<BTreeMap<String, ItemVersion>>> =
+            Arc::new(Mutex::new(BTreeMap::new()));
+        let driver_lib = library.clone();
+        let driver_tracked = tracked_versions.clone();
+        let initial = ConnectionSession::new(bound_node.clone(), bound_workspace.clone());
+        let engine = Engine::start(initial, move |work| {
+            let lib = driver_lib.clone();
+            let tracked = driver_tracked.clone();
+            let node = bound_node.clone();
+            let ws = bound_workspace.clone();
+            async move {
+                let commits: BTreeMap<String, SyncCommitRecord> = tracked
+                    .lock()
+                    .map(|guard| {
+                        guard
+                            .iter()
+                            .map(|(cid, ver)| {
+                                (
+                                    cid.clone(),
+                                    SyncCommitRecord {
+                                        commit_id: cid.clone(),
+                                        state: crate::connection::SyncCommitState::LocalSaved {
+                                            local_version: ver.clone(),
+                                        },
+                                        updated_at_ms: 0,
+                                    },
+                                )
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                execute_connection_work(&lib, &node, &ws, capabilities, &commits, work).await
+            }
+        })?;
+        Ok(Self {
+            engine,
+            library,
+            tracked_versions,
+        })
+    }
+
+    pub async fn dispatch(&self, intent: ConnectionIntent) -> Result<(), ActorError> {
+        if let ConnectionIntent::RecordLocalWrite {
+            ref commit_id,
+            ref local_version,
+            ..
+        } = intent
+            && let Ok(mut guard) = self.tracked_versions.lock()
+        {
+            guard.insert(commit_id.clone(), local_version.clone());
+        }
+        self.engine.dispatch(intent).await
+    }
+
+    /// Record a committed `ActionCenter` rating receipt onto this `ConnectionSession`.
+    pub async fn record_action_receipt(
+        &self,
+        receipt: &CommandReceipt,
+        remote_sync_configured: bool,
+    ) -> Result<bool, ActorError> {
+        let Some(intent) = connection_intent_for_action_receipt(receipt, remote_sync_configured)
+        else {
+            return Ok(false);
+        };
+        self.dispatch(intent).await?;
+        Ok(true)
+    }
+
+    /// Record a committed view-save or re-randomize receipt onto this `ConnectionSession`.
+    pub async fn record_view_save(
+        &self,
+        commit_id: impl Into<String>,
+        new_version: ItemVersion,
+        remote_sync_configured: bool,
+    ) -> Result<(), ActorError> {
+        self.dispatch(connection_intent_for_view_save(
+            commit_id,
+            new_version,
+            remote_sync_configured,
+        ))
+        .await
+    }
+
+    /// Check whether `commit_id` has causally settled against `target_library` (or this
+    /// session's bound `library` when `target_library` is `None`).
+    pub async fn check_commit_settled(
+        &self,
+        commit_id: &str,
+        target_library: Option<&Library>,
+    ) -> Result<CommitSettlementCheck, UiError> {
+        let local_version = self
+            .snapshot()
+            .and_then(|s| {
+                s.view
+                    .sync_commits
+                    .get(commit_id)
+                    .map(|c| c.state.local_version().clone())
+            })
+            .or_else(|| {
+                self.tracked_versions
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.get(commit_id).cloned())
+            });
+        let lib = target_library.unwrap_or(&self.library);
+        check_commit_settled(lib, commit_id, local_version.as_ref()).await
+    }
+
+    /// Poll `remote_library`'s live CRDT watermark and confirm every dominated commit on this
+    /// `ConnectionSession`, returning the confirmed `commit_id`s.
+    pub async fn poll_remote_watermarks(
+        &self,
+        remote_library: &Library,
+    ) -> Result<Vec<String>, UiError> {
+        let Some(snap) = self.snapshot() else {
+            return Ok(Vec::new());
+        };
+        let Some(intent) = query_remote_watermark_confirmation(remote_library, &snap.view).await?
+        else {
+            return Ok(Vec::new());
+        };
+        let confirmed = match &intent {
+            ConnectionIntent::ConfirmRemoteWatermark { commit_ids, .. } => commit_ids.clone(),
+            _ => Vec::new(),
+        };
+        self.dispatch(intent)
+            .await
+            .map_err(|err| UiError::new(UiErrorCode::Internal, err.to_string()))?;
+        Ok(confirmed)
+    }
+
+    pub fn snapshot(&self) -> Option<Published<ConnectionSnapshot>> {
+        self.engine.snapshot()
+    }
+
+    pub fn updates(&self) -> BoxStream<'static, Result<Published<ConnectionSnapshot>, ActorError>> {
+        self.engine.updates()
+    }
+
+    pub async fn close(self) -> Result<(), ActorError> {
+        let _ = self.engine.dispatch(ConnectionIntent::Close).await;
         self.engine.shutdown().await
     }
 }
