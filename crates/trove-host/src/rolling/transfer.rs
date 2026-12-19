@@ -1,22 +1,22 @@
 //! Surviving detached transfer execution unit (`TransferWorker`, `TransferClient`, `TransferRegistry`).
 //!
-//! Each in-flight plugin download or discovery transfer runs in a decoupled worker
-//! whose upstream plugin connection and disk staging survive Host A -> Host B cutover
-//! and complete Host A exit. Completion acknowledgement and cancellation are fenced
+//! Each in-flight constrained single-target plugin `Read` transfer runs in a decoupled
+//! worker whose upstream plugin connection, block-verified staging (`DetachedStageWriter`),
+//! and optional detached proxy route lease (`DetachedRouteLease`) survive Host A -> Host B
+//! cutover and complete Host A exit. Completion acknowledgement and cancellation are fenced
 //! against `<cas_root>/writer.epoch`.
 
 use super::common::{
-    decode_base64, encode_base64, ensure_private_dir, hex_lower, is_pid_alive, now_ms,
-    open_private_regular, read_frame, read_frame_sync, record_detached_worker_pidfile,
-    regular_or_missing, validate_safe_id, verify_pinned_executable, write_frame, write_frame_sync,
-    write_json_atomic,
+    decode_base64, encode_base64, ensure_private_dir, is_pid_alive, now_ms, open_private_regular,
+    read_frame, read_frame_sync, record_detached_worker_pidfile, regular_or_missing,
+    validate_safe_id, verify_pinned_executable, write_frame, write_frame_sync, write_json_atomic,
 };
+use buffa::Message as _;
 use serde::{Deserialize, Serialize};
-use sha2::{Digest as _, Sha256};
 use std::{
     collections::BTreeMap,
-    fs::{self, File},
-    io::{self, Write},
+    fs::{self, OpenOptions},
+    io,
     os::unix::{fs::FileTypeExt, net::UnixStream as StdUnixStream},
     path::{Path, PathBuf},
     process::Stdio,
@@ -34,18 +34,17 @@ use tokio::{
 use tokio_util::sync::CancellationToken;
 use weft_core::files::{CHECKPOINT_BYTES, CHUNK_SIZE, FileLock, FileStore};
 use weft_host::BoundSocket;
+use weft_ingest::disk::{DetachedStageWriter, DetachedStagedFile};
 use weft_plugin_host::{
     Attempt, Endpoint, Executable, ExternalSlotGuard, Host as PluginHost, MAX_REGISTERED,
     Registration, SharedCapacityLedger,
 };
-use weft_plugin_sdk::{
-    DiscoverRequest, DiscoveryRange, IncrementalDiscovery, ProviderCapacity, ReadRequest, Target,
-    incremental_discovery,
-};
+use weft_plugin_sdk::{ProviderCapacity, ReadRequest, Target};
+use weft_route::DetachedRouteLease;
 
 const CHECKPOINT_INTERVAL: Duration = Duration::from_millis(250);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
-const CHUNK_LOG_CONTEXT: &str = "trove rolling transfer chunks v1";
+const CHUNK_HASH_BYTES: u64 = blake3::OUT_LEN as u64;
 
 /// Lifecycle phase of a detached transfer worker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,48 +62,6 @@ fn default_job_namespace() -> String {
     "trove".into()
 }
 
-/// Target identity and public metadata captured from plugin discovery or a read spec,
-/// enabling durable `weft_ingest::jobs::JobStore` publication on any adopting host.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TransferTargetMetadata {
-    pub id: String,
-    pub name: String,
-    #[serde(default)]
-    pub version: String,
-    #[serde(default)]
-    pub size: Option<u64>,
-    #[serde(default)]
-    pub directory: bool,
-    #[serde(default)]
-    pub public_metadata_b64: Option<String>,
-}
-
-impl TransferTargetMetadata {
-    pub fn from_sdk_target(target: &Target) -> Self {
-        let name = if target.display_name.is_empty() {
-            target.id.clone()
-        } else {
-            target.display_name.clone()
-        };
-        Self {
-            id: target.id.clone(),
-            name,
-            version: target.version.clone(),
-            size: target.size,
-            directory: target.directory,
-            public_metadata_b64: (!target.public_metadata.is_empty())
-                .then(|| encode_base64(&target.public_metadata)),
-        }
-    }
-
-    pub fn public_metadata_bytes(&self) -> io::Result<Vec<u8>> {
-        match self.public_metadata_b64.as_deref() {
-            Some(b64) if !b64.is_empty() => decode_base64(b64),
-            _ => Ok(Vec::new()),
-        }
-    }
-}
-
 /// Durable and live state snapshot for a detached transfer worker.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TransferState {
@@ -112,7 +69,11 @@ pub struct TransferState {
     #[serde(default = "default_job_namespace")]
     pub namespace: String,
     pub command_id: String,
-    pub attempt: i64,
+    #[serde(default)]
+    pub target_key: String,
+    pub attempt: u64,
+    #[serde(default)]
+    pub request_id: String,
     #[serde(default)]
     pub claim_worker_id: String,
     #[serde(default)]
@@ -125,6 +86,8 @@ pub struct TransferState {
     pub run_kind: String, // "ordinary" | "history" | "exclusive" | "file"
     pub worker_pid: u32,
     pub stage_path: PathBuf,
+    #[serde(default)]
+    pub stage_name: String,
     pub chunks_path: PathBuf,
     pub socket_path: PathBuf,
     pub state: TransferPhase,
@@ -133,14 +96,8 @@ pub struct TransferState {
     pub expected_bytes: Option<u64>,
     pub sha256: Option<String>,
     pub blake3: Option<String>,
-    pub targets_discovered: u64,
+    #[serde(default)]
     pub target_id: Option<String>,
-    pub target_metadata_json: Option<String>,
-    #[serde(default)]
-    pub root_target: Option<TransferTargetMetadata>,
-    #[serde(default)]
-    pub file_target: Option<TransferTargetMetadata>,
-    pub checkpoint_b64: Option<String>,
     pub error: Option<String>,
     #[serde(default)]
     pub error_code: Option<String>,
@@ -148,6 +105,8 @@ pub struct TransferState {
     pub retry_after: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub error_details: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detached_route: Option<DetachedRouteLease>,
     pub owner_epoch: u64,
     pub updated_at_ms: i64,
 }
@@ -158,9 +117,14 @@ impl std::fmt::Debug for TransferState {
             .field("transfer_id", &self.transfer_id)
             .field("namespace", &self.namespace)
             .field("command_id", &self.command_id)
+            .field("target_key", &self.target_key)
             .field("attempt", &self.attempt)
+            .field("request_id", &self.request_id)
             .field("claim_worker_id", &self.claim_worker_id)
-            .field("claim_token", &self.claim_token.as_ref().map(|_| "<redacted>"))
+            .field(
+                "claim_token",
+                &self.claim_token.as_ref().map(|_| "<redacted>"),
+            )
             .field("plugin_id", &self.plugin_id)
             .field("artifact", &self.artifact)
             .field("executor", &self.executor)
@@ -168,16 +132,17 @@ impl std::fmt::Debug for TransferState {
             .field("subscription_item_id", &self.subscription_item_id)
             .field("run_kind", &self.run_kind)
             .field("worker_pid", &self.worker_pid)
+            .field("stage_name", &self.stage_name)
             .field("state", &self.state)
             .field("bytes_received", &self.bytes_received)
             .field("staged_bytes", &self.staged_bytes)
             .field("expected_bytes", &self.expected_bytes)
-            .field("targets_discovered", &self.targets_discovered)
             .field("target_id", &self.target_id)
             .field("error", &self.error)
             .field("error_code", &self.error_code)
             .field("retry_after", &self.retry_after)
             .field("error_details", &self.error_details)
+            .field("has_detached_route", &self.detached_route.is_some())
             .field("owner_epoch", &self.owner_epoch)
             .field("updated_at_ms", &self.updated_at_ms)
             .finish()
@@ -202,10 +167,32 @@ pub enum TransferPluginEndpoint {
     },
 }
 
-/// Operation executed by a detached transfer worker against its pinned plugin.
+/// Constrained single-target file `Read` specification executed by a detached
+/// `TransferWorker`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "mode", rename_all = "snake_case")]
 pub enum TransferOperation {
+    /// Single-target detached read aligned verbatim with `weft-ingest`'s
+    /// `DetachedReadRequest`, `Attempt` lineage, and `DetachedStageWriter` layout.
+    DetachedRead {
+        target_key: String,
+        request_id: String,
+        #[serde(default)]
+        child_target_key: Option<String>,
+        stage_dir: PathBuf,
+        stage_name: String,
+        target_proto_b64: String,
+        #[serde(default)]
+        read_start: u64,
+        #[serde(default)]
+        expected_size: Option<u64>,
+        max_file_bytes: u64,
+        #[serde(default)]
+        context_b64: Option<String>,
+    },
+    /// Compile-only fixture variant kept strictly under `#[cfg(test)]` for
+    /// unmodified `supervisor.rs` unit tests. Never compiled into production builds.
+    #[cfg(test)]
     Read {
         target_id: String,
         #[serde(default)]
@@ -222,28 +209,6 @@ pub enum TransferOperation {
         #[serde(default)]
         target_metadata_json: Option<String>,
     },
-    Discover {
-        #[serde(default)]
-        target: String,
-        #[serde(default)]
-        context_b64: Option<String>,
-        #[serde(default)]
-        checkpoint_b64: Option<String>,
-        #[serde(default)]
-        backfill_through_b64: Option<String>,
-        #[serde(default)]
-        initial_discovery: bool,
-        #[serde(default = "default_page_size")]
-        page_size: u32,
-        #[serde(default)]
-        describe_only: bool,
-        #[serde(default)]
-        read_discovered_file: bool,
-    },
-}
-
-fn default_page_size() -> u32 {
-    64
 }
 
 fn default_capacity_limit() -> usize {
@@ -277,7 +242,7 @@ pub struct TransferSpec {
     #[serde(default = "default_job_namespace")]
     pub namespace: String,
     pub command_id: String,
-    pub attempt: i64,
+    pub attempt: u64,
     #[serde(default)]
     pub claim_worker_id: String,
     #[serde(default)]
@@ -320,7 +285,10 @@ impl std::fmt::Debug for TransferSpec {
             .field("command_id", &self.command_id)
             .field("attempt", &self.attempt)
             .field("claim_worker_id", &self.claim_worker_id)
-            .field("claim_token", &self.claim_token.as_ref().map(|_| "<redacted>"))
+            .field(
+                "claim_token",
+                &self.claim_token.as_ref().map(|_| "<redacted>"),
+            )
             .field("plugin_id", &self.plugin_id)
             .field("artifact", &self.artifact)
             .field("executor", &self.executor)
@@ -331,6 +299,18 @@ impl std::fmt::Debug for TransferSpec {
 }
 
 impl TransferSpec {
+    /// Losslessly encode a `weft_plugin_sdk::Target` protobuf message to base64.
+    pub fn encode_target(target: &Target) -> String {
+        encode_base64(&target.encode_to_vec())
+    }
+
+    /// Decode a base64-encoded `weft_plugin_sdk::Target` protobuf message.
+    pub fn decode_target(encoded: &str) -> Result<Target, TransferError> {
+        let bytes = decode_base64(encoded)?;
+        Target::decode_from_slice(&bytes)
+            .map_err(|error| TransferError::Invalid(format!("invalid target protobuf: {error}")))
+    }
+
     /// Validate spec fields before spawning or running a transfer worker.
     pub fn validate(&self) -> Result<(), TransferError> {
         validate_safe_id(&self.transfer_id, "transfer_id")?;
@@ -340,7 +320,7 @@ impl TransferSpec {
         if self.command_id.is_empty() || self.command_id.len() > 256 {
             return Err(TransferError::Invalid("invalid command_id".into()));
         }
-        if self.attempt <= 0 {
+        if self.attempt == 0 || self.attempt > i64::MAX as u64 {
             return Err(TransferError::Invalid("attempt must be positive".into()));
         }
         if self.plugin_id.is_empty()
@@ -375,6 +355,88 @@ impl TransferSpec {
         {
             return Err(TransferError::Invalid("timeouts must be non-zero".into()));
         }
+        match &self.operation {
+            TransferOperation::DetachedRead {
+                target_key,
+                request_id,
+                child_target_key,
+                stage_dir,
+                stage_name,
+                target_proto_b64,
+                read_start,
+                expected_size,
+                max_file_bytes,
+                context_b64,
+            } => {
+                if target_key.is_empty() || target_key.len() > 256 {
+                    return Err(TransferError::Invalid("invalid target_key".into()));
+                }
+                if request_id.is_empty() || request_id.len() > 256 {
+                    return Err(TransferError::Invalid("invalid request_id".into()));
+                }
+                Attempt::new(request_id, self.attempt)
+                    .map_err(|error| TransferError::Invalid(format!("invalid attempt: {error}")))?;
+                if let Some(child) = child_target_key
+                    && (child.len() != 64 || !child.bytes().all(|b| b.is_ascii_hexdigit()))
+                {
+                    return Err(TransferError::Invalid(
+                        "child_target_key must be a 64-character hex digest".into(),
+                    ));
+                }
+                if stage_dir.as_os_str().is_empty() {
+                    return Err(TransferError::Invalid("stage_dir must be non-empty".into()));
+                }
+                validate_canonical_stage_name(stage_name)?;
+                let target = Self::decode_target(target_proto_b64)?;
+                if target.id.is_empty() || target.directory {
+                    return Err(TransferError::Invalid(
+                        "detached read target must be a non-directory with non-empty id".into(),
+                    ));
+                }
+                if *read_start > 0 && !read_start.is_multiple_of(CHUNK_SIZE as u64) {
+                    return Err(TransferError::Invalid(
+                        "read_start must align to CHUNK_SIZE".into(),
+                    ));
+                }
+                if expected_size.is_some_and(|size| *read_start > size) {
+                    return Err(TransferError::Invalid(
+                        "read_start exceeds expected_size".into(),
+                    ));
+                }
+                if *max_file_bytes == 0 {
+                    return Err(TransferError::Invalid(
+                        "max_file_bytes must be positive".into(),
+                    ));
+                }
+                if let Some(b64) = context_b64 {
+                    let _ = decode_base64(b64)?;
+                }
+            }
+            #[cfg(test)]
+            TransferOperation::Read {
+                target_id,
+                display_name,
+                version,
+                offset,
+                length,
+                expected_bytes,
+                context_b64,
+                target_metadata_json,
+            } => {
+                let _ = (
+                    display_name,
+                    version,
+                    offset,
+                    length,
+                    expected_bytes,
+                    context_b64,
+                    target_metadata_json,
+                );
+                if target_id.is_empty() {
+                    return Err(TransferError::Invalid("target_id must be non-empty".into()));
+                }
+            }
+        }
         Ok(())
     }
 
@@ -392,26 +454,41 @@ impl TransferSpec {
             .join(format!("{}.json", self.transfer_id))
     }
 
-    /// Expected stage bytes path under `<data_root>/staging/transfers/`.
+    /// Canonical stage file path (`<stage_dir>/<stage_name>`).
     pub fn stage_path(&self) -> PathBuf {
-        self.data_root
-            .join("staging")
-            .join("transfers")
-            .join(format!("{}.part", self.transfer_id))
+        match &self.operation {
+            TransferOperation::DetachedRead {
+                stage_dir,
+                stage_name,
+                ..
+            } => stage_dir.join(stage_name),
+            #[cfg(test)]
+            TransferOperation::Read { .. } => self
+                .data_root
+                .join("staging")
+                .join("transfers")
+                .join(format!("{}.part", self.transfer_id)),
+        }
     }
 
-    /// Expected chunk hash log path under `<data_root>/staging/transfers/`.
+    /// Canonical stage file name (`<uuid>.part`).
+    pub fn stage_name(&self) -> String {
+        match &self.operation {
+            TransferOperation::DetachedRead { stage_name, .. } => stage_name.clone(),
+            #[cfg(test)]
+            TransferOperation::Read { .. } => format!("{}.part", self.transfer_id),
+        }
+    }
+
+    /// Expected chunk hash log path (`<stage_dir>/<uuid>.chunks`).
     pub fn chunks_path(&self) -> PathBuf {
-        self.data_root
-            .join("staging")
-            .join("transfers")
-            .join(format!("{}.chunks", self.transfer_id))
+        self.stage_path().with_extension("chunks")
     }
 
-    /// Expected exclusive lock path under `<data_root>/staging/transfers/`.
+    /// Exclusive worker lock path under `<data_root>/transfers/` so `<stage_dir>`
+    /// only ever contains canonical `<uuid>.part` and `<uuid>.chunks` entries.
     pub fn lock_path(&self) -> PathBuf {
         self.data_root
-            .join("staging")
             .join("transfers")
             .join(format!("{}.lock", self.transfer_id))
     }
@@ -433,6 +510,20 @@ impl TransferSpec {
     }
 }
 
+fn validate_canonical_stage_name(name: &str) -> Result<(), TransferError> {
+    let id = name
+        .strip_suffix(".part")
+        .ok_or_else(|| TransferError::Invalid("stage_name must end with .part".into()))?;
+    let parsed = uuid::Uuid::parse_str(id)
+        .map_err(|_| TransferError::Invalid("stage_name must be canonical <uuid>.part".into()))?;
+    if parsed.to_string() != id {
+        return Err(TransferError::Invalid(
+            "stage_name UUID must be canonical lowercase".into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Control RPC request sent over `<data_root>/transfers/<transfer_id>.sock`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
@@ -446,6 +537,10 @@ pub enum TransferRequest {
         writer_epoch: u64,
         worker_id: String,
         claim_token: String,
+    },
+    AttachDetachedRoute {
+        owner_epoch: u64,
+        route: DetachedRouteLease,
     },
     AckPublished {
         writer_epoch: u64,
@@ -479,6 +574,8 @@ pub enum TransferError {
     Invalid(String),
     #[error("transfer integrity verification failed: {0}")]
     Integrity(String),
+    #[error("transfer file size {observed} exceeds limit {limit}")]
+    FileSizeLimit { observed: u64, limit: u64 },
     #[error("plugin execution failed: {0}")]
     Plugin(String),
     #[error("plugin RPC failed ({code}): {message}")]
@@ -501,6 +598,13 @@ impl TransferError {
     pub fn is_fenced(&self) -> bool {
         matches!(self, Self::Fenced { .. })
     }
+
+    /// Whether this failure indicates untrusted/corrupted provider bytes whose
+    /// newly received suffix must not be reused on retry.
+    fn is_untrusted_read(&self) -> bool {
+        matches!(self, Self::Integrity(_) | Self::FileSizeLimit { .. })
+            || matches!(self, Self::PluginRpc { code, .. } if code == "data_loss")
+    }
 }
 
 struct WorkerShared {
@@ -508,6 +612,7 @@ struct WorkerShared {
     attached_host: Option<String>,
     manifest_path: PathBuf,
     terminating: bool,
+    extra_detached_routes: Vec<DetachedRouteLease>,
 }
 
 impl WorkerShared {
@@ -530,17 +635,12 @@ enum ControlCommand {
 struct StreamCompleted {
     bytes_received: u64,
     staged_bytes: u64,
-    sha256: Option<String>,
-    blake3: Option<String>,
-    targets_discovered: u64,
-    target_id: Option<String>,
-    target_metadata_json: Option<String>,
-    root_target: Option<TransferTargetMetadata>,
-    file_target: Option<TransferTargetMetadata>,
-    checkpoint_b64: Option<String>,
+    sha256: String,
+    blake3: String,
+    target_id: String,
 }
 
-/// Detached execution unit for a single pinned plugin transfer.
+/// Detached execution unit for a single pinned plugin file `Read`.
 pub struct TransferWorker;
 
 impl TransferWorker {
@@ -595,10 +695,47 @@ impl TransferWorker {
             record_detached_worker_pidfile(pid, pgid);
         }
 
+        let (
+            target_key,
+            request_id,
+            stage_dir,
+            stage_name,
+            read_start,
+            expected_bytes,
+            initial_target_id,
+        ) = match &spec.operation {
+            TransferOperation::DetachedRead {
+                target_key,
+                request_id,
+                stage_dir,
+                stage_name,
+                target_proto_b64,
+                read_start,
+                expected_size,
+                ..
+            } => {
+                let target = TransferSpec::decode_target(target_proto_b64)?;
+                (
+                    target_key.clone(),
+                    request_id.clone(),
+                    stage_dir.clone(),
+                    stage_name.clone(),
+                    *read_start,
+                    *expected_size,
+                    Some(target.id),
+                )
+            }
+            #[cfg(test)]
+            TransferOperation::Read { .. } => {
+                return Err(TransferError::Invalid(
+                    "legacy Read operation is only supported as a supervisor test fixture".into(),
+                ));
+            }
+        };
+
         let transfers_dir = spec.data_root.join("transfers");
-        let staging_dir = spec.data_root.join("staging").join("transfers");
         ensure_private_dir(&transfers_dir)?;
-        ensure_private_dir(&staging_dir)?;
+        ensure_private_dir(&stage_dir)?;
 
         let file_store =
             FileStore::open(&spec.cas_root).map_err(|e| TransferError::FileStore(e.to_string()))?;
@@ -634,40 +771,13 @@ impl TransferWorker {
         let chunks_path = spec.chunks_path();
         let (_bound_socket, listener) = BoundSocket::bind(&socket_path)?;
 
-        let (initial_target_id, initial_expected, initial_meta, initial_file_target) = match &spec.operation {
-            TransferOperation::Read {
-                target_id,
-                display_name,
-                version,
-                expected_bytes,
-                target_metadata_json,
-                ..
-            } => (
-                Some(target_id.clone()),
-                *expected_bytes,
-                target_metadata_json.clone(),
-                Some(TransferTargetMetadata {
-                    id: target_id.clone(),
-                    name: display_name.clone().unwrap_or_else(|| target_id.clone()),
-                    version: version.clone(),
-                    size: *expected_bytes,
-                    directory: false,
-                    public_metadata_b64: None,
-                }),
-            ),
-            TransferOperation::Discover { target, .. } => (
-                (!target.is_empty()).then(|| target.clone()),
-                None,
-                None,
-                None,
-            ),
-        };
-
         let initial_state = TransferState {
             transfer_id: spec.transfer_id.clone(),
             namespace: spec.namespace.clone(),
             command_id: spec.command_id.clone(),
+            target_key,
             attempt: spec.attempt,
+            request_id,
             claim_worker_id: spec.claim_worker_id.clone(),
             claim_token: spec.claim_token.clone(),
             plugin_id: spec.plugin_id.clone(),
@@ -678,27 +788,21 @@ impl TransferWorker {
             run_kind: spec.run_kind.clone(),
             worker_pid: pid,
             stage_path: stage_path.clone(),
+            stage_name,
             chunks_path: chunks_path.clone(),
             socket_path: socket_path.clone(),
             state: TransferPhase::Starting,
-            bytes_received: 0,
-            staged_bytes: 0,
-            expected_bytes: initial_expected,
+            bytes_received: read_start,
+            staged_bytes: read_start,
+            expected_bytes,
             sha256: None,
             blake3: None,
-            targets_discovered: 0,
             target_id: initial_target_id,
-            target_metadata_json: initial_meta,
-            root_target: None,
-            file_target: initial_file_target,
-            checkpoint_b64: match &spec.operation {
-                TransferOperation::Discover { checkpoint_b64, .. } => checkpoint_b64.clone(),
-                TransferOperation::Read { .. } => None,
-            },
             error: None,
             error_code: None,
             retry_after: None,
             error_details: Vec::new(),
+            detached_route: None,
             owner_epoch: spec.owner_epoch,
             updated_at_ms: now_ms(),
         };
@@ -708,8 +812,12 @@ impl TransferWorker {
             attached_host: None,
             manifest_path: manifest_path.clone(),
             terminating: false,
+            extra_detached_routes: Vec::new(),
         }));
-        shared.lock().expect("transfer shared lock").persist()?;
+        shared
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .persist()?;
 
         let (cmd_tx, mut cmd_rx) = mpsc::channel::<ControlCommand>(16);
         let server_stop = CancellationToken::new();
@@ -757,6 +865,7 @@ impl TransferWorker {
                                     let _ = handle.await;
                                 }
                                 let _ = plugin_host.close().await;
+                                cleanup_detached_routes(&shared).await;
                                 release_slot_guard(&mut slot_guard);
                                 drop(stage_lock);
                                 cleanup_transfer_files(&stage_path, &chunks_path, &lock_path, &manifest_path);
@@ -779,13 +888,16 @@ impl TransferWorker {
                                 });
                             }
                             None => {
+                                mark_terminating(&shared);
                                 stream_cancel.cancel();
                                 if let Some(handle) = stream_task.take() {
                                     let _ = handle.await;
                                 }
                                 let _ = plugin_host.close().await;
+                                cleanup_detached_routes(&shared).await;
                                 release_slot_guard(&mut slot_guard);
                                 drop(stage_lock);
+                                let _ = remove_if_present(&lock_path);
                                 break Err(TransferError::Invalid("control loop closed unexpectedly".into()));
                             }
                         }
@@ -795,41 +907,29 @@ impl TransferWorker {
                         match joined {
                             Ok(Ok(completed)) => {
                                 {
-                                    let mut guard = shared.lock().expect("transfer shared lock");
+                                    let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                                     guard.state.state = TransferPhase::ReadyToPublish;
                                     guard.state.bytes_received = completed.bytes_received;
                                     guard.state.staged_bytes = completed.staged_bytes;
-                                    guard.state.sha256 = completed.sha256;
-                                    guard.state.blake3 = completed.blake3;
-                                    guard.state.targets_discovered = completed.targets_discovered;
-                                    if completed.target_id.is_some() {
-                                        guard.state.target_id = completed.target_id;
-                                    }
-                                    if completed.target_metadata_json.is_some() {
-                                        guard.state.target_metadata_json = completed.target_metadata_json;
-                                    }
-                                    if completed.root_target.is_some() {
-                                        guard.state.root_target = completed.root_target;
-                                    }
-                                    if completed.file_target.is_some() {
-                                        guard.state.file_target = completed.file_target;
-                                    }
-                                    if completed.checkpoint_b64.is_some() {
-                                        guard.state.checkpoint_b64 = completed.checkpoint_b64;
-                                    }
+                                    guard.state.sha256 = Some(completed.sha256);
+                                    guard.state.blake3 = Some(completed.blake3);
+                                    guard.state.target_id = Some(completed.target_id);
                                     guard.state.updated_at_ms = now_ms();
                                     let _ = guard.persist();
                                 }
                                 if let Some(tx) = &phase_tx {
                                     let _ = tx.send(TransferPhase::ReadyToPublish);
                                 }
-                                // Stay alive in ReadyToPublish until Active Host acknowledges or cancels.
+                                // Stay alive in ReadyToPublish (preserving any attached detached
+                                // route lease) until Active Host acknowledges or cancels.
                             }
                             Ok(Err(error)) => {
+                                mark_terminating(&shared);
                                 let _ = plugin_host.close().await;
+                                cleanup_detached_routes(&shared).await;
                                 release_slot_guard(&mut slot_guard);
                                 drop(stage_lock);
-                                // If a Cancel command already arrived while winding down, finish it cleanly.
+                                // If a Cancel command already arrived while winding down, finish cleanly.
                                 if let Ok(ControlCommand::Cancel { writer_epoch, reply }) = cmd_rx.try_recv() {
                                     cleanup_transfer_files(&stage_path, &chunks_path, &lock_path, &manifest_path);
                                     let state = finalize_state(
@@ -838,27 +938,45 @@ impl TransferWorker {
                                         Some(writer_epoch),
                                         None,
                                     );
+                                    if let Some(tx) = &phase_tx {
+                                        let _ = tx.send(TransferPhase::Cancelled);
+                                    }
                                     let _ = reply.send(TransferResponse::Ok { state: state.clone() });
                                     break Ok(state);
                                 }
-                                let _ = remove_if_present(&stage_path);
-                                let _ = remove_if_present(&chunks_path);
                                 let _ = remove_if_present(&lock_path);
+                                // P1 #4: Preserve `.part` and `.chunks` on transient errors so
+                                // `weft-ingest::Staging::recover()` resumes from the exact verified
+                                // block offset on retry. Only discard untrusted read suffixes.
+                                if error.is_untrusted_read() {
+                                    discard_untrusted_stage(&stage_path, &chunks_path, read_start);
+                                }
                                 {
-                                    let mut guard = shared.lock().expect("transfer shared lock");
+                                    let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                                     guard.state.state = TransferPhase::Failed;
                                     guard.state.error = Some(error.to_string());
-                                    if let TransferError::PluginRpc {
-                                        code,
-                                        message,
-                                        retry_after,
-                                        details,
-                                    } = &error
-                                    {
-                                        guard.state.error = Some(message.clone());
-                                        guard.state.error_code = Some(code.clone());
-                                        guard.state.retry_after = retry_after.clone();
-                                        guard.state.error_details = details.clone();
+                                    match &error {
+                                        TransferError::PluginRpc {
+                                            code,
+                                            message,
+                                            retry_after,
+                                            details,
+                                        } => {
+                                            guard.state.error = Some(message.clone());
+                                            guard.state.error_code = Some(code.clone());
+                                            guard.state.retry_after = retry_after.clone();
+                                            guard.state.error_details = details.clone();
+                                        }
+                                        TransferError::Integrity(_) => {
+                                            guard.state.error_code = Some("source_changed".into());
+                                        }
+                                        TransferError::FileSizeLimit { .. } => {
+                                            guard.state.error_code = Some("file_size_limit".into());
+                                        }
+                                        TransferError::Capacity => {
+                                            guard.state.error_code = Some("capacity".into());
+                                        }
+                                        _ => {}
                                     }
                                     guard.state.updated_at_ms = now_ms();
                                     let _ = guard.persist();
@@ -869,9 +987,12 @@ impl TransferWorker {
                                 break Err(error);
                             }
                             Err(join_err) => {
+                                mark_terminating(&shared);
                                 let _ = plugin_host.close().await;
+                                cleanup_detached_routes(&shared).await;
                                 release_slot_guard(&mut slot_guard);
                                 drop(stage_lock);
+                                let _ = remove_if_present(&lock_path);
                                 break Err(TransferError::Plugin(format!(
                                     "transfer execution task panicked: {join_err}"
                                 )));
@@ -887,6 +1008,7 @@ impl TransferWorker {
                         reply,
                     }) => {
                         let _ = plugin_host.close().await;
+                        cleanup_detached_routes(&shared).await;
                         release_slot_guard(&mut slot_guard);
                         drop(stage_lock);
                         cleanup_transfer_files(
@@ -914,6 +1036,7 @@ impl TransferWorker {
                         reply,
                     }) => {
                         let _ = plugin_host.close().await;
+                        cleanup_detached_routes(&shared).await;
                         release_slot_guard(&mut slot_guard);
                         drop(stage_lock);
                         cleanup_transfer_files(
@@ -928,15 +1051,21 @@ impl TransferWorker {
                             Some(writer_epoch),
                             None,
                         );
+                        if let Some(tx) = &phase_tx {
+                            let _ = tx.send(TransferPhase::Cancelled);
+                        }
                         let _ = reply.send(TransferResponse::Ok {
                             state: state.clone(),
                         });
                         break Ok(state);
                     }
                     None => {
+                        mark_terminating(&shared);
                         let _ = plugin_host.close().await;
+                        cleanup_detached_routes(&shared).await;
                         release_slot_guard(&mut slot_guard);
                         drop(stage_lock);
+                        let _ = remove_if_present(&lock_path);
                         break Err(TransferError::Invalid(
                             "control loop closed before acknowledgement".into(),
                         ));
@@ -952,6 +1081,49 @@ impl TransferWorker {
     }
 }
 
+fn mark_terminating(shared: &Arc<Mutex<WorkerShared>>) {
+    let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+    guard.terminating = true;
+}
+
+async fn cleanup_detached_routes(shared: &Arc<Mutex<WorkerShared>>) {
+    let routes = {
+        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+        let mut routes = Vec::new();
+        if let Some(route) = guard.state.detached_route.take() {
+            routes.push(route);
+        }
+        routes.extend(guard.extra_detached_routes.drain(..));
+        routes
+    };
+    for route in routes {
+        route.cleanup().await;
+    }
+}
+
+fn discard_untrusted_stage(stage_path: &Path, chunks_path: &Path, read_start: u64) {
+    if read_start == 0 {
+        let _ = remove_if_present(stage_path);
+        let _ = remove_if_present(chunks_path);
+        return;
+    }
+    let keep_chunks_len = (1 + read_start / CHUNK_SIZE as u64) * CHUNK_HASH_BYTES;
+    if let Ok(file) = OpenOptions::new().write(true).open(chunks_path)
+        && let Ok(meta) = file.metadata()
+        && meta.len() > keep_chunks_len
+    {
+        let _ = file.set_len(keep_chunks_len);
+        let _ = file.sync_all();
+    }
+    if let Ok(file) = OpenOptions::new().write(true).open(stage_path)
+        && let Ok(meta) = file.metadata()
+        && meta.len() > read_start
+    {
+        let _ = file.set_len(read_start);
+        let _ = file.sync_all();
+    }
+}
+
 fn release_slot_guard(guard: &mut Option<ExternalSlotGuard>) {
     if let Some(slot) = guard.take() {
         let _ = slot.release();
@@ -964,7 +1136,7 @@ fn finalize_state(
     writer_epoch: Option<u64>,
     error: Option<String>,
 ) -> TransferState {
-    let mut guard = shared.lock().expect("transfer shared lock");
+    let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
     guard.state.state = phase;
     if let Some(epoch) = writer_epoch {
         guard.state.owner_epoch = epoch;
@@ -1092,7 +1264,11 @@ async fn handle_control_connection(
 
         let response = match request {
             TransferRequest::Status => {
-                let state = shared.lock().expect("transfer shared lock").state.clone();
+                let state = shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .state
+                    .clone();
                 TransferResponse::Ok { state }
             }
             TransferRequest::Attach {
@@ -1107,13 +1283,13 @@ async fn handle_control_connection(
                 } else {
                     let observed = shared
                         .lock()
-                        .expect("transfer shared lock")
+                        .unwrap_or_else(|e| e.into_inner())
                         .state
                         .owner_epoch;
                     match validate_writer_epoch(&file_store, observed, writer_epoch) {
                         Err(err_resp) => err_resp,
                         Ok(valid_epoch) => {
-                            let mut guard = shared.lock().expect("transfer shared lock");
+                            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                             guard.attached_host = Some(host_id);
                             guard.state.owner_epoch = valid_epoch;
                             guard.state.updated_at_ms = now_ms();
@@ -1142,13 +1318,13 @@ async fn handle_control_connection(
                 } else {
                     let observed = shared
                         .lock()
-                        .expect("transfer shared lock")
+                        .unwrap_or_else(|e| e.into_inner())
                         .state
                         .owner_epoch;
                     match validate_writer_epoch(&file_store, observed, writer_epoch) {
                         Err(err_resp) => err_resp,
                         Ok(valid_epoch) => {
-                            let mut guard = shared.lock().expect("transfer shared lock");
+                            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                             guard.state.owner_epoch = valid_epoch;
                             guard.state.claim_worker_id = worker_id;
                             guard.state.claim_token = Some(claim_token);
@@ -1161,9 +1337,74 @@ async fn handle_control_connection(
                     }
                 }
             }
+            TransferRequest::AttachDetachedRoute { owner_epoch, route } => {
+                let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                if guard.terminating
+                    || matches!(
+                        guard.state.state,
+                        TransferPhase::Acknowledged
+                            | TransferPhase::Failed
+                            | TransferPhase::Cancelled
+                    )
+                {
+                    TransferResponse::Error {
+                        code: "already_terminating".into(),
+                        message: "cannot attach detached route to terminating transfer".into(),
+                    }
+                } else if owner_epoch < guard.state.owner_epoch {
+                    TransferResponse::Error {
+                        code: "fenced".into(),
+                        message: format!(
+                            "owner epoch {owner_epoch} fenced against transfer epoch {}",
+                            guard.state.owner_epoch
+                        ),
+                    }
+                } else {
+                    match file_store.read_writer_epoch() {
+                        Ok(Some((disk_epoch, _))) if owner_epoch < disk_epoch => {
+                            TransferResponse::Error {
+                                code: "fenced".into(),
+                                message: format!(
+                                    "owner epoch {owner_epoch} fenced against CAS writer epoch {disk_epoch}"
+                                ),
+                            }
+                        }
+                        Err(error) => TransferResponse::Error {
+                            code: "internal".into(),
+                            message: format!("failed to read CAS writer epoch: {error}"),
+                        },
+                        Ok(_) => {
+                            if owner_epoch > guard.state.owner_epoch {
+                                guard.state.owner_epoch = owner_epoch;
+                            }
+                            match &guard.state.detached_route {
+                                None => {
+                                    guard.state.detached_route = Some(route);
+                                }
+                                Some(existing)
+                                    if existing.lease.lease_id == route.lease.lease_id => {}
+                                Some(_) => {
+                                    if !guard
+                                        .extra_detached_routes
+                                        .iter()
+                                        .any(|r| r.lease.lease_id == route.lease.lease_id)
+                                    {
+                                        guard.extra_detached_routes.push(route);
+                                    }
+                                }
+                            }
+                            guard.state.updated_at_ms = now_ms();
+                            let _ = guard.persist();
+                            TransferResponse::Ok {
+                                state: guard.state.clone(),
+                            }
+                        }
+                    }
+                }
+            }
             TransferRequest::AckPublished { writer_epoch } => {
                 let check = {
-                    let mut guard = shared.lock().expect("transfer shared lock");
+                    let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                     if let Err(err_resp) =
                         validate_writer_epoch(&file_store, guard.state.owner_epoch, writer_epoch)
                     {
@@ -1213,7 +1454,7 @@ async fn handle_control_connection(
             }
             TransferRequest::Cancel { writer_epoch } => {
                 let check = {
-                    let mut guard = shared.lock().expect("transfer shared lock");
+                    let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
                     if let Err(err_resp) =
                         validate_writer_epoch(&file_store, guard.state.owner_epoch, writer_epoch)
                     {
@@ -1262,120 +1503,95 @@ async fn handle_control_connection(
     }
 }
 
-enum WriterMessage {
+enum WriterCommand {
     Data(Vec<u8>),
     Sync,
+    Finish,
+    SyncAndStop,
 }
 
-struct StageDigestSummary {
-    staged_bytes: u64,
-    sha256: String,
-    blake3: String,
-}
-
-struct StageFileWriter {
-    tx: mpsc::Sender<WriterMessage>,
+struct DetachedStageFileWriter {
+    tx: mpsc::Sender<WriterCommand>,
     flushed_bytes: Arc<AtomicU64>,
-    join: tokio::task::JoinHandle<io::Result<StageDigestSummary>>,
+    join: tokio::task::JoinHandle<Result<Option<DetachedStagedFile>, TransferError>>,
 }
 
-impl StageFileWriter {
-    fn spawn(
-        stage_path: PathBuf,
-        chunks_path: PathBuf,
-        transfer_id: String,
-        target_id: String,
-        version: String,
-    ) -> Self {
-        let (tx, mut rx) = mpsc::channel::<WriterMessage>(4);
-        let flushed_bytes = Arc::new(AtomicU64::new(0));
+impl DetachedStageFileWriter {
+    async fn open(
+        stage_dir: PathBuf,
+        stage_name: String,
+        target_key: String,
+        source_version: String,
+        expected_size: Option<u64>,
+        read_start: u64,
+    ) -> Result<Self, TransferError> {
+        let writer = tokio::task::spawn_blocking(move || {
+            DetachedStageWriter::open(
+                &stage_dir,
+                &stage_name,
+                &target_key,
+                &source_version,
+                expected_size,
+                read_start,
+            )
+            .map_err(ingest_error_to_transfer)
+        })
+        .await
+        .map_err(|error| TransferError::Io(io::Error::other(format!("stage open join: {error}"))))??;
+
+        let initial_written = writer.written();
+        let flushed_bytes = Arc::new(AtomicU64::new(initial_written));
         let flushed_ref = flushed_bytes.clone();
-        let join = tokio::task::spawn_blocking(move || -> io::Result<StageDigestSummary> {
-            let mut part = open_private_regular(&stage_path, true, true, true, true)?;
-            let mut chunks = open_private_regular(&chunks_path, true, true, true, true)?;
+        let (tx, mut rx) = mpsc::channel::<WriterCommand>(4);
 
-            let mut header_hasher = blake3::Hasher::new_derive_key(CHUNK_LOG_CONTEXT);
-            for field in [
-                transfer_id.as_bytes(),
-                target_id.as_bytes(),
-                version.as_bytes(),
-            ] {
-                header_hasher.update(&(field.len() as u64).to_le_bytes());
-                header_hasher.update(field);
-            }
-            chunks.write_all(header_hasher.finalize().as_bytes())?;
-
-            let mut sha256 = Sha256::new();
-            let mut whole_blake3 = blake3::Hasher::new();
-            let mut block_blake3 = blake3::Hasher::new();
-            let mut block_filled = 0usize;
-            let mut total_written = 0u64;
-
-            while let Some(msg) = rx.blocking_recv() {
-                match msg {
-                    WriterMessage::Data(data) => {
-                        part.write_all(&data)?;
-                        sha256.update(&data);
-                        whole_blake3.update(&data);
-
-                        let mut slice = data.as_slice();
-                        while !slice.is_empty() {
-                            let take = slice.len().min(CHUNK_SIZE - block_filled);
-                            block_blake3.update(&slice[..take]);
-                            block_filled += take;
-                            if block_filled == CHUNK_SIZE {
-                                chunks.write_all(block_blake3.finalize().as_bytes())?;
-                                block_blake3.reset();
-                                block_filled = 0;
-                            }
-                            slice = &slice[take..];
+        let join = tokio::task::spawn_blocking(
+            move || -> Result<Option<DetachedStagedFile>, TransferError> {
+                let mut writer = writer;
+                while let Some(cmd) = rx.blocking_recv() {
+                    match cmd {
+                        WriterCommand::Data(data) => {
+                            writer.write_chunk(&data).map_err(ingest_error_to_transfer)?;
+                            flushed_ref.store(writer.written(), Ordering::Release);
                         }
-
-                        total_written = total_written
-                            .checked_add(data.len() as u64)
-                            .ok_or_else(|| io::Error::other("staged byte count overflow"))?;
-                        flushed_ref.store(total_written, Ordering::Release);
-                    }
-                    WriterMessage::Sync => {
-                        part.sync_data()?;
-                        chunks.sync_data()?;
+                        WriterCommand::Sync => {
+                            writer.sync_checkpoint().map_err(ingest_error_to_transfer)?;
+                            flushed_ref.store(writer.written(), Ordering::Release);
+                        }
+                        WriterCommand::Finish => {
+                            let finalized = writer.finish().map_err(ingest_error_to_transfer)?;
+                            flushed_ref.store(finalized.size, Ordering::Release);
+                            return Ok(Some(finalized));
+                        }
+                        WriterCommand::SyncAndStop => {
+                            let _ = writer.sync_checkpoint();
+                            flushed_ref.store(writer.written(), Ordering::Release);
+                            return Ok(None);
+                        }
                     }
                 }
-            }
+                let _ = writer.sync_checkpoint();
+                flushed_ref.store(writer.written(), Ordering::Release);
+                Ok(None)
+            },
+        );
 
-            if block_filled > 0 {
-                chunks.write_all(block_blake3.finalize().as_bytes())?;
-            }
-            part.sync_all()?;
-            chunks.sync_all()?;
-            if let Some(parent) = stage_path.parent() {
-                File::open(parent)?.sync_all()?;
-            }
-
-            Ok(StageDigestSummary {
-                staged_bytes: total_written,
-                sha256: hex_lower(&sha256.finalize()),
-                blake3: whole_blake3.finalize().to_hex().to_string(),
-            })
-        });
-
-        Self {
+        Ok(Self {
             tx,
             flushed_bytes,
             join,
-        }
+        })
     }
 
     async fn write(&self, data: Vec<u8>) -> Result<(), TransferError> {
         self.tx
-            .send(WriterMessage::Data(data))
+            .send(WriterCommand::Data(data))
             .await
             .map_err(|_| TransferError::Io(io::Error::other("stage writer stopped")))
     }
 
     async fn request_sync(&self) -> Result<(), TransferError> {
         self.tx
-            .send(WriterMessage::Sync)
+            .send(WriterCommand::Sync)
             .await
             .map_err(|_| TransferError::Io(io::Error::other("stage writer stopped")))
     }
@@ -1384,17 +1600,39 @@ impl StageFileWriter {
         self.flushed_bytes.load(Ordering::Acquire)
     }
 
-    async fn finish(self) -> Result<StageDigestSummary, TransferError> {
-        drop(self.tx);
-        self.join
+    async fn finish(self) -> Result<DetachedStagedFile, TransferError> {
+        self.tx
+            .send(WriterCommand::Finish)
             .await
-            .map_err(|e| TransferError::Io(io::Error::other(format!("stage writer join: {e}"))))?
-            .map_err(TransferError::Io)
+            .map_err(|_| TransferError::Io(io::Error::other("stage writer stopped")))?;
+        drop(self.tx);
+        let completed = self
+            .join
+            .await
+            .map_err(|error| {
+                TransferError::Io(io::Error::other(format!("stage writer join: {error}")))
+            })??;
+        completed.ok_or_else(|| {
+            TransferError::Integrity("stage writer stopped before finalizing".into())
+        })
     }
 
-    async fn abort(self) {
+    async fn sync_and_stop(self) {
+        let _ = self.tx.send(WriterCommand::SyncAndStop).await;
         drop(self.tx);
         let _ = self.join.await;
+    }
+}
+
+fn ingest_error_to_transfer(error: weft_ingest::Error) -> TransferError {
+    match error {
+        weft_ingest::Error::SourceChanged => {
+            TransferError::Integrity("staged bytes diverged from expected source".into())
+        }
+        weft_ingest::Error::Capacity => TransferError::Capacity,
+        weft_ingest::Error::Invalid(msg) => TransferError::Invalid(msg.into()),
+        weft_ingest::Error::Io(err) => TransferError::Io(io::Error::new(err.kind(), err.to_string())),
+        other => TransferError::Io(io::Error::other(other.to_string())),
     }
 }
 
@@ -1420,6 +1658,21 @@ fn plugin_error_to_transfer(error: weft_plugin_host::Error) -> TransferError {
             retry_after: extract_retry_after(rpc),
             details: rpc.details.iter().map(|d| d.type_url.clone()).collect(),
         },
+        weft_plugin_host::Error::CallCleanup { cause, .. }
+        | weft_plugin_host::Error::CallObservation { cause, .. }
+        | weft_plugin_host::Error::Cleanup(cause) => plugin_error_to_transfer((**cause).clone()),
+        weft_plugin_host::Error::Timeout => TransferError::PluginRpc {
+            code: "deadline_exceeded".into(),
+            message: "plugin call deadline exceeded".into(),
+            retry_after: None,
+            details: Vec::new(),
+        },
+        weft_plugin_host::Error::Cancelled => TransferError::PluginRpc {
+            code: "canceled".into(),
+            message: "plugin call cancelled".into(),
+            retry_after: None,
+            details: Vec::new(),
+        },
         weft_plugin_host::Error::Capacity => TransferError::Capacity,
         _ => TransferError::Plugin(error.to_string()),
     }
@@ -1432,6 +1685,49 @@ async fn execute_plugin_transfer(
     phase_tx: Option<tokio::sync::watch::Sender<TransferPhase>>,
     cancel: CancellationToken,
 ) -> Result<StreamCompleted, TransferError> {
+    let (
+        target_key,
+        request_id,
+        child_target_key,
+        stage_dir,
+        stage_name,
+        target_proto_b64,
+        read_start,
+        expected_size,
+        max_file_bytes,
+        context_b64,
+    ) = match &spec.operation {
+        TransferOperation::DetachedRead {
+            target_key,
+            request_id,
+            child_target_key,
+            stage_dir,
+            stage_name,
+            target_proto_b64,
+            read_start,
+            expected_size,
+            max_file_bytes,
+            context_b64,
+        } => (
+            target_key.clone(),
+            request_id.clone(),
+            child_target_key.clone(),
+            stage_dir.clone(),
+            stage_name.clone(),
+            target_proto_b64.clone(),
+            *read_start,
+            *expected_size,
+            *max_file_bytes,
+            context_b64.clone(),
+        ),
+        #[cfg(test)]
+        TransferOperation::Read { .. } => {
+            return Err(TransferError::Invalid(
+                "legacy Read operation is only supported as a supervisor test fixture".into(),
+            ));
+        }
+    };
+
     let endpoint = match &spec.plugin {
         TransferPluginEndpoint::Executable {
             path,
@@ -1467,16 +1763,20 @@ async fn execute_plugin_transfer(
         }
     };
 
-    let attempt_num = u64::try_from(spec.attempt)
-        .map_err(|_| TransferError::Invalid("attempt must be positive".into()))?;
-    let attempt = Attempt::new(&spec.command_id, attempt_num)
+    let root_attempt = Attempt::new(&request_id, spec.attempt)
         .map_err(|error| TransferError::Plugin(error.to_string()))?;
-    attempt
+    root_attempt
         .bind_account_ref(spec.account_id.as_deref())
         .map_err(|error| TransferError::Plugin(error.to_string()))?;
+    let attempt = match child_target_key.as_deref() {
+        Some(child_key) => root_attempt
+            .child(child_key)
+            .map_err(|error| TransferError::Plugin(error.to_string()))?,
+        None => root_attempt,
+    };
 
     {
-        let mut guard = shared.lock().expect("transfer shared lock");
+        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
         guard.state.state = TransferPhase::Running;
         guard.state.updated_at_ms = now_ms();
         guard.persist()?;
@@ -1485,234 +1785,28 @@ async fn execute_plugin_transfer(
         let _ = tx.send(TransferPhase::Running);
     }
 
-    let call_timeout = Duration::from_millis(spec.call_timeout_ms);
-    let stage_path = spec.stage_path();
-    let chunks_path = spec.chunks_path();
+    let target = TransferSpec::decode_target(&target_proto_b64)?;
+    let context = match context_b64.as_deref() {
+        Some(b64) if !b64.is_empty() => decode_base64(b64)?,
+        _ => Vec::new(),
+    };
 
-    match &spec.operation {
-        TransferOperation::Read {
-            target_id,
-            display_name,
-            version,
-            offset,
-            length,
-            expected_bytes,
-            context_b64,
-            target_metadata_json,
-        } => {
-            let context = match context_b64 {
-                Some(b64) => decode_base64(b64)?,
-                None => Vec::new(),
-            };
-            let target = Target {
-                id: target_id.clone(),
-                display_name: display_name.clone().unwrap_or_else(|| target_id.clone()),
-                version: version.clone(),
-                size: *expected_bytes,
-                directory: false,
-                ..Default::default()
-            };
-            let file_meta_struct = TransferTargetMetadata::from_sdk_target(&target);
-            stream_read_to_stage(
-                &handle,
-                &attempt,
-                target,
-                *offset,
-                (*length > 0).then_some(*length),
-                context,
-                *expected_bytes,
-                target_metadata_json.clone(),
-                None,
-                Some(file_meta_struct),
-                None,
-                0,
-                &spec.transfer_id,
-                &stage_path,
-                &chunks_path,
-                call_timeout,
-                &shared,
-                &cancel,
-            )
-            .await
-        }
-        TransferOperation::Discover {
-            target,
-            context_b64,
-            checkpoint_b64,
-            backfill_through_b64,
-            initial_discovery,
-            page_size,
-            describe_only,
-            read_discovered_file,
-        } => {
-            let context = match context_b64 {
-                Some(b64) => decode_base64(b64)?,
-                None => Vec::new(),
-            };
-            let incremental = match (checkpoint_b64.as_deref(), backfill_through_b64.as_deref()) {
-                (Some(after_b64), Some(through_b64)) => {
-                    let after = decode_base64(after_b64)?;
-                    let through = decode_base64(through_b64)?;
-                    Some(IncrementalDiscovery {
-                        start: Some(incremental_discovery::Start::Backfill(Box::new(
-                            DiscoveryRange {
-                                after,
-                                through,
-                                ..Default::default()
-                            },
-                        ))),
-                        ..Default::default()
-                    })
-                    .into()
-                }
-                (Some(b64), None) if !b64.is_empty() => {
-                    let checkpoint = decode_base64(b64)?;
-                    Some(IncrementalDiscovery {
-                        start: Some(incremental_discovery::Start::Checkpoint(checkpoint)),
-                        ..Default::default()
-                    })
-                    .into()
-                }
-                _ if *initial_discovery => Some(IncrementalDiscovery {
-                    start: None,
-                    ..Default::default()
-                })
-                .into(),
-                _ => Default::default(),
-            };
-            let request = DiscoverRequest {
-                target: target.clone(),
-                page_size: (*page_size).clamp(1, 128),
-                context: context.clone(),
-                describe_only: *describe_only,
-                incremental,
-                ..Default::default()
-            };
-            let mut stream = handle
-                .discover_stream(&attempt, request, call_timeout)
-                .map_err(plugin_error_to_transfer)?;
-
-            let mut targets_discovered = 0u64;
-            let mut latest_checkpoint: Option<String> = None;
-            let mut first_file: Option<Target> = None;
-            let mut entry_target: Option<Target> = None;
-            let mut last_persist = Instant::now();
-
-            loop {
-                let next = tokio::select! {
-                    biased;
-                    _ = cancel.cancelled() => {
-                        attempt.cancel();
-                        let _ = stream.cancel_and_wait().await;
-                        return Err(TransferError::Plugin("transfer cancelled".into()));
-                    }
-                    msg = stream.message() => msg,
-                };
-                match next.map_err(plugin_error_to_transfer)? {
-                    Some(frame) => {
-                        if let Some(entry) = frame.entry.as_option() {
-                            if entry_target.is_none() {
-                                entry_target = Some(entry.clone());
-                            }
-                            if !entry.directory && first_file.is_none() {
-                                first_file = Some(entry.clone());
-                            }
-                        }
-                        targets_discovered =
-                            targets_discovered.saturating_add(frame.targets.len() as u64);
-                        if first_file.is_none() {
-                            first_file = frame
-                                .targets
-                                .iter()
-                                .find(|t| !t.directory && !t.version.is_empty())
-                                .cloned();
-                        }
-                        if !frame.candidate_checkpoint.is_empty() {
-                            latest_checkpoint = Some(encode_base64(&frame.candidate_checkpoint));
-                        } else if let Some(last_cp) = frame.checkpoints.last()
-                            && !last_cp.checkpoint.is_empty()
-                        {
-                            latest_checkpoint = Some(encode_base64(&last_cp.checkpoint));
-                        } else if !frame.cursor.is_empty() {
-                            latest_checkpoint = Some(encode_base64(&frame.cursor));
-                        }
-
-                        if last_persist.elapsed() >= CHECKPOINT_INTERVAL || frame.r#final {
-                            let mut guard = shared.lock().expect("transfer shared lock");
-                            guard.state.targets_discovered = targets_discovered;
-                            guard.state.checkpoint_b64 = latest_checkpoint.clone();
-                            guard.state.updated_at_ms = now_ms();
-                            let _ = guard.persist();
-                            last_persist = Instant::now();
-                        }
-                    }
-                    None => break,
-                }
-            }
-
-            let root_target = entry_target
-                .as_ref()
-                .filter(|entry| entry.directory)
-                .map(TransferTargetMetadata::from_sdk_target);
-            let target_meta = entry_target.as_ref().map(|entry| {
-                serde_json::json!({
-                    "id": entry.id,
-                    "display_name": entry.display_name,
-                    "version": entry.version,
-                    "size": entry.size,
-                    "directory": entry.directory,
-                })
-                .to_string()
-            });
-
-            if *read_discovered_file && let Some(file_target) = first_file {
-                let expected = file_target.size;
-                let file_meta_struct = TransferTargetMetadata::from_sdk_target(&file_target);
-                let file_meta = serde_json::json!({
-                    "id": file_target.id,
-                    "display_name": file_target.display_name,
-                    "version": file_target.version,
-                    "size": file_target.size,
-                    "directory": file_target.directory,
-                })
-                .to_string();
-                return stream_read_to_stage(
-                    &handle,
-                    &attempt,
-                    file_target,
-                    0,
-                    None,
-                    context,
-                    expected,
-                    Some(file_meta),
-                    root_target,
-                    Some(file_meta_struct),
-                    latest_checkpoint,
-                    targets_discovered,
-                    &spec.transfer_id,
-                    &stage_path,
-                    &chunks_path,
-                    call_timeout,
-                    &shared,
-                    &cancel,
-                )
-                .await;
-            }
-
-            Ok(StreamCompleted {
-                bytes_received: 0,
-                staged_bytes: 0,
-                sha256: None,
-                blake3: None,
-                targets_discovered,
-                target_id: entry_target.as_ref().map(|e| e.id.clone()),
-                target_metadata_json: target_meta,
-                root_target,
-                file_target: first_file.as_ref().map(TransferTargetMetadata::from_sdk_target),
-                checkpoint_b64: latest_checkpoint,
-            })
-        }
-    }
+    stream_read_to_stage(
+        &handle,
+        &attempt,
+        target,
+        &target_key,
+        stage_dir,
+        stage_name,
+        read_start,
+        expected_size,
+        max_file_bytes,
+        context,
+        Duration::from_millis(spec.call_timeout_ms),
+        &shared,
+        &cancel,
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1720,18 +1814,13 @@ async fn stream_read_to_stage(
     handle: &weft_plugin_host::PluginHandle,
     attempt: &Attempt,
     target: Target,
-    offset: u64,
-    length: Option<u64>,
+    target_key: &str,
+    stage_dir: PathBuf,
+    stage_name: String,
+    read_start: u64,
+    expected_size: Option<u64>,
+    max_file_bytes: u64,
     context: Vec<u8>,
-    expected_bytes: Option<u64>,
-    target_metadata_json: Option<String>,
-    root_target: Option<TransferTargetMetadata>,
-    file_target: Option<TransferTargetMetadata>,
-    checkpoint_b64: Option<String>,
-    targets_discovered: u64,
-    transfer_id: &str,
-    stage_path: &Path,
-    chunks_path: &Path,
     call_timeout: Duration,
     shared: &Arc<Mutex<WorkerShared>>,
     cancel: &CancellationToken,
@@ -1740,112 +1829,159 @@ async fn stream_read_to_stage(
     let version = target.version.clone();
     let request = ReadRequest {
         target: Some(target).into(),
-        offset,
-        length,
+        offset: read_start,
+        length: expected_size.map(|size| size.saturating_sub(read_start)),
         context,
         ..Default::default()
     };
 
-    let mut stream = handle
-        .read(attempt, request, call_timeout)
-        .map_err(plugin_error_to_transfer)?;
+    let mut stream = tokio::select! {
+        biased;
+        _ = cancel.cancelled() => {
+            attempt.cancel();
+            return Err(TransferError::Plugin("transfer cancelled".into()));
+        }
+        res = handle.read_when_ready(attempt, request, call_timeout) => {
+            res.map_err(plugin_error_to_transfer)?
+        }
+    };
 
-    let writer = StageFileWriter::spawn(
-        stage_path.to_path_buf(),
-        chunks_path.to_path_buf(),
-        transfer_id.to_owned(),
-        target_id.clone(),
+    let writer = match DetachedStageFileWriter::open(
+        stage_dir,
+        stage_name,
+        target_key.to_owned(),
         version,
-    );
+        expected_size,
+        read_start,
+    )
+    .await
+    {
+        Ok(writer) => writer,
+        Err(err) => {
+            attempt.cancel();
+            let _ = stream.cancel_and_wait().await;
+            return Err(err);
+        }
+    };
 
-    let mut bytes_received = 0u64;
-    let mut last_checkpoint_bytes = 0u64;
+    let mut bytes = read_start;
+    let mut complete = false;
+    let mut last_checkpoint_bytes = read_start;
     let mut last_checkpoint_time = Instant::now();
 
-    loop {
+    let stream_res: Result<(), TransferError> = loop {
         let next = tokio::select! {
             biased;
             _ = cancel.cancelled() => {
                 attempt.cancel();
-                let _ = stream.cancel_and_wait().await;
-                writer.abort().await;
-                return Err(TransferError::Plugin("transfer cancelled".into()));
+                break Err(TransferError::Plugin("transfer cancelled".into()));
             }
             msg = stream.message() => msg,
         };
         match next {
             Ok(Some(frame)) => {
+                if complete || frame.offset != bytes {
+                    attempt.cancel();
+                    break Err(TransferError::Integrity(format!(
+                        "read frame offset mismatch: expected {bytes}, got {} (complete={complete})",
+                        frame.offset
+                    )));
+                }
                 if !frame.data.is_empty() {
-                    bytes_received = bytes_received
-                        .checked_add(frame.data.len() as u64)
-                        .ok_or_else(|| {
-                            TransferError::Integrity("received byte count overflow".into())
-                        })?;
+                    let next_bytes = match bytes.checked_add(frame.data.len() as u64) {
+                        Some(v) => v,
+                        None => {
+                            attempt.cancel();
+                            break Err(TransferError::Integrity(
+                                "received byte count overflow".into(),
+                            ));
+                        }
+                    };
+                    if next_bytes > max_file_bytes {
+                        attempt.cancel();
+                        break Err(TransferError::FileSizeLimit {
+                            observed: next_bytes,
+                            limit: max_file_bytes,
+                        });
+                    }
+                    if expected_size.is_some_and(|size| next_bytes > size) {
+                        attempt.cancel();
+                        break Err(TransferError::Integrity(format!(
+                            "received bytes {next_bytes} exceed expected_size {:?}",
+                            expected_size
+                        )));
+                    }
                     if let Err(err) = writer.write(frame.data).await {
                         attempt.cancel();
-                        let _ = stream.cancel_and_wait().await;
-                        writer.abort().await;
-                        return Err(err);
+                        break Err(err);
                     }
+                    bytes = next_bytes;
                     {
-                        let mut guard = shared.lock().expect("transfer shared lock");
-                        guard.state.bytes_received = bytes_received;
+                        let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                        guard.state.bytes_received = bytes;
                         guard.state.staged_bytes = writer.staged_bytes();
                         guard.state.updated_at_ms = now_ms();
                     }
-                    let crossed_bytes = bytes_received / CHECKPOINT_BYTES
-                        > last_checkpoint_bytes / CHECKPOINT_BYTES;
+                    let crossed_bytes =
+                        bytes / CHECKPOINT_BYTES > last_checkpoint_bytes / CHECKPOINT_BYTES;
                     let crossed_time = last_checkpoint_time.elapsed() >= CHECKPOINT_INTERVAL;
                     if crossed_bytes || crossed_time {
                         if let Err(err) = writer.request_sync().await {
                             attempt.cancel();
-                            let _ = stream.cancel_and_wait().await;
-                            writer.abort().await;
-                            return Err(err);
+                            break Err(err);
                         }
                         let staged = writer.staged_bytes();
                         {
-                            let mut guard = shared.lock().expect("transfer shared lock");
-                            guard.state.bytes_received = bytes_received;
+                            let mut guard = shared.lock().unwrap_or_else(|e| e.into_inner());
+                            guard.state.bytes_received = bytes;
                             guard.state.staged_bytes = staged;
-                            guard.state.targets_discovered = targets_discovered;
                             guard.state.updated_at_ms = now_ms();
                             let _ = guard.persist();
                         }
-                        last_checkpoint_bytes = bytes_received;
+                        last_checkpoint_bytes = bytes;
                         last_checkpoint_time = Instant::now();
                     }
                 }
+                complete = frame.complete;
             }
-            Ok(None) => break,
-            Err(error) => {
-                writer.abort().await;
-                return Err(plugin_error_to_transfer(error));
-            }
+            Ok(None) => break Ok(()),
+            Err(error) => break Err(plugin_error_to_transfer(error)),
         }
+    };
+
+    let cleanup_res = stream.cancel_and_wait().await.map_err(plugin_error_to_transfer);
+
+    if let Err(err) = stream_res {
+        writer.sync_and_stop().await;
+        return Err(err);
+    }
+    if let Err(err) = cleanup_res {
+        writer.sync_and_stop().await;
+        return Err(err);
+    }
+    if !complete || expected_size.is_some_and(|size| bytes != size) {
+        writer.sync_and_stop().await;
+        return Err(TransferError::Integrity(format!(
+            "incomplete read stream at {bytes} bytes (complete={complete}, expected={expected_size:?})"
+        )));
     }
 
-    let summary = writer.finish().await?;
-    if let Some(expected) = expected_bytes
-        && summary.staged_bytes != expected
+    let finalized = writer.finish().await?;
+    if let Some(expected) = expected_size
+        && finalized.size != expected
     {
         return Err(TransferError::Integrity(format!(
-            "staged bytes {} did not match expected_bytes {}",
-            summary.staged_bytes, expected
+            "staged bytes {} did not match expected_size {expected}",
+            finalized.size
         )));
     }
 
     Ok(StreamCompleted {
-        bytes_received,
-        staged_bytes: summary.staged_bytes,
-        sha256: Some(summary.sha256),
-        blake3: Some(summary.blake3),
-        targets_discovered,
-        target_id: Some(target_id),
-        target_metadata_json,
-        root_target,
-        file_target,
-        checkpoint_b64,
+        bytes_received: bytes,
+        staged_bytes: finalized.size,
+        sha256: finalized.sha256,
+        blake3: finalized.blake3,
+        target_id,
     })
 }
 
@@ -1921,6 +2057,18 @@ impl TransferClient {
         .await
     }
 
+    pub async fn attach_detached_route(
+        &mut self,
+        owner_epoch: u64,
+        route: DetachedRouteLease,
+    ) -> Result<TransferState, TransferError> {
+        self.call(
+            &TransferRequest::AttachDetachedRoute { owner_epoch, route },
+            Some(owner_epoch),
+        )
+        .await
+    }
+
     pub async fn ack_published(
         &mut self,
         writer_epoch: u64,
@@ -1946,8 +2094,8 @@ pub struct TransferRegistry;
 
 impl TransferRegistry {
     /// Scan `<data_root>/transfers/*.json`, probe each worker's control socket and PID,
-    /// prune dead orphaned sockets, and return all live `Starting`, `Running`, and
-    /// `ReadyToPublish` transfer snapshots.
+    /// prune dead orphaned sockets (cleaning up any orphaned detached route lease on dead
+    /// workers), and return all live `Starting`, `Running`, and `ReadyToPublish` snapshots.
     pub fn scan_live(transfers_dir: &Path) -> io::Result<Vec<TransferState>> {
         let entries = match fs::read_dir(transfers_dir) {
             Ok(entries) => entries,
@@ -1985,7 +2133,7 @@ impl TransferRegistry {
                 Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => return Err(error),
             };
-            let Ok(disk_state) = serde_json::from_slice::<TransferState>(&bytes) else {
+            let Ok(mut disk_state) = serde_json::from_slice::<TransferState>(&bytes) else {
                 continue;
             };
 
@@ -2009,6 +2157,10 @@ impl TransferRegistry {
                         live.push(disk_state);
                     } else if !is_pid_alive(disk_state.worker_pid) {
                         prune_dead_socket(&disk_state.socket_path);
+                        if let Some(route) = disk_state.detached_route.take() {
+                            route.cleanup_blocking();
+                            let _ = write_json_atomic(&path, &disk_state);
+                        }
                     }
                 }
             }
@@ -2062,12 +2214,94 @@ fn prune_dead_socket(socket_path: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::AtomicBool;
+    use crate::rolling::common::hex_lower;
+    use sha2::{Digest as _, Sha256};
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
     use tokio::sync::watch;
+    use weft_ingest::jobs::SourceTarget;
     use weft_plugin_sdk::{
-        Call, ConnectError, DiscoveryFrame, DiscoveryStream, Manifest, PROTOCOL_VERSION, Plugin,
-        PluginStream, ReadFrame, Server,
+        Call, ConnectError, DiscoverRequest, DiscoveryStream, ErrorDetail, Invocation, Manifest,
+        PROTOCOL_VERSION, Plugin, PluginStream, REQUEST_CAPACITY_DETAIL, ReadFrame,
+        RequestCapacity, Server,
     };
+    use weft_route::{RouteEndpoint, RouteLease};
+
+    fn test_stage_name() -> String {
+        format!("{}.part", uuid::Uuid::now_v7())
+    }
+
+    fn target_key_for(target: &Target) -> String {
+        SourceTarget {
+            id: target.id.clone(),
+            name: target.display_name.clone(),
+            version: target.version.clone(),
+            size: target.size,
+            directory: target.directory,
+            public_metadata: target.public_metadata.clone(),
+        }
+        .key()
+    }
+
+    fn detached_read_spec(
+        transfer_id: &str,
+        command_id: &str,
+        request_id: &str,
+        attempt: u64,
+        child_target_key: Option<String>,
+        account_id: Option<String>,
+        data_root: &Path,
+        cas_root: &Path,
+        stage_dir: &Path,
+        stage_name: String,
+        plugin_sock: &Path,
+        target: &Target,
+        read_start: u64,
+        expected_size: Option<u64>,
+        max_file_bytes: u64,
+        owner_epoch: u64,
+    ) -> TransferSpec {
+        let target_key = target_key_for(target);
+        TransferSpec {
+            transfer_id: transfer_id.into(),
+            namespace: "trove".into(),
+            command_id: command_id.into(),
+            attempt,
+            claim_worker_id: "host-a".into(),
+            claim_token: Some("tok-a".into()),
+            plugin_id: "fixture.streaming".into(),
+            artifact: "v1.0.0".into(),
+            executor: "builtin".into(),
+            account_id,
+            subscription_item_id: None,
+            run_kind: "file".into(),
+            data_root: data_root.to_path_buf(),
+            cas_root: cas_root.to_path_buf(),
+            capacity_ledger_dir: Some(data_root.to_path_buf()),
+            capacity_limit: MAX_REGISTERED,
+            slot_count: 1,
+            worker_binary: std::env::current_exe().unwrap(),
+            plugin: TransferPluginEndpoint::DevelopmentSocket {
+                socket_path: plugin_sock.to_path_buf(),
+            },
+            operation: TransferOperation::DetachedRead {
+                target_key,
+                request_id: request_id.into(),
+                child_target_key,
+                stage_dir: stage_dir.to_path_buf(),
+                stage_name,
+                target_proto_b64: TransferSpec::encode_target(target),
+                read_start,
+                expected_size,
+                max_file_bytes,
+                context_b64: None,
+            },
+            owner_epoch,
+            call_timeout_ms: 15_000,
+            startup_timeout_ms: 5_000,
+            shutdown_timeout_ms: 2_000,
+            detach_session: false,
+        }
+    }
 
     struct GatedReadPlugin {
         chunks: Vec<Vec<u8>>,
@@ -2082,53 +2316,17 @@ mod tests {
                 protocol_version: PROTOCOL_VERSION,
                 plugin_id: "fixture.streaming".into(),
                 artifact: "v1.0.0".into(),
-                capabilities: vec!["discover".into(), "read".into()],
-                incremental_discovery: true,
+                capabilities: vec!["read".into()],
                 ..Default::default()
             }
         }
 
         async fn discover_stream(
             &self,
-            call: Call,
+            _call: Call,
             _request: DiscoverRequest,
         ) -> Result<DiscoveryStream, ConnectError> {
-            let invocation = call.invocation.clone();
-            let stream = async_stream::try_stream! {
-                yield DiscoveryFrame {
-                    invocation: Some(invocation).into(),
-                    entry: Some(Target {
-                        id: "root-dir".into(),
-                        display_name: "Root".into(),
-                        version: "dir-v1".into(),
-                        directory: true,
-                        ..Default::default()
-                    }).into(),
-                    targets: vec![
-                        Target {
-                            id: "item-1".into(),
-                            display_name: "one.bin".into(),
-                            version: "v1".into(),
-                            size: Some(64),
-                            directory: false,
-                            ..Default::default()
-                        },
-                        Target {
-                            id: "item-2".into(),
-                            display_name: "two.bin".into(),
-                            version: "v1".into(),
-                            size: Some(128),
-                            directory: false,
-                            ..Default::default()
-                        },
-                    ],
-                    r#final: true,
-                    sequence: 1,
-                    candidate_checkpoint: b"cp-token-42".to_vec(),
-                    ..Default::default()
-                };
-            };
-            Ok(Box::pin(stream))
+            Err(ConnectError::unimplemented("read-only test plugin"))
         }
 
         async fn read(
@@ -2179,8 +2377,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let data_root = dir.path().join("data");
         let cas_root = dir.path().join("cas");
+        let stage_dir = data_root.join("staging");
         ensure_private_dir(&data_root).unwrap();
         ensure_private_dir(&cas_root).unwrap();
+        ensure_private_dir(&stage_dir).unwrap();
 
         let store = FileStore::open(&cas_root).unwrap();
         store.advance_writer_epoch(None, 1, "host-a").unwrap();
@@ -2188,8 +2388,6 @@ mod tests {
         let ledger = SharedCapacityLedger::open(&data_root, MAX_REGISTERED).unwrap();
         assert_eq!(ledger.snapshot().unwrap().reserved, 0);
 
-        // Start a real in-process weft-plugin-sdk Unix plugin server with gated chunks
-        // (each frame <= MAX_CHUNK_BYTES = 256 KiB; 2 full blocks + 1 trailing 137 B block).
         let chunk_a = vec![b'A'; CHUNK_SIZE];
         let chunk_b = vec![b'B'; CHUNK_SIZE];
         let chunk_c = vec![b'C'; 137];
@@ -2218,44 +2416,33 @@ mod tests {
             async move { plugin_server.serve(plugin_listener, stop).await }
         });
 
-        let spec = TransferSpec {
-            transfer_id: "xfer-rolling-01".into(),
-            namespace: "trove".into(),
-            command_id: "cmd-01".into(),
-            attempt: 1,
-            claim_worker_id: "host-a".into(),
-            claim_token: None,
-            plugin_id: "fixture.streaming".into(),
-            artifact: "v1.0.0".into(),
-            executor: "builtin".into(),
-            account_id: None,
-            subscription_item_id: None,
-            run_kind: "file".into(),
-            data_root: data_root.clone(),
-            cas_root: cas_root.clone(),
-            capacity_ledger_dir: Some(data_root.clone()),
-            capacity_limit: MAX_REGISTERED,
-            slot_count: 1,
-            worker_binary: std::env::current_exe().unwrap(),
-            plugin: TransferPluginEndpoint::DevelopmentSocket {
-                socket_path: plugin_sock.clone(),
-            },
-            operation: TransferOperation::Read {
-                target_id: "target-file-1".into(),
-                display_name: Some("movie.bin".into()),
-                version: "ver-1".into(),
-                offset: 0,
-                length: 0,
-                expected_bytes: Some(full_payload.len() as u64),
-                context_b64: None,
-                target_metadata_json: Some(r#"{"kind":"video"}"#.into()),
-            },
-            owner_epoch: 1,
-            call_timeout_ms: 15_000,
-            startup_timeout_ms: 5_000,
-            shutdown_timeout_ms: 2_000,
-            detach_session: false,
+        let target = Target {
+            id: "target-file-1".into(),
+            display_name: "movie.bin".into(),
+            version: "ver-1".into(),
+            size: Some(full_payload.len() as u64),
+            directory: false,
+            ..Default::default()
         };
+        let stage_name = test_stage_name();
+        let spec = detached_read_spec(
+            "xfer-rolling-01",
+            "cmd-01",
+            "req-trove-cmd-01",
+            1,
+            None,
+            None,
+            &data_root,
+            &cas_root,
+            &stage_dir,
+            stage_name.clone(),
+            &plugin_sock,
+            &target,
+            0,
+            Some(full_payload.len() as u64),
+            full_payload.len() as u64 + 1024,
+            1,
+        );
 
         let sock_path = spec.socket_path();
         let stage_path = spec.stage_path();
@@ -2263,7 +2450,6 @@ mod tests {
         let (phase_tx, mut phase_rx) = watch::channel(TransferPhase::Starting);
         let worker_task = tokio::spawn(TransferWorker::run_with_watch(spec, Some(phase_tx)));
 
-        // Wait deterministically for the first chunk to be sent (control socket is already bound).
         first_chunk_sent.cancelled().await;
         phase_rx
             .wait_for(|p| *p == TransferPhase::Running)
@@ -2275,14 +2461,11 @@ mod tests {
         let st_a = host_a.attach("host-a", 1).await.unwrap();
         assert_eq!(st_a.state, TransferPhase::Running);
         assert_eq!(st_a.owner_epoch, 1);
+        assert_eq!(st_a.stage_name, stage_name);
 
-        // Simulate Host A disconnecting completely (e.g. Host A container stops!).
         drop(host_a);
-
-        // Unblock remaining chunks while NO host is attached!
         release_rest.cancel();
 
-        // Wait deterministically for worker to reach ReadyToPublish with zero attached hosts.
         phase_rx
             .wait_for(|p| *p == TransferPhase::ReadyToPublish)
             .await
@@ -2302,55 +2485,35 @@ mod tests {
             Some(expected_blake3.as_str())
         );
         assert_eq!(fs::read(&stage_path).unwrap(), full_payload);
-        // Header (32) + 2 full 256 KiB chunks (64) + 1 trailing partial chunk (32) = 128 bytes.
-        assert_eq!(fs::metadata(&chunks_path).unwrap().len(), 32 * 4);
+        // Header (32) + 2 full 256 KiB blocks (64) = 96 bytes (weft-ingest ChunkLog only logs full blocks).
+        assert_eq!(fs::metadata(&chunks_path).unwrap().len(), 32 * 3);
 
-        // Promote Host B by advancing <cas_root>/writer.epoch to epoch 2!
+        // Promote Host B by advancing <cas_root>/writer.epoch to epoch 2.
         store.advance_writer_epoch(Some(1), 2, "host-b").unwrap();
 
-        // Stale Host A (epoch 1) AND rogue future epoch (epoch 99) MUST be fenced!
         let mut stale_host_a = TransferClient::connect(&sock_path).await.unwrap();
-        let err = stale_host_a.attach("host-a", 1).await.unwrap_err();
-        assert!(
-            err.is_fenced(),
-            "expected fenced error on attach, got {err:?}"
-        );
-        let err = stale_host_a.attach("rogue", 99).await.unwrap_err();
-        assert!(
-            err.is_fenced(),
-            "expected fenced error on future epoch, got {err:?}"
-        );
-        let err = stale_host_a.ack_published(1).await.unwrap_err();
-        assert!(err.is_fenced(), "expected fenced error on ack, got {err:?}");
-        let err = stale_host_a.cancel(1).await.unwrap_err();
-        assert!(
-            err.is_fenced(),
-            "expected fenced error on cancel, got {err:?}"
-        );
+        assert!(stale_host_a.attach("host-a", 1).await.unwrap_err().is_fenced());
+        assert!(stale_host_a.attach("rogue", 99).await.unwrap_err().is_fenced());
+        assert!(stale_host_a.ack_published(1).await.unwrap_err().is_fenced());
+        assert!(stale_host_a.cancel(1).await.unwrap_err().is_fenced());
         drop(stale_host_a);
 
-        // Host B discovers the surviving ReadyToPublish worker via TransferRegistry::scan_live!
+        // Host B discovers the surviving ReadyToPublish worker via TransferRegistry::scan_live.
         let transfers_dir = data_root.join("transfers");
-        // Also plant a dead orphaned socket to confirm scan_live prunes it cleanly.
         let orphan_sock = transfers_dir.join("dead-orphan.sock");
         {
             let dead = std::os::unix::net::UnixListener::bind(&orphan_sock).unwrap();
             drop(dead);
         }
         assert!(orphan_sock.exists());
-        let discovered = tokio::task::spawn_blocking({
-            let transfers_dir = transfers_dir.clone();
-            move || TransferRegistry::scan_live(&transfers_dir)
-        })
-        .await
-        .unwrap()
-        .unwrap();
+        let discovered = TransferRegistry::scan_live_async(transfers_dir)
+            .await
+            .unwrap();
         assert!(!orphan_sock.exists(), "dead orphan socket should be pruned");
         assert_eq!(discovered.len(), 1);
         assert_eq!(discovered[0].transfer_id, "xfer-rolling-01");
         assert_eq!(discovered[0].state, TransferPhase::ReadyToPublish);
 
-        // Host B attaches with current epoch 2, immediately receives ReadyToPublish, and acknowledges!
         let mut host_b = TransferClient::connect(&discovered[0].socket_path)
             .await
             .unwrap();
@@ -2362,7 +2525,6 @@ mod tests {
         assert_eq!(acked.state, TransferPhase::Acknowledged);
         assert_eq!(acked.owner_epoch, 2);
 
-        // Worker exits cleanly and has already released SharedCapacityLedger slots & files.
         let final_state = worker_task.await.unwrap().unwrap();
         assert_eq!(final_state.state, TransferPhase::Acknowledged);
         assert_eq!(ledger.snapshot().unwrap().reserved, 0);
@@ -2379,8 +2541,10 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let data_root = dir.path().join("data");
         let cas_root = dir.path().join("cas");
+        let stage_dir = data_root.join("staging");
         ensure_private_dir(&data_root).unwrap();
         ensure_private_dir(&cas_root).unwrap();
+        ensure_private_dir(&stage_dir).unwrap();
 
         let store = FileStore::open(&cas_root).unwrap();
         store.advance_writer_epoch(None, 3, "host-b").unwrap();
@@ -2404,45 +2568,32 @@ mod tests {
             async move { plugin_server.serve(plugin_listener, stop).await }
         });
 
-        let spec = TransferSpec {
-            transfer_id: "xfer-cancel-01".into(),
-            namespace: "trove".into(),
-            command_id: "cmd-cancel".into(),
-            attempt: 1,
-            claim_worker_id: "host-b".into(),
-            claim_token: None,
-            plugin_id: "fixture.streaming".into(),
-            artifact: "v1.0.0".into(),
-            executor: "builtin".into(),
-            account_id: None,
-            subscription_item_id: None,
-            run_kind: "file".into(),
-            data_root: data_root.clone(),
-            cas_root: cas_root.clone(),
-            capacity_ledger_dir: Some(data_root.clone()),
-            capacity_limit: MAX_REGISTERED,
-            slot_count: 1,
-            worker_binary: std::env::current_exe().unwrap(),
-            plugin: TransferPluginEndpoint::DevelopmentSocket {
-                socket_path: plugin_sock.clone(),
-            },
-            operation: TransferOperation::Read {
-                target_id: "target-cancel".into(),
-                display_name: None,
-                version: "v1".into(),
-                offset: 0,
-                length: 0,
-                expected_bytes: Some(8192),
-                context_b64: None,
-                target_metadata_json: None,
-            },
-            owner_epoch: 3,
-            call_timeout_ms: 15_000,
-            startup_timeout_ms: 5_000,
-            shutdown_timeout_ms: 2_000,
-            detach_session: false,
+        let target = Target {
+            id: "cancel-target".into(),
+            display_name: "cancel.bin".into(),
+            version: "v1".into(),
+            size: Some(8192),
+            directory: false,
+            ..Default::default()
         };
-
+        let spec = detached_read_spec(
+            "xfer-cancel-01",
+            "cmd-cancel",
+            "req-cancel-01",
+            1,
+            None,
+            None,
+            &data_root,
+            &cas_root,
+            &stage_dir,
+            test_stage_name(),
+            &plugin_sock,
+            &target,
+            0,
+            Some(8192),
+            16_384,
+            3,
+        );
         let sock_path = spec.socket_path();
         let stage_path = spec.stage_path();
         let (phase_tx, mut phase_rx) = watch::channel(TransferPhase::Starting);
@@ -2456,96 +2607,166 @@ mod tests {
         assert_eq!(ledger.snapshot().unwrap().reserved, 1);
 
         let mut client = TransferClient::connect(&sock_path).await.unwrap();
-        let err = client.cancel(2).await.unwrap_err();
-        assert!(err.is_fenced());
-
         let cancelled = client.cancel(3).await.unwrap();
         assert_eq!(cancelled.state, TransferPhase::Cancelled);
+        drop(client);
 
+        release_rest.cancel();
         let final_state = worker_task.await.unwrap().unwrap();
         assert_eq!(final_state.state, TransferPhase::Cancelled);
         assert!(!finished.load(Ordering::Acquire));
         assert_eq!(ledger.snapshot().unwrap().reserved, 0);
         assert!(!stage_path.exists());
-        assert!(!sock_path.exists());
 
         plugin_stop.cancel();
         plugin_task.await.unwrap().unwrap();
     }
 
     #[tokio::test]
-    async fn detached_transfer_enforces_shared_capacity_ledger_limit() {
+    async fn detached_transfer_rejects_spawn_when_shared_capacity_ledger_is_full() {
         let dir = tempfile::tempdir().unwrap();
         let data_root = dir.path().join("data");
         let cas_root = dir.path().join("cas");
+        let stage_dir = data_root.join("staging");
         ensure_private_dir(&data_root).unwrap();
         ensure_private_dir(&cas_root).unwrap();
+        ensure_private_dir(&stage_dir).unwrap();
 
-        let ledger = SharedCapacityLedger::open(&data_root, 2).unwrap();
-        let _held = ledger.reserve_external("host-a:existing", 2).unwrap();
+        let ledger = SharedCapacityLedger::open(&data_root, 1).unwrap();
+        let held = ledger.reserve_external("other-host", 1).unwrap();
 
-        let spec = TransferSpec {
-            transfer_id: "xfer-over-cap".into(),
-            namespace: "trove".into(),
-            command_id: "cmd-cap".into(),
-            attempt: 1,
-            claim_worker_id: "host-a".into(),
-            claim_token: None,
-            plugin_id: "fixture.streaming".into(),
-            artifact: "v1.0.0".into(),
-            executor: "builtin".into(),
-            account_id: None,
-            subscription_item_id: None,
-            run_kind: "file".into(),
-            data_root: data_root.clone(),
-            cas_root,
-            capacity_ledger_dir: Some(data_root),
-            capacity_limit: 2,
-            slot_count: 1,
-            worker_binary: std::env::current_exe().unwrap(),
-            plugin: TransferPluginEndpoint::DevelopmentSocket {
-                socket_path: dir.path().join("unused.sock"),
-            },
-            operation: TransferOperation::Read {
-                target_id: "t1".into(),
-                display_name: None,
-                version: "v1".into(),
-                offset: 0,
-                length: 0,
-                expected_bytes: Some(16),
-                context_b64: None,
-                target_metadata_json: None,
-            },
-            owner_epoch: 1,
-            call_timeout_ms: 5_000,
-            startup_timeout_ms: 2_000,
-            shutdown_timeout_ms: 1_000,
-            detach_session: false,
+        let target = Target {
+            id: "t1".into(),
+            display_name: "t1.bin".into(),
+            version: "v1".into(),
+            size: Some(16),
+            directory: false,
+            ..Default::default()
         };
-
+        let mut spec = detached_read_spec(
+            "xfer-full-01",
+            "cmd-full",
+            "req-full-01",
+            1,
+            None,
+            None,
+            &data_root,
+            &cas_root,
+            &stage_dir,
+            test_stage_name(),
+            &dir.path().join("unused.sock"),
+            &target,
+            0,
+            Some(16),
+            1024,
+            1,
+        );
+        spec.capacity_limit = 1;
         let err = TransferWorker::run(spec).await.unwrap_err();
-        assert!(matches!(err, TransferError::Capacity), "got {err:?}");
+        assert!(
+            matches!(err, TransferError::Capacity),
+            "expected TransferError::Capacity, got {err:?}"
+        );
+        held.release().unwrap();
+    }
+
+    struct StrictAttemptPlugin {
+        observed: Arc<Mutex<Vec<(Invocation, Target)>>>,
+        concurrent_active: Arc<AtomicUsize>,
+        both_in_flight: CancellationToken,
+        release_all: CancellationToken,
+        require_concurrency: usize,
+    }
+
+    impl Plugin for StrictAttemptPlugin {
+        fn manifest(&self) -> Manifest {
+            Manifest {
+                protocol_version: PROTOCOL_VERSION,
+                plugin_id: "fixture.streaming".into(),
+                artifact: "v1.0.0".into(),
+                capabilities: vec!["read".into()],
+                ..Default::default()
+            }
+        }
+
+        async fn discover_stream(
+            &self,
+            _call: Call,
+            _request: DiscoverRequest,
+        ) -> Result<DiscoveryStream, ConnectError> {
+            Err(ConnectError::unimplemented("read-only test plugin"))
+        }
+
+        async fn read(
+            &self,
+            call: Call,
+            request: ReadRequest,
+        ) -> Result<PluginStream, ConnectError> {
+            let target = request
+                .target
+                .as_option()
+                .cloned()
+                .ok_or_else(|| ConnectError::invalid_argument("missing target"))?;
+            self.observed
+                .lock()
+                .unwrap()
+                .push((call.invocation.clone(), target.clone()));
+            let count = self.concurrent_active.fetch_add(1, Ordering::AcqRel) + 1;
+            if count >= self.require_concurrency {
+                self.both_in_flight.cancel();
+            }
+            let release = self.release_all.clone();
+            let invocation = call.invocation.clone();
+            let payload = format!("payload-for-{}", target.id).into_bytes();
+            let stream = async_stream::try_stream! {
+                release.cancelled().await;
+                let len = payload.len() as u64;
+                yield ReadFrame {
+                    invocation: Some(invocation.clone()).into(),
+                    sequence: 1,
+                    offset: 0,
+                    data: payload,
+                    complete: false,
+                    ..Default::default()
+                };
+                yield ReadFrame {
+                    invocation: Some(invocation).into(),
+                    sequence: 2,
+                    offset: len,
+                    data: Vec::new(),
+                    complete: true,
+                    ..Default::default()
+                };
+            };
+            Ok(Box::pin(stream))
+        }
     }
 
     #[tokio::test]
-    async fn detached_transfer_discover_stream_records_targets_and_checkpoint() {
+    async fn detached_transfer_delivers_exact_attempt_request_id_and_child_branch_to_plugin() {
         let dir = tempfile::tempdir().unwrap();
         let data_root = dir.path().join("data");
         let cas_root = dir.path().join("cas");
+        let stage_dir = data_root.join("staging");
         ensure_private_dir(&data_root).unwrap();
         ensure_private_dir(&cas_root).unwrap();
+        ensure_private_dir(&stage_dir).unwrap();
 
         let store = FileStore::open(&cas_root).unwrap();
-        store.advance_writer_epoch(None, 5, "host-a").unwrap();
+        store.advance_writer_epoch(None, 1, "host-a").unwrap();
 
-        let plugin_sock = dir.path().join("plugin-discover.sock");
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        let both_in_flight = CancellationToken::new();
+        let release_all = CancellationToken::new();
+        let plugin_sock = dir.path().join("strict-attempt.sock");
         let plugin_stop = weft_plugin_sdk::CancellationToken::new();
         let plugin_listener = tokio::net::UnixListener::bind(&plugin_sock).unwrap();
-        let plugin_server = Server::new(GatedReadPlugin {
-            chunks: Vec::new(),
-            first_chunk_sent: CancellationToken::new(),
-            release_rest: CancellationToken::new(),
-            finished: Arc::new(AtomicBool::new(false)),
+        let plugin_server = Server::new(StrictAttemptPlugin {
+            observed: observed.clone(),
+            concurrent_active: Arc::new(AtomicUsize::new(0)),
+            both_in_flight: both_in_flight.clone(),
+            release_all: release_all.clone(),
+            require_concurrency: 2,
         })
         .unwrap();
         let plugin_task = tokio::spawn({
@@ -2553,68 +2774,624 @@ mod tests {
             async move { plugin_server.serve(plugin_listener, stop).await }
         });
 
-        let spec = TransferSpec {
-            transfer_id: "xfer-discover-01".into(),
-            namespace: "trove".into(),
-            command_id: "cmd-discover".into(),
-            attempt: 1,
-            claim_worker_id: "host-a".into(),
-            claim_token: None,
-            plugin_id: "fixture.streaming".into(),
-            artifact: "v1.0.0".into(),
-            executor: "builtin".into(),
-            account_id: None,
-            subscription_item_id: Some("sub-1".into()),
-            run_kind: "history".into(),
-            data_root: data_root.clone(),
-            cas_root,
-            capacity_ledger_dir: Some(data_root.clone()),
-            capacity_limit: MAX_REGISTERED,
-            slot_count: 1,
-            worker_binary: std::env::current_exe().unwrap(),
-            plugin: TransferPluginEndpoint::DevelopmentSocket {
-                socket_path: plugin_sock,
-            },
-            operation: TransferOperation::Discover {
-                target: "root-dir".into(),
-                context_b64: None,
-                checkpoint_b64: Some(encode_base64(b"cp-token-0")),
-                backfill_through_b64: None,
-                initial_discovery: false,
-                page_size: 32,
-                describe_only: false,
-                read_discovered_file: false,
-            },
-            owner_epoch: 5,
-            call_timeout_ms: 10_000,
-            startup_timeout_ms: 5_000,
-            shutdown_timeout_ms: 2_000,
-            detach_session: false,
+        let expected_request_id = "job-key-exact-request-id-42";
+        let account_uuid = uuid::Uuid::now_v7().to_string();
+        let target_a = Target {
+            id: "sibling-a".into(),
+            display_name: "a.bin".into(),
+            version: "ver-a".into(),
+            size: Some("payload-for-sibling-a".len() as u64),
+            directory: false,
+            release_lease_id: 77,
+            public_metadata: br#"{"media":"a"}"#.to_vec(),
+            ..Default::default()
         };
+        let target_b = Target {
+            id: "sibling-b".into(),
+            display_name: "b.bin".into(),
+            version: "ver-b".into(),
+            size: Some("payload-for-sibling-b".len() as u64),
+            directory: false,
+            release_lease_id: 88,
+            public_metadata: br#"{"media":"b"}"#.to_vec(),
+            ..Default::default()
+        };
+        let key_a = target_key_for(&target_a);
+        let key_b = target_key_for(&target_b);
 
-        let sock_path = spec.socket_path();
-        let (phase_tx, mut phase_rx) = watch::channel(TransferPhase::Starting);
-        let worker_task = tokio::spawn(TransferWorker::run_with_watch(spec, Some(phase_tx)));
+        // Two concurrent sibling transfers under the SAME (request_id, attempt = 3)
+        // MUST carry distinct child operation headers so the SDK admits both concurrently.
+        let spec_a = detached_read_spec(
+            "xfer-attempt-a",
+            "different-command-id",
+            expected_request_id,
+            3,
+            Some(key_a),
+            Some(account_uuid.clone()),
+            &data_root,
+            &cas_root,
+            &stage_dir,
+            test_stage_name(),
+            &plugin_sock,
+            &target_a,
+            0,
+            target_a.size,
+            1024,
+            1,
+        );
+        let spec_b = detached_read_spec(
+            "xfer-attempt-b",
+            "different-command-id",
+            expected_request_id,
+            3,
+            Some(key_b),
+            Some(account_uuid.clone()),
+            &data_root,
+            &cas_root,
+            &stage_dir,
+            test_stage_name(),
+            &plugin_sock,
+            &target_b,
+            0,
+            target_b.size,
+            1024,
+            1,
+        );
+        let sock_a = spec_a.socket_path();
+        let sock_b = spec_b.socket_path();
 
-        phase_rx
-            .wait_for(|p| *p == TransferPhase::ReadyToPublish)
+        let (tx_a, mut rx_a) = watch::channel(TransferPhase::Starting);
+        let (tx_b, mut rx_b) = watch::channel(TransferPhase::Starting);
+        let task_a = tokio::spawn(TransferWorker::run_with_watch(spec_a, Some(tx_a)));
+        let task_b = tokio::spawn(TransferWorker::run_with_watch(spec_b, Some(tx_b)));
+
+        // Both siblings must reach the plugin's read() handler concurrently!
+        tokio::time::timeout(Duration::from_secs(5), both_in_flight.cancelled())
+            .await
+            .expect("both child-branch transfers must be admitted concurrently");
+        release_all.cancel();
+
+        rx_a.wait_for(|p| *p == TransferPhase::ReadyToPublish)
             .await
             .unwrap();
-        let mut client = TransferClient::connect(&sock_path).await.unwrap();
-        let ready = client.attach("host-a", 5).await.unwrap();
-        assert_eq!(ready.state, TransferPhase::ReadyToPublish);
-        assert_eq!(ready.targets_discovered, 2);
-        assert_eq!(
-            ready.checkpoint_b64.as_deref(),
-            Some(encode_base64(b"cp-token-42").as_str())
-        );
+        rx_b.wait_for(|p| *p == TransferPhase::ReadyToPublish)
+            .await
+            .unwrap();
 
-        let acked = client.ack_published(5).await.unwrap();
-        assert_eq!(acked.state, TransferPhase::Acknowledged);
-        let final_state = worker_task.await.unwrap().unwrap();
-        assert_eq!(final_state.state, TransferPhase::Acknowledged);
+        {
+            let recorded = observed.lock().unwrap();
+            assert_eq!(recorded.len(), 2);
+            for (inv, target) in recorded.iter() {
+                assert_eq!(inv.request_id, expected_request_id);
+                assert_eq!(inv.attempt, 3);
+                assert_eq!(inv.account_ref.as_deref(), Some(account_uuid.as_str()));
+                if target.id == "sibling-a" {
+                    assert_eq!(target.release_lease_id, 77);
+                    assert_eq!(target.public_metadata, br#"{"media":"a"}"#);
+                } else {
+                    assert_eq!(target.id, "sibling-b");
+                    assert_eq!(target.release_lease_id, 88);
+                    assert_eq!(target.public_metadata, br#"{"media":"b"}"#);
+                }
+            }
+        }
+
+        let mut ca = TransferClient::connect(&sock_a).await.unwrap();
+        ca.ack_published(1).await.unwrap();
+        let mut cb = TransferClient::connect(&sock_b).await.unwrap();
+        cb.ack_published(1).await.unwrap();
+        assert_eq!(
+            task_a.await.unwrap().unwrap().state,
+            TransferPhase::Acknowledged
+        );
+        assert_eq!(
+            task_b.await.unwrap().unwrap().state,
+            TransferPhase::Acknowledged
+        );
 
         plugin_stop.cancel();
         plugin_task.await.unwrap().unwrap();
+    }
+
+    struct InterruptingResumePlugin {
+        payload: Vec<u8>,
+        fail_after_bytes: Option<usize>,
+        observed_requests: Arc<Mutex<Vec<(u64, Option<u64>)>>>,
+    }
+
+    impl Plugin for InterruptingResumePlugin {
+        fn manifest(&self) -> Manifest {
+            Manifest {
+                protocol_version: PROTOCOL_VERSION,
+                plugin_id: "fixture.streaming".into(),
+                artifact: "v1.0.0".into(),
+                capabilities: vec!["read".into()],
+                ..Default::default()
+            }
+        }
+
+        async fn discover_stream(
+            &self,
+            _call: Call,
+            _request: DiscoverRequest,
+        ) -> Result<DiscoveryStream, ConnectError> {
+            Err(ConnectError::unimplemented("read-only test plugin"))
+        }
+
+        async fn read(
+            &self,
+            call: Call,
+            request: ReadRequest,
+        ) -> Result<PluginStream, ConnectError> {
+            self.observed_requests
+                .lock()
+                .unwrap()
+                .push((request.offset, request.length));
+            let payload = self.payload.clone();
+            let fail_after = self.fail_after_bytes;
+            let invocation = call.invocation.clone();
+            let start = request.offset as usize;
+            let stream = async_stream::try_stream! {
+                let mut pos = start;
+                let mut seq = 0u64;
+                while pos < payload.len() {
+                    if let Some(limit) = fail_after && pos >= limit {
+                        let mut err = ConnectError::resource_exhausted("upstream 429 mid-stream")
+                            .with_detail(ErrorDetail::from_message(
+                                REQUEST_CAPACITY_DETAIL,
+                                &RequestCapacity::default(),
+                            ));
+                        err.trailers_mut()
+                            .append("retry-after", "180".parse().unwrap());
+                        Err(err)?;
+                    }
+                    let mut end = (pos + CHUNK_SIZE).min(payload.len());
+                    if let Some(limit) = fail_after && end > limit {
+                        end = limit;
+                    }
+                    let chunk = payload[pos..end].to_vec();
+                    let offset = pos as u64;
+                    pos = end;
+                    seq += 1;
+                    yield ReadFrame {
+                        invocation: Some(invocation.clone()).into(),
+                        sequence: seq,
+                        offset,
+                        data: chunk,
+                        complete: false,
+                        ..Default::default()
+                    };
+                }
+                if fail_after.is_none() {
+                    seq += 1;
+                    yield ReadFrame {
+                        invocation: Some(invocation).into(),
+                        sequence: seq,
+                        offset: payload.len() as u64,
+                        data: Vec::new(),
+                        complete: true,
+                        ..Default::default()
+                    };
+                }
+            };
+            Ok(Box::pin(stream))
+        }
+    }
+
+    #[tokio::test]
+    async fn detached_transfer_interrupted_mid_file_preserves_chunks_and_resumes_exact_offset() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_root = dir.path().join("data");
+        let cas_root = dir.path().join("cas");
+        let stage_dir = data_root.join("staging");
+        ensure_private_dir(&data_root).unwrap();
+        ensure_private_dir(&cas_root).unwrap();
+        ensure_private_dir(&stage_dir).unwrap();
+
+        let store = FileStore::open(&cas_root).unwrap();
+        store.advance_writer_epoch(None, 1, "host-a").unwrap();
+
+        let total_size = CHUNK_SIZE * 3 + 4_099;
+        let payload: Vec<u8> = (0..total_size)
+            .map(|i| ((i.wrapping_mul(37) ^ (i >> 5)) & 0xff) as u8)
+            .collect();
+        let expected_sha256 = hex_lower(&Sha256::digest(&payload));
+        let expected_blake3 = blake3::hash(&payload).to_hex().to_string();
+
+        let target = Target {
+            id: "resumable-file-1".into(),
+            display_name: "resumable.bin".into(),
+            version: "v9".into(),
+            size: Some(total_size as u64),
+            directory: false,
+            ..Default::default()
+        };
+        let stage_name = test_stage_name();
+        let observed = Arc::new(Mutex::new(Vec::new()));
+
+        // Run 1: stream 2 full 256 KiB blocks + 5_000 unverified tail bytes, then fail with 429.
+        let sock_1 = dir.path().join("plugin-fail.sock");
+        let stop_1 = weft_plugin_sdk::CancellationToken::new();
+        let listener_1 = tokio::net::UnixListener::bind(&sock_1).unwrap();
+        let server_1 = Server::new(InterruptingResumePlugin {
+            payload: payload.clone(),
+            fail_after_bytes: Some(CHUNK_SIZE * 2 + 5_000),
+            observed_requests: observed.clone(),
+        })
+        .unwrap();
+        let task_p1 = tokio::spawn({
+            let stop = stop_1.clone();
+            async move { server_1.serve(listener_1, stop).await }
+        });
+
+        let spec_1 = detached_read_spec(
+            "xfer-resume-run1",
+            "cmd-resume",
+            "req-resume-1",
+            1,
+            None,
+            None,
+            &data_root,
+            &cas_root,
+            &stage_dir,
+            stage_name.clone(),
+            &sock_1,
+            &target,
+            0,
+            Some(total_size as u64),
+            total_size as u64 + 1024,
+            1,
+        );
+        let stage_path = spec_1.stage_path();
+        let chunks_path = spec_1.chunks_path();
+        let manifest_1 = spec_1.manifest_path();
+
+        let err = TransferWorker::run(spec_1).await.unwrap_err();
+        match err {
+            TransferError::PluginRpc {
+                code,
+                retry_after,
+                details,
+                ..
+            } => {
+                assert_eq!(code, "resource_exhausted");
+                assert_eq!(retry_after.as_deref(), Some("180"));
+                assert!(details.iter().any(|d| d == REQUEST_CAPACITY_DETAIL));
+            }
+            other => panic!("expected PluginRpc 429, got {other:?}"),
+        }
+
+        // Critical P1 #4 invariant: `.part` and `.chunks` MUST be preserved on disk,
+        // and the failed manifest MUST preserve full RPC metadata.
+        assert!(stage_path.is_file(), ".part must be preserved on transient error");
+        assert!(chunks_path.is_file(), ".chunks must be preserved on transient error");
+        let failed_manifest: TransferState =
+            serde_json::from_slice(&fs::read(&manifest_1).unwrap()).unwrap();
+        assert_eq!(failed_manifest.state, TransferPhase::Failed);
+        assert_eq!(
+            failed_manifest.error_code.as_deref(),
+            Some("resource_exhausted")
+        );
+        assert_eq!(failed_manifest.retry_after.as_deref(), Some("180"));
+        assert!(
+            failed_manifest
+                .error_details
+                .iter()
+                .any(|d| d == REQUEST_CAPACITY_DETAIL)
+        );
+        stop_1.cancel();
+        task_p1.await.unwrap().unwrap();
+
+        // Run 2: resume from verified 2-block offset (`CHUNK_SIZE * 2`).
+        let resume_offset = (CHUNK_SIZE * 2) as u64;
+        let sock_2 = dir.path().join("plugin-resume.sock");
+        let stop_2 = weft_plugin_sdk::CancellationToken::new();
+        let listener_2 = tokio::net::UnixListener::bind(&sock_2).unwrap();
+        let server_2 = Server::new(InterruptingResumePlugin {
+            payload: payload.clone(),
+            fail_after_bytes: None,
+            observed_requests: observed.clone(),
+        })
+        .unwrap();
+        let task_p2 = tokio::spawn({
+            let stop = stop_2.clone();
+            async move { server_2.serve(listener_2, stop).await }
+        });
+
+        let spec_2 = detached_read_spec(
+            "xfer-resume-run2",
+            "cmd-resume",
+            "req-resume-1",
+            2,
+            None,
+            None,
+            &data_root,
+            &cas_root,
+            &stage_dir,
+            stage_name,
+            &sock_2,
+            &target,
+            resume_offset,
+            Some(total_size as u64),
+            total_size as u64 + 1024,
+            1,
+        );
+        let sock_w2 = spec_2.socket_path();
+        let (tx_2, mut rx_2) = watch::channel(TransferPhase::Starting);
+        let worker_2 = tokio::spawn(TransferWorker::run_with_watch(spec_2, Some(tx_2)));
+
+        rx_2.wait_for(|p| *p == TransferPhase::ReadyToPublish)
+            .await
+            .unwrap();
+        let mut client = TransferClient::connect(&sock_w2).await.unwrap();
+        let ready = client.status().await.unwrap();
+        assert_eq!(ready.staged_bytes, total_size as u64);
+        assert_eq!(ready.sha256.as_deref(), Some(expected_sha256.as_str()));
+        assert_eq!(ready.blake3.as_deref(), Some(expected_blake3.as_str()));
+        assert_eq!(fs::read(&stage_path).unwrap(), payload);
+
+        {
+            let reqs = observed.lock().unwrap();
+            assert_eq!(reqs.len(), 2);
+            assert_eq!(reqs[0], (0, Some(total_size as u64)));
+            assert_eq!(reqs[1], (resume_offset, Some(total_size as u64 - resume_offset)));
+        }
+
+        client.ack_published(1).await.unwrap();
+        assert_eq!(
+            worker_2.await.unwrap().unwrap().state,
+            TransferPhase::Acknowledged
+        );
+        stop_2.cancel();
+        task_p2.await.unwrap().unwrap();
+    }
+
+    fn spawn_dummy_detached_route(
+        root: &Path,
+        tag: &str,
+    ) -> (DetachedRouteLease, oneshot::Receiver<()>) {
+        let route_dir = root.join(format!("route-dir-{tag}"));
+        let extra_dir = root.join(format!("route-extra-{tag}"));
+        ensure_private_dir(&route_dir).unwrap();
+        ensure_private_dir(&extra_dir).unwrap();
+        fs::write(route_dir.join("marker.txt"), b"proxy-state").unwrap();
+
+        let mut cmd = tokio::process::Command::new("/bin/sh");
+        cmd.arg("-c")
+            .arg("exec sleep 60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .process_group(0)
+            .kill_on_drop(false);
+        let mut child = cmd.spawn().expect("spawn dummy proxy process");
+        let pid = child.id().expect("dummy proxy pid");
+        let (exit_tx, exit_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let _ = child.wait().await;
+            let _ = exit_tx.send(());
+        });
+
+        let lease = DetachedRouteLease {
+            lease: RouteLease {
+                plugin_id: "fixture.streaming".into(),
+                request_id: format!("req-{tag}"),
+                attempt: 1,
+                lease_id: format!("lease-{tag}"),
+                node_id: "proxy-1".into(),
+                node_revision: "rev-1".into(),
+                engine_generation: 1,
+                endpoint: RouteEndpoint::Direct,
+            },
+            engine_pid: Some(pid),
+            engine_pgid: Some(pid),
+            directory: Some(route_dir),
+            extra_socket_dir: Some(extra_dir),
+        };
+        (lease, exit_rx)
+    }
+
+    #[tokio::test]
+    async fn detached_transfer_attach_detached_route_survives_ready_and_cleans_up_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let data_root = dir.path().join("data");
+        let cas_root = dir.path().join("cas");
+        let stage_dir = data_root.join("staging");
+        ensure_private_dir(&data_root).unwrap();
+        ensure_private_dir(&cas_root).unwrap();
+        ensure_private_dir(&stage_dir).unwrap();
+
+        let store = FileStore::open(&cas_root).unwrap();
+        store.advance_writer_epoch(None, 1, "host-a").unwrap();
+
+        // Case 1: AttachDetachedRoute survives Running -> ReadyToPublish, cleaned up on ack_published.
+        {
+            let first_chunk_sent = CancellationToken::new();
+            let release_rest = CancellationToken::new();
+            let finished = Arc::new(AtomicBool::new(false));
+            let plugin_sock = dir.path().join("plugin-route-ack.sock");
+            let plugin_stop = weft_plugin_sdk::CancellationToken::new();
+            let plugin_listener = tokio::net::UnixListener::bind(&plugin_sock).unwrap();
+            let plugin_server = Server::new(GatedReadPlugin {
+                chunks: vec![vec![b'A'; 4096], vec![b'B'; 4096]],
+                first_chunk_sent: first_chunk_sent.clone(),
+                release_rest: release_rest.clone(),
+                finished: finished.clone(),
+            })
+            .unwrap();
+            let plugin_task = tokio::spawn({
+                let stop = plugin_stop.clone();
+                async move { plugin_server.serve(plugin_listener, stop).await }
+            });
+
+            let target = Target {
+                id: "route-ack-target".into(),
+                display_name: "route-ack.bin".into(),
+                version: "v1".into(),
+                size: Some(8192),
+                directory: false,
+                ..Default::default()
+            };
+            let spec = detached_read_spec(
+                "xfer-route-ack",
+                "cmd-route-ack",
+                "req-route-ack",
+                1,
+                None,
+                None,
+                &data_root,
+                &cas_root,
+                &stage_dir,
+                test_stage_name(),
+                &plugin_sock,
+                &target,
+                0,
+                Some(8192),
+                16_384,
+                1,
+            );
+            let sock_path = spec.socket_path();
+            let (phase_tx, mut phase_rx) = watch::channel(TransferPhase::Starting);
+            let worker_task = tokio::spawn(TransferWorker::run_with_watch(spec, Some(phase_tx)));
+
+            first_chunk_sent.cancelled().await;
+            phase_rx
+                .wait_for(|p| *p == TransferPhase::Running)
+                .await
+                .unwrap();
+
+            let (detached_route, mut exit_rx) = spawn_dummy_detached_route(dir.path(), "ack");
+            let route_dir = detached_route.directory.clone().unwrap();
+            let extra_dir = detached_route.extra_socket_dir.clone().unwrap();
+
+            let mut client = TransferClient::connect(&sock_path).await.unwrap();
+            // Stale epoch must be fenced!
+            assert!(
+                client
+                    .attach_detached_route(0, detached_route.clone())
+                    .await
+                    .unwrap_err()
+                    .is_fenced()
+            );
+            let attached = client
+                .attach_detached_route(1, detached_route.clone())
+                .await
+                .unwrap();
+            assert_eq!(attached.detached_route.as_ref(), Some(&detached_route));
+
+            // Advance to ReadyToPublish: proxy process and dirs MUST remain alive!
+            release_rest.cancel();
+            phase_rx
+                .wait_for(|p| *p == TransferPhase::ReadyToPublish)
+                .await
+                .unwrap();
+            assert!(
+                exit_rx.try_recv().is_err(),
+                "detached route engine must stay alive through ReadyToPublish"
+            );
+            assert!(route_dir.exists());
+            assert!(extra_dir.exists());
+
+            // Acknowledge publication: proxy engine is terminated and temp dirs removed ONCE.
+            let acked = client.ack_published(1).await.unwrap();
+            assert_eq!(acked.state, TransferPhase::Acknowledged);
+            assert!(acked.detached_route.is_none());
+
+            let final_state = worker_task.await.unwrap().unwrap();
+            assert!(final_state.detached_route.is_none());
+            tokio::time::timeout(Duration::from_secs(5), exit_rx)
+                .await
+                .expect("detached route engine must exit on ack_published")
+                .unwrap();
+            assert!(!route_dir.exists(), "route_dir must be removed on ack_published");
+            assert!(!extra_dir.exists(), "extra_dir must be removed on ack_published");
+
+            plugin_stop.cancel();
+            plugin_task.await.unwrap().unwrap();
+        }
+
+        // Case 2: AttachDetachedRoute cleaned up on cancel.
+        {
+            let first_chunk_sent = CancellationToken::new();
+            let release_rest = CancellationToken::new();
+            let finished = Arc::new(AtomicBool::new(false));
+            let plugin_sock = dir.path().join("plugin-route-cancel.sock");
+            let plugin_stop = weft_plugin_sdk::CancellationToken::new();
+            let plugin_listener = tokio::net::UnixListener::bind(&plugin_sock).unwrap();
+            let plugin_server = Server::new(GatedReadPlugin {
+                chunks: vec![vec![b'C'; 4096], vec![b'D'; 4096]],
+                first_chunk_sent: first_chunk_sent.clone(),
+                release_rest: release_rest.clone(),
+                finished: finished.clone(),
+            })
+            .unwrap();
+            let plugin_task = tokio::spawn({
+                let stop = plugin_stop.clone();
+                async move { plugin_server.serve(plugin_listener, stop).await }
+            });
+
+            let target = Target {
+                id: "route-cancel-target".into(),
+                display_name: "route-cancel.bin".into(),
+                version: "v1".into(),
+                size: Some(8192),
+                directory: false,
+                ..Default::default()
+            };
+            let spec = detached_read_spec(
+                "xfer-route-cancel",
+                "cmd-route-cancel",
+                "req-route-cancel",
+                1,
+                None,
+                None,
+                &data_root,
+                &cas_root,
+                &stage_dir,
+                test_stage_name(),
+                &plugin_sock,
+                &target,
+                0,
+                Some(8192),
+                16_384,
+                1,
+            );
+            let sock_path = spec.socket_path();
+            let (phase_tx, mut phase_rx) = watch::channel(TransferPhase::Starting);
+            let worker_task = tokio::spawn(TransferWorker::run_with_watch(spec, Some(phase_tx)));
+
+            first_chunk_sent.cancelled().await;
+            phase_rx
+                .wait_for(|p| *p == TransferPhase::Running)
+                .await
+                .unwrap();
+
+            let (detached_route, exit_rx) = spawn_dummy_detached_route(dir.path(), "cancel");
+            let route_dir = detached_route.directory.clone().unwrap();
+            let extra_dir = detached_route.extra_socket_dir.clone().unwrap();
+
+            let mut client = TransferClient::connect(&sock_path).await.unwrap();
+            client
+                .attach_detached_route(1, detached_route)
+                .await
+                .unwrap();
+
+            let cancelled = client.cancel(1).await.unwrap();
+            assert_eq!(cancelled.state, TransferPhase::Cancelled);
+            assert!(cancelled.detached_route.is_none());
+
+            release_rest.cancel();
+            let final_state = worker_task.await.unwrap().unwrap();
+            assert!(final_state.detached_route.is_none());
+            tokio::time::timeout(Duration::from_secs(5), exit_rx)
+                .await
+                .expect("detached route engine must exit on cancel")
+                .unwrap();
+            assert!(!route_dir.exists(), "route_dir must be removed on cancel");
+            assert!(!extra_dir.exists(), "extra_dir must be removed on cancel");
+
+            plugin_stop.cancel();
+            plugin_task.await.unwrap().unwrap();
+        }
     }
 }

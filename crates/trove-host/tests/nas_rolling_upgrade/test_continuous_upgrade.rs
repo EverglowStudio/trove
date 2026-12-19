@@ -990,6 +990,31 @@ pub fn build_read_transfer_spec(
 
     let ctx = json!({ "url": format!("{source_base_url}{http_path}") }).to_string();
     let ctx_b64 = encode_base64(ctx.as_bytes());
+    let display_name = format!("{target_id}.bin");
+    let target = weft_plugin_sdk::Target {
+        id: target_id.to_owned(),
+        display_name: display_name.clone(),
+        version: "v1".into(),
+        size: Some(expected_bytes),
+        directory: false,
+        ..Default::default()
+    };
+    let target_key = weft_ingest::jobs::SourceTarget {
+        id: target_id.to_owned(),
+        name: display_name,
+        version: "v1".into(),
+        size: Some(expected_bytes),
+        directory: false,
+        public_metadata: Vec::new(),
+    }
+    .key();
+    let request_id = JobKey {
+        namespace: "trove".into(),
+        command_id: command_id.to_owned(),
+    }
+    .request_id()
+    .expect("job key request_id");
+    let stage_name = format!("{}.part", uuid::Uuid::now_v7());
 
     TransferSpec {
         transfer_id: transfer_id.to_owned(),
@@ -1016,15 +1041,17 @@ pub fn build_read_transfer_spec(
             env,
             cwd: None,
         },
-        operation: TransferOperation::Read {
-            target_id: target_id.to_owned(),
-            display_name: Some(format!("{target_id}.bin")),
-            version: "v1".into(),
-            offset: 0,
-            length: 0,
-            expected_bytes: Some(expected_bytes),
+        operation: TransferOperation::DetachedRead {
+            target_key,
+            request_id,
+            child_target_key: None,
+            stage_dir: data_root.join("staging"),
+            stage_name,
+            target_proto_b64: TransferSpec::encode_target(&target),
+            read_start: 0,
+            expected_size: Some(expected_bytes),
+            max_file_bytes: expected_bytes.max(1),
             context_b64: Some(ctx_b64),
-            target_metadata_json: None,
         },
         owner_epoch,
         call_timeout_ms: 600_000,

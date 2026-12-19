@@ -262,22 +262,6 @@ impl NasHost {
         self.services.remux.is_some()
     }
 
-    /// Start a detached `TransferWorker` (via `WorkerSupervisor` when configured, else
-    /// directly via `TransferWorker::spawn_detached`) and spawn this active host's
-    /// adoption/settlement watcher so the transfer survives Host A -> Host B cutover.
-    #[allow(dead_code)]
-    pub async fn start_detached_transfer(
-        &self,
-        spec: trove_host::rolling::TransferSpec,
-    ) -> Result<trove_host::rolling::TransferState> {
-        let rolling = self
-            .services
-            .rolling
-            .as_ref()
-            .ok_or(Error::Invalid("detached transfers require rolling mode"))?;
-        rolling.start_detached_transfer(spec).await
-    }
-
     /// Return the live rolling host status snapshot when opened in rolling mode.
     #[allow(dead_code)]
     pub async fn host_status(&self) -> Result<trove_host::nas_rollout::HostStatus> {
