@@ -7009,3 +7009,125 @@ async fn p1_management_lifecycle_same_file_workspace_and_activity_close_drain() 
     assert_eq!(lib_close.first_error, None);
     host.close().await.expect("close host");
 }
+
+#[tokio::test]
+async fn initialize_local_and_management_authorization_enforcement() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let fresh_root = dir.path().join("fresh-local-lib");
+    let fresh_root_str = fresh_root.to_string_lossy().to_string();
+
+    // 1. Fresh unprovisioned directory fails open_existing, succeeds with initialize_local
+    //    without seeding example fixtures, and subsequently reopens with open_existing.
+    let err = TroveLibrary::open_existing(
+        fresh_root_str.clone(),
+        "local".into(),
+        LibraryLocation::Local,
+    )
+    .await
+    .err()
+    .expect("unprovisioned directory must fail open_existing");
+    assert_eq!(err, LibraryError::Host);
+
+    let init_lib = TroveLibrary::initialize_local(fresh_root_str.clone(), "local".into())
+        .await
+        .expect("initialize_local must bootstrap unprovisioned root");
+    assert!(
+        init_lib.snapshot().entries.is_empty(),
+        "initialize_local must create a clean empty library without example fixtures"
+    );
+    let close_init = init_lib.close().await;
+    assert_eq!(close_init.first_error, None);
+
+    let reopened = TroveLibrary::open_existing(
+        fresh_root_str,
+        "local".into(),
+        LibraryLocation::Local,
+    )
+    .await
+    .expect("reopening initialized local library must succeed");
+    assert!(reopened.snapshot().entries.is_empty());
+
+    // 2. Explicit management authorization restriction closes existing live management handles
+    //    and blocks subsequent attach_management_unix / attach_management_paired fail-closed.
+    let daemon_dir = tempfile::tempdir().expect("daemon tempdir");
+    let host_root = daemon_dir.path().join("host-auth");
+    let app_cache = daemon_dir.path().join("client-cache");
+    std::fs::create_dir_all(&app_cache).unwrap();
+    let host = TroveHost::initialize(host_config(host_root))
+        .await
+        .expect("init host");
+    let endpoints = host.listen().expect("listen host");
+    let daemon_lib = TroveLibrary::connect_daemon(
+        endpoints.platform.to_string_lossy().to_string(),
+        Some(endpoints.management.to_string_lossy().to_string()),
+        "local".into(),
+        None,
+        app_cache.to_string_lossy().to_string(),
+        LibraryLocation::Local,
+    )
+    .await
+    .expect("connect_daemon");
+    let app = TroveUiApp::from_library(daemon_lib.clone(), "mac-local".into(), None)
+        .expect("open TroveUiApp");
+    let mgmt = app
+        .attach_management_unix(
+            endpoints.management.to_string_lossy().to_string(),
+            "local".into(),
+        )
+        .expect("attach local management while allowed");
+
+    // Disable local & remote management authorization: must close live handle AND reject re-attach.
+    let status_json = app
+        .set_management_authorization(false, false, None)
+        .await
+        .expect("disable management authorization");
+    let status: serde_json::Value = serde_json::from_str(&status_json).expect("status json");
+    assert_eq!(status["capabilities"]["local_management"], false);
+    assert_eq!(status["capabilities"]["remote_management"], false);
+    assert!(
+        mgmt.snapshot().is_err(),
+        "disabling management authorization must close already-attached local management handle"
+    );
+
+    let denied_unix = app
+        .attach_management_unix(
+            endpoints.management.to_string_lossy().to_string(),
+            "local".into(),
+        )
+        .err()
+        .expect("attach_management_unix must fail closed when local management is explicitly disabled");
+    assert!(
+        matches!(denied_unix, UiFfiError::PermissionDenied { .. }),
+        "expected PermissionDenied, got {denied_unix:?}"
+    );
+
+    let denied_paired = app
+        .attach_management_paired("tok-secret".into(), "local".into())
+        .err()
+        .expect("attach_management_paired must fail closed when remote management is explicitly disabled");
+    assert!(
+        matches!(denied_paired, UiFfiError::PermissionDenied { .. }),
+        "expected PermissionDenied, got {denied_paired:?}"
+    );
+
+    // Re-enabling local management allows re-attaching cleanly.
+    let _ = app
+        .set_management_authorization(true, false, Some("mac-local".into()))
+        .await
+        .expect("re-enable local management");
+    let mgmt2 = app
+        .attach_management_unix(
+            endpoints.management.to_string_lossy().to_string(),
+            "local".into(),
+        )
+        .expect("attach local management after re-enabling");
+    let _ = mgmt2.close().await;
+
+    let app_close = app.close().await;
+    assert!(app_close.clean, "app close: {app_close:?}");
+    let d_close = daemon_lib.close().await;
+    assert_eq!(d_close.first_error, None);
+    let r_close = reopened.close().await;
+    assert_eq!(r_close.first_error, None);
+    host.close().await.expect("close daemon host");
+}

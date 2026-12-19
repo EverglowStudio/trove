@@ -176,6 +176,16 @@ impl TroveLibrary {
         native::open_existing(root, workspace_id, location).await
     }
 
+    /// Initialize and open a fresh empty local native Host at an unprovisioned absolute root.
+    /// Never seeds example fixtures and fails if already initialized.
+    #[cfg_attr(feature = "native-file-bindings", uniffi::constructor)]
+    pub async fn initialize_local(
+        root: String,
+        workspace_id: String,
+    ) -> Result<Arc<Self>, LibraryError> {
+        native::initialize_local(root, workspace_id).await
+    }
+
     /// Connect to an already-running local daemon over UDS without opening a second
     /// `TroveHost`, SQLite database, or shared daemon `media-cache`.
     ///

@@ -123,6 +123,21 @@ pub async fn open_existing(
     .map_err(|_| LibraryError::Worker)?
 }
 
+pub async fn initialize_local(root: String, workspace: String) -> Result<Arc<TroveLibrary>> {
+    if !std::path::Path::new(&root).is_absolute() {
+        return Err(LibraryError::InvalidInput);
+    }
+    validate(&workspace, &LibraryLocation::Local)?;
+    tokio::spawn(async move {
+        let host = TroveHost::initialize(config(root))
+            .await
+            .map_err(|_| LibraryError::Host)?;
+        assemble(Host::Owned(host), workspace, LibraryLocation::Local).await
+    })
+    .await
+    .map_err(|_| LibraryError::Worker)?
+}
+
 pub async fn from_host(
     host: Arc<TroveHost>,
     workspace: String,

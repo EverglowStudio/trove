@@ -703,10 +703,11 @@ impl ChildRegistry {
 }
 
 #[cfg(unix)]
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 struct LiveManagementRecord {
     is_remote: bool,
     node_id: String,
+    handle: Weak<TroveUiManagement>,
 }
 
 struct RemoteSyncPeer {
@@ -2642,6 +2643,8 @@ impl TroveUiApp {
             let trimmed = s.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
         });
+        #[cfg(unix)]
+        let mut to_close: Vec<Arc<TroveUiManagement>> = Vec::new();
         let status_json = {
             let mut state = self
                 .coordinator
@@ -2650,6 +2653,24 @@ impl TroveUiApp {
                 .unwrap_or_else(|err| err.into_inner());
             state.explicit_local_mgmt = Some(local_management);
             state.explicit_remote_mgmt = Some(remote_management);
+            #[cfg(unix)]
+            {
+                let disabled_ids: Vec<u64> = state
+                    .live_managements
+                    .iter()
+                    .filter(|(_, r)| {
+                        (!r.is_remote && !local_management) || (r.is_remote && !remote_management)
+                    })
+                    .map(|(id, _)| *id)
+                    .collect();
+                for id in disabled_ids {
+                    if let Some(record) = state.live_managements.remove(&id)
+                        && let Some(handle) = record.handle.upgrade()
+                    {
+                        to_close.push(handle);
+                    }
+                }
+            }
             state.explicit_mgmt_node_id = if local_management || remote_management {
                 normalized_mgmt_node
                     .or_else(|| state.explicit_mgmt_node_id.clone())
@@ -2663,6 +2684,10 @@ impl TroveUiApp {
                 self.coordinator.library_is_remote,
             )?
         };
+        #[cfg(unix)]
+        for handle in to_close {
+            let _ = handle.close().await;
+        }
         self.coordinator.broadcast_capabilities_and_editors().await;
         Ok(status_json)
     }
@@ -2902,6 +2927,18 @@ impl TroveUiApp {
                 ),
             });
         }
+        {
+            let state = self
+                .coordinator
+                .target_state
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            if state.explicit_local_mgmt == Some(false) {
+                return Err(UiFfiError::PermissionDenied {
+                    message: "local management authorization is explicitly disabled".into(),
+                });
+            }
+        }
         let (client_handle, backend) =
             crate::library::daemon::unix_management_client(&management_sock)?;
         let handle_id = self.coordinator.next_management_handle_id();
@@ -2932,20 +2969,36 @@ impl TroveUiApp {
         )?;
         let handle = Arc::new(TroveUiManagement { inner });
         self.registry.try_register_management(&handle)?;
-        {
+        let denied_after_connect = {
             let mut state = self
                 .coordinator
                 .target_state
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
-            state.explicit_local_mgmt = None;
-            state.live_managements.insert(
-                handle_id,
-                LiveManagementRecord {
-                    is_remote: false,
-                    node_id: self.node_id.clone(),
-                },
-            );
+            if state.explicit_local_mgmt == Some(false) {
+                true
+            } else {
+                state.live_managements.insert(
+                    handle_id,
+                    LiveManagementRecord {
+                        is_remote: false,
+                        node_id: self.node_id.clone(),
+                        handle: Arc::downgrade(&handle),
+                    },
+                );
+                false
+            }
+        };
+        if denied_after_connect {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let to_close = handle.clone();
+                let _ = rust_runtime::spawn(async move {
+                    let _ = to_close.close().await;
+                });
+            }
+            return Err(UiFfiError::PermissionDenied {
+                message: "local management authorization is explicitly disabled".into(),
+            });
         }
         if tokio::runtime::Handle::try_current().is_ok() {
             let broadcast_coord = self.coordinator.clone();
@@ -3030,6 +3083,18 @@ impl TroveUiApp {
                 "invalid workspace_id or management_token",
             ));
         }
+        {
+            let state = self
+                .coordinator
+                .target_state
+                .lock()
+                .unwrap_or_else(|err| err.into_inner());
+            if state.explicit_remote_mgmt == Some(false) {
+                return Err(UiFfiError::PermissionDenied {
+                    message: "remote management authorization is explicitly disabled".into(),
+                });
+            }
+        }
         if workspace_id != self.library.workspace_id()
             || workspace_id != paired_library.workspace_id()
         {
@@ -3077,20 +3142,36 @@ impl TroveUiApp {
         )?;
         let handle = Arc::new(TroveUiManagement { inner });
         self.registry.try_register_management(&handle)?;
-        {
+        let denied_after_connect = {
             let mut state = self
                 .coordinator
                 .target_state
                 .lock()
                 .unwrap_or_else(|err| err.into_inner());
-            state.explicit_remote_mgmt = None;
-            state.live_managements.insert(
-                handle_id,
-                LiveManagementRecord {
-                    is_remote: true,
-                    node_id: management_node_id,
-                },
-            );
+            if state.explicit_remote_mgmt == Some(false) {
+                true
+            } else {
+                state.live_managements.insert(
+                    handle_id,
+                    LiveManagementRecord {
+                        is_remote: true,
+                        node_id: management_node_id,
+                        handle: Arc::downgrade(&handle),
+                    },
+                );
+                false
+            }
+        };
+        if denied_after_connect {
+            if tokio::runtime::Handle::try_current().is_ok() {
+                let to_close = handle.clone();
+                let _ = rust_runtime::spawn(async move {
+                    let _ = to_close.close().await;
+                });
+            }
+            return Err(UiFfiError::PermissionDenied {
+                message: "remote management authorization is explicitly disabled".into(),
+            });
         }
         if tokio::runtime::Handle::try_current().is_ok() {
             let broadcast_coord = self.coordinator.clone();
