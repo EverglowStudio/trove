@@ -4062,7 +4062,12 @@ mod tests {
         let lan_stop = CancellationToken::new();
         let lan_cfg = LanConfig::from_pem(cert_pem.as_bytes(), key_pem.as_bytes(), &bearer)
             .unwrap()
-            .with_files(r1_cas.clone());
+            .with_workspace_files(
+                r1_cas.clone(),
+                r1_owner.clone(),
+                scope.app_id.clone(),
+                scope.workspace_id.clone(),
+            );
         let server_task = tokio::spawn(serve_lan_service(listener, app, lan_stop.clone(), lan_cfg));
 
         let pairing = PairingRecord {

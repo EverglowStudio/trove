@@ -82,7 +82,7 @@ impl Server {
         .unwrap();
         let store = host
             .files()
-            .with_lan_files(lan)
+            .with_lan_files(lan, "trove", super::WORKSPACE)
             .unwrap()
             .file_store()
             .unwrap();

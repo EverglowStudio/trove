@@ -33,7 +33,7 @@ impl Server {
             signing_key.serialize_pem().as_bytes(),
             TOKEN,
         )?;
-        let config = host.files().with_lan_files(config)?;
+        let config = host.files().with_lan_files(config, "trove", "p25")?;
         let owner = host.files().owner();
         let router = weft_core::rpc::router(weft_core::rpc::Handler::for_workspace(
             owner.clone(),

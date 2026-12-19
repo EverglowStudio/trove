@@ -397,3 +397,145 @@ fn pull_retry_after_is_job_scoped_bounded_and_redacted() {
         FileError::Target(ErrorCode::Unavailable)
     ));
 }
+
+#[tokio::test]
+async fn active_staged_hashes_enforce_live_staging_scope_and_ticket_non_revival() {
+    use connectrpc::client::ClientTransport;
+    use http::{Method, Request, StatusCode, Uri};
+    use http_body_util::{BodyExt, Empty};
+    use weft_core::{
+        client::Client,
+        files::{FileClient, FileError as CasFileError, FileRemote, FileStore},
+        lan::{self, LanConfig, serve_lan_service},
+    };
+
+    let dir = tempfile::tempdir_in("/tmp").unwrap();
+    let stage = FileStore::open(dir.path().join("stage-cas")).unwrap();
+    let staged_path = dir.path().join("staged.bin");
+    let other_path = dir.path().join("unadmitted.bin");
+    let staged_bytes = b"delegated-staged-payload-bytes".to_vec();
+    std::fs::write(&staged_path, &staged_bytes).unwrap();
+    std::fs::write(&other_path, b"unadmitted-scratch-blob").unwrap();
+    let staged_manifest = stage.import_file(&staged_path).unwrap();
+    let other_manifest = stage.import_file(&other_path).unwrap();
+
+    let registry = Arc::new(ActiveStagedHashes::default());
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let cert_pem = cert.pem();
+    let token = "staged-pull-authorizer-token-0123456789abcdef";
+    let lan = LanConfig::from_pem(
+        cert_pem.as_bytes(),
+        signing_key.serialize_pem().as_bytes(),
+        token,
+    )
+    .unwrap()
+    .with_files(registry.lan_file_access(stage.clone()));
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("https://{}", listener.local_addr().unwrap());
+    let stop = weft_core::CancellationToken::new();
+    let server = tokio::spawn(serve_lan_service(
+        listener,
+        weft_core::rpc::configured_service(connectrpc::Router::new()),
+        stop.clone(),
+        lan,
+    ));
+
+    let client = Client::peer(&base_url, &cert_pem, token).unwrap();
+    let (transport, cfg) = client.connection().unwrap();
+    let files = FileClient::new(transport, cfg);
+    let http = lan::http_client(&cert_pem).unwrap();
+
+    let fetch = |method: Method, path: String| {
+        let http = http.clone();
+        let base_url = base_url.clone();
+        async move {
+            let uri: Uri = format!("{base_url}{path}").parse().unwrap();
+            let req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .body(
+                    Empty::<bytes::Bytes>::new()
+                        .map_err(|never| match never {})
+                        .boxed(),
+                )
+                .unwrap();
+            let resp = http.send(req).await.unwrap();
+            let status = resp.status();
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            (status, body)
+        }
+    };
+
+    // 1. Before admission: BOTH staged_manifest and other_manifest fail closed.
+    assert!(matches!(
+        files.manifest(&staged_manifest.hash).await,
+        Err(CasFileError::Remote(e)) if e.code == ErrorCode::PermissionDenied
+    ));
+    assert!(matches!(
+        files.open_read(&staged_manifest.hash, 60).await,
+        Err(CasFileError::Remote(e)) if e.code == ErrorCode::PermissionDenied
+    ));
+    assert!(matches!(
+        files.manifest(&other_manifest.hash).await,
+        Err(CasFileError::Remote(e)) if e.code == ErrorCode::PermissionDenied
+    ));
+
+    // 2. While guard1 admits staged_manifest: staged_manifest succeeds; other_manifest remains denied.
+    let guard1 = registry.admit(staged_manifest.hash.clone());
+    assert_eq!(
+        files.manifest(&staged_manifest.hash).await.unwrap(),
+        staged_manifest
+    );
+    let ticket_used = files.open_read(&staged_manifest.hash, 60).await.unwrap();
+    let ticket_unused = files.open_read(&staged_manifest.hash, 60).await.unwrap();
+    let (status, body) = fetch(Method::GET, ticket_used.path.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), staged_bytes.as_slice());
+    let (status, _) = fetch(Method::HEAD, ticket_used.path.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(matches!(
+        files.manifest(&other_manifest.hash).await,
+        Err(CasFileError::Remote(e)) if e.code == ErrorCode::PermissionDenied
+    ));
+
+    // 3. Dropping guard1 immediately revokes FileService AND old FileHttp tickets.
+    drop(guard1);
+    assert!(matches!(
+        files.manifest(&staged_manifest.hash).await,
+        Err(CasFileError::Remote(e)) if e.code == ErrorCode::PermissionDenied
+    ));
+    assert!(matches!(
+        files.open_read(&staged_manifest.hash, 60).await,
+        Err(CasFileError::Remote(e)) if e.code == ErrorCode::PermissionDenied
+    ));
+    assert_eq!(
+        fetch(Method::GET, ticket_used.path.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        fetch(Method::HEAD, ticket_used.path.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+
+    // 4. Re-admitting the same hash in a later attempt must NOT revive the unused old ticket.
+    let guard2 = registry.admit(staged_manifest.hash.clone());
+    assert_eq!(
+        fetch(Method::GET, ticket_unused.path.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        fetch(Method::HEAD, ticket_unused.path.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let fresh_ticket = files.open_read(&staged_manifest.hash, 60).await.unwrap();
+    let (status, body) = fetch(Method::GET, fresh_ticket.path.clone()).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), staged_bytes.as_slice());
+    drop(guard2);
+
+    client.close().await;
+    stop.cancel();
+    server.await.unwrap().unwrap();
+}

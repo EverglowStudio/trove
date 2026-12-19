@@ -45,7 +45,10 @@ impl Lan {
             TOKEN,
         )
         .unwrap();
-        let configured = host.files().with_lan_files(config.clone()).unwrap();
+        let configured = host
+            .files()
+            .with_lan_files(config.clone(), "trove", "p25")
+            .unwrap();
         let router = weft_core::rpc::router(weft_core::rpc::Handler::for_workspace(
             host.files().owner(),
             false,

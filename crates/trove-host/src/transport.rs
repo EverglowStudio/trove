@@ -25,7 +25,6 @@ use weft_core::{
 use weft_file_host::FileHost;
 pub use weft_storage::pairings::PairingRoute;
 
-const MAX_LOCAL_FILE_AUTH_BATCH: u64 = 64;
 const MAX_FILE_WORKSPACE_GRANTS: usize = 1024;
 const MAX_LOCAL_CONTROL_BYTES: usize = 64 * 1024;
 const LOCAL_CONTROL_TIMEOUT: Duration = Duration::from_secs(15);
@@ -872,12 +871,22 @@ fn authorize_workspace_grant(
     Ok((trusted_workspace, bound_scope))
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoundLocalTicketScope {
+    grant_scope: String,
+    workspace_id: String,
+    space_epoch: String,
+    lineage: Vec<(String, u64)>,
+}
+
 /// Per-blob UDS file authorizer verifying that the caller presents an active
 /// host-issued workspace grant (`x-trove-file-grant`, with optional matching
-/// `x-trove-workspace`) and that `hash` is currently bound to an alive, locally
-/// Ready `File` Item in that exact `"trove"` workspace on the local `Owner`.
-/// Returns `Ok(Some(bound_scope))` so `UnixFileAccess::scoped` binds the grant
-/// scope onto every issued `FileHttp` read ticket.
+/// `x-trove-workspace`) and that `hash` is currently live-authorized in that
+/// exact `"trove"` workspace on the local `Owner` (including derived-media
+/// source lineage and durable revocation epochs). Returns `Ok(Some(encoded))`
+/// so `UnixFileAccess::scoped` binds both the workspace grant and the live
+/// authorization witness onto every issued `FileHttp` read ticket.
 fn local_file_authorizer(
     owner: Arc<Owner>,
     grants: Arc<FileWorkspaceGrants>,
@@ -887,21 +896,37 @@ fn local_file_authorizer(
         let hash = hash.to_owned();
         let auth_result = authorize_workspace_grant(ctx, &grants);
         Box::pin(async move {
-            let (trusted_workspace, bound_scope) = auth_result?;
-            if is_local_file_hash_authorized(&owner, &trusted_workspace, &hash).await? {
-                Ok(Some(bound_scope))
-            } else {
-                Err(ConnectError::permission_denied(
-                    "blob is not bound to an authorized ready file item",
-                ))
+            let (trusted_workspace, grant_scope) = auth_result?;
+            if !is_hex_64(&hash) {
+                return Err(ConnectError::invalid_argument(
+                    "hash must be 64 lowercase hexadecimal characters",
+                ));
             }
+            let space = weft_core::items::ItemSpaceKey {
+                app_id: "trove".into(),
+                workspace_id: trusted_workspace.clone(),
+            };
+            let Some(auth) = owner.authorize_ready_file_hash(space, hash).await? else {
+                return Err(ConnectError::permission_denied(
+                    "blob is not bound to an authorized ready file item",
+                ));
+            };
+            let encoded = serde_json::to_string(&BoundLocalTicketScope {
+                grant_scope,
+                workspace_id: trusted_workspace,
+                space_epoch: auth.space_epoch,
+                lineage: auth.lineage,
+            })
+            .map_err(|_| ConnectError::internal("failed to encode ticket scope"))?;
+            Ok(Some(encoded))
         })
     })
 }
 
-/// Live per-request `FileHttp` ticket revalidator. Fails closed (`false`) if the
-/// bound workspace grant was revoked OR if `hash` is no longer bound to an alive,
-/// locally Ready `File` Item in that exact bound `"trove"` workspace.
+/// Live per-request `FileHttp` ticket revalidator. Fails closed (`false`) if
+/// the bound workspace grant was revoked, if the space epoch or any lineage
+/// revocation epoch bumped (preventing unused-ticket revival), or if `hash` is
+/// no longer live-authorized in that exact bound `"trove"` workspace.
 fn local_ticket_authorizer(
     owner: Arc<Owner>,
     grants: Arc<FileWorkspaceGrants>,
@@ -909,124 +934,367 @@ fn local_ticket_authorizer(
     Arc::new(move |hash, bound_scope| {
         let owner = owner.clone();
         let hash = hash.to_owned();
-        let trusted_workspace = bound_scope.and_then(|scope| grants.workspace_for_scope(scope));
+        let parsed = bound_scope
+            .and_then(|raw| serde_json::from_str::<BoundLocalTicketScope>(raw).ok())
+            .and_then(|bound| {
+                let trusted_workspace = grants.workspace_for_scope(&bound.grant_scope)?;
+                (trusted_workspace == bound.workspace_id).then_some(bound)
+            });
         Box::pin(async move {
-            let Some(workspace) = trusted_workspace else {
+            let Some(bound) = parsed else {
                 return false;
             };
-            is_local_file_hash_authorized(&owner, &workspace, &hash)
+            let space = weft_core::items::ItemSpaceKey {
+                app_id: "trove".into(),
+                workspace_id: bound.workspace_id,
+            };
+            let expected = weft_core::items::FileHashAuthorization {
+                space_epoch: bound.space_epoch,
+                lineage: bound.lineage,
+            };
+            owner
+                .verify_file_hash_authorization(space, hash, expected)
                 .await
                 .unwrap_or(false)
         })
     })
 }
 
-async fn is_local_file_hash_authorized(
-    owner: &Arc<Owner>,
-    workspace: &str,
-    hash: &str,
-) -> std::result::Result<bool, ConnectError> {
-    use weft_storage::sea_orm::{
-        ConnectionTrait,
-        sea_query::{Alias, Expr, ExprTrait, JoinType, Order, Query},
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use weft_core::{
+        ErrorCode,
+        files::FileStore,
+        items::{ApplyItems, ItemContentKind, ItemFile, ItemMutation, ItemRef, ItemSpaceKey},
     };
-    if !is_hex_64(hash) {
-        return Err(ConnectError::invalid_argument(
-            "hash must be 64 lowercase hexadecimal characters",
-        ));
+
+    fn ctx_with_grant(workspace: &str, token: &str) -> RequestContext {
+        let mut headers = http::HeaderMap::new();
+        headers.insert(
+            HeaderName::from_static(crate::FILE_GRANT_HEADER),
+            HeaderValue::from_str(token).unwrap(),
+        );
+        headers.insert(
+            HeaderName::from_static(crate::WORKSPACE_HEADER),
+            HeaderValue::from_str(workspace).unwrap(),
+        );
+        RequestContext::new(headers)
     }
-    if workspace.is_empty() || workspace.len() > 128 || workspace.contains('\0') {
-        return Ok(false);
-    }
-    let hash = hash.to_owned();
-    let workspace = workspace.to_owned();
-    owner
-        .storage(move |store| {
-            Box::pin(async move {
-                let conn = store.connection();
-                let mut cursor: Option<String> = None;
-                loop {
-                    let mut ready_query = Query::select();
-                    ready_query
-                        .column(Alias::new("item_id"))
-                        .column(Alias::new("verified_bytes"))
-                        .from(Alias::new("weft_item_local_file"))
-                        .and_where(Expr::col(Alias::new("hash")).eq(hash.as_str()))
-                        .and_where(Expr::col(Alias::new("app_id")).eq("trove"))
-                        .and_where(Expr::col(Alias::new("workspace_id")).eq(workspace.as_str()))
-                        .and_where(Expr::col(Alias::new("status")).eq("ready"))
-                        .order_by(Alias::new("item_id"), Order::Asc)
-                        .limit(MAX_LOCAL_FILE_AUTH_BATCH);
-                    if let Some(after_id) = cursor.as_deref() {
-                        ready_query.and_where(Expr::col(Alias::new("item_id")).gt(after_id));
-                    }
-                    let rows = conn
-                        .query_all(&ready_query)
-                        .await
-                        .map_err(|error| Owner::storage_error(weft_storage::StoreError::from(error)))?;
-                    if rows.is_empty() {
-                        return Ok(false);
-                    }
-                    let batch_len = rows.len();
-                    let mut last_id = None;
-                    for row in rows {
-                        let item_id: String = row
-                            .try_get("", "item_id")
-                            .map_err(|error| Owner::storage_error(weft_storage::StoreError::from(error)))?;
-                        let verified_bytes: i64 = row
-                            .try_get("", "verified_bytes")
-                            .map_err(|error| Owner::storage_error(weft_storage::StoreError::from(error)))?;
-                        last_id = Some(item_id.clone());
-                        let Ok(uuid) = uuid::Uuid::parse_str(&item_id) else {
-                            continue;
-                        };
-                        let mut item_query = Query::select();
-                        item_query
-                            .expr(Expr::val(1i32))
-                            .from_as(Alias::new("weft_item"), Alias::new("i"))
-                            .join_as(
-                                JoinType::InnerJoin,
-                                Alias::new("weft_item_space_key"),
-                                Alias::new("k"),
-                                Expr::col((Alias::new("i"), Alias::new("space_id")))
-                                    .eq(Expr::col((Alias::new("k"), Alias::new("space_id")))),
-                            )
-                            .and_where(
-                                Expr::col((Alias::new("k"), Alias::new("app_id"))).eq("trove"),
-                            )
-                            .and_where(
-                                Expr::col((Alias::new("k"), Alias::new("workspace_id")))
-                                    .eq(workspace.as_str()),
-                            )
-                            .and_where(
-                                Expr::col((Alias::new("i"), Alias::new("item_id")))
-                                    .eq(uuid.as_bytes().to_vec()),
-                            )
-                            .and_where(Expr::col((Alias::new("i"), Alias::new("alive"))).eq(true))
-                            .and_where(Expr::col((Alias::new("i"), Alias::new("kind"))).eq("file"))
-                            .and_where(
-                                Expr::col((Alias::new("i"), Alias::new("file_hash")))
-                                    .eq(hash.as_str()),
-                            )
-                            .and_where(
-                                Expr::col((Alias::new("i"), Alias::new("file_size")))
-                                    .eq(verified_bytes),
-                            )
-                            .limit(1);
-                        let found = conn
-                            .query_one(&item_query)
-                            .await
-                            .map_err(|error| Owner::storage_error(weft_storage::StoreError::from(error)))?;
-                        if found.is_some() {
-                            return Ok(true);
-                        }
-                    }
-                    if (batch_len as u64) < MAX_LOCAL_FILE_AUTH_BATCH {
-                        return Ok(false);
-                    }
-                    cursor = last_id;
-                }
+
+    #[tokio::test]
+    async fn local_file_and_ticket_authorizers_enforce_revocation_epochs_and_derived_lineage() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let store = FileStore::open(dir.path().join("cas")).unwrap();
+        let owner = Owner::open("sqlite::memory:").await.unwrap();
+        owner.attach_files(store.clone()).unwrap();
+
+        let src_path = dir.path().join("src.jpg");
+        std::fs::write(&src_path, b"source-image-bytes").unwrap();
+        let src_manifest = store.import_file(&src_path).unwrap();
+
+        let prev_path = dir.path().join("prev.jpg");
+        std::fs::write(&prev_path, b"derived-preview-bytes").unwrap();
+        let prev_manifest = store.import_file(&prev_path).unwrap();
+
+        let space_a = ItemSpaceKey {
+            app_id: "trove".into(),
+            workspace_id: "ws-a".into(),
+        };
+        let space_b = ItemSpaceKey {
+            app_id: "trove".into(),
+            workspace_id: "ws-b".into(),
+        };
+
+        // Install publication tables and record a derived preview bound to `src_manifest` in ws-a.
+        owner
+            .storage_write(|st| {
+                Box::pin(async move {
+                    use weft_storage::sea_orm::{ConnectionTrait, Statement};
+                    let conn = st.connection();
+                    let backend = conn.get_database_backend();
+                    conn.execute_raw(Statement::from_string(
+                        backend,
+                        "CREATE TABLE IF NOT EXISTS weft_publication_scope (
+                            namespace TEXT NOT NULL,
+                            publication_scope TEXT NOT NULL,
+                            plugin_id TEXT NOT NULL,
+                            target_node TEXT NOT NULL,
+                            app_id TEXT NOT NULL,
+                            workspace_id TEXT NOT NULL,
+                            PRIMARY KEY (namespace, publication_scope)
+                        )",
+                    ))
+                    .await
+                    .map_err(|e| Owner::storage_error(weft_storage::StoreError::from(e)))?;
+                    conn.execute_raw(Statement::from_string(
+                        backend,
+                        "CREATE TABLE IF NOT EXISTS weft_publication_object (
+                            namespace TEXT NOT NULL,
+                            publication_scope TEXT NOT NULL,
+                            target_key TEXT NOT NULL,
+                            canonical_id TEXT NOT NULL,
+                            item_id TEXT NOT NULL,
+                            revision BIGINT NOT NULL,
+                            source_version TEXT NOT NULL,
+                            kind TEXT NOT NULL,
+                            file BLOB NULL,
+                            file_hash TEXT NULL,
+                            baseline BLOB NOT NULL,
+                            PRIMARY KEY (namespace, publication_scope, target_key)
+                        )",
+                    ))
+                    .await
+                    .map_err(|e| Owner::storage_error(weft_storage::StoreError::from(e)))?;
+                    Ok(())
+                })
             })
+            .await
+            .unwrap();
+
+        let created = owner
+            .item_apply(ApplyItems {
+                space: space_a.clone(),
+                command_id: "seed-a".into(),
+                expected_version: None,
+                mutations: vec![
+                    ItemMutation::Create {
+                        temp_id: "src".into(),
+                        kind: ItemContentKind::File,
+                        types: Vec::new(),
+                        title: "src.jpg".into(),
+                        properties: Default::default(),
+                        file: Some(ItemFile {
+                            hash: src_manifest.hash.clone(),
+                            size: src_manifest.size,
+                            media_type: "image/jpeg".into(),
+                        }),
+                    },
+                    ItemMutation::Create {
+                        temp_id: "prev".into(),
+                        kind: ItemContentKind::File,
+                        types: Vec::new(),
+                        title: "prev.jpg".into(),
+                        properties: Default::default(),
+                        file: Some(ItemFile {
+                            hash: prev_manifest.hash.clone(),
+                            size: prev_manifest.size,
+                            media_type: "image/jpeg".into(),
+                        }),
+                    },
+                ],
+            })
+            .await
+            .unwrap()
+            .created_items;
+        let src_item_id = created["src"].clone();
+        let prev_item_id = created["prev"].clone();
+        owner
+            .item_mark_local_ready(space_a.clone(), src_item_id.clone())
+            .await
+            .unwrap();
+        owner
+            .item_mark_local_ready(space_a.clone(), prev_item_id.clone())
+            .await
+            .unwrap();
+
+        let canonical_id = serde_json::json!({
+            "source": { "hash": src_manifest.hash, "size": src_manifest.size }
         })
-        .await
+        .to_string();
+        let prev_id_copy = prev_item_id.clone();
+        let prev_hash_copy = prev_manifest.hash.clone();
+        owner
+            .storage_write(move |st| {
+                Box::pin(async move {
+                    use weft_storage::sea_orm::{ConnectionTrait, Statement, Value};
+                    let conn = st.connection();
+                    let backend = conn.get_database_backend();
+                    conn.execute_raw(Statement::from_sql_and_values(
+                        backend,
+                        "INSERT INTO weft_publication_scope
+                         (namespace, publication_scope, plugin_id, target_node, app_id, workspace_id)
+                         VALUES (?, ?, ?, ?, ?, ?)",
+                        [
+                            Value::from("weft.media-derive"),
+                            Value::from("scope-1"),
+                            Value::from("weft.media-derive"),
+                            Value::from("node-1"),
+                            Value::from("trove"),
+                            Value::from("ws-a"),
+                        ],
+                    ))
+                    .await
+                    .map_err(|e| Owner::storage_error(weft_storage::StoreError::from(e)))?;
+                    conn.execute_raw(Statement::from_sql_and_values(
+                        backend,
+                        "INSERT INTO weft_publication_object
+                         (namespace, publication_scope, target_key, canonical_id, item_id, revision, source_version, kind, file, file_hash, baseline)
+                         VALUES (?, ?, ?, ?, ?, 1, 'v1', 'file', NULL, ?, X'00')",
+                        [
+                            Value::from("weft.media-derive"),
+                            Value::from("scope-1"),
+                            Value::from("tk-prev"),
+                            Value::from(canonical_id),
+                            Value::from(prev_id_copy),
+                            Value::from(prev_hash_copy),
+                        ],
+                    ))
+                    .await
+                    .map_err(|e| Owner::storage_error(weft_storage::StoreError::from(e)))?;
+                    Ok(())
+                })
+            })
+            .await
+            .unwrap();
+
+        // Also bind the exact same source hash in ws-b so shared CAS remains referenced there.
+        let b_created = owner
+            .item_apply(ApplyItems {
+                space: space_b.clone(),
+                command_id: "seed-b".into(),
+                expected_version: None,
+                mutations: vec![ItemMutation::Create {
+                    temp_id: "src_b".into(),
+                    kind: ItemContentKind::File,
+                    types: Vec::new(),
+                    title: "src-b.jpg".into(),
+                    properties: Default::default(),
+                    file: Some(ItemFile {
+                        hash: src_manifest.hash.clone(),
+                        size: src_manifest.size,
+                        media_type: "image/jpeg".into(),
+                    }),
+                }],
+            })
+            .await
+            .unwrap()
+            .created_items;
+        owner
+            .item_mark_local_ready(space_b.clone(), b_created["src_b"].clone())
+            .await
+            .unwrap();
+
+        let grants = Arc::new(FileWorkspaceGrants::default());
+        let grant_a = grants.issue("ws-a").unwrap();
+        let grant_b = grants.issue("ws-b").unwrap();
+        let file_auth = local_file_authorizer(owner.clone(), grants.clone());
+        let ticket_auth = local_ticket_authorizer(owner.clone(), grants.clone());
+
+        let ctx_a = ctx_with_grant("ws-a", &grant_a);
+        let ctx_b = ctx_with_grant("ws-b", &grant_b);
+
+        // Positive controls: ws-a authorizes both source and derived preview; ws-b authorizes source but NOT ws-a's preview.
+        let src_scope_a = file_auth(&ctx_a, &src_manifest.hash)
+            .await
+            .unwrap()
+            .expect("bound scope for src");
+        let prev_scope_a = file_auth(&ctx_a, &prev_manifest.hash)
+            .await
+            .unwrap()
+            .expect("bound scope for derived preview");
+        let src_scope_b = file_auth(&ctx_b, &src_manifest.hash)
+            .await
+            .unwrap()
+            .expect("bound scope for ws-b");
+        assert_eq!(
+            file_auth(&ctx_b, &prev_manifest.hash)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::PermissionDenied
+        );
+        assert!(ticket_auth(&src_manifest.hash, Some(&src_scope_a)).await);
+        assert!(ticket_auth(&prev_manifest.hash, Some(&prev_scope_a)).await);
+        assert!(ticket_auth(&src_manifest.hash, Some(&src_scope_b)).await);
+        // Unscoped tickets fail closed.
+        assert!(!ticket_auth(&src_manifest.hash, None).await);
+
+        // Delete the source item in ws-a -> BOTH source AND derived preview immediately fail closed in ws-a,
+        // while ws-b retains live access to the shared CAS source blob!
+        owner
+            .item_apply(ApplyItems {
+                space: space_a.clone(),
+                command_id: "delete-src-a".into(),
+                expected_version: None,
+                mutations: vec![ItemMutation::Delete {
+                    item: ItemRef::Id(src_item_id),
+                }],
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            file_auth(&ctx_a, &src_manifest.hash)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::PermissionDenied
+        );
+        assert_eq!(
+            file_auth(&ctx_a, &prev_manifest.hash)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::PermissionDenied
+        );
+        assert!(!ticket_auth(&src_manifest.hash, Some(&src_scope_a)).await);
+        assert!(!ticket_auth(&prev_manifest.hash, Some(&prev_scope_a)).await);
+        assert!(ticket_auth(&src_manifest.hash, Some(&src_scope_b)).await);
+
+        // Re-bind the source item in ws-a -> old ticket scopes MUST NEVER revive (durable revocation epoch bumped),
+        // while freshly authorized scopes succeed!
+        let rebound = owner
+            .item_apply(ApplyItems {
+                space: space_a.clone(),
+                command_id: "rebind-src-a".into(),
+                expected_version: None,
+                mutations: vec![ItemMutation::Create {
+                    temp_id: "src2".into(),
+                    kind: ItemContentKind::File,
+                    types: Vec::new(),
+                    title: "src2.jpg".into(),
+                    properties: Default::default(),
+                    file: Some(ItemFile {
+                        hash: src_manifest.hash.clone(),
+                        size: src_manifest.size,
+                        media_type: "image/jpeg".into(),
+                    }),
+                }],
+            })
+            .await
+            .unwrap()
+            .created_items;
+        owner
+            .item_mark_local_ready(space_a.clone(), rebound["src2"].clone())
+            .await
+            .unwrap();
+
+        assert!(
+            !ticket_auth(&src_manifest.hash, Some(&src_scope_a)).await,
+            "old source ticket scope must not revive after re-bind"
+        );
+        assert!(
+            !ticket_auth(&prev_manifest.hash, Some(&prev_scope_a)).await,
+            "old derived preview ticket scope must not revive after source re-bind"
+        );
+        let fresh_prev_scope = file_auth(&ctx_a, &prev_manifest.hash)
+            .await
+            .unwrap()
+            .expect("fresh preview scope after re-bind");
+        assert!(ticket_auth(&prev_manifest.hash, Some(&fresh_prev_scope)).await);
+
+        // Revoking grant_a immediately fails closed on the freshly authorized ticket scope.
+        assert!(grants.revoke_token(&grant_a).is_some());
+        assert!(!ticket_auth(&prev_manifest.hash, Some(&fresh_prev_scope)).await);
+        assert_eq!(
+            file_auth(&ctx_a, &prev_manifest.hash)
+                .await
+                .unwrap_err()
+                .code,
+            ErrorCode::PermissionDenied
+        );
+        assert!(ticket_auth(&src_manifest.hash, Some(&src_scope_b)).await);
+
+        owner.close().await.unwrap();
+    }
 }

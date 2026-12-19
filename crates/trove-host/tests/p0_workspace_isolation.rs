@@ -45,7 +45,7 @@ use trove_management::{
 use weft_core::{
     CancellationToken, ErrorCode,
     client::Client,
-    files::FileClient,
+    files::{FileClient, FileRemote},
     items::{GetItem, ItemQuery, ItemSpaceKey, QueryItems},
     lan::{LanConfig, serve_lan_service},
     peer::{PeerScope, PeerService},
@@ -357,7 +357,10 @@ async fn remote_workspace_router_enforces_cross_workspace_isolation_and_leaves_w
         TOKEN,
     )
     .expect("lan config");
-    let lan_cfg = host.files().with_lan_files(lan_cfg).expect("with_lan_files");
+    let lan_cfg = host
+        .files()
+        .with_lan_files(lan_cfg, "trove", WS_A)
+        .expect("with_lan_files");
 
     let router = platform_router_for_workspace(owner.clone(), WS_A, Arc::new(|_| Ok(())));
     let router = PeerService::new(
@@ -1324,6 +1327,718 @@ async fn local_platform_uds_grant_and_revocation_enforced_across_item_search_and
     ws_header_client.close().await;
     grant_only_client.close().await;
     grant_client.close().await;
+    tokio::time::timeout(DEADLINE, host.close())
+        .await
+        .expect("host close timeout")
+        .expect("host clean close");
+}
+
+async fn send_tls_file_http(
+    http: &connectrpc::client::HttpClient,
+    base_url: &str,
+    method: http::Method,
+    path: &str,
+    headers: &[(&str, &str)],
+) -> (StatusCode, bytes::Bytes) {
+    use connectrpc::client::ClientTransport;
+    let uri: Uri = format!("{base_url}{path}").parse().expect("valid uri");
+    let mut builder = Request::builder().method(method).uri(uri);
+    for (k, v) in headers {
+        builder = builder.header(*k, *v);
+    }
+    let req = builder
+        .body(
+            Empty::<bytes::Bytes>::new()
+                .map_err(|never| match never {})
+                .boxed(),
+        )
+        .expect("build http request");
+    let resp = http.send(req).await.expect("send file http request");
+    let status = resp.status();
+    let body = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect response body")
+        .to_bytes();
+    (status, body)
+}
+
+async fn send_uds_file_http(
+    client: &Client,
+    method: http::Method,
+    path: &str,
+) -> (StatusCode, bytes::Bytes) {
+    use connectrpc::client::ClientTransport;
+    let (transport, config) = client.connection().expect("UDS connection");
+    let base = config.base_uri();
+    let uri = Uri::builder()
+        .scheme(base.scheme().cloned().expect("scheme"))
+        .authority(base.authority().cloned().expect("authority"))
+        .path_and_query(path)
+        .build()
+        .expect("uds file uri");
+    let mut req = Request::builder()
+        .method(method)
+        .uri(uri)
+        .body(
+            Empty::<bytes::Bytes>::new()
+                .map_err(|never| match never {})
+                .boxed(),
+        )
+        .expect("uds http request");
+    *req.headers_mut() = config.default_headers().clone();
+    let resp = transport.send(req).await.expect("send uds file http");
+    let status = resp.status();
+    let body = resp
+        .into_body()
+        .collect()
+        .await
+        .expect("collect uds response body")
+        .to_bytes();
+    (status, body)
+}
+
+async fn assert_file_service_denied(files: &FileClient, hash: &str, label: &str) {
+    use weft_core::files::FileError;
+    let err = files
+        .manifest(hash)
+        .await
+        .expect_err(&format!("{label}: manifest must be denied"));
+    assert!(
+        matches!(err, FileError::Remote(ref e) if e.code == ErrorCode::PermissionDenied),
+        "{label}: expected PermissionDenied on manifest, got {err:?}"
+    );
+    let err = files
+        .manifest_page(hash, 0)
+        .await
+        .expect_err(&format!("{label}: manifest_page must be denied"));
+    assert!(
+        matches!(err, FileError::Remote(ref e) if e.code == ErrorCode::PermissionDenied),
+        "{label}: expected PermissionDenied on manifest_page, got {err:?}"
+    );
+    let err = files
+        .chunk(hash, 0)
+        .await
+        .expect_err(&format!("{label}: chunk must be denied"));
+    assert!(
+        matches!(err, FileError::Remote(ref e) if e.code == ErrorCode::PermissionDenied),
+        "{label}: expected PermissionDenied on chunk, got {err:?}"
+    );
+    let err = files
+        .open_read(hash, 60)
+        .await
+        .err()
+        .unwrap_or_else(|| panic!("{label}: open_read must be denied"));
+    assert!(
+        matches!(err, FileError::Remote(ref e) if e.code == ErrorCode::PermissionDenied),
+        "{label}: expected PermissionDenied on open_read, got {err:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn nas_dual_workspace_shared_cas_revocation_and_unused_ticket_non_revival() {
+    use weft_core::lan::{AccessConfig, serve_ssh_loopback_service};
+
+    let dir = tempfile::tempdir_in("/tmp").expect("tempdir");
+    let root = dir.path().canonicalize().expect("canonicalize");
+    let host = TroveHost::initialize(host_config(root.join("host")))
+        .await
+        .expect("init host");
+    let owner = host.files().owner();
+    let file_store = host.files().files().store();
+
+    // Multi-chunk shared CAS blob bound in BOTH Workspace A and Workspace B.
+    let shared_bytes: Vec<u8> = (0..(weft_core::files::CHUNK_SIZE + 513))
+        .map(|n| (n % 251) as u8)
+        .collect();
+    let src_path = root.join("shared.bin");
+    std::fs::write(&src_path, &shared_bytes).expect("write shared blob");
+    let shared_store = file_store.clone();
+    let shared_manifest = tokio::task::spawn_blocking(move || shared_store.import_file(&src_path))
+        .await
+        .expect("import join")
+        .expect("import shared blob");
+
+    let bind_file = |workspace: &'static str, cmd: &'static str, title: &'static str| {
+        let owner = owner.clone();
+        let manifest = shared_manifest.clone();
+        async move {
+            let lib = Library::local(owner.clone(), workspace);
+            let created = lib
+                .apply(
+                    cmd.into(),
+                    None,
+                    vec![ItemMutation::Create {
+                        temp_id: "f".into(),
+                        kind: ItemContentKind::File,
+                        types: vec![FILE_TYPE.into()],
+                        title: title.into(),
+                        properties: Default::default(),
+                        file: Some(ItemFile {
+                            hash: manifest.hash,
+                            size: manifest.size,
+                            media_type: "application/octet-stream".into(),
+                        }),
+                    }],
+                )
+                .await
+                .expect("create file item")
+                .created_items;
+            let file_id = created["f"].clone();
+            owner
+                .item_mark_local_ready(lib.space(), file_id.clone())
+                .await
+                .expect("mark file ready");
+            file_id
+        }
+    };
+
+    let item_a_id = bind_file(WS_A, "bind-shared-a", "shared-a.bin").await;
+    let _item_b_id = bind_file(WS_B, "bind-shared-b", "shared-b.bin").await;
+
+    // Serve Workspace A and Workspace B over real NAS-style `serve_lan_service` using `with_workspace_files`,
+    // plus Workspace A over authenticated SSH-loopback (`AccessConfig::with_workspace_files`).
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).expect("self-signed cert");
+    let cert_pem = cert.pem();
+    let key_pem = signing_key.serialize_pem();
+    let token_a = "nas-shared-cas-workspace-a-token-0123456789abcdef";
+    let token_b = "nas-shared-cas-workspace-b-token-0123456789abcdef";
+
+    let lan_a = LanConfig::from_pem(cert_pem.as_bytes(), key_pem.as_bytes(), token_a)
+        .expect("lan_a")
+        .with_workspace_files(file_store.clone(), owner.clone(), "trove", WS_A);
+    let lan_b = LanConfig::from_pem(cert_pem.as_bytes(), key_pem.as_bytes(), token_b)
+        .expect("lan_b")
+        .with_workspace_files(file_store.clone(), owner.clone(), "trove", WS_B);
+    let loopback_a = AccessConfig::new(token_a)
+        .expect("loopback_a")
+        .with_workspace_files(file_store.clone(), owner.clone(), "trove", WS_A);
+
+    let listener_a = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url_a = format!("https://{}", listener_a.local_addr().unwrap());
+    let listener_b = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url_b = format!("https://{}", listener_b.local_addr().unwrap());
+    let listener_loop = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url_loop = format!("http://{}", listener_loop.local_addr().unwrap());
+
+    let stop = CancellationToken::new();
+    let server_a = tokio::spawn(serve_lan_service(
+        listener_a,
+        weft_core::rpc::configured_service(platform_router_for_workspace(
+            owner.clone(),
+            WS_A,
+            Arc::new(|_| Ok(())),
+        )),
+        stop.clone(),
+        lan_a,
+    ));
+    let server_b = tokio::spawn(serve_lan_service(
+        listener_b,
+        weft_core::rpc::configured_service(platform_router_for_workspace(
+            owner.clone(),
+            WS_B,
+            Arc::new(|_| Ok(())),
+        )),
+        stop.clone(),
+        lan_b,
+    ));
+    let server_loop = tokio::spawn(serve_ssh_loopback_service(
+        listener_loop,
+        weft_core::rpc::configured_service(platform_router_for_workspace(
+            owner.clone(),
+            WS_A,
+            Arc::new(|_| Ok(())),
+        )),
+        stop.clone(),
+        loopback_a,
+    ));
+
+    let client_a = Client::peer(&url_a, &cert_pem, token_a).expect("client_a");
+    let (ta, ca) = client_a.connection().unwrap();
+    let files_a = FileClient::new(ta, ca);
+    let client_b = Client::peer(&url_b, &cert_pem, token_b).expect("client_b");
+    let (tb, cb) = client_b.connection().unwrap();
+    let files_b = FileClient::new(tb, cb);
+    let client_loop = Client::authenticated_loopback(&url_loop, token_a).expect("client_loop");
+    let (tl, cl) = client_loop.connection().unwrap();
+    let files_loop = FileClient::new(tl, cl);
+
+    let tls_http = weft_core::lan::http_client(&cert_pem).expect("tls http client");
+    let plain_http = connectrpc::client::HttpClient::plaintext();
+
+    // 1. Positive controls on Workspace A (TLS + SSH-loopback) and Workspace B (TLS).
+    assert_eq!(
+        files_a.manifest(&shared_manifest.hash).await.unwrap(),
+        shared_manifest
+    );
+    assert_eq!(
+        files_a.chunk(&shared_manifest.hash, 0).await.unwrap(),
+        shared_bytes[..weft_core::files::CHUNK_SIZE]
+    );
+    let t_a = files_a.open_read(&shared_manifest.hash, 120).await.unwrap();
+    let t_a_unused = files_a.open_read(&shared_manifest.hash, 120).await.unwrap();
+    let t_loop = files_loop
+        .open_read(&shared_manifest.hash, 120)
+        .await
+        .unwrap();
+    let t_loop_unused = files_loop
+        .open_read(&shared_manifest.hash, 120)
+        .await
+        .unwrap();
+
+    let (status, body) =
+        send_tls_file_http(&tls_http, &url_a, http::Method::GET, &t_a.path, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), shared_bytes.as_slice());
+    let (status, _) =
+        send_tls_file_http(&tls_http, &url_a, http::Method::HEAD, &t_a.path, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+
+    let (status, body) =
+        send_tls_file_http(&plain_http, &url_loop, http::Method::GET, &t_loop.path, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), shared_bytes.as_slice());
+
+    assert_eq!(
+        files_b.manifest(&shared_manifest.hash).await.unwrap(),
+        shared_manifest
+    );
+    let t_b = files_b.open_read(&shared_manifest.hash, 120).await.unwrap();
+    let (status, body) =
+        send_tls_file_http(&tls_http, &url_b, http::Method::GET, &t_b.path, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), shared_bytes.as_slice());
+
+    // 2. Delete Workspace A's binding while Workspace B retains the exact same CAS blob!
+    Library::local(owner.clone(), WS_A)
+        .apply(
+            "revoke-shared-a".into(),
+            None,
+            vec![ItemMutation::Delete {
+                item: ItemRef::Id(item_a_id),
+            }],
+        )
+        .await
+        .expect("delete ws-a file item");
+
+    // Workspace A (both TLS and SSH-loopback) immediately fails closed on FileService and old tickets!
+    assert_file_service_denied(&files_a, &shared_manifest.hash, "ws-a TLS after delete").await;
+    assert_file_service_denied(
+        &files_loop,
+        &shared_manifest.hash,
+        "ws-a SSH-loopback after delete",
+    )
+    .await;
+    assert_eq!(
+        send_tls_file_http(&tls_http, &url_a, http::Method::GET, &t_a.path, &[])
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send_tls_file_http(&tls_http, &url_a, http::Method::HEAD, &t_a.path, &[])
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send_tls_file_http(&plain_http, &url_loop, http::Method::GET, &t_loop.path, &[])
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send_tls_file_http(&plain_http, &url_loop, http::Method::HEAD, &t_loop.path, &[])
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+
+    // Workspace B STILL reads the exact same CAS blob cleanly via FileService AND FileHttp!
+    assert_eq!(
+        files_b.manifest(&shared_manifest.hash).await.unwrap(),
+        shared_manifest
+    );
+    let (status, body) =
+        send_tls_file_http(&tls_http, &url_b, http::Method::GET, &t_b.path, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), shared_bytes.as_slice());
+    let (status, _) =
+        send_tls_file_http(&tls_http, &url_b, http::Method::HEAD, &t_b.path, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+
+    // 3. Re-bind the exact same CAS blob in Workspace A -> previously unused revoked tickets
+    //    MUST NOT revive (durable revocation epoch), while freshly minted tickets work!
+    let _rebound_a = bind_file(WS_A, "rebind-shared-a", "shared-a-rebound.bin").await;
+    assert_eq!(
+        send_tls_file_http(&tls_http, &url_a, http::Method::GET, &t_a_unused.path, &[])
+            .await
+            .0,
+        StatusCode::FORBIDDEN,
+        "unused revoked TLS ticket must never revive after re-bind"
+    );
+    assert_eq!(
+        send_tls_file_http(&tls_http, &url_a, http::Method::HEAD, &t_a_unused.path, &[])
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send_tls_file_http(
+            &plain_http,
+            &url_loop,
+            http::Method::GET,
+            &t_loop_unused.path,
+            &[]
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN,
+        "unused revoked SSH-loopback ticket must never revive after re-bind"
+    );
+
+    let t_a_fresh = files_a.open_read(&shared_manifest.hash, 120).await.unwrap();
+    let (status, body) =
+        send_tls_file_http(&tls_http, &url_a, http::Method::GET, &t_a_fresh.path, &[]).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), shared_bytes.as_slice());
+
+    client_a.close().await;
+    client_b.close().await;
+    client_loop.close().await;
+    stop.cancel();
+    let _ = server_a.await;
+    let _ = server_b.await;
+    let _ = server_loop.await;
+    tokio::time::timeout(DEADLINE, host.close())
+        .await
+        .expect("host close timeout")
+        .expect("host clean close");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn derived_preview_revocation_and_unused_ticket_non_revival_over_nas_lan_and_local_uds() {
+    let dir = tempfile::tempdir_in("/tmp").expect("tempdir");
+    let root = dir.path().canonicalize().expect("canonicalize");
+    let host = TroveHost::initialize(host_config(root.join("host")))
+        .await
+        .expect("init host");
+    let owner = host.files().owner();
+    let file_store = host.files().files().store();
+
+    let src_bytes = b"original-source-photo-payload".to_vec();
+    let prev_bytes = b"derived-preview-webp-payload".to_vec();
+    let src_path = root.join("orig.jpg");
+    let prev_path = root.join("preview.webp");
+    std::fs::write(&src_path, &src_bytes).unwrap();
+    std::fs::write(&prev_path, &prev_bytes).unwrap();
+
+    let store_import = file_store.clone();
+    let (src_manifest, prev_manifest) = tokio::task::spawn_blocking(move || {
+        (
+            store_import.import_file(&src_path).unwrap(),
+            store_import.import_file(&prev_path).unwrap(),
+        )
+    })
+    .await
+    .unwrap();
+
+    let lib_a = Library::local(owner.clone(), WS_A);
+    let created = lib_a
+        .apply(
+            "seed-source-and-preview".into(),
+            None,
+            vec![
+                ItemMutation::Create {
+                    temp_id: "src".into(),
+                    kind: ItemContentKind::File,
+                    types: vec![FILE_TYPE.into()],
+                    title: "orig.jpg".into(),
+                    properties: Default::default(),
+                    file: Some(ItemFile {
+                        hash: src_manifest.hash.clone(),
+                        size: src_manifest.size,
+                        media_type: "image/jpeg".into(),
+                    }),
+                },
+                ItemMutation::Create {
+                    temp_id: "prev".into(),
+                    kind: ItemContentKind::File,
+                    types: vec![FILE_TYPE.into()],
+                    title: "preview.webp".into(),
+                    properties: Default::default(),
+                    file: Some(ItemFile {
+                        hash: prev_manifest.hash.clone(),
+                        size: prev_manifest.size,
+                        media_type: "image/webp".into(),
+                    }),
+                },
+            ],
+        )
+        .await
+        .unwrap()
+        .created_items;
+    let src_item_id = created["src"].clone();
+    let prev_item_id = created["prev"].clone();
+    owner
+        .item_mark_local_ready(lib_a.space(), src_item_id.clone())
+        .await
+        .unwrap();
+    owner
+        .item_mark_local_ready(lib_a.space(), prev_item_id.clone())
+        .await
+        .unwrap();
+
+    // Link derived preview item -> source item hash/size in weft_publication_scope/object
+    // matching production `weft.media-derive` lineage metadata.
+    let canonical_id = serde_json::json!({
+        "source": { "hash": src_manifest.hash, "size": src_manifest.size }
+    })
+    .to_string();
+    let prev_id_copy = prev_item_id.clone();
+    let prev_hash_copy = prev_manifest.hash.clone();
+    owner
+        .storage_write(move |st| {
+            Box::pin(async move {
+                use weft_core::service::Owner;
+                use weft_storage::sea_orm::{ConnectionTrait, Statement, Value};
+                let conn = st.connection();
+                let backend = conn.get_database_backend();
+                conn.execute_raw(Statement::from_sql_and_values(
+                    backend,
+                    "INSERT INTO weft_publication_scope
+                     (namespace, publication_scope, plugin_id, target_node, app_id, workspace_id)
+                     VALUES (?, ?, ?, ?, ?, ?)",
+                    [
+                        Value::from("weft.media-derive"),
+                        Value::from("derive-scope-a"),
+                        Value::from("weft.media-derive"),
+                        Value::from("node-nas"),
+                        Value::from("trove"),
+                        Value::from(WS_A),
+                    ],
+                ))
+                .await
+                .map_err(|e| Owner::storage_error(weft_storage::StoreError::from(e)))?;
+                conn.execute_raw(Statement::from_sql_and_values(
+                    backend,
+                    "INSERT INTO weft_publication_object
+                     (namespace, publication_scope, target_key, canonical_id, item_id, revision, source_version, kind, file, file_hash, baseline)
+                     VALUES (?, ?, ?, ?, ?, 1, 'v1', 'file', NULL, ?, X'00')",
+                    [
+                        Value::from("weft.media-derive"),
+                        Value::from("derive-scope-a"),
+                        Value::from("derived-preview-key"),
+                        Value::from(canonical_id),
+                        Value::from(prev_id_copy),
+                        Value::from(prev_hash_copy),
+                    ],
+                ))
+                .await
+                .map_err(|e| Owner::storage_error(weft_storage::StoreError::from(e)))?;
+                Ok(())
+            })
+        })
+        .await
+        .expect("record derived preview lineage");
+
+    // Start BOTH NAS-style LAN TLS listener AND local daemon UDS listener on the same host!
+    let rcgen::CertifiedKey { cert, signing_key } =
+        rcgen::generate_simple_self_signed(vec!["127.0.0.1".into()]).unwrap();
+    let cert_pem = cert.pem();
+    let lan_cfg = LanConfig::from_pem(
+        cert_pem.as_bytes(),
+        signing_key.serialize_pem().as_bytes(),
+        TOKEN,
+    )
+    .unwrap()
+    .with_workspace_files(file_store.clone(), owner.clone(), "trove", WS_A);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("https://{}", listener.local_addr().unwrap());
+    let stop = CancellationToken::new();
+    let server = tokio::spawn(serve_lan_service(
+        listener,
+        weft_core::rpc::configured_service(platform_router_for_workspace(
+            owner.clone(),
+            WS_A,
+            Arc::new(|_| Ok(())),
+        )),
+        stop.clone(),
+        lan_cfg,
+    ));
+
+    let endpoints = host.listen().expect("listen local daemon UDS");
+    let grant_a = issue_local_file_grant(&endpoints.management, WS_A)
+        .await
+        .expect("issue local file grant");
+    let uds_client = Client::unix_with_headers(
+        endpoints.platform.to_str().unwrap(),
+        file_grant_headers(WS_A, &grant_a).unwrap(),
+    )
+    .expect("uds client");
+    let (tu, cu) = uds_client.connection().unwrap();
+    let uds_files = FileClient::new(tu, cu);
+
+    let lan_client = Client::peer(&base_url, &cert_pem, TOKEN).unwrap();
+    let (tl, cl) = lan_client.connection().unwrap();
+    let lan_files = FileClient::new(tl, cl);
+    let tls_http = weft_core::lan::http_client(&cert_pem).unwrap();
+
+    // 1. Positive controls: BOTH NAS LAN and local UDS serve the derived preview while source is live.
+    let lan_prev_used = lan_files.open_read(&prev_manifest.hash, 120).await.unwrap();
+    let lan_prev_unused = lan_files.open_read(&prev_manifest.hash, 120).await.unwrap();
+    let uds_prev_used = uds_files.open_read(&prev_manifest.hash, 120).await.unwrap();
+    let uds_prev_unused = uds_files.open_read(&prev_manifest.hash, 120).await.unwrap();
+
+    let (status, body) = send_tls_file_http(
+        &tls_http,
+        &base_url,
+        http::Method::GET,
+        &lan_prev_used.path,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), prev_bytes.as_slice());
+
+    let (status, body) =
+        send_uds_file_http(&uds_client, http::Method::GET, &uds_prev_used.path).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), prev_bytes.as_slice());
+
+    // 2. Delete ONLY the original source Item (leaving the derived preview File Item untouched!).
+    //    BOTH NAS LAN and local daemon UDS must immediately deny the derived preview hash AND revoke tickets!
+    lib_a
+        .apply(
+            "delete-original-source".into(),
+            None,
+            vec![ItemMutation::Delete {
+                item: ItemRef::Id(src_item_id),
+            }],
+        )
+        .await
+        .expect("delete source item");
+
+    assert_file_service_denied(
+        &lan_files,
+        &prev_manifest.hash,
+        "LAN derived preview after source delete",
+    )
+    .await;
+    assert_file_service_denied(
+        &uds_files,
+        &prev_manifest.hash,
+        "UDS derived preview after source delete",
+    )
+    .await;
+    assert_eq!(
+        send_tls_file_http(
+            &tls_http,
+            &base_url,
+            http::Method::GET,
+            &lan_prev_used.path,
+            &[],
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send_tls_file_http(
+            &tls_http,
+            &base_url,
+            http::Method::HEAD,
+            &lan_prev_used.path,
+            &[],
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send_uds_file_http(&uds_client, http::Method::GET, &uds_prev_used.path)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        send_uds_file_http(&uds_client, http::Method::HEAD, &uds_prev_used.path)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+
+    // 3. Re-bind the source Item in Workspace A -> previously unused preview tickets on BOTH LAN and UDS
+    //    MUST remain permanently revoked (non-revival), while fresh preview tickets succeed!
+    let rebound = lib_a
+        .apply(
+            "rebind-original-source".into(),
+            None,
+            vec![ItemMutation::Create {
+                temp_id: "src2".into(),
+                kind: ItemContentKind::File,
+                types: vec![FILE_TYPE.into()],
+                title: "orig-rebound.jpg".into(),
+                properties: Default::default(),
+                file: Some(ItemFile {
+                    hash: src_manifest.hash.clone(),
+                    size: src_manifest.size,
+                    media_type: "image/jpeg".into(),
+                }),
+            }],
+        )
+        .await
+        .unwrap()
+        .created_items;
+    owner
+        .item_mark_local_ready(lib_a.space(), rebound["src2"].clone())
+        .await
+        .unwrap();
+
+    assert_eq!(
+        send_tls_file_http(
+            &tls_http,
+            &base_url,
+            http::Method::GET,
+            &lan_prev_unused.path,
+            &[],
+        )
+        .await
+        .0,
+        StatusCode::FORBIDDEN,
+        "unused revoked LAN derived preview ticket must not revive"
+    );
+    assert_eq!(
+        send_uds_file_http(&uds_client, http::Method::GET, &uds_prev_unused.path)
+            .await
+            .0,
+        StatusCode::FORBIDDEN,
+        "unused revoked UDS derived preview ticket must not revive"
+    );
+
+    let lan_prev_fresh = lan_files.open_read(&prev_manifest.hash, 120).await.unwrap();
+    let uds_prev_fresh = uds_files.open_read(&prev_manifest.hash, 120).await.unwrap();
+    let (status, body) = send_tls_file_http(
+        &tls_http,
+        &base_url,
+        http::Method::GET,
+        &lan_prev_fresh.path,
+        &[],
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), prev_bytes.as_slice());
+    let (status, body) =
+        send_uds_file_http(&uds_client, http::Method::GET, &uds_prev_fresh.path).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.as_ref(), prev_bytes.as_slice());
+
+    lan_client.close().await;
+    uds_client.close().await;
+    stop.cancel();
+    let _ = server.await;
     tokio::time::timeout(DEADLINE, host.close())
         .await
         .expect("host close timeout")

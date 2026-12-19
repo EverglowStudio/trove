@@ -146,7 +146,11 @@ impl Server {
                 TOKEN,
             )
             .unwrap();
-            let config = f.target.files().with_lan_files(config).unwrap();
+            let config = f
+                .target
+                .files()
+                .with_lan_files(config, "trove", "p25")
+                .unwrap();
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
             let url = format!("https://{}", listener.local_addr().unwrap());
             let task = tokio::spawn(weft_core::lan::serve_lan_service(

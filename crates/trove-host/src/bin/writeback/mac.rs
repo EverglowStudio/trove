@@ -17,9 +17,270 @@ use tokio_util::sync::CancellationToken;
 use tracing::instrument::WithSubscriber;
 use trove_host::TroveHost;
 use weft_core::{
-    items::ItemSpaceKey,
+    ConnectError,
+    file_http::TicketAuthorizer,
+    files::FileScopeAuthorizer,
+    items::{FileHashAuthorization, ItemSpaceKey},
     peer::{PeerScope, PeerService},
 };
+use weft_writeback::Phase;
+
+fn is_hex_64(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum WritebackTicketScope {
+    Workspace {
+        app_id: String,
+        workspace_id: String,
+        space_epoch: String,
+        lineage: Vec<(String, u64)>,
+    },
+    MountReceipt {
+        app_id: String,
+        workspace_id: String,
+        mount_id: String,
+        session_id: String,
+    },
+    CaptureReceipt {
+        app_id: String,
+        workspace_id: String,
+        command_id: String,
+    },
+}
+
+async fn find_pending_mount_writeback_session(
+    host: &Arc<TroveHost>,
+    space: &ItemSpaceKey,
+    mount_id: &str,
+    hash: &str,
+    expected_session: Option<&str>,
+) -> std::result::Result<Option<String>, ConnectError> {
+    let owner_id = host.files().owner().identity().to_owned();
+    let mut after = String::new();
+    loop {
+        let page = match host.files().writeback_page(after.clone(), 128).await {
+            Ok(page) => page,
+            Err(weft_file_host::Error::Conflict) => return Ok(None),
+            Err(weft_file_host::Error::Closed) => {
+                return Err(ConnectError::unavailable("writeback host is closed"));
+            }
+            Err(_) => {
+                return Err(ConnectError::internal(
+                    "failed to inspect writeback receipts",
+                ));
+            }
+        };
+        if page.mount_id != mount_id || page.space != *space || page.source_node_id != owner_id {
+            return Ok(None);
+        }
+        for snapshot in &page.entries {
+            if snapshot.request.space != *space || snapshot.phase != Phase::Published {
+                continue;
+            }
+            if let Some(session_id) = expected_session
+                && snapshot.request.session_id != session_id
+            {
+                continue;
+            }
+            let Some(pending) = snapshot.pending.as_ref() else {
+                continue;
+            };
+            if pending.remote_acknowledged {
+                continue;
+            }
+            if let Ok(Some(receipt)) = snapshot.published_receipt()
+                && receipt.file.hash == hash
+            {
+                return Ok(Some(snapshot.request.session_id.clone()));
+            }
+        }
+        if page.exhausted || page.through.is_empty() || page.through <= after {
+            return Ok(None);
+        }
+        after = page.through;
+    }
+}
+
+async fn find_pending_capture_writeback_command(
+    host: &Arc<TroveHost>,
+    space: &ItemSpaceKey,
+    hash: &str,
+    expected_command: Option<&str>,
+) -> std::result::Result<Option<String>, ConnectError> {
+    let store = host.management().store.clone();
+    let mut after = String::new();
+    loop {
+        let page = store
+            .pending_capture_writebacks(space, &after, 128)
+            .await
+            .map_err(|_| ConnectError::internal("failed to inspect capture writebacks"))?;
+        for (command_id, receipt) in page.entries {
+            if let Some(expected) = expected_command
+                && command_id != expected
+            {
+                continue;
+            }
+            if receipt.file.hash == hash {
+                return Ok(Some(command_id));
+            }
+        }
+        let Some(next) = page.next else {
+            return Ok(None);
+        };
+        if next <= after {
+            return Ok(None);
+        }
+        after = next;
+    }
+}
+
+/// Strictly scope the Mac writeback LAN listener to `space` and `mount_id`:
+/// allow ONLY blobs bound to (1) a live Ready File Item or live derived-media
+/// lineage in `space`, (2) an unacknowledged published mount writeback receipt
+/// for `(space, mount_id)`, or (3) an unacknowledged published browser-capture
+/// writeback receipt in `space`.
+fn writeback_file_authorizers(
+    host: Arc<TroveHost>,
+    space: ItemSpaceKey,
+    mount_id: String,
+) -> (FileScopeAuthorizer, TicketAuthorizer) {
+    let rpc_host = host.clone();
+    let rpc_space = space.clone();
+    let rpc_mount_id = mount_id.clone();
+    let authorize: FileScopeAuthorizer = Arc::new(move |_ctx, hash| {
+        let host = rpc_host.clone();
+        let space = rpc_space.clone();
+        let mount_id = rpc_mount_id.clone();
+        let hash = hash.to_owned();
+        Box::pin(async move {
+            if !is_hex_64(&hash) {
+                return Err(ConnectError::invalid_argument(
+                    "hash must be 64 lowercase hexadecimal characters",
+                ));
+            }
+            let owner = host.files().owner();
+            let scope = if let Some(auth) = owner
+                .authorize_ready_file_hash(space.clone(), hash.clone())
+                .await?
+            {
+                WritebackTicketScope::Workspace {
+                    app_id: space.app_id,
+                    workspace_id: space.workspace_id,
+                    space_epoch: auth.space_epoch,
+                    lineage: auth.lineage,
+                }
+            } else if let Some(session_id) =
+                find_pending_mount_writeback_session(&host, &space, &mount_id, &hash, None).await?
+            {
+                WritebackTicketScope::MountReceipt {
+                    app_id: space.app_id,
+                    workspace_id: space.workspace_id,
+                    mount_id,
+                    session_id,
+                }
+            } else if let Some(command_id) =
+                find_pending_capture_writeback_command(&host, &space, &hash, None).await?
+            {
+                WritebackTicketScope::CaptureReceipt {
+                    app_id: space.app_id,
+                    workspace_id: space.workspace_id,
+                    command_id,
+                }
+            } else {
+                return Err(ConnectError::permission_denied(
+                    "blob is not authorized for this writeback workspace",
+                ));
+            };
+            let encoded = serde_json::to_string(&scope)
+                .map_err(|_| ConnectError::internal("failed to encode writeback ticket scope"))?;
+            Ok(Some(encoded))
+        })
+    });
+
+    let ticket_authorizer: TicketAuthorizer = Arc::new(move |hash, bound_scope| {
+        let host = host.clone();
+        let space = space.clone();
+        let mount_id = mount_id.clone();
+        let parsed =
+            bound_scope.and_then(|raw| serde_json::from_str::<WritebackTicketScope>(raw).ok());
+        let hash = hash.to_owned();
+        Box::pin(async move {
+            let Some(bound) = parsed else {
+                return false;
+            };
+            if !is_hex_64(&hash) {
+                return false;
+            }
+            match bound {
+                WritebackTicketScope::Workspace {
+                    app_id,
+                    workspace_id,
+                    space_epoch,
+                    lineage,
+                } => {
+                    if app_id != space.app_id || workspace_id != space.workspace_id {
+                        return false;
+                    }
+                    let expected = FileHashAuthorization {
+                        space_epoch,
+                        lineage,
+                    };
+                    host.files()
+                        .owner()
+                        .verify_file_hash_authorization(space, hash, expected)
+                        .await
+                        .unwrap_or(false)
+                }
+                WritebackTicketScope::MountReceipt {
+                    app_id,
+                    workspace_id,
+                    mount_id: bound_mount,
+                    session_id,
+                } => {
+                    if app_id != space.app_id
+                        || workspace_id != space.workspace_id
+                        || bound_mount != mount_id
+                    {
+                        return false;
+                    }
+                    find_pending_mount_writeback_session(
+                        &host,
+                        &space,
+                        &mount_id,
+                        &hash,
+                        Some(&session_id),
+                    )
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some()
+                }
+                WritebackTicketScope::CaptureReceipt {
+                    app_id,
+                    workspace_id,
+                    command_id,
+                } => {
+                    if app_id != space.app_id || workspace_id != space.workspace_id {
+                        return false;
+                    }
+                    find_pending_capture_writeback_command(&host, &space, &hash, Some(&command_id))
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some()
+                }
+            }
+        })
+    });
+
+    (authorize, ticket_authorizer)
+}
 
 #[derive(Default)]
 struct Admission {
@@ -65,7 +326,11 @@ impl MacRole {
             { return Err(mismatch()); }
             let input = config.clone();
             let lan = tokio::task::spawn_blocking(move || input.lan()).await??;
-            let lan = host.files().with_lan_files(lan)?;
+            let (authorize, ticket_authorizer) =
+                writeback_file_authorizers(host.clone(), space.clone(), mount_id.clone());
+            let lan = host
+                .files()
+                .with_lan_files_authorized(lan, authorize, ticket_authorizer)?;
             let peer = PeerService::new(host.files().owner(), PeerScope {
                 app_id: space.app_id.clone(), workspace_id: space.workspace_id.clone(),
             }).map_err(|_| mismatch())?;

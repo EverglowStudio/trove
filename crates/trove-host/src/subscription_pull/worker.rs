@@ -1,9 +1,9 @@
 use super::*;
 use receiver::{cas_error, file_error};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, Mutex},
 };
 use tokio::{io::AsyncWriteExt, net::TcpListener};
 use tokio_util::sync::CancellationToken;
@@ -20,9 +20,10 @@ use trove_management::{
 };
 use weft_core::{
     ErrorCode,
-    files::{FileStore, Manifest},
+    file_http::TicketAuthorizer,
+    files::{FileScopeAuthorizer, FileStore, Manifest},
     items::ItemFile,
-    lan::LanConfig,
+    lan::{LanConfig, LanFileAccess},
     managed_files::ManagedFiles,
     peer::PeerService,
     service::Owner,
@@ -36,14 +37,128 @@ const PROVIDER_TIMEOUT: Duration = Duration::from_secs(300);
 #[cfg(test)]
 mod tests;
 
+fn is_hex_64(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+#[derive(Default)]
+struct ActiveStagedState {
+    next_id: u64,
+    active: HashMap<u64, String>,
+}
+
+/// Strictly tracks only the CAS hashes currently staged for an in-flight
+/// delegated delivery attempt. Each staged delivery gets a monotonic `staging_id`
+/// bound into any issued `FileHttp` ticket so releasing or cancelling the guard
+/// immediately revokes both `FileService` and `FileHttp` access with no revival.
+#[derive(Default)]
+struct ActiveStagedHashes {
+    state: Mutex<ActiveStagedState>,
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct BoundStagedScope {
+    staging_id: u64,
+    hash: String,
+}
+
+struct StagedHashGuard {
+    registry: Arc<ActiveStagedHashes>,
+    id: u64,
+}
+
+impl Drop for StagedHashGuard {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.registry.state.lock() {
+            state.active.remove(&self.id);
+        }
+    }
+}
+
+impl ActiveStagedHashes {
+    fn admit(self: &Arc<Self>, hash: String) -> StagedHashGuard {
+        let mut state = self.state.lock().expect("active staged hashes");
+        state.next_id = state.next_id.checked_add(1).expect("staging id overflow");
+        let id = state.next_id;
+        state.active.insert(id, hash);
+        StagedHashGuard {
+            registry: Arc::clone(self),
+            id,
+        }
+    }
+
+    fn lan_file_access(self: &Arc<Self>, store: FileStore) -> LanFileAccess {
+        let rpc_registry = Arc::clone(self);
+        let authorize: FileScopeAuthorizer = Arc::new(move |_ctx, hash| {
+            let registry = Arc::clone(&rpc_registry);
+            let hash = hash.to_owned();
+            Box::pin(async move {
+                if !is_hex_64(&hash) {
+                    return Err(ConnectError::invalid_argument(
+                        "hash must be 64 lowercase hexadecimal characters",
+                    ));
+                }
+                let staging_id = {
+                    let state = registry
+                        .state
+                        .lock()
+                        .map_err(|_| ConnectError::internal("staging registry unavailable"))?;
+                    state
+                        .active
+                        .iter()
+                        .find_map(|(&id, active_hash)| (active_hash == &hash).then_some(id))
+                };
+                let Some(staging_id) = staging_id else {
+                    return Err(ConnectError::permission_denied(
+                        "blob is not actively staged for subscription delivery",
+                    ));
+                };
+                let encoded = serde_json::to_string(&BoundStagedScope { staging_id, hash })
+                    .map_err(|_| ConnectError::internal("failed to encode staging ticket scope"))?;
+                Ok(Some(encoded))
+            })
+        });
+
+        let ticket_registry = Arc::clone(self);
+        let ticket_authorizer: TicketAuthorizer = Arc::new(move |hash, bound_scope| {
+            let registry = Arc::clone(&ticket_registry);
+            let parsed =
+                bound_scope.and_then(|raw| serde_json::from_str::<BoundStagedScope>(raw).ok());
+            let hash = hash.to_owned();
+            Box::pin(async move {
+                let Some(bound) = parsed else {
+                    return false;
+                };
+                if bound.hash != hash || !is_hex_64(&hash) {
+                    return false;
+                }
+                registry.state.lock().ok().is_some_and(|state| {
+                    state
+                        .active
+                        .get(&bound.staging_id)
+                        .is_some_and(|active_hash| active_hash == &hash)
+                })
+            })
+        });
+
+        LanFileAccess::with_authorizers(store, authorize, ticket_authorizer)
+    }
+}
+
 /// This worker's FileService exposes only the temporary CAS for claimed
-/// subscriptions. The daemon's ordinary library and CAS are separate.
+/// subscriptions, strictly gated to the active staged hash being delivered.
+/// The daemon's ordinary library and CAS are separate.
 pub struct Worker {
     management: Arc<Management>,
     worker_node_id: String,
     peer: PeerService,
     client: PullClient,
     stage: FileStore,
+    active_staged: Arc<ActiveStagedHashes>,
     files: Arc<ManagedFiles>,
     scratch: tempfile::TempDir,
     local_roots: BTreeMap<String, PathBuf>,
@@ -86,6 +201,7 @@ impl Worker {
             client,
             files: Arc::new(ManagedFiles::new(stage.clone())),
             stage,
+            active_staged: Arc::new(ActiveStagedHashes::default()),
             scratch,
             local_roots,
             max_file_bytes,
@@ -103,7 +219,7 @@ impl Worker {
             listener,
             weft_core::rpc::configured_service(self.peer.register(connectrpc::Router::new())),
             server_stop.clone(),
-            tls.with_files(self.stage.clone()),
+            tls.with_files(self.active_staged.lan_file_access(self.stage.clone())),
         );
         let poll = self.poll(&stop);
         tokio::pin!(server, poll);
@@ -804,6 +920,7 @@ impl Execution<'_> {
                 media_type: "application/octet-stream".into(),
             },
         );
+        let staged_guard = self.worker.active_staged.admit(manifest.hash.clone());
         let result = async {
             let mut delays = [Duration::from_secs(1), Duration::from_secs(2)].into_iter();
             loop {
@@ -831,6 +948,7 @@ impl Execution<'_> {
             }
         }
         .await;
+        drop(staged_guard);
         if result.is_ok() {
             self.reporter
                 .observe_target_stage(DelegatedTargetStageObservation {

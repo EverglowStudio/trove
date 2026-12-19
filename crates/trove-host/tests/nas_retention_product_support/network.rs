@@ -103,9 +103,13 @@ impl Server {
         let bearer = token(&input.e_token_ref)?;
         let config =
             weft_core::lan::LanConfig::from_pem(certificate.as_bytes(), key.as_bytes(), &bearer)?;
-        let config = host.files().with_lan_files(config)?;
-        let owner = host.files().owner();
         let peer_scope = scope();
+        let config = host.files().with_lan_files(
+            config,
+            peer_scope.app_id.clone(),
+            peer_scope.workspace_id.clone(),
+        )?;
+        let owner = host.files().owner();
         let router = weft_core::rpc::router(weft_core::rpc::Handler::for_workspace(
             owner.clone(),
             false,

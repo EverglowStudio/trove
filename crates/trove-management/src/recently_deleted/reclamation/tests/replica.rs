@@ -70,13 +70,18 @@ impl Authority {
         let router = association.register(router(Handler::for_workspace(
             node.owner.clone(),
             false,
-            scope.app_id,
-            scope.workspace_id,
+            scope.app_id.clone(),
+            scope.workspace_id.clone(),
         )));
         let service = configured_service(Arc::new(management).register(router));
         let config = LanConfig::from_pem(self.cert.as_bytes(), self.key.as_bytes(), &self.bearer)
             .unwrap()
-            .with_files(node.cas.clone());
+            .with_workspace_files(
+                node.cas.clone(),
+                node.owner.clone(),
+                scope.app_id,
+                scope.workspace_id,
+            );
         let stop = CancellationToken::new();
         let task = tokio::spawn(serve_lan_service(listener, service, stop.clone(), config));
         Listener(stop, task)

@@ -147,7 +147,7 @@ async fn serve(
                 allow_proxy: false,
             }),
             stop.clone(),
-            access.with_files(store.clone()),
+            access.with_workspace_files(store.clone(), owner.clone(), "trove", WORKSPACE),
         ));
         let mut joined = false;
         let result = async {

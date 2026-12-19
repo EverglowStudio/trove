@@ -364,11 +364,33 @@ async fn assigned_mac_delivers_over_tls_and_replays_after_expiry_and_compaction(
         },
     );
     let mac_stop = weft_core::CancellationToken::new();
+    let staged_hash = verified.hash.clone();
+    let rpc_hash = staged_hash.clone();
+    let ticket_hash = staged_hash.clone();
+    let staged_access = weft_core::lan::LanFileAccess::with_authorizers(
+        stage.clone(),
+        Arc::new(move |_ctx, hash| {
+            let allowed = hash == rpc_hash;
+            Box::pin(async move {
+                if allowed {
+                    Ok(Some("staged-fixture".into()))
+                } else {
+                    Err(weft_core::ConnectError::permission_denied(
+                        "blob is not staged for this fixture",
+                    ))
+                }
+            })
+        }),
+        Arc::new(move |hash, scope| {
+            let allowed = hash == ticket_hash && scope == Some("staged-fixture");
+            Box::pin(async move { allowed })
+        }),
+    );
     let mac_server = tokio::spawn(weft_core::lan::serve_lan_service(
         mac_listen,
         weft_core::rpc::configured_service(router(&mac_owner)),
         mac_stop.clone(),
-        mac_tls.config().with_files(stage.clone()),
+        mac_tls.config().with_files(staged_access),
     ));
     expire(&db, &first.proof.key).await;
     assert_eq!(

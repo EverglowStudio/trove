@@ -2104,7 +2104,7 @@ async fn connect_daemon_pair_connects_to_real_https_peer_and_enforces_live_auth(
     .expect("LanConfig");
     let lan = remote_host
         .files()
-        .with_lan_files(lan)
+        .with_lan_files(lan, "trove", WS_P0)
         .expect("attach LAN file store");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -3568,7 +3568,7 @@ async fn p0_2_live_local_pairing_revocation_recycles_open_original_and_preview_h
     .expect("LanConfig");
     let lan = remote_host
         .files()
-        .with_lan_files(lan)
+        .with_lan_files(lan, "trove", WS_P0)
         .expect("attach LAN files");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -4230,7 +4230,7 @@ async fn p0_2_derived_preview_and_original_item_binding_revocation_local_and_pai
         .expect("LanConfig");
         let lan = remote_host
             .files()
-            .with_lan_files(lan)
+            .with_lan_files(lan, "trove", WS_P0)
             .expect("attach LAN files");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
@@ -5899,7 +5899,7 @@ async fn p0_local_pairing_revocation_blocks_ui_catalog_writes_and_paired_managem
     .expect("LanConfig");
     let lan = remote_host
         .files()
-        .with_lan_files(lan)
+        .with_lan_files(lan, "trove", WS_P0)
         .expect("attach LAN files");
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
