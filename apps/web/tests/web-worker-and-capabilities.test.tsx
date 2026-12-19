@@ -56,11 +56,15 @@ import type {
 } from "../src/worker/runtime.ts";
 import {
   createWasmWorkerBackend,
+  type GeneratedWasmApiLike,
   type WorkerBindingsBridge,
-  type WorkerWasmRuntimeLike,
 } from "../src/worker/wasm-backend.ts";
 import { encodeConnectJsonFrame } from "../src/worker/activity-bridge.ts";
 import { WebWorkspaceView } from "../src/workspace/WebWorkspaceView.tsx";
+import {
+  createRustConnectionController,
+  createTestRustActivitySession,
+} from "./rust-activity-test-harness.ts";
 
 const TEST_DIR = fileURLToPath(new URL(".", import.meta.url));
 const U64_MAX_PEER_ID = "18446744073709551615";
@@ -1325,13 +1329,18 @@ describe("WebWorkspaceView integration with @trove/panels", () => {
 // ---------------------------------------------------------------------------
 
 describe("Real createWasmWorkerBackend live activity plumbing & OPFS vs HTTPS honesty", () => {
-  it("wires live ManagementService activity (with x-trove-management header) in authorized HTTPS mode and explicit unavailable states in OPFS & read-only modes", async () => {
+  it("establishes management authorization from initial remote_management=false via Rust TroveUiActivity and surfaces explicit unavailable states in OPFS & read-only modes", async () => {
     const requests: Array<{
       readonly url: string;
       readonly headers: Record<string, string>;
       readonly method: string;
     }> = [];
-    let currentJobState = "JOB_STATE_RUNNING";
+    const authCalls: Array<{
+      readonly localManagement: boolean;
+      readonly remoteManagement: boolean;
+      readonly managementNodeId: string | null;
+    }> = [];
+    let currentJobState = "running";
     let watchController: ReadableStreamDefaultController<Uint8Array> | null = null;
 
     const fetchImpl: typeof fetch = async (input, init) => {
@@ -1346,14 +1355,15 @@ describe("Real createWasmWorkerBackend live activity plumbing & OPFS vs HTTPS ho
       requests.push({ url, headers: headersRecord, method: rpcMethod });
 
       if (rpcMethod === "ListJobs") {
+        // Real `management.proto` `Job` fields ONLY (no fabricated `canPause`/`canResume` fields!)
         return new Response(
           JSON.stringify({
             jobs: [
               {
                 commandId: "job-real-1",
+                sourceId: "feed:1",
                 workspaceId: "ws-remote",
                 providerId: "media-sync",
-                name: "Real HTTPS Sync",
                 state: currentJobState,
                 attempt: 1,
                 revision: 4,
@@ -1361,9 +1371,6 @@ describe("Real createWasmWorkerBackend live activity plumbing & OPFS vs HTTPS ho
                 bytesDoneTotal: "104857600",
                 targets: 2,
                 publishedFiles: 0,
-                canPause: currentJobState === "JOB_STATE_RUNNING",
-                canResume: currentJobState === "JOB_STATE_PAUSED",
-                canCancel: true,
               },
             ],
           }),
@@ -1375,60 +1382,59 @@ describe("Real createWasmWorkerBackend live activity plumbing & OPFS vs HTTPS ho
         const stream = new ReadableStream<Uint8Array>({
           start(controller) {
             watchController = controller;
+            if (currentJobState !== "running") return;
             controller.enqueue(
               encodeConnectJsonFrame({
-                observationStatus: "OBSERVATION_LIFECYCLE_STATUS_LIVE",
-                state: "JOB_STATE_RUNNING",
-                phase: "downloading",
+                observationStatus: "PROGRESS_OBSERVATION_STATUS_LIVE",
+                state: "TASK_STATE_RUNNING",
+                phase: "TASK_PHASE_SOURCE_DOWNLOAD",
                 attempt: 1,
                 generation: 2,
                 sequence: 1,
                 observationId: "obs-real-1",
                 bytesDoneTotal: "104857600",
                 bytesTotal: "419430400",
-                totalKind: "TOTAL_KIND_EXACT",
+                totalKind: "TASK_TOTAL_KIND_EXACT",
                 exactPercent: 25,
-                displayPercent: 25,
+                percent: 25,
                 ratePerSec: 12 * 1024 * 1024,
                 etaSeconds: 25,
-                etaKind: "exact",
-                waitingReason: "none",
+                waitingReason: "PROGRESS_WAITING_REASON_NONE",
                 targetsKnown: 2,
                 targetsDone: 0,
                 targetsFinal: true,
                 sampledAtMs: 1700000001000,
                 stageMeters: [
                   {
-                    stage: "download",
-                    unit: "bytes",
+                    phase: "TASK_PHASE_SOURCE_DOWNLOAD",
+                    unit: "TASK_UNIT_BYTES",
                     completed: "104857600",
                     total: "419430400",
-                    totalKind: "exact",
+                    totalKind: "TASK_TOTAL_KIND_EXACT",
                     ratePerSec: 12 * 1024 * 1024,
                     etaSeconds: 25,
-                    etaKind: "exact",
-                    waitingReason: "none",
+                    waitingReason: "PROGRESS_WAITING_REASON_NONE",
                   },
                 ],
                 activeTargets: [
                   {
                     targetKey: "t-a",
-                    name: "alpha.mp4",
-                    mediaKind: "video",
                     attempt: 1,
                     generation: 2,
                     sequence: 1,
                     observationId: "obs-real-1",
-                    phase: "downloading",
-                    unit: "bytes",
-                    completed: "52428800",
-                    total: "209715200",
-                    totalKind: "exact",
-                    percent: 25,
+                    stage: {
+                      phase: "TASK_PHASE_SOURCE_DOWNLOAD",
+                      unit: "TASK_UNIT_BYTES",
+                      completed: "52428800",
+                      total: "209715200",
+                      totalKind: "TASK_TOTAL_KIND_EXACT",
+                      percent: 25,
+                    },
+                    totalKind: "TASK_TOTAL_KIND_EXACT",
                     ratePerSec: 12 * 1024 * 1024,
                     etaSeconds: 13,
-                    etaKind: "exact",
-                    waitingReason: "none",
+                    waitingReason: "PROGRESS_WAITING_REASON_NONE",
                   },
                 ],
               }),
@@ -1445,44 +1451,40 @@ describe("Real createWasmWorkerBackend live activity plumbing & OPFS vs HTTPS ho
       }
 
       if (rpcMethod === "PauseJob") {
-        currentJobState = "JOB_STATE_PAUSED";
+        currentJobState = "paused";
         return new Response(
           JSON.stringify({
             commandId: "job-real-1",
+            sourceId: "feed:1",
             workspaceId: "ws-remote",
             providerId: "media-sync",
-            name: "Real HTTPS Sync",
-            state: "JOB_STATE_PAUSED",
+            state: "paused",
+            pausedByUser: true,
             attempt: 1,
             revision: 5,
             knownBytes: "419430400",
             bytesDoneTotal: "104857600",
             targets: 2,
-            canPause: false,
-            canResume: true,
-            canCancel: true,
           }),
           { status: 200, headers: { "Content-Type": "application/json" } },
         );
       }
 
       if (rpcMethod === "ResumeJob") {
-        currentJobState = "JOB_STATE_PENDING";
+        currentJobState = "pending";
         return new Response(
           JSON.stringify({
             commandId: "job-real-1",
+            sourceId: "feed:1",
             workspaceId: "ws-remote",
             providerId: "media-sync",
-            name: "Real HTTPS Sync",
-            state: "JOB_STATE_PENDING",
+            state: "pending",
+            pausedByUser: false,
             attempt: 1,
             revision: 6,
             knownBytes: "419430400",
             bytesDoneTotal: "104857600",
             targets: 2,
-            canPause: true,
-            canResume: false,
-            canCancel: true,
           }),
           { status: 200, headers: { "Content-Type": "application/json" } },
         );
@@ -1494,67 +1496,57 @@ describe("Real createWasmWorkerBackend live activity plumbing & OPFS vs HTTPS ho
       });
     };
 
-    const makeMockApp = (workspaceId: string, remoteMgmt: boolean) => {
-      const fakeHarness = createFakeWorkerBackend({ remoteManagementCap: remoteMgmt });
-      return {
-        openLibrary: fakeHarness.backend.openLibrary,
+    const buildRealishApp = async (mode: "opfs_local" | "https_remote", workspaceId: string) => {
+      const fakeHarness = createFakeWorkerBackend({ remoteManagementCap: false });
+      const bundle = await fakeHarness.backend.openLibrary(
+        mode === "opfs_local"
+          ? { mode: "opfs_local", workspaceId, storageKey: "opfs-key" }
+          : { mode: "https_remote", workspaceId, url: "https://nas.example.test", token: "tok" },
+      );
+      // Real Rust ConnectionSession starts with `remote_management: false`!
+      const connCtrl = createRustConnectionController({
+        mode,
         workspaceId,
+        initialRemoteManagement: false,
+      });
+      const app: import("../src/worker/runtime.ts").WorkerUiAppHandle = {
+        ...bundle.app,
+        openConnection: () => connCtrl.handle,
+        setManagementAuthorization: async (localMgmt, remoteMgmt, mgmtNodeId) => {
+          authCalls.push({ localManagement: localMgmt, remoteManagement: remoteMgmt, managementNodeId: mgmtNodeId });
+          return connCtrl.setManagementAuthorization(localMgmt, remoteMgmt, mgmtNodeId);
+        },
+        openActivity: (mgmtNodeId, canControlJobs) =>
+          createTestRustActivitySession({
+            nodeId: mgmtNodeId ?? "web-worker",
+            workspaceId,
+            canControlJobs: Boolean(canControlJobs),
+          }).handle,
       };
+      return {
+        ...bundle.library,
+        __app: app,
+      } as unknown as import("../src/worker/runtime.ts").WorkerLibraryHandle;
     };
 
-    const wasmRuntime: WorkerWasmRuntimeLike = {
-      api: {
-        TroveLibrary: {
-          openOpfs: async (_storageKey, workspaceId) => {
-            const bundle = await makeMockApp(workspaceId, false).openLibrary({
-              mode: "opfs_local",
-              workspaceId,
-              storageKey: "opfs-key",
-            });
-            return {
-              ...bundle.library,
-              __app: bundle.app,
-            } as unknown as import("../src/worker/runtime.ts").WorkerLibraryHandle;
-          },
-          openPeer: async (workspaceId, url, token) => {
-            const bundle = await makeMockApp(workspaceId, true).openLibrary({
-              mode: "https_remote",
-              workspaceId,
-              url,
-              token,
-              managementAuthorized: true,
-            });
-            return {
-              ...bundle.library,
-              __app: bundle.app,
-            } as unknown as import("../src/worker/runtime.ts").WorkerLibraryHandle;
-          },
-          openLoopback: async (workspaceId, url, token) => {
-            const bundle = await makeMockApp(workspaceId, true).openLibrary({
-              mode: "https_remote",
-              workspaceId,
-              url,
-              token,
-              managementAuthorized: true,
-            });
-            return {
-              ...bundle.library,
-              __app: bundle.app,
-            } as unknown as import("../src/worker/runtime.ts").WorkerLibraryHandle;
-          },
-        },
-        TroveUiApp: {
-          fromLibrary: (library) =>
-            (library as unknown as { __app: import("../src/worker/runtime.ts").WorkerUiAppHandle }).__app,
-        },
+    const wasmApi: GeneratedWasmApiLike = {
+      LibraryRangeIoError: Error as unknown as GeneratedWasmApiLike["LibraryRangeIoError"],
+      TroveLibrary: {
+        openOpfs: async (_storageKey, workspaceId) => buildRealishApp("opfs_local", workspaceId),
+        openPeer: async (workspaceId) => buildRealishApp("https_remote", workspaceId),
+        openLoopback: async (workspaceId) => buildRealishApp("https_remote", workspaceId),
+      },
+      TroveUiApp: {
+        fromLibrary: (library) =>
+          (library as unknown as { __app: import("../src/worker/runtime.ts").WorkerUiAppHandle }).__app,
       },
     };
 
     const bindingsBridge: WorkerBindingsBridge = {
-      init: async () => wasmRuntime,
+      init: async () => ({ api: wasmApi }),
       releaseReference: () => {},
       isCancelledError: () => false,
-      close: () => {},
+      close: async () => {},
     };
 
     const realBackend = createWasmWorkerBackend(bindingsBridge, {
@@ -1567,7 +1559,7 @@ describe("Real createWasmWorkerBackend live activity plumbing & OPFS vs HTTPS ho
 
     const render = mountReact(<WebWorkspaceView client={client} />);
     try {
-      // 1. Connect via management-authorized HTTPS remote (forwarding x-trove-management header)
+      // 1. Connect via management-authorized HTTPS remote (initial remote_management=false -> verified -> setManagementAuthorization -> Rust TroveUiActivity!)
       await act(async () => {
         await client.connectHttpsRemote({
           workspaceId: "ws-remote",
@@ -1577,29 +1569,33 @@ describe("Real createWasmWorkerBackend live activity plumbing & OPFS vs HTTPS ho
           writable: true,
           managementAuthorized: true,
         });
-        await flushMicrotasks(16);
+        await flushMicrotasks(24);
       });
 
+      expect(authCalls).toEqual([
+        { localManagement: false, remoteManagement: true, managementNodeId: "web-worker" },
+      ]);
+      expect(client.connectionStore.getSnapshot().capabilities.remote_management).toBe(true);
       expect(requests.some((r) => r.method === "ListJobs")).toBe(true);
       expect(requests.some((r) => r.method === "WatchJobProgress")).toBe(true);
       const listReq = requests.find((r) => r.method === "ListJobs")!;
       expect(listReq.headers.authorization).toBe("Bearer lib-bearer-secret");
       expect(listReq.headers["x-trove-management"]).toBe("mgmt-header-secret");
 
-      // Live progress + stage meter flowed directly into JobsActivityPanel
+      // Live progress + stage meter flowed from Rust TroveUiActivity directly into JobsActivityPanel
       expect(render.container.querySelector('[data-testid="jobs-activity-unavailable"]')).toBeNull();
-      expect(render.container.textContent).toContain("Real HTTPS Sync");
+      expect(render.container.textContent).toContain("media-sync (job-real-1)");
       expect(render.container.textContent).toContain("25%");
       expect(render.container.textContent).toContain("12.0 MiB/s");
       expect(render.container.textContent).toContain("25s");
       expect(render.container.querySelectorAll('[data-testid="progress-stage-meter"]')).toHaveLength(1);
 
-      // Pause & Resume via UI buttons hit real PauseJob / ResumeJob RPCs
+      // Pause & Resume via UI buttons hit real PauseJob / ResumeJob RPCs through Rust pending_work
       const pauseBtn = render.container.querySelector('[data-testid="progress-action-pause"]');
       expect(pauseBtn).not.toBeNull();
       await act(async () => {
         fireEvent(pauseBtn!, "click");
-        await flushMicrotasks(16);
+        await flushMicrotasks(24);
       });
       expect(requests.some((r) => r.method === "PauseJob")).toBe(true);
       expect(client.activityStore.getSnapshot().jobs[0]?.progress.state).toBe("paused");
@@ -1609,12 +1605,12 @@ describe("Real createWasmWorkerBackend live activity plumbing & OPFS vs HTTPS ho
       expect(resumeBtn).not.toBeNull();
       await act(async () => {
         fireEvent(resumeBtn!, "click");
-        await flushMicrotasks(16);
+        await flushMicrotasks(24);
       });
       expect(requests.some((r) => r.method === "ResumeJob")).toBe(true);
       expect(client.activityStore.getSnapshot().jobs[0]?.progress.state).toBe("pending");
 
-      // 2. Switch to OPFS-local -> real backend sets activity=null -> explicit OPFS unavailable state!
+      // 2. Switch to OPFS-local -> real backend sets activityExecutor=null -> explicit OPFS unavailable state!
       const reqCountBeforeOpfs = requests.length;
       await act(async () => {
         await client.connectOpfsLocal({

@@ -1,25 +1,22 @@
 /**
- * Real Dedicated-Web-Worker management activity bridge communicating with
- * `trove.management.v1.ManagementService` over authenticated HTTPS ConnectRPC.
+ * Thin HTTPS ConnectRPC transport executor for Rust `TroveUiActivity`.
  *
- * Aligns 100% with the hardened Rust (`trove-ui::management_ops::activity`) and
- * extension (`panel-bridge.js`) contracts:
- * - Zero JS rate/ETA fabrication (strictly relays Rust-supplied metering),
- * - Bounded retired `observation_id` rejection & `(generation, attempt)` binding,
- * - Authoritative durable lifecycle transitions accepted after generation advancement,
- * - Departed active targets reconciled against durable `ListJobTargets` without
- *   fabricating permanent `succeeded` / 100%,
- * - Live zero-speed stall heartbeats stay `live` + `stalled` while genuine >1s
- *   silence or transport drops mark `observation_stale` + `disconnected` and stop ETA,
- * - Capability-gated `PauseJob`, `ResumeJob`, `CancelJob`, and `StartJob` (retry),
- * - Ref-counted `WatchJobProgress` streams that abort on release/close without
- *   cancelling server jobs.
+ * Architectural contract:
+ * - Rust `TroveUiActivity` (`crates/trove-ui/src/management_ops/activity.rs`) is the
+ *   SINGLE authoritative state machine owning job rows, target rows, `ObservationGuard`,
+ *   staleness/disconnect transitions, `ViewThisBatchState` result folding, and local
+ *   `CheckLocalFileVisibility` execution against the WASM/OPFS library.
+ * - This module holds ZERO parallel business state: it verifies remote management auth
+ *   fail-closed, translates real `management.proto` JSON wire payloads into exact
+ *   `serde(deny_unknown_fields)` Rust `ActivityReply` / `ActivityIntent` payloads,
+ *   executes host-transport `ActivityWork` directives (`ListJobs`, `WatchJobProgress`,
+ *   `StopWatchJobProgress`, `ReadDurableJobState`, `ListJobTargets`, `PauseJob`,
+ *   `ResumeJob`, `CancelJob`, `ListJobResults`), reconciles panel auto-observations,
+ *   and drains EVERY in-flight fetch/reader promise strictly before `close()` settles.
  */
 
 import type {
-  ActivityIntent,
   ActivitySnapshot,
-  BatchViewStatus,
   EtaKind,
   JobObservationKey,
   JobProgressView,
@@ -33,17 +30,17 @@ import type {
   TotalKind,
   UiError,
   UiErrorCode,
-  ViewThisBatchState,
   WaitingReason,
 } from "@trove/panels";
-import type { WorkerActivityBridge } from "./runtime.ts";
+import type { WorkerSessionHandle, WorkerSnapshotEnvelope } from "./runtime.ts";
 
-export const MANAGEMENT_SERVICE_PREFIX = "/trove.management.v1.ManagementService";
-export const MANAGEMENT_HEADER_NAME = "x-trove-management";
-export const OBSERVATION_STALE_AFTER_MS = 1_000;
-export const DEFAULT_STALENESS_CHECK_INTERVAL_MS = 250;
-export const MAX_WATCH_RECONNECT_ATTEMPTS = 5;
-const MAX_RETIRED_OBSERVATION_IDS = 64;
+const MANAGEMENT_SERVICE_PREFIX = "/trove.management.v1.ManagementService";
+const MANAGEMENT_HEADER_NAME = "x-trove-management";
+const PANEL_OBSERVER_ID = "activity-panel";
+const DEFAULT_STALENESS_CHECK_INTERVAL_MS = 250;
+
+const CONNECT_FLAG_COMPRESSED = 0x01;
+const CONNECT_FLAG_END_STREAM = 0x02;
 
 const TERMINAL_JOB_STATES: ReadonlySet<ObservedJobState> = new Set([
   "succeeded",
@@ -57,32 +54,12 @@ const ACTIVE_JOB_STATES: ReadonlySet<ObservedJobState> = new Set([
   "draining",
 ]);
 
-const VALID_WAITING_REASONS: ReadonlySet<WaitingReason> = new Set([
-  "none",
-  "queued",
-  "paused",
-  "backoff",
-  "stalled",
-  "reused",
-  "disconnected",
-  "estimating",
+const EXECUTING_JOB_STATES: ReadonlySet<ObservedJobState> = new Set([
+  "running",
+  "draining",
 ]);
 
-const VALID_ETA_KINDS: ReadonlySet<EtaKind> = new Set([
-  "exact",
-  "estimated",
-  "unknown",
-  "estimating",
-  "stalled",
-  "paused",
-  "queued",
-  "backoff",
-  "disconnected",
-  "reused",
-  "done",
-]);
-
-const TERMINAL_TARGET_PHASES = new Set([
+const TERMINAL_TARGET_PHASES: ReadonlySet<string> = new Set([
   "done",
   "completed",
   "succeeded",
@@ -94,54 +71,355 @@ const TERMINAL_TARGET_PHASES = new Set([
   "unchanged",
 ]);
 
-const CONNECT_FLAG_COMPRESSED = 0x01;
-const CONNECT_FLAG_END_STREAM = 0x02;
+const VALID_WAITING_REASONS: ReadonlySet<WaitingReason> = new Set([
+  "none",
+  "queued",
+  "paused",
+  "backoff",
+  "stalled",
+  "reused",
+  "disconnected",
+  "estimating",
+]);
 
-export interface WebManagementActivityBridgeOptions {
+export type ConnectJsonFrameFlags = 0 | 2;
+
+/**
+ * Encode one ConnectRPC streaming envelope frame (`1 byte flags + 4 byte big-endian length + UTF-8 JSON`).
+ */
+export function encodeConnectJsonFrame(
+  payload: unknown,
+  flags: ConnectJsonFrameFlags = 0,
+): Uint8Array<ArrayBuffer> {
+  const encoded = new TextEncoder().encode(JSON.stringify(payload));
+  const frame = new Uint8Array(new ArrayBuffer(5 + encoded.byteLength));
+  frame[0] = flags;
+  new DataView(frame.buffer, frame.byteOffset, 5).setUint32(1, encoded.byteLength, false);
+  frame.set(encoded, 5);
+  return frame;
+}
+
+// ---------------------------------------------------------------------------
+// Exact Rust `TroveUiActivity` FFI wire types (`#[serde(deny_unknown_fields)]`)
+// ---------------------------------------------------------------------------
+
+export interface RustStageMeterView {
+  readonly phase: string;
+  readonly unit: string;
+  readonly stage_instance: number;
+  readonly completed: number;
+  readonly total?: number;
+  readonly total_kind: TotalKind;
+  readonly percent?: number;
+  readonly rate_per_sec?: number;
+  readonly eta_seconds?: number;
+  readonly eta_basis: string;
+  readonly waiting_reason: WaitingReason;
+  readonly bytes_retried: number;
+}
+
+export interface RustJobTargetRowState {
+  readonly target_key: string;
+  readonly name: string;
+  readonly media_kind: string;
+  readonly directory: boolean;
+  readonly watermark: ObservationWatermark;
+  readonly phase: string;
+  readonly unit: string;
+  readonly completed: number;
+  readonly total?: number;
+  readonly total_kind: TotalKind;
+  readonly percent?: number;
+  readonly rate_per_sec?: number;
+  readonly eta_seconds?: number;
+  readonly eta_basis: string;
+  readonly waiting_reason: WaitingReason;
+  readonly bytes_retried: number;
+  readonly sealed: boolean;
+  readonly projected: boolean;
+  readonly excluded: boolean;
+  readonly observation_stale: boolean;
+  readonly awaiting_durable_reconcile: boolean;
+  readonly failure_label?: string;
+  readonly stage_meters: readonly RustStageMeterView[];
+}
+
+export interface RustJobProgressView {
+  readonly watermark: ObservationWatermark;
+  readonly observation_status: ObservationLifecycleStatus;
+  readonly state: ObservedJobState;
+  readonly phase: string;
+  readonly completed: number;
+  readonly total?: number;
+  readonly total_kind: TotalKind;
+  readonly exact_percent?: number;
+  readonly display_percent?: number;
+  readonly bytes_retried: number;
+  readonly rate_per_sec?: number;
+  readonly eta_seconds?: number;
+  readonly eta_basis: string;
+  readonly waiting_reason: WaitingReason;
+  readonly observation_stale: boolean;
+  readonly targets_known: number;
+  readonly targets_done: number;
+  readonly targets_final: boolean;
+  readonly last_sample_at_ms: number;
+  readonly stage_meters: readonly RustStageMeterView[];
+}
+
+export interface RustJobRowState {
+  readonly run_command_id: string;
+  readonly namespace: string;
+  readonly workspace_id: string;
+  readonly node_id: string;
+  readonly name: string;
+  readonly provider_id: string;
+  readonly durable_revision?: number;
+  readonly progress: RustJobProgressView;
+  readonly expanded: boolean;
+  readonly targets: Readonly<Record<string, RustJobTargetRowState>>;
+  readonly next_target_cursor?: string;
+  readonly has_more_targets: boolean;
+  readonly supports_pause: boolean;
+  readonly supports_resume: boolean;
+  readonly supports_cancel: boolean;
+  readonly supports_retry: boolean;
+  readonly error_id?: string;
+}
+
+export type RustBatchResultOutcome =
+  | "added"
+  | "updated"
+  | "unchanged"
+  | "skipped"
+  | "failed"
+  | "directory"
+  | "quarantined";
+
+export interface RustBatchResultEntry {
+  readonly target_key: string;
+  readonly outcome: RustBatchResultOutcome;
+  readonly projected: boolean;
+  readonly quarantined: boolean;
+  readonly directory: boolean;
+  readonly file_id?: string;
+  readonly work_id?: string;
+  readonly work_ids: readonly string[];
+}
+
+export interface RustBatchResultsSummary {
+  readonly processed_count: number;
+  readonly added_projected_files: number;
+  readonly updated_projected_files: number;
+  readonly imported_file_count: number;
+  readonly imported_work_count: number;
+  readonly unchanged_count: number;
+  readonly confirmed_skip_count: number;
+  readonly skipped_count: number;
+  readonly failed_count: number;
+  readonly quarantined_count: number;
+  readonly directory_count: number;
+  readonly missing_mapping_count: number;
+  readonly total_targets: number;
+  readonly results_expired: boolean;
+  readonly imported_file_ids: readonly string[];
+  readonly imported_work_ids: readonly string[];
+}
+
+export interface RustUiError {
+  readonly code: UiErrorCode;
+  readonly message: string;
+  readonly error_id?: string;
+  readonly retryable: boolean;
+}
+
+export type ActivityWorkDirective =
+  | {
+      readonly kind: "list_jobs";
+      readonly node_id: string;
+      readonly workspace_id: string;
+      readonly status_filter: string | null;
+      readonly provider_filter: string | null;
+      readonly after: string;
+      readonly limit: number;
+    }
+  | {
+      readonly kind: "start_watch_job_progress";
+      readonly key: JobObservationKey;
+    }
+  | {
+      readonly kind: "stop_watch_job_progress";
+      readonly key: JobObservationKey;
+    }
+  | {
+      readonly kind: "read_durable_job_state";
+      readonly key: JobObservationKey;
+    }
+  | {
+      readonly kind: "list_job_targets";
+      readonly workspace_id: string;
+      readonly run_command_id: string;
+      readonly after_target_key: string;
+      readonly limit: number;
+    }
+  | {
+      readonly kind: "pause_job";
+      readonly workspace_id: string;
+      readonly run_command_id: string;
+    }
+  | {
+      readonly kind: "resume_job";
+      readonly workspace_id: string;
+      readonly run_command_id: string;
+    }
+  | {
+      readonly kind: "cancel_job";
+      readonly workspace_id: string;
+      readonly run_command_id: string;
+    }
+  | {
+      readonly kind: "list_job_results";
+      readonly workspace_id: string;
+      readonly run_command_id: string;
+      readonly after: string;
+      readonly limit: number;
+    }
+  | {
+      readonly kind: "check_local_file_visibility";
+      readonly workspace_id: string;
+      readonly run_command_id: string;
+      readonly file_ids: readonly string[];
+    };
+
+export interface PendingActivityWorkDirective {
+  readonly task_id: number | string;
+  readonly work: ActivityWorkDirective;
+}
+
+export type RustActivityReply =
+  | {
+      readonly kind: "jobs_loaded";
+      readonly jobs: readonly RustJobRowState[];
+      readonly next_cursor?: string;
+      readonly append: boolean;
+    }
+  | {
+      readonly kind: "durable_job_loaded";
+      readonly key: JobObservationKey;
+      readonly job: RustJobRowState;
+    }
+  | {
+      readonly kind: "targets_loaded";
+      readonly run_command_id: string;
+      readonly targets: readonly RustJobTargetRowState[];
+      readonly next_target_key?: string;
+      readonly append: boolean;
+    }
+  | {
+      readonly kind: "job_control_applied";
+      readonly job: RustJobRowState;
+    }
+  | {
+      readonly kind: "job_results_loaded";
+      readonly run_command_id: string;
+      readonly coverage: ResultsCoverage;
+      readonly entries: readonly RustBatchResultEntry[];
+      readonly summary?: RustBatchResultsSummary;
+      readonly next_cursor?: string;
+      readonly local_visible_files?: readonly string[];
+    }
+  | {
+      readonly kind: "watch_acknowledged";
+      readonly key: JobObservationKey;
+    }
+  | {
+      readonly kind: "failed";
+      readonly error: RustUiError;
+    };
+
+/**
+ * Generated UniFFI `TroveUiActivity` session handle (available on BOTH native and WASM).
+ */
+export interface WorkerActivitySessionHandle extends WorkerSessionHandle {
+  readonly pendingWorkJson: () => string;
+  readonly completeWorkJson: (
+    taskId: bigint,
+    replyJson: string,
+  ) => Promise<WorkerSnapshotEnvelope>;
+  readonly setManagementCapabilities?: (
+    canControlJobs: boolean,
+  ) => Promise<WorkerSnapshotEnvelope>;
+  readonly viewThisBatchContextJson?: () => string | null;
+}
+
+export interface WebManagementActivityExecutorOptions {
   readonly baseUrl: string;
   readonly workspaceId: string;
   readonly nodeId: string;
   readonly token: string;
+  /** Optional explicit `x-trove-management` header token (distinct from Library Bearer token). */
   readonly managementToken?: string;
-  readonly canControlJobs: boolean;
+  /** Injectable `fetch` for deterministic Bun contract tests. */
   readonly fetchImpl?: typeof fetch;
-  readonly nowMs?: () => number;
-  readonly staleAfterMs?: number;
+  /** Periodic `TickStaleness` interval in ms (defaults to 250ms; set `0` to drive manually in tests). */
   readonly stalenessCheckIntervalMs?: number;
-  readonly maxReconnectAttempts?: number;
-  readonly reconnectDelayMs?: number;
-  readonly autoStart?: boolean;
 }
 
-export interface LiveWebActivityBridge extends WorkerActivityBridge {
-  readonly start: () => void;
-  readonly tickStaleness: () => void;
-  readonly setCanControlJobs: (allowed: boolean) => void;
+export interface ActivityExecutorAttachHooks {
+  readonly onSnapshotEnvelope: (envelope: WorkerSnapshotEnvelope) => void;
+  readonly onAuthRevoked: (error: UiError) => void;
 }
 
-type JsonObject = Readonly<Record<string, unknown>>;
-
-/**
- * Encode one Connect v1 streaming envelope (`[flags:u8][len:u32be][utf8 json]`).
- */
-export function encodeConnectJsonFrame(payload: unknown, flags = 0): Uint8Array<ArrayBuffer> {
-  const encoded = new TextEncoder().encode(JSON.stringify(payload));
-  const frame = new Uint8Array(new ArrayBuffer(5 + encoded.byteLength));
-  frame[0] = flags;
-  const view = new DataView(frame.buffer, frame.byteOffset, frame.byteLength);
-  view.setUint32(1, encoded.byteLength, false);
-  frame.set(encoded, 5);
-  return frame;
+export interface WebManagementActivityExecutor {
+  /**
+   * Fail-closed management auth probe against the remote `ManagementService`.
+   * Must succeed BEFORE calling `app.setManagementAuthorization(false, true, nodeId)`.
+   */
+  readonly verifyAuthorization: () => Promise<
+    | { readonly ok: true }
+    | { readonly ok: false; readonly error: UiError }
+  >;
+  /** Bind the thin transport executor to a live Rust `TroveUiActivity` session. */
+  readonly attach: (
+    session: WorkerActivitySessionHandle,
+    hooks: ActivityExecutorAttachHooks,
+  ) => void;
+  /**
+   * Reconcile unacknowledged `pending_work` directives and auto-observations
+   * whenever Rust `TroveUiActivity` publishes a new snapshot.
+   */
+  readonly syncFromRustSnapshot: (
+    snapshot: ActivitySnapshot,
+    pendingWork: readonly PendingActivityWorkDirective[],
+  ) => void;
+  /** Whether a job is known to be non-resumable (e.g. one-shot `trove.browser` capture). */
+  readonly isNonResumableJob: (runCommandId: string, providerId?: string) => boolean;
+  /** Drive one deterministic `TickStaleness` dispatch into Rust `TroveUiActivity`. */
+  readonly tickStaleness: () => Promise<void>;
+  /**
+   * Abort all in-flight fetches & streams, cancel all active stream readers,
+   * and AWAIT every async task promise to settle BEFORE resolving.
+   */
+  readonly close: () => Promise<void>;
 }
+
+// ---------------------------------------------------------------------------
+// Real `management.proto` JSON -> Rust `ActivityReply` pure mappers
+// ---------------------------------------------------------------------------
+
+type JsonObject = Record<string, unknown>;
 
 function isObject(value: unknown): value is JsonObject {
   return typeof value === "object" && value !== null && !Array.isArray(value);
 }
 
-function getField(obj: JsonObject | null | undefined, camel: string, snake?: string): unknown {
+function getField(obj: JsonObject | null | undefined, ...keys: readonly string[]): unknown {
   if (!obj) return undefined;
-  if (Object.hasOwn(obj, camel) && obj[camel] !== undefined) return obj[camel];
-  if (snake && Object.hasOwn(obj, snake) && obj[snake] !== undefined) return obj[snake];
+  for (const key of keys) {
+    if (key in obj && obj[key] !== undefined) {
+      return obj[key];
+    }
+  }
   return undefined;
 }
 
@@ -170,17 +448,44 @@ function parseOptionalString(value: unknown): string | null {
   return value.length > 0 ? value : null;
 }
 
-function parseBoolean(value: unknown): boolean | null {
-  if (typeof value === "boolean") return value;
-  return null;
-}
-
 function isTerminalState(state: ObservedJobState): boolean {
   return TERMINAL_JOB_STATES.has(state);
 }
 
-function isActiveState(state: ObservedJobState): boolean {
-  return ACTIVE_JOB_STATES.has(state);
+function isExecutingState(state: ObservedJobState): boolean {
+  return EXECUTING_JOB_STATES.has(state);
+}
+
+/**
+ * Derive non-resumable job classification fail-closed ONLY from real
+ * `management.proto` `Job` fields (`provider_id`, `source_id`).
+ *
+ * One-shot browser capture jobs (`provider_id = "trove.browser"` or `source_id`
+ * capture descriptors) reject `ResumeJob` in `trove-management` without fresh
+ * capture material, so Pause & Resume controls MUST be suppressed fail-closed.
+ */
+export function isNonResumableJobKind(
+  providerId: string | null | undefined,
+  sourceId?: string | null,
+): boolean {
+  const provider = (providerId ?? "").trim().toLowerCase();
+  if (
+    provider === "trove.browser" ||
+    provider.startsWith("trove.browser.") ||
+    provider === "browser-capture" ||
+    provider === "browser_capture"
+  ) {
+    return true;
+  }
+  const source = (sourceId ?? "").trim().toLowerCase();
+  if (
+    source.startsWith("browser:") ||
+    source.startsWith("capture:") ||
+    source.startsWith("trove.browser:")
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function normalizeObservedJobState(raw: unknown): ObservedJobState {
@@ -248,8 +553,8 @@ function normalizeObservationStatus(
     if (normalized === "completed") return "completed";
     if (normalized === "inactive_unobserved") return "inactive_unobserved";
   }
-  if (isTerminalState(fallbackState) || fallbackState === "paused") return "completed";
-  if (fallbackState === "running" || fallbackState === "draining") return "live";
+  if (isTerminalState(fallbackState)) return "completed";
+  if (isExecutingState(fallbackState)) return "live";
   return "inactive_unobserved";
 }
 
@@ -337,52 +642,22 @@ function normalizeWaitingReason(raw: unknown): WaitingReason {
   return "none";
 }
 
-function normalizeRawEtaKind(raw: unknown): EtaKind | null {
-  if (typeof raw !== "string") return null;
-  const cleaned = raw.trim().toLowerCase();
-  return VALID_ETA_KINDS.has(cleaned as EtaKind) ? (cleaned as EtaKind) : null;
-}
-
-function deriveEtaKind(
-  rawEtaKind: EtaKind | null,
-  params: {
-    readonly state: ObservedJobState;
-    readonly waitingReason: WaitingReason;
-    readonly stale: boolean;
-    readonly totalKind: TotalKind;
-    readonly etaSeconds: number | null;
-  },
-): EtaKind {
-  if (isTerminalState(params.state)) {
-    return params.state === "succeeded" || rawEtaKind === "done" ? "done" : "unknown";
+function normalizeCoverage(raw: unknown): ResultsCoverage {
+  if (typeof raw !== "string") return "live";
+  switch (raw.trim().toLowerCase()) {
+    case "complete":
+      return "complete";
+    case "partial":
+      return "partial";
+    case "expired":
+      return "expired";
+    case "evicted":
+      return "evicted";
+    case "unavailable":
+      return "unavailable";
+    default:
+      return "live";
   }
-  if (params.stale || params.waitingReason === "disconnected") return "disconnected";
-  if (rawEtaKind) return rawEtaKind;
-  if (params.waitingReason === "stalled") return "stalled";
-  if (params.waitingReason === "paused" || params.state === "paused") return "paused";
-  if (params.waitingReason === "queued" || params.state === "pending") return "queued";
-  if (params.waitingReason === "backoff") return "backoff";
-  if (params.waitingReason === "reused") return "reused";
-  if (params.waitingReason === "estimating") return "estimating";
-  if (params.etaSeconds !== null) {
-    return params.totalKind === "estimated" ? "estimated" : "exact";
-  }
-  return "unknown";
-}
-
-function isTargetQueued(target: JobTargetRowState): boolean {
-  return (
-    target.status === "pending" ||
-    target.phase.trim().toLowerCase() === "queued" ||
-    target.waiting_reason === "queued" ||
-    target.eta_kind === "queued"
-  );
-}
-
-function isTargetTerminal(target: JobTargetRowState): boolean {
-  if (target.status && isTerminalState(target.status)) return true;
-  if (target.projected || target.excluded || target.failure_label != null) return true;
-  return TERMINAL_TARGET_PHASES.has(target.phase.trim().toLowerCase());
 }
 
 function clampJobDisplayPercent(
@@ -390,24 +665,26 @@ function clampJobDisplayPercent(
   totalKind: TotalKind,
   displayPercent: number | null,
   exactPercent: number | null,
-): number | null {
+): number | undefined {
   if (state === "succeeded") return 100;
-  if (totalKind === "unknown") return null;
-  const source = displayPercent ?? (exactPercent !== null ? Math.floor(exactPercent) : null);
-  if (source === null || !Number.isFinite(source)) return null;
-  return Math.max(0, Math.min(99, Math.floor(source)));
+  if (totalKind === "unknown") return undefined;
+  if (displayPercent !== null) {
+    return Math.min(99, Math.max(0, Math.floor(displayPercent)));
+  }
+  if (exactPercent !== null) {
+    return Math.min(99, Math.max(0, Math.floor(exactPercent)));
+  }
+  return undefined;
 }
 
 function mapConnectErrorCode(code: string | null, httpStatus: number): UiErrorCode {
-  switch (code) {
+  switch ((code ?? "").trim().toLowerCase()) {
     case "invalid_argument":
-    case "out_of_range":
       return "invalid_argument";
     case "not_found":
       return "not_found";
     case "already_exists":
     case "aborted":
-    case "conflict":
       return "conflict";
     case "permission_denied":
       return "permission_denied";
@@ -417,8 +694,6 @@ function mapConnectErrorCode(code: string | null, httpStatus: number): UiErrorCo
       return "failed_precondition";
     case "resource_exhausted":
       return "resource_exhausted";
-    case "unavailable":
-      return "unavailable";
     case "deadline_exceeded":
       return "deadline_exceeded";
     case "canceled":
@@ -426,224 +701,102 @@ function mapConnectErrorCode(code: string | null, httpStatus: number): UiErrorCo
       return "cancelled";
     case "unimplemented":
       return "unsupported";
+    case "unavailable":
+      return "unavailable";
+    case "internal":
+    case "data_loss":
+    case "unknown":
+      return "internal";
     default:
       break;
   }
   if (httpStatus === 401) return "unauthenticated";
   if (httpStatus === 403) return "permission_denied";
   if (httpStatus === 404) return "not_found";
-  if (httpStatus === 400) return "invalid_argument";
   if (httpStatus === 409) return "conflict";
+  if (httpStatus === 400) return "invalid_argument";
+  if (httpStatus === 412) return "failed_precondition";
   if (httpStatus === 429) return "resource_exhausted";
-  if (httpStatus === 501) return "unsupported";
   if (httpStatus === 504) return "deadline_exceeded";
+  if (httpStatus === 501) return "unsupported";
   if (httpStatus >= 500 || httpStatus === 0) return "unavailable";
   return "internal";
 }
 
-function makeUiError(code: UiErrorCode, message: string, retryable?: boolean): UiError {
-  return {
-    code,
-    message,
-    ...(retryable !== undefined ? { retryable } : {}),
-  };
+function makeRustUiError(
+  code: UiErrorCode,
+  message: string,
+  retryable = false,
+): RustUiError {
+  return { code, message, retryable };
 }
 
 class ManagementRpcError extends Error {
-  readonly uiError: UiError;
+  readonly uiError: RustUiError;
 
-  constructor(uiError: UiError) {
+  constructor(uiError: RustUiError) {
     super(uiError.message);
     this.name = "ManagementRpcError";
     this.uiError = uiError;
   }
 }
 
-/**
- * Per-job / per-target observation watermark guard matching
- * `crates/trove-ui/src/management_ops/activity.rs` (`ObservationGuard`).
- */
-class ObservationGuard {
-  private active: ObservationWatermark | null = null;
-  private readonly retiredIds = new Set<string>();
-  private readonly retiredOrder: string[] = [];
-  private readonly idBindings = new Map<string, { readonly generation: number; readonly attempt: number }>();
-
-  hasLiveObservation(): boolean {
-    return this.active !== null;
-  }
-
-  currentWatermark(): ObservationWatermark | null {
-    return this.active;
-  }
-
-  isRetired(obsId: string): boolean {
-    return obsId.length > 0 && this.retiredIds.has(obsId);
-  }
-
-  private retireId(obsId: string): void {
-    if (!obsId || this.retiredIds.has(obsId)) return;
-    this.retiredIds.add(obsId);
-    this.retiredOrder.push(obsId);
-    while (this.retiredOrder.length > MAX_RETIRED_OBSERVATION_IDS) {
-      const evicted = this.retiredOrder.shift();
-      if (evicted !== undefined) {
-        this.retiredIds.delete(evicted);
-        this.idBindings.delete(evicted);
-      }
-    }
-  }
-
-  private bindId(obsId: string, generation: number, attempt: number): void {
-    if (!obsId || this.idBindings.has(obsId)) return;
-    this.idBindings.set(obsId, { generation, attempt });
-  }
-
-  accept(incoming: ObservationWatermark): boolean {
-    const obsId = incoming.observation_id;
-    if (obsId && this.retiredIds.has(obsId)) {
-      return false;
-    }
-    if (obsId) {
-      const bound = this.idBindings.get(obsId);
-      if (bound && (bound.generation !== incoming.generation || bound.attempt !== incoming.attempt)) {
-        return false;
-      }
-    }
-
-    if (this.active) {
-      const current = this.active;
-      if (incoming.generation < current.generation) return false;
-      if (incoming.generation > current.generation) {
-        if (current.observation_id && current.observation_id !== obsId) {
-          this.retireId(current.observation_id);
-        }
-        this.bindId(obsId, incoming.generation, incoming.attempt);
-        this.active = { ...incoming };
-        return true;
-      }
-      if (incoming.attempt > 0 && incoming.attempt < current.attempt) return false;
-      if (incoming.attempt > current.attempt) {
-        if (current.observation_id && current.observation_id !== obsId) {
-          this.retireId(current.observation_id);
-        }
-        this.bindId(obsId, incoming.generation, incoming.attempt);
-        this.active = { ...incoming };
-        return true;
-      }
-      if (obsId === current.observation_id) {
-        if (incoming.sequence < current.sequence) return false;
-        this.active = { ...incoming };
-        return true;
-      }
-      if (!obsId && current.observation_id) {
-        return false;
-      }
-      if (current.observation_id) {
-        this.retireId(current.observation_id);
-      }
-      this.bindId(obsId, incoming.generation, incoming.attempt);
-      this.active = { ...incoming };
-      return true;
-    }
-
-    this.bindId(obsId, incoming.generation, incoming.attempt);
-    this.active = { ...incoming };
-    return true;
-  }
-
-  retireForNewerAttempt(newAttempt: number): void {
-    if (this.active && newAttempt > this.active.attempt) {
-      this.retireId(this.active.observation_id);
-      this.active = null;
-    }
-  }
-}
-
-interface SharedObservationRuntime {
-  readonly key: JobObservationKey;
-  readonly observers: Set<string>;
-  controller: AbortController | null;
-  disconnectedAtMs: number | null;
-  lastFrameReceivedAtMs: number | null;
-  lastServerSampledAtMs: number | null;
-  reconnectAttempts: number;
-  reconnectTimer: ReturnType<typeof setTimeout> | null;
-  lastCompletedStatus: ObservationLifecycleStatus | null;
-}
-
-function mapWireStageMeter(raw: unknown): StageMeterView {
+function mapWireStageMeterToRust(raw: unknown): RustStageMeterView {
   const obj = isObject(raw) ? raw : {};
   const total = parseSafeNonNegativeInt(getField(obj, "total"));
   const totalKind = normalizeTotalKind(getField(obj, "totalKind", "total_kind"), total);
   const waitingReason = normalizeWaitingReason(getField(obj, "waitingReason", "waiting_reason"));
+  const percent =
+    totalKind === "unknown" ? null : parseFiniteNonNegative(getField(obj, "percent"));
   const ratePerSec = parseFiniteNonNegative(getField(obj, "ratePerSec", "rate_per_sec"));
   const etaSeconds = parseSafeNonNegativeInt(getField(obj, "etaSeconds", "eta_seconds"));
-  const rawEtaKind = normalizeRawEtaKind(getField(obj, "etaKind", "eta_kind"));
-  const etaKind = deriveEtaKind(rawEtaKind, {
-    state: "running",
-    waitingReason,
-    stale: waitingReason === "disconnected",
-    totalKind,
-    etaSeconds,
-  });
 
   return {
-    phase: normalizeTaskPhase(getField(obj, "phase") ?? getField(obj, "stage"), "transfer"),
+    phase: normalizeTaskPhase(getField(obj, "phase"), "transfer"),
     unit: normalizeTaskUnit(getField(obj, "unit"), "bytes"),
     stage_instance: parseSafeNonNegativeInt(getField(obj, "stageInstance", "stage_instance")) ?? 0,
     completed: parseSafeNonNegativeInt(getField(obj, "completed")) ?? 0,
-    total,
+    ...(total !== null ? { total } : {}),
     total_kind: totalKind,
-    percent:
-      totalKind === "unknown"
-        ? null
-        : parseFiniteNonNegative(getField(obj, "percent")),
-    rate_per_sec: ratePerSec,
-    eta_seconds: etaSeconds,
-    eta_kind: etaKind,
+    ...(percent !== null ? { percent } : {}),
+    ...(ratePerSec !== null ? { rate_per_sec: ratePerSec } : {}),
+    ...(etaSeconds !== null ? { eta_seconds: etaSeconds } : {}),
     eta_basis: parseOptionalString(getField(obj, "etaBasis", "eta_basis")) ?? "stage",
     waiting_reason: waitingReason,
     bytes_retried: parseSafeNonNegativeInt(getField(obj, "bytesRetried", "bytes_retried")) ?? 0,
   };
 }
 
-function mapWireActiveTarget(raw: unknown, fallbackAttempt: number): JobTargetRowState | null {
+function mapWireActiveTargetToRust(
+  raw: unknown,
+  fallbackAttempt: number,
+): RustJobTargetRowState | null {
   if (!isObject(raw)) return null;
   const targetKey = parseOptionalString(getField(raw, "targetKey", "target_key"));
   if (!targetKey) return null;
 
   const stageObj = isObject(getField(raw, "stage")) ? (getField(raw, "stage") as JsonObject) : null;
-  const wmObj = isObject(getField(raw, "watermark")) ? (getField(raw, "watermark") as JsonObject) : null;
-
-  const attempt =
-    parseSafeNonNegativeInt(getField(wmObj, "attempt") ?? getField(raw, "attempt")) ?? fallbackAttempt;
-  const generation =
-    parseSafeNonNegativeInt(getField(wmObj, "generation") ?? getField(raw, "generation")) ?? 1;
-  const sequence =
-    parseSafeNonNegativeInt(getField(wmObj, "sequence") ?? getField(raw, "sequence")) ?? 0;
+  const attempt = parseSafeNonNegativeInt(getField(raw, "attempt")) ?? fallbackAttempt;
+  const generation = parseSafeNonNegativeInt(getField(raw, "generation")) ?? 1;
+  const sequence = parseSafeNonNegativeInt(getField(raw, "sequence")) ?? 0;
   const stageInstance =
     parseSafeNonNegativeInt(
-      getField(wmObj, "stageInstance", "stage_instance") ??
-        getField(raw, "stageInstance", "stage_instance") ??
+      getField(raw, "stageInstance", "stage_instance") ??
         getField(stageObj, "stageInstance", "stage_instance"),
     ) ?? 0;
   const observationId =
-    parseOptionalString(
-      getField(wmObj, "observationId", "observation_id") ??
-        getField(raw, "observationId", "observation_id"),
-    ) ?? "";
+    parseOptionalString(getField(raw, "observationId", "observation_id")) ?? "";
 
   const completed =
     parseSafeNonNegativeInt(
       getField(stageObj, "completed") ??
-        getField(raw, "completed") ??
-        getField(raw, "receivedBytes", "received_bytes"),
+        getField(raw, "receivedBytes", "received_bytes") ??
+        getField(raw, "completed"),
     ) ?? 0;
   const total = parseSafeNonNegativeInt(
     getField(stageObj, "total") ??
-      getField(raw, "total") ??
-      getField(raw, "receivedTotal", "received_total"),
+      getField(raw, "receivedTotal", "received_total") ??
+      getField(raw, "total"),
   );
   const totalKind = normalizeTotalKind(
     getField(raw, "totalKind", "total_kind") ?? getField(stageObj, "totalKind", "total_kind"),
@@ -655,46 +808,27 @@ function mapWireActiveTarget(raw: unknown, fallbackAttempt: number): JobTargetRo
   const observationStale = Boolean(
     getField(raw, "observationStale", "observation_stale") || waitingReason === "disconnected",
   );
-  const rawStatus = getField(raw, "status");
-  const status: ObservedJobState =
-    rawStatus !== undefined
-      ? normalizeObservedJobState(rawStatus)
-      : phase === "done"
-        ? "succeeded"
-        : phase === "failed"
-          ? "failed"
-          : phase === "cancelled"
-            ? "cancelled"
-            : phase === "paused" || waitingReason === "paused"
-              ? "paused"
-              : phase === "queued" || waitingReason === "queued"
-                ? "pending"
-                : "running";
-
+  const percent =
+    totalKind === "unknown"
+      ? null
+      : parseFiniteNonNegative(getField(stageObj, "percent") ?? getField(raw, "percent"));
   const ratePerSec = observationStale
     ? null
     : parseFiniteNonNegative(getField(raw, "ratePerSec", "rate_per_sec"));
   const etaSeconds = observationStale
     ? null
     : parseSafeNonNegativeInt(getField(raw, "etaSeconds", "eta_seconds"));
-  const rawEtaKind = normalizeRawEtaKind(getField(raw, "etaKind", "eta_kind"));
-  const etaKind = deriveEtaKind(rawEtaKind, {
-    state: status,
-    waitingReason,
-    stale: observationStale,
-    totalKind,
-    etaSeconds,
-  });
 
   const rawStageMeters = getField(raw, "stageMeters", "stage_meters");
-  const stageMeters = Array.isArray(rawStageMeters) ? rawStageMeters.map(mapWireStageMeter) : [];
+  const stageMeters = Array.isArray(rawStageMeters)
+    ? rawStageMeters.map(mapWireStageMeterToRust)
+    : [];
 
   return {
     target_key: targetKey,
-    name: parseOptionalString(getField(raw, "name")) ?? targetKey,
-    media_kind: parseOptionalString(getField(raw, "mediaKind", "media_kind")) ?? "file",
-    directory: Boolean(getField(raw, "directory")),
-    status,
+    name: targetKey,
+    media_kind: "file",
+    directory: false,
     watermark: {
       attempt,
       generation,
@@ -705,29 +839,28 @@ function mapWireActiveTarget(raw: unknown, fallbackAttempt: number): JobTargetRo
     phase,
     unit,
     completed,
-    total,
+    ...(total !== null ? { total } : {}),
     total_kind: totalKind,
-    percent:
-      totalKind === "unknown"
-        ? null
-        : parseFiniteNonNegative(getField(stageObj, "percent") ?? getField(raw, "percent")),
-    rate_per_sec: ratePerSec,
-    eta_seconds: etaSeconds,
-    eta_kind: etaKind,
+    ...(percent !== null ? { percent } : {}),
+    ...(ratePerSec !== null ? { rate_per_sec: ratePerSec } : {}),
+    ...(etaSeconds !== null ? { eta_seconds: etaSeconds } : {}),
     eta_basis: parseOptionalString(getField(raw, "etaBasis", "eta_basis")) ?? "target",
     waiting_reason: waitingReason,
     bytes_retried: parseSafeNonNegativeInt(getField(raw, "bytesRetried", "bytes_retried")) ?? 0,
-    sealed: Boolean(getField(raw, "sealed")),
-    projected: Boolean(getField(raw, "projected")),
-    excluded: Boolean(getField(raw, "excluded")),
+    sealed: false,
+    projected: false,
+    excluded: false,
     observation_stale: observationStale,
     awaiting_durable_reconcile: false,
-    failure_label: parseOptionalString(getField(raw, "failureLabel", "failure_label")),
     stage_meters: stageMeters,
   };
 }
 
-function mapWireDurableTarget(raw: unknown): JobTargetRowState | null {
+/**
+ * Translate a real `management.proto` `JobTarget` JSON object into a strict
+ * `serde(deny_unknown_fields)` Rust `JobTargetRowState`.
+ */
+export function mapWireDurableTargetToRust(raw: unknown): RustJobTargetRowState | null {
   if (!isObject(raw)) return null;
   const targetKey = parseOptionalString(getField(raw, "targetKey", "target_key"));
   if (!targetKey) return null;
@@ -735,57 +868,47 @@ function mapWireDurableTarget(raw: unknown): JobTargetRowState | null {
   const directory = Boolean(getField(raw, "directory"));
   const failureObj = isObject(getField(raw, "failure")) ? (getField(raw, "failure") as JsonObject) : null;
   const failureLabel =
-    parseOptionalString(getField(raw, "failureLabel", "failure_label")) ??
     parseOptionalString(getField(failureObj, "diagnosticLabel", "diagnostic_label")) ??
-    parseOptionalString(getField(failureObj, "message"));
+    parseOptionalString(getField(failureObj, "message")) ??
+    parseOptionalString(getField(raw, "failureLabel", "failure_label"));
   const sealed = Boolean(getField(raw, "sealed"));
   const projected = Boolean(getField(raw, "projected"));
   const excluded = Boolean(getField(raw, "excluded"));
-
   const total = parseSafeNonNegativeInt(getField(raw, "total"));
   const totalKind = normalizeTotalKind(getField(raw, "totalKind", "total_kind"), total);
+  const completed =
+    parseSafeNonNegativeInt(
+      getField(raw, "completed") ??
+        getField(raw, "stagedBytes", "staged_bytes") ??
+        getField(raw, "highWaterBytes", "high_water_bytes"),
+    ) ?? 0;
+
   const rawPhase = normalizeTaskPhase(getField(raw, "phase"), "");
   const phase =
     rawPhase ||
-    (failureLabel ? "failed" : projected ? "done" : excluded ? "skipped" : sealed ? "publish" : "queued");
-  const waitingReason = normalizeWaitingReason(getField(raw, "waitingReason", "waiting_reason"));
-  const rawStatus = getField(raw, "status");
-  let status: ObservedJobState;
-  if (rawStatus !== undefined) {
-    status = normalizeObservedJobState(rawStatus);
-  } else if (failureLabel || phase === "failed") {
-    status = "failed";
-  } else if (phase === "cancelled" || phase === "canceled") {
-    status = "cancelled";
-  } else if (projected || phase === "done" || phase === "succeeded" || phase === "completed") {
-    status = "succeeded";
-  } else if (phase === "paused" || waitingReason === "paused") {
-    status = "paused";
-  } else if (phase === "queued" || waitingReason === "queued") {
-    status = "pending";
-  } else {
-    status = "running";
-  }
+    (failureLabel
+      ? "failed"
+      : projected
+        ? "done"
+        : excluded
+          ? "skipped"
+          : sealed
+            ? "publish"
+            : "queued");
 
-  const terminal = isTerminalState(status) || TERMINAL_TARGET_PHASES.has(phase);
-  const observationStale = !terminal && Boolean(getField(raw, "observationStale", "observation_stale"));
-  const ratePerSec = terminal || observationStale
-    ? null
-    : parseFiniteNonNegative(getField(raw, "ratePerSec", "rate_per_sec"));
-  const etaSeconds = terminal || observationStale
-    ? null
-    : parseSafeNonNegativeInt(getField(raw, "etaSeconds", "eta_seconds"));
-  const rawEtaKind = normalizeRawEtaKind(getField(raw, "etaKind", "eta_kind"));
-  const etaKind = deriveEtaKind(rawEtaKind, {
-    state: status,
-    waitingReason: terminal ? "none" : waitingReason,
-    stale: observationStale,
-    totalKind,
-    etaSeconds,
-  });
-
-  const rawStageMeters = getField(raw, "stageMeters", "stage_meters");
-  const stageMeters = Array.isArray(rawStageMeters) ? rawStageMeters.map(mapWireStageMeter) : [];
+  const terminal =
+    sealed || projected || excluded || failureLabel !== null || TERMINAL_TARGET_PHASES.has(phase);
+  const waitingReason = terminal
+    ? "none"
+    : normalizeWaitingReason(
+        getField(raw, "waitingReason", "waiting_reason") ??
+          (phase === "queued" ? "queued" : "none"),
+      );
+  const percent =
+    totalKind === "unknown"
+      ? null
+      : (parseFiniteNonNegative(getField(raw, "percent")) ??
+          (projected ? 100 : total && total > 0 ? Math.min(99, (completed / total) * 100) : null));
 
   return {
     target_key: targetKey,
@@ -794,184 +917,55 @@ function mapWireDurableTarget(raw: unknown): JobTargetRowState | null {
       parseOptionalString(getField(raw, "mediaKind", "media_kind")) ??
       (directory ? "directory" : "file"),
     directory,
-    status,
     watermark: {
-      attempt: parseSafeNonNegativeInt(getField(raw, "attempt")) ?? 0,
-      generation: parseSafeNonNegativeInt(getField(raw, "generation")) ?? 0,
-      sequence: parseSafeNonNegativeInt(getField(raw, "sequence")) ?? 0,
-      stage_instance: parseSafeNonNegativeInt(getField(raw, "stageInstance", "stage_instance")) ?? 0,
-      observation_id: parseOptionalString(getField(raw, "observationId", "observation_id")) ?? "",
+      attempt: 0,
+      generation: 0,
+      sequence: 0,
+      stage_instance: 0,
+      observation_id: "",
     },
     phase,
     unit: normalizeTaskUnit(getField(raw, "unit"), "bytes"),
-    completed:
-      parseSafeNonNegativeInt(getField(raw, "completed")) ??
-      parseSafeNonNegativeInt(getField(raw, "stagedBytes", "staged_bytes")) ??
-      parseSafeNonNegativeInt(getField(raw, "highWaterBytes", "high_water_bytes")) ??
-      0,
-    total,
+    completed,
+    ...(total !== null ? { total } : {}),
     total_kind: totalKind,
-    percent:
-      totalKind === "unknown"
-        ? null
-        : parseFiniteNonNegative(getField(raw, "percent")) ?? (status === "succeeded" ? 100 : null),
-    rate_per_sec: ratePerSec,
-    eta_seconds: etaSeconds,
-    eta_kind: etaKind,
-    eta_basis: parseOptionalString(getField(raw, "etaBasis", "eta_basis")) ?? "target",
-    waiting_reason: terminal ? "none" : waitingReason,
+    ...(percent !== null ? { percent } : {}),
+    eta_basis: "",
+    waiting_reason: waitingReason,
     bytes_retried: parseSafeNonNegativeInt(getField(raw, "bytesRetried", "bytes_retried")) ?? 0,
     sealed,
     projected,
     excluded,
-    observation_stale: observationStale,
-    awaiting_durable_reconcile: false,
-    failure_label: failureLabel,
-    stage_meters: stageMeters,
-  };
-}
-
-function applyJobCapabilities(
-  job: JobRowState,
-  canControlJobs: boolean,
-  explicitCaps?: {
-    readonly pause?: boolean | null;
-    readonly resume?: boolean | null;
-    readonly cancel?: boolean | null;
-    readonly retry?: boolean | null;
-  },
-): JobRowState {
-  const state = job.progress.state;
-  const terminal = isTerminalState(state);
-  const pauseEligible = state === "pending" || state === "running";
-  const resumeEligible = state === "paused";
-  const retryEligible = state === "failed" || state === "cancelled";
-
-  const supportsPause =
-    canControlJobs &&
-    !terminal &&
-    pauseEligible &&
-    (explicitCaps?.pause !== undefined && explicitCaps.pause !== null
-      ? explicitCaps.pause
-      : true);
-  const supportsResume =
-    canControlJobs &&
-    !terminal &&
-    resumeEligible &&
-    (explicitCaps?.resume !== undefined && explicitCaps.resume !== null
-      ? explicitCaps.resume
-      : true);
-  const supportsCancel =
-    canControlJobs &&
-    !terminal &&
-    state !== "unobserved" &&
-    (explicitCaps?.cancel !== undefined && explicitCaps.cancel !== null
-      ? explicitCaps.cancel
-      : true);
-  const supportsRetry =
-    canControlJobs &&
-    (explicitCaps?.retry !== undefined && explicitCaps.retry !== null
-      ? explicitCaps.retry && terminal
-      : retryEligible);
-
-  return {
-    ...job,
-    supports_pause: supportsPause,
-    supports_resume: supportsResume,
-    supports_cancel: supportsCancel,
-    supports_retry: supportsRetry,
-    can_pause: supportsPause,
-    can_resume: supportsResume,
-    can_cancel: supportsCancel,
-    can_retry: supportsRetry,
-  };
-}
-
-function clearTargetLiveRates(
-  target: JobTargetRowState,
-  markUnobserved: boolean,
-): JobTargetRowState {
-  const nextMeters: StageMeterView[] = target.stage_meters.map((stage) => ({
-    ...stage,
-    rate_per_sec: null,
-    eta_seconds: null,
-    eta_kind: stage.waiting_reason === "disconnected" ? "unknown" : (stage.eta_kind ?? "unknown"),
-    waiting_reason: stage.waiting_reason === "disconnected" ? "none" : stage.waiting_reason,
-  }));
-  return {
-    ...target,
-    ...(markUnobserved ? { status: "unobserved" as const, awaiting_durable_reconcile: true } : {}),
-    rate_per_sec: null,
-    eta_seconds: null,
-    eta_kind: "unknown",
     observation_stale: false,
-    waiting_reason: "none",
-    stage_meters: nextMeters,
+    awaiting_durable_reconcile: false,
+    ...(failureLabel !== null ? { failure_label: failureLabel } : {}),
+    stage_meters: [],
   };
 }
 
-function markStageMeterDisconnected(meter: StageMeterView): StageMeterView {
-  return {
-    ...meter,
-    rate_per_sec: null,
-    eta_seconds: null,
-    eta_kind: "disconnected",
-    waiting_reason: "disconnected",
-  };
-}
-
-function markTargetDisconnected(target: JobTargetRowState): JobTargetRowState {
-  if (isTargetTerminal(target)) return target;
-  return {
-    ...target,
-    observation_stale: true,
-    rate_per_sec: null,
-    eta_seconds: null,
-    eta_kind: "disconnected",
-    waiting_reason: "disconnected",
-    stage_meters: target.stage_meters.map(markStageMeterDisconnected),
-  };
-}
-
-function markJobProgressDisconnected(progress: JobProgressView): JobProgressView {
-  if (isTerminalState(progress.state)) return progress;
-  return {
-    ...progress,
-    observation_stale: true,
-    rate_per_sec: null,
-    eta_seconds: null,
-    eta_kind: "disconnected",
-    waiting_reason: "disconnected",
-    stage_meters: progress.stage_meters.map(markStageMeterDisconnected),
-  };
-}
-
-function mapWireJobToRow(
+/**
+ * Translate a real `management.proto` `Job` JSON object into a strict
+ * `serde(deny_unknown_fields)` Rust `JobRowState`.
+ *
+ * Uses ONLY real `management.proto` `Job` fields (never assumes nonexistent
+ * `canPause`/`canResume` wire fields) and sets `supports_retry: false`.
+ */
+export function mapWireJobToRustRow(
   raw: unknown,
   nodeId: string,
   workspaceId: string,
-  canControlJobs: boolean,
-): {
-  readonly row: JobRowState;
-  readonly explicitCaps: {
-    readonly pause: boolean | null;
-    readonly resume: boolean | null;
-    readonly cancel: boolean | null;
-    readonly retry: boolean | null;
-  };
-} | null {
+): { readonly row: RustJobRowState; readonly sourceId: string | null } | null {
   if (!isObject(raw)) return null;
-  const runCommandId =
-    parseOptionalString(getField(raw, "commandId", "command_id")) ??
-    parseOptionalString(getField(raw, "runCommandId", "run_command_id"));
+  const runCommandId = parseOptionalString(getField(raw, "commandId", "command_id"));
   if (!runCommandId) return null;
 
   const jobWorkspaceId =
     parseOptionalString(getField(raw, "workspaceId", "workspace_id")) ?? workspaceId;
   const providerId = parseOptionalString(getField(raw, "providerId", "provider_id")) ?? "";
+  const sourceId = parseOptionalString(getField(raw, "sourceId", "source_id"));
   const state = normalizeObservedJobState(getField(raw, "state"));
   const attempt = parseSafeNonNegativeInt(getField(raw, "attempt")) ?? 0;
-  const durableRevision = parseSafeNonNegativeInt(getField(raw, "revision") ?? getField(raw, "durableRevision", "durable_revision"));
+  const durableRevision = parseSafeNonNegativeInt(getField(raw, "revision"));
 
   const bytesDoneTotal =
     parseSafeNonNegativeInt(getField(raw, "bytesDoneTotal", "bytes_done_total")) ??
@@ -995,31 +989,24 @@ function mapWireJobToRow(
     state === "paused" ? "paused" : state === "pending" ? "queued" : "none";
   const observationStatus: ObservationLifecycleStatus = isTerminalState(state)
     ? "completed"
-    : state === "running" || state === "draining"
+    : isExecutingState(state)
       ? "live"
       : "inactive_unobserved";
 
-  const explicitCaps = {
-    pause: parseBoolean(getField(raw, "canPause", "can_pause") ?? getField(raw, "supportsPause", "supports_pause")),
-    resume: parseBoolean(getField(raw, "canResume", "can_resume") ?? getField(raw, "supportsResume", "supports_resume")),
-    cancel: parseBoolean(getField(raw, "canCancel", "can_cancel") ?? getField(raw, "supportsCancel", "supports_cancel")),
-    retry: parseBoolean(getField(raw, "canRetry", "can_retry") ?? getField(raw, "supportsRetry", "supports_retry")),
-  };
-
   const targetsKnown = parseSafeNonNegativeInt(getField(raw, "targets")) ?? 0;
+  const errorId = parseOptionalString(getField(raw, "errorId", "error_id"));
+  const nonResumable = isNonResumableJobKind(providerId, sourceId);
 
-  const baseRow: JobRowState = {
+  const row: RustJobRowState = {
     run_command_id: runCommandId,
-    namespace: parseOptionalString(getField(raw, "namespace")) ?? "trove",
+    namespace: "trove",
     workspace_id: jobWorkspaceId,
-    node_id: parseOptionalString(getField(raw, "nodeId", "node_id")) ?? nodeId,
-    name:
-      parseOptionalString(getField(raw, "name")) ??
-      (providerId ? `${providerId} (${runCommandId})` : runCommandId),
+    node_id: nodeId,
+    name: providerId ? `${providerId} (${runCommandId})` : runCommandId,
     provider_id: providerId,
-    durable_revision: durableRevision,
+    ...(durableRevision !== null ? { durable_revision: durableRevision } : {}),
     progress: {
-      // Keep durable revision strictly separate from live observation generation (generation = 0).
+      // Keep durable revision strictly separate from live observation generation (`generation = 0`).
       watermark: {
         attempt,
         generation: 0,
@@ -1029,24 +1016,13 @@ function mapWireJobToRow(
       },
       observation_status: observationStatus,
       state,
-      phase:
-        parseOptionalString(getField(raw, "phase")) ??
-        (state === "succeeded" ? "done" : state),
+      phase: parseOptionalString(getField(raw, "state")) ?? state,
       completed: bytesDoneTotal,
-      total,
+      ...(total !== null ? { total } : {}),
       total_kind: totalKind,
-      exact_percent: exactPercent,
-      display_percent: displayPercent,
+      ...(exactPercent !== null ? { exact_percent: exactPercent } : {}),
+      ...(displayPercent !== undefined ? { display_percent: displayPercent } : {}),
       bytes_retried: parseSafeNonNegativeInt(getField(raw, "bytesRetried", "bytes_retried")) ?? 0,
-      rate_per_sec: null,
-      eta_seconds: null,
-      eta_kind: deriveEtaKind(null, {
-        state,
-        waitingReason,
-        stale: false,
-        totalKind,
-        etaSeconds: null,
-      }),
       eta_basis: "",
       waiting_reason: waitingReason,
       observation_stale: false,
@@ -1058,35 +1034,26 @@ function mapWireJobToRow(
     },
     expanded: false,
     targets: {},
-    next_target_cursor: null,
     has_more_targets: targetsKnown > 0,
-    supports_pause: false,
-    supports_resume: false,
-    supports_cancel: false,
+    supports_pause: !nonResumable && (state === "pending" || state === "running"),
+    supports_resume: !nonResumable && state === "paused",
+    supports_cancel: !isTerminalState(state) && state !== "unobserved",
+    // Real `Job` proto carries no replay parameters for `StartJob` — NEVER advertise bare retry!
     supports_retry: false,
-    error_id: parseOptionalString(getField(raw, "errorId", "error_id")),
+    ...(errorId !== null ? { error_id: errorId } : {}),
   };
 
-  return {
-    row: applyJobCapabilities(baseRow, canControlJobs, explicitCaps),
-    explicitCaps,
-  };
+  return { row, sourceId };
 }
 
-function mapWireProgressFrame(
-  raw: unknown,
-): {
+/**
+ * Translate a real `management.proto` `JobProgress` stream frame into strict
+ * `serde(deny_unknown_fields)` Rust `JobProgressView` + `active_targets`.
+ */
+export function mapWireProgressFrameToRust(raw: unknown): {
   readonly observationStatus: ObservationLifecycleStatus;
-  readonly progress: JobProgressView;
-  readonly activeTargets: readonly JobTargetRowState[];
-  readonly serverSampledAtMs: number;
-  readonly explicitCaps: {
-    readonly pause: boolean | null;
-    readonly resume: boolean | null;
-    readonly cancel: boolean | null;
-    readonly retry: boolean | null;
-  };
-  readonly errorId: string | null;
+  readonly progress: RustJobProgressView;
+  readonly activeTargets: readonly RustJobTargetRowState[];
 } | null {
   if (!isObject(raw)) return null;
 
@@ -1101,32 +1068,24 @@ function mapWireProgressFrame(
     state,
   );
 
-  const wmObj = isObject(getField(raw, "watermark")) ? (getField(raw, "watermark") as JsonObject) : null;
-  const attempt =
-    parseSafeNonNegativeInt(getField(wmObj, "attempt") ?? getField(raw, "attempt")) ?? 1;
-  const generation =
-    parseSafeNonNegativeInt(getField(wmObj, "generation") ?? getField(raw, "generation")) ?? 1;
-  const sequence =
-    parseSafeNonNegativeInt(getField(wmObj, "sequence") ?? getField(raw, "sequence")) ?? 0;
+  const attempt = parseSafeNonNegativeInt(getField(raw, "attempt")) ?? 1;
+  const generation = parseSafeNonNegativeInt(getField(raw, "generation")) ?? 1;
+  const sequence = parseSafeNonNegativeInt(getField(raw, "sequence")) ?? 0;
   const stageInstance =
-    parseSafeNonNegativeInt(
-      getField(wmObj, "stageInstance", "stage_instance") ??
-        getField(raw, "stageInstance", "stage_instance"),
-    ) ?? 0;
+    parseSafeNonNegativeInt(getField(raw, "stageInstance", "stage_instance")) ?? 0;
   const observationId =
-    parseOptionalString(
-      getField(wmObj, "observationId", "observation_id") ??
-        getField(raw, "observationId", "observation_id"),
-    ) ?? "";
+    parseOptionalString(getField(raw, "observationId", "observation_id")) ?? "";
 
   const completed =
     parseSafeNonNegativeInt(
       getField(raw, "bytesDoneTotal", "bytes_done_total") ??
-        getField(raw, "completed") ??
-        getField(raw, "receivedBytes", "received_bytes"),
+        getField(raw, "receivedBytes", "received_bytes") ??
+        getField(raw, "completed"),
     ) ?? 0;
   const total = parseSafeNonNegativeInt(
-    getField(raw, "bytesTotal", "bytes_total") ?? getField(raw, "total"),
+    getField(raw, "bytesTotal", "bytes_total") ??
+      getField(raw, "receivedTotal", "received_total") ??
+      getField(raw, "total"),
   );
   const totalKind = normalizeTotalKind(getField(raw, "totalKind", "total_kind"), total);
   const exactPercent =
@@ -1137,7 +1096,7 @@ function mapWireProgressFrame(
     totalKind === "unknown" && state !== "succeeded"
       ? null
       : parseFiniteNonNegative(
-          getField(raw, "displayPercent", "display_percent") ?? getField(raw, "percent"),
+          getField(raw, "percent") ?? getField(raw, "displayPercent", "display_percent"),
         );
   const displayPercent = clampJobDisplayPercent(state, totalKind, rawDisplayPercent, exactPercent);
 
@@ -1149,30 +1108,33 @@ function mapWireProgressFrame(
       waitingReason === "disconnected");
 
   const ratePerSec =
-    terminal || observationStale || waitingReason === "paused" || waitingReason === "queued" || waitingReason === "backoff"
+    terminal ||
+    observationStale ||
+    waitingReason === "paused" ||
+    waitingReason === "queued" ||
+    waitingReason === "backoff"
       ? null
       : parseFiniteNonNegative(getField(raw, "ratePerSec", "rate_per_sec"));
   const etaSeconds =
-    terminal || observationStale || waitingReason === "stalled" || waitingReason === "paused" || waitingReason === "queued" || waitingReason === "backoff"
+    terminal ||
+    observationStale ||
+    waitingReason === "stalled" ||
+    waitingReason === "paused" ||
+    waitingReason === "queued" ||
+    waitingReason === "backoff"
       ? null
       : parseSafeNonNegativeInt(getField(raw, "etaSeconds", "eta_seconds"));
-  const rawEtaKind = normalizeRawEtaKind(getField(raw, "etaKind", "eta_kind"));
-  const etaKind = deriveEtaKind(rawEtaKind, {
-    state,
-    waitingReason: terminal ? "none" : waitingReason,
-    stale: observationStale,
-    totalKind,
-    etaSeconds,
-  });
 
   const rawStageMeters = getField(raw, "stageMeters", "stage_meters");
-  const stageMeters = Array.isArray(rawStageMeters) ? rawStageMeters.map(mapWireStageMeter) : [];
+  const stageMeters = Array.isArray(rawStageMeters)
+    ? rawStageMeters.map(mapWireStageMeterToRust)
+    : [];
 
   const rawActiveTargets = getField(raw, "activeTargets", "active_targets");
-  const activeTargets: JobTargetRowState[] = [];
+  const activeTargets: RustJobTargetRowState[] = [];
   if (Array.isArray(rawActiveTargets)) {
     for (const item of rawActiveTargets) {
-      const mapped = mapWireActiveTarget(item, attempt);
+      const mapped = mapWireActiveTargetToRust(item, attempt);
       if (mapped) activeTargets.push(mapped);
     }
   }
@@ -1180,7 +1142,7 @@ function mapWireProgressFrame(
   const serverSampledAtMs =
     parseSafeNonNegativeInt(getField(raw, "sampledAtMs", "sampled_at_ms")) ?? 0;
 
-  const progress: JobProgressView = {
+  const progress: RustJobProgressView = {
     watermark: {
       attempt,
       generation,
@@ -1192,311 +1154,451 @@ function mapWireProgressFrame(
     state,
     phase: normalizeTaskPhase(getField(raw, "phase"), state === "succeeded" ? "done" : state),
     completed,
-    total,
+    ...(total !== null ? { total } : {}),
     total_kind: totalKind,
-    exact_percent: exactPercent,
-    display_percent: displayPercent,
+    ...(exactPercent !== null ? { exact_percent: exactPercent } : {}),
+    ...(displayPercent !== undefined ? { display_percent: displayPercent } : {}),
     bytes_retried: parseSafeNonNegativeInt(getField(raw, "bytesRetried", "bytes_retried")) ?? 0,
-    rate_per_sec: ratePerSec,
-    eta_seconds: etaSeconds,
-    eta_kind: etaKind,
+    ...(ratePerSec !== null ? { rate_per_sec: ratePerSec } : {}),
+    ...(etaSeconds !== null ? { eta_seconds: etaSeconds } : {}),
     eta_basis: parseOptionalString(getField(raw, "etaBasis", "eta_basis")) ?? "overall",
     waiting_reason: terminal ? "none" : waitingReason,
     observation_stale: observationStale,
-    targets_known: parseSafeNonNegativeInt(getField(raw, "targetsKnown", "targets_known")) ?? activeTargets.length,
+    targets_known:
+      parseSafeNonNegativeInt(getField(raw, "targetsKnown", "targets_known")) ??
+      activeTargets.length,
     targets_done: parseSafeNonNegativeInt(getField(raw, "targetsDone", "targets_done")) ?? 0,
     targets_final: Boolean(getField(raw, "targetsFinal", "targets_final")),
     last_sample_at_ms: serverSampledAtMs,
     stage_meters: stageMeters,
   };
 
-  return {
-    observationStatus,
-    progress,
-    activeTargets,
-    serverSampledAtMs,
-    explicitCaps: {
-      pause: parseBoolean(getField(raw, "canPause", "can_pause") ?? getField(raw, "supportsPause", "supports_pause")),
-      resume: parseBoolean(getField(raw, "canResume", "can_resume") ?? getField(raw, "supportsResume", "supports_resume")),
-      cancel: parseBoolean(getField(raw, "canCancel", "can_cancel") ?? getField(raw, "supportsCancel", "supports_cancel")),
-      retry: parseBoolean(getField(raw, "canRetry", "can_retry") ?? getField(raw, "supportsRetry", "supports_retry")),
-    },
-    errorId: parseOptionalString(getField(raw, "errorId", "error_id")),
-  };
+  return { observationStatus, progress, activeTargets };
 }
 
-function normalizeCoverage(raw: unknown): ResultsCoverage {
-  if (typeof raw !== "string") return "live";
-  switch (raw.trim().toLowerCase()) {
-    case "complete":
-      return "complete";
-    case "partial":
-      return "partial";
-    case "expired":
-      return "expired";
-    case "evicted":
-      return "evicted";
-    case "unavailable":
-      return "unavailable";
-    default:
-      return "live";
-  }
-}
-
-function foldJobResultsResponse(
-  prev: ViewThisBatchState,
+function normalizeBatchOutcome(
   raw: unknown,
-): ViewThisBatchState {
-  const obj = isObject(raw) ? raw : {};
-  let coverage = normalizeCoverage(getField(obj, "coverage"));
-  const nextCursor = parseOptionalString(getField(obj, "next"));
-  const hasMore = nextCursor !== null;
-
-  const fileIds = new Set(prev.imported_file_ids);
-  const workIds = new Set(prev.imported_work_ids);
-  const missingTargets = new Set(prev.missing_mapping_targets);
-  const unownedIds = new Set(prev.unowned_file_ids);
-  const lagIds = new Set(prev.sync_lag_file_ids);
-
-  let processedCount = prev.processed_count;
-  let addedProjected = prev.added_projected_files;
-  let updatedProjected = prev.updated_projected_files;
-  let unchangedCount = prev.unchanged_count;
-  let confirmedSkipCount = prev.confirmed_skip_count;
-  let skippedCount = prev.skipped_count;
-  let failedCount = prev.failed_count;
-  let quarantinedCount = prev.quarantined_count;
-  let directoryCount = prev.directory_count;
-  let totalTargets = prev.total_targets;
-  let importedFileTotal = prev.imported_file_total;
-  let importedWorkTotal = prev.imported_work_total;
-  let hasAuthoritativeSummary = prev.has_authoritative_summary;
-
-  const summaryObj = isObject(getField(obj, "summary")) ? (getField(obj, "summary") as JsonObject) : null;
-  if (summaryObj) {
-    processedCount = parseSafeNonNegativeInt(getField(summaryObj, "processedCount", "processed_count")) ?? 0;
-    addedProjected = parseSafeNonNegativeInt(getField(summaryObj, "addedProjectedFiles", "added_projected_files")) ?? 0;
-    updatedProjected = parseSafeNonNegativeInt(getField(summaryObj, "updatedProjectedFiles", "updated_projected_files")) ?? 0;
-    importedFileTotal = parseSafeNonNegativeInt(getField(summaryObj, "importedFileCount", "imported_file_count")) ?? 0;
-    importedWorkTotal = parseSafeNonNegativeInt(getField(summaryObj, "importedWorkCount", "imported_work_count")) ?? 0;
-    unchangedCount = parseSafeNonNegativeInt(getField(summaryObj, "unchangedCount", "unchanged_count")) ?? 0;
-    confirmedSkipCount = parseSafeNonNegativeInt(getField(summaryObj, "confirmedSkipCount", "confirmed_skip_count")) ?? 0;
-    skippedCount = parseSafeNonNegativeInt(getField(summaryObj, "skippedCount", "skipped_count")) ?? 0;
-    failedCount = parseSafeNonNegativeInt(getField(summaryObj, "failedCount", "failed_count")) ?? 0;
-    quarantinedCount = parseSafeNonNegativeInt(getField(summaryObj, "quarantinedCount", "quarantined_count")) ?? 0;
-    directoryCount = parseSafeNonNegativeInt(getField(summaryObj, "directoryCount", "directory_count")) ?? 0;
-    totalTargets = parseSafeNonNegativeInt(getField(summaryObj, "totalTargets", "total_targets")) ?? 0;
-    hasAuthoritativeSummary = true;
-    if (Boolean(getField(summaryObj, "resultsExpired", "results_expired"))) {
-      coverage = "expired";
-    }
-    const sumFiles = getField(summaryObj, "importedFileIds", "imported_file_ids");
-    if (Array.isArray(sumFiles)) {
-      for (const id of sumFiles) {
-        if (typeof id === "string" && id) fileIds.add(id);
-      }
-    }
-    const sumWorks = getField(summaryObj, "importedWorkIds", "imported_work_ids");
-    if (Array.isArray(sumWorks)) {
-      for (const id of sumWorks) {
-        if (typeof id === "string" && id) workIds.add(id);
-      }
-    }
+  directory: boolean,
+  quarantined: boolean,
+): RustBatchResultOutcome {
+  if (quarantined) return "quarantined";
+  if (directory) return "directory";
+  const cleaned = String(raw ?? "")
+    .trim()
+    .toLowerCase()
+    .replace(/^job_result_outcome_/, "");
+  switch (cleaned) {
+    case "added":
+    case "created":
+    case "published":
+      return "added";
+    case "updated":
+      return "updated";
+    case "unchanged":
+      return "unchanged";
+    case "failed":
+      return "failed";
+    case "directory":
+      return "directory";
+    case "quarantined":
+      return "quarantined";
+    default:
+      return "skipped";
   }
+}
 
-  const accumulate = !summaryObj && !hasAuthoritativeSummary;
+/**
+ * Translate a real `management.proto` `JobResults` response into strict
+ * `serde(deny_unknown_fields)` Rust `ActivityReply::JobResultsLoaded` fields.
+ */
+export function mapWireJobResultsToRust(raw: unknown): {
+  readonly coverage: ResultsCoverage;
+  readonly entries: readonly RustBatchResultEntry[];
+  readonly summary: RustBatchResultsSummary | null;
+  readonly nextCursor: string | null;
+} {
+  const obj = isObject(raw) ? raw : {};
+  const coverage = normalizeCoverage(getField(obj, "coverage"));
+  const nextCursor = parseOptionalString(getField(obj, "next"));
+
+  const entries: RustBatchResultEntry[] = [];
   const rawResults = getField(obj, "results");
   if (Array.isArray(rawResults)) {
     for (const item of rawResults) {
       if (!isObject(item)) continue;
-      if (accumulate) processedCount += 1;
       const targetKey = parseOptionalString(getField(item, "targetKey", "target_key")) ?? "";
       const directory = Boolean(getField(item, "directory"));
       const quarantined = Boolean(getField(item, "quarantined"));
       const projected = Boolean(getField(item, "projected"));
-      const outcomeRaw = String(getField(item, "outcomeKind", "outcome_kind") ?? getField(item, "outcome") ?? "")
-        .trim()
-        .toLowerCase()
-        .replace(/^job_result_outcome_/, "");
-
-      if (quarantined || outcomeRaw === "quarantined") {
-        if (accumulate) quarantinedCount += 1;
-        continue;
+      const outcome = normalizeBatchOutcome(
+        getField(item, "outcomeKind", "outcome_kind") ?? getField(item, "outcome"),
+        directory,
+        quarantined,
+      );
+      const fileId =
+        parseOptionalString(getField(item, "fileId", "file_id")) ??
+        parseOptionalString(getField(item, "itemId", "item_id"));
+      const workId = parseOptionalString(getField(item, "workId", "work_id"));
+      const rawWorkIds = getField(item, "workIds", "work_ids");
+      const workIds: string[] = [];
+      if (Array.isArray(rawWorkIds)) {
+        for (const wid of rawWorkIds) {
+          if (typeof wid === "string" && wid) workIds.push(wid);
+        }
       }
-      if (directory || outcomeRaw === "directory") {
-        if (accumulate) directoryCount += 1;
-        continue;
+      if (workId && !workIds.includes(workId)) {
+        workIds.push(workId);
       }
-      if (outcomeRaw === "added" || outcomeRaw === "created" || outcomeRaw === "published" || outcomeRaw === "updated") {
-        if (!projected) {
-          if (targetKey) missingTargets.add(targetKey);
-          continue;
-        }
-        if (accumulate) {
-          if (outcomeRaw === "updated") updatedProjected += 1;
-          else addedProjected += 1;
-        }
-        const fileId =
-          parseOptionalString(getField(item, "fileId", "file_id")) ??
-          parseOptionalString(getField(item, "itemId", "item_id"));
-        if (!fileId) {
-          if (targetKey) missingTargets.add(targetKey);
-          continue;
-        }
-        fileIds.add(fileId);
-        const itemWorkIds: string[] = [];
-        const rawWids = getField(item, "workIds", "work_ids");
-        if (Array.isArray(rawWids)) {
-          for (const wid of rawWids) {
-            if (typeof wid === "string" && wid) itemWorkIds.push(wid);
-          }
-        }
-        const singleWid = parseOptionalString(getField(item, "workId", "work_id"));
-        if (singleWid && !itemWorkIds.includes(singleWid)) itemWorkIds.push(singleWid);
-        if (itemWorkIds.length > 0) {
-          for (const wid of itemWorkIds) workIds.add(wid);
-          unownedIds.delete(fileId);
-        } else {
-          unownedIds.add(fileId);
-        }
-      } else if (outcomeRaw === "unchanged") {
-        if (accumulate) unchangedCount += 1;
-      } else if (outcomeRaw === "failed") {
-        if (accumulate) failedCount += 1;
-      } else {
-        if (accumulate) skippedCount += 1;
-      }
+      entries.push({
+        target_key: targetKey,
+        outcome,
+        projected,
+        quarantined,
+        directory,
+        ...(fileId !== null ? { file_id: fileId } : {}),
+        ...(workId !== null ? { work_id: workId } : {}),
+        work_ids: workIds,
+      });
     }
   }
 
-  const importedFileList = Array.from(fileIds);
-  const importedWorkList = Array.from(workIds);
-  if (!hasAuthoritativeSummary) {
-    importedFileTotal = importedFileList.length;
-    importedWorkTotal = importedWorkList.length;
-    totalTargets = processedCount;
+  let summary: RustBatchResultsSummary | null = null;
+  const summaryObj = isObject(getField(obj, "summary")) ? (getField(obj, "summary") as JsonObject) : null;
+  if (summaryObj) {
+    const importedFileIds: string[] = [];
+    const rawFids = getField(summaryObj, "importedFileIds", "imported_file_ids");
+    if (Array.isArray(rawFids)) {
+      for (const id of rawFids) {
+        if (typeof id === "string" && id) importedFileIds.push(id);
+      }
+    }
+    const importedWorkIds: string[] = [];
+    const rawWids = getField(summaryObj, "importedWorkIds", "imported_work_ids");
+    if (Array.isArray(rawWids)) {
+      for (const id of rawWids) {
+        if (typeof id === "string" && id) importedWorkIds.push(id);
+      }
+    }
+    summary = {
+      processed_count:
+        parseSafeNonNegativeInt(getField(summaryObj, "processedCount", "processed_count")) ?? 0,
+      added_projected_files:
+        parseSafeNonNegativeInt(
+          getField(summaryObj, "addedProjectedFiles", "added_projected_files"),
+        ) ?? 0,
+      updated_projected_files:
+        parseSafeNonNegativeInt(
+          getField(summaryObj, "updatedProjectedFiles", "updated_projected_files"),
+        ) ?? 0,
+      imported_file_count:
+        parseSafeNonNegativeInt(
+          getField(summaryObj, "importedFileCount", "imported_file_count"),
+        ) ?? 0,
+      imported_work_count:
+        parseSafeNonNegativeInt(
+          getField(summaryObj, "importedWorkCount", "imported_work_count"),
+        ) ?? 0,
+      unchanged_count:
+        parseSafeNonNegativeInt(getField(summaryObj, "unchangedCount", "unchanged_count")) ?? 0,
+      confirmed_skip_count:
+        parseSafeNonNegativeInt(
+          getField(summaryObj, "confirmedSkipCount", "confirmed_skip_count"),
+        ) ?? 0,
+      skipped_count:
+        parseSafeNonNegativeInt(getField(summaryObj, "skippedCount", "skipped_count")) ?? 0,
+      failed_count:
+        parseSafeNonNegativeInt(getField(summaryObj, "failedCount", "failed_count")) ?? 0,
+      quarantined_count:
+        parseSafeNonNegativeInt(getField(summaryObj, "quarantinedCount", "quarantined_count")) ?? 0,
+      directory_count:
+        parseSafeNonNegativeInt(getField(summaryObj, "directoryCount", "directory_count")) ?? 0,
+      missing_mapping_count:
+        parseSafeNonNegativeInt(
+          getField(summaryObj, "missingMappingCount", "missing_mapping_count"),
+        ) ?? 0,
+      total_targets:
+        parseSafeNonNegativeInt(getField(summaryObj, "totalTargets", "total_targets")) ?? 0,
+      results_expired: Boolean(getField(summaryObj, "resultsExpired", "results_expired")),
+      imported_file_ids: importedFileIds,
+      imported_work_ids: importedWorkIds,
+    };
   }
 
-  const distinctFiles = hasAuthoritativeSummary
-    ? Math.max(importedFileTotal, importedFileList.length)
-    : importedFileList.length;
-  const distinctWorks = hasAuthoritativeSummary
-    ? Math.max(importedWorkTotal, importedWorkList.length)
-    : importedWorkList.length;
+  return { coverage, entries, summary, nextCursor };
+}
 
-  let status: BatchViewStatus;
-  if (coverage === "expired" || coverage === "evicted" || coverage === "unavailable") {
-    status = "results_expired";
-  } else if (lagIds.size > 0) {
-    status = "sync_lag";
-  } else if (missingTargets.size > 0 && importedFileList.length === 0) {
-    status = "missing_mapping";
-  } else if (unownedIds.size > 0 && distinctWorks === 0) {
-    status = "unowned";
-  } else if (distinctFiles === 0) {
-    status = "empty";
-  } else {
-    status = "ready";
+// ---------------------------------------------------------------------------
+// UI display projection from authoritative Rust `TroveUiActivity` snapshot
+// ---------------------------------------------------------------------------
+
+function deriveEtaKind(params: {
+  readonly state: ObservedJobState;
+  readonly waitingReason: WaitingReason;
+  readonly stale: boolean;
+  readonly totalKind: TotalKind;
+  readonly etaSeconds: number | null;
+}): EtaKind {
+  if (isTerminalState(params.state)) {
+    return params.state === "succeeded" ? "done" : "unknown";
   }
+  if (params.stale || params.waitingReason === "disconnected") return "disconnected";
+  if (params.state === "paused" || params.waitingReason === "paused") return "paused";
+  if (params.waitingReason === "stalled") return "stalled";
+  if (params.waitingReason === "backoff") return "backoff";
+  if (params.waitingReason === "queued") return "queued";
+  if (params.waitingReason === "estimating") return "estimating";
+  if (params.etaSeconds === null) {
+    return params.totalKind === "unknown" ? "unknown" : "estimating";
+  }
+  return params.totalKind === "estimated" ? "estimated" : "exact";
+}
 
+function projectStageMeterForUi(
+  meter: StageMeterView,
+  jobState: ObservedJobState,
+  jobStale: boolean,
+): StageMeterView {
+  const stale = jobStale || meter.waiting_reason === "disconnected";
   return {
-    run_command_id: prev.run_command_id,
-    coverage,
-    status,
-    processed_count: processedCount,
-    added_projected_files: addedProjected,
-    updated_projected_files: updatedProjected,
-    unchanged_count: unchangedCount,
-    confirmed_skip_count: confirmedSkipCount,
-    skipped_count: skippedCount,
-    failed_count: failedCount,
-    quarantined_count: quarantinedCount,
-    directory_count: directoryCount,
-    total_targets: totalTargets,
-    imported_file_total: importedFileTotal,
-    imported_work_total: importedWorkTotal,
-    has_authoritative_summary: hasAuthoritativeSummary,
-    imported_file_ids: importedFileList,
-    imported_work_ids: importedWorkList,
-    missing_mapping_targets: Array.from(missingTargets),
-    unowned_file_ids: Array.from(unownedIds),
-    sync_lag_file_ids: Array.from(lagIds),
-    next_cursor: nextCursor,
-    has_more: hasMore,
+    ...meter,
+    eta_kind:
+      meter.eta_kind ??
+      deriveEtaKind({
+        state: jobState,
+        waitingReason: meter.waiting_reason,
+        stale,
+        totalKind: meter.total_kind,
+        etaSeconds: meter.eta_seconds ?? null,
+      }),
   };
 }
 
+function deriveTargetStatusForUi(target: JobTargetRowState): ObservedJobState {
+  if (target.status) return target.status;
+  if (target.awaiting_durable_reconcile) return "unobserved";
+  if (target.failure_label != null || target.phase === "failed") return "failed";
+  if (target.phase === "cancelled" || target.phase === "canceled") return "cancelled";
+  if (target.projected || target.phase === "done" || target.phase === "succeeded" || target.phase === "completed") {
+    return "succeeded";
+  }
+  if (target.phase === "paused" || target.waiting_reason === "paused") return "paused";
+  if (target.phase === "queued" || target.waiting_reason === "queued") return "pending";
+  return "running";
+}
+
+export interface RawRustActivitySnapshotEnvelopeJson extends ActivitySnapshot {
+  readonly can_control_jobs?: boolean;
+  readonly pending_work?: readonly PendingActivityWorkDirective[];
+}
+
 /**
- * Create a live HTTPS ConnectRPC `ManagementService` activity bridge for the
- * Dedicated Web Worker.
+ * Parse a `TroveUiActivity` JSON snapshot into:
+ * - `snapshot`: UI-ready `ActivitySnapshot` with fail-closed `can_pause`/`can_resume`/`can_retry`
+ *   and display-only `eta_kind`/target `status` derived directly from Rust's authoritative fields.
+ * - `pendingWork`: unacknowledged host-transport `ActivityWork` directives embedded by Rust.
  */
-export function createWebManagementActivityBridge(
-  options: WebManagementActivityBridgeOptions,
-): LiveWebActivityBridge {
+export function parseAndProjectRustActivitySnapshot(
+  rawJson: string,
+  options: {
+    readonly canControlJobs: boolean;
+    readonly isNonResumableJob: (runCommandId: string, providerId: string) => boolean;
+  },
+): {
+  readonly snapshot: ActivitySnapshot;
+  readonly pendingWork: readonly PendingActivityWorkDirective[];
+} {
+  const parsed = JSON.parse(rawJson) as RawRustActivitySnapshotEnvelopeJson;
+  const pendingWork = Array.isArray(parsed.pending_work) ? parsed.pending_work : [];
+  const effectiveControl =
+    options.canControlJobs && (parsed.can_control_jobs ?? true);
+
+  const jobs: JobRowState[] = (parsed.jobs ?? []).map((job) => {
+    const nonResumable = options.isNonResumableJob(job.run_command_id, job.provider_id);
+    const state = job.progress.state;
+    const terminal = isTerminalState(state);
+
+    const canPause =
+      effectiveControl &&
+      !nonResumable &&
+      !terminal &&
+      job.supports_pause &&
+      (state === "pending" || state === "running");
+    const canResume =
+      effectiveControl &&
+      !nonResumable &&
+      !terminal &&
+      job.supports_resume &&
+      state === "paused";
+    const canCancel =
+      effectiveControl &&
+      !terminal &&
+      state !== "unobserved" &&
+      job.supports_cancel;
+
+    const projectedProgress: JobProgressView = {
+      ...job.progress,
+      eta_kind:
+        job.progress.eta_kind ??
+        deriveEtaKind({
+          state,
+          waitingReason: job.progress.waiting_reason,
+          stale: job.progress.observation_stale,
+          totalKind: job.progress.total_kind,
+          etaSeconds: job.progress.eta_seconds ?? null,
+        }),
+      stage_meters: (job.progress.stage_meters ?? []).map((m) =>
+        projectStageMeterForUi(m, state, job.progress.observation_stale),
+      ),
+    };
+
+    const projectedTargets: Record<string, JobTargetRowState> = {};
+    for (const [tKey, target] of Object.entries(job.targets ?? {})) {
+      const targetStatus = deriveTargetStatusForUi(target);
+      projectedTargets[tKey] = {
+        ...target,
+        status: targetStatus,
+        eta_kind:
+          target.eta_kind ??
+          deriveEtaKind({
+            state: targetStatus,
+            waitingReason: target.waiting_reason,
+            stale: target.observation_stale,
+            totalKind: target.total_kind,
+            etaSeconds: target.eta_seconds ?? null,
+          }),
+        stage_meters: (target.stage_meters ?? []).map((m) =>
+          projectStageMeterForUi(m, targetStatus, target.observation_stale),
+        ),
+      };
+    }
+
+    return {
+      ...job,
+      progress: projectedProgress,
+      targets: projectedTargets,
+      supports_pause: canPause,
+      supports_resume: canResume,
+      supports_cancel: canCancel,
+      // Bare `StartJob` retry is unsupported by `Job` proto — always fail-closed!
+      supports_retry: false,
+      can_pause: canPause,
+      can_resume: canResume,
+      can_cancel: canCancel,
+      can_retry: false,
+    };
+  });
+
+  const snapshot: ActivitySnapshot = {
+    node_id: parsed.node_id,
+    workspace_id: parsed.workspace_id,
+    jobs,
+    next_cursor: parsed.next_cursor ?? null,
+    has_more: Boolean(parsed.has_more),
+    badge: parsed.badge ?? { active_count: 0, has_error: false },
+    active_observation_counts: parsed.active_observation_counts ?? {},
+    focused_run_command_id: parsed.focused_run_command_id ?? null,
+    view_this_batch: parsed.view_this_batch ?? null,
+    loading: Boolean(parsed.loading),
+    last_error: parsed.last_error ?? null,
+    availability: {
+      available: true,
+      reason_code: null,
+      message: null,
+    },
+    closed: Boolean(parsed.closed),
+  };
+
+  return { snapshot, pendingWork };
+}
+
+// ---------------------------------------------------------------------------
+// Thin ConnectRPC HTTPS Executor for Rust `TroveUiActivity`
+// ---------------------------------------------------------------------------
+
+interface ActiveStreamRecord {
+  readonly key: JobObservationKey;
+  readonly controller: AbortController;
+  reader: ReadableStreamDefaultReader<Uint8Array> | null;
+  readonly done: Promise<void>;
+}
+
+interface DurableFreshnessGuard {
+  readonly attempt: number;
+  readonly revision: number;
+  readonly controlEpoch: number;
+  readonly row: RustJobRowState;
+}
+
+function observationKeyId(key: JobObservationKey): string {
+  return `${key.node_id}\0${key.workspace_id}\0${key.namespace}\0${key.run_command_id}`;
+}
+
+function taskIdKey(taskId: number | string | bigint): string {
+  return typeof taskId === "bigint" ? taskId.toString(10) : String(taskId);
+}
+
+function toBigIntTaskId(taskId: number | string | bigint): bigint {
+  if (typeof taskId === "bigint") return taskId;
+  if (typeof taskId === "number") return BigInt(Math.trunc(taskId));
+  return BigInt(taskId);
+}
+
+/**
+ * Create a thin ConnectRPC HTTPS executor that fulfills host-transport
+ * `ActivityWork` directives emitted by Rust `TroveUiActivity`.
+ */
+export function createWebManagementActivityExecutor(
+  options: WebManagementActivityExecutorOptions,
+): WebManagementActivityExecutor {
   const baseUrl = options.baseUrl.replace(/\/+$/, "");
   const workspaceId = options.workspaceId;
   const nodeId = options.nodeId;
   const token = options.token;
   const managementToken = options.managementToken?.trim() ?? "";
   const fetchFn = options.fetchImpl ?? globalThis.fetch.bind(globalThis);
-  const nowMs = options.nowMs ?? (() => Date.now());
-  const staleAfterMs = options.staleAfterMs ?? OBSERVATION_STALE_AFTER_MS;
   const stalenessCheckIntervalMs =
     options.stalenessCheckIntervalMs ?? DEFAULT_STALENESS_CHECK_INTERVAL_MS;
-  const maxReconnectAttempts = options.maxReconnectAttempts ?? MAX_WATCH_RECONNECT_ATTEMPTS;
-  const reconnectDelayMs = options.reconnectDelayMs ?? 250;
 
-  let canControlJobs = options.canControlJobs;
   let closed = false;
-  let loading = false;
-  let nextCursor: string | null = null;
-  let hasMore = false;
-  let lastError: UiError | null = null;
-  let viewThisBatch: ViewThisBatchState | null = null;
+  let closingPromise: Promise<void> | null = null;
+  let attachedSession: WorkerActivitySessionHandle | null = null;
+  let attachedHooks: ActivityExecutorAttachHooks | null = null;
+  let stalenessTimer: ReturnType<typeof setInterval> | null = null;
 
-  const jobsById = new Map<string, JobRowState>();
-  const explicitCapsById = new Map<
-    string,
-    {
-      readonly pause: boolean | null;
-      readonly resume: boolean | null;
-      readonly cancel: boolean | null;
-      readonly retry: boolean | null;
-    }
-  >();
-  let orderedJobIds: string[] = [];
-
-  const jobGuards = new Map<string, ObservationGuard>();
-  const targetGuards = new Map<string, ObservationGuard>();
-  const activeTargetKeys = new Map<string, Set<string>>();
-  const pendingDepartedTargets = new Map<string, Set<string>>();
-  const dirtyTargetsJobs = new Set<string>();
-  const targetReconcileControllers = new Map<string, AbortController>();
-
-  const observations = new Map<string, SharedObservationRuntime>();
+  // All in-flight async tasks (fetches, stream pumps, reader cancels, FFI deliveries)
+  // tracked strictly so `close()` NEVER settles while async work is still running (Fix #8).
+  const inFlightTasks = new Set<Promise<void>>();
   const inFlightControllers = new Set<AbortController>();
-  const listeners = new Set<(snapshot: ActivitySnapshot) => void>();
+  const pendingTaskControllers = new Map<string, AbortController>();
+  const startedTaskIds = new Set<string>();
+  const activeStreams = new Map<string, ActiveStreamRecord>();
 
-  const targetGuardKey = (runCommandId: string, targetKey: string): string =>
-    `${runCommandId}\0${targetKey}`;
+  // Thin transport-ordering & listing-reconciliation metadata (NOT business state):
+  let listJobsSeq = 0;
+  let completedListGeneration = 0;
+  let controlEpochCounter = 0;
+  const durableFreshnessByJob = new Map<string, DurableFreshnessGuard>();
+  const nonResumableJobIds = new Set<string>();
+  const panelWatchedKeys = new Map<string, JobObservationKey>();
+  const lastSeenStateByJob = new Map<string, ObservedJobState>();
+  const lastReacquiredListGenByJob = new Map<string, number>();
 
-  const getJobGuard = (runCommandId: string): ObservationGuard => {
-    let guard = jobGuards.get(runCommandId);
-    if (!guard) {
-      guard = new ObservationGuard();
-      jobGuards.set(runCommandId, guard);
-    }
-    return guard;
+  const trackTask = (promise: Promise<void>): Promise<void> => {
+    inFlightTasks.add(promise);
+    void promise.finally(() => {
+      inFlightTasks.delete(promise);
+    });
+    return promise;
   };
 
-  const getTargetGuard = (runCommandId: string, targetKey: string): ObservationGuard => {
-    const key = targetGuardKey(runCommandId, targetKey);
-    let guard = targetGuards.get(key);
-    if (!guard) {
-      guard = new ObservationGuard();
-      targetGuards.set(key, guard);
-    }
-    return guard;
+  const trackController = (): AbortController => {
+    const controller = new AbortController();
+    inFlightControllers.add(controller);
+    return controller;
+  };
+
+  const untrackController = (controller: AbortController): void => {
+    inFlightControllers.delete(controller);
   };
 
   const buildHeaders = (contentType: string): Record<string, string> => {
@@ -1513,68 +1615,21 @@ export function createWebManagementActivityBridge(
     return headers;
   };
 
-  const buildSnapshot = (): ActivitySnapshot => {
-    const jobs: JobRowState[] = [];
-    let activeCount = 0;
-    let hasError = false;
-    for (const id of orderedJobIds) {
-      const job = jobsById.get(id);
-      if (!job) continue;
-      jobs.push(job);
-      if (isActiveState(job.progress.state)) activeCount += 1;
-      if (job.progress.state === "failed" || job.error_id != null) hasError = true;
-    }
-    const activeObservationCounts: Record<string, number> = {};
-    for (const [id, obs] of observations.entries()) {
-      if (obs.observers.size > 0) {
-        activeObservationCounts[id] = obs.observers.size;
-      }
-    }
-    return {
-      node_id: nodeId,
-      workspace_id: workspaceId,
-      jobs,
-      next_cursor: nextCursor,
-      has_more: hasMore,
-      badge: { active_count: activeCount, has_error: hasError },
-      active_observation_counts: activeObservationCounts,
-      view_this_batch: viewThisBatch,
-      loading,
-      last_error: lastError,
-      availability: { available: true, reason_code: null, message: null },
-      closed,
-    };
-  };
-
-  let cachedSnapshot: ActivitySnapshot = buildSnapshot();
-
-  const emitSnapshot = (): void => {
-    cachedSnapshot = buildSnapshot();
-    for (const listener of Array.from(listeners)) {
-      listener(cachedSnapshot);
-    }
-  };
-
-  const trackController = (): AbortController => {
-    const controller = new AbortController();
-    inFlightControllers.add(controller);
-    return controller;
-  };
-
-  const untrackController = (controller: AbortController): void => {
-    inFlightControllers.delete(controller);
+  const notifyAuthRevoked = (error: UiError): void => {
+    if (closed) return;
+    attachedHooks?.onAuthRevoked(error);
   };
 
   async function callUnary(
     method: string,
     payload: Record<string, unknown>,
-    externalController?: AbortController,
+    controller: AbortController,
   ): Promise<unknown> {
     if (closed) {
-      throw new ManagementRpcError(makeUiError("closed", "Management activity bridge is closed"));
+      throw new ManagementRpcError(
+        makeRustUiError("closed", "Management activity executor is closed"),
+      );
     }
-    const controller = externalController ?? trackController();
-    if (externalController) inFlightControllers.add(controller);
     try {
       const response = await fetchFn(`${baseUrl}${MANAGEMENT_SERVICE_PREFIX}/${method}`, {
         method: "POST",
@@ -1596,7 +1651,7 @@ export function createWebManagementActivityBridge(
         } catch {
           if (!response.ok) {
             throw new ManagementRpcError(
-              makeUiError(
+              makeRustUiError(
                 mapConnectErrorCode(null, response.status),
                 rawText.trim() || `Management RPC ${method} failed (HTTP ${response.status})`,
                 response.status >= 500,
@@ -1604,7 +1659,7 @@ export function createWebManagementActivityBridge(
             );
           }
           throw new ManagementRpcError(
-            makeUiError("internal", `Invalid JSON returned by ManagementService/${method}`),
+            makeRustUiError("internal", `Invalid JSON returned by ManagementService/${method}`),
           );
         }
       }
@@ -1617,807 +1672,157 @@ export function createWebManagementActivityBridge(
           `Management RPC ${method} failed (HTTP ${response.status})`;
         const mapped = mapConnectErrorCode(codeStr, response.status);
         throw new ManagementRpcError(
-          makeUiError(mapped, message, mapped === "unavailable" || mapped === "deadline_exceeded"),
+          makeRustUiError(
+            mapped,
+            message,
+            mapped === "unavailable" || mapped === "deadline_exceeded",
+          ),
         );
       }
 
       return parsed;
     } catch (error) {
       if (error instanceof ManagementRpcError) throw error;
-      if (controller.signal.aborted) {
-        throw new ManagementRpcError(makeUiError("cancelled", `Management RPC ${method} aborted`));
+      if (controller.signal.aborted || closed) {
+        throw new ManagementRpcError(
+          makeRustUiError("cancelled", `Management RPC ${method} aborted`),
+        );
       }
       const msg = error instanceof Error ? error.message : String(error);
-      throw new ManagementRpcError(makeUiError("unavailable", msg, true));
-    } finally {
-      untrackController(controller);
+      throw new ManagementRpcError(makeRustUiError("unavailable", msg, true));
     }
   }
 
-  function mergeDurableJob(
-    incoming: JobRowState,
-    explicitCaps: {
-      readonly pause: boolean | null;
-      readonly resume: boolean | null;
-      readonly cancel: boolean | null;
-      readonly retry: boolean | null;
-    },
-  ): void {
-    const id = incoming.run_command_id;
-    if (incoming.workspace_id !== workspaceId) return;
-    if (!orderedJobIds.includes(id)) {
-      orderedJobIds = [...orderedJobIds, id];
+  function recordJobMetadata(row: RustJobRowState, sourceId: string | null, bumpControlEpoch: boolean): void {
+    if (isNonResumableJobKind(row.provider_id, sourceId)) {
+      nonResumableJobIds.add(row.run_command_id);
     }
+    const incomingAttempt = row.progress.watermark.attempt;
+    const incomingRevision = row.durable_revision ?? 0;
+    const prev = durableFreshnessByJob.get(row.run_command_id);
+    const nextControlEpoch = bumpControlEpoch
+      ? ++controlEpochCounter
+      : (prev?.controlEpoch ?? 0);
 
-    const existing = jobsById.get(id);
-    const prevCaps = explicitCapsById.get(id);
-    const sameState = existing !== undefined && existing.progress.state === incoming.progress.state;
-    const mergedExplicitCaps = {
-      pause:
-        explicitCaps.pause !== null
-          ? explicitCaps.pause
-          : sameState
-            ? (prevCaps?.pause ?? null)
-            : prevCaps?.pause === false && (existing?.progress.state === "running" || existing?.progress.state === "pending")
-              ? false
-              : null,
-      resume:
-        explicitCaps.resume !== null
-          ? explicitCaps.resume
-          : sameState
-            ? (prevCaps?.resume ?? null)
-            : prevCaps?.resume === false && existing?.progress.state === "paused"
-              ? false
-              : null,
-      cancel:
-        explicitCaps.cancel !== null
-          ? explicitCaps.cancel
-          : sameState
-            ? (prevCaps?.cancel ?? null)
-            : null,
-      retry:
-        explicitCaps.retry !== null
-          ? explicitCaps.retry
-          : sameState
-            ? (prevCaps?.retry ?? null)
-            : null,
-    };
-    explicitCapsById.set(id, mergedExplicitCaps);
+    const isFresherOrEqual =
+      !prev ||
+      bumpControlEpoch ||
+      incomingAttempt > prev.attempt ||
+      (incomingAttempt === prev.attempt && incomingRevision >= prev.revision);
 
-    const guard = getJobGuard(id);
-    const hasLiveObs = guard.hasLiveObservation();
-
-    if (!existing) {
-      jobsById.set(id, applyJobCapabilities(incoming, canControlJobs, mergedExplicitCaps));
-      return;
+    if (isFresherOrEqual) {
+      durableFreshnessByJob.set(row.run_command_id, {
+        attempt: Math.max(incomingAttempt, prev?.attempt ?? 0),
+        revision:
+          prev && incomingAttempt > prev.attempt
+            ? incomingRevision
+            : Math.max(incomingRevision, prev?.revision ?? 0),
+        controlEpoch: nextControlEpoch,
+        row,
+      });
     }
-
-    const incomingAttempt = incoming.progress.watermark.attempt;
-    const prevAttempt = existing.progress.watermark.attempt;
-    const newerAttempt = incomingAttempt > prevAttempt && incomingAttempt > 0;
-    const incomingTerminal = isTerminalState(incoming.progress.state);
-    const prevTerminal = isTerminalState(existing.progress.state);
-
-    // Never regress an already-terminal job back to non-terminal on the same attempt.
-    if (prevTerminal && !incomingTerminal && !newerAttempt) {
-      return;
-    }
-
-    // Accept authoritative durable lifecycle transitions EVEN AFTER live generation
-    // has advanced (`running -> paused`, `paused -> pending/running/draining`,
-    // `non-terminal -> terminal`, or newer attempt), while never clobbering active
-    // live metering during ordinary `ListJobs` refreshes!
-    const durableSupersedesProgress =
-      !hasLiveObs ||
-      incomingTerminal ||
-      newerAttempt ||
-      (existing.progress.state === "paused" && isActiveState(incoming.progress.state)) ||
-      (!prevTerminal && incoming.progress.state === "paused");
-
-    if (newerAttempt) {
-      guard.retireForNewerAttempt(incomingAttempt);
-      activeTargetKeys.delete(id);
-      pendingDepartedTargets.delete(id);
-      dirtyTargetsJobs.delete(id);
-    }
-
-    let nextProgress: JobProgressView;
-    if (!durableSupersedesProgress) {
-      nextProgress = existing.progress;
-    } else if (!newerAttempt && !incomingTerminal && hasLiveObs) {
-      // Preserve live watermark metadata when applying durable pause/resume transition!
-      nextProgress = {
-        ...incoming.progress,
-        watermark: existing.progress.watermark,
-        completed: Math.max(incoming.progress.completed, existing.progress.completed),
-        total: incoming.progress.total ?? existing.progress.total ?? null,
-        total_kind:
-          incoming.progress.total_kind !== "unknown"
-            ? incoming.progress.total_kind
-            : existing.progress.total_kind,
-        stage_meters:
-          existing.progress.stage_meters.length > 0 && incoming.progress.state === "paused"
-            ? existing.progress.stage_meters.map((m) => ({
-                ...m,
-                rate_per_sec: null,
-                eta_seconds: null,
-                eta_kind: "paused",
-                waiting_reason: "paused",
-              }))
-            : incoming.progress.stage_meters,
-      };
-    } else if (incomingTerminal) {
-      nextProgress = {
-        ...incoming.progress,
-        watermark: newerAttempt
-          ? incoming.progress.watermark
-          : {
-              ...existing.progress.watermark,
-              attempt: Math.max(incomingAttempt, prevAttempt),
-            },
-        observation_status: "completed",
-        observation_stale: false,
-        rate_per_sec: null,
-        eta_seconds: null,
-        eta_kind: incoming.progress.state === "succeeded" ? "done" : "unknown",
-        waiting_reason: "none",
-      };
-    } else {
-      nextProgress = incoming.progress;
-    }
-
-    const nextTargets: Record<string, JobTargetRowState> =
-      newerAttempt
-        ? {}
-        : Object.keys(incoming.targets).length > 0
-          ? { ...incoming.targets }
-          : { ...existing.targets };
-
-    // On terminal transition, clear stale live rates on non-terminal child targets
-    // without fabricating permanent `succeeded` / 100% until durable targets arrive.
-    if (incomingTerminal && !newerAttempt) {
-      for (const [tKey, tRow] of Object.entries(nextTargets)) {
-        if (!isTargetTerminal(tRow)) {
-          nextTargets[tKey] = clearTargetLiveRates(tRow, false);
-        }
-      }
-      activeTargetKeys.delete(id);
-    }
-
-    // On paused transition, stop live rates on non-terminal child targets too.
-    if (incoming.progress.state === "paused" && !newerAttempt) {
-      for (const [tKey, tRow] of Object.entries(nextTargets)) {
-        if (!isTargetTerminal(tRow)) {
-          nextTargets[tKey] = {
-            ...tRow,
-            status: "paused",
-            phase: tRow.phase === "queued" ? "queued" : "paused",
-            rate_per_sec: null,
-            eta_seconds: null,
-            eta_kind: "paused",
-            waiting_reason: "paused",
-            observation_stale: false,
-            stage_meters: tRow.stage_meters.map((m) => ({
-              ...m,
-              rate_per_sec: null,
-              eta_seconds: null,
-              eta_kind: "paused",
-              waiting_reason: "paused",
-            })),
-          };
-        }
-      }
-    }
-
-    const merged: JobRowState = {
-      ...incoming,
-      expanded: existing.expanded,
-      durable_revision: incoming.durable_revision ?? existing.durable_revision ?? null,
-      progress: nextProgress,
-      targets: nextTargets,
-      next_target_cursor: existing.next_target_cursor ?? null,
-      has_more_targets:
-        Object.keys(incoming.targets).length > 0 ? incoming.has_more_targets : existing.has_more_targets,
-    };
-
-    jobsById.set(id, applyJobCapabilities(merged, canControlJobs, mergedExplicitCaps));
   }
 
-  function mergeLiveTarget(runCommandId: string, incoming: JobTargetRowState): void {
-    const job = jobsById.get(runCommandId);
-    if (!job) return;
-    const existing = job.targets[incoming.target_key];
-    // Never regress an already-terminal target on the same attempt!
+  function isStaleDurableRow(
+    row: RustJobRowState,
+    requestStartedControlEpoch: number,
+  ): DurableFreshnessGuard | null {
+    const prev = durableFreshnessByJob.get(row.run_command_id);
+    if (!prev) return null;
+    if (requestStartedControlEpoch < prev.controlEpoch) {
+      return prev;
+    }
+    const incomingAttempt = row.progress.watermark.attempt;
+    const incomingRevision = row.durable_revision ?? 0;
+    if (incomingAttempt < prev.attempt) {
+      return prev;
+    }
+    if (incomingAttempt === prev.attempt && incomingRevision > 0 && prev.revision > 0 && incomingRevision < prev.revision) {
+      return prev;
+    }
+    // Never allow a stale pre-Resume `paused` response from an older request to
+    // clobber a fresher active/terminal state on the same attempt when revision didn't advance.
     if (
-      existing &&
-      isTargetTerminal(existing) &&
-      !isTargetTerminal(incoming) &&
-      incoming.watermark.attempt <= existing.watermark.attempt
+      incomingAttempt === prev.attempt &&
+      incomingRevision <= prev.revision &&
+      row.progress.state === "paused" &&
+      prev.row.progress.state !== "paused"
     ) {
-      return;
+      return prev;
     }
-    const guard = getTargetGuard(runCommandId, incoming.target_key);
-    if (!guard.accept(incoming.watermark)) {
-      return;
-    }
-    const pending = pendingDepartedTargets.get(runCommandId);
-    if (pending) {
-      pending.delete(incoming.target_key);
-      if (pending.size === 0) pendingDepartedTargets.delete(runCommandId);
-    }
-    const preservedName =
-      incoming.name === incoming.target_key && existing && existing.name !== existing.target_key
-        ? existing.name
-        : incoming.name;
-    jobsById.set(runCommandId, {
-      ...job,
-      targets: {
-        ...job.targets,
-        [incoming.target_key]: {
-          ...incoming,
-          name: preservedName,
-          awaiting_durable_reconcile: false,
-        },
-      },
-    });
+    return null;
   }
 
-  function mergeDurableTarget(runCommandId: string, incoming: JobTargetRowState): void {
-    const job = jobsById.get(runCommandId);
-    if (!job) return;
-
-    const pending = pendingDepartedTargets.get(runCommandId);
-    if (pending) {
-      pending.delete(incoming.target_key);
-      if (pending.size === 0) pendingDepartedTargets.delete(runCommandId);
-    }
-
-    const terminal = isTargetTerminal(incoming);
-    const isCurrentlyActive = activeTargetKeys.get(runCommandId)?.has(incoming.target_key) ?? false;
-
-    if (terminal) {
-      activeTargetKeys.get(runCommandId)?.delete(incoming.target_key);
-      const cleaned: JobTargetRowState = {
-        ...clearTargetLiveRates(incoming, false),
-        status: incoming.status ?? (incoming.failure_label ? "failed" : "succeeded"),
-        eta_kind: incoming.failure_label || incoming.status === "failed" || incoming.status === "cancelled"
-          ? "unknown"
-          : "done",
-        awaiting_durable_reconcile: false,
-      };
-      jobsById.set(runCommandId, {
-        ...job,
-        targets: {
-          ...job.targets,
-          [incoming.target_key]: cleaned,
-        },
-      });
-      return;
-    }
-
-    const existing = job.targets[incoming.target_key];
-    if (isCurrentlyActive && existing && !isTargetTerminal(existing)) {
-      // Preserve live metering on active Target B while refreshing static metadata (name/media_kind)!
-      const nextName =
-        (existing.name === existing.target_key || !existing.name) && incoming.name
-          ? incoming.name
-          : existing.name;
-      const nextMediaKind =
-        (!existing.media_kind || existing.media_kind === "file") && incoming.media_kind
-          ? incoming.media_kind
-          : existing.media_kind;
-      jobsById.set(runCommandId, {
-        ...job,
-        targets: {
-          ...job.targets,
-          [incoming.target_key]: {
-            ...existing,
-            name: nextName,
-            media_kind: nextMediaKind,
-            awaiting_durable_reconcile: false,
-          },
-        },
-      });
-      return;
-    }
-
-    jobsById.set(runCommandId, {
-      ...job,
-      targets: {
-        ...job.targets,
-        [incoming.target_key]: {
-          ...incoming,
-          awaiting_durable_reconcile: false,
-        },
-      },
-    });
-  }
-
-  async function reconcileTargetsPage(
-    runCommandId: string,
-    afterTargetKey: string,
-    append: boolean,
+  async function deliverCompleteWork(
+    session: WorkerActivitySessionHandle,
+    taskId: bigint,
+    reply: RustActivityReply,
   ): Promise<void> {
-    if (closed) return;
-    const prevController = targetReconcileControllers.get(runCommandId);
-    if (prevController) {
-      prevController.abort();
-      targetReconcileControllers.delete(runCommandId);
-    }
-    const controller = trackController();
-    targetReconcileControllers.set(runCommandId, controller);
-
+    if (closed || attachedSession !== session) return;
     try {
-      const resp = await callUnary(
-        "ListJobTargets",
-        {
-          commandId: runCommandId,
-          workspaceId,
-          afterTargetKey,
-          limit: 64,
-          filter: "JOB_TARGET_FILTER_ALL",
-        },
-        controller,
-      );
-      if (closed || controller.signal.aborted) return;
-
-      const obj = isObject(resp) ? resp : {};
-      const rawTargets = getField(obj, "targets");
-      const targets: JobTargetRowState[] = [];
-      if (Array.isArray(rawTargets)) {
-        for (const item of rawTargets) {
-          const mapped = mapWireDurableTarget(item);
-          if (mapped) targets.push(mapped);
-        }
+      const env = await session.completeWorkJson(taskId, JSON.stringify(reply));
+      if (!closed && attachedSession === session) {
+        attachedHooks?.onSnapshotEnvelope(env);
       }
-      const nextTargetCursor = parseOptionalString(
-        getField(obj, "nextTargetKey", "next_target_key"),
-      );
-
-      const job = jobsById.get(runCommandId);
-      if (!job) return;
-
-      if (!append) {
-        const activeSet = activeTargetKeys.get(runCommandId);
-        const incomingSet = new Set(targets.map((t) => t.target_key));
-        const retained: Record<string, JobTargetRowState> = {};
-        for (const [tKey, existing] of Object.entries(job.targets)) {
-          if (
-            activeSet?.has(tKey) ||
-            ((isTargetTerminal(existing) || existing.awaiting_durable_reconcile) &&
-              !incomingSet.has(tKey))
-          ) {
-            retained[tKey] = existing;
-          }
-        }
-        jobsById.set(runCommandId, { ...job, targets: retained });
-      }
-
-      for (const target of targets) {
-        mergeDurableTarget(runCommandId, target);
-      }
-
-      const updatedJob = jobsById.get(runCommandId);
-      if (updatedJob) {
-        jobsById.set(runCommandId, {
-          ...updatedJob,
-          next_target_cursor: nextTargetCursor,
-          has_more_targets: nextTargetCursor !== null,
-        });
-      }
-
-      const remainingDeparted = pendingDepartedTargets.get(runCommandId);
-      if (remainingDeparted && remainingDeparted.size > 0) {
-        if (nextTargetCursor !== null && jobsById.get(runCommandId)?.expanded) {
-          emitSnapshot();
-          await reconcileTargetsPage(runCommandId, nextTargetCursor, true);
-          return;
-        }
-        if (nextTargetCursor === null) {
-          const curJob = jobsById.get(runCommandId);
-          if (curJob) {
-            const nextTargets = { ...curJob.targets };
-            for (const depKey of remainingDeparted) {
-              const curTarget = nextTargets[depKey];
-              if (curTarget) {
-                nextTargets[depKey] = {
-                  ...curTarget,
-                  awaiting_durable_reconcile: false,
-                };
-              }
-            }
-            jobsById.set(runCommandId, { ...curJob, targets: nextTargets });
-          }
-          pendingDepartedTargets.delete(runCommandId);
-          dirtyTargetsJobs.delete(runCommandId);
-        }
-      } else {
-        dirtyTargetsJobs.delete(runCommandId);
-      }
-
-      emitSnapshot();
-    } catch (error) {
-      if (controller.signal.aborted || closed) return;
-      if (error instanceof ManagementRpcError) {
-        if (error.uiError.code === "permission_denied" || error.uiError.code === "unauthenticated") {
-          lastError = error.uiError;
-          emitSnapshot();
-        }
-      }
-    } finally {
-      if (targetReconcileControllers.get(runCommandId) === controller) {
-        targetReconcileControllers.delete(runCommandId);
-      }
+    } catch {
+      // Session may have been closed or superseded concurrently.
     }
   }
 
-  function applyProgressFrame(runCommandId: string, rawFrame: unknown): void {
-    const mapped = mapWireProgressFrame(rawFrame);
-    if (!mapped) return;
-
-    const guard = getJobGuard(runCommandId);
-    const prevWatermark = guard.currentWatermark();
-    const existingJob = jobsById.get(runCommandId);
-
-    // Never regress an already-terminal job back to non-terminal on the same attempt.
-    if (
-      existingJob &&
-      isTerminalState(existingJob.progress.state) &&
-      !isTerminalState(mapped.progress.state) &&
-      mapped.progress.watermark.attempt <= existingJob.progress.watermark.attempt
-    ) {
-      return;
-    }
-
-    if (!guard.accept(mapped.progress.watermark)) {
-      return;
-    }
-
-    const watermarkAdvanced =
-      prevWatermark === null ||
-      mapped.progress.watermark.generation > prevWatermark.generation ||
-      mapped.progress.watermark.attempt > prevWatermark.attempt ||
-      mapped.progress.watermark.sequence > prevWatermark.sequence ||
-      mapped.progress.watermark.observation_id !== prevWatermark.observation_id;
-
-    const now = nowMs();
-    const obs = observations.get(runCommandId);
-    if (obs) {
-      const serverClockAdvanced =
-        mapped.serverSampledAtMs > 0 &&
-        (obs.lastServerSampledAtMs === null || mapped.serverSampledAtMs > obs.lastServerSampledAtMs);
-
-      if (watermarkAdvanced || serverClockAdvanced || obs.lastFrameReceivedAtMs === null) {
-        obs.disconnectedAtMs = null;
-        obs.lastFrameReceivedAtMs = now;
-        if (mapped.serverSampledAtMs > 0) {
-          obs.lastServerSampledAtMs = mapped.serverSampledAtMs;
-        }
-        if (mapped.observationStatus === "live") {
-          obs.reconnectAttempts = 0;
-          obs.lastCompletedStatus = null;
-        }
-      }
-    }
-
-    const prevCompleted = existingJob?.progress.completed ?? null;
-    let nextProgress: JobProgressView = {
-      ...mapped.progress,
-      last_sample_at_ms: now,
-    };
-
-    // D04: Live zero-speed server heartbeats without forward progress stay `live` + `stalled`,
-    // NEVER `disconnected` or `observation_stale`!
-    if (nextProgress.observation_status === "live" && isActiveState(nextProgress.state)) {
-      const zeroRate =
-        nextProgress.rate_per_sec === null ||
-        nextProgress.rate_per_sec === undefined ||
-        !Number.isFinite(nextProgress.rate_per_sec) ||
-        nextProgress.rate_per_sec <= 0;
-      const noDelta = prevCompleted !== null && prevCompleted === nextProgress.completed;
-      if (zeroRate && noDelta) {
-        const nextWaiting: WaitingReason =
-          nextProgress.waiting_reason === "none" || nextProgress.waiting_reason === "disconnected"
-            ? "stalled"
-            : nextProgress.waiting_reason;
-        nextProgress = {
-          ...nextProgress,
-          observation_stale: false,
-          eta_seconds: null,
-          waiting_reason: nextWaiting,
-          eta_kind: nextWaiting === "stalled" ? "stalled" : (nextProgress.eta_kind ?? "stalled"),
-        };
-      } else {
-        const nextWaiting: WaitingReason =
-          nextProgress.waiting_reason === "disconnected" ? "none" : nextProgress.waiting_reason;
-        nextProgress = {
-          ...nextProgress,
-          observation_stale: false,
-          waiting_reason: nextWaiting,
-          eta_kind: deriveEtaKind(nextProgress.eta_kind === "disconnected" ? null : (nextProgress.eta_kind ?? null), {
-            state: nextProgress.state,
-            waitingReason: nextWaiting,
-            stale: false,
-            totalKind: nextProgress.total_kind,
-            etaSeconds: nextProgress.eta_seconds ?? null,
-          }),
-        };
-      }
-    }
-
-    const prevCaps = explicitCapsById.get(runCommandId);
-    const sameState = existingJob !== undefined && existingJob.progress.state === nextProgress.state;
-    const mergedCaps = {
-      pause:
-        mapped.explicitCaps.pause !== null
-          ? mapped.explicitCaps.pause
-          : sameState
-            ? (prevCaps?.pause ?? null)
-            : prevCaps?.pause === false &&
-                (existingJob?.progress.state === "running" || existingJob?.progress.state === "pending")
-              ? false
-              : null,
-      resume:
-        mapped.explicitCaps.resume !== null
-          ? mapped.explicitCaps.resume
-          : sameState
-            ? (prevCaps?.resume ?? null)
-            : prevCaps?.resume === false && existingJob?.progress.state === "paused"
-              ? false
-              : null,
-      cancel:
-        mapped.explicitCaps.cancel !== null
-          ? mapped.explicitCaps.cancel
-          : sameState
-            ? (prevCaps?.cancel ?? null)
-            : null,
-      retry:
-        mapped.explicitCaps.retry !== null
-          ? mapped.explicitCaps.retry
-          : sameState
-            ? (prevCaps?.retry ?? null)
-            : null,
-    };
-    explicitCapsById.set(runCommandId, mergedCaps);
-
-    if (!existingJob) {
-      orderedJobIds = [...orderedJobIds, runCommandId];
-      const created: JobRowState = {
-        run_command_id: runCommandId,
-        namespace: "trove",
-        workspace_id: workspaceId,
-        node_id: nodeId,
-        name: runCommandId,
-        provider_id: "",
-        durable_revision: null,
-        progress: nextProgress,
-        expanded: false,
-        targets: {},
-        next_target_cursor: null,
-        has_more_targets: false,
-        supports_pause: false,
-        supports_resume: false,
-        supports_cancel: false,
-        supports_retry: false,
-        error_id: mapped.errorId,
-      };
-      jobsById.set(runCommandId, applyJobCapabilities(created, canControlJobs, mergedCaps));
-    } else {
-      const updated: JobRowState = {
-        ...existingJob,
-        progress: nextProgress,
-        error_id: mapped.errorId ?? existingJob.error_id ?? null,
-      };
-      jobsById.set(runCommandId, applyJobCapabilities(updated, canControlJobs, mergedCaps));
-    }
-
-    const incomingKeys = new Set(mapped.activeTargets.map((t) => t.target_key));
-    const prevActiveSet = activeTargetKeys.get(runCommandId) ?? new Set<string>();
-    const departedKeys: string[] = [];
-    for (const prevKey of prevActiveSet) {
-      if (!incomingKeys.has(prevKey)) {
-        departedKeys.push(prevKey);
-      }
-    }
-
-    for (const target of mapped.activeTargets) {
-      mergeLiveTarget(runCommandId, target);
-    }
-
-    if (departedKeys.length > 0) {
-      const unresolved: string[] = [];
-      const curJob = jobsById.get(runCommandId);
-      if (curJob) {
-        const nextTargets = { ...curJob.targets };
-        for (const depKey of departedKeys) {
-          const depTarget = nextTargets[depKey];
-          if (!depTarget) continue;
-          if (isTargetQueued(depTarget)) {
-            // Keep queued targets queued (never misclassify as unobserved departed download).
-            continue;
-          }
-          // D02: Clear stale live speed/ETA immediately, NEVER fabricating `succeeded` / 100%!
-          const alreadyTerminal = isTargetTerminal(depTarget);
-          nextTargets[depKey] = clearTargetLiveRates(depTarget, !alreadyTerminal);
-          if (!alreadyTerminal) {
-            unresolved.push(depKey);
-          }
-        }
-        jobsById.set(runCommandId, { ...curJob, targets: nextTargets });
-      }
-      if (unresolved.length > 0) {
-        let pending = pendingDepartedTargets.get(runCommandId);
-        if (!pending) {
-          pending = new Set();
-          pendingDepartedTargets.set(runCommandId, pending);
-        }
-        for (const k of unresolved) pending.add(k);
-      }
-      dirtyTargetsJobs.add(runCommandId);
-      if (jobsById.get(runCommandId)?.expanded) {
-        void reconcileTargetsPage(runCommandId, "", false);
-      }
-    }
-
-    const isTerminal = isTerminalState(nextProgress.state);
-    if (isTerminal) {
-      activeTargetKeys.delete(runCommandId);
-    } else {
-      activeTargetKeys.set(runCommandId, incomingKeys);
-    }
-
-    if (
-      obs &&
-      (mapped.observationStatus === "completed" ||
-        mapped.observationStatus === "inactive_unobserved")
-    ) {
-      obs.lastCompletedStatus = mapped.observationStatus;
-      obs.disconnectedAtMs = null;
-      obs.reconnectAttempts = 0;
-    }
-
-    emitSnapshot();
-  }
-
-  function markJobStaleDisconnected(runCommandId: string): boolean {
-    const job = jobsById.get(runCommandId);
-    if (!job || isTerminalState(job.progress.state) || job.progress.observation_stale) {
-      return false;
-    }
-    const nextTargets: Record<string, JobTargetRowState> = {};
-    for (const [k, t] of Object.entries(job.targets)) {
-      nextTargets[k] = markTargetDisconnected(t);
-    }
-    jobsById.set(runCommandId, {
-      ...job,
-      progress: markJobProgressDisconnected(job.progress),
-      targets: nextTargets,
-    });
-    return true;
-  }
-
-  function tickStaleness(): void {
-    if (closed) return;
-    const now = nowMs();
-    let changed = false;
-
-    for (const [runCommandId, obs] of observations.entries()) {
-      if (obs.lastCompletedStatus !== null) continue;
-      const job = jobsById.get(runCommandId);
-      if (!job || !isActiveState(job.progress.state)) continue;
-      if (job.progress.observation_status !== "live") continue;
-
-      const byDisconnect =
-        obs.disconnectedAtMs !== null && now - obs.disconnectedAtMs >= staleAfterMs;
-      const lastSample =
-        obs.lastFrameReceivedAtMs ??
-        (job.progress.last_sample_at_ms > 0 ? job.progress.last_sample_at_ms : null);
-      const bySilence = lastSample !== null && now - lastSample >= staleAfterMs;
-
-      if (byDisconnect || bySilence) {
-        if (markJobStaleDisconnected(runCommandId)) {
-          changed = true;
-        }
-      }
-    }
-
-    if (changed) {
-      emitSnapshot();
-    }
-  }
-
-  function stopWatchStream(runCommandId: string): void {
-    const obs = observations.get(runCommandId);
-    if (!obs) return;
-    if (obs.reconnectTimer !== null) {
-      clearTimeout(obs.reconnectTimer);
-      obs.reconnectTimer = null;
-    }
-    if (obs.controller) {
-      obs.controller.abort();
-      untrackController(obs.controller);
-      obs.controller = null;
-    }
-  }
-
-  async function handleStreamDisconnect(runCommandId: string, obs: SharedObservationRuntime): Promise<void> {
-    if (closed || observations.get(runCommandId) !== obs) return;
-    const currentJob = jobsById.get(runCommandId);
-    const alreadyFinished =
-      obs.lastCompletedStatus === "completed" ||
-      obs.lastCompletedStatus === "inactive_unobserved" ||
-      (currentJob !== undefined &&
-        (isTerminalState(currentJob.progress.state) ||
-          currentJob.progress.observation_status === "completed" ||
-          currentJob.progress.observation_status === "inactive_unobserved"));
-
-    if (alreadyFinished) {
-      obs.controller = null;
-      obs.disconnectedAtMs = null;
-      return;
-    }
-
-    obs.disconnectedAtMs = nowMs();
-    obs.controller = null;
-    const shouldReconcile = obs.reconnectAttempts < maxReconnectAttempts;
-    if (shouldReconcile) {
-      obs.reconnectAttempts += 1;
-    }
-
-    if (markJobStaleDisconnected(runCommandId)) {
-      emitSnapshot();
-    }
-
-    if (!shouldReconcile || obs.observers.size === 0) return;
-
+  async function deliverIntent(
+    session: WorkerActivitySessionHandle,
+    intent: Record<string, unknown>,
+  ): Promise<void> {
+    if (closed || attachedSession !== session) return;
     try {
-      const durableRaw = await callUnary("GetJob", {
-        commandId: runCommandId,
-        workspaceId,
-      });
-      if (closed || observations.get(runCommandId) !== obs) return;
-      const mapped = mapWireJobToRow(durableRaw, nodeId, workspaceId, canControlJobs);
-      if (mapped) {
-        mergeDurableJob(mapped.row, mapped.explicitCaps);
-        emitSnapshot();
-
-        // ONLY re-establish WatchJobProgress when durable job is actively Running/Draining!
-        if (
-          (mapped.row.progress.state === "running" || mapped.row.progress.state === "draining") &&
-          obs.observers.size > 0 &&
-          obs.controller === null &&
-          obs.lastCompletedStatus === null &&
-          obs.reconnectAttempts <= maxReconnectAttempts
-        ) {
-          obs.reconnectTimer = setTimeout(() => {
-            obs.reconnectTimer = null;
-            if (!closed && observations.get(runCommandId) === obs && obs.observers.size > 0) {
-              startWatchStream(runCommandId, obs);
-            }
-          }, reconnectDelayMs);
-        }
+      const env = await session.dispatchJson(JSON.stringify(intent));
+      if (!closed && attachedSession === session) {
+        attachedHooks?.onSnapshotEnvelope(env);
       }
-    } catch (error) {
-      if (closed || observations.get(runCommandId) !== obs) return;
-      if (
-        error instanceof ManagementRpcError &&
-        (error.uiError.code === "permission_denied" || error.uiError.code === "unauthenticated")
-      ) {
-        lastError = error.uiError;
-        emitSnapshot();
-      }
+    } catch {
+      // Session may have been closed or superseded concurrently.
     }
   }
 
-  function startWatchStream(runCommandId: string, obs: SharedObservationRuntime): void {
-    if (closed || obs.controller !== null || obs.observers.size === 0) return;
-    const controller = trackController();
-    obs.controller = controller;
-    obs.disconnectedAtMs = null;
-    obs.lastCompletedStatus = null;
+  async function stopStreamAndAwait(keyId: string): Promise<void> {
+    const record = activeStreams.get(keyId);
+    if (!record) return;
+    record.controller.abort();
+    if (record.reader) {
+      try {
+        await record.reader.cancel();
+      } catch {
+        // Ignore cancel errors on already-closed streams.
+      }
+    }
+    await Promise.allSettled([record.done]);
+    if (activeStreams.get(keyId) === record) {
+      activeStreams.delete(keyId);
+    }
+  }
 
-    void (async () => {
-      let streamCompletedCleanly = false;
+  function startWatchStream(
+    session: WorkerActivitySessionHandle,
+    key: JobObservationKey,
+  ): void {
+    if (closed || attachedSession !== session) return;
+    const keyId = observationKeyId(key);
+    const existing = activeStreams.get(keyId);
+    if (existing) {
+      // Abort & replace any lingering stream for the same key.
+      existing.controller.abort();
+      if (existing.reader) {
+        void existing.reader.cancel().catch(() => {});
+      }
+      activeStreams.delete(keyId);
+    }
+
+    const controller = trackController();
+    let record!: ActiveStreamRecord;
+
+    const pumpPromise = (async () => {
+      let lastObsStatus: ObservationLifecycleStatus | null = null;
+      let endedCleanly = false;
       try {
         const response = await fetchFn(`${baseUrl}${MANAGEMENT_SERVICE_PREFIX}/WatchJobProgress`, {
           method: "POST",
@@ -2427,9 +1832,14 @@ export function createWebManagementActivityBridge(
           cache: "no-store",
           referrerPolicy: "no-referrer",
           headers: buildHeaders("application/connect+json"),
-          body: encodeConnectJsonFrame({ commandId: runCommandId, workspaceId }),
+          body: encodeConnectJsonFrame({
+            commandId: key.run_command_id,
+            workspaceId: key.workspace_id,
+          }),
           signal: controller.signal,
         });
+
+        if (closed || controller.signal.aborted) return;
 
         if (!response.ok) {
           const rawText = await response.text().catch(() => "");
@@ -2445,25 +1855,52 @@ export function createWebManagementActivityBridge(
             // Non-JSON error body
           }
           const code = mapConnectErrorCode(codeStr, response.status);
-          if (code === "permission_denied" || code === "unauthenticated") {
-            lastError = makeUiError(code, message);
-            emitSnapshot();
+          if (code === "unauthenticated" || code === "permission_denied") {
+            notifyAuthRevoked(makeRustUiError(code, message));
             return;
           }
-          throw new ManagementRpcError(makeUiError(code, message, true));
+          throw new ManagementRpcError(makeRustUiError(code, message, true));
         }
 
         const contentType = (response.headers.get("content-type") ?? "").toLowerCase();
         const decoder = new TextDecoder();
 
+        const handleParsedFrame = async (frameJson: unknown): Promise<void> => {
+          const mapped = mapWireProgressFrameToRust(frameJson);
+          if (!mapped || closed || controller.signal.aborted) return;
+          lastObsStatus = mapped.observationStatus;
+
+          // Keep monotonic attempt tracking in sync with live frames so an older
+          // durable `ListJobs` response cannot regress a newer live attempt (Fix #6).
+          const existingFresh = durableFreshnessByJob.get(key.run_command_id);
+          if (
+            existingFresh &&
+            mapped.progress.watermark.attempt > existingFresh.attempt
+          ) {
+            durableFreshnessByJob.set(key.run_command_id, {
+              ...existingFresh,
+              attempt: mapped.progress.watermark.attempt,
+            });
+          }
+
+          await deliverIntent(session, {
+            kind: "receive_progress_frame",
+            key,
+            progress: mapped.progress,
+            active_targets: mapped.activeTargets,
+          });
+        };
+
         if (!response.body) {
           const text = await response.text();
           if (text.trim()) {
-            applyProgressFrame(runCommandId, JSON.parse(text));
+            await handleParsedFrame(JSON.parse(text));
           }
-          streamCompletedCleanly = obs.lastCompletedStatus !== null;
+          endedCleanly =
+            lastObsStatus === "completed" || lastObsStatus === "inactive_unobserved";
         } else if (contentType.includes("application/connect+json")) {
           const reader = response.body.getReader();
+          record.reader = reader;
           let buffer = new Uint8Array(0);
           let endStreamReceived = false;
 
@@ -2488,7 +1925,7 @@ export function createWebManagementActivityBridge(
 
                   if ((flags & CONNECT_FLAG_COMPRESSED) !== 0) {
                     throw new ManagementRpcError(
-                      makeUiError("unsupported", "Compressed Connect frames are not supported"),
+                      makeRustUiError("unsupported", "Compressed Connect frames are not supported"),
                     );
                   }
 
@@ -2506,38 +1943,43 @@ export function createWebManagementActivityBridge(
                         parseOptionalString(getField(errObj, "message")) ??
                         "WatchJobProgress stream ended with error";
                       if (errCode === "permission_denied" || errCode === "unauthenticated") {
-                        lastError = makeUiError(errCode, errMsg);
-                        emitSnapshot();
+                        notifyAuthRevoked(makeRustUiError(errCode, errMsg));
                         return;
                       }
-                      throw new ManagementRpcError(makeUiError(errCode, errMsg, true));
+                      throw new ManagementRpcError(makeRustUiError(errCode, errMsg, true));
                     }
-                    streamCompletedCleanly = true;
+                    endedCleanly =
+                      lastObsStatus === "completed" || lastObsStatus === "inactive_unobserved";
                     break;
                   }
 
                   if (payloadText.trim().length > 0) {
-                    const frameJson = JSON.parse(payloadText);
-                    applyProgressFrame(runCommandId, frameJson);
+                    await handleParsedFrame(JSON.parse(payloadText));
                   }
                 }
               }
             }
           } finally {
+            record.reader = null;
             try {
               await reader.cancel();
             } catch {
               // Ignore cancel errors on closed stream
             }
-            reader.releaseLock();
+            try {
+              reader.releaseLock();
+            } catch {
+              // Ignore already-released reader
+            }
           }
 
-          if (!endStreamReceived && obs.lastCompletedStatus === null) {
-            streamCompletedCleanly = false;
+          if (!endStreamReceived) {
+            endedCleanly =
+              lastObsStatus === "completed" || lastObsStatus === "inactive_unobserved";
           }
         } else {
-          // NDJSON / plain JSON fallback stream
           const reader = response.body.getReader();
+          record.reader = reader;
           let pendingText = "";
           try {
             while (!closed && !controller.signal.aborted) {
@@ -2549,22 +1991,28 @@ export function createWebManagementActivityBridge(
               for (const line of lines) {
                 const trimmed = line.trim();
                 if (!trimmed) continue;
-                applyProgressFrame(runCommandId, JSON.parse(trimmed));
+                await handleParsedFrame(JSON.parse(trimmed));
               }
             }
             const rest = (pendingText + decoder.decode()).trim();
-            if (rest) {
-              applyProgressFrame(runCommandId, JSON.parse(rest));
+            if (rest && !closed && !controller.signal.aborted) {
+              await handleParsedFrame(JSON.parse(rest));
             }
           } finally {
+            record.reader = null;
             try {
               await reader.cancel();
             } catch {
               // Ignore cancel errors
             }
-            reader.releaseLock();
+            try {
+              reader.releaseLock();
+            } catch {
+              // Ignore releaseLock errors
+            }
           }
-          streamCompletedCleanly = obs.lastCompletedStatus !== null;
+          endedCleanly =
+            lastObsStatus === "completed" || lastObsStatus === "inactive_unobserved";
         }
       } catch (error) {
         if (controller.signal.aborted || closed) return;
@@ -2572,404 +2020,585 @@ export function createWebManagementActivityBridge(
           error instanceof ManagementRpcError &&
           (error.uiError.code === "permission_denied" || error.uiError.code === "unauthenticated")
         ) {
-          lastError = error.uiError;
-          emitSnapshot();
+          notifyAuthRevoked(error.uiError);
           return;
         }
-        streamCompletedCleanly = false;
+        endedCleanly = false;
       } finally {
         untrackController(controller);
-        if (obs.controller === controller) {
-          obs.controller = null;
+        // Fix #5: ALWAYS remove the dead stream record on exit so subsequent
+        // refreshes or `pending -> running` transitions can cleanly re-watch!
+        if (activeStreams.get(keyId) === record) {
+          activeStreams.delete(keyId);
         }
       }
 
-      if (controller.signal.aborted || closed) return;
-      if (!streamCompletedCleanly && obs.lastCompletedStatus === null) {
-        await handleStreamDisconnect(runCommandId, obs);
+      if (controller.signal.aborted || closed || attachedSession !== session) return;
+
+      if (
+        endedCleanly &&
+        (lastObsStatus === "completed" || lastObsStatus === "inactive_unobserved")
+      ) {
+        await deliverIntent(session, {
+          kind: "stream_completed",
+          key,
+          status: lastObsStatus,
+        });
+      } else {
+        await deliverIntent(session, {
+          kind: "stream_disconnected",
+          key,
+        });
       }
     })();
+
+    record = {
+      key,
+      controller,
+      reader: null,
+      done: trackTask(pumpPromise),
+    };
+    activeStreams.set(keyId, record);
   }
 
-  function acquireObservation(key: JobObservationKey, observerId: string): void {
-    if (key.workspace_id !== workspaceId || key.node_id !== nodeId) return;
-    let obs = observations.get(key.run_command_id);
-    if (!obs) {
-      obs = {
-        key,
-        observers: new Set(),
-        controller: null,
-        disconnectedAtMs: null,
-        lastFrameReceivedAtMs: null,
-        lastServerSampledAtMs: null,
-        reconnectAttempts: 0,
-        reconnectTimer: null,
-        lastCompletedStatus: null,
-      };
-      observations.set(key.run_command_id, obs);
+  function executeDirective(
+    session: WorkerActivitySessionHandle,
+    directive: PendingActivityWorkDirective,
+  ): void {
+    if (closed || attachedSession !== session) return;
+    const tKey = taskIdKey(directive.task_id);
+    if (startedTaskIds.has(tKey)) return;
+
+    const work = directive.work;
+    // `check_local_file_visibility` is executed strictly by Rust `TroveUiActivity`
+    // against the local WASM/OPFS library — NEVER handled by remote HTTPS transport!
+    if (work.kind === "check_local_file_visibility") {
+      return;
     }
-    const wasEmpty = obs.observers.size === 0;
-    obs.observers.add(observerId);
-    if (wasEmpty && obs.controller === null) {
-      obs.disconnectedAtMs = null;
-      obs.reconnectAttempts = 0;
-      obs.lastCompletedStatus = null;
-      startWatchStream(key.run_command_id, obs);
-    }
+
+    startedTaskIds.add(tKey);
+    const taskId = toBigIntTaskId(directive.task_id);
+    const controller = trackController();
+    pendingTaskControllers.set(tKey, controller);
+
+    const run = async (): Promise<void> => {
+      try {
+        switch (work.kind) {
+          case "list_jobs": {
+            const mySeq = ++listJobsSeq;
+            const startedControlEpoch = controlEpochCounter;
+            const resp = await callUnary(
+              "ListJobs",
+              {
+                workspaceId: work.workspace_id,
+                after: work.after,
+                limit: work.limit,
+                ...(work.status_filter ? { state: work.status_filter } : {}),
+                ...(work.provider_filter ? { providerId: work.provider_filter } : {}),
+              },
+              controller,
+            );
+            if (closed || controller.signal.aborted || mySeq < listJobsSeq) return;
+
+            const obj = isObject(resp) ? resp : {};
+            const rawJobs = getField(obj, "jobs");
+            const rows: RustJobRowState[] = [];
+            if (Array.isArray(rawJobs)) {
+              for (const item of rawJobs) {
+                const mapped = mapWireJobToRustRow(item, work.node_id || nodeId, work.workspace_id);
+                if (!mapped) continue;
+                // Fix #6: Never let a concurrent pre-control/older-attempt ListJobs
+                // response overwrite newer lifecycle state!
+                const fresher = isStaleDurableRow(mapped.row, startedControlEpoch);
+                if (fresher) {
+                  rows.push(fresher.row);
+                } else {
+                  recordJobMetadata(mapped.row, mapped.sourceId, false);
+                  rows.push(mapped.row);
+                }
+              }
+            }
+            const nextCursor = parseOptionalString(getField(obj, "next"));
+            completedListGeneration += 1;
+            await deliverCompleteWork(session, taskId, {
+              kind: "jobs_loaded",
+              jobs: rows,
+              ...(nextCursor !== null ? { next_cursor: nextCursor } : {}),
+              append: work.after.length > 0,
+            });
+            return;
+          }
+
+          case "read_durable_job_state": {
+            const startedControlEpoch = controlEpochCounter;
+            const resp = await callUnary(
+              "GetJob",
+              {
+                commandId: work.key.run_command_id,
+                workspaceId: work.key.workspace_id,
+              },
+              controller,
+            );
+            if (closed || controller.signal.aborted) return;
+
+            const mapped = mapWireJobToRustRow(resp, work.key.node_id || nodeId, work.key.workspace_id);
+            if (!mapped) {
+              await deliverCompleteWork(session, taskId, {
+                kind: "failed",
+                error: makeRustUiError("internal", "GetJob returned an invalid Job payload"),
+              });
+              return;
+            }
+            // Fix #6: Reject stale pre-control / older-attempt GetJob responses without
+            // clobbering newer lifecycle state (settle pending task cleanly with WatchAcknowledged).
+            const fresher = isStaleDurableRow(mapped.row, startedControlEpoch);
+            if (fresher) {
+              await deliverCompleteWork(session, taskId, {
+                kind: "watch_acknowledged",
+                key: work.key,
+              });
+              return;
+            }
+            recordJobMetadata(mapped.row, mapped.sourceId, false);
+            await deliverCompleteWork(session, taskId, {
+              kind: "durable_job_loaded",
+              key: work.key,
+              job: mapped.row,
+            });
+            return;
+          }
+
+          case "start_watch_job_progress": {
+            startWatchStream(session, work.key);
+            await deliverCompleteWork(session, taskId, {
+              kind: "watch_acknowledged",
+              key: work.key,
+            });
+            return;
+          }
+
+          case "stop_watch_job_progress": {
+            // Fix #8: Await full stream/reader drain BEFORE acknowledging StopWatchJobProgress!
+            await stopStreamAndAwait(observationKeyId(work.key));
+            await deliverCompleteWork(session, taskId, {
+              kind: "watch_acknowledged",
+              key: work.key,
+            });
+            return;
+          }
+
+          case "list_job_targets": {
+            const resp = await callUnary(
+              "ListJobTargets",
+              {
+                commandId: work.run_command_id,
+                workspaceId: work.workspace_id,
+                afterTargetKey: work.after_target_key,
+                limit: work.limit,
+                filter: "JOB_TARGET_FILTER_ALL",
+              },
+              controller,
+            );
+            if (closed || controller.signal.aborted) return;
+
+            const obj = isObject(resp) ? resp : {};
+            const rawTargets = getField(obj, "targets");
+            const targets: RustJobTargetRowState[] = [];
+            if (Array.isArray(rawTargets)) {
+              for (const item of rawTargets) {
+                const mapped = mapWireDurableTargetToRust(item);
+                if (mapped) targets.push(mapped);
+              }
+            }
+            const nextTargetKey = parseOptionalString(
+              getField(obj, "nextTargetKey", "next_target_key"),
+            );
+            await deliverCompleteWork(session, taskId, {
+              kind: "targets_loaded",
+              run_command_id: work.run_command_id,
+              targets,
+              ...(nextTargetKey !== null ? { next_target_key: nextTargetKey } : {}),
+              append: work.after_target_key.length > 0,
+            });
+            return;
+          }
+
+          case "pause_job":
+          case "resume_job":
+          case "cancel_job": {
+            const rpcMethod =
+              work.kind === "pause_job"
+                ? "PauseJob"
+                : work.kind === "resume_job"
+                  ? "ResumeJob"
+                  : "CancelJob";
+            // Bump control epoch immediately on control dispatch so any earlier in-flight
+            // `ListJobs` / `GetJob` response cannot overwrite this newer transition (Fix #6)!
+            const prevFresh = durableFreshnessByJob.get(work.run_command_id);
+            const bumpedEpoch = ++controlEpochCounter;
+            if (prevFresh) {
+              durableFreshnessByJob.set(work.run_command_id, {
+                ...prevFresh,
+                controlEpoch: bumpedEpoch,
+              });
+            }
+
+            const resp = await callUnary(
+              rpcMethod,
+              {
+                commandId: work.run_command_id,
+                workspaceId: work.workspace_id,
+              },
+              controller,
+            );
+            if (closed || controller.signal.aborted) return;
+
+            const mapped = mapWireJobToRustRow(resp, nodeId, work.workspace_id);
+            if (!mapped) {
+              await deliverCompleteWork(session, taskId, {
+                kind: "failed",
+                error: makeRustUiError("internal", `${rpcMethod} returned an invalid Job payload`),
+              });
+              return;
+            }
+
+            // If paused/cancelled, stop any active watch stream cleanly before reporting!
+            if (
+              (work.kind === "pause_job" || work.kind === "cancel_job") &&
+              !ACTIVE_JOB_STATES.has(mapped.row.progress.state)
+            ) {
+              const key: JobObservationKey = {
+                node_id: nodeId,
+                workspace_id: work.workspace_id,
+                namespace: mapped.row.namespace,
+                run_command_id: work.run_command_id,
+              };
+              await stopStreamAndAwait(observationKeyId(key));
+            }
+
+            recordJobMetadata(mapped.row, mapped.sourceId, true);
+            await deliverCompleteWork(session, taskId, {
+              kind: "job_control_applied",
+              job: mapped.row,
+            });
+            return;
+          }
+
+          case "list_job_results": {
+            const resp = await callUnary(
+              "ListJobResults",
+              {
+                commandId: work.run_command_id,
+                workspaceId: work.workspace_id,
+                after: work.after,
+                limit: work.limit,
+              },
+              controller,
+            );
+            if (closed || controller.signal.aborted) return;
+
+            const mapped = mapWireJobResultsToRust(resp);
+            await deliverCompleteWork(session, taskId, {
+              kind: "job_results_loaded",
+              run_command_id: work.run_command_id,
+              coverage: mapped.coverage,
+              entries: mapped.entries,
+              ...(mapped.summary !== null ? { summary: mapped.summary } : {}),
+              ...(mapped.nextCursor !== null ? { next_cursor: mapped.nextCursor } : {}),
+            });
+            return;
+          }
+        }
+      } catch (error) {
+        if (closed || controller.signal.aborted) return;
+        const uiError: RustUiError =
+          error instanceof ManagementRpcError
+            ? error.uiError
+            : makeRustUiError(
+                "unavailable",
+                error instanceof Error ? error.message : String(error),
+                true,
+              );
+        if (uiError.code === "unauthenticated" || uiError.code === "permission_denied") {
+          notifyAuthRevoked(uiError);
+          return;
+        }
+        await deliverCompleteWork(session, taskId, {
+          kind: "failed",
+          error: uiError,
+        });
+      } finally {
+        untrackController(controller);
+        if (pendingTaskControllers.get(tKey) === controller) {
+          pendingTaskControllers.delete(tKey);
+        }
+        startedTaskIds.delete(tKey);
+      }
+    };
+
+    void trackTask(run());
   }
 
-  function releaseObservation(key: JobObservationKey, observerId: string): void {
-    const obs = observations.get(key.run_command_id);
-    if (!obs) return;
-    obs.observers.delete(observerId);
-    if (obs.observers.size === 0) {
-      stopWatchStream(key.run_command_id);
-      observations.delete(key.run_command_id);
-    }
-  }
+  function reconcileAutoObservations(
+    session: WorkerActivitySessionHandle,
+    snapshot: ActivitySnapshot,
+    pendingWork: readonly PendingActivityWorkDirective[],
+  ): void {
+    if (closed || attachedSession !== session || snapshot.closed) return;
 
-  function ensureAutoWatchForActiveJobs(): void {
-    for (const id of orderedJobIds) {
-      const job = jobsById.get(id);
-      if (!job) continue;
-      if (job.progress.state === "running" || job.progress.state === "draining") {
-        acquireObservation(
-          {
-            node_id: nodeId,
-            workspace_id: workspaceId,
-            namespace: job.namespace,
-            run_command_id: job.run_command_id,
-          },
-          "activity-panel",
+    const pendingWatchOrDurable = new Set<string>();
+    for (const d of pendingWork) {
+      if (
+        d.work.kind === "start_watch_job_progress" ||
+        d.work.kind === "stop_watch_job_progress" ||
+        d.work.kind === "read_durable_job_state"
+      ) {
+        pendingWatchOrDurable.add(observationKeyId(d.work.key));
+      }
+    }
+
+    const jobsById = new Map<string, JobRowState>();
+    for (const job of snapshot.jobs) {
+      jobsById.set(job.run_command_id, job);
+    }
+
+    // Fix #7: Release automatic watches for jobs that LEFT the listing OR transitioned to paused/terminal!
+    for (const [runCommandId, key] of Array.from(panelWatchedKeys.entries())) {
+      const currentJob = jobsById.get(runCommandId);
+      const leftListing = currentJob === undefined;
+      const shouldRelease =
+        leftListing ||
+        isTerminalState(currentJob.progress.state) ||
+        currentJob.progress.state === "paused";
+      if (shouldRelease) {
+        panelWatchedKeys.delete(runCommandId);
+        if (leftListing) {
+          lastSeenStateByJob.delete(runCommandId);
+          lastReacquiredListGenByJob.delete(runCommandId);
+          durableFreshnessByJob.delete(runCommandId);
+          nonResumableJobIds.delete(runCommandId);
+        }
+        void trackTask(
+          deliverIntent(session, {
+            kind: "release_observation",
+            key,
+            observer_id: PANEL_OBSERVER_ID,
+          }),
         );
       }
     }
-  }
 
-  async function loadJobs(
-    statusFilter: string | null,
-    providerFilter: string | null,
-    reset: boolean,
-  ): Promise<ActivitySnapshot> {
-    loading = true;
-    lastError = null;
-    const after = reset ? "" : (nextCursor ?? "");
-    if (reset) {
-      nextCursor = null;
-    }
-    emitSnapshot();
+    // Acquire or cleanly re-acquire watches for actively executing (`running`/`draining`) jobs (Fix #5)!
+    for (const job of snapshot.jobs) {
+      const id = job.run_command_id;
+      const state = job.progress.state;
+      const durableState = durableFreshnessByJob.get(id)?.row.progress.state;
+      const prevState = lastSeenStateByJob.get(id);
+      lastSeenStateByJob.set(id, state);
 
-    try {
-      const resp = await callUnary("ListJobs", {
-        workspaceId,
-        after,
-        limit: 64,
-        ...(statusFilter ? { state: statusFilter } : {}),
-        ...(providerFilter ? { providerId: providerFilter } : {}),
-      });
-      const obj = isObject(resp) ? resp : {};
-      const rawJobs = getField(obj, "jobs");
-      if (reset) {
-        orderedJobIds = [];
-      }
-      if (Array.isArray(rawJobs)) {
-        for (const item of rawJobs) {
-          const mapped = mapWireJobToRow(item, nodeId, workspaceId, canControlJobs);
-          if (mapped) {
-            mergeDurableJob(mapped.row, mapped.explicitCaps);
-          }
-        }
-      }
-      nextCursor = parseOptionalString(getField(obj, "next"));
-      hasMore = nextCursor !== null;
-      loading = false;
-      lastError = null;
-      ensureAutoWatchForActiveJobs();
-      emitSnapshot();
-      return cachedSnapshot;
-    } catch (error) {
-      loading = false;
-      const uiError =
-        error instanceof ManagementRpcError
-          ? error.uiError
-          : makeUiError("unavailable", error instanceof Error ? error.message : String(error), true);
-      lastError = uiError;
-      emitSnapshot();
-      if (uiError.code === "permission_denied" || uiError.code === "unauthenticated") {
-        return cachedSnapshot;
-      }
-      throw uiError;
-    }
-  }
+      const resumedIntoPending = prevState === "paused" && state === "pending";
+      const executingFromDurable =
+        durableState !== undefined &&
+        isExecutingState(durableState) &&
+        !isTerminalState(state) &&
+        state !== "paused";
+      if (!isExecutingState(state) && !executingFromDurable && !resumedIntoPending) continue;
 
-  async function runJobControl(
-    method: "PauseJob" | "ResumeJob" | "CancelJob" | "StartJob",
-    runCommandId: string,
-  ): Promise<ActivitySnapshot> {
-    if (!canControlJobs) {
-      throw makeUiError(
-        "permission_denied",
-        "Remote management requires explicit authenticated management capability",
-      );
-    }
-    const existing = jobsById.get(runCommandId);
-    if (!existing) {
-      throw makeUiError("not_found", `Job "${runCommandId}" was not found`);
-    }
-    if (method === "PauseJob" && (!existing.supports_pause || isTerminalState(existing.progress.state))) {
-      throw makeUiError("failed_precondition", "Pause is not supported for this job");
-    }
-    if (method === "ResumeJob" && (!existing.supports_resume || existing.progress.state !== "paused")) {
-      throw makeUiError("failed_precondition", "Resume is not supported for this job");
-    }
-    if (method === "CancelJob" && (!existing.supports_cancel || isTerminalState(existing.progress.state))) {
-      throw makeUiError("failed_precondition", "Cancel is not supported for this job");
-    }
-    if (method === "StartJob" && !existing.supports_retry) {
-      throw makeUiError("failed_precondition", "Retry is not supported for this job");
-    }
-
-    const payload =
-      method === "StartJob"
-        ? { commandId: runCommandId, returnOnAdmission: true }
-        : { commandId: runCommandId, workspaceId };
-
-    try {
-      const resp = await callUnary(method, payload);
-      const mapped = mapWireJobToRow(resp, nodeId, workspaceId, canControlJobs);
-      if (mapped) {
-        mergeDurableJob(mapped.row, mapped.explicitCaps);
-        if (
-          (method === "PauseJob" || method === "CancelJob") &&
-          !isActiveState(mapped.row.progress.state)
-        ) {
-          stopWatchStream(runCommandId);
-          const obs = observations.get(runCommandId);
-          if (obs) {
-            obs.lastCompletedStatus = isTerminalState(mapped.row.progress.state)
-              ? "completed"
-              : "inactive_unobserved";
-            obs.disconnectedAtMs = null;
-          }
-        }
-        // Re-attach live WatchJobProgress for ANY active resumed/restarted state
-        // (`pending` / `running` / `draining`), matching Rust `ActivitySession`!
-        if ((method === "ResumeJob" || method === "StartJob") && isActiveState(mapped.row.progress.state)) {
-          const obs = observations.get(runCommandId);
-          if (obs && obs.observers.size > 0 && obs.controller === null) {
-            obs.disconnectedAtMs = null;
-            obs.lastCompletedStatus = null;
-            obs.reconnectAttempts = 0;
-            startWatchStream(runCommandId, obs);
-          } else if (!obs) {
-            acquireObservation(
-              {
-                node_id: nodeId,
-                workspace_id: workspaceId,
-                namespace: mapped.row.namespace,
-                run_command_id: runCommandId,
-              },
-              "activity-panel",
-            );
-          }
-        }
-      }
-      lastError = null;
-      emitSnapshot();
-      return cachedSnapshot;
-    } catch (error) {
-      const uiError =
-        error instanceof ManagementRpcError
-          ? error.uiError
-          : makeUiError("unavailable", error instanceof Error ? error.message : String(error), true);
-      lastError = uiError;
-      emitSnapshot();
-      if (uiError.code === "permission_denied" || uiError.code === "unauthenticated") {
-        return cachedSnapshot;
-      }
-      throw uiError;
-    }
-  }
-
-  async function loadJobResultsPage(runCommandId: string, after: string): Promise<ActivitySnapshot> {
-    if (!viewThisBatch || viewThisBatch.run_command_id !== runCommandId || after === "") {
-      viewThisBatch = {
-        run_command_id: runCommandId,
-        coverage: "live",
-        status: "loading",
-        processed_count: 0,
-        added_projected_files: 0,
-        updated_projected_files: 0,
-        unchanged_count: 0,
-        confirmed_skip_count: 0,
-        skipped_count: 0,
-        failed_count: 0,
-        quarantined_count: 0,
-        directory_count: 0,
-        total_targets: 0,
-        imported_file_total: 0,
-        imported_work_total: 0,
-        has_authoritative_summary: false,
-        imported_file_ids: [],
-        imported_work_ids: [],
-        missing_mapping_targets: [],
-        unowned_file_ids: [],
-        sync_lag_file_ids: [],
-        next_cursor: null,
-        has_more: false,
+      const key: JobObservationKey = {
+        node_id: job.node_id || nodeId,
+        workspace_id: job.workspace_id || workspaceId,
+        namespace: job.namespace || "trove",
+        run_command_id: id,
       };
-      emitSnapshot();
-    }
+      const keyId = observationKeyId(key);
+      if (activeStreams.has(keyId) || pendingWatchOrDurable.has(keyId)) {
+        panelWatchedKeys.set(id, key);
+        continue;
+      }
 
-    try {
-      const resp = await callUnary("ListJobResults", {
-        commandId: runCommandId,
-        workspaceId,
-        after,
-        limit: 64,
-      });
-      if (viewThisBatch && viewThisBatch.run_command_id === runCommandId) {
-        viewThisBatch = foldJobResultsResponse(viewThisBatch, resp);
+      const rustObserverCount = snapshot.active_observation_counts[id] ?? 0;
+      if (rustObserverCount === 0) {
+        panelWatchedKeys.set(id, key);
+        lastReacquiredListGenByJob.set(id, completedListGeneration);
+        void trackTask(
+          deliverIntent(session, {
+            kind: "acquire_observation",
+            key,
+            observer_id: PANEL_OBSERVER_ID,
+          }),
+        );
+      } else {
+        // Fix #5: Rust still holds a dead observation entry after an earlier
+        // `InactiveUnobserved` EOF or exhausted reconnect while NO stream or durable recovery
+        // is active. Re-acquire cleanly ONLY on a new `ListJobs` refresh OR state transition
+        // into `running`/`draining` (never tight-looping on the same snapshot!).
+        const transitionedToExecuting =
+          prevState !== undefined && !isExecutingState(prevState) && isExecutingState(state);
+        const lastReacqGen = lastReacquiredListGenByJob.get(id) ?? -1;
+        const freshListRefresh = completedListGeneration > lastReacqGen;
+
+        if (transitionedToExecuting || freshListRefresh) {
+          panelWatchedKeys.set(id, key);
+          lastReacquiredListGenByJob.set(id, completedListGeneration);
+          void trackTask(
+            (async () => {
+              await deliverIntent(session, {
+                kind: "release_observation",
+                key,
+                observer_id: PANEL_OBSERVER_ID,
+              });
+              if (!closed && attachedSession === session) {
+                await deliverIntent(session, {
+                  kind: "acquire_observation",
+                  key,
+                  observer_id: PANEL_OBSERVER_ID,
+                });
+              }
+            })(),
+          );
+        }
       }
-      lastError = null;
-      emitSnapshot();
-      return cachedSnapshot;
-    } catch (error) {
-      const uiError =
-        error instanceof ManagementRpcError
-          ? error.uiError
-          : makeUiError("unavailable", error instanceof Error ? error.message : String(error), true);
-      lastError = uiError;
-      emitSnapshot();
-      if (uiError.code === "permission_denied" || uiError.code === "unauthenticated") {
-        return cachedSnapshot;
-      }
-      throw uiError;
     }
   }
 
-  const stalenessTimer =
-    stalenessCheckIntervalMs > 0
-      ? setInterval(() => {
-          tickStaleness();
-        }, stalenessCheckIntervalMs)
-      : null;
+  async function verifyAuthorization(): Promise<
+    { readonly ok: true } | { readonly ok: false; readonly error: UiError }
+  > {
+    if (closed) {
+      return {
+        ok: false,
+        error: makeRustUiError("closed", "Management activity executor is closed"),
+      };
+    }
+    const controller = trackController();
+    let result: { readonly ok: true } | { readonly ok: false; readonly error: UiError } = {
+      ok: false,
+      error: makeRustUiError("unavailable", "Management authorization probe aborted"),
+    };
+    const probeTask = (async () => {
+      try {
+        await callUnary(
+          "ListJobs",
+          { workspaceId, after: "", limit: 1 },
+          controller,
+        );
+        result = { ok: true };
+      } catch (error) {
+        const uiError: RustUiError =
+          error instanceof ManagementRpcError
+            ? error.uiError
+            : makeRustUiError(
+                "unavailable",
+                error instanceof Error ? error.message : String(error),
+                true,
+              );
+        result = { ok: false, error: uiError };
+      } finally {
+        untrackController(controller);
+      }
+    })();
+    await trackTask(probeTask);
+    return result;
+  }
 
-  async function close(): Promise<void> {
+  function attach(
+    session: WorkerActivitySessionHandle,
+    hooks: ActivityExecutorAttachHooks,
+  ): void {
     if (closed) return;
-    closed = true;
-    if (stalenessTimer !== null) {
-      clearInterval(stalenessTimer);
+    attachedSession = session;
+    attachedHooks = hooks;
+
+    if (stalenessCheckIntervalMs > 0 && stalenessTimer === null) {
+      stalenessTimer = setInterval(() => {
+        void tickStaleness();
+      }, stalenessCheckIntervalMs);
     }
-    for (const runCommandId of Array.from(observations.keys())) {
-      stopWatchStream(runCommandId);
-    }
-    observations.clear();
-    for (const controller of Array.from(inFlightControllers)) {
-      controller.abort();
-    }
-    inFlightControllers.clear();
-    targetReconcileControllers.clear();
-    listeners.clear();
-    cachedSnapshot = buildSnapshot();
   }
 
-  let started = false;
-  const start = (): void => {
-    if (started || closed) return;
-    started = true;
-    void loadJobs(null, null, true).catch(() => {});
-  };
+  function syncFromRustSnapshot(
+    snapshot: ActivitySnapshot,
+    pendingWork: readonly PendingActivityWorkDirective[],
+  ): void {
+    const session = attachedSession;
+    if (closed || !session) return;
 
-  const bridge: LiveWebActivityBridge = {
-    snapshot: () => cachedSnapshot,
-    start,
-    subscribe: (listener) => {
-      listeners.add(listener);
-      return () => {
-        listeners.delete(listener);
-      };
-    },
+    // 1. Cancel any in-flight transport request whose `task_id` was cancelled by Rust!
+    const currentTaskIds = new Set(pendingWork.map((d) => taskIdKey(d.task_id)));
+    for (const [tKey, controller] of Array.from(pendingTaskControllers.entries())) {
+      if (!currentTaskIds.has(tKey)) {
+        controller.abort();
+        pendingTaskControllers.delete(tKey);
+      }
+    }
+
+    // 2. Start execution for each new host-transport directive in `pending_work`.
+    for (const directive of pendingWork) {
+      executeDirective(session, directive);
+    }
+
+    // 3. Reconcile automatic panel observations (acquire new/recovered, release removed/finished).
+    reconcileAutoObservations(session, snapshot, pendingWork);
+  }
+
+  async function tickStaleness(): Promise<void> {
+    const session = attachedSession;
+    if (closed || !session) return;
+    await trackTask(deliverIntent(session, { kind: "tick_staleness" }));
+  }
+
+  function close(): Promise<void> {
+    if (closingPromise) return closingPromise;
+    closed = true;
+
+    closingPromise = (async () => {
+      if (stalenessTimer !== null) {
+        clearInterval(stalenessTimer);
+        stalenessTimer = null;
+      }
+
+      // Abort every active stream controller and cancel every active stream reader.
+      for (const stream of Array.from(activeStreams.values())) {
+        stream.controller.abort();
+        if (stream.reader) {
+          void trackTask(stream.reader.cancel().catch(() => {}));
+        }
+      }
+
+      // Abort every active unary fetch controller.
+      for (const controller of Array.from(inFlightControllers)) {
+        controller.abort();
+      }
+
+      // Fix #8: Strictly await ALL in-flight async work (deferred fetches, reader cancels,
+      // stream pumps, and FFI deliveries) BEFORE resolving `close()`!
+      while (inFlightTasks.size > 0) {
+        await Promise.allSettled(Array.from(inFlightTasks));
+      }
+
+      activeStreams.clear();
+      inFlightControllers.clear();
+      pendingTaskControllers.clear();
+      startedTaskIds.clear();
+      panelWatchedKeys.clear();
+      lastSeenStateByJob.clear();
+      lastReacquiredListGenByJob.clear();
+      durableFreshnessByJob.clear();
+      nonResumableJobIds.clear();
+      attachedSession = null;
+      attachedHooks = null;
+    })();
+
+    return closingPromise;
+  }
+
+  return {
+    verifyAuthorization,
+    attach,
+    syncFromRustSnapshot,
+    isNonResumableJob: (runCommandId: string, providerId?: string) =>
+      nonResumableJobIds.has(runCommandId) || isNonResumableJobKind(providerId),
     tickStaleness,
-    setCanControlJobs: (allowed: boolean) => {
-      if (canControlJobs === allowed) return;
-      canControlJobs = allowed;
-      for (const [id, job] of jobsById.entries()) {
-        jobsById.set(id, applyJobCapabilities(job, canControlJobs, explicitCapsById.get(id)));
-      }
-      emitSnapshot();
-    },
-    dispatch: async (intent: ActivityIntent): Promise<ActivitySnapshot> => {
-      if (closed) {
-        throw makeUiError("closed", "Management activity bridge is closed");
-      }
-      switch (intent.kind) {
-        case "load_jobs":
-          return loadJobs(intent.status_filter, intent.provider_filter, intent.reset);
-        case "acquire_observation":
-          acquireObservation(intent.key, intent.observer_id);
-          emitSnapshot();
-          return cachedSnapshot;
-        case "release_observation":
-          releaseObservation(intent.key, intent.observer_id);
-          emitSnapshot();
-          return cachedSnapshot;
-        case "set_job_expanded": {
-          const job = jobsById.get(intent.run_command_id);
-          if (!job) return cachedSnapshot;
-          const wasDirty =
-            intent.expanded &&
-            (dirtyTargetsJobs.has(intent.run_command_id) ||
-              (pendingDepartedTargets.get(intent.run_command_id)?.size ?? 0) > 0);
-          const knownTargetsMissing =
-            intent.expanded &&
-            (Object.keys(job.targets).length === 0 ||
-              Object.keys(job.targets).length < job.progress.targets_known ||
-              job.has_more_targets);
-          jobsById.set(intent.run_command_id, { ...job, expanded: intent.expanded });
-          emitSnapshot();
-          if (intent.expanded && (knownTargetsMissing || wasDirty)) {
-            await reconcileTargetsPage(intent.run_command_id, "", false);
-          }
-          return cachedSnapshot;
-        }
-        case "load_more_targets": {
-          const job = jobsById.get(intent.run_command_id);
-          if (!job || !job.has_more_targets) return cachedSnapshot;
-          await reconcileTargetsPage(intent.run_command_id, job.next_target_cursor ?? "", true);
-          return cachedSnapshot;
-        }
-        case "pause_job":
-          return runJobControl("PauseJob", intent.run_command_id);
-        case "resume_job":
-          return runJobControl("ResumeJob", intent.run_command_id);
-        case "cancel_job":
-          return runJobControl("CancelJob", intent.run_command_id);
-        case "retry_job":
-          return runJobControl("StartJob", intent.run_command_id);
-        case "open_view_this_batch":
-          return loadJobResultsPage(intent.run_command_id, "");
-        case "load_next_batch_results_page":
-          if (!viewThisBatch || !viewThisBatch.has_more) return cachedSnapshot;
-          return loadJobResultsPage(viewThisBatch.run_command_id, viewThisBatch.next_cursor ?? "");
-        case "recheck_batch_local_visibility":
-          if (!viewThisBatch) return cachedSnapshot;
-          return loadJobResultsPage(viewThisBatch.run_command_id, "");
-        case "close_view_this_batch":
-          viewThisBatch = null;
-          emitSnapshot();
-          return cachedSnapshot;
-        case "close":
-          await close();
-          return cachedSnapshot;
-      }
-    },
     close,
   };
-
-  if (options.autoStart === true) {
-    start();
-  }
-
-  return bridge;
 }

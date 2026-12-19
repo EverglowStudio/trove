@@ -45,6 +45,13 @@ import {
   WEB_CAPABILITY_REASONS,
 } from "../capabilities.ts";
 import {
+  isNonResumableJobKind,
+  parseAndProjectRustActivitySnapshot,
+  type PendingActivityWorkDirective,
+  type WebManagementActivityExecutor,
+  type WorkerActivitySessionHandle,
+} from "./activity-bridge.ts";
+import {
   createMemoryCommandJournalStorage,
   persistedEntryToActionRecord,
   WebCommandJournal,
@@ -126,6 +133,15 @@ export interface WorkerUiAppHandle {
     existingViewId: string | null,
     canPublishMounts: boolean,
   ) => Promise<WorkerSessionHandle>;
+  readonly openActivity?: (
+    managementNodeId: string | null,
+    canControlJobs: boolean | null,
+  ) => WorkerActivitySessionHandle;
+  readonly setManagementAuthorization?: (
+    localManagement: boolean,
+    remoteManagement: boolean,
+    managementNodeId: string | null,
+  ) => Promise<string>;
   readonly listViewsJson: () => Promise<string>;
   readonly openMediaTarget?: (target: WorkerUniFfiMediaOpenTarget) => Promise<unknown>;
   readonly close: () => Promise<WorkerSessionCloseReport>;
@@ -149,7 +165,10 @@ export interface WorkerActivityBridge {
 export interface WorkerOpenedBundle {
   readonly library: WorkerLibraryHandle;
   readonly app: WorkerUiAppHandle;
+  /** Optional test-double activity bridge (production WASM uses Rust `TroveUiActivity` + `activityExecutor`). */
   readonly activity?: WorkerActivityBridge | null;
+  /** Thin stateless ConnectRPC HTTPS work executor paired with Rust `TroveUiActivity`. */
+  readonly activityExecutor?: WebManagementActivityExecutor | null;
   readonly opfsSupported?: boolean;
   readonly opfsUnavailableReason?: string | null;
   readonly playbackBridgeAvailable?: boolean;
@@ -235,6 +254,8 @@ interface DetachedResources {
   readonly inspector: ActiveSessionPump | null;
   readonly actions: ActiveSessionPump | null;
   readonly connection: ActiveSessionPump | null;
+  readonly activityPump: ActiveSessionPump | null;
+  readonly activityExecutor: WebManagementActivityExecutor | null;
   readonly activity: WorkerActivityBridge | null;
   readonly media: RetainedMediaHandle | null;
   readonly app: WorkerUiAppHandle | null;
@@ -621,6 +642,7 @@ export class TroveWorkerRuntime {
   private library: WorkerLibraryHandle | null = null;
   private app: WorkerUiAppHandle | null = null;
   private activityBridge: WorkerActivityBridge | null = null;
+  private activityExecutor: WebManagementActivityExecutor | null = null;
   private activityUnsubscribe: (() => void) | null = null;
   private activeMediaHandle: RetainedMediaHandle | null = null;
   private activeWorkspaceId: string | null = null;
@@ -630,6 +652,7 @@ export class TroveWorkerRuntime {
   private inspectorPump: ActiveSessionPump | null = null;
   private actionCenterPump: ActiveSessionPump | null = null;
   private viewEditorPump: ActiveSessionPump | null = null;
+  private activityPump: ActiveSessionPump | null = null;
 
   private viewCounter = 0;
   private mediaHandleCounter = 0;
@@ -675,11 +698,15 @@ export class TroveWorkerRuntime {
   }
 
   /**
-   * Manually drive one staleness tick on the active management activity bridge
-   * (useful for deterministic clock-driven tests).
+   * Manually drive one staleness tick into Rust `TroveUiActivity` (or legacy test bridge)
+   * for deterministic clock-driven tests.
    */
-  tickActivityStaleness(): void {
+  async tickActivityStaleness(): Promise<void> {
     if (this.closed) return;
+    if (this.activityExecutor) {
+      await this.activityExecutor.tickStaleness();
+      return;
+    }
     this.activityBridge?.tickStaleness?.();
   }
 
@@ -805,7 +832,7 @@ export class TroveWorkerRuntime {
       case "editor":
         return this.viewEditorPump === entry;
       case "activity":
-        return false;
+        return this.activityPump === entry;
     }
   }
 
@@ -976,7 +1003,37 @@ export class TroveWorkerRuntime {
       }
     }
 
-    const parsed = JSON.parse(envelope.json) as WorkerSnapshotMap[K];
+    let parsed: WorkerSnapshotMap[K];
+    let activityPendingWork: readonly PendingActivityWorkDirective[] | null = null;
+    if (domain === "activity") {
+      const matrix = this.currentCapabilities();
+      const projectedActivity = parseAndProjectRustActivitySnapshot(envelope.json, {
+        canControlJobs: matrix.jobControls.allowed,
+        isNonResumableJob: (runCommandId, providerId) =>
+          this.activityExecutor?.isNonResumableJob(runCommandId, providerId) ??
+          isNonResumableJobKind(providerId),
+      });
+      parsed = projectedActivity.snapshot as WorkerSnapshotMap[K];
+      activityPendingWork = projectedActivity.pendingWork;
+      if (
+        activityPendingWork.length === 0 &&
+        "pendingWorkJson" in pump.handle &&
+        typeof (pump.handle as WorkerActivitySessionHandle).pendingWorkJson === "function"
+      ) {
+        try {
+          const fromMethod = JSON.parse(
+            (pump.handle as WorkerActivitySessionHandle).pendingWorkJson(),
+          ) as PendingActivityWorkDirective[];
+          if (Array.isArray(fromMethod) && fromMethod.length > 0) {
+            activityPendingWork = fromMethod;
+          }
+        } catch {
+          // Ignore malformed fallback pendingWorkJson during teardown
+        }
+      }
+    } else {
+      parsed = JSON.parse(envelope.json) as WorkerSnapshotMap[K];
+    }
 
     // Any streamed or returned authorization revocation immediately wipes ALL
     // sibling domains and tears down the active session!
@@ -1001,7 +1058,7 @@ export class TroveWorkerRuntime {
       void this.commandJournal.syncFromActionSnapshot(this.activeWorkspaceId, actionSnap);
     }
 
-    const projected = this.projectDomainSnapshot(domain, parsed);
+    const projected = domain === "activity" ? parsed : this.projectDomainSnapshot(domain, parsed);
 
     cursor.hasPublishedRustEnvelope = true;
     cursor.rustGeneration = rustGen;
@@ -1020,6 +1077,13 @@ export class TroveWorkerRuntime {
       overlaySeq: 0,
       snapshot: projected,
     });
+
+    if (domain === "activity" && activityPendingWork !== null) {
+      this.activityExecutor?.syncFromRustSnapshot(
+        projected as ActivitySnapshot,
+        activityPendingWork,
+      );
+    }
 
     if (settledRestoredAny && this.connectionPump && this.snapshots.connection.phase === "connected") {
       const remaining = Array.from(this.restoredUnresolved.keys());
@@ -1141,6 +1205,8 @@ export class TroveWorkerRuntime {
       inspector: this.inspectorPump,
       actions: this.actionCenterPump,
       connection: this.connectionPump,
+      activityPump: this.activityPump,
+      activityExecutor: this.activityExecutor,
       activity: this.activityBridge,
       media: this.activeMediaHandle,
       app: this.app,
@@ -1152,12 +1218,15 @@ export class TroveWorkerRuntime {
     if (detached.inspector) detached.inspector.cancelling = true;
     if (detached.actions) detached.actions.cancelling = true;
     if (detached.connection) detached.connection.cancelling = true;
+    if (detached.activityPump) detached.activityPump.cancelling = true;
 
     this.viewEditorPump = null;
     this.viewPump = null;
     this.inspectorPump = null;
     this.actionCenterPump = null;
     this.connectionPump = null;
+    this.activityPump = null;
+    this.activityExecutor = null;
     if (this.activityUnsubscribe) {
       try {
         this.activityUnsubscribe();
@@ -1182,12 +1251,25 @@ export class TroveWorkerRuntime {
     errors: string[],
     drainedSessions: string[],
   ): Promise<void> {
+    // Fix #8: Drain the activity transport executor (abort controllers, cancel
+    // readers, AND await EVERY in-flight fetch/stream promise to settle) BEFORE
+    // reporting `"activity"` drained or closing Rust `app`/`library`!
+    if (detached.activityExecutor) {
+      try {
+        await detached.activityExecutor.close();
+        drainedSessions.push("activity_executor");
+      } catch (error) {
+        errors.push(`activity executor close failed: ${String(error)}`);
+      }
+    }
+
     await Promise.all([
       this.stopSessionPump(detached.editor, errors, drainedSessions),
       this.stopSessionPump(detached.view, errors, drainedSessions),
       this.stopSessionPump(detached.inspector, errors, drainedSessions),
       this.stopSessionPump(detached.actions, errors, drainedSessions),
       this.stopSessionPump(detached.connection, errors, drainedSessions),
+      this.stopSessionPump(detached.activityPump, errors, drainedSessions),
       this.closeRetainedMediaHandle(detached.media, errors, drainedSessions),
     ]);
 
@@ -1427,6 +1509,8 @@ export class TroveWorkerRuntime {
           inspector: null,
           actions: null,
           connection: null,
+          activityPump: null,
+          activityExecutor: bundle.activityExecutor ?? null,
           activity: bundle.activity ?? null,
           media: null,
           app: bundle.app,
@@ -1441,6 +1525,7 @@ export class TroveWorkerRuntime {
     this.library = bundle.library;
     this.app = bundle.app;
     this.activityBridge = bundle.activity ?? null;
+    this.activityExecutor = bundle.activityExecutor ?? null;
     this.activeWorkspaceId = config.workspaceId;
     this.opfsSupported = bundle.opfsSupported ?? true;
     this.opfsUnavailableReason = bundle.opfsUnavailableReason ?? null;
@@ -1469,6 +1554,8 @@ export class TroveWorkerRuntime {
         config.mode === "https_remote" ? Boolean(config.managementAuthorized) : false,
       opfsSupported: this.opfsSupported,
       opfsUnavailableReason: this.opfsUnavailableReason,
+      // Fail-closed until real management auth is verified and Rust `TroveUiActivity` opens
+      // (or a unit-test double `bundle.activity` is explicitly provided).
       activityBackendAvailable: Boolean(bundle.activity),
       hasPlaybackBridge,
     });
@@ -1515,7 +1602,127 @@ export class TroveWorkerRuntime {
       return this.snapshots.connection;
     }
 
-    if (this.activityBridge) {
+    const nodeId = config.nodeId ?? "web-worker";
+
+    if (this.activityExecutor) {
+      const executor = this.activityExecutor;
+      // Fix #2: Verify management authorization against the remote HTTPS ManagementService
+      // fail-closed BEFORE calling `app.setManagementAuthorization(false, true, nodeId)` and
+      // opening Rust `TroveUiActivity`!
+      const authProbe = await executor.verifyAuthorization();
+      if (this.closed || this.connectEpoch !== myConnectEpoch || this.activityExecutor !== executor) {
+        await executor.close().catch(() => {});
+        return this.snapshots.connection;
+      }
+
+      if (!authProbe.ok) {
+        this.activityExecutor = null;
+        await bundle.app.setManagementAuthorization?.(false, false, null).catch(() => {});
+        await executor.close().catch(() => {});
+        if (this.closed || this.connectEpoch !== myConnectEpoch) {
+          return this.snapshots.connection;
+        }
+        this.publishMeta({
+          ...this.meta,
+          activityBackendAvailable: false,
+        });
+        const isAuthFailure =
+          authProbe.error.code === "unauthenticated" ||
+          authProbe.error.code === "permission_denied";
+        this.publishSyntheticReset(
+          "activity",
+          createUnavailableActivitySnapshot(
+            nodeId,
+            config.workspaceId,
+            authProbe.error.message ||
+              (isAuthFailure
+                ? WEB_CAPABILITY_REASONS.REMOTE_MANAGEMENT_UNAUTHORIZED
+                : WEB_CAPABILITY_REASONS.ACTIVITY_UNAVAILABLE),
+            isAuthFailure ? "unauthorized" : "backend_unavailable",
+          ),
+        );
+      } else {
+        if (typeof bundle.app.setManagementAuthorization === "function") {
+          await bundle.app.setManagementAuthorization(false, true, nodeId);
+          if (this.closed || this.connectEpoch !== myConnectEpoch || !this.isActivePump(connPump)) {
+            await executor.close().catch(() => {});
+            return this.snapshots.connection;
+          }
+          // Synchronously publish the updated ConnectionSnapshot so `remote_management` is
+          // guaranteed `true` before opening Rust `TroveUiActivity`.
+          this.tryPublishRustEnvelope("connection", connectionHandle.snapshot(), connPump);
+        }
+
+        const remoteMgmtAuthorizedByRust =
+          this.snapshots.connection.capabilities.remote_management;
+        const canOpenRustActivity = typeof bundle.app.openActivity === "function";
+
+        if (!remoteMgmtAuthorizedByRust || !canOpenRustActivity) {
+          this.activityExecutor = null;
+          await executor.close().catch(() => {});
+          if (this.closed || this.connectEpoch !== myConnectEpoch) {
+            return this.snapshots.connection;
+          }
+          this.publishMeta({
+            ...this.meta,
+            activityBackendAvailable: false,
+          });
+          this.publishSyntheticReset(
+            "activity",
+            createUnavailableActivitySnapshot(
+              nodeId,
+              config.workspaceId,
+              !remoteMgmtAuthorizedByRust
+                ? WEB_CAPABILITY_REASONS.REMOTE_MANAGEMENT_UNAUTHORIZED
+                : "Generated WASM bindings do not yet export TroveUiApp.openActivity; regenerate target/bindings/wasm.",
+              !remoteMgmtAuthorizedByRust ? "management_unauthorized" : "backend_unavailable",
+            ),
+          );
+        } else {
+          // Open Rust `TroveUiActivity` as the SINGLE authoritative state machine!
+          const activityHandle = bundle.app.openActivity!(nodeId, true);
+          this.publishMeta({
+            ...this.meta,
+            activityBackendAvailable: true,
+          });
+          const actSessionPump = this.startSessionPump("activity", "activity", activityHandle);
+          this.activityPump = actSessionPump;
+
+          executor.attach(activityHandle, {
+            onSnapshotEnvelope: (env) => {
+              this.tryPublishRustEnvelope("activity", env, actSessionPump);
+            },
+            onAuthRevoked: (err) => {
+              void bundle.app.setManagementAuthorization?.(false, false, null).catch(() => {});
+              this.scheduleRevocation("unauthorized", err);
+            },
+          });
+
+          this.tryPublishRustEnvelope("activity", activityHandle.snapshot(), actSessionPump);
+          if (
+            !this.closed &&
+            this.connectEpoch === myConnectEpoch &&
+            this.isActivePump(actSessionPump)
+          ) {
+            const loadEnv = await activityHandle.dispatchJson(
+              JSON.stringify({
+                kind: "load_jobs",
+                status_filter: null,
+                provider_filter: null,
+                reset: true,
+              }),
+            );
+            if (
+              !this.closed &&
+              this.connectEpoch === myConnectEpoch &&
+              this.isActivePump(actSessionPump)
+            ) {
+              this.tryPublishRustEnvelope("activity", loadEnv, actSessionPump);
+            }
+          }
+        }
+      }
+    } else if (this.activityBridge) {
       const bridge = this.activityBridge;
       const remoteMgmtDeniedByServer =
         config.mode === "https_remote" &&
@@ -1546,7 +1753,7 @@ export class TroveWorkerRuntime {
         this.publishSyntheticReset(
           "activity",
           createUnavailableActivitySnapshot(
-            config.nodeId ?? "web-worker",
+            nodeId,
             config.workspaceId,
             unavailableReason,
             reasonCode,
@@ -1600,7 +1807,7 @@ export class TroveWorkerRuntime {
       this.publishSyntheticReset(
         "activity",
         createUnavailableActivitySnapshot(
-          config.nodeId ?? "web-worker",
+          nodeId,
           config.workspaceId,
           unavailableReason,
           reasonCode,
@@ -2022,24 +2229,89 @@ export class TroveWorkerRuntime {
 
   private async dispatchActivity(intent: ActivityIntent): Promise<ActivitySnapshot> {
     const matrix = this.currentCapabilities();
-    if (!matrix.activityAvailable || !this.activityBridge) {
+    if (!matrix.activityAvailable || (!this.activityPump && !this.activityBridge)) {
       throw new HostCapabilityError(
         "unsupported",
         matrix.activity.reason ?? WEB_CAPABILITY_REASONS.ACTIVITY_UNAVAILABLE,
       );
     }
+
+    // Fix #3: Real `Job` proto carries no replay descriptor for `StartJob` — NEVER fire bare retry!
+    if (intent.kind === "retry_job") {
+      throw new HostCapabilityError(
+        "unsupported",
+        "Job retry requires an explicit replay descriptor and is not supported via bare StartJob",
+      );
+    }
+
     const isControlIntent =
       intent.kind === "pause_job" ||
       intent.kind === "resume_job" ||
-      intent.kind === "cancel_job" ||
-      intent.kind === "retry_job";
+      intent.kind === "cancel_job";
     if (isControlIntent && !matrix.jobControls.allowed) {
       throw new HostCapabilityError(
         "permission_denied",
         matrix.jobControls.reason ?? WEB_CAPABILITY_REASONS.OPFS_LOCAL_MANAGEMENT,
       );
     }
-    const bridge = this.activityBridge;
+
+    // Fix #4: Fail-closed job control validation BEFORE dispatching to Rust or hitting network.
+    if (isControlIntent) {
+      const targetJob = this.snapshots.activity.jobs.find(
+        (job) => job.run_command_id === intent.run_command_id,
+      );
+      if (!targetJob) {
+        throw new HostCapabilityError(
+          "not_found",
+          `Job "${intent.run_command_id}" was not found`,
+        );
+      }
+      const nonResumable =
+        this.activityExecutor?.isNonResumableJob(
+          targetJob.run_command_id,
+          targetJob.provider_id,
+        ) ?? isNonResumableJobKind(targetJob.provider_id);
+      if (intent.kind === "pause_job") {
+        if (nonResumable || !targetJob.supports_pause) {
+          throw new HostCapabilityError(
+            "failed_precondition",
+            "Pause is not supported for this job",
+          );
+        }
+      } else if (intent.kind === "resume_job") {
+        if (nonResumable || !targetJob.supports_resume || targetJob.progress.state !== "paused") {
+          throw new HostCapabilityError(
+            "failed_precondition",
+            "Resume is not supported for this job",
+          );
+        }
+      } else if (intent.kind === "cancel_job") {
+        if (!targetJob.supports_cancel) {
+          throw new HostCapabilityError(
+            "failed_precondition",
+            "Cancel is not supported for this job",
+          );
+        }
+      }
+    }
+
+    // Production WASM path: Rust `TroveUiActivity` owns ALL state reduction and
+    // local `CheckLocalFileVisibility` execution!
+    if (this.activityPump) {
+      const pump = this.activityPump;
+      const envelope = await pump.handle.dispatchJson(JSON.stringify(intent));
+      if (this.closed || !this.isActivePump(pump)) {
+        throw {
+          code: "cancelled",
+          message: "Activity session was replaced or closed during dispatch",
+        } satisfies UiError;
+      }
+      this.tryPublishRustEnvelope("activity", envelope, pump);
+      return this.snapshots.activity;
+    }
+
+    // Legacy unit-test double path (`bundle.activity`)
+    const bridge = this.activityBridge!;
     const capturedHandleId = this.cursors.activity.handleId;
     const next = await bridge.dispatch(intent);
     if (

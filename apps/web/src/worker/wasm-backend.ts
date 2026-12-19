@@ -7,10 +7,12 @@
 
 import type { UiError } from "@trove/panels";
 import { WEB_CAPABILITY_REASONS } from "../capabilities.ts";
-import { createWebManagementActivityBridge } from "./activity-bridge.ts";
+import {
+  createWebManagementActivityExecutor,
+  type WebManagementActivityExecutor,
+} from "./activity-bridge.ts";
 import type { WorkerConnectConfig } from "./protocol.ts";
 import type {
-  WorkerActivityBridge,
   WorkerLibraryHandle,
   WorkerOpenedBundle,
   WorkerSessionHandle,
@@ -86,11 +88,7 @@ export interface WasmWorkerBackendOptions {
   readonly detectOpfs?: () => Promise<boolean>;
   readonly playbackBridgeAvailable?: boolean;
   readonly fetchImpl?: typeof fetch;
-  readonly nowMs?: () => number;
-  readonly activityStaleAfterMs?: number;
   readonly activityStalenessCheckIntervalMs?: number;
-  readonly activityMaxReconnectAttempts?: number;
-  readonly activityReconnectDelayMs?: number;
 }
 
 export interface WorkerBindingsBridge {
@@ -368,9 +366,14 @@ export function createWasmWorkerBackend(
       const nodeId = config.nodeId ?? "web-worker";
       const app = api.TroveUiApp.fromLibrary(library, nodeId, null);
 
-      let activity: WorkerActivityBridge | null = null;
+      // Supply ONLY the thin stateless ConnectRPC HTTPS transport executor when
+      // connecting to a management-authorized remote endpoint; Rust `TroveUiActivity`
+      // (opened after `verifyAuthorization()` + `app.setManagementAuthorization`)
+      // owns all business state, observation guards, result folding, and local
+      // `CheckLocalFileVisibility` execution.
+      let activityExecutor: WebManagementActivityExecutor | null = null;
       if (config.mode === "https_remote" && Boolean(config.managementAuthorized)) {
-        activity = createWebManagementActivityBridge({
+        activityExecutor = createWebManagementActivityExecutor({
           baseUrl: config.url,
           workspaceId: config.workspaceId,
           nodeId,
@@ -378,29 +381,18 @@ export function createWasmWorkerBackend(
           ...(config.managementToken !== undefined
             ? { managementToken: config.managementToken }
             : {}),
-          canControlJobs: true,
           ...(options.fetchImpl !== undefined ? { fetchImpl: options.fetchImpl } : {}),
-          ...(options.nowMs !== undefined ? { nowMs: options.nowMs } : {}),
-          ...(options.activityStaleAfterMs !== undefined
-            ? { staleAfterMs: options.activityStaleAfterMs }
-            : {}),
           ...(options.activityStalenessCheckIntervalMs !== undefined
             ? { stalenessCheckIntervalMs: options.activityStalenessCheckIntervalMs }
             : {}),
-          ...(options.activityMaxReconnectAttempts !== undefined
-            ? { maxReconnectAttempts: options.activityMaxReconnectAttempts }
-            : {}),
-          ...(options.activityReconnectDelayMs !== undefined
-            ? { reconnectDelayMs: options.activityReconnectDelayMs }
-            : {}),
-          autoStart: false,
         });
       }
 
       return {
         library,
         app,
-        activity,
+        activity: null,
+        activityExecutor,
         opfsSupported,
         opfsUnavailableReason,
         playbackBridgeAvailable: options.playbackBridgeAvailable ?? false,

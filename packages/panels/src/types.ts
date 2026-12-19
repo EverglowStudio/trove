@@ -1423,6 +1423,7 @@ export interface ActivitySnapshot {
   readonly has_more: boolean;
   readonly badge: JobsBadge;
   readonly active_observation_counts: Readonly<Record<string, number>>;
+  readonly focused_run_command_id?: string | null;
   readonly view_this_batch?: ViewThisBatchState | null;
   readonly loading: boolean;
   readonly last_error?: UiError | null;
