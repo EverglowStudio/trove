@@ -23,6 +23,11 @@ pub struct Config {
 }
 
 impl Config {
+    #[allow(dead_code)]
+    pub fn listen(&self) -> SocketAddr {
+        self.listen
+    }
+
     pub fn validate(&self) -> Result<()> {
         if !self.token_file.is_absolute() || self.grant_ids.iter().any(Uuid::is_nil) {
             return Err(Error::Invalid("invalid account pull issuer configuration"));
@@ -49,9 +54,15 @@ impl Config {
                 ));
             }
         }
+        let normalized_token: Arc<str> = token
+            .strip_suffix("\r\n")
+            .or_else(|| token.strip_suffix('\n'))
+            .unwrap_or(&token)
+            .into();
         Ok(Endpoint {
             listen: self.listen,
             tls,
+            token: normalized_token,
             grant_ids: self.grant_ids.clone(),
         })
     }
@@ -60,17 +71,17 @@ impl Config {
 pub struct Endpoint {
     listen: SocketAddr,
     tls: LanConfig,
+    token: Arc<str>,
     grant_ids: BTreeSet<Uuid>,
 }
 
 impl Endpoint {
-    pub async fn bind(
-        self,
+    pub fn build_router(
+        &self,
         owner: Arc<Owner>,
         management: ManagementStore,
         workspace: &str,
-        stop: CancellationToken,
-    ) -> Result<impl Future<Output = io::Result<()>> + use<>> {
+    ) -> Result<connectrpc::Router> {
         let peer = PeerService::new(
             owner.clone(),
             PeerScope {
@@ -80,6 +91,7 @@ impl Endpoint {
         )
         .map_err(|_| Error::Invalid("invalid NAS peer scope"))?;
         let router = peer.register(connectrpc::Router::new());
+        let grant_ids = self.grant_ids.clone();
         let authorize = Arc::new(move |ctx: &connectrpc::RequestContext| {
             let denied = || ConnectError::permission_denied("account pull issuer access denied");
             if !matches!(
@@ -98,13 +110,27 @@ impl Endpoint {
                 .and_then(|value| value.to_str().ok())
                 .and_then(|value| value.split_once(':'))
                 .and_then(|(id, _)| Uuid::parse_str(id).ok());
-            if !grant.is_some_and(|id| self.grant_ids.contains(&id)) {
+            if !grant.is_some_and(|id| grant_ids.contains(&id)) {
                 return Err(denied());
             }
             Ok(())
         });
         let router = PrivateService::register(owner, authorize, router);
-        let router = ReaderRpc::register(management, router);
+        Ok(ReaderRpc::register(management, router))
+    }
+
+    pub fn token(&self) -> Arc<str> {
+        self.token.clone()
+    }
+
+    pub async fn bind(
+        self,
+        owner: Arc<Owner>,
+        management: ManagementStore,
+        workspace: &str,
+        stop: CancellationToken,
+    ) -> Result<impl Future<Output = io::Result<()>> + use<>> {
+        let router = self.build_router(owner, management, workspace)?;
         let socket = tokio::net::TcpListener::bind(self.listen)
             .await
             .map_err(|e| Error::io("bind account pull issuer TLS listener", e))?;

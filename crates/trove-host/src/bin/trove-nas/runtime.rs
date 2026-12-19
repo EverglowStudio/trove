@@ -1,3 +1,9 @@
+#[path = "rolling_host.rs"]
+mod rolling_host;
+
+#[allow(unused_imports)]
+pub use rolling_host::{HostRole, RollingOptions};
+
 use super::{
     config::Config,
     layout::Layout,
@@ -6,6 +12,7 @@ use super::{
 };
 use crate::host_support::{Error, Result};
 use std::{sync::Arc, time::Duration};
+use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tracing::instrument::WithSubscriber;
 use trove_host::image_preview::{ImagePreview, TrustedImageTools, host_error};
@@ -99,6 +106,21 @@ struct Services {
     retention_pair: Option<crate::pair::Pair>,
     execution_pairs: Vec<crate::pair::Pair>,
     execution: Option<Arc<trove_host::execution_placement::ExecutionPlacement>>,
+    rolling: Option<Arc<rolling_host::RollingController>>,
+    promoted_rx: Option<watch::Receiver<bool>>,
+}
+
+impl Services {
+    fn current_management(&self) -> Arc<Management> {
+        if let Some(rolling) = &self.rolling {
+            rolling.current_management()
+        } else {
+            self.management
+                .as_ref()
+                .expect("opened Management")
+                .clone()
+        }
+    }
 }
 
 impl NasHost {
@@ -129,6 +151,30 @@ impl NasHost {
         Self::launch(config, false, image_tools, Some(video_tools)).await
     }
 
+    /// Open a NAS host slot in whole-host rolling upgrade mode (either read-only
+    /// standby warmup or direct active self-promotion).
+    #[allow(dead_code)]
+    pub async fn open_rolling(
+        config: Config,
+        options: RollingOptions,
+        image_tools: Option<TrustedImageTools>,
+        video_tools: Option<TrustedVideoTools>,
+    ) -> Result<Arc<Self>> {
+        tokio::spawn(async move {
+            let stop = CancellationToken::new();
+            let mut services = Services::default();
+            if let Err(error) = services
+                .open_rolling(config, options, image_tools, video_tools, stop.clone())
+                .await
+            {
+                stop.cancel();
+                return Error::combine(Err(error), services.close().await);
+            }
+            Ok(Self::finish_spawn(services, stop))
+        })
+        .await?
+    }
+
     async fn launch(
         config: Config,
         initialize: bool,
@@ -147,50 +193,50 @@ impl NasHost {
                 stop.cancel();
                 return Error::combine(Err(error), services.close().await);
             }
-            let services = Arc::new(services);
-            let owned = services.clone();
-            let cancelled = stop.clone();
-            let task = tokio::spawn(async move {
-                let result = {
-                    let period = Duration::from_secs(60);
-                    let mut interval =
-                        tokio::time::interval_at(tokio::time::Instant::now() + period, period);
-                    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                    let stopped = owned.wait_stopped();
-                    tokio::pin!(stopped);
-                    loop {
-                        tokio::select! {
-                            // A transport may cancel admission before reporting its
-                            // failure. close still joins it and preserves that result.
-                            _ = cancelled.cancelled() => break Ok(()),
-                            result = &mut stopped => break result,
-                            _ = interval.tick() => {
-                                owned.management.as_ref().expect("opened Management").log_status();
-                            }
-                        }
-                    }
-                };
-                cancelled.cancel();
-                Error::combine(result, owned.close().await)
-            });
-            Ok(Arc::new(Self {
-                services,
-                stop,
-                done: weft_core::task::Owned::observe(async move { task.await? }, Error::task_lost),
-            }))
+            Ok(Self::finish_spawn(services, stop))
         })
         .await?
+    }
+
+    fn finish_spawn(services: Services, stop: CancellationToken) -> Arc<Self> {
+        let services = Arc::new(services);
+        let owned = services.clone();
+        let cancelled = stop.clone();
+        let task = tokio::spawn(async move {
+            let result = {
+                let period = Duration::from_secs(60);
+                let mut interval =
+                    tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let stopped = owned.wait_stopped();
+                tokio::pin!(stopped);
+                loop {
+                    tokio::select! {
+                        // A transport may cancel admission before reporting its
+                        // failure. close still joins it and preserves that result.
+                        _ = cancelled.cancelled() => break Ok(()),
+                        result = &mut stopped => break result,
+                        _ = interval.tick() => {
+                            owned.current_management().log_status();
+                        }
+                    }
+                }
+            };
+            cancelled.cancel();
+            Error::combine(result, owned.close().await)
+        });
+        Arc::new(Self {
+            services,
+            stop,
+            done: weft_core::task::Owned::observe(async move { task.await? }, Error::task_lost),
+        })
     }
 
     pub fn owner(&self) -> Arc<Owner> {
         self.services.owner.as_ref().expect("opened Owner").clone()
     }
     pub fn management(&self) -> Arc<Management> {
-        self.services
-            .management
-            .as_ref()
-            .expect("opened Management")
-            .clone()
+        self.services.current_management()
     }
     pub fn logging(&self) -> Arc<Logging> {
         self.services.logging.as_ref().expect("opened logs").clone()
@@ -202,7 +248,10 @@ impl NasHost {
             .map(|t| t.endpoints.clone())
     }
     pub fn receiver(&self) -> Option<Arc<crate::writeback::receiver::Receiver>> {
-        self.services.receiver.clone()
+        self.services
+            .receiver
+            .clone()
+            .or_else(|| self.services.rolling.as_ref().and_then(|r| r.receiver()))
     }
 
     pub fn image_preview_enabled(&self) -> bool {
@@ -211,6 +260,33 @@ impl NasHost {
 
     pub fn remote_remux_enabled(&self) -> bool {
         self.services.remux.is_some()
+    }
+
+    /// Start a detached `TransferWorker` (via `WorkerSupervisor` when configured, else
+    /// directly via `TransferWorker::spawn_detached`) and spawn this active host's
+    /// adoption/settlement watcher so the transfer survives Host A -> Host B cutover.
+    #[allow(dead_code)]
+    pub async fn start_detached_transfer(
+        &self,
+        spec: trove_host::rolling::TransferSpec,
+    ) -> Result<trove_host::rolling::TransferState> {
+        let rolling = self
+            .services
+            .rolling
+            .as_ref()
+            .ok_or(Error::Invalid("detached transfers require rolling mode"))?;
+        rolling.start_detached_transfer(spec).await
+    }
+
+    /// Return the live rolling host status snapshot when opened in rolling mode.
+    #[allow(dead_code)]
+    pub async fn host_status(&self) -> Result<trove_host::nas_rollout::HostStatus> {
+        let rolling = self
+            .services
+            .rolling
+            .as_ref()
+            .ok_or(Error::Invalid("host status requires rolling mode"))?;
+        Ok(rolling.status_snapshot().await)
     }
 
     /// Resolves only after actual service/resource drainage, including failure.
@@ -230,6 +306,39 @@ impl Drop for NasHost {
 }
 
 impl Services {
+    async fn open_rolling(
+        &mut self,
+        config: Config,
+        options: RollingOptions,
+        tools: Option<TrustedImageTools>,
+        video_tools: Option<TrustedVideoTools>,
+        stop: CancellationToken,
+    ) -> Result<()> {
+        let opened =
+            rolling_host::RollingController::open(config, options, tools, video_tools, stop)
+                .await?;
+        self.layout = Some(opened.layout);
+        self.logging = Some(opened.logging);
+        self.platform = Some(opened.platform);
+        self.owner = Some(opened.owner);
+        self.files = Some(opened.files);
+        self.plugins = Some(opened.plugins);
+        self.ingest = Some(opened.ingest);
+        self.management = Some(
+            opened
+                .shared_management
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone(),
+        );
+        self.preview = opened.preview;
+        self.remux = opened.remux;
+        self.transport = Some(opened.transport);
+        self.rolling = Some(opened.controller);
+        self.promoted_rx = Some(opened.promoted_rx);
+        Ok(())
+    }
+
     async fn open(
         &mut self,
         config: Config,
@@ -611,29 +720,55 @@ impl Services {
         let logging = self.logging.as_ref().expect("opened logs").observer();
         let lifetime = owner.lifetime();
         let mut changes = owner.changes();
-        tokio::select! {
-            error = owner.item_file_worker_failure() => Err(error.into()),
-            error = weft_route::route_worker_failure(owner) => Err(error.into()),
-            result = logging.wait_stopped() => result.map(|_| ()).map_err(Error::from).and(Err(Error::Invalid("logging stopped unexpectedly"))),
-            _ = lifetime.cancelled() => Err(Error::Invalid("NAS Owner stopped unexpectedly")),
-            result = async {
-                loop {
-                    changes.borrow_and_update().clone()?;
-                    changes.changed().await.map_err(|_| Error::Invalid("PG change stream stopped"))?;
+        let mut promoted_rx = self.promoted_rx.clone();
+        loop {
+            let receiver = match &self.receiver {
+                Some(r) => Some(r.clone()),
+                None => match &self.rolling {
+                    Some(rolling) => rolling.receiver_async().await,
+                    None => None,
+                },
+            };
+            let watch_promoted = async {
+                if let Some(rx) = promoted_rx.as_mut()
+                    && !*rx.borrow_and_update()
+                {
+                    rx.changed().await.is_ok()
+                } else {
+                    futures::future::pending().await
                 }
-            } => result,
-            result = async {
-                match &self.receiver {
-                    Some(receiver) => receiver.wait_stopped().await.and(Err(Error::Invalid("writeback receiver stopped unexpectedly"))),
-                    None => futures::future::pending().await,
+            };
+            tokio::select! {
+                changed = watch_promoted => {
+                    if changed {
+                        // Re-arm select arms now that files, routes, and writeback receiver are attached.
+                        continue;
+                    }
+                    return Ok(());
                 }
-            } => result,
-            result = async {
-                match &self.transport {
-                    Some(transport) => transport.done.clone().await,
-                    None => futures::future::pending().await,
-                }
-            } => result,
+                error = owner.item_file_worker_failure() => return Err(error.into()),
+                error = weft_route::route_worker_failure(owner) => return Err(error.into()),
+                result = logging.wait_stopped() => return result.map(|_| ()).map_err(Error::from).and(Err(Error::Invalid("logging stopped unexpectedly"))),
+                _ = lifetime.cancelled() => return Err(Error::Invalid("NAS Owner stopped unexpectedly")),
+                result = async {
+                    loop {
+                        changes.borrow_and_update().clone()?;
+                        changes.changed().await.map_err(|_| Error::Invalid("PG change stream stopped"))?;
+                    }
+                } => return result,
+                result = async {
+                    match &receiver {
+                        Some(receiver) => receiver.wait_stopped().await.and(Err(Error::Invalid("writeback receiver stopped unexpectedly"))),
+                        None => futures::future::pending().await,
+                    }
+                } => return result,
+                result = async {
+                    match &self.transport {
+                        Some(transport) => transport.done.clone().await,
+                        None => futures::future::pending().await,
+                    }
+                } => return result,
+            }
         }
     }
 
@@ -647,8 +782,8 @@ impl Services {
         if let Some(receiver) = &self.receiver {
             receiver.begin_close();
         }
-        // Transport may already have aborted a LAN handler after its two-second
-        // grace period. The adapter owns media derivation independently and must still join
+        // Transport may already have aborted a LAN handler after its grace period.
+        // The adapter owns media derivation independently and must still join
         // its withdrawal/reap before Management.close or ingest.begin_close.
         let preview = match &self.preview {
             Some(preview) => preview
@@ -670,10 +805,21 @@ impl Services {
         if let Some(ingest) = &self.ingest {
             ingest.begin_close();
         }
-        let (receiver, transport, management) = tokio::join!(
+        let active_management = self
+            .rolling
+            .as_ref()
+            .map(|r| r.current_management())
+            .or_else(|| self.management.clone());
+        let (receiver, rolling_close, transport, management) = tokio::join!(
             async {
                 match &self.receiver {
                     Some(receiver) => receiver.close().await,
+                    None => Ok(()),
+                }
+            },
+            async {
+                match &self.rolling {
+                    Some(rolling) => rolling.close_rolling().await,
                     None => Ok(()),
                 }
             },
@@ -684,7 +830,7 @@ impl Services {
                 }
             },
             async {
-                match &self.management {
+                match &active_management {
                     Some(m) => m.close_for_shutdown().await.map_err(Error::from),
                     None => Ok(()),
                 }
@@ -692,7 +838,10 @@ impl Services {
         );
         let mut result = Error::combine(
             preview,
-            Error::combine(receiver, Error::combine(transport, management)),
+            Error::combine(
+                receiver,
+                Error::combine(rolling_close, Error::combine(transport, management)),
+            ),
         );
         // A lost LAN response or its grace timeout is not a retention join.
         // Management above owns that completion; keep the source Pair until then.

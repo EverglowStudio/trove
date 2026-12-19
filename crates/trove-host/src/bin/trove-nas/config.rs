@@ -66,6 +66,7 @@ pub(super) struct PullPeer {
 /// TLS and optional Management authority validated from one Library token load.
 pub struct Lan {
     pub config: weft_core::lan::LanConfig,
+    pub(super) library_token: std::sync::Arc<str>,
     pub management_authorizer: Option<trove_management::rpc::Authorizer>,
     pub(super) pull: Option<PullPeer>,
     pub(super) account_pull_issuer: Option<super::transport::issuer::Endpoint>,
@@ -201,11 +202,23 @@ impl Config {
         Ok(url.to_owned())
     }
 
+    #[allow(dead_code)]
+    pub fn read_tls_pem(&self) -> Result<(Vec<u8>, Vec<u8>)> {
+        let cert = private_file::read(&self.tls_cert_file, 64 * 1024, false)?;
+        let key = private_file::read(&self.tls_key_file, 64 * 1024, true)?;
+        Ok((cert, key))
+    }
+
     pub fn lan(&self) -> Result<(Lan, trove_management::rpc::Authorizer)> {
         let cert = private_file::read(&self.tls_cert_file, 64 * 1024, false)?;
         let key = private_file::read(&self.tls_key_file, 64 * 1024, true)?;
         let token = private_file::text(&self.token_file, 514, true)?;
         let lan = weft_core::lan::LanConfig::from_pem(&cert, &key, &token)?;
+        let normalized_token: std::sync::Arc<str> = token
+            .strip_suffix("\r\n")
+            .or_else(|| token.strip_suffix('\n'))
+            .unwrap_or(&token)
+            .into();
         let management_token = self
             .management_token_file
             .as_ref()
@@ -271,6 +284,7 @@ impl Config {
         Ok((
             Lan {
                 config: lan,
+                library_token: normalized_token,
                 management_authorizer,
                 pull,
                 account_pull_issuer,

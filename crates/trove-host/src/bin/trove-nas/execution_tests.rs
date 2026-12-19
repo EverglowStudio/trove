@@ -540,6 +540,8 @@ async fn startup_rejection_retains_partial_pair_and_typed_cleanup() {
             management_socket: root.path().join("management.sock"),
             platform_socket: root.path().join("platform.sock"),
             listen: "127.0.0.1:0".parse().unwrap(),
+            backend_http_socket: None,
+            slot: None,
         },
         done: weft_core::task::Owned::observe(
             async {

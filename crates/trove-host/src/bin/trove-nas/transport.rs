@@ -1,16 +1,51 @@
 #[path = "health.rs"]
-mod health;
+pub(super) mod health;
 #[path = "account_pull_issuer.rs"]
 pub(super) mod issuer;
 use super::{config::execution, layout::Layout, runtime::Completion};
 use crate::host_support::{Error, Result};
+use bytes::Bytes;
 use futures::{StreamExt, stream::FuturesUnordered};
-use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+use http::{HeaderMap, HeaderValue, Method, Request, Response, StatusCode, header};
+use http_body_util::Full;
+use hyper::{
+    body::{Body, Frame, Incoming, SizeHint},
+    service::Service as HyperService,
+};
+use hyper_util::{
+    rt::{TokioExecutor, TokioIo},
+    server::conn::auto as hyper_auto,
+    service::TowerToHyperService,
+};
+use std::{
+    convert::Infallible,
+    fs::{self, DirBuilder},
+    io,
+    net::SocketAddr,
+    os::unix::fs::{DirBuilderExt, PermissionsExt},
+    path::{Path, PathBuf},
+    pin::Pin,
+    sync::{
+        Arc, RwLock,
+        atomic::{AtomicU64, Ordering},
+    },
+    task::{Context, Poll},
+    time::Duration,
+};
 use subtle::ConstantTimeEq;
+use tokio::{net::UnixListener, sync::Mutex as AsyncMutex, task::JoinSet};
+use tokio_util::sync::CancellationToken;
 use tracing::instrument::WithSubscriber;
-use trove_management::{api::ManagementServiceExt, rpc::Authorizer};
+use trove_host::nas_rollout::HostRolloutController;
+use trove_management::{Management, api::ManagementServiceExt, rpc::Authorizer};
+use weft_core::{
+    file_http::{self, FILE_HTTP_PREFIX, FileHttp, FileHttpBody},
+    files::FileStore,
+};
 
 pub(super) const MANAGEMENT_HEADER: &str = "x-trove-management";
+const FILE_ALLOWED_HEADERS: &str = "range, if-range, if-none-match, if-match";
+const ALLOWED_HEADERS: &str = "authorization, content-type, connect-protocol-version, connect-timeout-ms, connect-accept-encoding, connect-content-encoding, x-weft-account-capability";
 
 /// An additional node-management capability, independent of Library/Pair access.
 pub(super) fn management_authorizer(token: &str, library_token: &str) -> Result<Authorizer> {
@@ -55,6 +90,10 @@ pub struct Endpoints {
     pub platform_socket: PathBuf,
     pub listen: SocketAddr,
     pub health: SocketAddr,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub backend_http_socket: Option<PathBuf>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub slot: Option<String>,
 }
 
 pub struct Transport {
@@ -76,6 +115,227 @@ pub struct Lan {
     pub execution: Option<execution::Controls>,
     pub preview: Option<Arc<trove_host::image_preview::ImagePreview>>,
     pub remux: Option<Arc<trove_host::remote_remux::RemoteRemux>>,
+}
+
+/// Shared request attribution and in-flight drain counters for a rolling host slot.
+pub(super) struct AttributionState {
+    pub(super) instance_id: String,
+    pub(super) build_digest: String,
+    pub(super) writer_epoch: Arc<AtomicU64>,
+    pub(super) inflight_requests: Arc<AtomicU64>,
+    pub(super) active_connections: Arc<AtomicU64>,
+}
+
+impl AttributionState {
+    pub(super) fn apply_headers(&self, headers: &mut HeaderMap) {
+        if let Ok(val) = HeaderValue::from_str(&self.instance_id) {
+            headers.insert("x-trove-host-instance", val);
+        }
+        if let Ok(val) = HeaderValue::from_str(&self.build_digest) {
+            headers.insert("x-trove-host-build", val);
+        }
+        let epoch = self.writer_epoch.load(Ordering::Acquire);
+        if let Ok(val) = HeaderValue::from_str(&epoch.to_string()) {
+            headers.insert("x-trove-writer-epoch", val);
+        }
+    }
+
+    pub(super) fn inflight_requests(&self) -> u64 {
+        self.inflight_requests.load(Ordering::Acquire)
+    }
+
+    pub(super) fn active_connections(&self) -> u64 {
+        self.active_connections.load(Ordering::Acquire)
+    }
+}
+
+struct DynamicSocketTask {
+    stop: CancellationToken,
+    task: tokio::task::JoinHandle<io::Result<()>>,
+}
+
+impl DynamicSocketTask {
+    async fn stop_and_join(self) {
+        self.stop.cancel();
+        let _ = self.task.await;
+    }
+}
+
+/// Mutable handles allowing a rolling host to swap routers and manage active-only
+/// `<data_root>/management.sock` across standby -> promote -> demote -> resume.
+pub(super) struct RollingTransportHandle {
+    slot_management_path: PathBuf,
+    root_management_path: PathBuf,
+    dispatch: tracing::Dispatch,
+    backend_service: Arc<RwLock<weft_core::rpc::Service>>,
+    local_service: Arc<RwLock<weft_core::rpc::Service>>,
+    issuer_service: Option<Arc<RwLock<weft_core::rpc::Service>>>,
+    slot_management: AsyncMutex<Option<DynamicSocketTask>>,
+    root_management: AsyncMutex<Option<DynamicSocketTask>>,
+}
+
+impl RollingTransportHandle {
+    pub(super) fn swap_backend_router(&self, router: connectrpc::Router) {
+        *self
+            .backend_service
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = weft_core::rpc::configured_service(router);
+    }
+
+    pub(super) fn swap_local_router(&self, router: connectrpc::Router) {
+        *self
+            .local_service
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = weft_core::rpc::configured_service(router);
+    }
+
+    pub(super) fn swap_issuer_router(&self, router: connectrpc::Router) {
+        if let Some(slot) = &self.issuer_service {
+            *slot.write().unwrap_or_else(|e| e.into_inner()) =
+                weft_core::rpc::configured_service(router);
+        }
+    }
+
+    /// Rebind `<slots_dir>/<slot>/management.sock` onto a newly promoted `Management` instance.
+    pub(super) async fn rebind_slot_management(&self, management: Arc<Management>) -> Result<()> {
+        let mut guard = self.slot_management.lock().await;
+        if let Some(existing) = guard.take() {
+            existing.stop_and_join().await;
+        }
+        *guard = Some(spawn_managed_local_socket(
+            &self.slot_management_path,
+            management,
+            self.dispatch.clone(),
+        )?);
+        Ok(())
+    }
+
+    /// Bind `<data_root>/management.sock` strictly while this slot holds `host.lock`.
+    pub(super) async fn bind_root_management(&self, management: Arc<Management>) -> Result<()> {
+        let mut guard = self.root_management.lock().await;
+        if let Some(existing) = guard.take() {
+            existing.stop_and_join().await;
+        }
+        *guard = Some(spawn_managed_local_socket(
+            &self.root_management_path,
+            management,
+            self.dispatch.clone(),
+        )?);
+        Ok(())
+    }
+
+    /// Unbind `<data_root>/management.sock` before releasing `host.lock`.
+    pub(super) async fn unbind_root_management(&self) {
+        if let Some(existing) = self.root_management.lock().await.take() {
+            existing.stop_and_join().await;
+        }
+    }
+
+    /// Stop and join both slot-private and root `management.sock` servers during shutdown.
+    pub(super) async fn close_management_sockets(&self) {
+        if let Some(existing) = self.root_management.lock().await.take() {
+            existing.stop_and_join().await;
+        }
+        if let Some(existing) = self.slot_management.lock().await.take() {
+            existing.stop_and_join().await;
+        }
+    }
+}
+
+fn spawn_managed_local_socket(
+    path: &Path,
+    management: Arc<Management>,
+    dispatch: tracing::Dispatch,
+) -> Result<DynamicSocketTask> {
+    let (bound, listener) = weft_host::BoundSocket::bind(path)
+        .map_err(|e| Error::io("bind NAS management socket", e))?;
+    let stop = CancellationToken::new();
+    let task_stop = stop.clone();
+    let task = tokio::spawn(
+        async move {
+            let _bound = bound;
+            trove_management::rpc::serve_local(management, listener, task_stop).await
+        }
+        .with_subscriber(dispatch),
+    );
+    Ok(DynamicSocketTask { stop, task })
+}
+
+pub(super) struct RollingTransportConfig {
+    pub(super) slot: String,
+    pub(super) slots_dir: PathBuf,
+    pub(super) library_token: Arc<str>,
+    pub(super) file_store: FileStore,
+    pub(super) health_listen: SocketAddr,
+    pub(super) volume: super::config::volume::Volume,
+    pub(super) plugins_file: Option<PathBuf>,
+    pub(super) drain_grace: Duration,
+    pub(super) attribution: Arc<AttributionState>,
+    pub(super) health_state: Arc<health::RollingHealthState>,
+    pub(super) host_controller: Arc<dyn HostRolloutController>,
+    pub(super) account_pull_issuer: Option<(connectrpc::Router, Arc<str>)>,
+    pub(super) lan_router: connectrpc::Router,
+    pub(super) local_router_extra: Option<execution::Controls>,
+}
+
+/// Assemble the authenticated LAN Connect router for both legacy and rolling modes.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_lan_router(
+    owner: Arc<weft_core::service::Owner>,
+    management: Arc<Management>,
+    workspace_id: String,
+    account_private: weft_account_private::Authorizer,
+    management_authorizer: Option<Authorizer>,
+    pull: Option<Arc<trove_host::subscription_pull::Receiver>>,
+    receiver: Option<Arc<crate::writeback::receiver::Receiver>>,
+    retention: Option<trove_host::execution_placement::replication::control::RetentionControl>,
+    preview: Option<Arc<trove_host::image_preview::ImagePreview>>,
+    remux: Option<Arc<trove_host::remote_remux::RemoteRemux>>,
+) -> Result<connectrpc::Router> {
+    let trash_scope = trove_management::recently_deleted::TrashScope::library_owner(&workspace_id)?;
+    let router = trove_host::platform_router_for_workspace(
+        owner.clone(),
+        workspace_id.clone(),
+        account_private,
+    );
+    let router = match receiver {
+        Some(receiver) => receiver.register(router),
+        None => weft_core::peer::PeerService::new(
+            owner,
+            weft_core::peer::PeerScope {
+                app_id: "trove".into(),
+                workspace_id: workspace_id.clone(),
+            },
+        )
+        .map_err(|_| Error::Invalid("invalid NAS peer scope"))?
+        .register(router),
+    };
+    let router = match pull {
+        Some(pull) => pull.register(router),
+        None => router,
+    };
+    let router = match preview {
+        Some(preview) => preview.register(router),
+        None => router,
+    };
+    let router = match remux {
+        Some(remux) => remux.register(router),
+        None => router,
+    };
+    let router = match retention {
+        Some(retention) => retention.register(router),
+        None => router,
+    };
+    let router = match management_authorizer {
+        Some(authorize) => Arc::new(
+            trove_management::rpc::Rpc::new(management, authorize)
+                .with_trash_scope(trash_scope)
+                .with_workspace_scope(workspace_id),
+        )
+        .register(router),
+        None => router,
+    };
+    Ok(router)
 }
 
 impl Transport {
@@ -102,50 +362,18 @@ impl Transport {
             ),
             None => None,
         };
-        let trash_scope =
-            trove_management::recently_deleted::TrashScope::library_owner(&lan.workspace_id)?;
-        let router = trove_host::platform_router_for_workspace(
+        let router = build_lan_router(
             owner.clone(),
-            lan.workspace_id.clone(),
+            management.clone(),
+            lan.workspace_id,
             lan.account_private,
-        );
-        let router = match lan.receiver {
-            Some(receiver) => receiver.register(router),
-            None => weft_core::peer::PeerService::new(
-                owner.clone(),
-                weft_core::peer::PeerScope {
-                    app_id: "trove".into(),
-                    workspace_id: lan.workspace_id.clone(),
-                },
-            )
-            .map_err(|_| Error::Invalid("invalid NAS peer scope"))?
-            .register(router),
-        };
-        let router = match lan.pull {
-            Some(pull) => pull.register(router),
-            None => router,
-        };
-        let router = match lan.preview {
-            Some(preview) => preview.register(router),
-            None => router,
-        };
-        let router = match lan.remux {
-            Some(remux) => remux.register(router),
-            None => router,
-        };
-        let router = match lan.retention {
-            Some(retention) => retention.register(router),
-            None => router,
-        };
-        let router = match lan.management_authorizer {
-            Some(authorize) => Arc::new(
-                trove_management::rpc::Rpc::new(management.clone(), authorize)
-                    .with_trash_scope(trash_scope)
-                    .with_workspace_scope(lan.workspace_id.clone()),
-            )
-            .register(router),
-            None => router,
-        };
+            lan.management_authorizer,
+            lan.pull,
+            lan.receiver,
+            lan.retention,
+            lan.preview,
+            lan.remux,
+        )?;
         let local_router = trove_host::platform_router(owner.clone(), true, Arc::new(|_| Ok(())));
         let local_router = trove_host::nas_rollout::register_local(
             local_router,
@@ -172,6 +400,8 @@ impl Transport {
             listen: listener
                 .local_addr()
                 .map_err(|e| Error::io("read TLS listen address", e))?,
+            backend_http_socket: None,
+            slot: None,
         };
         let issuer_task =
             issuer.map(|serve| tokio::spawn(serve.with_subscriber(logging.dispatch())));
@@ -239,5 +469,683 @@ impl Transport {
             endpoints,
             done: weft_core::task::Owned::observe(async move { task.await? }, Error::task_lost),
         })
+    }
+
+    /// Start slot-private rolling listeners (`platform.sock`, `management.sock`,
+    /// `backend-http.sock`, optional `issuer-http.sock`, and rolling `/healthz`)
+    /// without binding the external TLS port or `<data_root>/management.sock`.
+    pub(super) async fn start_rolling(
+        layout: &Layout,
+        owner: Arc<weft_core::service::Owner>,
+        management: Arc<RwLock<Arc<Management>>>,
+        logging: &weft_host_logging::Logging,
+        cfg: RollingTransportConfig,
+        stop: CancellationToken,
+    ) -> Result<(Self, Arc<RollingTransportHandle>)> {
+        let slot_dir = cfg.slots_dir.join(&cfg.slot);
+        let ensure_dir = slot_dir.clone();
+        tokio::task::spawn_blocking(move || ensure_private_dir(&ensure_dir))
+            .await?
+            .map_err(|e| Error::io("prepare rolling slot socket directory", e))?;
+
+        let platform_path = slot_dir.join("platform.sock");
+        let management_path = slot_dir.join("management.sock");
+        let backend_http_path = slot_dir.join("backend-http.sock");
+        let root_management_path = layout.root.join("management.sock");
+
+        let local_router = trove_host::platform_router(owner, true, Arc::new(|_| Ok(())));
+        let local_router = trove_host::nas_rollout::register_local_dynamic(
+            local_router,
+            management.clone(),
+            cfg.plugins_file.clone(),
+            stop.clone(),
+            Some(cfg.host_controller.clone()),
+        );
+        let (local_router, lan_router) =
+            execution::register(cfg.local_router_extra, local_router, cfg.lan_router);
+
+        let local_service = Arc::new(RwLock::new(weft_core::rpc::configured_service(
+            local_router,
+        )));
+        let backend_service = Arc::new(RwLock::new(weft_core::rpc::configured_service(lan_router)));
+
+        // Bind all listeners synchronously before spawning any server tasks.
+        let (platform_bound, platform_listener) = weft_host::BoundSocket::bind(&platform_path)
+            .map_err(|e| Error::io("bind rolling platform socket", e))?;
+        let (backend_bound, backend_listener) = weft_host::BoundSocket::bind(&backend_http_path)
+            .map_err(|e| Error::io("bind rolling backend HTTP socket", e))?;
+        let health_listener = tokio::net::TcpListener::bind(cfg.health_listen)
+            .await
+            .map_err(|e| Error::io("bind NAS health listener", e))?;
+        let health_addr = health_listener
+            .local_addr()
+            .map_err(|e| Error::io("read NAS health address", e))?;
+
+        let (issuer_service, issuer_bound_listener) = match cfg.account_pull_issuer {
+            Some((issuer_router, issuer_token)) => {
+                let issuer_path = slot_dir.join("issuer-http.sock");
+                let (bound, listener) = weft_host::BoundSocket::bind(&issuer_path)
+                    .map_err(|e| Error::io("bind rolling issuer HTTP socket", e))?;
+                let svc = Arc::new(RwLock::new(weft_core::rpc::configured_service(
+                    issuer_router,
+                )));
+                (Some(svc.clone()), Some((bound, listener, svc, issuer_token)))
+            }
+            None => (None, None),
+        };
+
+        let initial_management = management.read().unwrap_or_else(|e| e.into_inner()).clone();
+        let initial_slot_mgmt =
+            spawn_managed_local_socket(&management_path, initial_management, logging.dispatch())?;
+
+        let handle = Arc::new(RollingTransportHandle {
+            slot_management_path: management_path.clone(),
+            root_management_path,
+            dispatch: logging.dispatch(),
+            backend_service: backend_service.clone(),
+            local_service: local_service.clone(),
+            issuer_service,
+            slot_management: AsyncMutex::new(Some(initial_slot_mgmt)),
+            root_management: AsyncMutex::new(None),
+        });
+
+        let signing_key = blake3::derive_key("weft.file_http.cap.v1", cfg.library_token.as_bytes());
+        let file_http = FileHttp::with_signing_key(cfg.file_store.clone(), signing_key);
+
+        let drain_grace = cfg.drain_grace;
+        let platform_stop = stop.clone();
+        let platform_task = tokio::spawn(
+            async move {
+                let _bound = platform_bound;
+                serve_dynamic_unix_h2(platform_listener, local_service, platform_stop, drain_grace)
+                    .await
+            }
+            .with_subscriber(logging.dispatch()),
+        );
+
+        let backend_stop = stop.clone();
+        let backend_attr = cfg.attribution.clone();
+        let backend_token = cfg.library_token.clone();
+        let backend_store = cfg.file_store.clone();
+        let backend_task = tokio::spawn(
+            async move {
+                let _bound = backend_bound;
+                serve_authenticated_unix_http(
+                    backend_listener,
+                    backend_service,
+                    backend_token,
+                    Some((backend_store, file_http)),
+                    backend_attr,
+                    backend_stop,
+                    drain_grace,
+                )
+                .await
+            }
+            .with_subscriber(logging.dispatch()),
+        );
+
+        let issuer_task = issuer_bound_listener.map(|(bound, listener, svc, token)| {
+            let issuer_stop = stop.clone();
+            let issuer_attr = cfg.attribution.clone();
+            tokio::spawn(
+                async move {
+                    let _bound = bound;
+                    serve_authenticated_unix_http(
+                        listener,
+                        svc,
+                        token,
+                        None,
+                        issuer_attr,
+                        issuer_stop,
+                        drain_grace,
+                    )
+                    .await
+                }
+                .with_subscriber(logging.dispatch()),
+            )
+        });
+
+        let health_task = tokio::spawn(health::serve_rolling(
+            health_listener,
+            cfg.health_state,
+            layout.root.clone(),
+            cfg.volume,
+            stop.clone(),
+        ));
+
+        let endpoints = Endpoints {
+            health: health_addr,
+            management_socket: management_path,
+            platform_socket: platform_path,
+            listen: SocketAddr::from(([0, 0, 0, 0], 0)),
+            backend_http_socket: Some(backend_http_path),
+            slot: Some(cfg.slot),
+        };
+
+        let cleanup_handle = handle.clone();
+        let task = tokio::spawn(async move {
+            let join = |name, task: tokio::task::JoinHandle<io::Result<()>>| async move {
+                task.await?.map_err(|e| Error::io(name, e))
+            };
+            let mut servers = FuturesUnordered::from_iter([
+                join("rolling platform UDS server", platform_task),
+                join("rolling backend HTTP UDS server", backend_task),
+                join("NAS rolling health server", health_task),
+            ]);
+            if let Some(task) = issuer_task {
+                servers.push(join("rolling issuer HTTP UDS server", task));
+            }
+            let first = tokio::select! {
+                result = servers.next() => result,
+                _ = stop.cancelled() => None,
+            };
+            let mut result = match first {
+                Some(Err(error)) => Err(error),
+                Some(Ok(())) if !stop.is_cancelled() => {
+                    Err(Error::Invalid("NAS rolling listener stopped unexpectedly"))
+                }
+                _ => Ok(()),
+            };
+            stop.cancel();
+            cleanup_handle.close_management_sockets().await;
+            while let Some(closed) = servers.next().await {
+                result = Error::combine(result, closed);
+            }
+            result
+        });
+
+        Ok((
+            Self {
+                endpoints,
+                done: weft_core::task::Owned::observe(async move { task.await? }, Error::task_lost),
+            },
+            handle,
+        ))
+    }
+}
+
+fn ensure_private_dir(path: &Path) -> io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => weft_host::private_directory(path),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+                && !parent.exists()
+            {
+                DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)?;
+            }
+            match DirBuilder::new().mode(0o700).create(path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700))?;
+            weft_host::private_directory(path)
+        }
+        Err(error) => Err(error),
+    }
+}
+
+async fn serve_dynamic_unix_h2(
+    listener: UnixListener,
+    service: Arc<RwLock<weft_core::rpc::Service>>,
+    stop: CancellationToken,
+    grace: Duration,
+) -> io::Result<()> {
+    let mut connections = JoinSet::new();
+    let result = loop {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => break Ok(()),
+            Some(_) = connections.join_next() => {},
+            accepted = listener.accept() => {
+                let (stream, _) = match accepted { Ok(v) => v, Err(e) => break Err(e) };
+                let service = service.clone();
+                let cancelled = stop.clone();
+                connections.spawn(async move {
+                    let hyper_svc = hyper::service::service_fn(move |req: Request<Incoming>| {
+                        let current = service.read().unwrap_or_else(|e| e.into_inner()).clone();
+                        let hyper_inner = TowerToHyperService::new(current);
+                        async move { hyper_inner.call(req).await }
+                    });
+                    let builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+                    let conn = builder.serve_connection(TokioIo::new(stream), hyper_svc);
+                    tokio::pin!(conn);
+                    tokio::select! {
+                        _ = &mut conn => {},
+                        _ = cancelled.cancelled() => {
+                            conn.as_mut().graceful_shutdown();
+                            let _ = conn.await;
+                        }
+                    }
+                });
+            }
+        }
+    };
+    drop(listener);
+    stop.cancel();
+    drain_join_set(&mut connections, grace).await;
+    result
+}
+
+struct CounterGuard(Arc<AtomicU64>);
+impl Drop for CounterGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+struct TrackedFileHttpBody {
+    inner: FileHttpBody,
+    _guard: CounterGuard,
+}
+
+impl Body for TrackedFileHttpBody {
+    type Data = Bytes;
+    type Error = weft_core::files::FileError;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<std::result::Result<Frame<Self::Data>, Self::Error>>> {
+        Pin::new(&mut self.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> SizeHint {
+        self.inner.size_hint()
+    }
+}
+
+async fn serve_authenticated_unix_http(
+    listener: UnixListener,
+    service: Arc<RwLock<weft_core::rpc::Service>>,
+    token: Arc<str>,
+    files: Option<(FileStore, FileHttp)>,
+    attribution: Arc<AttributionState>,
+    stop: CancellationToken,
+    grace: Duration,
+) -> io::Result<()> {
+    let mut connections = JoinSet::new();
+    let result = loop {
+        tokio::select! {
+            biased;
+            _ = stop.cancelled() => break Ok(()),
+            Some(_) = connections.join_next() => {},
+            accepted = listener.accept() => {
+                let (stream, _) = match accepted { Ok(v) => v, Err(e) => break Err(e) };
+                let service = service.clone();
+                let token = token.clone();
+                let files = files.clone();
+                let attribution = attribution.clone();
+                let cancelled = stop.clone();
+                connections.spawn(async move {
+                    attribution.active_connections.fetch_add(1, Ordering::AcqRel);
+                    let _conn_guard = CounterGuard(attribution.active_connections.clone());
+                    let hyper_svc = hyper::service::service_fn(move |request: Request<Incoming>| {
+                        let service = service.clone();
+                        let token = token.clone();
+                        let files = files.clone();
+                        let attribution = attribution.clone();
+                        async move {
+                            Ok::<_, Infallible>(
+                                handle_authenticated_backend_request(
+                                    request,
+                                    service,
+                                    &token,
+                                    files.as_ref(),
+                                    attribution,
+                                )
+                                .await,
+                            )
+                        }
+                    });
+                    let builder = hyper_auto::Builder::new(TokioExecutor::new());
+                    let conn = builder.serve_connection(TokioIo::new(stream), hyper_svc);
+                    tokio::pin!(conn);
+                    tokio::select! {
+                        _ = &mut conn => {},
+                        _ = cancelled.cancelled() => {
+                            conn.as_mut().graceful_shutdown();
+                            let _ = conn.await;
+                        }
+                    }
+                });
+            }
+        }
+    };
+    drop(listener);
+    stop.cancel();
+    drain_join_set(&mut connections, grace).await;
+    result
+}
+
+async fn drain_join_set(connections: &mut JoinSet<()>, grace: Duration) {
+    if tokio::time::timeout(grace, async {
+        while connections.join_next().await.is_some() {}
+    })
+    .await
+    .is_err()
+    {
+        connections.abort_all();
+        while connections.join_next().await.is_some() {}
+    }
+}
+
+async fn handle_authenticated_backend_request(
+    request: Request<Incoming>,
+    service: Arc<RwLock<weft_core::rpc::Service>>,
+    token: &str,
+    files: Option<&(FileStore, FileHttp)>,
+    attribution: Arc<AttributionState>,
+) -> Response<TrackedFileHttpBody> {
+    attribution.inflight_requests.fetch_add(1, Ordering::AcqRel);
+    let inflight_guard = CounterGuard(attribution.inflight_requests.clone());
+
+    let file_route = request.uri().path().starts_with(FILE_HTTP_PREFIX);
+    let mut response = if file_route {
+        if has_proxy_header(request.headers()) {
+            json_error_response(
+                StatusCode::FORBIDDEN,
+                br#"{"code":"permission_denied","message":"remote routing requires a local endpoint"}"#,
+            )
+            .map(file_http::connect_body)
+        } else if request.method() == Method::OPTIONS && valid_file_preflight(&request) {
+            empty_connect_response(StatusCode::NO_CONTENT).map(file_http::connect_body)
+        } else {
+            match files {
+                Some((_, http)) => http.handle(request).await,
+                None => json_error_response(
+                    StatusCode::NOT_FOUND,
+                    br#"{"code":"unimplemented","message":"file service is not enabled"}"#,
+                )
+                .map(file_http::connect_body),
+            }
+        }
+    } else {
+        let connect_resp = if request.method() == Method::OPTIONS && valid_preflight(&request) {
+            empty_connect_response(StatusCode::NO_CONTENT)
+        } else if !authorized(request.headers(), token) {
+            let mut resp = json_error_response(
+                StatusCode::UNAUTHORIZED,
+                br#"{"code":"unauthenticated","message":"LAN authorization required"}"#,
+            );
+            resp.headers_mut()
+                .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+            resp
+        } else if has_proxy_header(request.headers()) {
+            json_error_response(
+                StatusCode::FORBIDDEN,
+                br#"{"code":"permission_denied","message":"remote routing requires a local endpoint"}"#,
+            )
+        } else if request
+            .uri()
+            .path()
+            .rsplit('/')
+            .next()
+            .is_some_and(|method| method.eq_ignore_ascii_case("PrivateClientSetConfig"))
+        {
+            json_error_response(
+                StatusCode::FORBIDDEN,
+                br#"{"code":"permission_denied","message":"client configuration requires a local endpoint"}"#,
+            )
+        } else if request
+            .uri()
+            .path()
+            .starts_with("/weft.files.v1.FileService/")
+        {
+            match files {
+                Some((store, http)) => {
+                    let file_svc = TowerToHyperService::new(weft_core::files::service_with_http(
+                        store.clone(),
+                        http.clone(),
+                    ));
+                    match file_svc.call(request).await {
+                        Ok(resp) => resp,
+                        Err(infallible) => match infallible {},
+                    }
+                }
+                None => json_error_response(
+                    StatusCode::NOT_FOUND,
+                    br#"{"code":"unimplemented","message":"file service is not enabled"}"#,
+                ),
+            }
+        } else {
+            let current = service.read().unwrap_or_else(|e| e.into_inner()).clone();
+            let hyper_svc = TowerToHyperService::new(current);
+            match hyper_svc.call(request).await {
+                Ok(resp) => resp,
+                Err(infallible) => match infallible {},
+            }
+        };
+        connect_resp.map(file_http::connect_body)
+    };
+
+    let headers = response.headers_mut();
+    headers.insert("access-control-allow-origin", HeaderValue::from_static("*"));
+    headers.insert(
+        "access-control-allow-methods",
+        HeaderValue::from_static(if file_route {
+            "GET, HEAD, OPTIONS"
+        } else {
+            "POST, OPTIONS"
+        }),
+    );
+    headers.insert(
+        "access-control-allow-headers",
+        HeaderValue::from_static(if file_route {
+            FILE_ALLOWED_HEADERS
+        } else {
+            ALLOWED_HEADERS
+        }),
+    );
+    headers.insert(
+        "access-control-expose-headers",
+        HeaderValue::from_static(if file_route {
+            "etag, content-range, content-length, accept-ranges, x-trove-host-instance, x-trove-host-build, x-trove-writer-epoch"
+        } else {
+            "x-weft-owner, connect-content-encoding, connect-accept-encoding, x-trove-host-instance, x-trove-host-build, x-trove-writer-epoch"
+        }),
+    );
+    attribution.apply_headers(headers);
+
+    let (parts, body) = response.into_parts();
+    Response::from_parts(
+        parts,
+        TrackedFileHttpBody {
+            inner: body,
+            _guard: inflight_guard,
+        },
+    )
+}
+
+fn has_proxy_header(headers: &HeaderMap) -> bool {
+    headers.contains_key("x-weft-remote") || headers.contains_key("x-weft-pair")
+}
+
+fn authorized(headers: &HeaderMap, token: &str) -> bool {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let Some(value) = values.next() else {
+        return false;
+    };
+    if values.next().is_some() {
+        return false;
+    }
+    let Ok(value) = value.to_str() else {
+        return false;
+    };
+    let Some((scheme, supplied)) = value.split_once(' ') else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("Bearer")
+        && bool::from(supplied.as_bytes().ct_eq(token.as_bytes()))
+}
+
+fn valid_file_preflight(request: &Request<Incoming>) -> bool {
+    !has_proxy_header(request.headers())
+        && request.headers().contains_key(header::ORIGIN)
+        && request
+            .headers()
+            .get("access-control-request-method")
+            .is_some_and(|method| method == "GET" || method == "HEAD")
+        && request
+            .headers()
+            .get("access-control-request-headers")
+            .is_none_or(|value| {
+                value.to_str().ok().is_some_and(|value| {
+                    value.split(',').map(str::trim).all(|name| {
+                        FILE_ALLOWED_HEADERS
+                            .split(", ")
+                            .any(|allowed| name.eq_ignore_ascii_case(allowed))
+                    })
+                })
+            })
+}
+
+fn valid_preflight(request: &Request<Incoming>) -> bool {
+    request.headers().contains_key(header::ORIGIN)
+        && !has_proxy_header(request.headers())
+        && request
+            .headers()
+            .get("access-control-request-method")
+            .is_some_and(|value| value == "POST")
+        && request
+            .headers()
+            .get("access-control-request-headers")
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| {
+                let names: Vec<_> = value.split(',').map(str::trim).collect();
+                names
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case("authorization"))
+                    && names.iter().all(|name| {
+                        ALLOWED_HEADERS
+                            .split(", ")
+                            .any(|allowed| name.eq_ignore_ascii_case(allowed))
+                    })
+            })
+}
+
+fn empty_connect_response(status: StatusCode) -> Response<connectrpc::ConnectRpcBody> {
+    let mut response = Response::new(connectrpc::ConnectRpcBody::Full(Full::new(Bytes::new())));
+    *response.status_mut() = status;
+    response
+}
+
+fn json_error_response(
+    status: StatusCode,
+    body: &'static [u8],
+) -> Response<connectrpc::ConnectRpcBody> {
+    let mut response = Response::new(connectrpc::ConnectRpcBody::Full(Full::new(
+        Bytes::from_static(body),
+    )));
+    *response.status_mut() = status;
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use http_body_util::BodyExt as _;
+
+    #[tokio::test]
+    async fn rolling_backend_http_attaches_attribution_headers_and_tracks_inflight_requests() {
+        let dir = tempfile::tempdir_in("/tmp").unwrap();
+        let sock = dir.path().join("backend-http.sock");
+        let (bound, listener) = weft_host::BoundSocket::bind(&sock).unwrap();
+
+        let attribution = Arc::new(AttributionState {
+            instance_id: "inst-blue-42".into(),
+            build_digest: "sha256:build42".into(),
+            writer_epoch: Arc::new(AtomicU64::new(3)),
+            inflight_requests: Arc::new(AtomicU64::new(0)),
+            active_connections: Arc::new(AtomicU64::new(0)),
+        });
+        let service = Arc::new(RwLock::new(weft_core::rpc::configured_service(
+            connectrpc::Router::new(),
+        )));
+        let token: Arc<str> = "a".repeat(48).into();
+        let stop = CancellationToken::new();
+
+        let server = tokio::spawn({
+            let service = service.clone();
+            let token = token.clone();
+            let attribution = attribution.clone();
+            let stop = stop.clone();
+            async move {
+                let _bound = bound;
+                serve_authenticated_unix_http(
+                    listener,
+                    service,
+                    token,
+                    None,
+                    attribution,
+                    stop,
+                    Duration::from_secs(5),
+                )
+                .await
+            }
+        });
+
+        let stream = tokio::net::UnixStream::connect(&sock).await.unwrap();
+        let (mut sender, conn) =
+            hyper::client::conn::http2::handshake(TokioExecutor::new(), TokioIo::new(stream))
+                .await
+                .unwrap();
+        let conn_task = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        // 1) Unauthenticated request still gets 401 + attribution headers at epoch 3.
+        let req1 = Request::builder()
+            .method(Method::POST)
+            .uri("http://localhost/unknown")
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp1 = sender.send_request(req1).await.unwrap();
+        assert_eq!(resp1.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            resp1.headers().get("x-trove-host-instance").unwrap(),
+            "inst-blue-42"
+        );
+        assert_eq!(
+            resp1.headers().get("x-trove-host-build").unwrap(),
+            "sha256:build42"
+        );
+        assert_eq!(resp1.headers().get("x-trove-writer-epoch").unwrap(), "3");
+        let _ = resp1.into_body().collect().await.unwrap();
+
+        // 2) After atomic epoch bump to 4, subsequent request reflects epoch 4.
+        attribution.writer_epoch.store(4, Ordering::Release);
+        let req2 = Request::builder()
+            .method(Method::POST)
+            .uri("http://localhost/unknown")
+            .header(header::AUTHORIZATION, format!("Bearer {token}"))
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let resp2 = sender.send_request(req2).await.unwrap();
+        assert_eq!(resp2.headers().get("x-trove-writer-epoch").unwrap(), "4");
+        assert_eq!(
+            resp2.headers().get("x-trove-host-instance").unwrap(),
+            "inst-blue-42"
+        );
+        let _ = resp2.into_body().collect().await.unwrap();
+
+        drop(sender);
+        let _ = conn_task.await;
+        stop.cancel();
+        server.await.unwrap().unwrap();
+        assert_eq!(attribution.inflight_requests(), 0);
+        assert_eq!(attribution.active_connections(), 0);
     }
 }

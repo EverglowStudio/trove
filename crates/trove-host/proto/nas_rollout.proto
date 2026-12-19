@@ -7,6 +7,9 @@ service Rollout {
   rpc DiscoveryStats(PluginKey) returns (DiscoveryStatsReport);
   rpc Drain(DrainRequest) returns (DrainStatus);
   rpc Executors(ExecutorRequest) returns (ExecutorVersions);
+  rpc Host(HostRolloutRequest) returns (HostRolloutStatus);
+  rpc Transfers(Status) returns (TransferStatusReport);
+  rpc SwitchWorkerSupervisor(SwitchWorkerSupervisorRequest) returns (SwitchWorkerSupervisorResponse);
 }
 
 message DrainRequest {
@@ -118,4 +121,66 @@ message PluginVersion {
   // One of resident, stored, failed or missing. Health describes serviceability.
   string state = 10;
   uint64 replicas = 11;
+}
+
+message HostPromoteRequest {
+  uint64 expected_prev_epoch = 1;
+  string previous_holder_id = 2;
+}
+
+message HostRolloutRequest {
+  oneof operation {
+    Status status = 1;
+    uint64 handoff_prepare_timeout_ms = 2;
+    HostPromoteRequest promote = 3;
+    uint64 demote_timeout_ms = 4;
+    Status resume = 5;
+  }
+}
+
+message HostRolloutStatus {
+  string slot = 1;
+  string role = 2;
+  bool holds_root_lock = 3;
+  uint64 writer_epoch = 4;
+  string instance_id = 5;
+  string build_digest = 6;
+  uint32 pid = 7;
+  bool standby_ready = 8;
+  uint64 active_transfers = 9;
+  uint64 adopted_transfers = 10;
+  bool drained_cleanly = 11;
+  uint64 inflight_requests = 12;
+  uint64 active_connections = 13;
+}
+
+message TransferStatusEntry {
+  string transfer_id = 1;
+  string command_id = 2;
+  string plugin_id = 3;
+  string artifact = 4;
+  string executor = 5;
+  string run_kind = 6;
+  uint32 worker_pid = 7;
+  string state = 8;
+  uint64 bytes_received = 9;
+  uint64 staged_bytes = 10;
+  optional uint64 expected_bytes = 11;
+  uint64 owner_epoch = 12;
+  int64 updated_at_ms = 13;
+}
+
+message TransferStatusReport {
+  bool healthy = 1;
+  uint64 active_transfers = 2;
+  repeated TransferStatusEntry transfers = 3;
+}
+
+message SwitchWorkerSupervisorRequest {
+  string socket = 1;
+}
+
+message SwitchWorkerSupervisorResponse {
+  string socket = 1;
+  bool switched = 2;
 }
