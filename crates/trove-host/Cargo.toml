@@ -33,6 +33,11 @@ name = "writeback_contract"
 path = "tests/writeback_contract.rs"
 required-features = ["nas"]
 
+[[test]]
+name = "nas_rolling_upgrade_contract"
+path = "tests/nas_rolling_upgrade_contract.rs"
+required-features = ["nas"]
+
 [build-dependencies]
 connectrpc-build.workspace = true
 
@@ -101,6 +106,9 @@ weft-media.workspace = true
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry"] }
 uuid.workspace = true
 rcgen = { version = "0.14", default-features = false, features = ["pem", "ring"] }
+trove-integration-protocol.workspace = true
+trove-integration-sdk.workspace = true
+trove-media-analysis = { path = "../trove-media-analysis" }
 
 [target.'cfg(target_os = "macos")'.dev-dependencies]
 weft-mount-publisher.workspace = true
