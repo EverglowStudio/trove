@@ -4754,7 +4754,11 @@ pub async fn check_commit_settled(
 
 /// Validate a remote peer's `SyncWatermarkSnapshot` against `local_watermark` and `snapshot`:
 /// - Rejects self-confirmation (`remote.node_id` empty or equal to `local.node_id` / `snapshot.node_id`)
-/// - Requires exact `(workspace_id, epoch)` match before promoting any commit to `RemoteConfirmed`
+/// - Requires non-empty `remote.epoch` (note: Weft `weft_item_space.epoch` is a node-local
+///   projection incarnation UUID and differs across genuinely paired nodes, while causal CRDT
+///   coverage is established by `applied_version`)
+/// - Requires exact `workspace_id` match before promoting any commit to `RemoteConfirmed`
+/// - Requires non-empty `local_version` causally dominated by `remote.applied_version`
 /// - Excludes commits already `RemoteConfirmed` or in `Conflict`.
 pub fn confirm_remote_watermark_snapshot(
     local_watermark: &SyncWatermarkSnapshot,
@@ -4770,9 +4774,9 @@ pub fn confirm_remote_watermark_snapshot(
             "remote sync confirmation requires a distinct remote peer node identity",
         ));
     }
-    if remote_watermark.workspace_id != local_watermark.workspace_id
+    if remote_watermark.epoch.trim().is_empty()
+        || remote_watermark.workspace_id != local_watermark.workspace_id
         || remote_watermark.workspace_id != snapshot.workspace_id
-        || remote_watermark.epoch != local_watermark.epoch
     {
         return Ok(None);
     }
@@ -4785,7 +4789,10 @@ pub fn confirm_remote_watermark_snapshot(
         ) {
             continue;
         }
-        if item_version_dominates(&remote_watermark.applied_version, record.state.local_version()) {
+        let local_version = record.state.local_version();
+        if !local_version.is_empty()
+            && item_version_dominates(&remote_watermark.applied_version, local_version)
+        {
             confirmed_ids.push(commit_id.clone());
         }
     }
@@ -4800,7 +4807,7 @@ pub fn confirm_remote_watermark_snapshot(
 
 /// Build `ConnectionIntent::ConfirmRemoteWatermark` when one or more unconfirmed local commits
 /// in `snapshot` are causally dominated by a DISTINCT `remote_library`'s live `applied_version`
-/// for the exact same `(workspace_id, epoch)`.
+/// for the exact same `workspace_id` (with a non-empty remote projection `epoch`).
 ///
 /// Rejects self-confirmation if `remote_library` points to the same `Library` instance or carries
 /// the same `node_id` as the local session!
@@ -5085,8 +5092,8 @@ impl LiveConnectionSession {
     }
 
     /// Confirm commits against a distinct remote peer's `SyncWatermarkSnapshot` (matching
-    /// `(workspace_id, epoch)` and carrying a distinct `node_id`), returning ONLY the commit IDs
-    /// that `ConnectionSession` actually transitioned to `RemoteConfirmed`.
+    /// `workspace_id`, non-empty remote `epoch`, and distinct `node_id`), returning ONLY the
+    /// commit IDs that `ConnectionSession` actually transitioned to `RemoteConfirmed`.
     pub async fn confirm_from_remote_watermark(
         &self,
         remote_watermark: &SyncWatermarkSnapshot,
@@ -5105,8 +5112,8 @@ impl LiveConnectionSession {
     }
 
     /// Poll a DISTINCT `remote_library`'s live CRDT watermark (`remote_node_id != self.node_id`,
-    /// distinct library endpoint, matching `(workspace_id, epoch)`) and return ONLY the commit IDs
-    /// that `ConnectionSession` actually transitioned to `RemoteConfirmed`.
+    /// distinct library endpoint, matching `workspace_id` and non-empty remote `epoch`) and return
+    /// ONLY the commit IDs that `ConnectionSession` actually transitioned to `RemoteConfirmed`.
     pub async fn poll_remote_watermarks(
         &self,
         remote_node_id: &str,

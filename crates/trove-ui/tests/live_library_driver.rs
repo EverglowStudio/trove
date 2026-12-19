@@ -3590,7 +3590,7 @@ async fn live_offline_sync_watermark_reconcile_unknown_and_save_as_retry_idempot
             .is_empty()
     );
 
-    // Same workspace name but DIFFERENT epoch -> MUST NOT confirm!
+    // Same workspace name in an unrelated DB (distinct peer/epoch without local peer's version) -> MUST NOT confirm!
     assert!(
         conn.poll_remote_watermarks("node-nas-remote", &diff_epoch_remote_lib)
             .await
@@ -3619,28 +3619,41 @@ async fn live_offline_sync_watermark_reconcile_unknown_and_save_as_retry_idempot
         .expect_err("same node_id SyncWatermarkSnapshot must be rejected");
     assert_eq!(self_wm_err.code, UiErrorCode::FailedPrecondition);
 
-    // Wrong epoch with dominating version -> MUST NOT confirm!
-    let wrong_epoch_wm = SyncWatermarkSnapshot {
+    // Empty remote epoch or mismatched workspace_id -> MUST NOT confirm!
+    let empty_epoch_wm = SyncWatermarkSnapshot {
         node_id: "node-nas-remote".into(),
         workspace_id: local_wm.workspace_id.clone(),
-        epoch: "different-epoch".into(),
+        epoch: String::new(),
         change_head: local_wm.change_head,
         applied_version: local_wm.applied_version.clone(),
     };
     assert!(
-        conn.confirm_from_remote_watermark(&wrong_epoch_wm)
+        conn.confirm_from_remote_watermark(&empty_epoch_wm)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let wrong_ws_wm = SyncWatermarkSnapshot {
+        node_id: "node-nas-remote".into(),
+        workspace_id: "other-workspace".into(),
+        epoch: "remote-node-epoch-v1".into(),
+        change_head: local_wm.change_head,
+        applied_version: local_wm.applied_version.clone(),
+    };
+    assert!(
+        conn.confirm_from_remote_watermark(&wrong_ws_wm)
             .await
             .unwrap()
             .is_empty()
     );
 
-    // Genuine distinct remote peer watermark while `ConnectionSession` is `Unauthorized` ->
-    // reducer rejects it even when the commit IS tracked, so `confirm_from_remote_watermark`
-    // MUST truthfully return empty!
+    // Genuine distinct remote peer watermark (with distinct node-local projection epoch!) while
+    // `ConnectionSession` is `Unauthorized` -> reducer rejects it even when the commit IS tracked,
+    // so `confirm_from_remote_watermark` MUST truthfully return empty!
     let remote_wm = SyncWatermarkSnapshot {
         node_id: "node-nas-remote".into(),
         workspace_id: local_wm.workspace_id.clone(),
-        epoch: local_wm.epoch.clone(),
+        epoch: "remote-node-distinct-epoch".into(),
         change_head: local_wm.change_head,
         applied_version: local_wm.applied_version.clone(),
     };
@@ -3695,6 +3708,32 @@ async fn live_offline_sync_watermark_reconcile_unknown_and_save_as_retry_idempot
     .unwrap();
     assert!(check_settled.settled);
 
+    // Distinct-epoch remote peer confirmation (matching real paired Weft nodes where
+    // `weft_item_space.epoch` is node-local while `applied_version` is shared globally)!
+    let distinct_epoch_confirmed = conn
+        .confirm_from_remote_watermark(&remote_wm)
+        .await
+        .unwrap();
+    assert_eq!(
+        distinct_epoch_confirmed,
+        vec!["cmd-offline-rate".to_owned()],
+        "distinct node-local remote epoch with matching workspace and dominating applied_version MUST confirm"
+    );
+    let synced_snap = wait_until(&mut conn_u, |v| {
+        matches!(
+            v.sync_commits["cmd-offline-rate"].state,
+            SyncCommitState::RemoteConfirmed { .. }
+        )
+    })
+    .await;
+    assert!(
+        synced_snap
+            .remote_confirmed_watermark
+            .as_deref()
+            .is_some_and(|w| w.starts_with("node-nas-remote:remote-node-distinct-epoch:"))
+    );
+
+    // Also verify `poll_remote_watermarks` against a separate synced SQLite peer DB (`node-nas-replica`)!
     let replica_dir = tempfile::tempdir().unwrap();
     let src_db = dir.path().join("live-sync-local.db");
     let dst_db = replica_dir.path().join("remote-synced.db");
@@ -3712,23 +3751,35 @@ async fn live_offline_sync_watermark_reconcile_unknown_and_save_as_retry_idempot
     let remote_url = format!("sqlite:{}", dst_db.display());
     let _remote_owner = Owner::open(&remote_url).await.unwrap();
     let synced_remote_lib = Arc::new(Library::local(_remote_owner.clone(), "live-sync-local"));
+    // Already confirmed commit is not double-confirmed; record a second local write and poll replica!
+    conn.record_view_save(
+        "cmd-offline-view-2",
+        local_wm.applied_version.clone(),
+        true,
+    )
+    .await
+    .unwrap();
+    let _ = wait_until(&mut conn_u, |v| {
+        v.sync_commits.contains_key("cmd-offline-view-2")
+    })
+    .await;
     let confirmed = conn
-        .poll_remote_watermarks("node-nas-remote", &synced_remote_lib)
+        .poll_remote_watermarks("node-nas-replica", &synced_remote_lib)
         .await
         .unwrap();
-    assert_eq!(confirmed, vec!["cmd-offline-rate".to_owned()]);
-    let synced_snap = wait_until(&mut conn_u, |v| {
+    assert_eq!(confirmed, vec!["cmd-offline-view-2".to_owned()]);
+    let synced_snap_2 = wait_until(&mut conn_u, |v| {
         matches!(
-            v.sync_commits["cmd-offline-rate"].state,
+            v.sync_commits["cmd-offline-view-2"].state,
             SyncCommitState::RemoteConfirmed { .. }
         )
     })
     .await;
     assert!(
-        synced_snap
+        synced_snap_2
             .remote_confirmed_watermark
             .as_deref()
-            .is_some_and(|w| w.starts_with("node-nas-remote:"))
+            .is_some_and(|w| w.starts_with("node-nas-replica:"))
     );
 
     // 2. Transient reconciliation errors classify as `ReconcileOutcome::Unknown` (NOT Failed)!
