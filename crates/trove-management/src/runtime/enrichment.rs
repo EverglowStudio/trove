@@ -28,7 +28,7 @@ use tokio_util::sync::CancellationToken;
 use trove_core::library::{
     ItemMutation, ItemRef,
     catalog::{
-        WORK_TYPE, facts,
+        EXTERNAL_ID_PROPERTY, WORK_TYPE, facts,
         person::{MergePersonsResult, PersonIdentityLink},
         projection::{
             PromotionOutcome, PromotionSourceClass, PromotionSourcePolicy, WorkBodyPatch,
@@ -968,6 +968,12 @@ impl Management {
         }
 
         let has_rel_mutations = !rel_mutations.is_empty();
+        let lock_fields_requested = !patch.lock_fields.is_empty();
+        let unlock_body_requested = allow_lock_override
+            && patch.unlock_fields.iter().any(|f| f == "body")
+            && matches!(patch.body, WorkBodyPatch::Unchanged)
+            && patch.summary.is_none();
+        let unlock_summary_requested = patch.unlock_fields.iter().any(|f| f == "summary");
         let patch_result = catalog
             .patch_work_metadata_with_extra_mutations(
                 &request.item_id,
@@ -978,6 +984,73 @@ impl Management {
             )
             .await
             .map_err(catalog_err)?;
+
+        if lock_fields_requested || unlock_body_requested {
+            let item_work_key = item
+                .properties
+                .get(EXTERNAL_ID_PROPERTY)
+                .and_then(Value::as_str);
+            let active_fences = self
+                .store
+                .work_body_conflict_fences_for_work_item_or_key(
+                    &request.workspace_id,
+                    &request.item_id,
+                    item_work_key,
+                )
+                .await?;
+            if !active_fences.is_empty() {
+                let post_item = catalog
+                    .get(request.item_id.clone())
+                    .await
+                    .map_err(catalog_err)?;
+                let post_locked = facts::read_locked_fields(&post_item);
+                let post_body_unlocked = !facts::is_field_locked(&post_locked, "body");
+                let post_summary_unlocked = !facts::is_field_locked(&post_locked, "summary");
+                for fence in active_fences {
+                    let origin_state = self
+                        .store
+                        .target_projection_body_state(
+                            &fence.workspace_id,
+                            &fence.command_id,
+                            &fence.target_key,
+                        )
+                        .await?;
+                    let resolved_by_lock = lock_fields_requested
+                        && catalog
+                            .is_work_body_conflict_resolved_by_lock(
+                                &request.item_id,
+                                origin_state.as_ref().map(|s| &s.baseline),
+                            )
+                            .await
+                            .map_err(catalog_err)?;
+                    let summary_matches_origin = origin_state.as_ref().is_some_and(|s| {
+                        let current_summary_hash = post_item
+                            .properties
+                            .get(facts::SUMMARY_PROPERTY)
+                            .and_then(Value::as_str)
+                            .map(|text| blake3::hash(text.as_bytes()).to_hex().to_string());
+                        current_summary_hash == s.baseline.initial_summary_hash
+                            || current_summary_hash == s.baseline.expected_provider_summary_hash
+                    });
+                    let resolved_by_explicit_unlock = unlock_body_requested
+                        && post_body_unlocked
+                        && (post_summary_unlocked || summary_matches_origin)
+                        && (unlock_summary_requested || summary_matches_origin);
+                    if (resolved_by_lock || resolved_by_explicit_unlock)
+                        && let Some(affected) = self
+                            .store
+                            .clear_work_body_conflict_atomically(
+                                &request.workspace_id,
+                                &fence.work_key,
+                                &fence.conflict_id,
+                            )
+                            .await?
+                    {
+                        self.wake_after_body_conflict_resolution(&affected).await;
+                    }
+                }
+            }
+        }
 
         let mut applied_fields = patch_result.applied_fields;
         if has_rel_mutations {

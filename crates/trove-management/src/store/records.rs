@@ -206,6 +206,7 @@ pub struct TargetProjectionBodyState {
     pub workspace_id: String,
     pub command_id: String,
     pub target_key: String,
+    pub work_key: String,
     pub baseline: trove_core::library::catalog::projection::ObservedWorkBodyBaseline,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub conflicted: bool,
@@ -219,18 +220,26 @@ impl TargetProjectionBodyState {
         text(&self.workspace_id, 256)?;
         uuid(&self.command_id)?;
         text(&self.target_key, 256)?;
+        text(&self.work_key, 4096)?;
         Ok(())
     }
 }
+
+const MAX_FENCE_BLOCKED_COMMANDS: usize = 256;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkBodyConflictFence {
     pub version: u32,
+    pub conflict_id: String,
     pub workspace_id: String,
     pub work_key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_item_id: Option<String>,
     pub command_id: String,
     pub target_key: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocked_commands: Vec<String>,
 }
 
 impl WorkBodyConflictFence {
@@ -238,12 +247,37 @@ impl WorkBodyConflictFence {
         if self.version != EXT_VERSION {
             return Err(Error::Schema);
         }
+        uuid(&self.conflict_id)?;
         text(&self.workspace_id, 256)?;
         text(&self.work_key, 4096)?;
+        if let Some(work_item_id) = self.work_item_id.as_deref() {
+            uuid(work_item_id)?;
+        }
         uuid(&self.command_id)?;
         text(&self.target_key, 256)?;
+        if self.blocked_commands.len() > MAX_FENCE_BLOCKED_COMMANDS {
+            return Err(Error::Schema);
+        }
+        for cmd in &self.blocked_commands {
+            uuid(cmd)?;
+        }
         Ok(())
     }
+}
+
+#[cfg(test)]
+pub(crate) type BodyConflictHook = std::sync::Arc<
+    dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<()>> + Send>>
+        + Send
+        + Sync,
+>;
+
+#[cfg(test)]
+#[derive(Default)]
+pub(crate) struct BodyConflictWriteHooks {
+    pub(crate) before_write: Option<BodyConflictHook>,
+    pub(crate) mid_tx: Option<BodyConflictHook>,
+    pub(crate) after_commit: Option<BodyConflictHook>,
 }
 
 fn work_body_conflict_fence_remote_key(work_key: &str) -> String {
@@ -2359,6 +2393,11 @@ impl ManagementStore {
         state: &TargetProjectionBodyState,
     ) -> Result<()> {
         state.validate()?;
+        if state.conflicted {
+            return Err(Error::Invalid(
+                "conflicted target body state must be persisted atomically with its work fence",
+            ));
+        }
         let tx = self.begin().await?;
         let result = async {
             Self::lock(&tx).await?;
@@ -2369,6 +2408,215 @@ impl ManagementStore {
                 &state.command_id,
                 &state.target_key,
                 state,
+            )
+            .await
+        }
+        .await;
+        finish(tx, result).await
+    }
+
+    pub(crate) async fn save_target_body_conflict_atomically(
+        &self,
+        state: &TargetProjectionBodyState,
+        fence: &WorkBodyConflictFence,
+    ) -> Result<()> {
+        state.validate()?;
+        fence.validate()?;
+        if !state.conflicted
+            || state.workspace_id != fence.workspace_id
+            || state.command_id != fence.command_id
+            || state.target_key != fence.target_key
+            || state.work_key != fence.work_key
+        {
+            return Err(Error::Invalid("inconsistent body conflict state and fence"));
+        }
+        #[cfg(test)]
+        let (before_write, mid_tx, after_commit) = {
+            let mut hooks = self
+                .body_conflict_write_hooks
+                .lock()
+                .expect("body_conflict_write_hooks");
+            (
+                hooks.before_write.take(),
+                hooks.mid_tx.take(),
+                hooks.after_commit.take(),
+            )
+        };
+        #[cfg(test)]
+        if let Some(hook) = before_write {
+            hook().await?;
+        }
+        let remote_key = work_body_conflict_fence_remote_key(&fence.work_key);
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            upsert_ext_in(
+                &tx,
+                KIND_TARGET_PROJECTION_BODY_STATE,
+                &state.workspace_id,
+                &state.command_id,
+                &state.target_key,
+                state,
+            )
+            .await?;
+            #[cfg(test)]
+            if let Some(hook) = mid_tx {
+                hook().await?;
+            }
+            let mut merged_fence = fence.clone();
+            if let Some(existing) = read_ext_in::<WorkBodyConflictFence>(
+                &tx,
+                KIND_WORK_BODY_CONFLICT_FENCE,
+                &fence.workspace_id,
+                WORK_BODY_CONFLICT_FENCE_PROVIDER,
+                &remote_key,
+            )
+            .await?
+            {
+                existing.validate()?;
+                if existing.work_key == fence.work_key {
+                    merged_fence.conflict_id = existing.conflict_id;
+                    if merged_fence.work_item_id.is_none() {
+                        merged_fence.work_item_id = existing.work_item_id;
+                    }
+                    let mut blocked: std::collections::BTreeSet<String> =
+                        existing.blocked_commands.into_iter().collect();
+                    blocked.extend(merged_fence.blocked_commands);
+                    if existing.command_id != merged_fence.command_id {
+                        blocked.insert(existing.command_id);
+                    }
+                    blocked.remove(&merged_fence.command_id);
+                    merged_fence.blocked_commands = blocked
+                        .into_iter()
+                        .take(MAX_FENCE_BLOCKED_COMMANDS)
+                        .collect();
+                }
+            }
+            upsert_ext_in(
+                &tx,
+                KIND_WORK_BODY_CONFLICT_FENCE,
+                &merged_fence.workspace_id,
+                WORK_BODY_CONFLICT_FENCE_PROVIDER,
+                &remote_key,
+                &merged_fence,
+            )
+            .await
+        }
+        .await;
+        finish(tx, result).await?;
+        #[cfg(test)]
+        if let Some(hook) = after_commit {
+            hook().await?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn list_target_projection_body_states_for_command(
+        &self,
+        workspace_id: &str,
+        command_id: &str,
+    ) -> Result<Vec<TargetProjectionBodyState>> {
+        text(workspace_id, 256)?;
+        uuid(command_id)?;
+        let entries = rows::Entity::find()
+            .filter(rows::Column::Kind.eq(KIND_TARGET_PROJECTION_BODY_STATE))
+            .filter(rows::Column::Workspace.eq(workspace_id))
+            .filter(rows::Column::Provider.eq(command_id))
+            .order_by_asc(rows::Column::RemoteKey)
+            .all(&self.connection)
+            .await?;
+        let mut states = Vec::with_capacity(entries.len());
+        for row in entries {
+            let state: TargetProjectionBodyState = decode_ext(&row.payload)?;
+            state.validate()?;
+            if state.workspace_id != workspace_id
+                || state.command_id != command_id
+                || state.target_key != row.remote_key
+            {
+                return Err(Error::Schema);
+            }
+            states.push(state);
+        }
+        Ok(states)
+    }
+
+    /// List ALL persisted target body states across ALL commands in `workspace_id`
+    /// targeting `work_key`, so a second command cannot capture a fresh post-edit
+    /// baseline while an earlier command still holds a pre-edit baseline or an
+    /// orphaned conflict for the same Work.
+    pub(crate) async fn list_target_projection_body_states_for_work(
+        &self,
+        workspace_id: &str,
+        work_key: &str,
+    ) -> Result<Vec<TargetProjectionBodyState>> {
+        text(workspace_id, 256)?;
+        text(work_key, 4096)?;
+        let entries = rows::Entity::find()
+            .filter(rows::Column::Kind.eq(KIND_TARGET_PROJECTION_BODY_STATE))
+            .filter(rows::Column::Workspace.eq(workspace_id))
+            .order_by_asc(rows::Column::Provider)
+            .order_by_asc(rows::Column::RemoteKey)
+            .all(&self.connection)
+            .await?;
+        let mut states = Vec::new();
+        for row in entries {
+            let state: TargetProjectionBodyState = decode_ext(&row.payload)?;
+            state.validate()?;
+            if state.workspace_id != workspace_id
+                || state.command_id != row.provider
+                || state.target_key != row.remote_key
+            {
+                return Err(Error::Schema);
+            }
+            if state.work_key == work_key {
+                states.push(state);
+            }
+        }
+        Ok(states)
+    }
+
+    pub(crate) async fn record_blocked_command_on_work_fence(
+        &self,
+        workspace_id: &str,
+        work_key: &str,
+        command_id: &str,
+    ) -> Result<()> {
+        text(workspace_id, 256)?;
+        text(work_key, 4096)?;
+        uuid(command_id)?;
+        let remote_key = work_body_conflict_fence_remote_key(work_key);
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            let Some(mut fence) = read_ext_in::<WorkBodyConflictFence>(
+                &tx,
+                KIND_WORK_BODY_CONFLICT_FENCE,
+                workspace_id,
+                WORK_BODY_CONFLICT_FENCE_PROVIDER,
+                &remote_key,
+            )
+            .await?
+            else {
+                return Ok(());
+            };
+            fence.validate()?;
+            if fence.work_key != work_key
+                || fence.command_id == command_id
+                || fence.blocked_commands.iter().any(|c| c == command_id)
+                || fence.blocked_commands.len() >= MAX_FENCE_BLOCKED_COMMANDS
+            {
+                return Ok(());
+            }
+            fence.blocked_commands.push(command_id.to_owned());
+            fence.blocked_commands.sort();
+            fence.blocked_commands.dedup();
+            upsert_ext_in(
+                &tx,
+                KIND_WORK_BODY_CONFLICT_FENCE,
+                workspace_id,
+                WORK_BODY_CONFLICT_FENCE_PROVIDER,
+                &remote_key,
+                &fence,
             )
             .await
         }
@@ -2426,22 +2674,209 @@ impl ManagementStore {
         Ok(record)
     }
 
-    pub(crate) async fn save_work_body_conflict_fence(
+    pub(crate) async fn work_body_conflict_fences_for_work_item_or_key(
         &self,
-        fence: &WorkBodyConflictFence,
-    ) -> Result<()> {
-        fence.validate()?;
-        let remote_key = work_body_conflict_fence_remote_key(&fence.work_key);
+        workspace_id: &str,
+        work_item_id: &str,
+        work_key: Option<&str>,
+    ) -> Result<Vec<WorkBodyConflictFence>> {
+        text(workspace_id, 256)?;
+        uuid(work_item_id)?;
+        if let Some(key) = work_key {
+            text(key, 4096)?;
+        }
+        let entries = rows::Entity::find()
+            .filter(rows::Column::Kind.eq(KIND_WORK_BODY_CONFLICT_FENCE))
+            .filter(rows::Column::Workspace.eq(workspace_id))
+            .filter(rows::Column::Provider.eq(WORK_BODY_CONFLICT_FENCE_PROVIDER))
+            .order_by_asc(rows::Column::RemoteKey)
+            .all(&self.connection)
+            .await?;
+        let mut fences = Vec::new();
+        for row in entries {
+            let fence: WorkBodyConflictFence = decode_ext(&row.payload)?;
+            fence.validate()?;
+            if fence.workspace_id != workspace_id
+                || work_body_conflict_fence_remote_key(&fence.work_key) != row.remote_key
+            {
+                return Err(Error::Schema);
+            }
+            if fence.work_item_id.as_deref() == Some(work_item_id)
+                || work_key.is_some_and(|key| fence.work_key == key)
+            {
+                fences.push(fence);
+            }
+        }
+        Ok(fences)
+    }
+
+    /// Conditionally and atomically clear a Work's body-conflict fence and
+    /// matching target body states for `(workspace_id, work_key)` in a single
+    /// transaction ONLY when an active fence exists with matching
+    /// `expected_conflict_id`. Returns `Ok(None)` without modifying any target
+    /// states if the fence is missing or its `conflict_id` does not match (so a
+    /// stale resolution request can never erase a newer unconflicted baseline).
+    pub(crate) async fn clear_work_body_conflict_atomically(
+        &self,
+        workspace_id: &str,
+        work_key: &str,
+        expected_conflict_id: &str,
+    ) -> Result<Option<Vec<String>>> {
+        text(workspace_id, 256)?;
+        text(work_key, 4096)?;
+        uuid(expected_conflict_id)?;
+        let remote_key = work_body_conflict_fence_remote_key(work_key);
         let tx = self.begin().await?;
         let result = async {
             Self::lock(&tx).await?;
-            upsert_ext_in(
+            let Some(fence) = read_ext_in::<WorkBodyConflictFence>(
                 &tx,
                 KIND_WORK_BODY_CONFLICT_FENCE,
-                &fence.workspace_id,
+                workspace_id,
                 WORK_BODY_CONFLICT_FENCE_PROVIDER,
                 &remote_key,
-                fence,
+            )
+            .await?
+            else {
+                return Ok(None);
+            };
+            fence.validate()?;
+            if fence.work_key != work_key || fence.conflict_id != expected_conflict_id {
+                return Ok(None);
+            }
+            let mut affected_commands = std::collections::BTreeSet::new();
+            affected_commands.insert(fence.command_id);
+            affected_commands.extend(fence.blocked_commands);
+            delete_ext_in(
+                &tx,
+                KIND_WORK_BODY_CONFLICT_FENCE,
+                workspace_id,
+                WORK_BODY_CONFLICT_FENCE_PROVIDER,
+                &remote_key,
+            )
+            .await?;
+            let entries = rows::Entity::find()
+                .filter(rows::Column::Kind.eq(KIND_TARGET_PROJECTION_BODY_STATE))
+                .filter(rows::Column::Workspace.eq(workspace_id))
+                .all(&tx)
+                .await?;
+            for row in entries {
+                let state: TargetProjectionBodyState = decode_ext(&row.payload)?;
+                state.validate()?;
+                if state.work_key == work_key {
+                    affected_commands.insert(state.command_id.clone());
+                    delete_ext_in(
+                        &tx,
+                        KIND_TARGET_PROJECTION_BODY_STATE,
+                        workspace_id,
+                        &state.command_id,
+                        &state.target_key,
+                    )
+                    .await?;
+                }
+            }
+            Ok(Some(affected_commands.into_iter().collect::<Vec<_>>()))
+        }
+        .await;
+        let cleared = finish(tx, result).await?;
+        if cleared.is_some() {
+            self.body_conflict_resolution_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        Ok(cleared)
+    }
+
+    /// Clear ONLY `conflicted == true` target body states (and any matching fence)
+    /// for `(workspace_id, work_key)` once a Work is proven lock-protected on
+    /// replay. Never deletes unconflicted baselines belonging to other targets
+    /// when no fence exists.
+    pub(crate) async fn clear_lock_resolved_work_body_conflict(
+        &self,
+        workspace_id: &str,
+        work_key: &str,
+    ) -> Result<Vec<String>> {
+        text(workspace_id, 256)?;
+        text(work_key, 4096)?;
+        let remote_key = work_body_conflict_fence_remote_key(work_key);
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            let mut affected_commands = std::collections::BTreeSet::new();
+            let has_fence = if let Some(fence) = read_ext_in::<WorkBodyConflictFence>(
+                &tx,
+                KIND_WORK_BODY_CONFLICT_FENCE,
+                workspace_id,
+                WORK_BODY_CONFLICT_FENCE_PROVIDER,
+                &remote_key,
+            )
+            .await?
+            {
+                fence.validate()?;
+                if fence.work_key == work_key {
+                    affected_commands.insert(fence.command_id);
+                    affected_commands.extend(fence.blocked_commands);
+                    delete_ext_in(
+                        &tx,
+                        KIND_WORK_BODY_CONFLICT_FENCE,
+                        workspace_id,
+                        WORK_BODY_CONFLICT_FENCE_PROVIDER,
+                        &remote_key,
+                    )
+                    .await?;
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            let entries = rows::Entity::find()
+                .filter(rows::Column::Kind.eq(KIND_TARGET_PROJECTION_BODY_STATE))
+                .filter(rows::Column::Workspace.eq(workspace_id))
+                .all(&tx)
+                .await?;
+            for row in entries {
+                let state: TargetProjectionBodyState = decode_ext(&row.payload)?;
+                state.validate()?;
+                if state.work_key == work_key && (has_fence || state.conflicted) {
+                    affected_commands.insert(state.command_id.clone());
+                    delete_ext_in(
+                        &tx,
+                        KIND_TARGET_PROJECTION_BODY_STATE,
+                        workspace_id,
+                        &state.command_id,
+                        &state.target_key,
+                    )
+                    .await?;
+                }
+            }
+            Ok(affected_commands.into_iter().collect::<Vec<_>>())
+        }
+        .await;
+        let commands = finish(tx, result).await?;
+        if !commands.is_empty() {
+            self.body_conflict_resolution_epoch
+                .fetch_add(1, std::sync::atomic::Ordering::Release);
+        }
+        Ok(commands)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn test_delete_work_body_conflict_fence_only(
+        &self,
+        workspace_id: &str,
+        work_key: &str,
+    ) -> Result<()> {
+        let remote_key = work_body_conflict_fence_remote_key(work_key);
+        let tx = self.begin().await?;
+        let result = async {
+            Self::lock(&tx).await?;
+            delete_ext_in(
+                &tx,
+                KIND_WORK_BODY_CONFLICT_FENCE,
+                workspace_id,
+                WORK_BODY_CONFLICT_FENCE_PROVIDER,
+                &remote_key,
             )
             .await
         }

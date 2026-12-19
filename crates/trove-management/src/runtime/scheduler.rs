@@ -279,19 +279,29 @@ fn release_replaced_commands(
     active: &mut BTreeMap<String, Activity>,
     due: &BTreeMap<String, Option<String>>,
     scan_complete: bool,
+    current_conflict_epoch: u64,
 ) {
     active.retain(|id, activity| match activity {
         Activity::Checking => true,
-        Activity::InvalidEnvelope(blocked) => match due.get(id) {
-            Some(current) => current.as_ref() == Some(&blocked.command_id),
-            None => !scan_complete, // An incomplete scan cannot evict an unseen command.
-        },
+        Activity::InvalidEnvelope(blocked) => {
+            if blocked
+                .body_conflict_epoch
+                .is_some_and(|epoch| epoch != current_conflict_epoch)
+            {
+                return false;
+            }
+            match due.get(id) {
+                Some(current) => current.as_ref() == Some(&blocked.command_id),
+                None => !scan_complete, // An incomplete scan cannot evict an unseen command.
+            }
+        }
     });
 }
 
 struct BlockedCommand {
     command_id: String,
     pending_status: Option<(i32, String)>,
+    body_conflict_epoch: Option<u64>,
 }
 
 impl BlockedCommand {
@@ -561,7 +571,14 @@ impl Management {
                         Ok::<_, Error>(())
                     }
                     .await;
-                    release_replaced_commands(&mut active, &due_commands, refreshed.is_ok());
+                    release_replaced_commands(
+                        &mut active,
+                        &due_commands,
+                        refreshed.is_ok(),
+                        store
+                            .body_conflict_resolution_epoch
+                            .load(std::sync::atomic::Ordering::Acquire),
+                    );
                     if let Err(error) = refreshed {
                         record_check(error, "load_subscription_schedule");
                     }
@@ -1886,6 +1903,10 @@ impl Management {
                     .pending_projections(&key, "", 1)
                     .await?
                     .is_empty();
+            let conflict_epoch_at_start = self
+                .store
+                .body_conflict_resolution_epoch
+                .load(std::sync::atomic::Ordering::Acquire);
             let projection_result = if !has_pending_projections {
                 Ok(())
             } else if settling {
@@ -1905,10 +1926,12 @@ impl Management {
                     }
                     return Ok(CheckOutcome::Pending);
                 }
-                let (error, block_retries) = match projection {
-                    ProjectionFailure::InvalidEnvelope(error)
-                    | ProjectionFailure::BodyConflict(error) => (error, true),
-                    ProjectionFailure::Retry(error) => (error, false),
+                let (error, block_retries, body_conflict_epoch) = match projection {
+                    ProjectionFailure::InvalidEnvelope(error) => (error, true, None),
+                    ProjectionFailure::BodyConflict(error) => {
+                        (error, true, Some(conflict_epoch_at_start))
+                    }
+                    ProjectionFailure::Retry(error) => (error, false, None),
                 };
                 if error.is_fenced() {
                     if let Some(guard) = account_guard.as_mut() {
@@ -1922,6 +1945,7 @@ impl Management {
                 let mut blocked = block_retries.then(|| BlockedCommand {
                     command_id: run.command_id.clone(),
                     pending_status: None,
+                    body_conflict_epoch,
                 });
                 if status_changed {
                     let log = operations::JobLog {
@@ -2446,10 +2470,17 @@ mod tests {
             Activity::InvalidEnvelope(BlockedCommand {
                 command_id: "first".into(),
                 pending_status: None,
+                body_conflict_epoch: None,
             })
         };
+        let conflict_blocked = Activity::InvalidEnvelope(BlockedCommand {
+            command_id: "first".into(),
+            pending_status: None,
+            body_conflict_epoch: Some(1),
+        });
         let mut active = BTreeMap::from([
             ("same".into(), blocked()),
+            ("conflict".into(), conflict_blocked),
             ("replaced".into(), blocked()),
             ("cleared".into(), blocked()),
             ("unseen".into(), blocked()),
@@ -2457,15 +2488,22 @@ mod tests {
         ]);
         let due = BTreeMap::from([
             ("same".into(), Some("first".into())),
+            ("conflict".into(), Some("first".into())),
             ("replaced".into(), Some("second".into())),
             ("cleared".into(), None),
         ]);
-        release_replaced_commands(&mut active, &due, false);
+        release_replaced_commands(&mut active, &due, false, 1);
+        assert_eq!(
+            active.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["conflict", "same", "unseen", "worker"]
+        );
+        // Advancing body_conflict_resolution_epoch evicts only body-conflict parked runs.
+        release_replaced_commands(&mut active, &due, false, 2);
         assert_eq!(
             active.keys().map(String::as_str).collect::<Vec<_>>(),
             ["same", "unseen", "worker"]
         );
-        release_replaced_commands(&mut active, &due, true);
+        release_replaced_commands(&mut active, &due, true, 2);
         assert_eq!(
             active.keys().map(String::as_str).collect::<Vec<_>>(),
             ["same", "worker"]

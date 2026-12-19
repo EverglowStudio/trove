@@ -121,6 +121,19 @@ impl ExternalId {
         serde_json::to_string(&(&self.namespace, &self.value))
             .map_err(|_| ConnectError::invalid_argument("invalid external identity"))
     }
+
+    /// Parse and canonicalize a previously encoded [`ExternalId::key`].
+    pub fn from_key(key: &str) -> Result<Self, ConnectError> {
+        let (namespace, value): (String, String) = serde_json::from_str(key)
+            .map_err(|_| ConnectError::invalid_argument("invalid external identity key"))?;
+        let id = Self { namespace, value };
+        if id.key()? != key {
+            return Err(ConnectError::invalid_argument(
+                "noncanonical external identity key",
+            ));
+        }
+        Ok(id)
+    }
 }
 
 /// Product type IDs are data, independent of the Metadata storage capability.

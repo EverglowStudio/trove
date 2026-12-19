@@ -65,7 +65,7 @@ impl MiniHarness {
                 root.path().join("staging"),
                 Config {
                     provider_capacity: host.capacity(),
-                    lease_ms: 3000,
+                    lease_ms: 30_000,
                     call_timeout: Duration::from_secs(15),
                     max_staging_bytes: 4 * 1024 * 1024,
                 },
@@ -1344,6 +1344,14 @@ async fn p1_8_body_conflict_does_not_suppress_retryable_repair_of_unrelated_tran
         )
         .await
         .unwrap();
+    let work2_key = meta2
+        .work_external_id_scoped(
+            "trove.p18",
+            &trove_core::library::catalog::identity::AccountScope::Shared,
+        )
+        .unwrap()
+        .key()
+        .unwrap();
     h.management
         .store
         .save_target_projection_body_state(&TargetProjectionBodyState {
@@ -1351,6 +1359,7 @@ async fn p1_8_body_conflict_does_not_suppress_retryable_repair_of_unrelated_tran
             workspace_id: workspace.into(),
             command_id: cmd.clone(),
             target_key: target_b.key.clone(),
+            work_key: work2_key,
             baseline: baseline_b,
             conflicted: false,
         })

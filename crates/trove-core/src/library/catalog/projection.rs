@@ -101,6 +101,28 @@ pub struct ObservedWorkBodyBaseline {
     pub expected_provider_body_hash: Option<String>,
 }
 
+impl ObservedWorkBodyBaseline {
+    /// Preserve the observed pre-edit Work state while substituting the target-specific
+    /// expected provider summary and body hashes for `public`.
+    pub fn retarget_for_publication(&self, public: &PublicationMetadata) -> Self {
+        Self {
+            work_id: self.work_id.clone(),
+            initial_summary_hash: self.initial_summary_hash.clone(),
+            initial_body_item_id: self.initial_body_item_id.clone(),
+            initial_body_version: self.initial_body_version.clone(),
+            initial_body_text_hash: self.initial_body_text_hash.clone(),
+            created_body_item_id: self.created_body_item_id.clone(),
+            expected_provider_summary_hash: public
+                .0
+                .work
+                .inline_summary()
+                .as_deref()
+                .map(body_text_hash),
+            expected_provider_body_hash: public.0.work.body_document().map(body_text_hash),
+        }
+    }
+}
+
 fn body_text_hash(text: &str) -> String {
     blake3::hash(text.as_bytes()).to_hex().to_string()
 }
@@ -1981,13 +2003,14 @@ impl Catalog<'_> {
     /// Verify that a Work's current unlocked summary and `trove:work_body` have
     /// not diverged from a previously observed baseline (or this target's own
     /// intended provider text). Returns a semantic body-conflict `Aborted` error
-    /// if a concurrent edit is detected.
+    /// if a concurrent edit is detected. Always records the resolved `work_id`
+    /// onto `baseline` when a newly created Work is discovered by external ID.
     pub async fn verify_work_body_baseline(
         &self,
         provider: &str,
         account_scope: Option<&str>,
         public: &PublicationMetadata,
-        baseline: &ObservedWorkBodyBaseline,
+        baseline: &mut ObservedWorkBodyBaseline,
         retained_work: Option<&Item>,
         retained_body: Option<&Item>,
     ) -> Result<(), ConnectError> {
@@ -2021,19 +2044,26 @@ impl Catalog<'_> {
         let Some(work_item) = work_item else {
             return Ok(());
         };
-        if facts::is_field_locked(&facts::read_locked_fields(&work_item), "body") {
-            return Ok(());
+        if baseline.work_id.is_none() {
+            baseline.work_id = Some(work_item.summary.id.clone());
         }
-
-        let current_summary_hash = work_item
-            .properties
-            .get(SUMMARY_PROPERTY)
-            .and_then(Value::as_str)
-            .map(body_text_hash);
-        if current_summary_hash != baseline.initial_summary_hash
-            && current_summary_hash != baseline.expected_provider_summary_hash
-        {
-            return Err(ConnectError::aborted(BODY_CONFLICT_SUMMARY));
+        let locked = facts::read_locked_fields(&work_item);
+        let body_locked = facts::is_field_locked(&locked, "body");
+        let summary_locked = facts::is_field_locked(&locked, "summary");
+        if !summary_locked {
+            let current_summary_hash = work_item
+                .properties
+                .get(SUMMARY_PROPERTY)
+                .and_then(Value::as_str)
+                .map(body_text_hash);
+            if current_summary_hash != baseline.initial_summary_hash
+                && current_summary_hash != baseline.expected_provider_summary_hash
+            {
+                return Err(ConnectError::aborted(BODY_CONFLICT_SUMMARY));
+            }
+        }
+        if body_locked {
+            return Ok(());
         }
 
         let current_body = if retained_work.is_some() {
@@ -2091,6 +2121,58 @@ impl Catalog<'_> {
     }
 
     /// Project an already-parsed zero-media work envelope with bounded CAS retries.
+    /// Look up the unique alive `trove:work` item ID matching a canonical
+    /// `ExternalId::key()` string.
+    pub async fn lookup_work_id_by_key(
+        &self,
+        work_key: &str,
+    ) -> Result<Option<String>, ConnectError> {
+        let ext_id = ExternalId::from_key(work_key)?;
+        let matches = self
+            .lookup(Some(WORK_TYPE.into()), ext_id, String::new(), 2)
+            .await?;
+        match matches.entries.as_slice() {
+            [entry] if entry.item.alive => Ok(Some(entry.item.id.clone())),
+            _ => Ok(None),
+        }
+    }
+
+    /// Returns `true` only when the user has explicitly locked the Work's `body`
+    /// field (and either locked `summary` or left `summary` unchanged from the
+    /// recorded baseline/provider text), so provider projection can safely attach
+    /// files/members without overwriting any user-edited body or summary.
+    pub async fn is_work_body_conflict_resolved_by_lock(
+        &self,
+        work_item_id: &str,
+        baseline: Option<&ObservedWorkBodyBaseline>,
+    ) -> Result<bool, ConnectError> {
+        let work_item = match self.library.get(work_item_id.to_owned()).await {
+            Ok(item) => item,
+            Err(error) if error.code == ErrorCode::NotFound => return Ok(false),
+            Err(error) => return Err(error),
+        };
+        if !work_item.summary.alive {
+            return Ok(false);
+        }
+        let locked = facts::read_locked_fields(&work_item);
+        if !facts::is_field_locked(&locked, "body") {
+            return Ok(false);
+        }
+        if facts::is_field_locked(&locked, "summary") {
+            return Ok(true);
+        }
+        let Some(baseline) = baseline else {
+            return Ok(false);
+        };
+        let current_summary_hash = work_item
+            .properties
+            .get(SUMMARY_PROPERTY)
+            .and_then(Value::as_str)
+            .map(body_text_hash);
+        Ok(current_summary_hash == baseline.initial_summary_hash
+            || current_summary_hash == baseline.expected_provider_summary_hash)
+    }
+
     pub async fn project_work_metadata(
         &self,
         provider: &str,
@@ -2217,7 +2299,7 @@ impl Catalog<'_> {
             .into());
         }
         if public.replaces_body_text() {
-            if let Some(existing) = baseline.as_ref() {
+            if let Some(existing) = baseline.as_mut() {
                 self.verify_work_body_baseline(
                     provider,
                     account_scope,
@@ -2456,7 +2538,7 @@ impl Catalog<'_> {
         )?;
 
         if public.replaces_body_text() {
-            if let Some(existing) = baseline.as_ref() {
+            if let Some(existing) = baseline.as_mut() {
                 self.verify_work_body_baseline(
                     provider,
                     file.account_scope,
@@ -2771,11 +2853,10 @@ impl Catalog<'_> {
                 "parent work is no longer alive before finalizing publication work body",
             ));
         }
-        if facts::is_field_locked(&facts::read_locked_fields(&work_item), "body") {
-            return Ok(());
-        }
-
-        if let Some(baseline) = baseline {
+        let locked = facts::read_locked_fields(&work_item);
+        let body_locked = facts::is_field_locked(&locked, "body");
+        let summary_locked = facts::is_field_locked(&locked, "summary");
+        if !summary_locked && let Some(baseline) = baseline {
             let current_summary_hash = work_item
                 .properties
                 .get(SUMMARY_PROPERTY)
@@ -2786,6 +2867,9 @@ impl Catalog<'_> {
             {
                 return Err(ConnectError::aborted(BODY_CONFLICT_SUMMARY));
             }
+        }
+        if body_locked {
+            return Ok(());
         }
 
         let attached_body = self.find_work_body(&resolved_work_id).await?;
@@ -2864,10 +2948,10 @@ impl Catalog<'_> {
                     "catalog changed while reading publication work body",
                 ));
             }
-            if facts::is_field_locked(&facts::read_locked_fields(&work_recheck), "body") {
-                return Ok(());
-            }
-            if let Some(baseline) = baseline {
+            let recheck_locked = facts::read_locked_fields(&work_recheck);
+            let recheck_body_locked = facts::is_field_locked(&recheck_locked, "body");
+            let recheck_summary_locked = facts::is_field_locked(&recheck_locked, "summary");
+            if !recheck_summary_locked && let Some(baseline) = baseline {
                 let current_summary_hash = work_recheck
                     .properties
                     .get(SUMMARY_PROPERTY)
@@ -2878,6 +2962,9 @@ impl Catalog<'_> {
                 {
                     return Err(ConnectError::aborted(BODY_CONFLICT_SUMMARY));
                 }
+            }
+            if recheck_body_locked {
+                return Ok(());
             }
             let still_attached = self
                 .find_work_body(&resolved_work_id)
@@ -2909,16 +2996,19 @@ impl Catalog<'_> {
         let post_graph_version = self.library.state().await?.applied_version;
         if post_graph_version != graph_version_after_read {
             let work_after = self.library.get(resolved_work_id.clone()).await?;
-            let locked = facts::is_field_locked(&facts::read_locked_fields(&work_after), "body");
-            let summary_raced = baseline.is_some_and(|b| {
-                let current_summary_hash = work_after
-                    .properties
-                    .get(SUMMARY_PROPERTY)
-                    .and_then(Value::as_str)
-                    .map(body_text_hash);
-                current_summary_hash != b.initial_summary_hash
-                    && current_summary_hash != b.expected_provider_summary_hash
-            });
+            let after_locked = facts::read_locked_fields(&work_after);
+            let locked = facts::is_field_locked(&after_locked, "body");
+            let summary_locked = facts::is_field_locked(&after_locked, "summary");
+            let summary_raced = !summary_locked
+                && baseline.is_some_and(|b| {
+                    let current_summary_hash = work_after
+                        .properties
+                        .get(SUMMARY_PROPERTY)
+                        .and_then(Value::as_str)
+                        .map(body_text_hash);
+                    current_summary_hash != b.initial_summary_hash
+                        && current_summary_hash != b.expected_provider_summary_hash
+                });
             let detached = !work_after.summary.alive
                 || !self
                     .find_work_body(&resolved_work_id)

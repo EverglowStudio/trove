@@ -226,7 +226,7 @@ impl ManagementStore {
                     .await?;
                 if public.replaces_body_text() {
                     let body_ref = retained_body.as_ref().map(|(_, item)| item);
-                    if let Some(existing) = baseline.as_ref() {
+                    if let Some(existing) = baseline.as_mut() {
                         library
                             .catalog()
                             .verify_work_body_baseline(
@@ -395,7 +395,7 @@ impl ManagementStore {
                     .await?;
                 if public.replaces_body_text() {
                     let body_ref = retained_body.as_ref().map(|(_, item)| item);
-                    if let Some(existing) = baseline.as_ref() {
+                    if let Some(existing) = baseline.as_mut() {
                         library
                             .catalog()
                             .verify_work_body_baseline(

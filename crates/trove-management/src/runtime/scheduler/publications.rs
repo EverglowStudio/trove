@@ -107,6 +107,17 @@ pub(in crate::runtime) struct Publications {
     // Targets whose Work body/summary was concurrently edited by the user are durably
     // marked conflicted and never auto-overwritten, quarantined, or retried.
     body_conflicts: BTreeMap<String, Error>,
+    // Scoped work keys blocked during this drain pass because a target on that Work
+    // hit a body conflict OR a body-state/fence storage failure. Sibling targets on
+    // the same Work MUST NOT race ahead and overwrite user edits, while unrelated
+    // Works still project cleanly.
+    fenced_works: BTreeSet<String>,
+    // Pre-existing unconflicted baselines loaded for this command keyed by
+    // `scoped_work_key`, so a sibling target sorting earlier by `target_key`
+    // inherits the command's pre-edit observation instead of capturing a
+    // post-edit user body as a fresh baseline.
+    known_work_baselines:
+        BTreeMap<String, trove_core::library::catalog::projection::ObservedWorkBodyBaseline>,
     // Exact count of targets transitioned from `projected = false` to `projected = true`
     // by this `Publications` consumer while holding the projection lock.
     confirmed_projected: u64,
@@ -139,6 +150,8 @@ impl Publications {
             initialized: false,
             invalid: BTreeMap::new(),
             body_conflicts: BTreeMap::new(),
+            fenced_works: BTreeSet::new(),
+            known_work_baselines: BTreeMap::new(),
             confirmed_projected: 0,
         }
     }
@@ -247,6 +260,10 @@ impl Publications {
         let catalog = library.catalog();
         let mut after = String::new();
         let mut retry = None;
+        self.body_conflicts.clear();
+        self.fenced_works.clear();
+        self.known_work_baselines.clear();
+        let mut reconciled_conflicts = false;
         loop {
             let page = jobs
                 .pending_projections(key, &after, store::MAX_PAGE)
@@ -280,6 +297,16 @@ impl Publications {
                     Some(lock) => Some(lock.lock().await),
                     None => None,
                 };
+                if !reconciled_conflicts {
+                    self.reconcile_command_body_conflicts(
+                        &catalog,
+                        &request.space.workspace_id,
+                        &request.key.command_id,
+                        &mut retry,
+                    )
+                    .await?;
+                    reconciled_conflicts = true;
+                }
                 for target in chunk {
                     after = target.key.clone();
                     if self.invalid.contains_key(&after) || self.body_conflicts.contains_key(&after)
@@ -301,7 +328,7 @@ impl Publications {
                         continue;
                     }
                     tracing::trace!(target:"trove_management::runtime::scheduler",job_id=%key.command_id,target_key=%after,"checking pending publication");
-                    if Box::pin(self.project_target_to_catalog(
+                    if let Some(projected_work_key) = Box::pin(self.project_target_to_catalog(
                         library, &catalog, jobs, request, &fresh, &mut retry,
                     ))
                     .await?
@@ -320,6 +347,9 @@ impl Publications {
                                     && error.is_fenced()
                                 {
                                     return Err(ProjectionFailure::Retry(Error::Fenced));
+                                }
+                                if let Some(work_key) = projected_work_key {
+                                    self.known_work_baselines.remove(&work_key);
                                 }
                             }
                             Err(error) => {
@@ -356,7 +386,7 @@ impl Publications {
         error: Error,
         retry: &mut Option<Error>,
         force_terminal: bool,
-    ) -> std::result::Result<bool, ProjectionFailure> {
+    ) -> std::result::Result<Option<Option<String>>, ProjectionFailure> {
         if error.is_fenced()
             || (matches!(
                 &error,
@@ -368,7 +398,7 @@ impl Publications {
         }
         if is_body_conflict_error(&error) {
             self.body_conflicts.insert(target.key.clone(), error);
-            return Ok(false);
+            return Ok(None);
         }
         let terminal = force_terminal || is_terminal_projection_error(&error);
         if request.incremental.is_some() && terminal {
@@ -395,7 +425,7 @@ impl Publications {
                     return Err(ProjectionFailure::Retry(Error::Fenced));
                 }
                 retry.get_or_insert(persist_error);
-                return Ok(false);
+                return Ok(None);
             }
             tracing::warn!(
                 target: "trove::management",
@@ -407,16 +437,546 @@ impl Publications {
                 diagnostic_label = %label,
                 "quarantined terminal subscription target projection failure"
             );
-            return Ok(true);
+            return Ok(Some(None));
         }
         if force_terminal {
             self.invalid.insert(target.key.clone(), error);
         } else {
             retry.get_or_insert(error);
         }
-        Ok(false)
+        Ok(None)
     }
 
+    fn body_conflict_error() -> Error {
+        super::super::subscriptions::catalog_error(connectrpc::ConnectError::aborted(
+            "publication work body was concurrently modified",
+        ))
+    }
+
+    /// Reconcile any pre-existing conflicted target states for this command BEFORE
+    /// projecting any target in the command (even if a sibling target sorts earlier
+    /// by `target_key`):
+    /// - If the user has explicitly locked `body` (and protected `summary`), clear
+    ///   the conflict fence and conflicted states atomically so projection resumes safely.
+    /// - Otherwise, populate `self.fenced_works` AND verify/backfill the durable
+    ///   `WorkBodyConflictFence` in the same atomic transaction so sibling targets
+    ///   can NEVER overwrite the user's body after partial state or restart.
+    /// - Storage failures while reconciling one Work keep that Work fenced in
+    ///   `self.fenced_works` and record `retry` without blocking unrelated Works.
+    fn reconcile_command_body_conflicts<'a>(
+        &'a mut self,
+        catalog: &'a trove_core::library::catalog::Catalog<'a>,
+        workspace_id: &'a str,
+        command_id: &'a str,
+        retry: &'a mut Option<Error>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = std::result::Result<(), ProjectionFailure>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let states = self
+                .management
+                .list_target_projection_body_states_for_command(workspace_id, command_id)
+                .await
+                .map_err(ProjectionFailure::Retry)?;
+            for state in states {
+                if !state.conflicted {
+                    self.known_work_baselines
+                        .entry(state.work_key.clone())
+                        .or_insert(state.baseline);
+                    continue;
+                }
+                let resolved_work_id = match state.baseline.work_id.clone() {
+                    Some(id) => Some(id),
+                    None => match catalog.lookup_work_id_by_key(&state.work_key).await {
+                        Ok(id) => id,
+                        Err(err) => {
+                            self.fenced_works.insert(state.work_key.clone());
+                            retry.get_or_insert(super::super::subscriptions::catalog_error(err));
+                            continue;
+                        }
+                    },
+                };
+                if let Some(work_id) = resolved_work_id.as_deref() {
+                    match catalog
+                        .is_work_body_conflict_resolved_by_lock(work_id, Some(&state.baseline))
+                        .await
+                    {
+                        Ok(true) => {
+                            if let Err(clear_err) = self
+                                .management
+                                .clear_lock_resolved_work_body_conflict(
+                                    workspace_id,
+                                    &state.work_key,
+                                )
+                                .await
+                            {
+                                self.fenced_works.insert(state.work_key.clone());
+                                retry.get_or_insert(clear_err);
+                            }
+                            continue;
+                        }
+                        Ok(false) => {}
+                        Err(err) => {
+                            self.fenced_works.insert(state.work_key.clone());
+                            retry.get_or_insert(super::super::subscriptions::catalog_error(err));
+                            continue;
+                        }
+                    }
+                }
+                self.fenced_works.insert(state.work_key.clone());
+                let fence = match self
+                    .management
+                    .work_body_conflict_fence(workspace_id, &state.work_key)
+                    .await
+                {
+                    Ok(fence) => fence,
+                    Err(err) => {
+                        retry.get_or_insert(err);
+                        continue;
+                    }
+                };
+                if fence.is_none() {
+                    let healed = WorkBodyConflictFence {
+                        version: 1,
+                        conflict_id: uuid::Uuid::now_v7().to_string(),
+                        workspace_id: state.workspace_id.clone(),
+                        work_key: state.work_key.clone(),
+                        work_item_id: resolved_work_id,
+                        command_id: state.command_id.clone(),
+                        target_key: state.target_key.clone(),
+                        blocked_commands: Vec::new(),
+                    };
+                    if let Err(save_err) = self
+                        .management
+                        .save_target_body_conflict_atomically(&state, &healed)
+                        .await
+                    {
+                        retry.get_or_insert(save_err);
+                    }
+                }
+            }
+            Ok(())
+        })
+    }
+
+    /// Check whether `(workspace_id, work_key)` is currently fenced against body
+    /// replacement (in-memory from an earlier conflict/write-failure in this pass,
+    /// durably via `WorkBodyConflictFence`, OR via another command's persisted
+    /// body states for the same Work). Also loads any cross-command pre-edit
+    /// baseline into `self.known_work_baselines` before allowing fresh baseline
+    /// capture, and records blocked ordinary commands onto active fences.
+    #[allow(clippy::too_many_arguments)]
+    fn check_work_body_fence<'a>(
+        &'a mut self,
+        catalog: &'a trove_core::library::catalog::Catalog<'a>,
+        workspace_id: &'a str,
+        command_id: &'a str,
+        work_key: &'a str,
+        target_key: &'a str,
+        retry: &'a mut Option<Error>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = std::result::Result<bool, ProjectionFailure>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            if self.fenced_works.contains(work_key) {
+                if retry.is_none() {
+                    let _ = self
+                        .management
+                        .record_blocked_command_on_work_fence(workspace_id, work_key, command_id)
+                        .await;
+                    self.body_conflicts
+                        .insert(target_key.to_owned(), Self::body_conflict_error());
+                }
+                return Ok(true);
+            }
+            match self
+                .management
+                .work_body_conflict_fence(workspace_id, work_key)
+                .await
+            {
+                Ok(Some(fence)) => {
+                    let origin_state = match self
+                        .management
+                        .target_projection_body_state(
+                            &fence.workspace_id,
+                            &fence.command_id,
+                            &fence.target_key,
+                        )
+                        .await
+                    {
+                        Ok(state) => state,
+                        Err(error) => {
+                            self.fenced_works.insert(work_key.to_owned());
+                            retry.get_or_insert(error);
+                            return Ok(true);
+                        }
+                    };
+                    let work_id = match fence.work_item_id.clone().or_else(|| {
+                        origin_state
+                            .as_ref()
+                            .and_then(|s| s.baseline.work_id.clone())
+                    }) {
+                        Some(id) => Some(id),
+                        None => match catalog.lookup_work_id_by_key(work_key).await {
+                            Ok(id) => id,
+                            Err(error) => {
+                                self.fenced_works.insert(work_key.to_owned());
+                                retry.get_or_insert(super::super::subscriptions::catalog_error(
+                                    error,
+                                ));
+                                return Ok(true);
+                            }
+                        },
+                    };
+                    if let Some(work_id) = work_id.as_deref() {
+                        match catalog
+                            .is_work_body_conflict_resolved_by_lock(
+                                work_id,
+                                origin_state.as_ref().map(|s| &s.baseline),
+                            )
+                            .await
+                        {
+                            Ok(true) => {
+                                match self
+                                    .management
+                                    .clear_work_body_conflict_atomically(
+                                        workspace_id,
+                                        work_key,
+                                        &fence.conflict_id,
+                                    )
+                                    .await
+                                {
+                                    Ok(_) => return Ok(false),
+                                    Err(clear_err) => {
+                                        self.fenced_works.insert(work_key.to_owned());
+                                        retry.get_or_insert(clear_err);
+                                        return Ok(true);
+                                    }
+                                }
+                            }
+                            Ok(false) => {}
+                            Err(error) => {
+                                self.fenced_works.insert(work_key.to_owned());
+                                retry.get_or_insert(super::super::subscriptions::catalog_error(
+                                    error,
+                                ));
+                                return Ok(true);
+                            }
+                        }
+                    }
+                    if fence.command_id != command_id
+                        && !fence.blocked_commands.iter().any(|c| c == command_id)
+                        && let Err(record_err) = self
+                            .management
+                            .record_blocked_command_on_work_fence(
+                                workspace_id,
+                                work_key,
+                                command_id,
+                            )
+                            .await
+                    {
+                        self.fenced_works.insert(work_key.to_owned());
+                        retry.get_or_insert(record_err);
+                        return Ok(true);
+                    }
+                    self.fenced_works.insert(work_key.to_owned());
+                    self.body_conflicts
+                        .insert(target_key.to_owned(), Self::body_conflict_error());
+                    Ok(true)
+                }
+                Ok(None) => {
+                    // Cross-command protection: check all persisted body states in this
+                    // workspace for `work_key` (including unconflicted pre-edit baselines
+                    // left behind by another command whose conflict tx rolled back, or
+                    // orphaned conflicts whose fence is missing).
+                    let work_states = match self
+                        .management
+                        .list_target_projection_body_states_for_work(workspace_id, work_key)
+                        .await
+                    {
+                        Ok(states) => states,
+                        Err(error) => {
+                            self.fenced_works.insert(work_key.to_owned());
+                            retry.get_or_insert(error);
+                            return Ok(true);
+                        }
+                    };
+                    for other_state in work_states {
+                        if other_state.conflicted {
+                            let resolved_work_id = match other_state.baseline.work_id.clone() {
+                                Some(id) => Some(id),
+                                None => match catalog.lookup_work_id_by_key(work_key).await {
+                                    Ok(id) => id,
+                                    Err(error) => {
+                                        self.fenced_works.insert(work_key.to_owned());
+                                        retry.get_or_insert(
+                                            super::super::subscriptions::catalog_error(error),
+                                        );
+                                        return Ok(true);
+                                    }
+                                },
+                            };
+                            if let Some(work_id) = resolved_work_id.as_deref() {
+                                match catalog
+                                    .is_work_body_conflict_resolved_by_lock(
+                                        work_id,
+                                        Some(&other_state.baseline),
+                                    )
+                                    .await
+                                {
+                                    Ok(true) => {
+                                        if let Err(clear_err) = self
+                                            .management
+                                            .clear_lock_resolved_work_body_conflict(
+                                                workspace_id,
+                                                work_key,
+                                            )
+                                            .await
+                                        {
+                                            self.fenced_works.insert(work_key.to_owned());
+                                            retry.get_or_insert(clear_err);
+                                            return Ok(true);
+                                        }
+                                        continue;
+                                    }
+                                    Ok(false) => {}
+                                    Err(error) => {
+                                        self.fenced_works.insert(work_key.to_owned());
+                                        retry.get_or_insert(
+                                            super::super::subscriptions::catalog_error(error),
+                                        );
+                                        return Ok(true);
+                                    }
+                                }
+                            }
+                            self.fenced_works.insert(work_key.to_owned());
+                            let blocked_commands = if other_state.command_id != command_id {
+                                vec![command_id.to_owned()]
+                            } else {
+                                Vec::new()
+                            };
+                            let healed = WorkBodyConflictFence {
+                                version: 1,
+                                conflict_id: uuid::Uuid::now_v7().to_string(),
+                                workspace_id: other_state.workspace_id.clone(),
+                                work_key: other_state.work_key.clone(),
+                                work_item_id: resolved_work_id,
+                                command_id: other_state.command_id.clone(),
+                                target_key: other_state.target_key.clone(),
+                                blocked_commands,
+                            };
+                            if let Err(save_err) = self
+                                .management
+                                .save_target_body_conflict_atomically(&other_state, &healed)
+                                .await
+                            {
+                                retry.get_or_insert(save_err);
+                                return Ok(true);
+                            }
+                            self.body_conflicts
+                                .insert(target_key.to_owned(), Self::body_conflict_error());
+                            return Ok(true);
+                        }
+                        self.known_work_baselines
+                            .entry(work_key.to_owned())
+                            .or_insert(other_state.baseline);
+                    }
+                    Ok(false)
+                }
+                Err(error) => {
+                    self.fenced_works.insert(work_key.to_owned());
+                    retry.get_or_insert(error);
+                    Ok(true)
+                }
+            }
+        })
+    }
+
+    /// Persist body projection failure state cleanly for BOTH zero-media and file
+    /// projection paths:
+    /// - On `BodyConflict`, immediately fence `work_key` in memory AND commit
+    ///   `(TargetProjectionBodyState { conflicted: true }, WorkBodyConflictFence)`
+    ///   in a SINGLE SQL transaction. If that transaction fails, `work_key` stays
+    ///   fenced in memory for the remainder of this drain pass so sibling targets
+    ///   on the same Work cannot race ahead, while unrelated Works still finish.
+    /// - On non-conflict transient failures with a captured baseline, persist the
+    ///   unconflicted baseline so retries retain the pre-edit observation.
+    fn persist_body_projection_failure<'a>(
+        &'a mut self,
+        request: &'a SubmitJob,
+        target_key: &'a str,
+        scoped_work_key: Option<String>,
+        baseline: Option<trove_core::library::catalog::projection::ObservedWorkBodyBaseline>,
+        is_conflict: bool,
+        retry: &'a mut Option<Error>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move {
+            if is_conflict {
+                if let Some(work_key) = scoped_work_key.as_ref() {
+                    self.fenced_works.insert(work_key.clone());
+                }
+                if let (Some(observed), Some(work_key)) = (baseline, scoped_work_key) {
+                    let work_item_id = observed.work_id.clone();
+                    let state = TargetProjectionBodyState {
+                        version: 1,
+                        workspace_id: request.space.workspace_id.clone(),
+                        command_id: request.key.command_id.clone(),
+                        target_key: target_key.to_owned(),
+                        work_key: work_key.clone(),
+                        baseline: observed,
+                        conflicted: true,
+                    };
+                    let fence = WorkBodyConflictFence {
+                        version: 1,
+                        conflict_id: uuid::Uuid::now_v7().to_string(),
+                        workspace_id: request.space.workspace_id.clone(),
+                        work_key,
+                        work_item_id,
+                        command_id: request.key.command_id.clone(),
+                        target_key: target_key.to_owned(),
+                        blocked_commands: Vec::new(),
+                    };
+                    if let Err(save_err) = self
+                        .management
+                        .save_target_body_conflict_atomically(&state, &fence)
+                        .await
+                    {
+                        retry.get_or_insert(save_err);
+                        return false;
+                    }
+                }
+                return true;
+            }
+            if let (Some(observed), Some(work_key)) = (baseline, scoped_work_key) {
+                let state = TargetProjectionBodyState {
+                    version: 1,
+                    workspace_id: request.space.workspace_id.clone(),
+                    command_id: request.key.command_id.clone(),
+                    target_key: target_key.to_owned(),
+                    work_key: work_key.clone(),
+                    baseline: observed,
+                    conflicted: false,
+                };
+                if let Err(save_err) = self
+                    .management
+                    .save_target_projection_body_state(&state)
+                    .await
+                {
+                    self.fenced_works.insert(work_key);
+                    retry.get_or_insert(save_err);
+                    return false;
+                }
+            }
+            true
+        })
+    }
+
+    /// Re-verify an already-conflicted target state: if the user explicitly locked
+    /// `body` (and protected `summary`), clear the conflict atomically and return
+    /// `Ok(false)` (no longer blocked). Otherwise verify/backfill its durable
+    /// `WorkBodyConflictFence`, fence `work_key` in memory, and return `Ok(true)`.
+    fn handle_existing_conflicted_target<'a>(
+        &'a mut self,
+        catalog: &'a trove_core::library::catalog::Catalog<'a>,
+        workspace_id: &'a str,
+        target_key: &'a str,
+        state: &'a TargetProjectionBodyState,
+        retry: &'a mut Option<Error>,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<Output = std::result::Result<bool, ProjectionFailure>>
+                + Send
+                + 'a,
+        >,
+    > {
+        Box::pin(async move {
+            let resolved_work_id = match state.baseline.work_id.clone() {
+                Some(id) => Some(id),
+                None => match catalog.lookup_work_id_by_key(&state.work_key).await {
+                    Ok(id) => id,
+                    Err(error) => {
+                        self.fenced_works.insert(state.work_key.clone());
+                        retry.get_or_insert(super::super::subscriptions::catalog_error(error));
+                        return Ok(true);
+                    }
+                },
+            };
+            let resolved_by_lock = if let Some(work_id) = resolved_work_id.as_deref() {
+                match catalog
+                    .is_work_body_conflict_resolved_by_lock(work_id, Some(&state.baseline))
+                    .await
+                {
+                    Ok(resolved) => resolved,
+                    Err(error) => {
+                        self.fenced_works.insert(state.work_key.clone());
+                        retry.get_or_insert(super::super::subscriptions::catalog_error(error));
+                        return Ok(true);
+                    }
+                }
+            } else {
+                false
+            };
+            if resolved_by_lock {
+                if let Err(clear_err) = self
+                    .management
+                    .clear_lock_resolved_work_body_conflict(workspace_id, &state.work_key)
+                    .await
+                {
+                    self.fenced_works.insert(state.work_key.clone());
+                    retry.get_or_insert(clear_err);
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+            self.fenced_works.insert(state.work_key.clone());
+            match self
+                .management
+                .work_body_conflict_fence(workspace_id, &state.work_key)
+                .await
+            {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    let healed = WorkBodyConflictFence {
+                        version: 1,
+                        conflict_id: uuid::Uuid::now_v7().to_string(),
+                        workspace_id: state.workspace_id.clone(),
+                        work_key: state.work_key.clone(),
+                        work_item_id: resolved_work_id,
+                        command_id: state.command_id.clone(),
+                        target_key: state.target_key.clone(),
+                        blocked_commands: Vec::new(),
+                    };
+                    if let Err(save_err) = self
+                        .management
+                        .save_target_body_conflict_atomically(state, &healed)
+                        .await
+                    {
+                        retry.get_or_insert(save_err);
+                        return Ok(true);
+                    }
+                }
+                Err(error) => {
+                    retry.get_or_insert(error);
+                    return Ok(true);
+                }
+            }
+            self.body_conflicts
+                .insert(target_key.to_owned(), Self::body_conflict_error());
+            Ok(true)
+        })
+    }
+
+    /// Returns `Ok(Some(scoped_work_key))` when the target is ready to be marked
+    /// projected (with `scoped_work_key` populated when this target replaced Work
+    /// body text), or `Ok(None)` when it remains pending.
     async fn project_target_to_catalog(
         &mut self,
         library: &Library,
@@ -425,11 +985,13 @@ impl Publications {
         request: &SubmitJob,
         target: &TargetSnapshot,
         retry: &mut Option<Error>,
-    ) -> std::result::Result<bool, ProjectionFailure> {
+    ) -> std::result::Result<Option<Option<String>>, ProjectionFailure> {
         // Always check persisted body-conflict state BEFORE any acknowledgement
         // shortcut (including superseded receipts) so an unresolved body conflict
         // can never be silently marked projected or cleared after restart.
-        let mut preloaded_body_state = match self
+        // If this read fails before we even know the target's `work_key`, abort the
+        // current pass with Retry so later sibling targets cannot jump ahead.
+        let mut preloaded_body_state = self
             .management
             .target_projection_body_state(
                 &request.space.workspace_id,
@@ -437,24 +999,23 @@ impl Publications {
                 &target.key,
             )
             .await
+            .map_err(ProjectionFailure::Retry)?;
+        if let Some(state) = preloaded_body_state.as_ref()
+            && state.conflicted
         {
-            Ok(existing) => existing,
-            Err(error) => {
-                retry.get_or_insert(error);
-                return Ok(false);
+            if self
+                .handle_existing_conflicted_target(
+                    catalog,
+                    &request.space.workspace_id,
+                    &target.key,
+                    state,
+                    retry,
+                )
+                .await?
+            {
+                return Ok(None);
             }
-        };
-        if preloaded_body_state
-            .as_ref()
-            .is_some_and(|state| state.conflicted)
-        {
-            self.body_conflicts.insert(
-                target.key.clone(),
-                super::super::subscriptions::catalog_error(connectrpc::ConnectError::aborted(
-                    "publication work body was concurrently modified",
-                )),
-            );
-            return Ok(false);
+            preloaded_body_state = None;
         }
         let receipt = target.publication.as_ref();
         if let Some(receipt) = receipt
@@ -467,7 +1028,7 @@ impl Publications {
                 receipt_revision = receipt.object.revision,
                 "acknowledging superseded publication receipt without applying stale metadata"
             );
-            return Ok(true);
+            return Ok(Some(None));
         }
         let file = receipt.and_then(|receipt| receipt.object.file.as_ref());
 
@@ -479,13 +1040,14 @@ impl Publications {
                 self.delegated_owner.as_ref(),
                 &target.source,
             ) {
-                Ok(resolved) => resolved,
+                Ok((provider, public)) => (provider.to_owned(), public),
                 Err(error) => {
                     return self
                         .handle_target_failure(request, target, error, retry, true)
                         .await;
                 }
             };
+            let effective_provider = effective_provider.as_str();
             let effective_scope =
                 match public.effective_account_scope(effective_provider, &AccountScope::Shared) {
                     Ok(scope) => scope,
@@ -522,53 +1084,50 @@ impl Publications {
             } else {
                 None
             };
-            if let Some(work_key) = scoped_work_key.as_deref() {
-                match self
-                    .management
-                    .work_body_conflict_fence(&request.space.workspace_id, work_key)
-                    .await
-                {
-                    Ok(Some(_)) => {
-                        self.body_conflicts.insert(
-                            target.key.clone(),
-                            super::super::subscriptions::catalog_error(
-                                connectrpc::ConnectError::aborted(
-                                    "publication work body was concurrently modified",
-                                ),
-                            ),
-                        );
-                        return Ok(false);
-                    }
-                    Ok(None) => {}
-                    Err(error) => {
-                        retry.get_or_insert(error);
-                        return Ok(false);
-                    }
-                }
+            if let Some(work_key) = scoped_work_key.as_deref()
+                && self
+                    .check_work_body_fence(
+                        catalog,
+                        &request.space.workspace_id,
+                        &request.key.command_id,
+                        work_key,
+                        &target.key,
+                        retry,
+                    )
+                    .await?
+            {
+                return Ok(None);
             }
             let mut baseline = if public.replaces_body_text() {
                 preloaded_body_state.take().map(|state| state.baseline)
             } else {
                 None
             };
-            if public.replaces_body_text() && baseline.is_none() {
-                match self
-                    .management
-                    .capture_target_body_baseline(
-                        library,
-                        effective_provider,
-                        effective_scope.as_str(),
-                        &public,
-                        request.incremental.is_some(),
-                    )
-                    .await
-                {
+            if public.replaces_body_text()
+                && baseline.is_none()
+                && let Some(work_key) = scoped_work_key.as_deref()
+            {
+                let captured = if let Some(existing) = self.known_work_baselines.get(work_key) {
+                    Ok(existing.retarget_for_publication(&public))
+                } else {
+                    self.management
+                        .capture_target_body_baseline(
+                            library,
+                            effective_provider,
+                            effective_scope.as_str(),
+                            &public,
+                            request.incremental.is_some(),
+                        )
+                        .await
+                };
+                match captured {
                     Ok(captured) => {
                         let initial_state = TargetProjectionBodyState {
                             version: 1,
                             workspace_id: request.space.workspace_id.clone(),
                             command_id: request.key.command_id.clone(),
                             target_key: target.key.clone(),
+                            work_key: work_key.to_owned(),
                             baseline: captured.clone(),
                             conflicted: false,
                         };
@@ -577,12 +1136,17 @@ impl Publications {
                             .save_target_projection_body_state(&initial_state)
                             .await
                         {
+                            self.fenced_works.insert(work_key.to_owned());
                             retry.get_or_insert(save_err);
-                            return Ok(false);
+                            return Ok(None);
                         }
+                        self.known_work_baselines
+                            .entry(work_key.to_owned())
+                            .or_insert_with(|| captured.clone());
                         baseline = Some(captured);
                     }
                     Err(error) => {
+                        self.fenced_works.insert(work_key.to_owned());
                         return self
                             .handle_target_failure(request, target, error, retry, false)
                             .await;
@@ -615,38 +1179,18 @@ impl Publications {
             };
             if let Err(error) = result {
                 let is_conflict = is_body_conflict_error(&error);
-                if let Some(observed) = baseline {
-                    let state = TargetProjectionBodyState {
-                        version: 1,
-                        workspace_id: request.space.workspace_id.clone(),
-                        command_id: request.key.command_id.clone(),
-                        target_key: target.key.clone(),
-                        baseline: observed,
-                        conflicted: is_conflict,
-                    };
-                    if let Err(save_err) = self
-                        .management
-                        .save_target_projection_body_state(&state)
-                        .await
-                    {
-                        retry.get_or_insert(save_err);
-                        return Ok(false);
-                    }
-                }
-                if is_conflict && let Some(work_key) = scoped_work_key {
-                    let fence = WorkBodyConflictFence {
-                        version: 1,
-                        workspace_id: request.space.workspace_id.clone(),
-                        work_key,
-                        command_id: request.key.command_id.clone(),
-                        target_key: target.key.clone(),
-                    };
-                    if let Err(save_err) =
-                        self.management.save_work_body_conflict_fence(&fence).await
-                    {
-                        retry.get_or_insert(save_err);
-                        return Ok(false);
-                    }
+                if !self
+                    .persist_body_projection_failure(
+                        request,
+                        &target.key,
+                        scoped_work_key,
+                        baseline,
+                        is_conflict,
+                        retry,
+                    )
+                    .await
+                {
+                    return Ok(None);
                 }
                 let superseded = if !is_conflict && let Some(receipt) = receipt {
                     error.code() == connectrpc::ErrorCode::Aborted
@@ -659,8 +1203,9 @@ impl Publications {
                         .handle_target_failure(request, target, error, retry, false)
                         .await;
                 }
+                return Ok(Some(None));
             }
-            return Ok(true);
+            return Ok(Some(scoped_work_key));
         };
 
         let (effective_provider, public) = match resolve_target_publication_live(
@@ -674,7 +1219,7 @@ impl Publications {
         )
         .await
         {
-            Ok(resolved) => resolved,
+            Ok((provider, public)) => (provider.to_owned(), public),
             Err(error) => {
                 let terminal = is_terminal_projection_error(&error);
                 return self
@@ -682,6 +1227,7 @@ impl Publications {
                     .await;
             }
         };
+        let effective_provider = effective_provider.as_str();
         let public = if identity::is_local_provider(effective_provider) {
             match resolve_local_import_location(
                 &target.source,
@@ -772,18 +1318,6 @@ impl Publications {
                 .handle_target_failure(request, target, error, retry, force_terminal)
                 .await;
         }
-        let published = PublishedFile {
-            item_id: &receipt.object.item_id,
-            file: Some(file),
-            first_published_at_ms: receipt.first_published_at_ms,
-            reimported_at_ms: if request.incremental.is_none() {
-                receipt.replaced_at_ms
-            } else {
-                None
-            },
-            view: self.view.as_ref(),
-            account_scope: effective_scope.as_str(),
-        };
         let scoped_work_key = if public.replaces_body_text() {
             match public
                 .work_external_id_scoped(effective_provider, &effective_scope)
@@ -805,53 +1339,50 @@ impl Publications {
         } else {
             None
         };
-        if let Some(work_key) = scoped_work_key.as_deref() {
-            match self
-                .management
-                .work_body_conflict_fence(&request.space.workspace_id, work_key)
-                .await
-            {
-                Ok(Some(_)) => {
-                    self.body_conflicts.insert(
-                        target.key.clone(),
-                        super::super::subscriptions::catalog_error(
-                            connectrpc::ConnectError::aborted(
-                                "publication work body was concurrently modified",
-                            ),
-                        ),
-                    );
-                    return Ok(false);
-                }
-                Ok(None) => {}
-                Err(error) => {
-                    retry.get_or_insert(error);
-                    return Ok(false);
-                }
-            }
+        if let Some(work_key) = scoped_work_key.as_deref()
+            && self
+                .check_work_body_fence(
+                    catalog,
+                    &request.space.workspace_id,
+                    &request.key.command_id,
+                    work_key,
+                    &target.key,
+                    retry,
+                )
+                .await?
+        {
+            return Ok(None);
         }
         let mut baseline = if public.replaces_body_text() {
             preloaded_body_state.take().map(|state| state.baseline)
         } else {
             None
         };
-        if public.replaces_body_text() && baseline.is_none() {
-            match self
-                .management
-                .capture_target_body_baseline(
-                    library,
-                    effective_provider,
-                    effective_scope.as_str(),
-                    &public,
-                    request.incremental.is_some(),
-                )
-                .await
-            {
+        if public.replaces_body_text()
+            && baseline.is_none()
+            && let Some(work_key) = scoped_work_key.as_deref()
+        {
+            let captured = if let Some(existing) = self.known_work_baselines.get(work_key) {
+                Ok(existing.retarget_for_publication(&public))
+            } else {
+                self.management
+                    .capture_target_body_baseline(
+                        library,
+                        effective_provider,
+                        effective_scope.as_str(),
+                        &public,
+                        request.incremental.is_some(),
+                    )
+                    .await
+            };
+            match captured {
                 Ok(captured) => {
                     let initial_state = TargetProjectionBodyState {
                         version: 1,
                         workspace_id: request.space.workspace_id.clone(),
                         command_id: request.key.command_id.clone(),
                         target_key: target.key.clone(),
+                        work_key: work_key.to_owned(),
                         baseline: captured.clone(),
                         conflicted: false,
                     };
@@ -860,18 +1391,35 @@ impl Publications {
                         .save_target_projection_body_state(&initial_state)
                         .await
                     {
+                        self.fenced_works.insert(work_key.to_owned());
                         retry.get_or_insert(save_err);
-                        return Ok(false);
+                        return Ok(None);
                     }
+                    self.known_work_baselines
+                        .entry(work_key.to_owned())
+                        .or_insert_with(|| captured.clone());
                     baseline = Some(captured);
                 }
                 Err(error) => {
+                    self.fenced_works.insert(work_key.to_owned());
                     return self
                         .handle_target_failure(request, target, error, retry, false)
                         .await;
                 }
             }
         }
+        let published = PublishedFile {
+            item_id: &receipt.object.item_id,
+            file: Some(file),
+            first_published_at_ms: receipt.first_published_at_ms,
+            reimported_at_ms: if request.incremental.is_none() {
+                receipt.replaced_at_ms
+            } else {
+                None
+            },
+            view: self.view.as_ref(),
+            account_scope: effective_scope.as_str(),
+        };
         let result = if request.incremental.is_some() {
             Box::pin(
                 self.management
@@ -901,36 +1449,18 @@ impl Publications {
         };
         if let Err(error) = result {
             let is_conflict = is_body_conflict_error(&error);
-            if let Some(observed) = baseline {
-                let state = TargetProjectionBodyState {
-                    version: 1,
-                    workspace_id: request.space.workspace_id.clone(),
-                    command_id: request.key.command_id.clone(),
-                    target_key: target.key.clone(),
-                    baseline: observed,
-                    conflicted: is_conflict,
-                };
-                if let Err(save_err) = self
-                    .management
-                    .save_target_projection_body_state(&state)
-                    .await
-                {
-                    retry.get_or_insert(save_err);
-                    return Ok(false);
-                }
-            }
-            if is_conflict && let Some(work_key) = scoped_work_key {
-                let fence = WorkBodyConflictFence {
-                    version: 1,
-                    workspace_id: request.space.workspace_id.clone(),
-                    work_key,
-                    command_id: request.key.command_id.clone(),
-                    target_key: target.key.clone(),
-                };
-                if let Err(save_err) = self.management.save_work_body_conflict_fence(&fence).await {
-                    retry.get_or_insert(save_err);
-                    return Ok(false);
-                }
+            if !self
+                .persist_body_projection_failure(
+                    request,
+                    &target.key,
+                    scoped_work_key,
+                    baseline,
+                    is_conflict,
+                    retry,
+                )
+                .await
+            {
+                return Ok(None);
             }
             let superseded = !is_conflict
                 && error.code() == connectrpc::ErrorCode::Aborted
@@ -940,8 +1470,9 @@ impl Publications {
                     .handle_target_failure(request, target, error, retry, false)
                     .await;
             }
+            return Ok(Some(None));
         }
-        Ok(true)
+        Ok(Some(scoped_work_key))
     }
 }
 
@@ -968,7 +1499,7 @@ impl crate::ManagementStore {
     }
 }
 
-pub(super) async fn settle(
+pub(in crate::runtime) async fn settle(
     management: &crate::ManagementStore,
     jobs: &JobStore,
     job: &JobSnapshot,
@@ -4572,12 +5103,18 @@ mod tests {
         // Persist the captured baseline (simulating durable baseline saved before graph commit)
         // and verify subsequent `Publications::drain_with_retry` AND full DB reopen NEVER
         // overwrite user's body/summary and NEVER falsely mark the target projected!
+        let p2_work_key = parsed_p2
+            .work_external_id_scoped("trove.alpha", &AccountScope::Shared)
+            .unwrap()
+            .key()
+            .unwrap();
         store
             .save_target_projection_body_state(&TargetProjectionBodyState {
                 version: 1,
                 workspace_id: workspace.into(),
                 command_id: req2.key.command_id.clone(),
                 target_key: p2_target_key.clone(),
+                work_key: p2_work_key,
                 baseline: baseline.clone().unwrap(),
                 conflicted: false,
             })
@@ -5197,12 +5734,18 @@ mod tests {
             .await
             .unwrap();
         jobs.complete(&claim).await.unwrap();
+        let zm_work_key = zm_parsed
+            .work_external_id_scoped("trove.alpha", &AccountScope::Shared)
+            .unwrap()
+            .key()
+            .unwrap();
         store
             .save_target_projection_body_state(&TargetProjectionBodyState {
                 version: 1,
                 workspace_id: workspace.into(),
                 command_id: batch_req.key.command_id.clone(),
                 target_key: zm_key.clone(),
+                work_key: zm_work_key,
                 baseline: zm_baseline,
                 conflicted: false,
             })
@@ -5532,12 +6075,18 @@ mod tests {
         }
         jobs.complete(&claim).await.unwrap();
         // Pre-seed p1's pre-edit baseline (as captured before the concurrent user edit).
+        let p1_work_key = p1_parsed
+            .work_external_id_scoped("trove.alpha", &AccountScope::Shared)
+            .unwrap()
+            .key()
+            .unwrap();
         store
             .save_target_projection_body_state(&TargetProjectionBodyState {
                 version: 1,
                 workspace_id: workspace.into(),
                 command_id: req.key.command_id.clone(),
                 target_key: k1.clone(),
+                work_key: p1_work_key,
                 baseline: baseline_p1,
                 conflicted: false,
             })
@@ -5842,6 +6391,7 @@ mod tests {
                 )
                 .await
                 .unwrap()
+                .is_some()
         );
         assert!(retry.is_none() && pub_consumer.invalid.is_empty());
 
@@ -6013,6 +6563,7 @@ mod tests {
                 )
                 .await
                 .unwrap()
+                .is_some()
         );
         assert!(retry.is_none() && pub_consumer.invalid.is_empty());
 

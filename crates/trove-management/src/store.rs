@@ -104,9 +104,13 @@ pub struct ManagementStore {
     pub(crate) adopted_commands: std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
     pub(crate) adopted_subscriptions:
         std::sync::Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    pub(crate) body_conflict_resolution_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
     clock: std::sync::Arc<dyn Fn() -> i64 + Send + Sync>,
     #[cfg(test)]
     pub(crate) background_auto_cancel_paused: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    #[cfg(test)]
+    pub(crate) body_conflict_write_hooks:
+        std::sync::Arc<std::sync::Mutex<crate::store::records::BodyConflictWriteHooks>>,
 }
 
 fn system_clock() -> std::sync::Arc<dyn Fn() -> i64 + Send + Sync> {
@@ -229,9 +233,12 @@ impl ManagementStore {
             schedule_changed: Default::default(),
             paid_inventory: Default::default(),
             inventory_wake: Default::default(),
+            body_conflict_resolution_epoch: Default::default(),
             clock: system_clock(),
             #[cfg(test)]
             background_auto_cancel_paused: Default::default(),
+            #[cfg(test)]
+            body_conflict_write_hooks: Default::default(),
             job_budget: JobBudget::default(),
             node_id: Self::recovery_node(connection).await?,
             connection: connection.clone(),
@@ -293,9 +300,12 @@ impl ManagementStore {
             schedule_changed: Default::default(),
             paid_inventory: Default::default(),
             inventory_wake: Default::default(),
+            body_conflict_resolution_epoch: Default::default(),
             clock: system_clock(),
             #[cfg(test)]
             background_auto_cancel_paused: Default::default(),
+            #[cfg(test)]
+            body_conflict_write_hooks: Default::default(),
             job_budget,
             connection: store.connection().clone(),
             poll_connection: store.read_connection().clone(),
@@ -337,9 +347,12 @@ impl ManagementStore {
             inventory_wake: Default::default(),
             adopted_commands: Default::default(),
             adopted_subscriptions: Default::default(),
+            body_conflict_resolution_epoch: Default::default(),
             clock: system_clock(),
             #[cfg(test)]
             background_auto_cancel_paused: Default::default(),
+            #[cfg(test)]
+            body_conflict_write_hooks: Default::default(),
             job_budget,
             connection: platform.connection().clone(),
             poll_connection: platform.read_connection().clone(),

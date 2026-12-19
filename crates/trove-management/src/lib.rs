@@ -96,7 +96,8 @@ pub use runtime::versions::{
 pub use runtime::{
     ActivationReport, AdoptedAccountGuard, AdoptedRunKind, CaptureWritebackPage, DrainStatus,
     Execution, HandoffQuiesceSummary, HandoffRouteSink, JobProgressStream, Management,
-    OwnerLifecycle, PluginCacheSnapshot, PluginHealth, PluginObserver, provider_views_from_plugins,
+    OwnerLifecycle, PluginCacheSnapshot, PluginHealth, PluginObserver, WorkBodyConflictResolution,
+    provider_views_from_plugins,
 };
 #[cfg(unix)]
 pub use store::{ManagementStore, jobs::JobBindingInfo};

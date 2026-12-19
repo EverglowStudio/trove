@@ -341,8 +341,24 @@ pub(crate) fn enqueue_projection_repair(
     wake: &tokio::sync::Notify,
     command_id: String,
 ) {
+    enqueue_projection_repair_after(queue, wake, command_id, Duration::from_secs(2));
+}
+
+pub(crate) fn enqueue_projection_repair_after(
+    queue: &Mutex<BTreeMap<String, (u8, tokio::time::Instant)>>,
+    wake: &tokio::sync::Notify,
+    command_id: String,
+    delay: Duration,
+) {
     let mut guard = queue.lock().expect("projection repair queue");
-    if guard.contains_key(&command_id) {
+    let due_at = tokio::time::Instant::now() + delay;
+    if let Some((attempts, existing_due)) = guard.get_mut(&command_id) {
+        if due_at < *existing_due {
+            *attempts = 0;
+            *existing_due = due_at;
+            drop(guard);
+            wake.notify_one();
+        }
         return;
     }
     if guard.len() >= MAX_PENDING_PROJECTION_REPAIRS {
@@ -354,10 +370,7 @@ pub(crate) fn enqueue_projection_repair(
         );
         return;
     }
-    guard.insert(
-        command_id,
-        (0, tokio::time::Instant::now() + Duration::from_secs(2)),
-    );
+    guard.insert(command_id, (0, due_at));
     drop(guard);
     wake.notify_one();
 }
@@ -458,6 +471,19 @@ type AsyncTestHook = Arc<dyn Fn() -> futures::future::BoxFuture<'static, ()> + S
 /// The native product coordinator borrows shared services. `close` pauses and
 /// joins ingest and releases every route; host then closes Host/routes/files/DB
 /// and finally its single logging owner.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum WorkBodyConflictResolution {
+    /// Preserve the user's edited body and summary by verifying `work_item_id`
+    /// matches the fenced `work_key` and locking both fields on the Work before
+    /// clearing the conflict fence so pending attachments can finish.
+    KeepUserBody { work_item_id: String },
+    /// Discard the conflict fence and allow pending provider projections to write
+    /// the provider's body and summary onto the Work. Rejects with `Error::Conflict`
+    /// if `body` or `summary` is currently locked unless `unlock_locked_fields` is
+    /// explicitly set by an authorized operator.
+    AcceptProviderBody { unlock_locked_fields: bool },
+}
+
 pub struct Management {
     pub store: ManagementStore,
     self_weak: std::sync::OnceLock<std::sync::Weak<Self>>,
@@ -2752,6 +2778,154 @@ impl Management {
             .map(|(resp, _)| resp)
     }
 
+    /// Explicitly resolve an active Work body conflict fence so blocked targets
+    /// on that Work can resume projection cleanly:
+    /// - Requires an active fence for `(workspace_id, work_key)` (and matching
+    ///   `expected_conflict_id` if provided) so stale resolutions can never erase
+    ///   a newer unconflicted baseline or a newer conflict generation.
+    /// - `KeepUserBody`: verifies `work_item_id` matches the live `trove:work`
+    ///   item's `trove:external_id` (`work_key`) and the active fence BEFORE
+    ///   locking `["body", "summary"]` and clearing the conflict.
+    /// - `AcceptProviderBody`: rejects with `Error::Conflict` if `body` or
+    ///   `summary` is locked unless `unlock_locked_fields` is `true` (in which
+    ///   case both fields are explicitly unlocked before clearing the fence).
+    pub async fn resolve_work_body_conflict(
+        &self,
+        workspace_id: &str,
+        work_key: &str,
+        expected_conflict_id: Option<&str>,
+        resolution: WorkBodyConflictResolution,
+    ) -> Result<Vec<String>> {
+        use trove_core::library::catalog::{EXTERNAL_ID_PROPERTY, WORK_TYPE, facts};
+
+        let _work = self.admit_work()?;
+        store::text(workspace_id, 256)?;
+        store::text(work_key, 4096)?;
+        if let Some(conflict_id) = expected_conflict_id {
+            store::uuid(conflict_id)?;
+        }
+        let fence = self
+            .store
+            .work_body_conflict_fence(workspace_id, work_key)
+            .await?
+            .ok_or(Error::NotFound)?;
+        if expected_conflict_id.is_some_and(|expected| fence.conflict_id != expected) {
+            return Err(Error::Conflict);
+        }
+
+        let library = self.store.library(workspace_id)?;
+        let catalog = library.catalog();
+        let resolved_work_id = catalog
+            .lookup_work_id_by_key(work_key)
+            .await
+            .map_err(subscriptions::catalog_error)?;
+
+        match resolution {
+            WorkBodyConflictResolution::KeepUserBody { work_item_id } => {
+                store::uuid(&work_item_id)?;
+                if fence
+                    .work_item_id
+                    .as_deref()
+                    .is_some_and(|expected| expected != work_item_id)
+                    || resolved_work_id
+                        .as_deref()
+                        .is_some_and(|expected| expected != work_item_id)
+                {
+                    return Err(Error::Conflict);
+                }
+                let work_item = library
+                    .get(work_item_id.clone())
+                    .await
+                    .map_err(subscriptions::catalog_error)?;
+                let item_work_key = work_item
+                    .properties
+                    .get(EXTERNAL_ID_PROPERTY)
+                    .and_then(serde_json::Value::as_str);
+                if !work_item.summary.alive
+                    || !work_item.summary.types.iter().any(|t| t == WORK_TYPE)
+                    || item_work_key != Some(work_key)
+                {
+                    return Err(Error::Conflict);
+                }
+                catalog
+                    .patch_work_metadata(
+                        &work_item_id,
+                        &trove_core::library::catalog::projection::WorkMetadataPatch {
+                            lock_fields: vec!["body".into(), "summary".into()],
+                            ..Default::default()
+                        },
+                        None,
+                        None,
+                    )
+                    .await
+                    .map_err(subscriptions::catalog_error)?;
+            }
+            WorkBodyConflictResolution::AcceptProviderBody {
+                unlock_locked_fields,
+            } => {
+                if let Some(work_id) = resolved_work_id.or_else(|| fence.work_item_id.clone()) {
+                    let work_item = library
+                        .get(work_id.clone())
+                        .await
+                        .map_err(subscriptions::catalog_error)?;
+                    if work_item.summary.alive {
+                        let locked = facts::read_locked_fields(&work_item);
+                        let body_locked = facts::is_field_locked(&locked, "body");
+                        let summary_locked = facts::is_field_locked(&locked, "summary");
+                        if body_locked || summary_locked {
+                            if !unlock_locked_fields {
+                                return Err(Error::Conflict);
+                            }
+                            let mut to_unlock = Vec::new();
+                            if body_locked {
+                                to_unlock.push("body".into());
+                            }
+                            if summary_locked {
+                                to_unlock.push("summary".into());
+                            }
+                            catalog
+                                .patch_work_metadata(
+                                    &work_id,
+                                    &trove_core::library::catalog::projection::WorkMetadataPatch {
+                                        unlock_fields: to_unlock,
+                                        ..Default::default()
+                                    },
+                                    None,
+                                    None,
+                                )
+                                .await
+                                .map_err(subscriptions::catalog_error)?;
+                        }
+                    }
+                }
+            }
+        }
+
+        let affected = self
+            .store
+            .clear_work_body_conflict_atomically(workspace_id, work_key, &fence.conflict_id)
+            .await?
+            .ok_or(Error::Conflict)?;
+        self.wake_after_body_conflict_resolution(&affected).await;
+        Ok(affected)
+    }
+
+    pub(crate) async fn wake_after_body_conflict_resolution(&self, affected_commands: &[String]) {
+        for command_id in affected_commands {
+            if let Ok(binding) = self.store.binding(command_id).await
+                && binding.request.incremental.is_none()
+            {
+                enqueue_projection_repair_after(
+                    &self.projection_repair_queue,
+                    &self.projection_repair_wake,
+                    command_id.clone(),
+                    Duration::ZERO,
+                );
+            }
+        }
+        self.wake_subscription_scheduler();
+    }
+
     async fn repair_pending_projections_detailed(
         &self,
         command_id: Option<&str>,
@@ -4368,5 +4542,7 @@ mod resume_drain_tests {
     }
 }
 
+#[cfg(all(test, unix))]
+mod body_conflict_recovery_tests;
 #[cfg(all(test, unix))]
 mod retry_repair_tests;
