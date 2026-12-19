@@ -957,6 +957,14 @@ fn wire_subscription_entry_to_row(entry: SubscriptionEntry) -> Result<Subscripti
     })
 }
 
+fn quarantined_from_skip_counts(skips: &[api::DiscoverySkip]) -> u64 {
+    skips
+        .iter()
+        .filter(|s| s.reason.and_then(|r| r.as_known()) == Some(api::SkipReason::Quarantined))
+        .map(|s| s.count)
+        .sum()
+}
+
 fn wire_run_now_receipt_to_state(receipt: RunSubscriptionNowReceipt) -> RunNowState {
     match receipt.status.as_str() {
         "accepted" => RunNowState::Accepted {
@@ -967,15 +975,23 @@ fn wire_run_now_receipt_to_state(receipt: RunSubscriptionNowReceipt) -> RunNowSt
             request_id: receipt.command_id,
             run_command_id: receipt.run_command_id,
         },
-        "deferred" => RunNowState::Deferred {
-            request_id: receipt.command_id,
-            reason: receipt
-                .deferred_reason
-                .unwrap_or(receipt.reason),
-            blocking_run_id: receipt.blocking_run_command_id,
-            earliest_at_ms: receipt.earliest_at_ms.or(receipt.deferred_until_ms),
-            pending_wakeup: receipt.pending,
-        },
+        "deferred" => {
+            // Preserve server-returned original `pending_command_id` on duplicate RunNow clicks
+            // while busy so withdraw and auto-wakeup stay bound to the authoritative wakeup (C02).
+            let pending_request_id = receipt
+                .pending_command_id
+                .filter(|id| !id.trim().is_empty())
+                .or_else(|| receipt.pending.then(|| receipt.command_id.clone()));
+            let pending_wakeup = receipt.pending || pending_request_id.is_some();
+            RunNowState::Deferred {
+                request_id: receipt.command_id,
+                reason: receipt.deferred_reason.unwrap_or(receipt.reason),
+                blocking_run_id: receipt.blocking_run_command_id,
+                earliest_at_ms: receipt.earliest_at_ms.or(receipt.deferred_until_ms),
+                pending_wakeup,
+                pending_request_id,
+            }
+        }
         "cancelled" => RunNowState::Cancelled {
             request_id: receipt.command_id,
         },
@@ -1242,10 +1258,12 @@ fn wire_job_to_row(node_id: &str, job: Job) -> JobRowState {
         targets: BTreeMap::new(),
         next_target_cursor: None,
         has_more_targets: true,
-        supports_pause: state == ObservedJobState::Running,
-        supports_resume: state == ObservedJobState::Paused,
+        supports_pause: job.can_pause,
+        supports_resume: job.can_resume,
         supports_cancel: !state.is_terminal(),
         supports_retry: state == ObservedJobState::Failed,
+        server_can_pause: Some(job.can_pause),
+        server_can_resume: Some(job.can_resume),
         error_id: job.error_id,
     }
 }
@@ -1284,6 +1302,7 @@ fn wire_job_progress_to_view(
         Some(TaskState::Failed) => ObservedJobState::Failed,
         _ => match frame.durable_state.and_then(|d| d.as_known()) {
             Some(DurableJobState::Pending) => ObservedJobState::Pending,
+            Some(DurableJobState::Running) => ObservedJobState::Running,
             Some(DurableJobState::Paused) => ObservedJobState::Paused,
             Some(DurableJobState::Completed) => ObservedJobState::Succeeded,
             Some(DurableJobState::Cancelled) => ObservedJobState::Cancelled,
@@ -1823,16 +1842,19 @@ pub async fn execute_subscription_work<B: ManagementBackend>(
                     let runs = hist
                         .runs
                         .into_iter()
-                        .map(|r| SettledRunSummary {
-                            command_id: r.command_id,
-                            started_at_ms: r.started_at_ms,
-                            finished_at_ms: r.finished_at_ms,
-                            state: r.state,
-                            published: r.published,
-                            failed: r.failed,
-                            skipped: r.skipped,
-                            projection_quarantined: 0,
-                            diagnostic_label: r.diagnostic_label,
+                        .map(|r| {
+                            let projection_quarantined = quarantined_from_skip_counts(&r.skip_counts);
+                            SettledRunSummary {
+                                command_id: r.command_id,
+                                started_at_ms: r.started_at_ms,
+                                finished_at_ms: r.finished_at_ms,
+                                state: r.state,
+                                published: r.published,
+                                failed: r.failed,
+                                skipped: r.skipped,
+                                projection_quarantined,
+                                diagnostic_label: r.diagnostic_label,
+                            }
                         })
                         .collect();
                     SubscriptionOpsReply::SubscriptionRunsLoaded {
@@ -1850,12 +1872,19 @@ pub async fn execute_subscription_work<B: ManagementBackend>(
             workspace_id,
             provider_id,
             subscription_id,
+            attempt,
             ..
         } => {
-            // Find the updated subscription entry in its provider group so Plane 2/4
-            // (`next_check_at_ms`, `next_run_at_ms`, `blocked_reason`, `last_settled_run`,
-            // `settled_quarantine_count`) update cleanly without touching Plane 1 `draft` config.
+            if attempt > 0 {
+                let backoff_ms = 25u64.saturating_mul(u64::from(attempt.min(4)));
+                rust_runtime::sleep(Duration::from_millis(backoff_ms)).await;
+            }
+            // Find the updated subscription entry in its provider group WITH `include_summary: true`
+            // so server-authoritative `last_settled_run`, `projection_quarantined`,
+            // `settled_quarantine_count`, and next run schedule update cleanly without clobbering
+            // Plane 1 dirty drafts (C01/F04).
             let mut matched_row: Option<SubscriptionRowState> = None;
+            let mut last_run_quarantine: Option<(String, u64)> = None;
             let mut after = String::new();
             for _ in 0..32 {
                 match backend
@@ -1864,6 +1893,7 @@ pub async fn execute_subscription_work<B: ManagementBackend>(
                         provider: Some(provider_id.clone()),
                         after: after.clone(),
                         limit: 128,
+                        include_summary: true,
                         ..Default::default()
                     })
                     .await
@@ -1876,6 +1906,13 @@ pub async fn execute_subscription_work<B: ManagementBackend>(
                                 .map(|k| k.item_id.as_str())
                                 .unwrap_or_default();
                             if id == subscription_id {
+                                if let Some(lr) = entry.last_run.as_option() {
+                                    last_run_quarantine = Some((
+                                        lr.command_id.clone(),
+                                        lr.projection_quarantined
+                                            .max(quarantined_from_skip_counts(&lr.skip_counts)),
+                                    ));
+                                }
                                 if let Ok(row) = wire_subscription_entry_to_row(entry) {
                                     matched_row = Some(row);
                                 }
@@ -1896,7 +1933,12 @@ pub async fn execute_subscription_work<B: ManagementBackend>(
                 }
             }
 
-            let run_history = match backend
+            let settled_run_quarantine: Option<(String, u64)> = matched_row
+                .as_ref()
+                .and_then(|row| row.last_settled_run.as_ref())
+                .map(|r| (r.command_id.clone(), r.projection_quarantined));
+
+            let run_history: Vec<SettledRunSummary> = match backend
                 .list_subscription_runs(SubscriptionHistoryRequest {
                     key: Some(SubscriptionKey {
                         workspace_id,
@@ -1914,16 +1956,30 @@ pub async fn execute_subscription_work<B: ManagementBackend>(
                 Ok(hist) => hist
                     .runs
                     .into_iter()
-                    .map(|r| SettledRunSummary {
-                        command_id: r.command_id,
-                        started_at_ms: r.started_at_ms,
-                        finished_at_ms: r.finished_at_ms,
-                        state: r.state,
-                        published: r.published,
-                        failed: r.failed,
-                        skipped: r.skipped,
-                        projection_quarantined: 0,
-                        diagnostic_label: r.diagnostic_label,
+                    .map(|r| {
+                        let mut projection_quarantined =
+                            quarantined_from_skip_counts(&r.skip_counts);
+                        if let Some((ref cmd, q)) = settled_run_quarantine
+                            && *cmd == r.command_id
+                        {
+                            projection_quarantined = projection_quarantined.max(q);
+                        }
+                        if let Some((ref cmd, q)) = last_run_quarantine
+                            && *cmd == r.command_id
+                        {
+                            projection_quarantined = projection_quarantined.max(q);
+                        }
+                        SettledRunSummary {
+                            command_id: r.command_id,
+                            started_at_ms: r.started_at_ms,
+                            finished_at_ms: r.finished_at_ms,
+                            state: r.state,
+                            published: r.published,
+                            failed: r.failed,
+                            skipped: r.skipped,
+                            projection_quarantined,
+                            diagnostic_label: r.diagnostic_label,
+                        }
                     })
                     .collect(),
                 Err(_) => Vec::new(),
@@ -1940,16 +1996,29 @@ pub async fn execute_subscription_work<B: ManagementBackend>(
                 blocked_reason,
                 last_settled_run,
                 settled_quarantine_count,
+                active_run_command_id,
             ) = match matched_row {
-                Some(row) => (
-                    Some(row.revision),
-                    Some(Box::new(row.draft)),
-                    row.next_check_at_ms,
-                    row.blocked_reason,
-                    row.last_settled_run.or(fallback_settled),
-                    row.settled_quarantine_count,
-                ),
-                None => (None, None, None, None, fallback_settled, 0),
+                Some(row) => {
+                    let settled = row.last_settled_run.or(fallback_settled);
+                    let settled_q = row
+                        .settled_quarantine_count
+                        .max(settled.as_ref().map_or(0, |r| r.projection_quarantined));
+                    (
+                        Some(row.revision),
+                        Some(Box::new(row.draft)),
+                        row.next_check_at_ms,
+                        row.blocked_reason,
+                        settled,
+                        settled_q,
+                        row.active_run_command_id,
+                    )
+                }
+                None => {
+                    let settled_q = fallback_settled
+                        .as_ref()
+                        .map_or(0, |r| r.projection_quarantined);
+                    (None, None, None, None, fallback_settled, settled_q, None)
+                }
             };
 
             SubscriptionOpsReply::SubscriptionStatsRefreshed {
@@ -1961,6 +2030,7 @@ pub async fn execute_subscription_work<B: ManagementBackend>(
                 last_settled_run,
                 settled_quarantine_count,
                 run_history,
+                active_run_command_id,
             }
         }
     }
@@ -2100,7 +2170,7 @@ pub async fn execute_route_work<B: ManagementBackend>(
             let effective_route = route.filter(|r| *r != RouteChoiceValue::Inherit);
             let inherit = effective_route.is_none();
             let mutation = Mutation {
-                command_id: format!("route-override-{}", uuid::Uuid::now_v7()),
+                command_id: uuid::Uuid::now_v7().to_string(),
                 expected_revision,
                 record: Some(Record {
                     revision: expected_revision,
@@ -2393,6 +2463,7 @@ impl<B: ManagementBackend> ManagementOpsDriver<B> {
                                 };
                                 use futures::StreamExt;
                                 let mut last_status: Option<ObservationLifecycleStatus> = None;
+                                let mut last_state: Option<ObservedJobState> = None;
                                 loop {
                                     tokio::select! {
                                         biased;
@@ -2403,6 +2474,7 @@ impl<B: ManagementBackend> ManagementOpsDriver<B> {
                                                     let (obs_status, progress, targets) =
                                                         wire_job_progress_to_view(frame);
                                                     last_status = Some(obs_status);
+                                                    last_state = Some(progress.state);
                                                     let _ = engine
                                                         .dispatch(ActivityIntent::ReceiveProgressFrame {
                                                             key: watch_key.clone(),
@@ -2412,19 +2484,37 @@ impl<B: ManagementBackend> ManagementOpsDriver<B> {
                                                         .await;
                                                 }
                                                 None => {
-                                                    // Distinguish normal observation completion
-                                                    // (`Completed` / `InactiveUnobserved`) from
-                                                    // unexpected disconnect during `Live` (P1-13)!
+                                                    // Distinguish genuine non-active completion
+                                                    // (`Completed`, or `InactiveUnobserved` on a
+                                                    // Paused/terminal job) from `InactiveUnobserved`
+                                                    // on an actively Running/Draining/Unobserved
+                                                    // delegated run (D03/P1-13)!
+                                                    let clean_inactive_eof = matches!(
+                                                        last_status,
+                                                        Some(ObservationLifecycleStatus::InactiveUnobserved)
+                                                    ) && last_state.is_some_and(|st| {
+                                                        !st.is_active()
+                                                            && st != ObservedJobState::Unobserved
+                                                    });
                                                     match last_status {
-                                                        Some(
-                                                            status @ (ObservationLifecycleStatus::Completed
-                                                            | ObservationLifecycleStatus::InactiveUnobserved),
-                                                        ) => {
+                                                        Some(ObservationLifecycleStatus::Completed) => {
                                                             let _ = engine
                                                                 .dispatch(
                                                                     ActivityIntent::StreamCompleted {
                                                                         key: watch_key,
-                                                                        status,
+                                                                        status: ObservationLifecycleStatus::Completed,
+                                                                    },
+                                                                )
+                                                                .await;
+                                                        }
+                                                        Some(ObservationLifecycleStatus::InactiveUnobserved)
+                                                            if clean_inactive_eof =>
+                                                        {
+                                                            let _ = engine
+                                                                .dispatch(
+                                                                    ActivityIntent::StreamCompleted {
+                                                                        key: watch_key,
+                                                                        status: ObservationLifecycleStatus::InactiveUnobserved,
                                                                     },
                                                                 )
                                                                 .await;
@@ -3677,6 +3767,8 @@ mod tests {
                 let mut map = self.jobs.lock().unwrap();
                 map.get_mut(&req.command_id).map(|job| {
                     job.state = "running".into();
+                    job.can_pause = true;
+                    job.can_resume = false;
                     job.revision = Some(job.revision.unwrap_or(1).saturating_add(1));
                     job.clone()
                 })
@@ -4208,6 +4300,8 @@ mod tests {
                 workspace_id: "ws-1".into(),
                 provider_id: "provider-a".into(),
                 state: "paused".into(),
+                can_pause: false,
+                can_resume: true,
                 revision: Some(2),
                 attempt: Some(1),
                 ..Default::default()
@@ -4273,6 +4367,8 @@ mod tests {
                 workspace_id: "ws-1".into(),
                 provider_id: "provider-a".into(),
                 subscription_id: "sub-stats".into(),
+                target_run_command_id: None,
+                attempt: 0,
             },
         )
         .await;
@@ -4542,6 +4638,1787 @@ mod tests {
         let row = &sub_after.groups[0].entries[0];
         assert_eq!(row.active_run_command_id.as_deref(), Some("run-2"));
         assert!(row.can_cancel_active_job);
+
+        driver.close().await.unwrap();
+    }
+
+    // ========================================================================
+    // Remediation Regression Suite (Live Management Ops Driver)
+    // ========================================================================
+
+    #[tokio::test]
+    async fn management_driver_route_override_uses_canonical_uuid_and_paid_preview_never_falls_back_to_direct() {
+        struct StrictRouteBackend {
+            routes: Mutex<BTreeMap<String, Record>>,
+            mutation_command_ids: Mutex<Vec<String>>,
+            preview_routes: Mutex<Vec<Option<RouteChoice>>>,
+        }
+
+        impl ManagementBackend for StrictRouteBackend {
+            fn list_provider_groups(
+                &self,
+                _req: ListSubscriptionProviderGroupsRequest,
+            ) -> BoxFuture<'_, Result<api::SubscriptionProviderGroups, ConnectError>> {
+                Box::pin(async { Ok(api::SubscriptionProviderGroups::default()) })
+            }
+            fn list_subscriptions(
+                &self,
+                _req: ListSubscriptionsRequest,
+            ) -> BoxFuture<'_, Result<api::SubscriptionEntries, ConnectError>> {
+                Box::pin(async { Ok(api::SubscriptionEntries::default()) })
+            }
+            fn ensure_subscription(
+                &self,
+                _req: EnsureSubscriptionRequest,
+            ) -> BoxFuture<'_, Result<SubscriptionEntry, ConnectError>> {
+                Box::pin(async { Err(ConnectError::unimplemented("stub")) })
+            }
+            fn update_subscription(
+                &self,
+                _req: UpdateSubscriptionRequest,
+            ) -> BoxFuture<'_, Result<SubscriptionEntry, ConnectError>> {
+                Box::pin(async { Err(ConnectError::unimplemented("stub")) })
+            }
+            fn set_subscription_enabled(
+                &self,
+                _req: SetSubscriptionEnabledRequest,
+            ) -> BoxFuture<'_, Result<SubscriptionEntry, ConnectError>> {
+                Box::pin(async { Err(ConnectError::unimplemented("stub")) })
+            }
+            fn run_subscription_now(
+                &self,
+                _req: RunSubscriptionNowRequest,
+            ) -> BoxFuture<'_, Result<RunSubscriptionNowReceipt, ConnectError>> {
+                Box::pin(async { Err(ConnectError::unimplemented("stub")) })
+            }
+            fn preview_paid_subscriptions(
+                &self,
+                req: PaidSubscriptionPreviewRequest,
+            ) -> BoxFuture<'_, Result<PaidSubscriptionPreview, ConnectError>> {
+                let wire_route = req.route.into_option();
+                self.preview_routes.lock().unwrap().push(wire_route.clone());
+                // Real server rejects empty route when provider/account has no route rather than
+                // auto-falling back to Direct!
+                Box::pin(async move {
+                    if wire_route.is_none() {
+                        return Err(ConnectError::failed_precondition(
+                            "no effective route configured; direct fallback is forbidden",
+                        ));
+                    }
+                    Ok(PaidSubscriptionPreview {
+                        preview_id: "pv-1".into(),
+                        workspace_id: req.workspace_id,
+                        provider: req.provider,
+                        account_id: req.account_id,
+                        complete: true,
+                        ..Default::default()
+                    })
+                })
+            }
+            fn apply_paid_subscription_sync(
+                &self,
+                _req: ApplyPaidSubscriptionSyncRequest,
+            ) -> BoxFuture<'_, Result<ApplyPaidSubscriptionSyncReceipt, ConnectError>> {
+                Box::pin(async { Err(ConnectError::unimplemented("stub")) })
+            }
+            fn list_subscription_runs(
+                &self,
+                _req: SubscriptionHistoryRequest,
+            ) -> BoxFuture<'_, Result<api::SubscriptionHistory, ConnectError>> {
+                Box::pin(async { Ok(api::SubscriptionHistory::default()) })
+            }
+            fn list_routes(&self) -> BoxFuture<'_, Result<RouteList, ConnectError>> {
+                Box::pin(async {
+                    Ok(RouteList {
+                        nodes: vec![api::RouteNode {
+                            id: "node-2".into(),
+                            name: "Node 2".into(),
+                            enabled: true,
+                            ..Default::default()
+                        }],
+                        pools: vec![api::RoutePool {
+                            id: "pool-east".into(),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    })
+                })
+            }
+            fn enable_route(&self, _req: RouteEnable) -> BoxFuture<'_, Result<(), ConnectError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn put_route_pool(&self, _req: RoutePool) -> BoxFuture<'_, Result<(), ConnectError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn import_routes(&self, _req: RouteImport) -> BoxFuture<'_, Result<(), ConnectError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn subscribe_routes(
+                &self,
+                _req: RouteSubscribe,
+            ) -> BoxFuture<'_, Result<(), ConnectError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn refresh_routes(&self, _req: RouteRefresh) -> BoxFuture<'_, Result<(), ConnectError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn list_jobs(&self, _req: JobPage) -> BoxFuture<'_, Result<api::Jobs, ConnectError>> {
+                Box::pin(async { Ok(api::Jobs::default()) })
+            }
+            fn get_job(&self, _req: JobKey) -> BoxFuture<'_, Result<Job, ConnectError>> {
+                Box::pin(async { Err(ConnectError::not_found("stub")) })
+            }
+            fn pause_job(&self, _req: JobKey) -> BoxFuture<'_, Result<Job, ConnectError>> {
+                Box::pin(async { Err(ConnectError::unimplemented("stub")) })
+            }
+            fn resume_job(&self, _req: JobKey) -> BoxFuture<'_, Result<Job, ConnectError>> {
+                Box::pin(async { Err(ConnectError::unimplemented("stub")) })
+            }
+            fn cancel_job(&self, _req: JobKey) -> BoxFuture<'_, Result<Job, ConnectError>> {
+                Box::pin(async { Err(ConnectError::unimplemented("stub")) })
+            }
+            fn list_job_targets(
+                &self,
+                _req: ListJobTargetsRequest,
+            ) -> BoxFuture<'_, Result<api::ListJobTargetsResponse, ConnectError>> {
+                Box::pin(async { Ok(api::ListJobTargetsResponse::default()) })
+            }
+            fn list_job_results(
+                &self,
+                _req: MappingPage,
+            ) -> BoxFuture<'_, Result<JobResults, ConnectError>> {
+                Box::pin(async { Ok(JobResults::default()) })
+            }
+            fn watch_job_progress(
+                &self,
+                _req: JobKey,
+            ) -> BoxFuture<
+                '_,
+                Result<BoxStream<'static, Result<JobProgress, ConnectError>>, ConnectError>,
+            > {
+                Box::pin(async { Err(ConnectError::not_found("stub")) })
+            }
+            fn get_status_digest(
+                &self,
+                _req: StatusDigestRequest,
+            ) -> BoxFuture<'_, Result<StatusDigest, ConnectError>> {
+                Box::pin(async { Ok(StatusDigest::default()) })
+            }
+            fn get_subscription_capabilities(
+                &self,
+                _req: SubscriptionCapabilitiesRequest,
+            ) -> BoxFuture<'_, Result<SubscriptionCapabilities, ConnectError>> {
+                Box::pin(async { Ok(SubscriptionCapabilities::default()) })
+            }
+            fn lookup_remote(&self, req: RemoteKey) -> BoxFuture<'_, Result<Record, ConnectError>> {
+                let found = self.routes.lock().unwrap().get(&req.provider).cloned();
+                Box::pin(async move { found.ok_or_else(|| ConnectError::not_found("missing")) })
+            }
+            fn mutate(&self, req: Mutation) -> BoxFuture<'_, Result<Receipt, ConnectError>> {
+                // Enforce the EXACT canonical UUID validation `trove-management` runs!
+                if uuid::Uuid::parse_str(&req.command_id).is_err() {
+                    return Box::pin(async move {
+                        Err(ConnectError::invalid_argument(format!(
+                            "command_id `{}` is not a valid canonical UUID",
+                            req.command_id
+                        )))
+                    });
+                }
+                self.mutation_command_ids
+                    .lock()
+                    .unwrap()
+                    .push(req.command_id.clone());
+                let mut rec = req.record.into_option().unwrap();
+                rec.revision = req.expected_revision + 1;
+                if let Some(record::Value::SubscriptionProviderRoute(ref v)) = rec.value {
+                    self.routes
+                        .lock()
+                        .unwrap()
+                        .insert(v.provider.clone(), rec.clone());
+                }
+                Box::pin(async move {
+                    Ok(Receipt {
+                        command_id: req.command_id,
+                        record: Some(rec).into(),
+                        ..Default::default()
+                    })
+                })
+            }
+            fn list_records(&self, _req: Page) -> BoxFuture<'_, Result<Records, ConnectError>> {
+                let recs: Vec<Record> = self.routes.lock().unwrap().values().cloned().collect();
+                Box::pin(async move {
+                    Ok(Records {
+                        records: recs,
+                        next: String::new(),
+                        ..Default::default()
+                    })
+                })
+            }
+        }
+
+        let backend = StrictRouteBackend {
+            routes: Mutex::new(BTreeMap::new()),
+            mutation_command_ids: Mutex::new(Vec::new()),
+            preview_routes: Mutex::new(Vec::new()),
+        };
+
+        // 1. Set node override -> succeeds with canonical UUID!
+        let r1 = execute_route_work(
+            &backend,
+            RouteOpsWork::PersistProviderRouteOverride {
+                node_id: "node-1".into(),
+                workspace_id: "ws-1".into(),
+                provider_id: "provider-a".into(),
+                route: Some(RouteChoiceValue::Node {
+                    node_id: "node-2".into(),
+                }),
+            },
+        )
+        .await;
+        assert_eq!(
+            r1,
+            RouteOpsReply::ProviderRouteOverridePersisted {
+                provider_id: "provider-a".into(),
+                route: Some(RouteChoiceValue::Node {
+                    node_id: "node-2".into(),
+                }),
+            }
+        );
+
+        // 2. Switch to pool override -> succeeds with canonical UUID!
+        let r2 = execute_route_work(
+            &backend,
+            RouteOpsWork::PersistProviderRouteOverride {
+                node_id: "node-1".into(),
+                workspace_id: "ws-1".into(),
+                provider_id: "provider-a".into(),
+                route: Some(RouteChoiceValue::Pool {
+                    pool_id: "pool-east".into(),
+                }),
+            },
+        )
+        .await;
+        assert_eq!(
+            r2,
+            RouteOpsReply::ProviderRouteOverridePersisted {
+                provider_id: "provider-a".into(),
+                route: Some(RouteChoiceValue::Pool {
+                    pool_id: "pool-east".into(),
+                }),
+            }
+        );
+
+        // 3. Clear override (None -> inherit) -> succeeds with canonical UUID!
+        let r3 = execute_route_work(
+            &backend,
+            RouteOpsWork::PersistProviderRouteOverride {
+                node_id: "node-1".into(),
+                workspace_id: "ws-1".into(),
+                provider_id: "provider-a".into(),
+                route: None,
+            },
+        )
+        .await;
+        assert_eq!(
+            r3,
+            RouteOpsReply::ProviderRouteOverridePersisted {
+                provider_id: "provider-a".into(),
+                route: None,
+            }
+        );
+
+        // 4. Reopen/list routes reflects cleared override cleanly!
+        let listed = execute_route_work(
+            &backend,
+            RouteOpsWork::ListRoutes {
+                node_id: "node-1".into(),
+                workspace_id: "ws-1".into(),
+            },
+        )
+        .await;
+        match listed {
+            RouteOpsReply::RoutesLoaded {
+                provider_overrides, ..
+            } => {
+                assert_eq!(
+                    provider_overrides
+                        .as_ref()
+                        .and_then(|m| m.get("provider-a")),
+                    None
+                );
+            }
+            other => panic!("expected RoutesLoaded, got {other:?}"),
+        }
+
+        // All 3 mutations used strictly canonical UUIDs (zero `"route-override-"` prefixes)!
+        {
+            let cmd_ids = backend.mutation_command_ids.lock().unwrap();
+            assert_eq!(cmd_ids.len(), 3);
+            for id in cmd_ids.iter() {
+                assert!(uuid::Uuid::parse_str(id).is_ok());
+                assert!(!id.starts_with("route-override-"));
+            }
+        }
+
+        // 5. Empty-route (`RouteChoiceValue::Inherit`) paid-sync preview MUST NOT auto-fallback to Direct!
+        let preview_reply = execute_subscription_work(
+            &backend,
+            SubscriptionOpsWork::PreviewPaidSync {
+                workspace_id: "ws-1".into(),
+                provider_id: "provider-a".into(),
+                account_id: "acct-1".into(),
+                route: RouteChoiceValue::Inherit,
+            },
+        )
+        .await;
+        assert!(matches!(
+            preview_reply,
+            SubscriptionOpsReply::Failed { ref error, .. }
+                if error.code == crate::error::UiErrorCode::FailedPrecondition
+        ));
+        assert_eq!(
+            *backend.preview_routes.lock().unwrap(),
+            vec![None],
+            "Inherit route MUST pass None on wire and NEVER auto-fallback to Direct"
+        );
+    }
+
+    #[tokio::test]
+    async fn management_driver_deferred_duplicate_run_now_preserves_original_pending_id_for_withdraw_and_wakeup() {
+        struct DeferredRunNowBackend {
+            pending_cmd: Mutex<Option<String>>,
+            woken_run_id: Mutex<Option<String>>,
+            requests_seen: Mutex<Vec<(String, bool, bool, bool)>>,
+        }
+
+        impl ManagementBackend for DeferredRunNowBackend {
+            fn list_provider_groups(
+                &self,
+                _req: ListSubscriptionProviderGroupsRequest,
+            ) -> BoxFuture<'_, Result<api::SubscriptionProviderGroups, ConnectError>> {
+                Box::pin(async {
+                    Ok(api::SubscriptionProviderGroups {
+                        node_id: "node-1".into(),
+                        workspace_id: "ws-1".into(),
+                        groups: vec![SubscriptionProviderGroup {
+                            provider: "provider-a".into(),
+                            label: "Provider A".into(),
+                            plugin_available: true,
+                            authorized: true,
+                            subscription_count: 1,
+                            route_ready: true,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    })
+                })
+            }
+            fn list_subscriptions(
+                &self,
+                _req: ListSubscriptionsRequest,
+            ) -> BoxFuture<'_, Result<api::SubscriptionEntries, ConnectError>> {
+                let draft = SubscriptionDraft {
+                    kind: SubscriptionKind::PublicIdentity,
+                    title: "Busy Creator".into(),
+                    external_id: ExternalId {
+                        namespace: "creator".into(),
+                        value: "busy-1".into(),
+                    },
+                    source_provider: "provider-a".into(),
+                    config: SubscriptionConfig {
+                        enabled: true,
+                        interval_secs: 3600,
+                        filters: SubscriptionFilters::default(),
+                        route_policy: SubscriptionRoute::Direct,
+                        execution_node_id: "node-1".into(),
+                        parent_item_id: None,
+                        account_ref: None,
+                        initial_window: None,
+                    },
+                };
+                Box::pin(async move {
+                    Ok(api::SubscriptionEntries {
+                        entries: vec![SubscriptionEntry {
+                            key: SubscriptionKey {
+                                workspace_id: "ws-1".into(),
+                                item_id: "sub-busy".into(),
+                                ..Default::default()
+                            }
+                            .into(),
+                            draft_json: serde_json::to_vec(&draft).unwrap(),
+                            revision: 3,
+                            active_run_command_id: Some("blocking-run-1".into()),
+                            ..Default::default()
+                        }],
+                        next: String::new(),
+                        ..Default::default()
+                    })
+                })
+            }
+            fn ensure_subscription(
+                &self,
+                _req: EnsureSubscriptionRequest,
+            ) -> BoxFuture<'_, Result<SubscriptionEntry, ConnectError>> {
+                Box::pin(async { Err(ConnectError::unimplemented("stub")) })
+            }
+            fn update_subscription(
+                &self,
+                _req: UpdateSubscriptionRequest,
+            ) -> BoxFuture<'_, Result<SubscriptionEntry, ConnectError>> {
+                Box::pin(async { Err(ConnectError::unimplemented("stub")) })
+            }
+            fn set_subscription_enabled(
+                &self,
+                _req: SetSubscriptionEnabledRequest,
+            ) -> BoxFuture<'_, Result<SubscriptionEntry, ConnectError>> {
+                Box::pin(async { Err(ConnectError::unimplemented("stub")) })
+            }
+            fn run_subscription_now(
+                &self,
+                req: RunSubscriptionNowRequest,
+            ) -> BoxFuture<'_, Result<RunSubscriptionNowReceipt, ConnectError>> {
+                // Exact mirror of `crates/trove-management/src/store/subscriptions/manual.rs#L388`!
+                self.requests_seen.lock().unwrap().push((
+                    req.command_id.clone(),
+                    req.defer,
+                    req.query,
+                    req.cancel,
+                ));
+                let mut pending = self.pending_cmd.lock().unwrap();
+                let woken = self.woken_run_id.lock().unwrap().clone();
+                let receipt = if req.cancel {
+                    assert_eq!(
+                        pending.as_deref(),
+                        Some(req.command_id.as_str()),
+                        "withdraw MUST target the server-returned original pending_request_id"
+                    );
+                    *pending = None;
+                    RunSubscriptionNowReceipt {
+                        command_id: req.command_id,
+                        status: "cancelled".into(),
+                        ..Default::default()
+                    }
+                } else if req.query {
+                    if let Some(run_id) = woken {
+                        assert_eq!(
+                            pending.as_deref(),
+                            Some(req.command_id.as_str()),
+                            "auto-wakeup query MUST use the original pending_request_id"
+                        );
+                        *pending = None;
+                        RunSubscriptionNowReceipt {
+                            command_id: req.command_id,
+                            status: "accepted".into(),
+                            run_command_id: run_id,
+                            ..Default::default()
+                        }
+                    } else {
+                        RunSubscriptionNowReceipt {
+                            command_id: req.command_id,
+                            status: "deferred".into(),
+                            reason: "conflicting_run".into(),
+                            blocking_run_command_id: Some("blocking-run-1".into()),
+                            pending: true,
+                            ..Default::default()
+                        }
+                    }
+                } else if let Some(existing) = pending.clone() {
+                    // Duplicate RunNow click while pending wakeup already exists!
+                    RunSubscriptionNowReceipt {
+                        command_id: req.command_id,
+                        status: "deferred".into(),
+                        reason: "pending_check".into(),
+                        deferred_reason: Some("pending_check".into()),
+                        blocking_run_command_id: Some("blocking-run-1".into()),
+                        pending: false,
+                        pending_command_id: Some(existing),
+                        ..Default::default()
+                    }
+                } else {
+                    *pending = Some(req.command_id.clone());
+                    RunSubscriptionNowReceipt {
+                        command_id: req.command_id,
+                        status: "deferred".into(),
+                        reason: "conflicting_run".into(),
+                        deferred_reason: Some("conflicting_run".into()),
+                        blocking_run_command_id: Some("blocking-run-1".into()),
+                        pending: true,
+                        ..Default::default()
+                    }
+                };
+                Box::pin(async move { Ok(receipt) })
+            }
+            fn preview_paid_subscriptions(
+                &self,
+                _req: PaidSubscriptionPreviewRequest,
+            ) -> BoxFuture<'_, Result<PaidSubscriptionPreview, ConnectError>> {
+                Box::pin(async { Err(ConnectError::unimplemented("stub")) })
+            }
+            fn apply_paid_subscription_sync(
+                &self,
+                _req: ApplyPaidSubscriptionSyncRequest,
+            ) -> BoxFuture<'_, Result<ApplyPaidSubscriptionSyncReceipt, ConnectError>> {
+                Box::pin(async { Err(ConnectError::unimplemented("stub")) })
+            }
+            fn list_subscription_runs(
+                &self,
+                _req: SubscriptionHistoryRequest,
+            ) -> BoxFuture<'_, Result<api::SubscriptionHistory, ConnectError>> {
+                Box::pin(async { Ok(api::SubscriptionHistory::default()) })
+            }
+            fn list_routes(&self) -> BoxFuture<'_, Result<RouteList, ConnectError>> {
+                Box::pin(async { Ok(RouteList::default()) })
+            }
+            fn enable_route(&self, _req: RouteEnable) -> BoxFuture<'_, Result<(), ConnectError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn put_route_pool(&self, _req: RoutePool) -> BoxFuture<'_, Result<(), ConnectError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn import_routes(&self, _req: RouteImport) -> BoxFuture<'_, Result<(), ConnectError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn subscribe_routes(
+                &self,
+                _req: RouteSubscribe,
+            ) -> BoxFuture<'_, Result<(), ConnectError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn refresh_routes(&self, _req: RouteRefresh) -> BoxFuture<'_, Result<(), ConnectError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn list_jobs(&self, _req: JobPage) -> BoxFuture<'_, Result<api::Jobs, ConnectError>> {
+                Box::pin(async { Ok(api::Jobs::default()) })
+            }
+            fn get_job(&self, _req: JobKey) -> BoxFuture<'_, Result<Job, ConnectError>> {
+                Box::pin(async { Err(ConnectError::not_found("stub")) })
+            }
+            fn pause_job(&self, _req: JobKey) -> BoxFuture<'_, Result<Job, ConnectError>> {
+                Box::pin(async { Err(ConnectError::unimplemented("stub")) })
+            }
+            fn resume_job(&self, _req: JobKey) -> BoxFuture<'_, Result<Job, ConnectError>> {
+                Box::pin(async { Err(ConnectError::unimplemented("stub")) })
+            }
+            fn cancel_job(&self, _req: JobKey) -> BoxFuture<'_, Result<Job, ConnectError>> {
+                Box::pin(async { Err(ConnectError::unimplemented("stub")) })
+            }
+            fn list_job_targets(
+                &self,
+                _req: ListJobTargetsRequest,
+            ) -> BoxFuture<'_, Result<api::ListJobTargetsResponse, ConnectError>> {
+                Box::pin(async { Ok(api::ListJobTargetsResponse::default()) })
+            }
+            fn list_job_results(
+                &self,
+                _req: MappingPage,
+            ) -> BoxFuture<'_, Result<JobResults, ConnectError>> {
+                Box::pin(async { Ok(JobResults::default()) })
+            }
+            fn watch_job_progress(
+                &self,
+                _req: JobKey,
+            ) -> BoxFuture<
+                '_,
+                Result<BoxStream<'static, Result<JobProgress, ConnectError>>, ConnectError>,
+            > {
+                Box::pin(async { Err(ConnectError::not_found("stub")) })
+            }
+            fn get_status_digest(
+                &self,
+                _req: StatusDigestRequest,
+            ) -> BoxFuture<'_, Result<StatusDigest, ConnectError>> {
+                Box::pin(async { Ok(StatusDigest::default()) })
+            }
+            fn get_subscription_capabilities(
+                &self,
+                _req: SubscriptionCapabilitiesRequest,
+            ) -> BoxFuture<'_, Result<SubscriptionCapabilities, ConnectError>> {
+                Box::pin(async { Ok(SubscriptionCapabilities::default()) })
+            }
+            fn lookup_remote(&self, _req: RemoteKey) -> BoxFuture<'_, Result<Record, ConnectError>> {
+                Box::pin(async { Err(ConnectError::not_found("stub")) })
+            }
+            fn mutate(&self, _req: Mutation) -> BoxFuture<'_, Result<Receipt, ConnectError>> {
+                Box::pin(async { Err(ConnectError::unimplemented("stub")) })
+            }
+            fn list_records(&self, _req: Page) -> BoxFuture<'_, Result<Records, ConnectError>> {
+                Box::pin(async { Ok(Records::default()) })
+            }
+        }
+
+        let backend = Arc::new(DeferredRunNowBackend {
+            pending_cmd: Mutex::new(None),
+            woken_run_id: Mutex::new(None),
+            requests_seen: Mutex::new(Vec::new()),
+        });
+        let driver = ManagementOpsDriver::start("node-1", "ws-1", backend.clone(), None).unwrap();
+        let mut sub_updates = driver.subscription_updates();
+
+        driver
+            .dispatch_subscription(SubscriptionOpsIntent::LoadProviderGroups)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(item) = sub_updates.next().await {
+                if !item.unwrap().view.groups.is_empty() {
+                    return;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        driver
+            .dispatch_subscription(SubscriptionOpsIntent::LoadGroupPage {
+                provider_id: "provider-a".into(),
+                reset: true,
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(item) = sub_updates.next().await {
+                if item
+                    .unwrap()
+                    .view
+                    .groups
+                    .first()
+                    .is_some_and(|g| !g.entries.is_empty())
+                {
+                    return;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        // Case 1: Busy -> RunNow #1 (deferred) -> RunNow #2 (duplicate click returns original
+        // pending_command_id) -> verify original pending_request_id retained -> Withdraw succeeds!
+        driver
+            .dispatch_subscription(SubscriptionOpsIntent::RunNow {
+                request_id: "req-orig-1".into(),
+                subscription_id: "sub-busy".into(),
+                expected_revision: 3,
+                defer: true,
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(item) = sub_updates.next().await {
+                let v = item.unwrap().view;
+                if let Some(row) = v.groups.first().and_then(|g| g.entries.first())
+                    && matches!(
+                        row.run_now,
+                        Some(RunNowState::Deferred {
+                            pending_wakeup: true,
+                            ..
+                        })
+                    )
+                {
+                    return;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        // Duplicate second click with new request_id `req-dup-2`!
+        driver
+            .dispatch_subscription(SubscriptionOpsIntent::RunNow {
+                request_id: "req-dup-2".into(),
+                subscription_id: "sub-busy".into(),
+                expected_revision: 3,
+                defer: true,
+            })
+            .await
+            .unwrap();
+        let after_dup = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(item) = sub_updates.next().await {
+                let v = item.unwrap().view;
+                if let Some(row) = v.groups.first().and_then(|g| g.entries.first())
+                    && matches!(
+                        row.run_now.as_ref(),
+                        Some(RunNowState::Deferred { reason, .. }) if reason == "pending_check"
+                    )
+                {
+                    return v;
+                }
+            }
+            panic!("expected deferred pending_check receipt");
+        })
+        .await
+        .unwrap();
+        let row_dup = &after_dup.groups[0].entries[0];
+        assert!(row_dup.can_withdraw_pending);
+        assert_eq!(
+            row_dup.run_now.as_ref().and_then(RunNowState::pending_request_id),
+            Some("req-orig-1"),
+            "duplicate RunNow click MUST preserve server-returned original pending_request_id"
+        );
+        assert_eq!(
+            row_dup.run_now.as_ref().map(RunNowState::request_id),
+            Some("req-orig-1")
+        );
+
+        // Withdraw succeeds using preserved original `req-orig-1`!
+        driver
+            .dispatch_subscription(SubscriptionOpsIntent::WithdrawPendingRunNow {
+                subscription_id: "sub-busy".into(),
+                request_id: "req-orig-1".into(),
+                expected_revision: 3,
+            })
+            .await
+            .unwrap();
+        let after_withdraw = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(item) = sub_updates.next().await {
+                let v = item.unwrap().view;
+                if let Some(row) = v.groups.first().and_then(|g| g.entries.first())
+                    && matches!(row.run_now, Some(RunNowState::Cancelled { .. }))
+                {
+                    return v;
+                }
+            }
+            panic!("expected Cancelled after WithdrawPendingRunNow");
+        })
+        .await
+        .unwrap();
+        assert!(!after_withdraw.groups[0].entries[0].can_withdraw_pending);
+
+        // Case 2: Busy -> RunNow #1 (`req-auto-1`) -> duplicate click (`req-auto-dup-2`) ->
+        // auto-wakeup produces matching `woken-run-77` via `ReconcileRunNow`!
+        driver
+            .dispatch_subscription(SubscriptionOpsIntent::RunNow {
+                request_id: "req-auto-1".into(),
+                subscription_id: "sub-busy".into(),
+                expected_revision: 3,
+                defer: true,
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(item) = sub_updates.next().await {
+                let v = item.unwrap().view;
+                if let Some(row) = v.groups.first().and_then(|g| g.entries.first())
+                    && matches!(
+                        row.run_now.as_ref(),
+                        Some(RunNowState::Deferred { request_id, .. }) if request_id == "req-auto-1"
+                    )
+                {
+                    return;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        driver
+            .dispatch_subscription(SubscriptionOpsIntent::RunNow {
+                request_id: "req-auto-dup-2".into(),
+                subscription_id: "sub-busy".into(),
+                expected_revision: 3,
+                defer: true,
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(item) = sub_updates.next().await {
+                let v = item.unwrap().view;
+                if let Some(row) = v.groups.first().and_then(|g| g.entries.first())
+                    && matches!(
+                        row.run_now.as_ref(),
+                        Some(RunNowState::Deferred { reason, .. }) if reason == "pending_check"
+                    )
+                {
+                    return;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        // Blocking run finishes & scheduler auto-wakes `req-auto-1` -> `woken-run-77`!
+        *backend.woken_run_id.lock().unwrap() = Some("woken-run-77".into());
+        driver
+            .dispatch_subscription(SubscriptionOpsIntent::ReconcileRunNow)
+            .await
+            .unwrap();
+        let after_wakeup = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(item) = sub_updates.next().await {
+                let v = item.unwrap().view;
+                if let Some(row) = v.groups.first().and_then(|g| g.entries.first())
+                    && matches!(
+                        row.run_now.as_ref(),
+                        Some(RunNowState::Accepted { run_command_id, .. }) if run_command_id == "woken-run-77"
+                    )
+                {
+                    return v;
+                }
+            }
+            panic!("expected ReconcileRunNow to link auto-woken run woken-run-77");
+        })
+        .await
+        .unwrap();
+        assert_eq!(
+            after_wakeup.groups[0].entries[0].active_run_command_id.as_deref(),
+            Some("woken-run-77")
+        );
+
+        driver.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn management_driver_delayed_projection_settlement_reconciles_quarantined_and_preserves_dirty_draft() {
+        struct DelayedProjectionBackend {
+            list_calls: std::sync::atomic::AtomicU32,
+            saw_include_summary: Mutex<Vec<bool>>,
+            draft: SubscriptionDraft,
+        }
+
+        impl ManagementBackend for DelayedProjectionBackend {
+            fn list_provider_groups(
+                &self,
+                _req: ListSubscriptionProviderGroupsRequest,
+            ) -> BoxFuture<'_, Result<api::SubscriptionProviderGroups, ConnectError>> {
+                Box::pin(async {
+                    Ok(api::SubscriptionProviderGroups {
+                        node_id: "node-1".into(),
+                        workspace_id: "ws-1".into(),
+                        groups: vec![SubscriptionProviderGroup {
+                            provider: "provider-a".into(),
+                            label: "Provider A".into(),
+                            plugin_available: true,
+                            authorized: true,
+                            subscription_count: 1,
+                            route_ready: true,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    })
+                })
+            }
+            fn list_subscriptions(
+                &self,
+                req: ListSubscriptionsRequest,
+            ) -> BoxFuture<'_, Result<api::SubscriptionEntries, ConnectError>> {
+                self.saw_include_summary
+                    .lock()
+                    .unwrap()
+                    .push(req.include_summary);
+                let call = self
+                    .list_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let draft_json = serde_json::to_vec(&self.draft).unwrap();
+                // Call 0: initial group load (active run `run-q-2`, previous settled `run-q-1`).
+                // Call 1: first RefreshSubscriptionStats — projection STILL LAGS (`run-q-1` only)!
+                // Call 2+: projection catches up to `run-q-2` with 2 quarantined items!
+                let (settled, q_count, active_id) = if !req.include_summary {
+                    (None, None, Some("run-q-2".into()))
+                } else if call <= 1 {
+                    (
+                        Some(SubscriptionLastRun {
+                            command_id: "run-q-1".into(),
+                            started_at_ms: 1000,
+                            finished_at_ms: Some(1500),
+                            state: "completed".into(),
+                            published: 2,
+                            failed: 0,
+                            skipped: 0,
+                            projection_quarantined: 0,
+                            ..Default::default()
+                        }),
+                        Some(0),
+                        Some("run-q-2".into()),
+                    )
+                } else {
+                    (
+                        Some(SubscriptionLastRun {
+                            command_id: "run-q-2".into(),
+                            started_at_ms: 2000,
+                            finished_at_ms: Some(2800),
+                            state: "completed".into(),
+                            published: 4,
+                            failed: 0,
+                            skipped: 2,
+                            projection_quarantined: 2,
+                            ..Default::default()
+                        }),
+                        Some(2),
+                        None,
+                    )
+                };
+                Box::pin(async move {
+                    Ok(api::SubscriptionEntries {
+                        entries: vec![SubscriptionEntry {
+                            key: SubscriptionKey {
+                                workspace_id: "ws-1".into(),
+                                item_id: "sub-quar".into(),
+                                ..Default::default()
+                            }
+                            .into(),
+                            draft_json,
+                            revision: 5,
+                            active_run_command_id: active_id,
+                            last_settled_run: settled.into(),
+                            settled_quarantine_count: q_count,
+                            ..Default::default()
+                        }],
+                        next: String::new(),
+                        ..Default::default()
+                    })
+                })
+            }
+            fn ensure_subscription(
+                &self,
+                _req: EnsureSubscriptionRequest,
+            ) -> BoxFuture<'_, Result<SubscriptionEntry, ConnectError>> {
+                Box::pin(async { Err(ConnectError::unimplemented("stub")) })
+            }
+            fn update_subscription(
+                &self,
+                _req: UpdateSubscriptionRequest,
+            ) -> BoxFuture<'_, Result<SubscriptionEntry, ConnectError>> {
+                Box::pin(async { Err(ConnectError::unimplemented("stub")) })
+            }
+            fn set_subscription_enabled(
+                &self,
+                _req: SetSubscriptionEnabledRequest,
+            ) -> BoxFuture<'_, Result<SubscriptionEntry, ConnectError>> {
+                Box::pin(async { Err(ConnectError::unimplemented("stub")) })
+            }
+            fn run_subscription_now(
+                &self,
+                _req: RunSubscriptionNowRequest,
+            ) -> BoxFuture<'_, Result<RunSubscriptionNowReceipt, ConnectError>> {
+                Box::pin(async { Err(ConnectError::unimplemented("stub")) })
+            }
+            fn preview_paid_subscriptions(
+                &self,
+                _req: PaidSubscriptionPreviewRequest,
+            ) -> BoxFuture<'_, Result<PaidSubscriptionPreview, ConnectError>> {
+                Box::pin(async { Err(ConnectError::unimplemented("stub")) })
+            }
+            fn apply_paid_subscription_sync(
+                &self,
+                _req: ApplyPaidSubscriptionSyncRequest,
+            ) -> BoxFuture<'_, Result<ApplyPaidSubscriptionSyncReceipt, ConnectError>> {
+                Box::pin(async { Err(ConnectError::unimplemented("stub")) })
+            }
+            fn list_subscription_runs(
+                &self,
+                _req: SubscriptionHistoryRequest,
+            ) -> BoxFuture<'_, Result<api::SubscriptionHistory, ConnectError>> {
+                let call = self.list_calls.load(std::sync::atomic::Ordering::SeqCst);
+                let runs = if call <= 2 {
+                    vec![api::SubscriptionRun {
+                        command_id: "run-q-1".into(),
+                        started_at_ms: 1000,
+                        finished_at_ms: Some(1500),
+                        state: "completed".into(),
+                        published: 2,
+                        ..Default::default()
+                    }]
+                } else {
+                    vec![api::SubscriptionRun {
+                        command_id: "run-q-2".into(),
+                        started_at_ms: 2000,
+                        finished_at_ms: Some(2800),
+                        state: "completed".into(),
+                        published: 4,
+                        skipped: 2,
+                        skip_counts: vec![api::DiscoverySkip {
+                            unit: Some(api::SkipUnit::Record.into()),
+                            reason: Some(api::SkipReason::Quarantined.into()),
+                            count: 2,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }]
+                };
+                Box::pin(async move {
+                    Ok(api::SubscriptionHistory {
+                        runs,
+                        next: String::new(),
+                        ..Default::default()
+                    })
+                })
+            }
+            fn list_routes(&self) -> BoxFuture<'_, Result<RouteList, ConnectError>> {
+                Box::pin(async { Ok(RouteList::default()) })
+            }
+            fn enable_route(&self, _req: RouteEnable) -> BoxFuture<'_, Result<(), ConnectError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn put_route_pool(&self, _req: RoutePool) -> BoxFuture<'_, Result<(), ConnectError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn import_routes(&self, _req: RouteImport) -> BoxFuture<'_, Result<(), ConnectError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn subscribe_routes(
+                &self,
+                _req: RouteSubscribe,
+            ) -> BoxFuture<'_, Result<(), ConnectError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn refresh_routes(&self, _req: RouteRefresh) -> BoxFuture<'_, Result<(), ConnectError>> {
+                Box::pin(async { Ok(()) })
+            }
+            fn list_jobs(&self, _req: JobPage) -> BoxFuture<'_, Result<api::Jobs, ConnectError>> {
+                Box::pin(async { Ok(api::Jobs::default()) })
+            }
+            fn get_job(&self, _req: JobKey) -> BoxFuture<'_, Result<Job, ConnectError>> {
+                Box::pin(async { Err(ConnectError::not_found("stub")) })
+            }
+            fn pause_job(&self, _req: JobKey) -> BoxFuture<'_, Result<Job, ConnectError>> {
+                Box::pin(async { Err(ConnectError::unimplemented("stub")) })
+            }
+            fn resume_job(&self, _req: JobKey) -> BoxFuture<'_, Result<Job, ConnectError>> {
+                Box::pin(async { Err(ConnectError::unimplemented("stub")) })
+            }
+            fn cancel_job(&self, _req: JobKey) -> BoxFuture<'_, Result<Job, ConnectError>> {
+                Box::pin(async { Err(ConnectError::unimplemented("stub")) })
+            }
+            fn list_job_targets(
+                &self,
+                _req: ListJobTargetsRequest,
+            ) -> BoxFuture<'_, Result<api::ListJobTargetsResponse, ConnectError>> {
+                Box::pin(async { Ok(api::ListJobTargetsResponse::default()) })
+            }
+            fn list_job_results(
+                &self,
+                _req: MappingPage,
+            ) -> BoxFuture<'_, Result<JobResults, ConnectError>> {
+                Box::pin(async { Ok(JobResults::default()) })
+            }
+            fn watch_job_progress(
+                &self,
+                _req: JobKey,
+            ) -> BoxFuture<
+                '_,
+                Result<BoxStream<'static, Result<JobProgress, ConnectError>>, ConnectError>,
+            > {
+                Box::pin(async { Err(ConnectError::not_found("stub")) })
+            }
+            fn get_status_digest(
+                &self,
+                _req: StatusDigestRequest,
+            ) -> BoxFuture<'_, Result<StatusDigest, ConnectError>> {
+                Box::pin(async { Ok(StatusDigest::default()) })
+            }
+            fn get_subscription_capabilities(
+                &self,
+                _req: SubscriptionCapabilitiesRequest,
+            ) -> BoxFuture<'_, Result<SubscriptionCapabilities, ConnectError>> {
+                Box::pin(async { Ok(SubscriptionCapabilities::default()) })
+            }
+            fn lookup_remote(&self, _req: RemoteKey) -> BoxFuture<'_, Result<Record, ConnectError>> {
+                Box::pin(async { Err(ConnectError::not_found("stub")) })
+            }
+            fn mutate(&self, _req: Mutation) -> BoxFuture<'_, Result<Receipt, ConnectError>> {
+                Box::pin(async { Err(ConnectError::unimplemented("stub")) })
+            }
+            fn list_records(&self, _req: Page) -> BoxFuture<'_, Result<Records, ConnectError>> {
+                Box::pin(async { Ok(Records::default()) })
+            }
+        }
+
+        let base_draft = SubscriptionDraft {
+            kind: SubscriptionKind::PublicIdentity,
+            title: "Quarantined Creator".into(),
+            external_id: ExternalId {
+                namespace: "creator".into(),
+                value: "q-creator".into(),
+            },
+            source_provider: "provider-a".into(),
+            config: SubscriptionConfig {
+                enabled: true,
+                interval_secs: 3600,
+                filters: SubscriptionFilters::default(),
+                route_policy: SubscriptionRoute::Direct,
+                execution_node_id: "node-1".into(),
+                parent_item_id: None,
+                account_ref: None,
+                initial_window: None,
+            },
+        };
+        let backend = Arc::new(DelayedProjectionBackend {
+            list_calls: std::sync::atomic::AtomicU32::new(0),
+            saw_include_summary: Mutex::new(Vec::new()),
+            draft: base_draft.clone(),
+        });
+        let driver = ManagementOpsDriver::start("node-1", "ws-1", backend.clone(), None).unwrap();
+        let mut sub_updates = driver.subscription_updates();
+
+        driver
+            .dispatch_subscription(SubscriptionOpsIntent::LoadProviderGroups)
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(item) = sub_updates.next().await {
+                if !item.unwrap().view.groups.is_empty() {
+                    return;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        driver
+            .dispatch_subscription(SubscriptionOpsIntent::LoadGroupPage {
+                provider_id: "provider-a".into(),
+                reset: true,
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(item) = sub_updates.next().await {
+                if item
+                    .unwrap()
+                    .view
+                    .groups
+                    .first()
+                    .is_some_and(|g| !g.entries.is_empty())
+                {
+                    return;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        // User edits subscription interval locally (dirty draft MUST survive delayed settlement!).
+        let mut edited_draft = base_draft;
+        edited_draft.config.interval_secs = 900;
+        driver
+            .dispatch_subscription(SubscriptionOpsIntent::EditSubscriptionDraft {
+                subscription_id: "sub-quar".into(),
+                draft: Box::new(edited_draft.clone()),
+            })
+            .await
+            .unwrap();
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(item) = sub_updates.next().await {
+                if item
+                    .unwrap()
+                    .view
+                    .groups
+                    .first()
+                    .and_then(|g| g.entries.first())
+                    .is_some_and(|r| r.draft_dirty)
+                {
+                    return;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        // Trigger terminal settlement of `run-q-2` -> first refresh lags, follow-up catches up!
+        driver
+            .dispatch_subscription(SubscriptionOpsIntent::SyncLiveProgress {
+                subscription_id: "sub-quar".into(),
+                run_command_id: Some("run-q-2".into()),
+                progress: None,
+                settled: true,
+            })
+            .await
+            .unwrap();
+
+        let settled = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(item) = sub_updates.next().await {
+                let v = item.unwrap().view;
+                if let Some(row) = v.groups.first().and_then(|g| g.entries.first())
+                    && row
+                        .last_settled_run
+                        .as_ref()
+                        .is_some_and(|r| r.command_id == "run-q-2")
+                {
+                    return v;
+                }
+            }
+            panic!("delayed settlement did not reconcile run-q-2");
+        })
+        .await
+        .unwrap();
+
+        let row = &settled.groups[0].entries[0];
+        let last = row.last_settled_run.as_ref().unwrap();
+        assert_eq!(last.command_id, "run-q-2");
+        assert_eq!(last.published, 4);
+        assert_eq!(last.projection_quarantined, 2);
+        assert_eq!(row.settled_quarantine_count, 2);
+        assert_eq!(row.run_history[0].projection_quarantined, 2);
+        assert_eq!(row.active_run_command_id, None);
+        // Dirty draft MUST remain 100% intact!
+        assert!(row.draft_dirty);
+        assert_eq!(row.draft.config.interval_secs, 900);
+        // Every list_subscriptions call MUST have passed `include_summary: true`!
+        {
+            let flags = backend.saw_include_summary.lock().unwrap();
+            assert!(flags.len() >= 3);
+            assert!(flags.iter().all(|&inc| inc));
+        }
+
+        driver.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn management_driver_first_expand_after_live_samples_loads_queued_targets_and_real_names() {
+        let raw_backend = RichStubManagementBackend::new();
+        let (frame_tx, frame_rx) = tokio::sync::mpsc::unbounded_channel();
+        *raw_backend.live_frames.lock().unwrap() = Some(frame_rx);
+
+        struct LiveExpandBackend {
+            inner: RichStubManagementBackend,
+            target_list_calls: std::sync::atomic::AtomicU32,
+        }
+
+        impl ManagementBackend for LiveExpandBackend {
+            fn list_provider_groups(
+                &self,
+                req: ListSubscriptionProviderGroupsRequest,
+            ) -> BoxFuture<'_, Result<api::SubscriptionProviderGroups, ConnectError>> {
+                self.inner.list_provider_groups(req)
+            }
+            fn list_subscriptions(
+                &self,
+                req: ListSubscriptionsRequest,
+            ) -> BoxFuture<'_, Result<api::SubscriptionEntries, ConnectError>> {
+                self.inner.list_subscriptions(req)
+            }
+            fn ensure_subscription(
+                &self,
+                req: EnsureSubscriptionRequest,
+            ) -> BoxFuture<'_, Result<SubscriptionEntry, ConnectError>> {
+                self.inner.ensure_subscription(req)
+            }
+            fn update_subscription(
+                &self,
+                req: UpdateSubscriptionRequest,
+            ) -> BoxFuture<'_, Result<SubscriptionEntry, ConnectError>> {
+                self.inner.update_subscription(req)
+            }
+            fn set_subscription_enabled(
+                &self,
+                req: SetSubscriptionEnabledRequest,
+            ) -> BoxFuture<'_, Result<SubscriptionEntry, ConnectError>> {
+                self.inner.set_subscription_enabled(req)
+            }
+            fn run_subscription_now(
+                &self,
+                req: RunSubscriptionNowRequest,
+            ) -> BoxFuture<'_, Result<RunSubscriptionNowReceipt, ConnectError>> {
+                self.inner.run_subscription_now(req)
+            }
+            fn preview_paid_subscriptions(
+                &self,
+                req: PaidSubscriptionPreviewRequest,
+            ) -> BoxFuture<'_, Result<PaidSubscriptionPreview, ConnectError>> {
+                self.inner.preview_paid_subscriptions(req)
+            }
+            fn apply_paid_subscription_sync(
+                &self,
+                req: ApplyPaidSubscriptionSyncRequest,
+            ) -> BoxFuture<'_, Result<ApplyPaidSubscriptionSyncReceipt, ConnectError>> {
+                self.inner.apply_paid_subscription_sync(req)
+            }
+            fn list_subscription_runs(
+                &self,
+                req: SubscriptionHistoryRequest,
+            ) -> BoxFuture<'_, Result<api::SubscriptionHistory, ConnectError>> {
+                self.inner.list_subscription_runs(req)
+            }
+            fn list_routes(&self) -> BoxFuture<'_, Result<RouteList, ConnectError>> {
+                self.inner.list_routes()
+            }
+            fn enable_route(&self, req: RouteEnable) -> BoxFuture<'_, Result<(), ConnectError>> {
+                self.inner.enable_route(req)
+            }
+            fn put_route_pool(&self, req: RoutePool) -> BoxFuture<'_, Result<(), ConnectError>> {
+                self.inner.put_route_pool(req)
+            }
+            fn import_routes(&self, req: RouteImport) -> BoxFuture<'_, Result<(), ConnectError>> {
+                self.inner.import_routes(req)
+            }
+            fn subscribe_routes(
+                &self,
+                req: RouteSubscribe,
+            ) -> BoxFuture<'_, Result<(), ConnectError>> {
+                self.inner.subscribe_routes(req)
+            }
+            fn refresh_routes(&self, req: RouteRefresh) -> BoxFuture<'_, Result<(), ConnectError>> {
+                self.inner.refresh_routes(req)
+            }
+            fn list_jobs(&self, req: JobPage) -> BoxFuture<'_, Result<api::Jobs, ConnectError>> {
+                self.inner.list_jobs(req)
+            }
+            fn get_job(&self, req: JobKey) -> BoxFuture<'_, Result<Job, ConnectError>> {
+                self.inner.get_job(req)
+            }
+            fn pause_job(&self, req: JobKey) -> BoxFuture<'_, Result<Job, ConnectError>> {
+                self.inner.pause_job(req)
+            }
+            fn resume_job(&self, req: JobKey) -> BoxFuture<'_, Result<Job, ConnectError>> {
+                self.inner.resume_job(req)
+            }
+            fn cancel_job(&self, req: JobKey) -> BoxFuture<'_, Result<Job, ConnectError>> {
+                self.inner.cancel_job(req)
+            }
+            fn list_job_targets(
+                &self,
+                _req: ListJobTargetsRequest,
+            ) -> BoxFuture<'_, Result<api::ListJobTargetsResponse, ConnectError>> {
+                self.target_list_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async {
+                    Ok(api::ListJobTargetsResponse {
+                        targets: vec![
+                            JobTarget {
+                                target_key: "t-a".into(),
+                                name: "Alpha Clip.mp4".into(),
+                                directory: false,
+                                phase: TaskPhase::SourceDownload.into(),
+                                ..Default::default()
+                            },
+                            JobTarget {
+                                target_key: "t-b".into(),
+                                name: "Beta Image.jpg".into(),
+                                directory: false,
+                                phase: TaskPhase::SourceDownload.into(),
+                                ..Default::default()
+                            },
+                            JobTarget {
+                                target_key: "t-c".into(),
+                                name: "Gamma Queued.mkv".into(),
+                                directory: false,
+                                phase: TaskPhase::Queued.into(),
+                                ..Default::default()
+                            },
+                        ],
+                        next_target_key: String::new(),
+                        ..Default::default()
+                    })
+                })
+            }
+            fn list_job_results(
+                &self,
+                req: MappingPage,
+            ) -> BoxFuture<'_, Result<JobResults, ConnectError>> {
+                self.inner.list_job_results(req)
+            }
+            fn watch_job_progress(
+                &self,
+                req: JobKey,
+            ) -> BoxFuture<
+                '_,
+                Result<BoxStream<'static, Result<JobProgress, ConnectError>>, ConnectError>,
+            > {
+                self.inner.watch_job_progress(req)
+            }
+            fn get_status_digest(
+                &self,
+                req: StatusDigestRequest,
+            ) -> BoxFuture<'_, Result<StatusDigest, ConnectError>> {
+                self.inner.get_status_digest(req)
+            }
+            fn get_subscription_capabilities(
+                &self,
+                req: SubscriptionCapabilitiesRequest,
+            ) -> BoxFuture<'_, Result<SubscriptionCapabilities, ConnectError>> {
+                self.inner.get_subscription_capabilities(req)
+            }
+            fn lookup_remote(&self, req: RemoteKey) -> BoxFuture<'_, Result<Record, ConnectError>> {
+                self.inner.lookup_remote(req)
+            }
+            fn mutate(&self, req: Mutation) -> BoxFuture<'_, Result<Receipt, ConnectError>> {
+                self.inner.mutate(req)
+            }
+            fn list_records(&self, req: Page) -> BoxFuture<'_, Result<Records, ConnectError>> {
+                self.inner.list_records(req)
+            }
+        }
+
+        let backend = Arc::new(LiveExpandBackend {
+            inner: raw_backend,
+            target_list_calls: std::sync::atomic::AtomicU32::new(0),
+        });
+        let driver = ManagementOpsDriver::start("node-1", "ws-1", backend.clone(), None).unwrap();
+        let mut act_updates = driver.activity_updates();
+
+        let obs_key = JobObservationKey {
+            node_id: "node-1".into(),
+            workspace_id: "ws-1".into(),
+            namespace: "trove".into(),
+            run_command_id: "run-live-expand".into(),
+        };
+        driver
+            .dispatch_activity(ActivityIntent::AcquireObservation {
+                key: obs_key,
+                observer_id: "obs-expand".into(),
+            })
+            .await
+            .unwrap();
+
+        // Send live samples for A & B BEFORE first expand!
+        frame_tx
+            .send(JobProgress {
+                command_id: "run-live-expand".into(),
+                observation_status: ProgressObservationStatus::Live.into(),
+                state: TaskState::Running.into(),
+                phase: TaskPhase::SourceDownload.into(),
+                attempt: Some(1),
+                generation: 1,
+                sequence: 1,
+                observation_id: Some("obs-e1".into()),
+                active_targets: vec![
+                    api::ActiveTargetProgress {
+                        target_key: "t-a".into(),
+                        attempt: 1,
+                        generation: 1,
+                        sequence: 1,
+                        observation_id: "obs-e1".into(),
+                        rate_per_sec: Some(1200.0),
+                        ..Default::default()
+                    },
+                    api::ActiveTargetProgress {
+                        target_key: "t-b".into(),
+                        attempt: 1,
+                        generation: 1,
+                        sequence: 1,
+                        observation_id: "obs-e1".into(),
+                        rate_per_sec: Some(2400.0),
+                        ..Default::default()
+                    },
+                ],
+                ..Default::default()
+            })
+            .unwrap();
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(item) = act_updates.next().await {
+                if item
+                    .unwrap()
+                    .view
+                    .jobs
+                    .iter()
+                    .any(|j| j.run_command_id == "run-live-expand" && j.targets.len() == 2)
+                {
+                    return;
+                }
+            }
+        })
+        .await
+        .unwrap();
+
+        // First expand -> MUST call list_job_targets, loading queued C + real names for A & B!
+        driver
+            .dispatch_activity(ActivityIntent::SetJobExpanded {
+                run_command_id: "run-live-expand".into(),
+                expanded: true,
+            })
+            .await
+            .unwrap();
+        let expanded = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(item) = act_updates.next().await {
+                let v = item.unwrap().view;
+                if let Some(j) = v.jobs.iter().find(|j| j.run_command_id == "run-live-expand")
+                    && j.targets.len() == 3
+                {
+                    return v;
+                }
+            }
+            panic!("first expand did not load durable queued target C");
+        })
+        .await
+        .unwrap();
+
+        assert_eq!(
+            backend
+                .target_list_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        let j = expanded
+            .jobs
+            .iter()
+            .find(|j| j.run_command_id == "run-live-expand")
+            .unwrap();
+        assert_eq!(j.targets["t-a"].name, "Alpha Clip.mp4");
+        assert_eq!(j.targets["t-a"].rate_per_sec, Some(1200.0));
+        assert_eq!(j.targets["t-b"].name, "Beta Image.jpg");
+        assert_eq!(j.targets["t-b"].rate_per_sec, Some(2400.0));
+        assert_eq!(j.targets["t-c"].name, "Gamma Queued.mkv");
+
+        drop(frame_tx);
+        driver.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn management_driver_active_run_inactive_unobserved_eof_reconciles_and_uuid_job_cannot_pause() {
+        let raw_backend = RichStubManagementBackend::new();
+        let (frame_tx, frame_rx) = tokio::sync::mpsc::unbounded_channel();
+        *raw_backend.live_frames.lock().unwrap() = Some(frame_rx);
+        raw_backend.jobs.lock().unwrap().insert(
+            "job-delegated-uuid".into(),
+            Job {
+                command_id: "job-delegated-uuid".into(),
+                workspace_id: "ws-1".into(),
+                provider_id: "provider-a".into(),
+                state: "running".into(),
+                can_pause: false,
+                can_resume: false,
+                revision: Some(1),
+                attempt: Some(1),
+                ..Default::default()
+            },
+        );
+
+        let get_job_calls = Arc::new(std::sync::atomic::AtomicU32::new(0));
+        struct CountingJobBackend {
+            inner: RichStubManagementBackend,
+            get_job_calls: Arc<std::sync::atomic::AtomicU32>,
+        }
+        impl ManagementBackend for CountingJobBackend {
+            fn list_provider_groups(
+                &self,
+                req: ListSubscriptionProviderGroupsRequest,
+            ) -> BoxFuture<'_, Result<api::SubscriptionProviderGroups, ConnectError>> {
+                self.inner.list_provider_groups(req)
+            }
+            fn list_subscriptions(
+                &self,
+                req: ListSubscriptionsRequest,
+            ) -> BoxFuture<'_, Result<api::SubscriptionEntries, ConnectError>> {
+                self.inner.list_subscriptions(req)
+            }
+            fn ensure_subscription(
+                &self,
+                req: EnsureSubscriptionRequest,
+            ) -> BoxFuture<'_, Result<SubscriptionEntry, ConnectError>> {
+                self.inner.ensure_subscription(req)
+            }
+            fn update_subscription(
+                &self,
+                req: UpdateSubscriptionRequest,
+            ) -> BoxFuture<'_, Result<SubscriptionEntry, ConnectError>> {
+                self.inner.update_subscription(req)
+            }
+            fn set_subscription_enabled(
+                &self,
+                req: SetSubscriptionEnabledRequest,
+            ) -> BoxFuture<'_, Result<SubscriptionEntry, ConnectError>> {
+                self.inner.set_subscription_enabled(req)
+            }
+            fn run_subscription_now(
+                &self,
+                req: RunSubscriptionNowRequest,
+            ) -> BoxFuture<'_, Result<RunSubscriptionNowReceipt, ConnectError>> {
+                self.inner.run_subscription_now(req)
+            }
+            fn preview_paid_subscriptions(
+                &self,
+                req: PaidSubscriptionPreviewRequest,
+            ) -> BoxFuture<'_, Result<PaidSubscriptionPreview, ConnectError>> {
+                self.inner.preview_paid_subscriptions(req)
+            }
+            fn apply_paid_subscription_sync(
+                &self,
+                req: ApplyPaidSubscriptionSyncRequest,
+            ) -> BoxFuture<'_, Result<ApplyPaidSubscriptionSyncReceipt, ConnectError>> {
+                self.inner.apply_paid_subscription_sync(req)
+            }
+            fn list_subscription_runs(
+                &self,
+                req: SubscriptionHistoryRequest,
+            ) -> BoxFuture<'_, Result<api::SubscriptionHistory, ConnectError>> {
+                self.inner.list_subscription_runs(req)
+            }
+            fn list_routes(&self) -> BoxFuture<'_, Result<RouteList, ConnectError>> {
+                self.inner.list_routes()
+            }
+            fn enable_route(&self, req: RouteEnable) -> BoxFuture<'_, Result<(), ConnectError>> {
+                self.inner.enable_route(req)
+            }
+            fn put_route_pool(&self, req: RoutePool) -> BoxFuture<'_, Result<(), ConnectError>> {
+                self.inner.put_route_pool(req)
+            }
+            fn import_routes(&self, req: RouteImport) -> BoxFuture<'_, Result<(), ConnectError>> {
+                self.inner.import_routes(req)
+            }
+            fn subscribe_routes(
+                &self,
+                req: RouteSubscribe,
+            ) -> BoxFuture<'_, Result<(), ConnectError>> {
+                self.inner.subscribe_routes(req)
+            }
+            fn refresh_routes(&self, req: RouteRefresh) -> BoxFuture<'_, Result<(), ConnectError>> {
+                self.inner.refresh_routes(req)
+            }
+            fn list_jobs(&self, _req: JobPage) -> BoxFuture<'_, Result<api::Jobs, ConnectError>> {
+                let jobs: Vec<Job> = self.inner.jobs.lock().unwrap().values().cloned().collect();
+                Box::pin(async move {
+                    Ok(api::Jobs {
+                        jobs,
+                        next: String::new(),
+                        ..Default::default()
+                    })
+                })
+            }
+            fn get_job(&self, req: JobKey) -> BoxFuture<'_, Result<Job, ConnectError>> {
+                self.get_job_calls
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.inner.get_job(req)
+            }
+            fn pause_job(&self, req: JobKey) -> BoxFuture<'_, Result<Job, ConnectError>> {
+                self.inner.pause_job(req)
+            }
+            fn resume_job(&self, req: JobKey) -> BoxFuture<'_, Result<Job, ConnectError>> {
+                self.inner.resume_job(req)
+            }
+            fn cancel_job(&self, req: JobKey) -> BoxFuture<'_, Result<Job, ConnectError>> {
+                self.inner.cancel_job(req)
+            }
+            fn list_job_targets(
+                &self,
+                req: ListJobTargetsRequest,
+            ) -> BoxFuture<'_, Result<api::ListJobTargetsResponse, ConnectError>> {
+                self.inner.list_job_targets(req)
+            }
+            fn list_job_results(
+                &self,
+                req: MappingPage,
+            ) -> BoxFuture<'_, Result<JobResults, ConnectError>> {
+                self.inner.list_job_results(req)
+            }
+            fn watch_job_progress(
+                &self,
+                req: JobKey,
+            ) -> BoxFuture<
+                '_,
+                Result<BoxStream<'static, Result<JobProgress, ConnectError>>, ConnectError>,
+            > {
+                self.inner.watch_job_progress(req)
+            }
+            fn get_status_digest(
+                &self,
+                req: StatusDigestRequest,
+            ) -> BoxFuture<'_, Result<StatusDigest, ConnectError>> {
+                self.inner.get_status_digest(req)
+            }
+            fn get_subscription_capabilities(
+                &self,
+                req: SubscriptionCapabilitiesRequest,
+            ) -> BoxFuture<'_, Result<SubscriptionCapabilities, ConnectError>> {
+                self.inner.get_subscription_capabilities(req)
+            }
+            fn lookup_remote(&self, req: RemoteKey) -> BoxFuture<'_, Result<Record, ConnectError>> {
+                self.inner.lookup_remote(req)
+            }
+            fn mutate(&self, req: Mutation) -> BoxFuture<'_, Result<Receipt, ConnectError>> {
+                self.inner.mutate(req)
+            }
+            fn list_records(&self, req: Page) -> BoxFuture<'_, Result<Records, ConnectError>> {
+                self.inner.list_records(req)
+            }
+        }
+
+        let backend = Arc::new(CountingJobBackend {
+            inner: raw_backend,
+            get_job_calls: get_job_calls.clone(),
+        });
+        let driver = ManagementOpsDriver::start("node-1", "ws-1", backend, None).unwrap();
+        let mut act_updates = driver.activity_updates();
+
+        // 1. Load jobs -> UUID-source non-restartable job MUST report `supports_pause = false, supports_resume = false`!
+        driver
+            .dispatch_activity(ActivityIntent::LoadJobs {
+                status_filter: None,
+                provider_filter: None,
+                reset: true,
+            })
+            .await
+            .unwrap();
+        let loaded = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(item) = act_updates.next().await {
+                let v = item.unwrap().view;
+                if v.jobs
+                    .iter()
+                    .any(|j| j.run_command_id == "job-delegated-uuid")
+                {
+                    return v;
+                }
+            }
+            panic!("job-delegated-uuid never loaded");
+        })
+        .await
+        .unwrap();
+        let row0 = loaded
+            .jobs
+            .iter()
+            .find(|j| j.run_command_id == "job-delegated-uuid")
+            .unwrap();
+        assert!(!row0.supports_pause);
+        assert!(!row0.supports_resume);
+        assert_eq!(row0.server_can_pause, Some(false));
+        assert_eq!(row0.server_can_resume, Some(false));
+
+        // 2. Attach watch & emit `InactiveUnobserved` while `durable_state == Running` then EOF!
+        let key = JobObservationKey {
+            node_id: "node-1".into(),
+            workspace_id: "ws-1".into(),
+            namespace: "trove".into(),
+            run_command_id: "job-delegated-uuid".into(),
+        };
+        driver
+            .dispatch_activity(ActivityIntent::AcquireObservation {
+                key,
+                observer_id: "obs-d03".into(),
+            })
+            .await
+            .unwrap();
+
+        frame_tx
+            .send(JobProgress {
+                command_id: "job-delegated-uuid".into(),
+                observation_status: ProgressObservationStatus::InactiveUnobserved.into(),
+                durable_state: Some(DurableJobState::Running.into()),
+                attempt: Some(1),
+                generation: 1,
+                sequence: 1,
+                observation_id: Some("obs-delegated-1".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        drop(frame_tx);
+
+        // Must NOT be marked completed! Must remain Running + stale AND call `get_job` to reconcile!
+        let reconciled = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(item) = act_updates.next().await {
+                let v = item.unwrap().view;
+                if let Some(j) = v
+                    .jobs
+                    .iter()
+                    .find(|j| j.run_command_id == "job-delegated-uuid")
+                    && j.progress.state == ObservedJobState::Running
+                    && j.progress.observation_stale
+                    && get_job_calls.load(std::sync::atomic::Ordering::SeqCst) >= 1
+                {
+                    return v;
+                }
+            }
+            panic!("active run InactiveUnobserved EOF did not preserve Running+stale and call get_job");
+        })
+        .await
+        .unwrap();
+        let final_row = reconciled
+            .jobs
+            .iter()
+            .find(|j| j.run_command_id == "job-delegated-uuid")
+            .unwrap();
+        assert_eq!(final_row.progress.state, ObservedJobState::Running);
+        assert!(final_row.progress.observation_stale);
+        assert!(
+            !final_row.supports_pause,
+            "server can_pause = false MUST remain false across live progress frames"
+        );
+        assert!(!final_row.supports_resume);
 
         driver.close().await.unwrap();
     }

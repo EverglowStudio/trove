@@ -64,6 +64,9 @@ pub struct SubscriptionLiveProgress {
     pub stale: bool,
 }
 
+/// Maximum bounded follow-up stats refresh attempts when projection lags behind run settlement (C01/F04).
+const MAX_SETTLEMENT_REFRESH_ATTEMPTS: u32 = 8;
+
 /// State of a `RunSubscriptionNow` request distinguishing `request_id` from `run_command_id` (C02).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
@@ -87,6 +90,10 @@ pub enum RunNowState {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         earliest_at_ms: Option<i64>,
         pending_wakeup: bool,
+        /// Server-returned original pending wakeup `command_id` when a duplicate RunNow click
+        /// coalesces onto an already-pending deferred check (C02).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pending_request_id: Option<String>,
     },
     Rejected {
         request_id: String,
@@ -113,17 +120,27 @@ impl RunNowState {
         }
     }
 
+    /// Authoritative pending wakeup request ID eligible for withdraw or auto-wakeup query (C02).
+    pub fn pending_request_id(&self) -> Option<&str> {
+        match self {
+            Self::Pending { request_id } => Some(request_id.as_str()),
+            Self::Deferred {
+                request_id,
+                pending_wakeup,
+                pending_request_id,
+                ..
+            } => pending_request_id
+                .as_deref()
+                .filter(|id| !id.trim().is_empty())
+                .or_else(|| pending_wakeup.then_some(request_id.as_str())),
+            _ => None,
+        }
+    }
+
     /// Whether withdrawing this pending RunNow wakeup is permitted (C02).
     /// NEVER allowed once the run is already accepted/reused/running!
     pub fn can_withdraw_pending(&self) -> bool {
-        matches!(
-            self,
-            Self::Pending { .. }
-                | Self::Deferred {
-                    pending_wakeup: true,
-                    ..
-                }
-        )
+        self.pending_request_id().is_some()
     }
 
     pub fn run_command_id(&self) -> Option<&str> {
@@ -577,6 +594,12 @@ pub enum SubscriptionOpsWork {
         workspace_id: String,
         provider_id: String,
         subscription_id: String,
+        /// Terminal `run_command_id` whose durable projection/settlement is awaited (C01/F04).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target_run_command_id: Option<String>,
+        /// Zero-based follow-up attempt counter when durable projection lags behind live settlement.
+        #[serde(default)]
+        attempt: u32,
     },
 }
 
@@ -643,6 +666,8 @@ pub enum SubscriptionOpsReply {
         settled_quarantine_count: u64,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         run_history: Vec<SettledRunSummary>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        active_run_command_id: Option<String>,
     },
     Failed {
         provider_id: Option<String>,
@@ -699,12 +724,18 @@ struct TrackedRunNow {
     state: RunNowState,
     active_task: Option<TaskId>,
     withdraw_task: Option<TaskId>,
+    /// Prior deferred pending wakeup preserved if a duplicate RunNow click errors/times out (C02).
+    preserved_deferred: Option<RunNowState>,
 }
 
 impl TrackedRunNow {
     fn matches_reply(&self, task_id: TaskId, reply_request_id: &str) -> bool {
-        self.request_id == reply_request_id
-            && (self.active_task == Some(task_id) || self.withdraw_task == Some(task_id))
+        let id_matches = self.request_id == reply_request_id
+            || self
+                .state
+                .pending_request_id()
+                .is_some_and(|pid| pid == reply_request_id);
+        id_matches && (self.active_task == Some(task_id) || self.withdraw_task == Some(task_id))
     }
 
     fn is_unresolved(&self) -> bool {
@@ -740,6 +771,8 @@ pub struct SubscriptionOps {
     paid_sync_apply_tasks: BTreeMap<String, (String, TaskId)>,
     /// Coalesced per-subscription targeted final-stats refresh slots triggered on run settlement (F04).
     settlement_refresh_slots: BTreeMap<String, TaskId>,
+    /// Awaited `(target_run_command_id, attempt)` per subscription when projection lags behind live settlement (C01/F04).
+    pending_settlement_targets: BTreeMap<String, (String, u32)>,
     /// Dedicated per-subscription RunNow tracking independent of paginated rows (P1-20).
     run_now_tracker: BTreeMap<String, TrackedRunNow>,
     /// Local unsaved config drafts pinned to their original `base_revision` so settlement/page
@@ -764,6 +797,7 @@ impl SubscriptionOps {
             paid_sync_preview_slot: None,
             paid_sync_apply_tasks: BTreeMap::new(),
             settlement_refresh_slots: BTreeMap::new(),
+            pending_settlement_targets: BTreeMap::new(),
             run_now_tracker: BTreeMap::new(),
             dirty_drafts: BTreeMap::new(),
             last_clock_ms: 0,
@@ -1144,6 +1178,11 @@ impl Feature for SubscriptionOps {
                         });
                         return;
                     }
+                    let preserved_deferred = self
+                        .run_now_tracker
+                        .get(subscription_id)
+                        .filter(|t| t.state.can_withdraw_pending())
+                        .map(|t| t.state.clone());
                     let pending_state = RunNowState::Pending {
                         request_id: request_id.clone(),
                     };
@@ -1167,6 +1206,7 @@ impl Feature for SubscriptionOps {
                             state: pending_state,
                             active_task: Some(task),
                             withdraw_task: None,
+                            preserved_deferred,
                         },
                     );
                 }
@@ -1175,23 +1215,37 @@ impl Feature for SubscriptionOps {
                     request_id,
                     expected_revision,
                 } => {
-                    let allowed = self.run_now_tracker.get(subscription_id).is_some_and(|t| {
-                        t.state.can_withdraw_pending() && t.request_id == *request_id
-                    });
-                    if !allowed {
+                    let effective_withdraw_id = self
+                        .run_now_tracker
+                        .get(subscription_id)
+                        .and_then(|t| {
+                            if !t.state.can_withdraw_pending() {
+                                return None;
+                            }
+                            let target_id = t
+                                .state
+                                .pending_request_id()
+                                .unwrap_or(t.request_id.as_str());
+                            if t.request_id == *request_id || target_id == *request_id {
+                                Some(target_id.to_owned())
+                            } else {
+                                None
+                            }
+                        });
+                    let Some(withdraw_request_id) = effective_withdraw_id else {
                         let reason =
                             "only pending RunNow wakeup requests may be withdrawn; running jobs must be cancelled explicitly"
                                 .to_owned();
                         self.last_error = Some(UiError::failed_precondition(reason.clone()));
                         cx.fact(SubscriptionOpsFact::ValidationRejected { reason });
                         return;
-                    }
+                    };
                     let frozen_revision = self
                         .run_now_tracker
                         .get(subscription_id)
                         .map_or(*expected_revision, |t| t.expected_revision);
                     let task = cx.run(SubscriptionOpsWork::RunSubscriptionNow {
-                        request_id: request_id.clone(),
+                        request_id: withdraw_request_id,
                         workspace_id: self.workspace_id.clone(),
                         subscription_id: subscription_id.clone(),
                         expected_revision: frozen_revision,
@@ -1215,9 +1269,16 @@ impl Feature for SubscriptionOps {
                             cx.cancel(wtid);
                         }
                         if had_in_flight || matches!(tracked.state, RunNowState::Pending { .. }) {
-                            tracked.state = RunNowState::UnknownAwaitingReconcile {
-                                request_id: tracked.request_id.clone(),
-                            };
+                            if let Some(prev) = tracked.preserved_deferred.take() {
+                                if let Some(pid) = prev.pending_request_id() {
+                                    tracked.request_id = pid.to_owned();
+                                }
+                                tracked.state = prev;
+                            } else {
+                                tracked.state = RunNowState::UnknownAwaitingReconcile {
+                                    request_id: tracked.request_id.clone(),
+                                };
+                            }
                             interrupted_updates.push((sub_id.clone(), tracked.state.clone()));
                         }
                     }
@@ -1228,22 +1289,36 @@ impl Feature for SubscriptionOps {
                     }
                 }
                 SubscriptionOpsIntent::ReconcileRunNow => {
-                    // Reconcile from dedicated tracker map using FROZEN `expected_revision` (P1-20)!
+                    // Reconcile both UnknownAwaitingReconcile AND Deferred pending wakeups from the
+                    // dedicated tracker map using FROZEN `expected_revision` (C02, P1-20)!
                     let to_query: Vec<(String, String, u64)> = self
                         .run_now_tracker
                         .iter()
                         .filter_map(|(sub_id, tracked)| {
+                            let needs_query = matches!(
+                                tracked.state,
+                                RunNowState::UnknownAwaitingReconcile { .. }
+                                    | RunNowState::Deferred {
+                                        pending_wakeup: true,
+                                        ..
+                                    }
+                            ) || matches!(
+                                tracked.state,
+                                RunNowState::Deferred {
+                                    pending_request_id: Some(_),
+                                    ..
+                                }
+                            );
                             if tracked.active_task.is_none()
-                                && matches!(
-                                    tracked.state,
-                                    RunNowState::UnknownAwaitingReconcile { .. }
-                                )
+                                && tracked.withdraw_task.is_none()
+                                && needs_query
                             {
-                                Some((
-                                    sub_id.clone(),
-                                    tracked.request_id.clone(),
-                                    tracked.expected_revision,
-                                ))
+                                let req_id = tracked
+                                    .state
+                                    .pending_request_id()
+                                    .unwrap_or(tracked.request_id.as_str())
+                                    .to_owned();
+                                Some((sub_id.clone(), req_id, tracked.expected_revision))
                             } else {
                                 None
                             }
@@ -1310,6 +1385,9 @@ impl Feature for SubscriptionOps {
                             // Late settlement for a superseded older run — NEVER erase newer run!
                             return;
                         }
+                        let target_run_command_id = incoming_run_id
+                            .map(str::to_owned)
+                            .or_else(|| current_active_run.map(str::to_owned));
                         if let Some(tracked) = self.run_now_tracker.get(subscription_id)
                             && let Some(tracked_run) = tracked.state.run_command_id()
                             && incoming_run_id.is_none_or(|sid| sid == tracked_run)
@@ -1336,11 +1414,19 @@ impl Feature for SubscriptionOps {
                             {
                                 cx.cancel(old_slot);
                             }
+                            if let Some(ref target_cmd) = target_run_command_id {
+                                self.pending_settlement_targets
+                                    .insert(subscription_id.clone(), (target_cmd.clone(), 0));
+                            } else {
+                                self.pending_settlement_targets.remove(subscription_id);
+                            }
                             let task = cx.run(SubscriptionOpsWork::RefreshSubscriptionStats {
                                 node_id: self.node_id.clone(),
                                 workspace_id: self.workspace_id.clone(),
                                 provider_id,
                                 subscription_id: subscription_id.clone(),
+                                target_run_command_id,
+                                attempt: 0,
                             });
                             self.settlement_refresh_slots
                                 .insert(subscription_id.clone(), task);
@@ -1473,6 +1559,7 @@ impl Feature for SubscriptionOps {
                     for task in std::mem::take(&mut self.settlement_refresh_slots).into_values() {
                         cx.cancel(task);
                     }
+                    self.pending_settlement_targets.clear();
                     for tracked in std::mem::take(&mut self.run_now_tracker).into_values() {
                         if let Some(tid) = tracked.active_task {
                             cx.cancel(tid);
@@ -1629,6 +1716,25 @@ impl Feature for SubscriptionOps {
                     state,
                 } => {
                     // Settle/update ONLY when task ID and request_id match the active tracked request (P1-20)!
+                    // When a duplicate RunNow click while busy receives a server-returned original
+                    // `pending_request_id`, adopt that authoritative ID so withdraw and auto-wakeup
+                    // reconciliation ALWAYS target the true server-queued request (C02)!
+                    let mut normalized_state = state.clone();
+                    if let RunNowState::Deferred {
+                        ref mut request_id,
+                        ref mut pending_wakeup,
+                        ref mut pending_request_id,
+                        ..
+                    } = normalized_state
+                        && let Some(orig_id) = pending_request_id
+                            .as_deref()
+                            .filter(|id| !id.trim().is_empty())
+                            .map(str::to_owned)
+                    {
+                        *request_id = orig_id.clone();
+                        *pending_wakeup = true;
+                        *pending_request_id = Some(orig_id);
+                    }
                     let matched = if let Some(tracked) = self.run_now_tracker.get_mut(subscription_id)
                         && tracked.matches_reply(*id, state.request_id())
                     {
@@ -1639,7 +1745,7 @@ impl Feature for SubscriptionOps {
                             tracked.withdraw_task = None;
                         }
                         if matches!(
-                            state,
+                            normalized_state,
                             RunNowState::Accepted { .. }
                                 | RunNowState::Reused { .. }
                                 | RunNowState::Rejected { .. }
@@ -1652,7 +1758,9 @@ impl Feature for SubscriptionOps {
                                 cx.cancel(wtid);
                             }
                         }
-                        tracked.state = state.clone();
+                        tracked.preserved_deferred = None;
+                        tracked.request_id = normalized_state.request_id().to_owned();
+                        tracked.state = normalized_state.clone();
                         true
                     } else {
                         false
@@ -1661,12 +1769,12 @@ impl Feature for SubscriptionOps {
                         return;
                     }
                     if let Some(row) = self.find_row_mut(subscription_id) {
-                        if let Some(run_cmd) = state.run_command_id() {
+                        if let Some(run_cmd) = normalized_state.run_command_id() {
                             row.active_run_command_id = Some(run_cmd.to_owned());
                         }
-                        row.run_now = Some(state.clone());
+                        row.run_now = Some(normalized_state.clone());
                     }
-                    match state {
+                    match &normalized_state {
                         RunNowState::Accepted {
                             request_id,
                             run_command_id,
@@ -1692,7 +1800,8 @@ impl Feature for SubscriptionOps {
                     subscription_id,
                     request_id,
                 } => {
-                    let matched = if let Some(tracked) = self.run_now_tracker.get_mut(subscription_id)
+                    let restored_state = if let Some(tracked) =
+                        self.run_now_tracker.get_mut(subscription_id)
                         && tracked.matches_reply(*id, request_id)
                     {
                         if tracked.active_task == Some(*id) {
@@ -1701,20 +1810,27 @@ impl Feature for SubscriptionOps {
                         if tracked.withdraw_task == Some(*id) {
                             tracked.withdraw_task = None;
                         }
-                        tracked.state = RunNowState::UnknownAwaitingReconcile {
-                            request_id: request_id.clone(),
-                        };
-                        true
+                        if let Some(prev) = tracked.preserved_deferred.take() {
+                            if let Some(pid) = prev.pending_request_id() {
+                                tracked.request_id = pid.to_owned();
+                            }
+                            tracked.state = prev.clone();
+                            Some(prev)
+                        } else {
+                            let next = RunNowState::UnknownAwaitingReconcile {
+                                request_id: request_id.clone(),
+                            };
+                            tracked.state = next.clone();
+                            Some(next)
+                        }
                     } else {
-                        false
+                        None
                     };
-                    if !matched {
+                    let Some(next_state) = restored_state else {
                         return;
-                    }
+                    };
                     if let Some(row) = self.find_row_mut(subscription_id) {
-                        row.run_now = Some(RunNowState::UnknownAwaitingReconcile {
-                            request_id: request_id.clone(),
-                        });
+                        row.run_now = Some(next_state);
                     }
                 }
                 SubscriptionOpsReply::RunNowFailed {
@@ -1730,18 +1846,31 @@ impl Feature for SubscriptionOps {
                     }
                     let clear_pending = tracked.active_task == Some(*id)
                         || (tracked.withdraw_task == Some(*id) && tracked.active_task.is_none());
+                    if tracked.active_task == Some(*id) {
+                        tracked.active_task = None;
+                    }
                     if tracked.withdraw_task == Some(*id) {
                         tracked.withdraw_task = None;
                     }
                     if clear_pending {
-                        self.run_now_tracker.remove(subscription_id);
-                        if let Some(row) = self.find_row_mut(subscription_id)
-                            && row
-                                .run_now
-                                .as_ref()
-                                .is_some_and(|st| st.request_id() == request_id)
-                        {
-                            row.run_now = None;
+                        if let Some(prev) = tracked.preserved_deferred.take() {
+                            if let Some(pid) = prev.pending_request_id() {
+                                tracked.request_id = pid.to_owned();
+                            }
+                            tracked.state = prev.clone();
+                            if let Some(row) = self.find_row_mut(subscription_id) {
+                                row.run_now = Some(prev);
+                            }
+                        } else {
+                            self.run_now_tracker.remove(subscription_id);
+                            if let Some(row) = self.find_row_mut(subscription_id)
+                                && row
+                                    .run_now
+                                    .as_ref()
+                                    .is_some_and(|st| st.request_id() == request_id)
+                            {
+                                row.run_now = None;
+                            }
                         }
                     }
                     self.last_error = Some(error.clone());
@@ -1789,6 +1918,7 @@ impl Feature for SubscriptionOps {
                     last_settled_run,
                     settled_quarantine_count,
                     run_history,
+                    active_run_command_id,
                 } => {
                     if self.settlement_refresh_slots.get(subscription_id) == Some(id) {
                         self.settlement_refresh_slots.remove(subscription_id);
@@ -1808,7 +1938,13 @@ impl Feature for SubscriptionOps {
                     } else {
                         None
                     };
+                    let settled_target_id = self
+                        .pending_settlement_targets
+                        .get(subscription_id)
+                        .map(|(cmd, _)| cmd.clone());
+                    let mut provider_id_for_retry = None;
                     if let Some(row) = self.find_row_mut(subscription_id) {
+                        provider_id_for_retry = Some(row.draft.source_provider.clone());
                         if let Some((base_rev, srv_rev, conflict)) = tracked_dirty_state {
                             // Dirty draft active: NEVER advance `row.revision` or overwrite
                             // local unsaved `draft` — pin to `base_revision` and flag conflict!
@@ -1849,7 +1985,54 @@ impl Feature for SubscriptionOps {
                         if !run_history.is_empty() {
                             row.run_history = run_history.clone();
                         }
+                        // NEVER resurrect the just-settled `target_run_command_id` as active if
+                        // server list projection lags behind live terminal completion (C01/F04)!
+                        if row.live_progress.is_none() {
+                            let is_lagging_settled_run = active_run_command_id
+                                .as_deref()
+                                .is_some_and(|aid| settled_target_id.as_deref() == Some(aid));
+                            if !is_lagging_settled_run {
+                                row.active_run_command_id = active_run_command_id.clone();
+                            }
+                        }
                     }
+
+                    // If durable projection lagged behind the first settlement refresh (still
+                    // showing an older batch instead of `target_run_command_id`), schedule a bounded
+                    // follow-up refresh without overwriting dirty drafts (C01/F04)!
+                    if let Some((target_cmd, attempt)) =
+                        self.pending_settlement_targets.get(subscription_id).cloned()
+                    {
+                        let caught_up = last_settled_run
+                            .as_ref()
+                            .is_some_and(|r| r.command_id == target_cmd)
+                            || run_history.iter().any(|r| {
+                                r.command_id == target_cmd && r.finished_at_ms.is_some()
+                            });
+                        if !caught_up
+                            && attempt < MAX_SETTLEMENT_REFRESH_ATTEMPTS
+                            && let Some(provider_id) = provider_id_for_retry
+                        {
+                            let next_attempt = attempt.saturating_add(1);
+                            self.pending_settlement_targets.insert(
+                                subscription_id.clone(),
+                                (target_cmd.clone(), next_attempt),
+                            );
+                            let task = cx.run(SubscriptionOpsWork::RefreshSubscriptionStats {
+                                node_id: self.node_id.clone(),
+                                workspace_id: self.workspace_id.clone(),
+                                provider_id,
+                                subscription_id: subscription_id.clone(),
+                                target_run_command_id: Some(target_cmd),
+                                attempt: next_attempt,
+                            });
+                            self.settlement_refresh_slots
+                                .insert(subscription_id.clone(), task);
+                            return;
+                        }
+                        self.pending_settlement_targets.remove(subscription_id);
+                    }
+
                     cx.fact(SubscriptionOpsFact::SubscriptionStatsSettled {
                         subscription_id: subscription_id.clone(),
                         command_id: last_settled_run.as_ref().map(|r| r.command_id.clone()),

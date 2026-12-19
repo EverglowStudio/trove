@@ -186,9 +186,10 @@ impl MediaStageSnapshot {
             pane_id: self.pane_id.clone(),
             binding: Some(MediaPaneBinding::from(target)),
             media_kind: target.media_kind,
-            position_ms: self.position_ms,
+            position_ms: self.restore_pending_position_ms.unwrap_or(self.position_ms),
             is_playing: matches!(self.playback_state, PlaybackState::Playing),
             activate_audio,
+            position_is_explicit: self.position_is_explicit,
         })
     }
 }
@@ -403,6 +404,37 @@ impl PaneNode {
                 first.for_each_pane(f);
                 second.for_each_pane(f);
             }
+        }
+    }
+
+    fn contains_id(&self, candidate: &str) -> bool {
+        match self {
+            Self::Leaf(pane) => {
+                pane.pane_id == candidate
+                    || pane
+                        .as_view()
+                        .is_some_and(|v| v.session_id == candidate)
+            }
+            Self::Split {
+                id, first, second, ..
+            } => id == candidate || first.contains_id(candidate) || second.contains_id(candidate),
+        }
+    }
+
+    fn max_numeric_id_suffix(&self) -> u64 {
+        match self {
+            Self::Leaf(pane) => {
+                let mut best = parse_trailing_numeric_suffix(&pane.pane_id);
+                if let Some(view) = pane.as_view() {
+                    best = best.max(parse_trailing_numeric_suffix(&view.session_id));
+                }
+                best
+            }
+            Self::Split {
+                id, first, second, ..
+            } => parse_trailing_numeric_suffix(id)
+                .max(first.max_numeric_id_suffix())
+                .max(second.max_numeric_id_suffix()),
         }
     }
 
@@ -1066,7 +1098,27 @@ pub struct WorkspaceSnapshot {
     pub unpinned_tabs: Vec<TabId>,
     pub fixed_bottom: Vec<FixedBottomEntry>,
     pub tabs: BTreeMap<TabId, WorkspaceTab>,
+    /// Monotonic persisted sequence watermark preventing post-restart tab/pane/split ID collisions (B01/B05/B07).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_seq: Option<u64>,
     pub closed: bool,
+}
+
+fn parse_trailing_numeric_suffix(id: &str) -> u64 {
+    id.rsplit_once('-')
+        .and_then(|(_, suffix)| suffix.parse::<u64>().ok())
+        .unwrap_or(0)
+}
+
+fn max_numeric_id_suffix_in_tabs(tabs: &BTreeMap<TabId, WorkspaceTab>) -> u64 {
+    let mut max_id = 0u64;
+    for (tab_id, tab) in tabs {
+        max_id = max_id
+            .max(parse_trailing_numeric_suffix(tab_id))
+            .max(parse_trailing_numeric_suffix(&tab.tab_id))
+            .max(tab.root.max_numeric_id_suffix());
+    }
+    max_id
 }
 
 impl WorkspaceSnapshot {
@@ -1179,6 +1231,10 @@ pub enum WorkspaceIntent {
         is_playing: bool,
         #[serde(default)]
         activate_audio: bool,
+        /// True when `position_ms` reflects an explicit user seek (including to `0`),
+        /// clearing any pending restart-restore zero-position guard (B05).
+        #[serde(default)]
+        position_is_explicit: bool,
     },
     /// Focus a pane. Focusing a list/view pane NEVER transfers `active_audio_pane_id`.
     FocusPane {
@@ -1375,6 +1431,9 @@ pub struct WorkspaceSession {
     unpinned_tabs: Vec<TabId>,
     jobs_badge: JobsBadge,
     tabs: BTreeMap<TabId, WorkspaceTab>,
+    /// Restored non-zero pause positions awaiting seek settle (`pane_id -> (file_id, position_ms)`),
+    /// guarding against transient `0` writes during delayed/failed media open on restart (B05).
+    restored_pending_positions: BTreeMap<PaneId, (String, u64)>,
     next_seq: u64,
     closed: bool,
 }
@@ -1400,6 +1459,7 @@ impl WorkspaceSession {
             unpinned_tabs: Vec::new(),
             jobs_badge: JobsBadge::default(),
             tabs: BTreeMap::new(),
+            restored_pending_positions: BTreeMap::new(),
             next_seq: 1,
             closed: false,
         };
@@ -1494,7 +1554,23 @@ impl WorkspaceSession {
             .iter()
             .find_map(|entry| entry.jobs_badge)
             .unwrap_or_default();
-        let next_seq = (recovered.tabs.len() as u64).saturating_mul(16).saturating_add(100);
+        let max_existing = max_numeric_id_suffix_in_tabs(&recovered.tabs);
+        let computed_min = max_existing.saturating_add(1).max(100);
+        let next_seq = recovered.next_seq.unwrap_or(0).max(computed_min);
+        let mut restored_pending_positions = BTreeMap::new();
+        for tab in recovered.tabs.values() {
+            tab.root.for_each_pane(&mut |pane| {
+                if let Some(media) = pane.as_media()
+                    && media.position_ms > 0
+                    && let Some(binding) = &media.binding
+                {
+                    restored_pending_positions.insert(
+                        pane.pane_id.clone(),
+                        (binding.file_id.clone(), media.position_ms),
+                    );
+                }
+            });
+        }
         Self {
             workspace_id: recovered.workspace_id,
             active_tab_id: recovered.active_tab_id,
@@ -1506,6 +1582,7 @@ impl WorkspaceSession {
             unpinned_tabs: recovered.unpinned_tabs,
             jobs_badge,
             tabs: recovered.tabs,
+            restored_pending_positions,
             next_seq,
             closed: false,
         }
@@ -1545,10 +1622,24 @@ impl WorkspaceSession {
         ))
     }
 
+    fn id_in_use(&self, candidate: &str) -> bool {
+        if self.tabs.contains_key(candidate) {
+            return true;
+        }
+        self.tabs
+            .values()
+            .any(|tab| tab.tab_id == candidate || tab.root.contains_id(candidate))
+    }
+
     fn alloc_id(&mut self, prefix: &str) -> String {
-        let n = self.next_seq;
-        self.next_seq = self.next_seq.saturating_add(1);
-        format!("{prefix}-{n}")
+        loop {
+            let n = self.next_seq;
+            self.next_seq = self.next_seq.saturating_add(1);
+            let candidate = format!("{prefix}-{n}");
+            if !self.id_in_use(&candidate) {
+                return candidate;
+            }
+        }
     }
 
     fn section_vec_mut(&mut self, pin_state: SidebarPinState) -> &mut Vec<TabId> {
@@ -1565,7 +1656,17 @@ impl WorkspaceSession {
         self.unpinned_tabs.retain(|id| id != tab_id);
     }
 
-    fn insert_tab_record(&mut self, tab: WorkspaceTab, target_index: Option<usize>) {
+    fn insert_tab_record(&mut self, mut tab: WorkspaceTab, target_index: Option<usize>) -> TabId {
+        // Guard against ever silently overwriting an existing tab record (B01/B05/B07).
+        if self.tabs.contains_key(&tab.tab_id) {
+            let prefix = tab
+                .tab_id
+                .split_once('-')
+                .map(|(p, _)| p)
+                .filter(|p| !p.is_empty())
+                .unwrap_or("tab");
+            tab.tab_id = self.alloc_id(prefix);
+        }
         let tab_id = tab.tab_id.clone();
         let pin_state = tab.pin_state;
         self.remove_from_sections(&tab_id);
@@ -1574,10 +1675,11 @@ impl WorkspaceSession {
         match target_index {
             Some(idx) => {
                 let clamped = idx.min(section.len());
-                section.insert(clamped, tab_id);
+                section.insert(clamped, tab_id.clone());
             }
-            None => section.push(tab_id),
+            None => section.push(tab_id.clone()),
         }
+        tab_id
     }
 
     fn find_pane_global(&self, pane_id: &str) -> Option<(&TabId, &Pane)> {
@@ -1810,6 +1912,7 @@ impl Feature for WorkspaceSession {
                 },
             ],
             tabs: self.tabs.clone(),
+            next_seq: Some(self.next_seq),
             closed: self.closed,
         }
     }
@@ -1875,40 +1978,79 @@ impl Feature for WorkspaceSession {
                     layout,
                     select,
                 } => {
-                    let pane_id = self.alloc_id("pane");
-                    let session_id = self.alloc_id("vs");
-                    let tab = WorkspaceTab {
-                        tab_id: tab_id.clone(),
-                        title: title.clone(),
-                        pin_state: SidebarPinState::Unpinned,
-                        kind: TabKind::Independent {
-                            view_id: view_id.clone(),
-                        },
-                        root: PaneNode::Leaf(Pane {
-                            pane_id,
-                            kind: PaneKind::View(ViewPaneState {
-                                session_id,
-                                context: ViewPaneContext {
+                    let effective_tab_id = if self.tabs.contains_key(tab_id) {
+                        let existing_same_view = self.tabs.get(tab_id).is_some_and(|t| {
+                            matches!(&t.kind, TabKind::Independent { view_id: v } if v == view_id)
+                        });
+                        if existing_same_view {
+                            tab_id.clone()
+                        } else {
+                            let pane_id = self.alloc_id("pane");
+                            let session_id = self.alloc_id("vs");
+                            let fresh_id = self.alloc_id("tab");
+                            let tab = WorkspaceTab {
+                                tab_id: fresh_id,
+                                title: title.clone(),
+                                pin_state: SidebarPinState::Unpinned,
+                                kind: TabKind::Independent {
                                     view_id: view_id.clone(),
-                                    layout: *layout,
-                                    ..ViewPaneContext::default()
                                 },
-                                inspector: None,
-                                search_input_expanded: false,
-                                list_columns_min_width: None,
-                                column_depth: 0,
+                                root: PaneNode::Leaf(Pane {
+                                    pane_id,
+                                    kind: PaneKind::View(ViewPaneState {
+                                        session_id,
+                                        context: ViewPaneContext {
+                                            view_id: view_id.clone(),
+                                            layout: *layout,
+                                            ..ViewPaneContext::default()
+                                        },
+                                        inspector: None,
+                                        search_input_expanded: false,
+                                        list_columns_min_width: None,
+                                        column_depth: 0,
+                                    }),
+                                }),
+                                maximized_pane_id: None,
+                                stacked_selections: BTreeMap::new(),
+                            };
+                            self.insert_tab_record(tab, None)
+                        }
+                    } else {
+                        let pane_id = self.alloc_id("pane");
+                        let session_id = self.alloc_id("vs");
+                        let tab = WorkspaceTab {
+                            tab_id: tab_id.clone(),
+                            title: title.clone(),
+                            pin_state: SidebarPinState::Unpinned,
+                            kind: TabKind::Independent {
+                                view_id: view_id.clone(),
+                            },
+                            root: PaneNode::Leaf(Pane {
+                                pane_id,
+                                kind: PaneKind::View(ViewPaneState {
+                                    session_id,
+                                    context: ViewPaneContext {
+                                        view_id: view_id.clone(),
+                                        layout: *layout,
+                                        ..ViewPaneContext::default()
+                                    },
+                                    inspector: None,
+                                    search_input_expanded: false,
+                                    list_columns_min_width: None,
+                                    column_depth: 0,
+                                }),
                             }),
-                        }),
-                        maximized_pane_id: None,
-                        stacked_selections: BTreeMap::new(),
+                            maximized_pane_id: None,
+                            stacked_selections: BTreeMap::new(),
+                        };
+                        self.insert_tab_record(tab, None)
                     };
-                    self.insert_tab_record(tab, None);
                     if *select {
                         let prev = self.active_tab_id.clone();
-                        if self.active_fixed_entry.is_none() && prev != *tab_id {
+                        if self.active_fixed_entry.is_none() && prev != effective_tab_id {
                             self.leave_tab(&prev, cx);
                         }
-                        self.enter_tab(tab_id, cx);
+                        self.enter_tab(&effective_tab_id, cx);
                     }
                     self.persist_snapshot(cx);
                 }
@@ -2022,6 +2164,7 @@ impl Feature for WorkspaceSession {
                                     m.position_ms = 0;
                                 }
                             }
+                            self.restored_pending_positions.remove(&target_media_pane_id);
                             if stop_audio_for_image {
                                 cx.run(WorkspaceWork::StopAudioTrack {
                                     pane_id: target_media_pane_id.clone(),
@@ -2111,8 +2254,8 @@ impl Feature for WorkspaceSession {
                     if self.active_fixed_entry.is_none() {
                         self.leave_tab(&leaving, cx);
                     }
-                    self.insert_tab_record(new_tab, None);
-                    self.active_tab_id = new_tab_id.clone();
+                    let inserted_tab_id = self.insert_tab_record(new_tab, None);
+                    self.active_tab_id = inserted_tab_id.clone();
                     self.active_fixed_entry = None;
                     self.focused_pane_id = Some(new_media_pane_id.clone());
 
@@ -2122,12 +2265,12 @@ impl Feature for WorkspaceSession {
                         context: source_view.context,
                     });
                     cx.run(WorkspaceWork::OpenMediaInPane {
-                        tab_id: new_tab_id.clone(),
+                        tab_id: inserted_tab_id.clone(),
                         pane_id: new_media_pane_id.clone(),
                         media: media.clone(),
                     });
                     cx.fact(WorkspaceFact::SplitTabSpawned {
-                        tab_id: new_tab_id,
+                        tab_id: inserted_tab_id,
                         source_tab_id: origin_tab_id,
                         view_pane_id: new_view_pane_id,
                         media_pane_id: new_media_pane_id,
@@ -2156,13 +2299,27 @@ impl Feature for WorkspaceSession {
                 } => {
                     let mut became_playing_audio = false;
                     let mut became_paused = false;
+                    let guard_pos = self
+                        .restored_pending_positions
+                        .get(pane_id)
+                        .map(|(_, pos)| *pos);
+                    let effective_position_ms = if let Some(restored_pos) = guard_pos {
+                        if *position_ms == 0 && !*is_playing {
+                            restored_pos
+                        } else {
+                            self.restored_pending_positions.remove(pane_id);
+                            *position_ms
+                        }
+                    } else {
+                        *position_ms
+                    };
                     if let Some(tab) = self.tabs.get_mut(tab_id)
                         && let Some(media) =
                             tab.root.find_pane_mut(pane_id).and_then(Pane::as_media_mut)
                     {
                         let was_playing = media.is_playing;
                         let supports_audio = media.media_kind().supports_audio();
-                        media.position_ms = *position_ms;
+                        media.position_ms = effective_position_ms;
                         media.is_playing = *is_playing && supports_audio;
                         became_playing_audio = !was_playing && media.is_playing && supports_audio;
                         became_paused = was_playing && !media.is_playing;
@@ -2222,11 +2379,35 @@ impl Feature for WorkspaceSession {
                     position_ms,
                     is_playing,
                     activate_audio,
+                    position_is_explicit,
                 } => {
                     let mut found = false;
                     let mut should_persist = false;
                     let mut became_playing = false;
                     let mut kind_changed = false;
+                    let effective_position_ms =
+                        if let Some((restored_file_id, restored_pos)) =
+                            self.restored_pending_positions.get(pane_id).cloned()
+                        {
+                            let same_binding = binding
+                                .as_ref()
+                                .is_none_or(|next| next.file_id == restored_file_id);
+                            if !same_binding {
+                                self.restored_pending_positions.remove(pane_id);
+                                *position_ms
+                            } else if *position_ms == 0
+                                && !*is_playing
+                                && !*position_is_explicit
+                            {
+                                // Protect restored pause position against transient `0` before seek settles (B05).
+                                restored_pos
+                            } else {
+                                self.restored_pending_positions.remove(pane_id);
+                                *position_ms
+                            }
+                        } else {
+                            *position_ms
+                        };
                     if let Some(tab) = self.tabs.get_mut(tab_id) {
                         let is_split = matches!(tab.kind, TabKind::Split { .. });
                         let mut new_tab_title = None;
@@ -2259,7 +2440,7 @@ impl Feature for WorkspaceSession {
                                 }
                             };
                             kind_changed = prev_kind != *media_kind;
-                            media.position_ms = *position_ms;
+                            media.position_ms = effective_position_ms;
                             if media_kind.supports_audio() {
                                 media.is_playing = *is_playing;
                                 became_playing = !prev_playing && *is_playing;
@@ -2267,8 +2448,8 @@ impl Feature for WorkspaceSession {
                                 media.is_playing = false;
                                 media.was_playing_before_leave = false;
                             }
-                            let paused_position_changed =
-                                !media.is_playing && (prev_playing || prev_position != *position_ms);
+                            let paused_position_changed = !media.is_playing
+                                && (prev_playing || prev_position != effective_position_ms);
                             should_persist =
                                 binding_changed || kind_changed || paused_position_changed;
                         }
@@ -2545,6 +2726,9 @@ impl Feature for WorkspaceSession {
                     self.remove_from_sections(tab_id);
                     let (pane_ids, view_session_ids, media_pane_ids) =
                         Self::collect_tab_resources(&removed_tab);
+                    for pid in &media_pane_ids {
+                        self.restored_pending_positions.remove(pid);
+                    }
 
                     if let Some(audio_id) = &self.active_audio_pane_id
                         && media_pane_ids.contains(audio_id)

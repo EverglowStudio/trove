@@ -317,8 +317,18 @@ fn apply_job_control_capabilities(job: &mut JobRowState, can_control_jobs: bool)
     }
     let state = job.progress.state;
     job.supports_cancel = !state.is_terminal() && state != ObservedJobState::Unobserved;
-    job.supports_pause = matches!(state, ObservedJobState::Pending | ObservedJobState::Running);
-    job.supports_resume = state == ObservedJobState::Paused;
+    // Strictly honor server-authoritative `can_pause` / `can_resume` from `trove_management::api::Job` (D04).
+    // Never guess pause/resume support from source prefixes or live-only frames before durable confirmation!
+    job.supports_pause = match job.server_can_pause {
+        Some(can_pause) => {
+            can_pause && matches!(state, ObservedJobState::Pending | ObservedJobState::Running)
+        }
+        None => false,
+    };
+    job.supports_resume = match job.server_can_resume {
+        Some(can_resume) => can_resume && state == ObservedJobState::Paused,
+        None => false,
+    };
     job.supports_retry = matches!(state, ObservedJobState::Failed | ObservedJobState::Cancelled);
 }
 
@@ -444,6 +454,12 @@ pub struct JobRowState {
     pub supports_resume: bool,
     pub supports_cancel: bool,
     pub supports_retry: bool,
+    /// Server-authoritative pause capability reported by `trove_management::api::Job.can_pause` (D04).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_can_pause: Option<bool>,
+    /// Server-authoritative resume capability reported by `trove_management::api::Job.can_resume` (D04).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub server_can_resume: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_id: Option<String>,
 }
@@ -1112,6 +1128,10 @@ pub struct ActivitySession {
     pending_departed_targets: BTreeMap<String, BTreeSet<String>>,
     /// Jobs whose target rows had live departures and should reconcile durable target counts.
     dirty_targets_jobs: BTreeSet<String>,
+    /// Jobs for which durable `ListJobTargets` page 1 has been loaded at least once (tracked
+    /// independently of live active target arrivals so pre-expand live samples NEVER suppress
+    /// fetching durable queued targets and real display names, D02).
+    durable_targets_loaded: BTreeSet<String>,
     /// Per-job replaceable slot for target reconciliation queries.
     target_reconcile_slots: BTreeMap<String, TaskId>,
     focused_run_command_id: Option<String>,
@@ -1141,6 +1161,7 @@ impl ActivitySession {
             active_target_keys: BTreeMap::new(),
             pending_departed_targets: BTreeMap::new(),
             dirty_targets_jobs: BTreeSet::new(),
+            durable_targets_loaded: BTreeSet::new(),
             target_reconcile_slots: BTreeMap::new(),
             focused_run_command_id: None,
             pending_focus_job_id: None,
@@ -1217,12 +1238,15 @@ impl ActivitySession {
                     && (prev_progress.observation_stale
                         || prev_progress.state == ObservedJobState::Paused));
 
-            if newer_attempt
-                && let Some(guard) = self.job_observation_guards.get_mut(&id)
-            {
-                guard.retire_for_newer_attempt(incoming_attempt);
+            if newer_attempt {
+                self.durable_targets_loaded.remove(&id);
+                if let Some(guard) = self.job_observation_guards.get_mut(&id) {
+                    guard.retire_for_newer_attempt(incoming_attempt);
+                }
             }
 
+            let prev_server_can_pause = existing.server_can_pause;
+            let prev_server_can_resume = existing.server_can_resume;
             *existing = incoming;
             existing.expanded = expanded;
             if existing.targets.is_empty() {
@@ -1233,20 +1257,32 @@ impl ActivitySession {
             if existing.durable_revision.is_none() {
                 existing.durable_revision = prev_durable_rev;
             }
+            if existing.server_can_pause.is_none() {
+                existing.server_can_pause = prev_server_can_pause;
+            }
+            if existing.server_can_resume.is_none() {
+                existing.server_can_resume = prev_server_can_resume;
+            }
             if !durable_supersedes_progress {
                 existing.progress = prev_progress;
             } else if !newer_attempt && !incoming_terminal && has_live_obs {
                 // Keep live watermark metadata even when updating paused state from durable store.
                 existing.progress.watermark = prev_progress.watermark;
             }
-            if !self.can_control_jobs {
-                apply_job_control_capabilities(existing, false);
+            if !self.can_control_jobs
+                || existing.server_can_pause.is_some()
+                || existing.server_can_resume.is_some()
+            {
+                apply_job_control_capabilities(existing, self.can_control_jobs);
             }
             existing.progress.clamp_display_percent();
         } else {
             let mut job = incoming;
-            if !self.can_control_jobs {
-                apply_job_control_capabilities(&mut job, false);
+            if !self.can_control_jobs
+                || job.server_can_pause.is_some()
+                || job.server_can_resume.is_some()
+            {
+                apply_job_control_capabilities(&mut job, self.can_control_jobs);
             }
             job.progress.clamp_display_percent();
             self.jobs.insert(id, job);
@@ -1269,6 +1305,25 @@ impl ActivitySession {
             }
         }
         if let Some(job) = self.jobs.get_mut(run_command_id) {
+            if let Some(existing) = job.targets.get(&target.target_key) {
+                // Never overwrite a real durable display name / media kind / directory flag
+                // with a live progress placeholder whose name is empty or raw `target_key` (D02).
+                if (target.name.is_empty() || target.name == target.target_key)
+                    && !existing.name.is_empty()
+                    && existing.name != existing.target_key
+                {
+                    target.name = existing.name.clone();
+                }
+                if (target.media_kind.is_empty() || target.media_kind == "file")
+                    && !existing.media_kind.is_empty()
+                    && existing.media_kind != "file"
+                {
+                    target.media_kind = existing.media_kind.clone();
+                }
+                if existing.directory {
+                    target.directory = true;
+                }
+            }
             job.targets.insert(target.target_key.clone(), target);
         }
     }
@@ -1304,13 +1359,20 @@ impl ActivitySession {
                 && let Some(existing) = job.targets.get_mut(&target.target_key)
                 && !is_target_terminal(existing)
             {
-                // Preserve live metering on active target B while refreshing static metadata.
-                if existing.name.is_empty() {
+                // Preserve live metering on active targets while ALWAYS upgrading placeholder
+                // live metadata (`name == ""` or `name == target_key`, default `media_kind`)
+                // with authoritative durable display metadata (D02)!
+                if !target.name.is_empty()
+                    && (existing.name.is_empty() || existing.name == existing.target_key)
+                {
                     existing.name = target.name;
                 }
-                if existing.media_kind.is_empty() {
+                if !target.media_kind.is_empty()
+                    && (existing.media_kind.is_empty() || existing.media_kind == "file")
+                {
                     existing.media_kind = target.media_kind;
                 }
+                existing.directory = target.directory;
                 return;
             }
             job.targets.insert(target.target_key.clone(), target);
@@ -1603,6 +1665,15 @@ impl Feature for ActivitySession {
                         } else if next_progress.waiting_reason == WaitingReason::Disconnected {
                             next_progress.waiting_reason = WaitingReason::None;
                         }
+                    } else if next_progress.observation_status
+                        == ObservationLifecycleStatus::InactiveUnobserved
+                        && next_progress.state.is_active()
+                    {
+                        // Active/delegated run temporarily lacking a live progress producer must
+                        // remain visibly active + stale/disconnected, NEVER marked completed (D03).
+                        next_progress.observation_stale = true;
+                        next_progress.rate_per_sec = None;
+                        next_progress.eta_seconds = None;
                     }
                     next_progress.clamp_display_percent();
 
@@ -1627,6 +1698,8 @@ impl Feature for ActivitySession {
                             supports_resume: false,
                             supports_cancel: false,
                             supports_retry: false,
+                            server_can_pause: None,
+                            server_can_resume: None,
                             error_id: None,
                         };
                         apply_job_control_capabilities(&mut row, self.can_control_jobs);
@@ -1690,6 +1763,32 @@ impl Feature for ActivitySession {
                     }
                 }
                 ActivityIntent::StreamCompleted { key, status } => {
+                    // NEVER treat `InactiveUnobserved` on an actively Running/Draining/Pending run
+                    // as normal terminal completion (D03)! Preserve active/stale visibility and
+                    // trigger bounded durable reconciliation until a real terminal state arrives.
+                    let active_run_unobserved = *status
+                        == ObservationLifecycleStatus::InactiveUnobserved
+                        && self
+                            .jobs
+                            .get(&key.run_command_id)
+                            .is_some_and(|j| j.progress.state.is_active());
+                    if active_run_unobserved {
+                        let mut should_reconcile = true;
+                        if let Some(obs) = self.observations.get_mut(key) {
+                            obs.watch_task = None;
+                            obs.disconnected_at_ms = Some(cx.now_ms());
+                            if obs.reconnect_attempts >= MAX_WATCH_RECONNECT_ATTEMPTS {
+                                should_reconcile = false;
+                            } else {
+                                obs.reconnect_attempts = obs.reconnect_attempts.saturating_add(1);
+                            }
+                        }
+                        self.mark_job_stale(key, cx);
+                        if should_reconcile {
+                            cx.run(ActivityWork::ReadDurableJobState { key: key.clone() });
+                        }
+                        return;
+                    }
                     if let Some(obs) = self.observations.get_mut(key) {
                         obs.watch_task = None;
                         obs.disconnected_at_ms = None;
@@ -1701,21 +1800,27 @@ impl Feature for ActivitySession {
                     }
                 }
                 ActivityIntent::StreamDisconnected { key } => {
+                    let job_is_active = self
+                        .jobs
+                        .get(&key.run_command_id)
+                        .is_some_and(|j| j.progress.state.is_active());
                     let already_finished = self.observations.get(key).is_some_and(|obs| {
                         matches!(
                             obs.last_completed_status,
-                            Some(
-                                ObservationLifecycleStatus::Completed
-                                    | ObservationLifecycleStatus::InactiveUnobserved
-                            )
-                        )
+                            Some(ObservationLifecycleStatus::Completed)
+                        ) || (!job_is_active
+                            && matches!(
+                                obs.last_completed_status,
+                                Some(ObservationLifecycleStatus::InactiveUnobserved)
+                            ))
                     }) || self.jobs.get(&key.run_command_id).is_some_and(|j| {
                         j.progress.state.is_terminal()
-                            || matches!(
-                                j.progress.observation_status,
-                                ObservationLifecycleStatus::Completed
-                                    | ObservationLifecycleStatus::InactiveUnobserved
-                            )
+                            || j.progress.observation_status
+                                == ObservationLifecycleStatus::Completed
+                            || (!j.progress.state.is_active()
+                                && j.progress.state != ObservedJobState::Unobserved
+                                && j.progress.observation_status
+                                    == ObservationLifecycleStatus::InactiveUnobserved)
                     });
                     if already_finished {
                         if let Some(obs) = self.observations.get_mut(key) {
@@ -1783,9 +1888,13 @@ impl Feature for ActivitySession {
                                 .pending_departed_targets
                                 .get(run_command_id)
                                 .is_some_and(|s| !s.is_empty()));
+                    // Track durable target fetch independently from live active sample arrivals so
+                    // pre-expand live samples NEVER suppress fetching queued durable targets (D02)!
+                    let durable_not_loaded =
+                        *expanded && !self.durable_targets_loaded.contains(run_command_id);
                     let should_load = if let Some(job) = self.jobs.get_mut(run_command_id) {
                         job.expanded = *expanded;
-                        *expanded && (job.targets.is_empty() || was_dirty)
+                        *expanded && (durable_not_loaded || job.targets.is_empty() || was_dirty)
                     } else {
                         false
                     };
@@ -1795,28 +1904,32 @@ impl Feature for ActivitySession {
                 }
                 ActivityIntent::FocusOrLoadJob { run_command_id } => {
                     self.focused_run_command_id = Some(run_command_id.clone());
-                    if let Some(job) = self.jobs.get_mut(run_command_id) {
+                    let durable_not_loaded = !self.durable_targets_loaded.contains(run_command_id);
+                    let should_load = if let Some(job) = self.jobs.get_mut(run_command_id) {
                         self.pending_focus_job_id = None;
                         job.expanded = true;
-                        if job.targets.is_empty() {
-                            cx.run(ActivityWork::ListJobTargets {
-                                workspace_id: self.workspace_id.clone(),
-                                run_command_id: run_command_id.clone(),
-                                after_target_key: String::new(),
-                                limit: 64,
+                        Some(durable_not_loaded || job.targets.is_empty())
+                    } else {
+                        None
+                    };
+                    match should_load {
+                        Some(true) => {
+                            self.dispatch_target_reconcile(run_command_id, String::new(), cx);
+                        }
+                        Some(false) => {}
+                        None => {
+                            self.pending_focus_job_id = Some(run_command_id.clone());
+                            cx.run(ActivityWork::ReadDurableJobState {
+                                key: JobObservationKey {
+                                    node_id: self.node_id.clone(),
+                                    workspace_id: self.workspace_id.clone(),
+                                    namespace:
+                                        super::subscriptions::CANONICAL_OBSERVATION_NAMESPACE
+                                            .to_owned(),
+                                    run_command_id: run_command_id.clone(),
+                                },
                             });
                         }
-                    } else {
-                        self.pending_focus_job_id = Some(run_command_id.clone());
-                        cx.run(ActivityWork::ReadDurableJobState {
-                            key: JobObservationKey {
-                                node_id: self.node_id.clone(),
-                                workspace_id: self.workspace_id.clone(),
-                                namespace: super::subscriptions::CANONICAL_OBSERVATION_NAMESPACE
-                                    .to_owned(),
-                                run_command_id: run_command_id.clone(),
-                            },
-                        });
                     }
                 }
                 ActivityIntent::LoadMoreTargets { run_command_id } => {
@@ -1954,19 +2067,15 @@ impl Feature for ActivitySession {
                     self.merge_job((**job).clone());
                     if self.pending_focus_job_id.as_deref() == Some(loaded_id.as_str()) {
                         self.pending_focus_job_id = None;
+                        let durable_not_loaded = !self.durable_targets_loaded.contains(&loaded_id);
                         let should_load_targets = if let Some(stored) = self.jobs.get_mut(&loaded_id) {
                             stored.expanded = true;
-                            stored.targets.is_empty()
+                            durable_not_loaded || stored.targets.is_empty()
                         } else {
                             false
                         };
                         if should_load_targets {
-                            cx.run(ActivityWork::ListJobTargets {
-                                workspace_id: self.workspace_id.clone(),
-                                run_command_id: loaded_id,
-                                after_target_key: String::new(),
-                                limit: 64,
-                            });
+                            self.dispatch_target_reconcile(&loaded_id, String::new(), cx);
                         }
                     }
                     // ONLY re-establish watch when the durable job is actively Running/Draining
@@ -1996,6 +2105,7 @@ impl Feature for ActivitySession {
                     if self.target_reconcile_slots.get(run_command_id) == Some(id) {
                         self.target_reconcile_slots.remove(run_command_id);
                     }
+                    self.durable_targets_loaded.insert(run_command_id.clone());
                     if let Some(job) = self.jobs.get_mut(run_command_id)
                         && !*append
                     {

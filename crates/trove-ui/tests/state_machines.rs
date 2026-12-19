@@ -837,6 +837,7 @@ fn view_session_column_navigator_and_list_narrow_collapse() {
         ViewReply::ColumnPageLoaded {
             column_index: 1,
             column_generation: col1b_task.1,
+            direction: Some(PageRequestDirection::Initial),
             rows: vec![child_file],
             next_cursor: None,
             has_more: false,
@@ -3599,6 +3600,8 @@ fn activity_observation_generations_durable_revision_separation_and_no_reconnect
         supports_resume: false,
         supports_cancel: true,
         supports_retry: false,
+        server_can_pause: Some(true),
+        server_can_resume: Some(false),
         error_id: None,
     };
     let _ = store.receive(
@@ -6263,6 +6266,8 @@ fn activity_focus_or_load_job_fetches_absent_job_and_expands_it() {
                 supports_resume: false,
                 supports_cancel: false,
                 supports_retry: false,
+                server_can_pause: Some(false),
+                server_can_resume: Some(false),
                 error_id: None,
             }),
         },
@@ -7273,6 +7278,7 @@ fn subscriptions_settlement_refreshes_final_stats_in_place_and_surfaces_next_run
             last_settled_run: Some(final_run.clone()),
             settled_quarantine_count: 1,
             run_history: vec![final_run, prior_settled],
+            active_run_command_id: None,
         },
     );
     let row_after = &refreshed.view.groups[0].entries[0];
@@ -7668,6 +7674,7 @@ fn subscriptions_dirty_draft_pins_base_revision_flags_conflict_and_preserves_occ
             }),
             settled_quarantine_count: 0,
             run_history: Vec::new(),
+            active_run_command_id: None,
         },
     );
     let row_after = &after_refresh.view.groups[0].entries[0];
@@ -8029,6 +8036,48 @@ fn activity_queued_pending_resume_reattaches_live_observation() {
             observer_id: "panel".into(),
         }),
     );
+    // Load durable job metadata confirming server_can_resume = true, then pause & end stream.
+    let load_jobs = store.send(ActivityIntent::LoadJobs {
+        status_filter: None,
+        provider_filter: None,
+        reset: true,
+    });
+    let load_jobs_tid = match &load_jobs.step.effects[0] {
+        Effect::Run { id, .. } => *id,
+        _ => panic!("expected ListJobs"),
+    };
+    let _ = store.receive(
+        load_jobs_tid,
+        ActivityReply::JobsLoaded {
+            jobs: vec![JobRowState {
+                run_command_id: "job-resume-pending".into(),
+                node_id: "node-1".into(),
+                workspace_id: "ws-1".into(),
+                provider_id: "provider-a".into(),
+                namespace: CANONICAL_OBSERVATION_NAMESPACE.into(),
+                name: "Queued Resume".into(),
+                durable_revision: Some(4),
+                progress: JobProgressView {
+                    state: ObservedJobState::Paused,
+                    phase: "paused".into(),
+                    ..JobProgressView::default()
+                },
+                expanded: false,
+                targets: BTreeMap::new(),
+                next_target_cursor: None,
+                has_more_targets: false,
+                supports_pause: false,
+                supports_resume: true,
+                supports_cancel: true,
+                supports_retry: false,
+                server_can_pause: Some(false),
+                server_can_resume: Some(true),
+                error_id: None,
+            }],
+            next_cursor: None,
+            append: false,
+        },
+    );
     // Job pauses and its watch stream ends with InactiveUnobserved.
     let _ = store.dispatch_at(
         1100,
@@ -8094,6 +8143,8 @@ fn activity_queued_pending_resume_reattaches_live_observation() {
                 supports_resume: false,
                 supports_cancel: true,
                 supports_retry: false,
+                server_can_pause: Some(true),
+                server_can_resume: Some(false),
                 error_id: None,
             }),
         },
@@ -8211,4 +8262,1066 @@ fn subscriptions_late_settlement_for_older_run_does_not_clear_newer_run_progress
             ..
         } if subscription_id == "sub-late"
     )));
+}
+
+// ============================================================================
+// Remediation Regression Suite (State Machines)
+// ============================================================================
+
+#[test]
+fn workspace_restart_after_closing_split_never_overwrites_pinned_split() {
+    // Exact repro: 7 default tabs + split X -> restart -> open split A -> pin A (with playback
+    // position 83s & selection) -> close X -> restart (now 8 tabs!) -> open split B ->
+    // B MUST get a distinct tab ID & distinct pane IDs, and pinned split A MUST be 100% preserved!
+    let mut store = Store::new(WorkspaceSession::new("ws-repro"));
+    assert_eq!(store.state().view().tabs.len(), 7);
+    let recent_pane_id = first_pane_id(&store.state().view().tabs[TAB_RECENT_IMPORTS].root);
+
+    // 1. Open split X (8 tabs total).
+    let open_x = store.send(WorkspaceIntent::DoubleClickMedia {
+        tab_id: TAB_RECENT_IMPORTS.into(),
+        pane_id: recent_pane_id.clone(),
+        media: sample_media_binding("work-x", "file-x", "Item X", MediaItemKind::Image),
+    });
+    let split_x_id = open_x.view.active_tab_id.clone();
+    assert_eq!(open_x.view.tabs.len(), 8);
+
+    // 2. Restart #1 from persisted snapshot.
+    let snap_1 = store.state().view();
+    let json_1 = serde_json::to_string(&snap_1).unwrap();
+    let restored_1: WorkspaceSnapshot = serde_json::from_str(&json_1).unwrap();
+    let mut store = Store::new(WorkspaceSession::from_persisted_snapshot(restored_1));
+
+    // 3. Switch back to default view tab and open split A.
+    let _ = store.send(WorkspaceIntent::SelectTab {
+        tab_id: TAB_RECENT_IMPORTS.into(),
+    });
+    let recent_pane_id_1 = first_pane_id(&store.state().view().tabs[TAB_RECENT_IMPORTS].root);
+    let open_a = store.send(WorkspaceIntent::DoubleClickMedia {
+        tab_id: TAB_RECENT_IMPORTS.into(),
+        pane_id: recent_pane_id_1,
+        media: sample_media_binding("work-a", "file-a", "Video A", MediaItemKind::Video),
+    });
+    let (split_a_id, a_view_pane, a_media_pane) = open_a
+        .step
+        .facts
+        .iter()
+        .find_map(|f| match f {
+            WorkspaceFact::SplitTabSpawned {
+                tab_id,
+                view_pane_id,
+                media_pane_id,
+                ..
+            } => Some((tab_id.clone(), view_pane_id.clone(), media_pane_id.clone())),
+            _ => None,
+        })
+        .unwrap();
+    assert_ne!(split_a_id, split_x_id);
+    assert_eq!(open_a.view.tabs.len(), 9);
+
+    // Populate playback position (83_000 ms), selection, and pin split A!
+    let _ = store.send(WorkspaceIntent::UpdateViewContext {
+        tab_id: split_a_id.clone(),
+        pane_id: a_view_pane.clone(),
+        context: ViewPaneContext {
+            view_id: TAB_RECENT_IMPORTS.into(),
+            layout: Some(ViewLayout::List),
+            column_path: vec!["2026".into()],
+            selection: Some("row-a".into()),
+            anchor: Some(trove_core::library::views::ViewAnchor {
+                row_id: "row-a".into(),
+                last_known_keys: None,
+            }),
+            ..ViewPaneContext::default()
+        },
+    });
+    let _ = store.send(WorkspaceIntent::UpdateMediaPlayback {
+        tab_id: split_a_id.clone(),
+        pane_id: a_media_pane.clone(),
+        position_ms: 83_000,
+        is_playing: false,
+    });
+    let _ = store.send(WorkspaceIntent::SetTabPinState {
+        tab_id: split_a_id.clone(),
+        pin_state: SidebarPinState::Normal,
+        target_index: None,
+    });
+
+    // 4. Close split X -> now back to 8 tabs total!
+    let after_close_x = store.send(WorkspaceIntent::CloseTab {
+        tab_id: split_x_id.clone(),
+    });
+    assert_eq!(after_close_x.view.tabs.len(), 8);
+    assert!(after_close_x.view.tabs.contains_key(&split_a_id));
+
+    // 5. Restart #2 (BOTH with persisted `next_seq` AND testing legacy snapshot without `next_seq`).
+    let snap_2 = store.state().view();
+    assert!(snap_2.next_seq.is_some());
+    let mut legacy_snap = snap_2.clone();
+    legacy_snap.next_seq = None;
+
+    for candidate in [snap_2, legacy_snap] {
+        let mut restarted = Store::new(WorkspaceSession::from_persisted_snapshot(candidate));
+        let _ = restarted.send(WorkspaceIntent::SelectTab {
+            tab_id: TAB_RECENT_IMPORTS.into(),
+        });
+        let recent_pane_id_2 =
+            first_pane_id(&restarted.state().view().tabs[TAB_RECENT_IMPORTS].root);
+        let open_b = restarted.send(WorkspaceIntent::DoubleClickMedia {
+            tab_id: TAB_RECENT_IMPORTS.into(),
+            pane_id: recent_pane_id_2,
+            media: sample_media_binding("work-b", "file-b", "Item B", MediaItemKind::Image),
+        });
+        let split_b_id = open_b.view.active_tab_id.clone();
+        assert_ne!(
+            split_b_id, split_a_id,
+            "new split B after restart MUST NEVER collide with or overwrite pinned split A"
+        );
+        assert_eq!(open_b.view.tabs.len(), 9);
+
+        let a_tab = open_b
+            .view
+            .tabs
+            .get(&split_a_id)
+            .expect("pinned split A must remain intact");
+        assert_eq!(a_tab.pin_state, SidebarPinState::Normal);
+        let a_media = a_tab
+            .root
+            .find_pane(&a_media_pane)
+            .expect("split A media pane must survive");
+        assert_eq!(
+            a_media.as_media().map(|m| m.position_ms),
+            Some(83_000),
+            "pinned split A playback position must be 100% preserved"
+        );
+        let a_view = a_tab
+            .root
+            .find_pane(&a_view_pane)
+            .expect("split A view pane must survive");
+        assert_eq!(
+            a_view.as_view().and_then(|v| v.context.selection.as_deref()),
+            Some("row-a"),
+            "pinned split A selection must be 100% preserved"
+        );
+
+        let b_tab = open_b.view.tabs.get(&split_b_id).unwrap();
+        let mut a_pane_ids = Vec::new();
+        a_tab.root.collect_pane_ids(&mut a_pane_ids);
+        let mut b_pane_ids = Vec::new();
+        b_tab.root.collect_pane_ids(&mut b_pane_ids);
+        for pid in b_pane_ids {
+            assert!(
+                !a_pane_ids.contains(&pid),
+                "split B pane ID `{pid}` collided with split A pane IDs"
+            );
+        }
+    }
+}
+
+#[test]
+fn view_session_column_navigator_bounded_three_page_window_and_bidirectional_reload() {
+    let dir_spec = preset_spec("native");
+    let mut store = Store::new(ViewSession::new("s-col-100", "native", dir_spec));
+
+    // Seed root column with a child directory.
+    let init = store.send(ViewIntent::RequestPage {
+        direction: PageRequestDirection::Initial,
+    });
+    let init_id = match &init.step.effects[0] {
+        Effect::Run { id, .. } => *id,
+        _ => panic!("expected QueryPage"),
+    };
+    let dir_big = sample_row("dir-big", None, None, true);
+    let _ = store.receive(
+        init_id,
+        ViewReply::PageLoaded {
+            generation: 2,
+            direction: PageRequestDirection::Initial,
+            read_version: read_ver(1),
+            page: sample_page(vec![dir_big], None, None),
+            total_rows: 1,
+            anchor_row_id: None,
+            directory_mount: None,
+        },
+    );
+
+    // Drill into column 1 (`dir-big`).
+    let drill = store.send(ViewIntent::ColumnSelectEntry {
+        column_index: 0,
+        row_id: "dir-big".into(),
+    });
+    let (mut next_tid, col_gen) = drill
+        .step
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Run {
+                id,
+                work:
+                    ViewWork::LoadColumnPage {
+                        column_index: 1,
+                        column_generation,
+                        direction: PageRequestDirection::Initial,
+                        ..
+                    },
+            } => Some((*id, *column_generation)),
+            _ => None,
+        })
+        .expect("expected initial LoadColumnPage for col 1");
+
+    let make_page_rows = |page_idx: usize| -> Vec<ViewRow> {
+        (0..64)
+            .map(|i| {
+                let id = format!("p{page_idx:03}-r{i:02}");
+                sample_row(&id, Some(&format!("w-{id}")), None, false)
+            })
+            .collect()
+    };
+
+    // Simulate scrolling through 100 full pages (6,400 total entries) in column 1!
+    for page_idx in 0..100usize {
+        let dir = if page_idx == 0 {
+            PageRequestDirection::Initial
+        } else {
+            PageRequestDirection::Next
+        };
+        let loaded = store.receive(
+            next_tid,
+            ViewReply::ColumnPageLoaded {
+                column_index: 1,
+                column_generation: col_gen,
+                direction: Some(dir),
+                rows: make_page_rows(page_idx),
+                next_cursor: (page_idx + 1 < 100).then(|| format!("c-{}", page_idx + 1)),
+                has_more: page_idx + 1 < 100,
+                append: page_idx > 0,
+            },
+        );
+        let col1 = &loaded.view.column_navigator.as_ref().unwrap().columns[1];
+        assert!(
+            col1.rows.len() <= MAX_RESIDENT_PAGES * 64,
+            "page {page_idx}: resident rows {} exceeded bounded 3-page window (192)",
+            col1.rows.len()
+        );
+        assert!(col1.resident_page_count <= MAX_RESIDENT_PAGES);
+        if page_idx >= MAX_RESIDENT_PAGES {
+            assert!(
+                loaded
+                    .step
+                    .facts
+                    .iter()
+                    .any(|f| matches!(f, ViewFact::PagesEvicted { evicted_row_ids, .. } if evicted_row_ids.len() == 64)),
+                "page {page_idx} must emit PagesEvicted for evicted top page"
+            );
+            assert!(col1.has_prev);
+            assert_eq!(col1.window_start_index, page_idx + 1 - MAX_RESIDENT_PAGES);
+        }
+        if page_idx + 1 < 100 {
+            let req = store.send(ViewIntent::ColumnRequestPage { column_index: 1 });
+            next_tid = req
+                .step
+                .effects
+                .iter()
+                .find_map(|e| match e {
+                    Effect::Run {
+                        id,
+                        work:
+                            ViewWork::LoadColumnPage {
+                                column_index: 1,
+                                direction: PageRequestDirection::Next,
+                                cursor,
+                                ..
+                            },
+                    } => {
+                        assert_eq!(cursor.as_deref(), Some(format!("c-{}", page_idx + 1).as_str()));
+                        Some(*id)
+                    }
+                    _ => None,
+                })
+                .expect("expected next LoadColumnPage");
+        }
+    }
+
+    // At page 99: window holds pages [97, 98, 99] (192 rows total).
+    let col_at_end = &store.state().view().column_navigator.unwrap().columns[1];
+    assert_eq!(col_at_end.rows.len(), 192);
+    assert_eq!(col_at_end.window_start_index, 97);
+    assert_eq!(col_at_end.rows.first().unwrap().row_id, "p097-r00");
+    assert_eq!(col_at_end.rows.last().unwrap().row_id, "p099-r63");
+    assert!(col_at_end.has_prev);
+    assert!(!col_at_end.has_more);
+
+    // Scroll backward via `ColumnRequestPrevPage` -> reloads evicted page 96 & evicts page 99!
+    let prev_req = store.send(ViewIntent::ColumnRequestPrevPage { column_index: 1 });
+    let prev_tid = prev_req
+        .step
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Run {
+                id,
+                work:
+                    ViewWork::LoadColumnPage {
+                        column_index: 1,
+                        direction: PageRequestDirection::Prev,
+                        cursor,
+                        ..
+                    },
+            } => {
+                assert_eq!(cursor.as_deref(), Some("c-96"));
+                Some(*id)
+            }
+            _ => None,
+        })
+        .expect("expected Prev LoadColumnPage with checkpoint cursor c-96");
+
+    let after_prev = store.receive(
+        prev_tid,
+        ViewReply::ColumnPageLoaded {
+            column_index: 1,
+            column_generation: col_gen,
+            direction: Some(PageRequestDirection::Prev),
+            rows: make_page_rows(96),
+            next_cursor: Some("c-97".into()),
+            has_more: true,
+            append: false,
+        },
+    );
+    let col_after_prev = &after_prev.view.column_navigator.as_ref().unwrap().columns[1];
+    assert_eq!(col_after_prev.rows.len(), 192);
+    assert_eq!(col_after_prev.window_start_index, 96);
+    assert_eq!(col_after_prev.rows.first().unwrap().row_id, "p096-r00");
+    assert_eq!(col_after_prev.rows.last().unwrap().row_id, "p098-r63");
+    assert!(col_after_prev.has_more);
+    assert!(col_after_prev.has_prev);
+}
+
+#[test]
+fn media_stage_cross_page_work_merge_preserves_straddling_member_65() {
+    let mk_target = |work_id: &str, file_id: &str, binding_id: &str| MediaOpenTarget {
+        session_id: "s-merge".into(),
+        query_generation: 1,
+        row_id: format!("row-{file_id}"),
+        title: format!("Item {file_id}"),
+        work_id: Some(work_id.into()),
+        artifact_id: Some(format!("art-{file_id}")),
+        binding_id: Some(binding_id.into()),
+        file_id: file_id.into(),
+        expected_hash: format!("hash-{file_id}"),
+        expected_size: 1024,
+        alias_occurrence: None,
+        media_kind: MediaItemKind::Image,
+    };
+
+    // Page 1 has 63 earlier works + item #64 belonging to Work W (`file-64`, `bind-64`).
+    let mut page1_groups: Vec<WorkMediaGroup> = (1..=63)
+        .map(|i| WorkMediaGroup {
+            work_id: format!("work-{i:02}"),
+            title: format!("Work {i:02}"),
+            rating100: None,
+            members: vec![mk_target(
+                &format!("work-{i:02}"),
+                &format!("file-{i:02}"),
+                &format!("bind-{i:02}"),
+            )],
+        })
+        .collect();
+    page1_groups.push(WorkMediaGroup {
+        work_id: "work-straddle".into(),
+        title: "Straddling Work".into(),
+        rating100: None,
+        members: vec![mk_target("work-straddle", "file-64", "bind-64")],
+    });
+
+    let mut store = Store::new(MediaStageSession::new("stage-merge"));
+    let _ = store.send(MediaStageIntent::OpenPagedSequence {
+        window: Box::new(MediaSequenceWindow {
+            sequence: MediaSequence::Works {
+                groups: page1_groups,
+            },
+            source: Some(Box::new(MediaSequenceSource::Search {
+                query_text: "straddle".into(),
+                scope: trove_core::library::ItemQueryScope::All,
+            })),
+            prev_cursor: None,
+            next_cursor: Some("page-2".into()),
+            has_prev_page: false,
+            has_next_page: true,
+        }),
+        group_index: 63,
+        member_index: 0,
+    });
+    assert_eq!(
+        store.state().view().current_target.as_ref().unwrap().file_id,
+        "file-64"
+    );
+
+    // Trigger right navigation at the end of page 1 to issue a Next boundary request!
+    let nav_req = store.send(MediaStageIntent::NavigateNextItem);
+    let boundary_req_id = nav_req
+        .step
+        .facts
+        .iter()
+        .find_map(|f| match f {
+            MediaStageFact::SequenceBoundaryRequested { request_id, .. } => Some(*request_id),
+            _ => None,
+        })
+        .expect("expected SequenceBoundaryRequested at page boundary");
+
+    // Page 2 starts with item #65 belonging to the SAME `work-straddle` (`file-65`, `bind-65`),
+    // plus a duplicate copy of `file-64` and a subsequent work `work-66`!
+    let page2_seq = MediaSequence::Works {
+        groups: vec![
+            WorkMediaGroup {
+                work_id: "work-straddle".into(),
+                title: "Straddling Work".into(),
+                rating100: None,
+                members: vec![
+                    mk_target("work-straddle", "file-64", "bind-64"),
+                    mk_target("work-straddle", "file-65", "bind-65"),
+                ],
+            },
+            WorkMediaGroup {
+                work_id: "work-66".into(),
+                title: "Work 66".into(),
+                rating100: None,
+                members: vec![mk_target("work-66", "file-66", "bind-66")],
+            },
+        ],
+    };
+
+    let merged = store.send(MediaStageIntent::ApplySequenceBoundary {
+        request_id: boundary_req_id,
+        direction: SequenceContinuationDirection::Next,
+        page: page2_seq,
+        prev_cursor: None,
+        next_cursor: None,
+        has_more_in_direction: false,
+    });
+    // Completing the pending NavigateNextItem step MUST land directly on merged sibling #65!
+    assert_eq!(
+        merged.view.current_target.as_ref().unwrap().file_id,
+        "file-65",
+        "member #65 MUST be merged into work-straddle, never dropped across page boundary"
+    );
+    assert_eq!(merged.view.group_index, Some(63));
+    assert_eq!(merged.view.member_index, Some(1));
+
+    // Stepping left (`←`) goes back to member #64 inside the SAME Work!
+    let back_to_64 = store.send(MediaStageIntent::NavigatePrevItem);
+    assert_eq!(
+        back_to_64.view.current_target.as_ref().unwrap().file_id,
+        "file-64"
+    );
+    assert_eq!(back_to_64.view.member_index, Some(0));
+
+    // Stepping down (`↓`) moves to `work-66`!
+    let next_work = store.send(MediaStageIntent::NavigateNextWork);
+    assert_eq!(
+        next_work.view.current_target.as_ref().unwrap().file_id,
+        "file-66"
+    );
+}
+
+#[test]
+fn media_stage_and_workspace_protect_restored_83s_position_from_transient_zero_until_explicit_seek() {
+    let video_target = MediaOpenTarget {
+        session_id: "s-vid".into(),
+        query_generation: 1,
+        row_id: "row-vid".into(),
+        title: "Paused Video".into(),
+        work_id: Some("w-vid".into()),
+        artifact_id: Some("art-vid".into()),
+        binding_id: Some("bind-vid".into()),
+        file_id: "file-vid".into(),
+        expected_hash: "hash-vid".into(),
+        expected_size: 8_388_608,
+        alias_occurrence: None,
+        media_kind: MediaItemKind::Video,
+    };
+
+    // 1. Restore paused video at 01:23 (83_000 ms) in MediaStageSession.
+    let mut stage = Store::new(MediaStageSession::new("stage-restore"));
+    let restored = stage.send(MediaStageIntent::RestoreTarget {
+        target: video_target.clone(),
+        position_ms: 83_000,
+    });
+    assert_eq!(restored.view.position_ms, 83_000);
+    assert_eq!(restored.view.restore_pending_position_ms, Some(83_000));
+    assert!(!restored.view.position_is_explicit);
+    let gen_1 = restored.view.media_generation;
+    let open_tid = restored
+        .step
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Run {
+                id,
+                work: MediaStageWork::OpenMedia { .. },
+            } => Some(*id),
+            _ => None,
+        })
+        .expect("expected OpenMedia");
+
+    // Transient 0 before open completes MUST NOT overwrite 83_000 ms!
+    let pre_open_zero = stage.send(MediaStageIntent::ObservePosition {
+        media_generation: gen_1,
+        position_ms: 0,
+        duration_ms: None,
+    });
+    assert_eq!(pre_open_zero.view.position_ms, 83_000);
+    assert_eq!(pre_open_zero.view.restore_pending_position_ms, Some(83_000));
+
+    // Open failure MUST NOT wipe out 83_000 ms!
+    let failed = stage.receive(
+        open_tid,
+        MediaStageReply::MediaOpenFailed {
+            media_generation: gen_1,
+            error: MediaStageError {
+                kind: MediaStageErrorKind::Unavailable,
+                message: "delayed storage unavailable".into(),
+                error_id: None,
+                can_retry_in_place: true,
+            },
+        },
+    );
+    assert_eq!(failed.view.position_ms, 83_000);
+    assert_eq!(failed.view.restore_pending_position_ms, Some(83_000));
+
+    // Retry & open succeeds -> auto-dispatches SeekMedia(83_000)!
+    let retry = stage.send(MediaStageIntent::RetryCurrent);
+    let gen_2 = retry.view.media_generation;
+    let retry_tid = retry
+        .step
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Run {
+                id,
+                work: MediaStageWork::OpenMedia { .. },
+            } => Some(*id),
+            _ => None,
+        })
+        .expect("expected retry OpenMedia");
+    let opened = stage.receive(
+        retry_tid,
+        MediaStageReply::MediaOpened {
+            media_generation: gen_2,
+            duration_ms: Some(300_000),
+        },
+    );
+    assert_eq!(opened.view.position_ms, 83_000);
+    assert_eq!(opened.view.restore_pending_position_ms, Some(83_000));
+    let seek_tid = opened
+        .step
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Run {
+                id,
+                work: MediaStageWork::SeekMedia { target_ms, .. },
+            } if *target_ms == 83_000 => Some(*id),
+            _ => None,
+        })
+        .expect("MediaOpened with pending restore MUST dispatch SeekMedia(83_000)");
+
+    // Transient 0 reported while SeekMedia is still in flight MUST NOT overwrite 83_000 ms!
+    let in_flight_zero = stage.send(MediaStageIntent::ObservePosition {
+        media_generation: gen_2,
+        position_ms: 0,
+        duration_ms: Some(300_000),
+    });
+    assert_eq!(in_flight_zero.view.position_ms, 83_000);
+
+    // 2. Verify WorkspaceSession ALSO protects restored 83_000 ms from transient 0 across restart!
+    let mut ws = Store::new(WorkspaceSession::new("ws-restore-83s"));
+    let recent_pane_id = first_pane_id(&ws.state().view().tabs[TAB_RECENT_IMPORTS].root);
+    let split = ws.send(WorkspaceIntent::DoubleClickMedia {
+        tab_id: TAB_RECENT_IMPORTS.into(),
+        pane_id: recent_pane_id,
+        media: sample_media_binding("w-vid", "file-vid", "Paused Video", MediaItemKind::Video),
+    });
+    let (split_tab_id, media_pane_id) = split
+        .step
+        .facts
+        .iter()
+        .find_map(|f| match f {
+            WorkspaceFact::SplitTabSpawned {
+                tab_id,
+                media_pane_id,
+                ..
+            } => Some((tab_id.clone(), media_pane_id.clone())),
+            _ => None,
+        })
+        .unwrap();
+    let _ = ws.send(WorkspaceIntent::UpdateMediaPlayback {
+        tab_id: split_tab_id.clone(),
+        pane_id: media_pane_id.clone(),
+        position_ms: 83_000,
+        is_playing: false,
+    });
+
+    // Restart WorkspaceSession from persisted snapshot.
+    let mut ws_restarted = Store::new(WorkspaceSession::from_persisted_snapshot(ws.state().view()));
+    // Transient 0 update from an unready player bridge MUST NOT overwrite 83_000 ms!
+    let after_ws_zero = ws_restarted.send(WorkspaceIntent::UpdateMediaPlayback {
+        tab_id: split_tab_id.clone(),
+        pane_id: media_pane_id.clone(),
+        position_ms: 0,
+        is_playing: false,
+    });
+    let pos_after_transient = after_ws_zero.view.tabs[&split_tab_id]
+        .root
+        .find_pane(&media_pane_id)
+        .unwrap()
+        .as_media()
+        .unwrap()
+        .position_ms;
+    assert_eq!(
+        pos_after_transient, 83_000,
+        "WorkspaceSession MUST protect restored 83_000 ms from transient 0 before playback ready"
+    );
+
+    // Also exit-before-ready restart still preserves 83_000 ms!
+    let ws_restarted_again =
+        WorkspaceSession::from_persisted_snapshot(ws_restarted.state().view()).view();
+    let pos_after_second_restart = ws_restarted_again.tabs[&split_tab_id]
+        .root
+        .find_pane(&media_pane_id)
+        .unwrap()
+        .as_media()
+        .unwrap()
+        .position_ms;
+    assert_eq!(pos_after_second_restart, 83_000);
+
+    // 3. Complete restore seek, then perform an EXPLICIT user seek to 0 -> MUST update to 0!
+    let settled = stage.receive(
+        seek_tid,
+        MediaStageReply::SeekCompleted {
+            media_generation: gen_2,
+            position_ms: 83_000,
+        },
+    );
+    assert_eq!(settled.view.restore_pending_position_ms, None);
+    assert_eq!(settled.view.position_ms, 83_000);
+
+    let explicit_zero = stage.send(MediaStageIntent::Seek { target_ms: 0 });
+    assert_eq!(explicit_zero.view.position_ms, 0);
+    assert!(explicit_zero.view.position_is_explicit);
+    assert_eq!(explicit_zero.view.restore_pending_position_ms, None);
+
+    let mut stage_for_ws = explicit_zero.view.clone();
+    stage_for_ws.pane_id = media_pane_id.clone();
+    let ws_explicit_zero = ws_restarted.send(
+        stage_for_ws
+            .to_workspace_stage_update(split_tab_id.clone(), false)
+            .expect("media stage with active target must produce workspace update"),
+    );
+    let pos_after_explicit = ws_explicit_zero.view.tabs[&split_tab_id]
+        .root
+        .find_pane(&media_pane_id)
+        .unwrap()
+        .as_media()
+        .unwrap()
+        .position_ms;
+    assert_eq!(
+        pos_after_explicit, 0,
+        "explicit user seek to 0 MUST update persisted position to 0"
+    );
+}
+
+#[test]
+fn view_editor_save_as_timeout_preserves_command_id_across_cancel_and_reopen() {
+    let base_spec = preset_spec("rated");
+    let mut store = Store::new(ViewEditorSession::for_new_spec(
+        base_spec,
+        EditorPermissions::full_local(),
+    ));
+
+    // Issue Save-As with original command_id.
+    let save_as = store.send(ViewEditorIntent::SaveAs {
+        new_name: "My Custom Rated".into(),
+        command_id: Some("cmd-save-as-orig-1".into()),
+    });
+    let save_tid = save_as
+        .step
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Run {
+                id,
+                work: ViewEditorWork::SaveAsView { command_id, .. },
+            } if command_id == "cmd-save-as-orig-1" => Some(*id),
+            _ => None,
+        })
+        .expect("expected initial SaveAsView with original command_id");
+
+    // Simulate response drop / timeout -> OutcomeUnknown.
+    let timed_out = store.receive(
+        save_tid,
+        ViewEditorReply::SaveFailed {
+            error: UiError::new(UiErrorCode::OutcomeUnknown, "timeout waiting for Save-As receipt"),
+        },
+    );
+    let pending = timed_out
+        .view
+        .pending_save_as
+        .as_ref()
+        .expect("pending_save_as MUST be preserved on timeout");
+    assert_eq!(pending.command_id, "cmd-save-as-orig-1");
+    assert!(pending.awaiting_reconcile);
+
+    // Close / cancel editor -> pending_save_as MUST survive!
+    let cancelled = store.send(ViewEditorIntent::Cancel);
+    assert_eq!(cancelled.view.phase, ViewEditorPhase::Cancelled);
+    assert_eq!(
+        cancelled
+            .view
+            .pending_save_as
+            .as_ref()
+            .map(|p| p.command_id.as_str()),
+        Some("cmd-save-as-orig-1"),
+        "Cancel after Save-As timeout MUST NOT drop original command_id"
+    );
+
+    // Reopen editor -> pending_save_as STILL intact!
+    let reopened = store.send(ViewEditorIntent::Reopen);
+    assert_ne!(reopened.view.phase, ViewEditorPhase::Cancelled);
+    assert_eq!(
+        reopened
+            .view
+            .pending_save_as
+            .as_ref()
+            .map(|p| p.command_id.as_str()),
+        Some("cmd-save-as-orig-1")
+    );
+
+    // Retry Save-As (even if caller generates a different command_id!) MUST reuse `cmd-save-as-orig-1`!
+    let retried = store.send(ViewEditorIntent::SaveAs {
+        new_name: "My Custom Rated".into(),
+        command_id: Some("cmd-new-duplicate-id-must-not-be-used".into()),
+    });
+    assert!(
+        retried.step.effects.iter().any(|e| matches!(
+            e,
+            Effect::Run {
+                work: ViewEditorWork::SaveAsView { command_id, .. },
+                ..
+            } if command_id == "cmd-save-as-orig-1"
+        )),
+        "Save-As retry after cancel+reopen MUST reuse original command_id"
+    );
+}
+
+#[test]
+fn activity_first_expand_after_pre_arrived_live_samples_fetches_durable_queued_targets_and_real_names() {
+    let mut store = Store::new(ActivitySession::new("node-1", "ws-1"));
+    let key = JobObservationKey {
+        node_id: "node-1".into(),
+        workspace_id: "ws-1".into(),
+        namespace: CANONICAL_OBSERVATION_NAMESPACE.into(),
+        run_command_id: "job-d02".into(),
+    };
+    let _ = store.send(ActivityIntent::AcquireObservation {
+        key: key.clone(),
+        observer_id: "obs-1".into(),
+    });
+
+    // Live active samples for A & B arrive BEFORE user ever expands job-d02!
+    let live_target = |k: &str, seq: u64, rate: f64| JobTargetRowState {
+        target_key: k.into(),
+        name: k.into(), // live frame only carries raw target_key placeholder
+        media_kind: "file".into(),
+        directory: false,
+        watermark: ObservationWatermark {
+            attempt: 1,
+            generation: 1,
+            sequence: seq,
+            stage_instance: 1,
+            observation_id: "obs-live".into(),
+        },
+        phase: "download".into(),
+        unit: "bytes".into(),
+        completed: 500,
+        total: Some(1000),
+        total_kind: TotalKind::Exact,
+        percent: Some(50.0),
+        rate_per_sec: Some(rate),
+        eta_seconds: Some(10),
+        eta_basis: "ewma".into(),
+        waiting_reason: WaitingReason::None,
+        bytes_retried: 0,
+        sealed: false,
+        projected: false,
+        excluded: false,
+        observation_stale: false,
+        awaiting_durable_reconcile: false,
+        failure_label: None,
+        stage_meters: Vec::new(),
+    };
+
+    let _ = store.dispatch_at(
+        1000,
+        Input::Send(ActivityIntent::ReceiveProgressFrame {
+            key: key.clone(),
+            progress: Box::new(JobProgressView {
+                watermark: ObservationWatermark {
+                    attempt: 1,
+                    generation: 1,
+                    sequence: 1,
+                    stage_instance: 1,
+                    observation_id: "obs-live".into(),
+                },
+                observation_status: ObservationLifecycleStatus::Live,
+                state: ObservedJobState::Running,
+                phase: "download".into(),
+                completed: 1000,
+                total: Some(3000),
+                total_kind: TotalKind::Exact,
+                targets_known: 3,
+                targets_done: 0,
+                targets_final: true,
+                last_sample_at_ms: 1000,
+                ..JobProgressView::default()
+            }),
+            active_targets: vec![
+                live_target("t-a", 1, 1000.0),
+                live_target("t-b", 1, 2000.0),
+            ],
+        }),
+    );
+    assert_eq!(store.state().view().jobs[0].targets.len(), 2);
+
+    // First expand MUST still fetch durable page 1 even though `job.targets` already has A & B!
+    let expand = store.send(ActivityIntent::SetJobExpanded {
+        run_command_id: "job-d02".into(),
+        expanded: true,
+    });
+    let list_tid = expand
+        .step
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Run {
+                id,
+                work: ActivityWork::ListJobTargets { run_command_id, after_target_key, .. },
+            } if run_command_id == "job-d02" && after_target_key.is_empty() => Some(*id),
+            _ => None,
+        })
+        .expect("first expand MUST fetch durable page 1 even after pre-arrived live samples");
+
+    let durable_target = |k: &str, name: &str, kind: &str, phase: &str| JobTargetRowState {
+        target_key: k.into(),
+        name: name.into(),
+        media_kind: kind.into(),
+        directory: false,
+        watermark: ObservationWatermark::default(),
+        phase: phase.into(),
+        unit: "bytes".into(),
+        completed: 0,
+        total: Some(1000),
+        total_kind: TotalKind::Exact,
+        percent: None,
+        rate_per_sec: None,
+        eta_seconds: None,
+        eta_basis: String::new(),
+        waiting_reason: WaitingReason::None,
+        bytes_retried: 0,
+        sealed: false,
+        projected: false,
+        excluded: false,
+        observation_stale: false,
+        awaiting_durable_reconcile: false,
+        failure_label: None,
+        stage_meters: Vec::new(),
+    };
+
+    let loaded = store.receive(
+        list_tid,
+        ActivityReply::TargetsLoaded {
+            run_command_id: "job-d02".into(),
+            targets: vec![
+                durable_target("t-a", "Alpha Video.mp4", "video", "download"),
+                durable_target("t-b", "Beta Photo.jpg", "image", "download"),
+                durable_target("t-c", "Gamma Queued.mp4", "video", "queued"),
+            ],
+            next_target_key: None,
+            append: false,
+        },
+    );
+    let targets = &loaded.view.jobs[0].targets;
+    assert_eq!(targets.len(), 3, "queued target C MUST appear alongside active A & B");
+    assert_eq!(targets["t-a"].name, "Alpha Video.mp4");
+    assert_eq!(targets["t-a"].media_kind, "video");
+    assert_eq!(targets["t-a"].rate_per_sec, Some(1000.0));
+    assert_eq!(targets["t-b"].name, "Beta Photo.jpg");
+    assert_eq!(targets["t-b"].media_kind, "image");
+    assert_eq!(targets["t-b"].rate_per_sec, Some(2000.0));
+    assert_eq!(targets["t-c"].name, "Gamma Queued.mp4");
+    assert_eq!(targets["t-c"].phase, "queued");
+
+    // Subsequent live frame with placeholder names MUST preserve durable display names & queued C!
+    let next_live = store.dispatch_at(
+        2000,
+        Input::Send(ActivityIntent::ReceiveProgressFrame {
+            key,
+            progress: Box::new(JobProgressView {
+                watermark: ObservationWatermark {
+                    attempt: 1,
+                    generation: 1,
+                    sequence: 2,
+                    stage_instance: 1,
+                    observation_id: "obs-live".into(),
+                },
+                observation_status: ObservationLifecycleStatus::Live,
+                state: ObservedJobState::Running,
+                phase: "download".into(),
+                completed: 1500,
+                total: Some(3000),
+                total_kind: TotalKind::Exact,
+                targets_known: 3,
+                targets_done: 0,
+                targets_final: true,
+                last_sample_at_ms: 2000,
+                ..JobProgressView::default()
+            }),
+            active_targets: vec![
+                live_target("t-a", 2, 1500.0),
+                live_target("t-b", 2, 2500.0),
+            ],
+        }),
+    );
+    let t_after = &next_live.view.jobs[0].targets;
+    assert_eq!(t_after.len(), 3);
+    assert_eq!(t_after["t-a"].name, "Alpha Video.mp4");
+    assert_eq!(t_after["t-a"].rate_per_sec, Some(1500.0));
+    assert_eq!(t_after["t-b"].name, "Beta Photo.jpg");
+    assert_eq!(t_after["t-b"].rate_per_sec, Some(2500.0));
+    assert_eq!(t_after["t-c"].name, "Gamma Queued.mp4");
+
+    // Collapse & re-expand loses nothing!
+    let _ = store.send(ActivityIntent::SetJobExpanded {
+        run_command_id: "job-d02".into(),
+        expanded: false,
+    });
+    let re_expanded = store.send(ActivityIntent::SetJobExpanded {
+        run_command_id: "job-d02".into(),
+        expanded: true,
+    });
+    assert_eq!(re_expanded.view.jobs[0].targets.len(), 3);
+}
+
+#[test]
+fn activity_active_run_inactive_unobserved_stays_visible_and_respects_server_can_pause_resume() {
+    let mut store = Store::new(ActivitySession::new("node-1", "ws-1"));
+    let key = JobObservationKey {
+        node_id: "node-1".into(),
+        workspace_id: "ws-1".into(),
+        namespace: CANONICAL_OBSERVATION_NAMESPACE.into(),
+        run_command_id: "job-uuid-nonrestartable".into(),
+    };
+
+    // Load durable job reporting server-authoritative `can_pause = false, can_resume = false`.
+    let load = store.send(ActivityIntent::LoadJobs {
+        status_filter: None,
+        provider_filter: None,
+        reset: true,
+    });
+    let load_tid = match &load.step.effects[0] {
+        Effect::Run { id, .. } => *id,
+        _ => panic!("expected ListJobs"),
+    };
+    let loaded = store.receive(
+        load_tid,
+        ActivityReply::JobsLoaded {
+            jobs: vec![JobRowState {
+                run_command_id: "job-uuid-nonrestartable".into(),
+                namespace: CANONICAL_OBSERVATION_NAMESPACE.into(),
+                workspace_id: "ws-1".into(),
+                node_id: "node-1".into(),
+                name: "Non-restartable Source".into(),
+                provider_id: "provider-a".into(),
+                durable_revision: Some(1),
+                progress: JobProgressView {
+                    observation_status: ObservationLifecycleStatus::Live,
+                    state: ObservedJobState::Running,
+                    phase: "download".into(),
+                    ..JobProgressView::default()
+                },
+                expanded: false,
+                targets: BTreeMap::new(),
+                next_target_cursor: None,
+                has_more_targets: false,
+                supports_pause: false,
+                supports_resume: false,
+                supports_cancel: true,
+                supports_retry: false,
+                server_can_pause: Some(false),
+                server_can_resume: Some(false),
+                error_id: None,
+            }],
+            next_cursor: None,
+            append: false,
+        },
+    );
+    assert!(!loaded.view.jobs[0].supports_pause);
+    assert!(!loaded.view.jobs[0].supports_resume);
+
+    // PauseJob MUST be rejected with zero effects!
+    let pause_attempt = store.send(ActivityIntent::PauseJob {
+        run_command_id: "job-uuid-nonrestartable".into(),
+    });
+    assert!(pause_attempt.step.effects.is_empty());
+
+    // Live running frame MUST NEVER re-enable `supports_pause`!
+    let _ = store.send(ActivityIntent::AcquireObservation {
+        key: key.clone(),
+        observer_id: "obs-1".into(),
+    });
+    let after_live = store.dispatch_at(
+        1000,
+        Input::Send(ActivityIntent::ReceiveProgressFrame {
+            key: key.clone(),
+            progress: Box::new(JobProgressView {
+                watermark: ObservationWatermark {
+                    attempt: 1,
+                    generation: 1,
+                    sequence: 1,
+                    stage_instance: 1,
+                    observation_id: "obs-delegated".into(),
+                },
+                observation_status: ObservationLifecycleStatus::Live,
+                state: ObservedJobState::Running,
+                phase: "download".into(),
+                last_sample_at_ms: 1000,
+                ..JobProgressView::default()
+            }),
+            active_targets: Vec::new(),
+        }),
+    );
+    assert!(!after_live.view.jobs[0].supports_pause);
+    assert!(!after_live.view.jobs[0].supports_resume);
+
+    // `InactiveUnobserved` while job is actively Running MUST NOT mark completed;
+    // must keep active + stale visibility and trigger `ReadDurableJobState` reconciliation!
+    let unobserved = store.dispatch_at(
+        2000,
+        Input::Send(ActivityIntent::StreamCompleted {
+            key: key.clone(),
+            status: ObservationLifecycleStatus::InactiveUnobserved,
+        }),
+    );
+    let row = &unobserved.view.jobs[0];
+    assert_eq!(row.progress.state, ObservedJobState::Running);
+    assert!(row.progress.observation_stale);
+    assert!(
+        unobserved.step.effects.iter().any(|e| matches!(
+            e,
+            Effect::Run {
+                work: ActivityWork::ReadDurableJobState { key: k },
+                ..
+            } if k == &key
+        )),
+        "InactiveUnobserved on active run must trigger durable state reconciliation"
+    );
 }

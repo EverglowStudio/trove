@@ -6,7 +6,7 @@ use crate::error::{UiError, UiErrorCode};
 use rust_state::{Context, Feature, Input, TaskId};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::Mutex,
 };
 use trove_core::library::{ItemVersion, catalog::projection::RatingPatch};
@@ -206,7 +206,39 @@ pub fn canonical_category_for_action_key(action_key: &str) -> Option<ActionCateg
 }
 
 fn is_rating_action_key(action_key: &str) -> bool {
-    matches!(action_key, "work.rate" | "work.clearRating" | "work.clear_rating")
+    matches!(
+        action_key,
+        "work.rate"
+            | "work.clearRating"
+            | "work.clear_rating"
+            | "work.undoRating"
+            | "work.undo_rating"
+    )
+}
+
+fn is_undo_action_key(action_key: &str) -> bool {
+    matches!(action_key, "work.undoRating" | "work.undo_rating")
+}
+
+/// Extract a `RatingPatch` from `FrozenActionTarget::params`, supporting both raw `RatingPatch`
+/// payloads and structured undo envelopes `{"patch": ..., "undo_of_command_id": ...}`.
+pub fn parse_rating_patch_from_params(
+    params: &serde_json::Value,
+) -> Result<RatingPatch, serde_json::Error> {
+    if let Some(inner) = params.get("patch") {
+        serde_json::from_value(inner.clone())
+    } else {
+        serde_json::from_value(params.clone())
+    }
+}
+
+fn extract_undo_of_command_id(params: &serde_json::Value) -> Option<String> {
+    params
+        .get("undo_of_command_id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
 }
 
 /// Typed Work rating input supporting stars (1..=5), explicit clear (0 / Clear),
@@ -346,9 +378,18 @@ pub struct ActionRecord {
     pub target_entity_id: String,
     pub frozen: FrozenActionTarget,
     pub idempotent_reconcilable: bool,
+    /// Original command ID being undone when this record was created by `ActionIntent::DispatchUndo` (A06).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub undo_of_command_id: Option<String>,
     pub status: CommandStatus,
     pub created_at_ms: u64,
     pub updated_at_ms: u64,
+}
+
+impl ActionRecord {
+    pub fn is_undo(&self) -> bool {
+        self.undo_of_command_id.is_some() || is_undo_action_key(&self.action_key)
+    }
 }
 
 /// Persisted record for unresolved commands surviving process restart (§06).
@@ -567,6 +608,8 @@ pub struct ActionCenter {
     pending_close_unresolved: Option<Vec<PersistedPendingCommand>>,
     last_persist_error: Option<UiError>,
     latest_undo: Option<UndoToken>,
+    /// Consumed `UndoToken::original_command_id`s preventing duplicate / double-undo replay (A06).
+    consumed_undo_tokens: BTreeSet<String>,
     read_only_ceiling: bool,
     closing: bool,
     closed: bool,
@@ -586,6 +629,7 @@ impl ActionCenter {
         for item in unresolved {
             let cmd_id = item.command_id.clone();
             let entity_id = item.target_entity_id.clone();
+            let undo_of_command_id = extract_undo_of_command_id(&item.frozen.params);
             let record = ActionRecord {
                 command_id: cmd_id.clone(),
                 category: item.category,
@@ -593,6 +637,7 @@ impl ActionCenter {
                 target_entity_id: entity_id.clone(),
                 frozen: item.frozen,
                 idempotent_reconcilable: item.idempotent_reconcilable,
+                undo_of_command_id,
                 status: CommandStatus::UnknownAwaitingReconcile {
                     reason: "restored_after_restart".into(),
                 },
@@ -644,6 +689,23 @@ impl ActionCenter {
 
     pub fn get(&self, command_id: &str) -> Option<&ActionRecord> {
         self.commands.get(command_id)
+    }
+
+    pub fn is_undo_token_consumed(&self, original_command_id: &str) -> bool {
+        self.consumed_undo_tokens.contains(original_command_id)
+    }
+
+    fn find_in_flight_undo_for(&self, original_command_id: &str) -> Option<String> {
+        self.commands.values().find_map(|rec| {
+            let unresolved = matches!(
+                rec.status,
+                CommandStatus::Queued
+                    | CommandStatus::Pending
+                    | CommandStatus::UnknownAwaitingReconcile { .. }
+            );
+            (unresolved && rec.undo_of_command_id.as_deref() == Some(original_command_id))
+                .then(|| rec.command_id.clone())
+        })
     }
 
     fn find_duplicate_in_flight(
@@ -806,8 +868,7 @@ impl ActionCenter {
             .insert(entity_id, command_id.to_owned());
 
         let work = if is_rating_action_key(&rec.action_key) {
-            let patch = serde_json::from_value::<RatingPatch>(rec.frozen.params.clone())
-                .unwrap_or(RatingPatch::Keep);
+            let patch = parse_rating_patch_from_params(&rec.frozen.params).unwrap_or(RatingPatch::Keep);
             ActionWork::ExecuteWorkRating {
                 command_id: rec.command_id.clone(),
                 work_id: rec.target_entity_id.clone(),
@@ -887,6 +948,8 @@ impl ActionCenter {
         };
         let entity_id = rec.target_entity_id.clone();
         let is_rating = is_rating_action_key(&rec.action_key);
+        let is_undo = rec.is_undo();
+        let undo_of_command_id = rec.undo_of_command_id.clone();
         let prev_rating = rec.frozen.previous_rating100;
         let retain_playback = rec.frozen.active_filter_may_exclude;
 
@@ -896,19 +959,35 @@ impl ActionCenter {
             } else {
                 receipt.new_rating100
             };
-            let undo_token = receipt.undo_token.clone().or_else(|| {
-                receipt.confirmed_version.clone().map(|ver| UndoToken {
-                    work_id: entity_id.clone(),
-                    restore_rating100: prev_rating,
-                    confirmed_version: ver,
-                    original_command_id: command_id.to_owned(),
-                    retain_playback,
-                })
-            });
+            let undo_token = if is_undo {
+                // Undo consumes the original token and NEVER mints a secondary undo-of-undo token (A06)!
+                if let Some(orig_id) = &undo_of_command_id {
+                    self.consumed_undo_tokens.insert(orig_id.clone());
+                    if self
+                        .latest_undo
+                        .as_ref()
+                        .is_some_and(|tok| tok.original_command_id == *orig_id)
+                    {
+                        self.latest_undo = None;
+                    }
+                }
+                None
+            } else {
+                let tok = receipt.undo_token.clone().or_else(|| {
+                    receipt.confirmed_version.clone().map(|ver| UndoToken {
+                        work_id: entity_id.clone(),
+                        restore_rating100: prev_rating,
+                        confirmed_version: ver,
+                        original_command_id: command_id.to_owned(),
+                        retain_playback,
+                    })
+                });
+                if let Some(t) = &tok {
+                    self.latest_undo = Some(t.clone());
+                }
+                tok
+            };
             receipt.undo_token = undo_token.clone();
-            if let Some(tok) = &undo_token {
-                self.latest_undo = Some(tok.clone());
-            }
             cx.fact(ActionFact::WorkRatingCommitted {
                 command_id: command_id.to_owned(),
                 work_id: entity_id.clone(),
@@ -937,10 +1016,12 @@ impl ActionCenter {
             return;
         };
         let entity_id = rec.target_entity_id.clone();
-        if matches!(
+        let undo_of = rec.undo_of_command_id.clone();
+        let is_conflict = matches!(
             error.code,
             UiErrorCode::Conflict | UiErrorCode::VersionChanged
-        ) {
+        );
+        if is_conflict {
             cx.fact(ActionFact::ConflictRequiresReload {
                 command_id: command_id.to_owned(),
                 target_entity_id: entity_id.clone(),
@@ -949,6 +1030,15 @@ impl ActionCenter {
         }
         rec.status = CommandStatus::Failed { error };
         rec.updated_at_ms = cx.now_ms();
+        if is_conflict
+            && let Some(orig_id) = undo_of
+            && self
+                .latest_undo
+                .as_ref()
+                .is_some_and(|tok| tok.original_command_id == orig_id)
+        {
+            self.latest_undo = None;
+        }
         self.release_entity_and_pump(&entity_id, command_id, cx);
     }
 
@@ -1123,6 +1213,7 @@ impl Feature for ActionCenter {
                                 target_entity_id: frozen.target_entity_id.clone(),
                                 frozen: frozen.clone(),
                                 idempotent_reconcilable: *idempotent_reconcilable,
+                                undo_of_command_id: None,
                                 status: CommandStatus::Failed {
                                     error: error.clone(),
                                 },
@@ -1155,6 +1246,7 @@ impl Feature for ActionCenter {
                                 target_entity_id: frozen.target_entity_id.clone(),
                                 frozen: frozen.clone(),
                                 idempotent_reconcilable: *idempotent_reconcilable,
+                                undo_of_command_id: None,
                                 status: CommandStatus::Failed {
                                     error: error.clone(),
                                 },
@@ -1177,6 +1269,7 @@ impl Feature for ActionCenter {
                         target_entity_id: frozen.target_entity_id.clone(),
                         frozen: frozen.clone(),
                         idempotent_reconcilable: *idempotent_reconcilable,
+                        undo_of_command_id: extract_undo_of_command_id(&frozen.params),
                         status: CommandStatus::Queued,
                         created_at_ms: now,
                         updated_at_ms: now,
@@ -1213,6 +1306,7 @@ impl Feature for ActionCenter {
                                     active_filter_may_exclude: *active_filter_may_exclude,
                                 },
                                 idempotent_reconcilable: true,
+                                undo_of_command_id: None,
                                 status: CommandStatus::Failed {
                                     error: error.clone(),
                                 },
@@ -1247,6 +1341,7 @@ impl Feature for ActionCenter {
                                         active_filter_may_exclude: *active_filter_may_exclude,
                                     },
                                     idempotent_reconcilable: true,
+                                    undo_of_command_id: None,
                                     status: CommandStatus::Failed { error: err },
                                     created_at_ms: now,
                                     updated_at_ms: now,
@@ -1275,6 +1370,7 @@ impl Feature for ActionCenter {
                             active_filter_may_exclude: *active_filter_may_exclude,
                         },
                         idempotent_reconcilable: true,
+                        undo_of_command_id: None,
                         status: CommandStatus::Queued,
                         created_at_ms: now,
                         updated_at_ms: now,
@@ -1285,6 +1381,43 @@ impl Feature for ActionCenter {
                     new_command_id,
                     undo_token,
                 } => {
+                    let orig_id = undo_token.original_command_id.trim();
+                    if orig_id.is_empty() {
+                        let error = UiError::invalid_argument(
+                            "undo token missing original_command_id",
+                        );
+                        let now = cx.now_ms();
+                        self.commands.insert(
+                            new_command_id.clone(),
+                            ActionRecord {
+                                command_id: new_command_id.clone(),
+                                category: ActionCategory::WorkWrite,
+                                action_key: "work.undo_rating".into(),
+                                target_entity_id: undo_token.work_id.clone(),
+                                frozen: FrozenActionTarget {
+                                    target_entity_id: undo_token.work_id.clone(),
+                                    binding_id: None,
+                                    expected_version: Some(undo_token.confirmed_version.clone()),
+                                    params: serde_json::Value::Null,
+                                    previous_rating100: None,
+                                    active_filter_may_exclude: false,
+                                },
+                                idempotent_reconcilable: true,
+                                undo_of_command_id: None,
+                                status: CommandStatus::Failed {
+                                    error: error.clone(),
+                                },
+                                created_at_ms: now,
+                                updated_at_ms: now,
+                            },
+                        );
+                        cx.fact(ActionFact::CommandRejected {
+                            command_id: new_command_id.clone(),
+                            action_key: "work.undo_rating".into(),
+                            error,
+                        });
+                        return;
+                    }
                     if self.read_only_ceiling {
                         let error = UiError::permission_denied(
                             "work rating undo rejected: read-only ceiling is active",
@@ -1306,6 +1439,7 @@ impl Feature for ActionCenter {
                                     active_filter_may_exclude: false,
                                 },
                                 idempotent_reconcilable: true,
+                                undo_of_command_id: Some(orig_id.to_owned()),
                                 status: CommandStatus::Failed {
                                     error: error.clone(),
                                 },
@@ -1320,20 +1454,101 @@ impl Feature for ActionCenter {
                         });
                         return;
                     }
+                    if self.consumed_undo_tokens.contains(orig_id) {
+                        let error = UiError::failed_precondition(format!(
+                            "undo token `{orig_id}` has already been consumed"
+                        ));
+                        let now = cx.now_ms();
+                        self.commands.insert(
+                            new_command_id.clone(),
+                            ActionRecord {
+                                command_id: new_command_id.clone(),
+                                category: ActionCategory::WorkWrite,
+                                action_key: "work.undo_rating".into(),
+                                target_entity_id: undo_token.work_id.clone(),
+                                frozen: FrozenActionTarget {
+                                    target_entity_id: undo_token.work_id.clone(),
+                                    binding_id: None,
+                                    expected_version: Some(undo_token.confirmed_version.clone()),
+                                    params: serde_json::Value::Null,
+                                    previous_rating100: None,
+                                    active_filter_may_exclude: false,
+                                },
+                                idempotent_reconcilable: true,
+                                undo_of_command_id: Some(orig_id.to_owned()),
+                                status: CommandStatus::Failed {
+                                    error: error.clone(),
+                                },
+                                created_at_ms: now,
+                                updated_at_ms: now,
+                            },
+                        );
+                        cx.fact(ActionFact::CommandRejected {
+                            command_id: new_command_id.clone(),
+                            action_key: "work.undo_rating".into(),
+                            error,
+                        });
+                        return;
+                    }
+                    if let Some(existing_cmd_id) = self.find_in_flight_undo_for(orig_id) {
+                        cx.fact(ActionFact::DuplicateDeduplicated {
+                            existing_command_id: existing_cmd_id,
+                            target_entity_id: undo_token.work_id.clone(),
+                            action_key: "work.undo_rating".into(),
+                        });
+                        return;
+                    }
                     let patch = match undo_token.restore_rating100 {
+                        Some(v) if !(0..=100).contains(&v) => {
+                            let error = UiError::invalid_argument(
+                                "undo restore_rating100 must be between 0 and 100",
+                            );
+                            let now = cx.now_ms();
+                            self.commands.insert(
+                                new_command_id.clone(),
+                                ActionRecord {
+                                    command_id: new_command_id.clone(),
+                                    category: ActionCategory::WorkWrite,
+                                    action_key: "work.undo_rating".into(),
+                                    target_entity_id: undo_token.work_id.clone(),
+                                    frozen: FrozenActionTarget {
+                                        target_entity_id: undo_token.work_id.clone(),
+                                        binding_id: None,
+                                        expected_version: Some(
+                                            undo_token.confirmed_version.clone(),
+                                        ),
+                                        params: serde_json::Value::Null,
+                                        previous_rating100: None,
+                                        active_filter_may_exclude: false,
+                                    },
+                                    idempotent_reconcilable: true,
+                                    undo_of_command_id: Some(orig_id.to_owned()),
+                                    status: CommandStatus::Failed {
+                                        error: error.clone(),
+                                    },
+                                    created_at_ms: now,
+                                    updated_at_ms: now,
+                                },
+                            );
+                            cx.fact(ActionFact::CommandRejected {
+                                command_id: new_command_id.clone(),
+                                action_key: "work.undo_rating".into(),
+                                error,
+                            });
+                            return;
+                        }
                         Some(v) => RatingPatch::Set { value: v },
                         None => RatingPatch::Clear,
                     };
-                    let action_key = match patch {
-                        RatingPatch::Clear => "work.clearRating",
-                        _ => "work.rate",
-                    };
-                    let params = serde_json::to_value(patch).unwrap_or(serde_json::Value::Null);
+                    let params = serde_json::json!({
+                        "patch": patch,
+                        "undo_of_command_id": orig_id,
+                    });
                     let now = cx.now_ms();
                     let record = ActionRecord {
                         command_id: new_command_id.clone(),
                         category: ActionCategory::WorkWrite,
-                        action_key: action_key.into(),
+                        action_key: "work.undo_rating".into(),
                         target_entity_id: undo_token.work_id.clone(),
                         frozen: FrozenActionTarget {
                             target_entity_id: undo_token.work_id.clone(),
@@ -1341,9 +1556,10 @@ impl Feature for ActionCenter {
                             expected_version: Some(undo_token.confirmed_version.clone()),
                             params,
                             previous_rating100: None,
-                            active_filter_may_exclude: false,
+                            active_filter_may_exclude: undo_token.retain_playback,
                         },
                         idempotent_reconcilable: true,
+                        undo_of_command_id: Some(orig_id.to_owned()),
                         status: CommandStatus::Queued,
                         created_at_ms: now,
                         updated_at_ms: now,

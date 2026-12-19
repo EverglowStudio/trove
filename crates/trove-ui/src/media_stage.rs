@@ -114,6 +114,22 @@ pub struct SimilarClusterMediaGroup {
     pub members: Vec<SimilarMediaEntry>,
 }
 
+fn same_work_member(a: &MediaOpenTarget, b: &MediaOpenTarget) -> bool {
+    a.file_id == b.file_id
+        && a.binding_id == b.binding_id
+        && a.alias_occurrence == b.alias_occurrence
+}
+
+fn dedup_work_members(members: Vec<MediaOpenTarget>) -> Vec<MediaOpenTarget> {
+    let mut out: Vec<MediaOpenTarget> = Vec::with_capacity(members.len());
+    for member in members {
+        if !out.iter().any(|existing| same_work_member(existing, &member)) {
+            out.push(member);
+        }
+    }
+    out
+}
+
 /// Ordered sequence navigating across Works, Similar clusters, or flat directory/search bindings.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
@@ -220,36 +236,127 @@ impl MediaSequence {
             };
         }
         match (self, incoming) {
-            (Self::Works { groups }, Self::Works { groups: incoming_groups }) => {
-                let fresh: Vec<WorkMediaGroup> = incoming_groups
-                    .into_iter()
-                    .filter(|g| {
-                        !g.members.is_empty()
-                            && !groups.iter().any(|existing| existing.work_id == g.work_id)
-                    })
-                    .collect();
-                let added = fresh.len();
-                match direction {
-                    SequenceContinuationDirection::Next => {
-                        groups.extend(fresh);
-                        SequenceMergeOutcome {
-                            added_entries: added,
-                            group_shift: 0,
-                            first_group_member_shift: 0,
+            (Self::Works { groups }, Self::Works { groups: incoming_groups }) => match direction {
+                SequenceContinuationDirection::Next => {
+                    let mut added = 0usize;
+                    for mut group in incoming_groups {
+                        if group.members.is_empty() {
+                            continue;
+                        }
+                        if let Some(existing) =
+                            groups.iter_mut().find(|g| g.work_id == group.work_id)
+                        {
+                            for member in group.members.drain(..) {
+                                if !existing
+                                    .members
+                                    .iter()
+                                    .any(|m| same_work_member(m, &member))
+                                {
+                                    existing.members.push(member);
+                                    added += 1;
+                                }
+                            }
+                        } else {
+                            group.members = dedup_work_members(group.members);
+                            if !group.members.is_empty() {
+                                added += group.members.len();
+                                groups.push(group);
+                            }
                         }
                     }
-                    SequenceContinuationDirection::Prev => {
-                        let mut merged = fresh;
-                        merged.append(groups);
-                        *groups = merged;
-                        SequenceMergeOutcome {
-                            added_entries: added,
-                            group_shift: added,
-                            first_group_member_shift: 0,
-                        }
+                    SequenceMergeOutcome {
+                        added_entries: added,
+                        group_shift: 0,
+                        first_group_member_shift: 0,
                     }
                 }
-            }
+                SequenceContinuationDirection::Prev => {
+                    let mut prepend_groups: Vec<WorkMediaGroup> = Vec::new();
+                    let mut first_group_member_shift = 0usize;
+                    let mut added = 0usize;
+                    for mut group in incoming_groups {
+                        if group.members.is_empty() {
+                            continue;
+                        }
+                        if let Some(first) = groups.first_mut()
+                            && first.work_id == group.work_id
+                        {
+                            let mut new_members = Vec::new();
+                            for member in group.members.drain(..) {
+                                if !first
+                                    .members
+                                    .iter()
+                                    .any(|m| same_work_member(m, &member))
+                                    && !new_members
+                                        .iter()
+                                        .any(|m| same_work_member(m, &member))
+                                {
+                                    new_members.push(member);
+                                }
+                            }
+                            let delta = new_members.len();
+                            if delta > 0 {
+                                new_members.append(&mut first.members);
+                                first.members = new_members;
+                                first_group_member_shift += delta;
+                                added += delta;
+                            }
+                        } else if let Some(existing) =
+                            groups.iter_mut().find(|g| g.work_id == group.work_id)
+                        {
+                            let mut new_members = Vec::new();
+                            for member in group.members.drain(..) {
+                                if !existing
+                                    .members
+                                    .iter()
+                                    .any(|m| same_work_member(m, &member))
+                                    && !new_members
+                                        .iter()
+                                        .any(|m| same_work_member(m, &member))
+                                {
+                                    new_members.push(member);
+                                }
+                            }
+                            let delta = new_members.len();
+                            if delta > 0 {
+                                new_members.append(&mut existing.members);
+                                existing.members = new_members;
+                                added += delta;
+                            }
+                        } else if let Some(existing) = prepend_groups
+                            .iter_mut()
+                            .find(|g| g.work_id == group.work_id)
+                        {
+                            for member in group.members.drain(..) {
+                                if !existing
+                                    .members
+                                    .iter()
+                                    .any(|m| same_work_member(m, &member))
+                                {
+                                    existing.members.push(member);
+                                    added += 1;
+                                }
+                            }
+                        } else {
+                            group.members = dedup_work_members(group.members);
+                            if !group.members.is_empty() {
+                                added += group.members.len();
+                                prepend_groups.push(group);
+                            }
+                        }
+                    }
+                    let group_shift = prepend_groups.len();
+                    if group_shift > 0 {
+                        prepend_groups.append(groups);
+                        *groups = prepend_groups;
+                    }
+                    SequenceMergeOutcome {
+                        added_entries: added,
+                        group_shift,
+                        first_group_member_shift,
+                    }
+                }
+            },
             (
                 Self::SimilarClusters { clusters },
                 Self::SimilarClusters {
@@ -601,6 +708,14 @@ pub struct MediaStageSnapshot {
     pub playback_state: PlaybackState,
     pub playback_intent: PlaybackIntent,
     pub position_ms: u64,
+    /// Non-zero restored target position still awaiting playback open + seek completion (B05).
+    /// Protects saved pause positions from being overwritten by transient `0` observations.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restore_pending_position_ms: Option<u64>,
+    /// True once the user has explicitly issued `MediaStageIntent::Seek` on the current target
+    /// (including an explicit user seek to `0`), allowing workspace persistence to honor `0`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub position_is_explicit: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
     pub volume: f32,
@@ -636,6 +751,30 @@ pub enum MediaStageIntent {
     /// Open one explicit fixed-version target directly (starts Paused on first open).
     OpenTarget {
         target: MediaOpenTarget,
+    },
+    /// Restore a persisted target paused at `position_ms`, guarding against transient `0`
+    /// overwrites until the restore seek completes or the user explicitly seeks (B05).
+    RestoreTarget {
+        target: MediaOpenTarget,
+        position_ms: u64,
+    },
+    /// Restore a persisted sequence paused at `(group_index, member_index)` and `position_ms` (B05).
+    RestoreSequence {
+        sequence: MediaSequence,
+        group_index: usize,
+        member_index: usize,
+        position_ms: u64,
+    },
+    /// Restore a persisted paged sequence paused at `(group_index, member_index)` and `position_ms` (B05).
+    RestorePagedSequence {
+        window: Box<MediaSequenceWindow>,
+        group_index: usize,
+        member_index: usize,
+        position_ms: u64,
+    },
+    /// Arm a pending restore position before or right after opening a restored media item (B05).
+    ArmRestorePosition {
+        position_ms: u64,
     },
     /// Refresh underlying sequence (e.g. after re-randomize or rating filter shift) WITHOUT
     /// interrupting the currently playing item or losing playback position (§07, G02)!
@@ -890,6 +1029,9 @@ pub struct MediaStageSession {
     playback_state: PlaybackState,
     playback_intent: PlaybackIntent,
     position_ms: u64,
+    restore_pending_position_ms: Option<u64>,
+    position_is_explicit: bool,
+    restore_seek_dispatched_generation: Option<u64>,
     duration_ms: Option<u64>,
     volume: f32,
     user_muted: bool,
@@ -930,6 +1072,9 @@ impl MediaStageSession {
             playback_state: PlaybackState::Paused,
             playback_intent: PlaybackIntent::Paused,
             position_ms: 0,
+            restore_pending_position_ms: None,
+            position_is_explicit: false,
+            restore_seek_dispatched_generation: None,
             duration_ms: None,
             volume: 1.0,
             user_muted: false,
@@ -1065,18 +1210,47 @@ impl MediaStageSession {
         is_first_open: bool,
         cx: &mut Context<MediaStageWork, MediaStageFact>,
     ) {
+        let preserved_restore = if is_first_open {
+            self.restore_pending_position_ms.filter(|&ms| ms > 0)
+        } else {
+            None
+        };
+        self.switch_to_target_with_restore(
+            target,
+            group_index,
+            member_index,
+            is_first_open,
+            preserved_restore,
+            cx,
+        );
+    }
+
+    fn switch_to_target_with_restore(
+        &mut self,
+        target: MediaOpenTarget,
+        group_index: Option<usize>,
+        member_index: Option<usize>,
+        is_first_open: bool,
+        restore_position_ms: Option<u64>,
+        cx: &mut Context<MediaStageWork, MediaStageFact>,
+    ) {
         cx.cancel_slot(&mut self.seek_slot);
         self.invalidate_pending_boundary();
         self.media_generation = self.media_generation.saturating_add(1);
         self.boundary_notice = None;
-        self.position_ms = 0;
+        let pending_restore = restore_position_ms.filter(|&ms| ms > 0);
+        self.restore_pending_position_ms = pending_restore;
+        self.restore_seek_dispatched_generation = None;
+        self.position_is_explicit = false;
+        self.position_ms = pending_restore.unwrap_or(0);
         self.duration_ms = None;
         self.group_index = group_index;
         self.member_index = member_index;
         self.detached_anchor = None;
 
-        // First open ALWAYS starts Paused; subsequent item switches preserve `playback_intent` (§07)!
-        if is_first_open {
+        // First open (and any restart restore) ALWAYS starts Paused; subsequent item switches
+        // preserve `playback_intent` (§07)!
+        if is_first_open || pending_restore.is_some() {
             self.playback_intent = PlaybackIntent::Paused;
         }
         let auto_play = self.playback_intent == PlaybackIntent::Playing
@@ -1298,6 +1472,8 @@ impl Feature for MediaStageSession {
             playback_state: self.playback_state.clone(),
             playback_intent: self.playback_intent,
             position_ms: self.position_ms,
+            restore_pending_position_ms: self.restore_pending_position_ms,
+            position_is_explicit: self.position_is_explicit,
             duration_ms: self.duration_ms,
             volume: self.volume,
             user_muted: self.user_muted,
@@ -1531,6 +1707,99 @@ impl Feature for MediaStageSession {
                         self.switch_to_target(target.clone(), Some(0), Some(0), is_first, cx);
                     }
                 }
+                MediaStageIntent::RestoreTarget {
+                    target,
+                    position_ms,
+                } => {
+                    let restore_pos = (*position_ms > 0).then_some(*position_ms);
+                    if let Some((g, m)) = self.sequence.locate(target) {
+                        self.switch_to_target_with_restore(
+                            target.clone(),
+                            Some(g),
+                            Some(m),
+                            true,
+                            restore_pos,
+                            cx,
+                        );
+                    } else {
+                        self.sequence = MediaSequence::Flat {
+                            items: vec![target.clone()],
+                        };
+                        self.sequence_source = None;
+                        self.prev_page_cursor = None;
+                        self.next_page_cursor = None;
+                        self.has_prev_page = false;
+                        self.has_next_page = false;
+                        self.pending_boundary_request = None;
+                        self.switch_to_target_with_restore(
+                            target.clone(),
+                            Some(0),
+                            Some(0),
+                            true,
+                            restore_pos,
+                            cx,
+                        );
+                    }
+                }
+                MediaStageIntent::RestoreSequence {
+                    sequence,
+                    group_index,
+                    member_index,
+                    position_ms,
+                } => {
+                    let restore_pos = (*position_ms > 0).then_some(*position_ms);
+                    self.sequence = sequence.clone();
+                    self.sequence_source = None;
+                    self.prev_page_cursor = None;
+                    self.next_page_cursor = None;
+                    self.has_prev_page = false;
+                    self.has_next_page = false;
+                    self.invalidate_pending_boundary();
+                    if let Some(target) = self.sequence.get(*group_index, *member_index).cloned() {
+                        self.switch_to_target_with_restore(
+                            target,
+                            Some(*group_index),
+                            Some(*member_index),
+                            true,
+                            restore_pos,
+                            cx,
+                        );
+                    }
+                }
+                MediaStageIntent::RestorePagedSequence {
+                    window,
+                    group_index,
+                    member_index,
+                    position_ms,
+                } => {
+                    let restore_pos = (*position_ms > 0).then_some(*position_ms);
+                    self.sequence = window.sequence.clone();
+                    self.sequence_source = window.source.clone();
+                    self.prev_page_cursor = window.prev_cursor.clone();
+                    self.next_page_cursor = window.next_cursor.clone();
+                    self.has_prev_page = window.has_prev_page;
+                    self.has_next_page = window.has_next_page;
+                    self.invalidate_pending_boundary();
+                    if let Some(target) = self.sequence.get(*group_index, *member_index).cloned() {
+                        self.switch_to_target_with_restore(
+                            target,
+                            Some(*group_index),
+                            Some(*member_index),
+                            true,
+                            restore_pos,
+                            cx,
+                        );
+                    }
+                }
+                MediaStageIntent::ArmRestorePosition { position_ms } => {
+                    let restore_pos = (*position_ms > 0).then_some(*position_ms);
+                    self.restore_pending_position_ms = restore_pos;
+                    self.restore_seek_dispatched_generation = None;
+                    self.position_is_explicit = false;
+                    if let Some(ms) = restore_pos {
+                        self.position_ms = ms;
+                    }
+                }
                 MediaStageIntent::UpdateSequence { sequence } => {
                     // Retain current media, `media_generation`, `position_ms`, and `playback_state`!
                     // Re-resolve cursor indices by stable identity for future successor navigation.
@@ -1618,8 +1887,15 @@ impl Feature for MediaStageSession {
                         SequenceContinuationDirection::Prev => {
                             self.prev_page_cursor = prev_cursor.clone();
                             self.has_prev_page = *has_more_in_direction;
-                            if let Some(g) = &mut self.group_index {
-                                if *g == 0 && outcome.first_group_member_shift > 0
+                            if let Some(cur) = &self.current_target
+                                && let Some((g, m)) = self.sequence.locate(cur)
+                            {
+                                self.group_index = Some(g);
+                                self.member_index = Some(m);
+                                self.detached_anchor = None;
+                            } else if let Some(g) = &mut self.group_index {
+                                if *g == 0
+                                    && outcome.first_group_member_shift > 0
                                     && let Some(m) = &mut self.member_index
                                 {
                                     *m = m.saturating_add(outcome.first_group_member_shift);
@@ -1635,6 +1911,13 @@ impl Feature for MediaStageSession {
                         SequenceContinuationDirection::Next => {
                             self.next_page_cursor = next_cursor.clone();
                             self.has_next_page = *has_more_in_direction;
+                            if let Some(cur) = &self.current_target
+                                && let Some((g, m)) = self.sequence.locate(cur)
+                            {
+                                self.group_index = Some(g);
+                                self.member_index = Some(m);
+                                self.detached_anchor = None;
+                            }
                         }
                     }
                     if outcome.added_entries > 0 {
@@ -1726,6 +2009,11 @@ impl Feature for MediaStageSession {
                     if self.current_target.is_none() {
                         return;
                     }
+                    // Explicit user seek (including to `0`) settles any pending restore guard!
+                    self.restore_pending_position_ms = None;
+                    self.restore_seek_dispatched_generation = None;
+                    self.position_is_explicit = true;
+                    self.position_ms = *target_ms;
                     self.playback_state = PlaybackState::Seeking {
                         target_ms: *target_ms,
                     };
@@ -1761,6 +2049,7 @@ impl Feature for MediaStageSession {
                         return;
                     };
                     self.media_generation = self.media_generation.saturating_add(1);
+                    self.restore_seek_dispatched_generation = None;
                     let auto_play = self.playback_intent == PlaybackIntent::Playing
                         && target.media_kind.supports_audio();
                     self.playback_state = if auto_play {
@@ -1783,7 +2072,21 @@ impl Feature for MediaStageSession {
                         return;
                     }
                     self.last_rendered_frame_generation = Some(*media_generation);
-                    self.position_ms = *position_ms;
+                    if let Some(restore_ms) = self.restore_pending_position_ms
+                        && restore_ms > 0
+                    {
+                        if *position_ms > 0
+                            && (*position_ms >= restore_ms
+                                || self.restore_seek_dispatched_generation
+                                    == Some(self.media_generation))
+                        {
+                            self.restore_pending_position_ms = None;
+                            self.restore_seek_dispatched_generation = None;
+                            self.position_ms = *position_ms;
+                        }
+                    } else {
+                        self.position_ms = *position_ms;
+                    }
                 }
                 MediaStageIntent::ObservePosition {
                     media_generation,
@@ -1798,7 +2101,21 @@ impl Feature for MediaStageSession {
                         });
                         return;
                     }
-                    self.position_ms = *position_ms;
+                    if let Some(restore_ms) = self.restore_pending_position_ms
+                        && restore_ms > 0
+                    {
+                        if *position_ms > 0
+                            && (*position_ms >= restore_ms
+                                || self.restore_seek_dispatched_generation
+                                    == Some(self.media_generation))
+                        {
+                            self.restore_pending_position_ms = None;
+                            self.restore_seek_dispatched_generation = None;
+                            self.position_ms = *position_ms;
+                        }
+                    } else {
+                        self.position_ms = *position_ms;
+                    }
                     if duration_ms.is_some() {
                         self.duration_ms = *duration_ms;
                     }
@@ -1861,6 +2178,21 @@ impl Feature for MediaStageSession {
                             return;
                         }
                         self.duration_ms = *duration_ms;
+                        if let Some(restore_ms) = self.restore_pending_position_ms
+                            && restore_ms > 0
+                            && self.restore_seek_dispatched_generation != Some(*media_generation)
+                        {
+                            self.restore_seek_dispatched_generation = Some(*media_generation);
+                            self.position_ms = restore_ms;
+                            cx.run_latest(
+                                &mut self.seek_slot,
+                                MediaStageWork::SeekMedia {
+                                    pane_id: self.pane_id.clone(),
+                                    media_generation: *media_generation,
+                                    target_ms: restore_ms,
+                                },
+                            );
+                        }
                     }
                     MediaStageReply::MediaOpenFailed {
                         media_generation,
@@ -1895,6 +2227,8 @@ impl Feature for MediaStageSession {
                             return;
                         }
                         self.position_ms = *position_ms;
+                        self.restore_pending_position_ms = None;
+                        self.restore_seek_dispatched_generation = None;
                         self.playback_state = match self.playback_intent {
                             PlaybackIntent::Playing => PlaybackState::Playing,
                             PlaybackIntent::Paused => PlaybackState::Paused,

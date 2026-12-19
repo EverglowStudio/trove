@@ -152,6 +152,7 @@ pub use action_center::{
     ActionRecord, ActionReply, ActionWork, CommandPersistenceStore, CommandReceipt, CommandStatus,
     FrozenActionTarget, InMemoryCommandStore, PersistedPendingCommand, ReconcileOutcome, UndoToken,
     WorkRatingInput, canonical_category_for_action_key, is_work_rated, matches_min_stars,
+    parse_rating_patch_from_params,
 };
 pub use connection::{
     Capabilities, ConnectionFact, ConnectionIntent, ConnectionMetric, ConnectionPhase,
@@ -198,20 +199,22 @@ pub use thumbnails::{
 };
 pub use view_editor::{
     ConflictResolution, EditorCapabilities, EditorPermissions, OrderTargetDescription,
-    SourceChangeImpact, ViewEditorFact, ViewEditorIntent, ViewEditorMetric, ViewEditorPhase,
-    ViewEditorReply, ViewEditorSession, ViewEditorSnapshot, ViewEditorWork, ViewPreviewResult,
-    canonical_item_version_digest, describe_order_targets,
+    PendingSaveAsCommand, SourceChangeImpact, ViewEditorFact, ViewEditorIntent, ViewEditorMetric,
+    ViewEditorPhase, ViewEditorReply, ViewEditorSession, ViewEditorSnapshot, ViewEditorWork,
+    ViewPreviewResult, canonical_item_version_digest, describe_order_targets,
 };
 pub use view_session::{
     AvailableAction, Badge, BadgeTone, BatchViewOpenContext, BuiltinViewAlias, ColumnNavigator,
     ColumnNavigatorSnapshot, ColumnSelectOutcome, ColumnState, DirectoryMountContext,
     FieldDisplayValue, ListColumnPreferences, ListColumnSpec, ListColumnsLayoutSnapshot,
-    MAX_RESIDENT_PAGES, MAX_SEARCH_CHECKPOINTS, MediaRef, OpenedColumnRequest,
-    PageRequestDirection, RefreshNotice, ResidentPage, RowBinding, RowFieldValue,
-    SearchReadinessPhase, SearchRestoreContext, SearchUiState, SectionSnapshot, SortDirection,
-    VIEW_PAGE_SIZE, ViewCapabilities, ViewFact, ViewIntent, ViewMetric, ViewPhase, ViewReference,
-    ViewReply, ViewRow, ViewSession, ViewSnapshot, ViewWork, build_batch_view_context,
-    build_batch_works_view_spec, evaluate_rating_predicate_match, query_depends_on_rating,
+    MAX_COLUMN_CHECKPOINTS, MAX_RESIDENT_PAGES, MAX_SEARCH_CHECKPOINTS, MediaRef,
+    OpenedColumnRequest, PageRequestDirection, RandomOrderRuleDescriptor, RefreshNotice,
+    ResidentPage, RowBinding, RowFieldValue, SearchReadinessPhase, SearchRestoreContext,
+    SearchUiState, SectionSnapshot, SortDirection, VIEW_PAGE_SIZE, ViewCapabilities, ViewFact,
+    ViewIntent, ViewMetric, ViewPhase, ViewReference, ViewReply, ViewRow, ViewSession,
+    ViewSnapshot, ViewWork, build_batch_view_context, build_batch_works_view_spec,
+    evaluate_rating_predicate_match, query_depends_on_rating, random_order_rule_key,
+    random_order_rules_for_spec, random_seed_fingerprint,
 };
 pub use workspace::{
     ComputedDivider, ComputedLayout, ComputedPaneLayout, DEFAULT_EQUAL_RATIO,

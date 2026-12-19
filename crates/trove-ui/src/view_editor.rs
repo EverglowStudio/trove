@@ -4,7 +4,7 @@
 //! isolated preview queries, `mount_plan_digest` publish confirmation, OCC conflict
 //! resolution (Compare / Rebase-Retry / Save-As), and mount-stripped `SaveAs`.
 
-use crate::error::UiError;
+use crate::error::{UiError, UiErrorCode};
 use crate::view_session::{SectionSnapshot, ViewRow};
 use rust_state::{Context, Feature, Input, TaskId};
 use serde::{Deserialize, Serialize};
@@ -309,6 +309,23 @@ pub fn canonical_item_version_digest(version: Option<&ItemVersion>) -> Option<St
     )
 }
 
+/// Pending/uncertain Save-As command preserved across timeouts, cancel/close, and editor
+/// reopen so reconnect reconciliation reuses the exact original `command_id` and never
+/// creates duplicate saved views (F03).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PendingSaveAsCommand {
+    pub command_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_item_id: Option<String>,
+    pub new_name: String,
+    pub spec: ViewSpec,
+    #[serde(default)]
+    pub awaiting_reconcile: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 /// Snapshot emitted by `ViewEditorSession`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -334,6 +351,9 @@ pub struct ViewEditorSnapshot {
     pub preview: Option<ViewPreviewResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_rerandomized_scope: Option<Vec<String>>,
+    /// Retained uncertain Save-As command awaiting confirmation or deterministic rejection (F03).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_save_as: Option<PendingSaveAsCommand>,
 }
 
 /// Intents driving `ViewEditorSession`.
@@ -460,7 +480,14 @@ pub enum ViewEditorIntent {
     SetReadOnlyCeiling {
         read_only: bool,
     },
+    /// Reopen a cancelled editor session while preserving any pending/uncertain Save-As
+    /// `command_id` awaiting reconciliation (F03).
+    Reopen,
+    /// Re-verify/reconcile an uncertain pending Save-As command using its exact preserved
+    /// original `command_id` so reconnect/reopen creates strictly ONE view (F03).
+    ReconcilePendingSaveAs,
     /// Discard isolated draft and cancel any in-flight preview cleanly.
+    /// Any in-flight or uncertain Save-As `command_id` is preserved for reconciliation (F03).
     Cancel,
 }
 
@@ -590,9 +617,9 @@ pub struct ViewEditorSession {
     last_successful_preview: Option<MountPreviewProof>,
     confirmed_mount: Option<(Option<String>, Option<ItemVersion>)>,
     last_rerandomized_scope: Option<Vec<String>>,
-    /// Retained `(command_id, new_name, normalized_spec)` for idempotent Save-As retries
-    /// across transport disconnects or timeouts (F03).
-    pending_save_as_command: Option<(String, String, ViewSpec)>,
+    /// Retained pending/uncertain Save-As command preserved across timeouts, cancel/close,
+    /// and editor reopen until explicitly confirmed or deterministically rejected (F03).
+    pending_save_as_command: Option<PendingSaveAsCommand>,
     preview_slot: Option<TaskId>,
     save_slot: Option<TaskId>,
 }
@@ -670,6 +697,18 @@ impl ViewEditorSession {
 
     pub fn validation_errors(&self) -> &[String] {
         &self.validation_errors
+    }
+
+    /// Return any pending/uncertain Save-As command retained for reconnect/reopen reconciliation (F03).
+    pub fn pending_save_as(&self) -> Option<&PendingSaveAsCommand> {
+        self.pending_save_as_command.as_ref()
+    }
+
+    /// Seed a freshly reopened `ViewEditorSession` with a pending/uncertain Save-As command
+    /// preserved before a prior editor close/cancel (F03).
+    pub fn with_pending_save_as(mut self, pending: Option<PendingSaveAsCommand>) -> Self {
+        self.pending_save_as_command = pending;
+        self
     }
 
     fn append_predicate(&mut self, next: AppPredicate) {
@@ -984,6 +1023,39 @@ impl ViewEditorSession {
         copy.mount = None;
         copy
     }
+
+    fn reconcile_pending_save_as(&mut self, cx: &mut Context<ViewEditorWork, ViewEditorFact>) {
+        if !self.writes_allowed() {
+            cx.fact(ViewEditorFact::ValidationBlocked {
+                errors: vec![
+                    "permission denied: read-only editor cannot reconcile SaveAs view".into(),
+                ],
+            });
+            return;
+        }
+        let Some(pending) = self.pending_save_as_command.clone() else {
+            return;
+        };
+        let mut errors = Vec::new();
+        if let Err(err) = validate_view_spec(&pending.spec) {
+            errors.push(err.to_string());
+        }
+        self.validate_fields_and_actions(&pending.spec, &mut errors);
+        if !errors.is_empty() {
+            cx.fact(ViewEditorFact::ValidationBlocked { errors });
+            return;
+        }
+        self.phase = ViewEditorPhase::Saving;
+        cx.run_latest(
+            &mut self.save_slot,
+            ViewEditorWork::SaveAsView {
+                command_id: pending.command_id,
+                source_item_id: pending.source_item_id,
+                new_name: pending.new_name,
+                spec: Box::new(pending.spec),
+            },
+        );
+    }
 }
 
 fn collect_invalid_predicate_fields(
@@ -1106,6 +1178,7 @@ impl Feature for ViewEditorSession {
                 .and_then(|proof| proof.proposed_digest.clone()),
             preview: self.preview.clone(),
             last_rerandomized_scope: self.last_rerandomized_scope.clone(),
+            pending_save_as: self.pending_save_as_command.clone(),
         }
     }
 
@@ -1145,6 +1218,16 @@ impl Feature for ViewEditorSession {
         cx: &mut Context<Self::Work, Self::Fact>,
     ) {
         if matches!(self.phase, ViewEditorPhase::Cancelled) {
+            match input {
+                Input::Send(ViewEditorIntent::Reopen) => {
+                    self.phase = ViewEditorPhase::Editing;
+                    self.recompute_validation();
+                }
+                Input::Send(ViewEditorIntent::ReconcilePendingSaveAs) => {
+                    self.reconcile_pending_save_as(cx);
+                }
+                _ => {}
+            }
             return;
         }
         match input {
@@ -1459,20 +1542,34 @@ impl Feature for ViewEditorSession {
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_owned);
-                    let chosen_command_id = if let Some(cmd) = explicit_cmd {
-                        self.pending_save_as_command =
-                            Some((cmd.clone(), new_name.clone(), copy_spec.clone()));
-                        cmd
-                    } else if let Some((existing_cmd, existing_name, existing_spec)) =
-                        &self.pending_save_as_command
-                        && existing_name == new_name
-                        && existing_spec == &copy_spec
+                    let chosen_command_id = if let Some(existing) =
+                        &mut self.pending_save_as_command
+                        && existing.new_name == *new_name
+                        && existing.spec == copy_spec
                     {
-                        existing_cmd.clone()
+                        existing.awaiting_reconcile = false;
+                        existing.reason = None;
+                        existing.command_id.clone()
+                    } else if let Some(cmd) = explicit_cmd {
+                        self.pending_save_as_command = Some(PendingSaveAsCommand {
+                            command_id: cmd.clone(),
+                            source_item_id: self.original_item_id.clone(),
+                            new_name: new_name.clone(),
+                            spec: copy_spec.clone(),
+                            awaiting_reconcile: false,
+                            reason: None,
+                        });
+                        cmd
                     } else {
                         let cmd = format!("trove:view:save-as:{}", uuid::Uuid::now_v7());
-                        self.pending_save_as_command =
-                            Some((cmd.clone(), new_name.clone(), copy_spec.clone()));
+                        self.pending_save_as_command = Some(PendingSaveAsCommand {
+                            command_id: cmd.clone(),
+                            source_item_id: self.original_item_id.clone(),
+                            new_name: new_name.clone(),
+                            spec: copy_spec.clone(),
+                            awaiting_reconcile: false,
+                            reason: None,
+                        });
                         cmd
                     };
                     self.phase = ViewEditorPhase::Saving;
@@ -1485,6 +1582,15 @@ impl Feature for ViewEditorSession {
                             spec: Box::new(copy_spec),
                         },
                     );
+                }
+                ViewEditorIntent::Reopen => {
+                    if matches!(self.phase, ViewEditorPhase::Error { .. }) {
+                        self.phase = ViewEditorPhase::Editing;
+                        self.recompute_validation();
+                    }
+                }
+                ViewEditorIntent::ReconcilePendingSaveAs => {
+                    self.reconcile_pending_save_as(cx);
                 }
                 ViewEditorIntent::SetPermissions { permissions } => {
                     self.permissions = permissions.clone();
@@ -1521,6 +1627,8 @@ impl Feature for ViewEditorSession {
                     }
                 }
                 ViewEditorIntent::Cancel => {
+                    let save_as_in_flight =
+                        self.save_slot.is_some() && self.pending_save_as_command.is_some();
                     cx.cancel_slot(&mut self.preview_slot);
                     cx.cancel_slot(&mut self.save_slot);
                     self.draft = self.original_spec.clone();
@@ -1528,7 +1636,18 @@ impl Feature for ViewEditorSession {
                     self.in_flight_preview = None;
                     self.last_successful_preview = None;
                     self.confirmed_mount = None;
-                    self.pending_save_as_command = None;
+                    // Preserve uncertain/in-flight Save-As command identity across editor
+                    // close/cancel so reconnect/reopen reconciles the exact original `command_id` (F03)!
+                    if let Some(pending) = &mut self.pending_save_as_command {
+                        if save_as_in_flight || pending.awaiting_reconcile {
+                            pending.awaiting_reconcile = true;
+                            if pending.reason.is_none() {
+                                pending.reason = Some("cancelled_while_save_as_pending".into());
+                            }
+                        } else {
+                            self.pending_save_as_command = None;
+                        }
+                    }
                     self.phase = ViewEditorPhase::Cancelled;
                     cx.fact(ViewEditorFact::Cancelled);
                 }
@@ -1632,6 +1751,22 @@ impl Feature for ViewEditorSession {
                         return;
                     }
                     self.save_slot = None;
+                    if let Some(pending) = &mut self.pending_save_as_command {
+                        let outcome_uncertain = matches!(
+                            error.code,
+                            UiErrorCode::OutcomeUnknown
+                                | UiErrorCode::DeadlineExceeded
+                                | UiErrorCode::Unavailable
+                                | UiErrorCode::Cancelled
+                        );
+                        if outcome_uncertain {
+                            pending.awaiting_reconcile = true;
+                            pending.reason = Some(error.message.clone());
+                        } else {
+                            // Deterministic server rejection: safe to release pending command ID.
+                            self.pending_save_as_command = None;
+                        }
+                    }
                     self.phase = ViewEditorPhase::Error {
                         error: error.clone(),
                     };

@@ -5,7 +5,7 @@
 #![cfg(not(target_arch = "wasm32"))]
 
 use futures::StreamExt;
-use rust_state::{ActorError, BoxStream, Feature, Published};
+use rust_state::{ActorError, BoxStream, Effect, Feature, Published};
 use serde_json::json;
 use std::{sync::Arc, time::Duration};
 use trove_core::ItemPeerVersion;
@@ -36,8 +36,8 @@ use trove_core::library::{
     },
     views::{
         AppPredicate, CREATED_VIEW, FieldFormat, FieldOp, NativeViewLayout, OrderDirection,
-        OrderKind, ProviderViewSpec, ScopedOrder, ViewFieldDisplay, ViewQueryRequest, ViewRecord,
-        ViewSpec,
+        OrderKind, ProviderViewSpec, ScopedOrder, ViewFieldDisplay, ViewLayout, ViewQueryRequest,
+        ViewRecord, ViewSpec,
         engine::canonical_random_key_hex,
         presets::{
             self, SIMILAR_MEDIA_VIEW_VERSION, app_builtin_views, similar_media_program,
@@ -55,9 +55,10 @@ use trove_ui::{
         fulfill_media_stage_boundary_request, item_version_dominates,
         propagate_rerandomize_to_sibling_views, propagate_work_rating_to_views,
         query_library_sync_watermark, query_view_page_prefer_store, read_consistent_view_record,
-        resolve_media_sequence_for_source, resolve_view_reference,
+        resolve_media_sequence_for_source, resolve_similar_cluster_members_prefer_store,
+        resolve_view_reference, resolve_work_members_prefer_store, list_persisted_views,
     },
-    error::{MediaItemKind, UiErrorCode},
+    error::{MediaItemKind, UiError, UiErrorCode},
     inspector::*,
     media_stage::*,
     view_editor::*,
@@ -3855,7 +3856,6 @@ async fn live_offline_sync_watermark_reconcile_unknown_and_save_as_retry_idempot
     actions.close().await.unwrap();
     conn.close().await.unwrap();
 }
-
 // ============================================================================
 // 19. D06 Batch View: Newly Added Member Highlight on Existing Work & Pending-Sync Context
 // ============================================================================
@@ -4093,6 +4093,10 @@ async fn live_builtin_similar_identity_stable_seed_mount_strip_and_readonly_reje
             command_id: new_id(),
             spec: Box::new(caller_spec_with_mount),
             order_index: random_idx,
+            target_rule_key: None,
+            target_scope: None,
+            expected_seed: None,
+            expected_version: None,
             new_seed: "builtin-persisted-seed-42".into(),
             scope: ItemQueryScope::All,
             limit: 64,
@@ -4162,6 +4166,10 @@ async fn live_builtin_similar_identity_stable_seed_mount_strip_and_readonly_reje
             command_id: new_id(),
             spec: Box::new(r3.spec.clone()),
             order_index: random_idx,
+            target_rule_key: None,
+            target_scope: None,
+            expected_seed: None,
+            expected_version: None,
             new_seed: "should-not-create".into(),
             scope: ItemQueryScope::All,
             limit: 64,
@@ -4592,4 +4600,1402 @@ async fn zero_counter_and_empty_versions_rejected_from_remote_watermark_confirma
             .is_empty()
     );
     conn.close().await.unwrap();
+}
+
+// ============================================================================
+// Remediation Regression Suite (Live SQLite & Connect Drivers)
+// ============================================================================
+
+#[tokio::test]
+async fn live_action_center_double_undo_prevention_and_occ_conflict() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_owner, library) = open_local_library(&dir, "live-double-undo").await;
+
+    fn mk_art<'a>(name: &'a str) -> Vec<SeededArtifactSpec<'a>> {
+        vec![SeededArtifactSpec {
+            title: name,
+            media_kind: "image",
+            media_mime: "image/jpeg",
+            page_ordinal: 1,
+            latest_import_ms: Some(DAY_TODAY_MS),
+            first_import_ms: Some(DAY_TODAY_MS),
+            representations: vec![(name, "image/jpeg", true, 4096)],
+        }]
+    }
+
+    let (w_79, _, _) = seed_work_with_artifacts(&library, "History 79", Some(79), mk_art("h79.jpg")).await;
+    let (w_0, _, _) = seed_work_with_artifacts(&library, "Zero Rated", Some(0), mk_art("z0.jpg")).await;
+    let (w_none, _, _) = seed_work_with_artifacts(&library, "Unrated Work", None, mk_art("u.jpg")).await;
+    let (w_occ, _, _) = seed_work_with_artifacts(&library, "OCC Work", Some(50), mk_art("occ.jpg")).await;
+
+    let ac = LiveActionCenter::start(library.clone()).unwrap();
+    let mut updates = ac.updates();
+
+    let read_rating = |wid: String, lib: Arc<Library>| async move {
+        let item = lib.get(wid).await.unwrap();
+        item.properties.get(RATING100).and_then(|v| v.as_i64())
+    };
+    fn find_cmd<'a>(s: &'a ActionCenterSnapshot, id: &str) -> Option<&'a ActionRecord> {
+        s.commands.get(id)
+    }
+
+    // (a) History 79 -> rate 100 -> Undo restores 79 -> latest_undo is None & 2nd Undo rejected!
+    let v0 = library.state().await.unwrap().applied_version;
+    ac.dispatch(ActionIntent::RateWork {
+        command_id: "cmd-a-rate".into(),
+        work_id: w_79.clone(),
+        binding_id: None,
+        input: WorkRatingInput::Stars { stars: 5 },
+        previous_rating100: Some(79),
+        expected_version: Some(v0),
+        active_filter_may_exclude: false,
+    })
+    .await
+    .unwrap();
+    let snap_rated = wait_until(&mut updates, |s| {
+        find_cmd(s, "cmd-a-rate").is_some_and(|r| matches!(r.status, CommandStatus::Succeeded { .. }))
+    })
+    .await;
+    assert_eq!(read_rating(w_79.clone(), library.clone()).await, Some(100));
+    let undo_a = snap_rated.latest_undo.clone().expect("undo token must be minted for rate");
+    assert_eq!(undo_a.restore_rating100, Some(79));
+
+    ac.dispatch(ActionIntent::DispatchUndo {
+        new_command_id: "cmd-a-undo-1".into(),
+        undo_token: undo_a.clone(),
+    })
+    .await
+    .unwrap();
+    let snap_undone = wait_until(&mut updates, |s| {
+        find_cmd(s, "cmd-a-undo-1")
+            .is_some_and(|r| matches!(r.status, CommandStatus::Succeeded { .. }))
+    })
+    .await;
+    assert_eq!(
+        read_rating(w_79.clone(), library.clone()).await,
+        Some(79),
+        "first Undo MUST restore historical rating 79"
+    );
+    assert!(
+        snap_undone.latest_undo.is_none(),
+        "Undo MUST consume token and NEVER mint an Undo-of-Undo token!"
+    );
+    if let CommandStatus::Succeeded { receipt } = &find_cmd(&snap_undone, "cmd-a-undo-1").unwrap().status {
+        assert!(receipt.undo_token.is_none());
+    }
+
+    // Second Undo with the SAME consumed token MUST be rejected deterministically without deleting 79!
+    ac.dispatch(ActionIntent::DispatchUndo {
+        new_command_id: "cmd-a-undo-2".into(),
+        undo_token: undo_a,
+    })
+    .await
+    .unwrap();
+    // Give the actor a turn to process the rejected duplicate undo and confirm no command is added.
+    let v_check = library.state().await.unwrap().applied_version;
+    ac.dispatch(ActionIntent::RateWork {
+        command_id: "cmd-b-rate".into(),
+        work_id: w_0.clone(),
+        binding_id: None,
+        input: WorkRatingInput::Stars { stars: 4 },
+        previous_rating100: Some(0),
+        expected_version: Some(v_check),
+        active_filter_may_exclude: false,
+    })
+    .await
+    .unwrap();
+    let snap_b_rated = wait_until(&mut updates, |s| {
+        find_cmd(s, "cmd-b-rate").is_some_and(|r| matches!(r.status, CommandStatus::Succeeded { .. }))
+    })
+    .await;
+    assert!(
+        matches!(
+            find_cmd(&snap_b_rated, "cmd-a-undo-2").map(|r| &r.status),
+            Some(CommandStatus::Failed { error }) if error.code == UiErrorCode::FailedPrecondition
+        ),
+        "already-consumed Undo token MUST be rejected deterministically with FailedPrecondition"
+    );
+    assert_eq!(
+        read_rating(w_79.clone(), library.clone()).await,
+        Some(79),
+        "duplicate Undo MUST NEVER clear restored rating 79!"
+    );
+
+    // (b) History 0 -> rate 80 -> Undo restores 0 (NOT unrated!) -> second Undo rejected!
+    assert_eq!(read_rating(w_0.clone(), library.clone()).await, Some(80));
+    let undo_b = snap_b_rated.latest_undo.clone().unwrap();
+    assert_eq!(undo_b.restore_rating100, Some(0));
+
+    ac.dispatch(ActionIntent::DispatchUndo {
+        new_command_id: "cmd-b-undo-1".into(),
+        undo_token: undo_b.clone(),
+    })
+    .await
+    .unwrap();
+    let snap_b_undone = wait_until(&mut updates, |s| {
+        find_cmd(s, "cmd-b-undo-1")
+            .is_some_and(|r| matches!(r.status, CommandStatus::Succeeded { .. }))
+    })
+    .await;
+    assert_eq!(
+        read_rating(w_0.clone(), library.clone()).await,
+        Some(0),
+        "Undo of rating 0 MUST restore 0 (not unrated None)"
+    );
+    assert!(snap_b_undone.latest_undo.is_none());
+
+    ac.dispatch(ActionIntent::DispatchUndo {
+        new_command_id: "cmd-b-undo-2".into(),
+        undo_token: undo_b,
+    })
+    .await
+    .unwrap();
+
+    // (c) Unrated (None) -> rate 60 -> Undo clears rating (None) -> second Undo rejected!
+    let v_c0 = library.state().await.unwrap().applied_version;
+    ac.dispatch(ActionIntent::RateWork {
+        command_id: "cmd-c-rate".into(),
+        work_id: w_none.clone(),
+        binding_id: None,
+        input: WorkRatingInput::Stars { stars: 3 },
+        previous_rating100: None,
+        expected_version: Some(v_c0),
+        active_filter_may_exclude: false,
+    })
+    .await
+    .unwrap();
+    let snap_c_rated = wait_until(&mut updates, |s| {
+        find_cmd(s, "cmd-c-rate").is_some_and(|r| matches!(r.status, CommandStatus::Succeeded { .. }))
+    })
+    .await;
+    assert!(matches!(
+        find_cmd(&snap_c_rated, "cmd-b-undo-2").map(|r| &r.status),
+        Some(CommandStatus::Failed { error }) if error.code == UiErrorCode::FailedPrecondition
+    ));
+    assert_eq!(read_rating(w_0.clone(), library.clone()).await, Some(0));
+    assert_eq!(read_rating(w_none.clone(), library.clone()).await, Some(60));
+    let undo_c = snap_c_rated.latest_undo.clone().unwrap();
+    assert_eq!(undo_c.restore_rating100, None);
+
+    ac.dispatch(ActionIntent::DispatchUndo {
+        new_command_id: "cmd-c-undo-1".into(),
+        undo_token: undo_c.clone(),
+    })
+    .await
+    .unwrap();
+    let snap_c_undone = wait_until(&mut updates, |s| {
+        find_cmd(s, "cmd-c-undo-1")
+            .is_some_and(|r| matches!(r.status, CommandStatus::Succeeded { .. }))
+    })
+    .await;
+    assert_eq!(read_rating(w_none.clone(), library.clone()).await, None);
+    assert!(snap_c_undone.latest_undo.is_none());
+
+    ac.dispatch(ActionIntent::DispatchUndo {
+        new_command_id: "cmd-c-undo-2".into(),
+        undo_token: undo_c,
+    })
+    .await
+    .unwrap();
+
+    // (d) OCC version conflict during Undo -> fails with Conflict without silently deleting!
+    let v_d0 = library.state().await.unwrap().applied_version;
+    ac.dispatch(ActionIntent::RateWork {
+        command_id: "cmd-d-rate".into(),
+        work_id: w_occ.clone(),
+        binding_id: None,
+        input: WorkRatingInput::Stars { stars: 5 },
+        previous_rating100: Some(50),
+        expected_version: Some(v_d0),
+        active_filter_may_exclude: false,
+    })
+    .await
+    .unwrap();
+    let snap_d_rated = wait_until(&mut updates, |s| {
+        find_cmd(s, "cmd-d-rate").is_some_and(|r| matches!(r.status, CommandStatus::Succeeded { .. }))
+    })
+    .await;
+    assert!(matches!(
+        find_cmd(&snap_d_rated, "cmd-c-undo-2").map(|r| &r.status),
+        Some(CommandStatus::Failed { error }) if error.code == UiErrorCode::FailedPrecondition
+    ));
+    let stale_version = library.state().await.unwrap().applied_version;
+    let undo_d = snap_d_rated.latest_undo.clone().unwrap();
+
+    // Concurrent external write advances the Work's version to rating 90.
+    library
+        .catalog()
+        .patch_work_metadata_with_command_id(
+            &w_occ,
+            &WorkMetadataPatch::for_rating(RatingPatch::Set { value: 90 }),
+            Some(stale_version),
+            None,
+            Some(new_id()),
+        )
+        .await
+        .unwrap();
+
+    ac.dispatch(ActionIntent::DispatchUndo {
+        new_command_id: "cmd-d-undo-occ".into(),
+        undo_token: undo_d,
+    })
+    .await
+    .unwrap();
+    let snap_d_conflict = wait_until(&mut updates, |s| {
+        find_cmd(s, "cmd-d-undo-occ").is_some_and(|r| {
+            matches!(
+                &r.status,
+                CommandStatus::Failed { error } if error.code == UiErrorCode::Conflict
+            )
+        })
+    })
+    .await;
+    assert!(matches!(
+        &find_cmd(&snap_d_conflict, "cmd-d-undo-occ").unwrap().status,
+        CommandStatus::Failed { error } if error.code == UiErrorCode::Conflict
+    ));
+    assert_eq!(
+        read_rating(w_occ.clone(), library.clone()).await,
+        Some(90),
+        "OCC conflict during Undo MUST NOT overwrite concurrent rating 90"
+    );
+
+    ac.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_dual_unrated_views_search_preserves_order_and_updates_rating_in_place() {
+    let dir = tempfile::tempdir().unwrap();
+    let (owner, library) = open_local_library(&dir, "live-search-rating").await;
+
+    fn mk_art<'a>(name: &'a str) -> Vec<SeededArtifactSpec<'a>> {
+        vec![SeededArtifactSpec {
+            title: name,
+            media_kind: "image",
+            media_mime: "image/jpeg",
+            page_ordinal: 1,
+            latest_import_ms: Some(DAY_TODAY_MS),
+            first_import_ms: Some(DAY_TODAY_MS),
+            representations: vec![(name, "image/jpeg", true, 4096)],
+        }]
+    }
+
+    let (w1, _, _) = seed_work_with_artifacts(&library, "Aurora One", None, mk_art("a1.jpg")).await;
+    let (w2, _, _) = seed_work_with_artifacts(&library, "Aurora Two", None, mk_art("a2.jpg")).await;
+    let (w3, _, _) = seed_work_with_artifacts(&library, "Aurora Three", None, mk_art("a3.jpg")).await;
+    warm_search_until_ready(&owner, library.space(), None).await.unwrap();
+
+    // Build an Unrated view spec (filter: work.rating100 missing).
+    let mut unrated_spec = preset_spec("rated");
+    unrated_spec.name = "Unrated".into();
+    unrated_spec.query.predicate = Some(AppPredicate::missing("work.rating100"));
+
+    // Open TWO instances of the same Unrated view: A and B!
+    let view_a = LiveViewSession::start("vs-a", "unrated", unrated_spec.clone(), library.clone()).unwrap();
+    let view_b = LiveViewSession::start("vs-b", "unrated", unrated_spec, library.clone()).unwrap();
+    let mut updates_a = view_a.updates();
+    let mut updates_b = view_b.updates();
+
+    for v in [&view_a, &view_b] {
+        v.dispatch(ViewIntent::RequestPage {
+            direction: PageRequestDirection::Initial,
+        })
+        .await
+        .unwrap();
+    }
+    let snap_a0 = wait_until(&mut updates_a, |s| s.phase == ViewPhase::Ready && s.rows.len() == 3).await;
+    let _ = wait_until(&mut updates_b, |s| s.phase == ViewPhase::Ready && s.rows.len() == 3).await;
+    assert_eq!(snap_a0.rows.len(), 3);
+
+    // View B searches full library for "Aurora" and focuses Work W2 (with active playback).
+    view_b
+        .dispatch(ViewIntent::UpdateSearchText {
+            text: "Aurora".into(),
+        })
+        .await
+        .unwrap();
+    let snap_b_search = wait_until(&mut updates_b, |s| {
+        s.search.is_active && s.phase == ViewPhase::Ready && s.rows.len() >= 3
+    })
+    .await;
+    let original_search_order: Vec<String> = snap_b_search
+        .rows
+        .iter()
+        .map(|r| r.row_id.clone())
+        .collect();
+    let w2_search_row_id = snap_b_search
+        .rows
+        .iter()
+        .find(|r| r.work_id.as_deref() == Some(w2.as_str()))
+        .expect("Work W2 must appear in B's search results")
+        .row_id
+        .clone();
+    view_b
+        .dispatch(ViewIntent::Select {
+            row_id: Some(w2_search_row_id.clone()),
+        })
+        .await
+        .unwrap();
+    let _ = wait_until(&mut updates_b, |s| s.selection.as_deref() == Some(w2_search_row_id.as_str())).await;
+
+    // Open playback on W2 from B's search results to verify playback stays intact!
+    let anchor = resolve_media_sequence_for_source(
+        &library,
+        "vs-b",
+        1,
+        MediaSequenceSource::Search {
+            query_text: "Aurora".into(),
+            scope: ItemQueryScope::All,
+        },
+        Some(&w2_search_row_id),
+        None,
+        None,
+        64,
+    )
+    .await
+    .unwrap();
+    let mut stage = rust_state::Store::new(MediaStageSession::new("stage-b"));
+    let _ = stage.send(MediaStageIntent::OpenPagedSequence {
+        window: Box::new(anchor.window),
+        group_index: anchor.group_index,
+        member_index: anchor.member_index,
+    });
+    assert_eq!(
+        stage.state().view().current_target.as_ref().and_then(|t| t.work_id.as_deref()),
+        Some(w2.as_str())
+    );
+
+    // View A rates W2 to 5 stars (100) via LiveActionCenter and propagates to BOTH A & B!
+    let ac = LiveActionCenter::start(library.clone()).unwrap();
+    let mut ac_updates = ac.updates();
+    let ver0 = library.state().await.unwrap().applied_version;
+    ac.dispatch(ActionIntent::RateWork {
+        command_id: "cmd-rate-w2".into(),
+        work_id: w2.clone(),
+        binding_id: None,
+        input: WorkRatingInput::Stars { stars: 5 },
+        previous_rating100: None,
+        expected_version: Some(ver0),
+        active_filter_may_exclude: true,
+    })
+    .await
+    .unwrap();
+    let ac_snap = wait_until(&mut ac_updates, |s| {
+        s.commands
+            .get("cmd-rate-w2")
+            .is_some_and(|r| matches!(r.status, CommandStatus::Succeeded { .. }))
+    })
+    .await;
+    let undo_tok = ac_snap.latest_undo.clone().unwrap();
+
+    propagate_work_rating_to_views(&[&view_a, &view_b], &w2, Some(100))
+        .await
+        .unwrap();
+
+    // View A MUST remove W2 per its Unrated query!
+    let snap_a_after_rate = wait_until(&mut updates_a, |s| {
+        s.phase == ViewPhase::Ready
+            && s.rows.len() == 2
+            && !s.rows.iter().any(|r| r.work_id.as_deref() == Some(w2.as_str()))
+    })
+    .await;
+    assert_eq!(snap_a_after_rate.rows.len(), 2);
+
+    // View B MUST keep W2 in EXACT search order with updated `rating100 == 100` & focus intact!
+    let snap_b_after_rate = wait_until(&mut updates_b, |s| {
+        s.rows
+            .iter()
+            .find(|r| r.row_id == w2_search_row_id)
+            .and_then(ViewRow::current_rating100)
+            == Some(100)
+    })
+    .await;
+    let order_after_rate: Vec<String> = snap_b_after_rate
+        .rows
+        .iter()
+        .map(|r| r.row_id.clone())
+        .collect();
+    assert_eq!(
+        order_after_rate, original_search_order,
+        "rating during active search MUST NOT remove rows or alter search order"
+    );
+    assert_eq!(
+        snap_b_after_rate.selection.as_deref(),
+        Some(w2_search_row_id.as_str()),
+        "focus/selection on W2 in search MUST remain intact"
+    );
+    assert_eq!(
+        stage.state().view().current_target.as_ref().and_then(|t| t.work_id.as_deref()),
+        Some(w2.as_str()),
+        "playback on W2 MUST remain intact"
+    );
+
+    // View A Undoes the rating (back to None) and propagates to BOTH A & B!
+    ac.dispatch(ActionIntent::DispatchUndo {
+        new_command_id: "cmd-undo-w2".into(),
+        undo_token: undo_tok,
+    })
+    .await
+    .unwrap();
+    let _ = wait_until(&mut ac_updates, |s| {
+        s.commands
+            .get("cmd-undo-w2")
+            .is_some_and(|r| matches!(r.status, CommandStatus::Succeeded { .. }))
+    })
+    .await;
+    propagate_work_rating_to_views(&[&view_a, &view_b], &w2, None)
+        .await
+        .unwrap();
+
+    // View A restores W2!
+    let snap_a_restored = wait_until(&mut updates_a, |s| {
+        s.phase == ViewPhase::Ready
+            && s.rows.len() == 3
+            && s.rows.iter().any(|r| r.work_id.as_deref() == Some(w2.as_str()))
+    })
+    .await;
+    assert!(snap_a_restored.rows.iter().any(|r| r.work_id.as_deref() == Some(w1.as_str())));
+    assert!(snap_a_restored.rows.iter().any(|r| r.work_id.as_deref() == Some(w3.as_str())));
+
+    // View B keeps exact search order and updates W2 rating back to None!
+    let snap_b_after_undo = wait_until(&mut updates_b, |s| {
+        s.rows
+            .iter()
+            .find(|r| r.row_id == w2_search_row_id)
+            .is_some_and(|r| r.current_rating100().is_none())
+    })
+    .await;
+    let order_after_undo: Vec<String> = snap_b_after_undo
+        .rows
+        .iter()
+        .map(|r| r.row_id.clone())
+        .collect();
+    assert_eq!(order_after_undo, original_search_order);
+
+    // Rate W2 again while B is still searching -> exit search on B -> B refreshes underlying Unrated view!
+    let ver2 = library.state().await.unwrap().applied_version;
+    ac.dispatch(ActionIntent::RateWork {
+        command_id: "cmd-rate-w2-again".into(),
+        work_id: w2.clone(),
+        binding_id: None,
+        input: WorkRatingInput::Stars { stars: 4 },
+        previous_rating100: None,
+        expected_version: Some(ver2),
+        active_filter_may_exclude: true,
+    })
+    .await
+    .unwrap();
+    let _ = wait_until(&mut ac_updates, |s| {
+        s.commands
+            .get("cmd-rate-w2-again")
+            .is_some_and(|r| matches!(r.status, CommandStatus::Succeeded { .. }))
+    })
+    .await;
+    propagate_work_rating_to_views(&[&view_b], &w2, Some(80))
+        .await
+        .unwrap();
+    let _ = wait_until(&mut updates_b, |s| {
+        s.rows
+            .iter()
+            .find(|r| r.row_id == w2_search_row_id)
+            .and_then(ViewRow::current_rating100)
+            == Some(80)
+    })
+    .await;
+
+    view_b.dispatch(ViewIntent::ExitSearch).await.unwrap();
+    let snap_b_exited = wait_until(&mut updates_b, |s| {
+        !s.search.is_active && s.phase == ViewPhase::Ready && s.rows.len() == 2
+    })
+    .await;
+    assert!(
+        !snap_b_exited
+            .rows
+            .iter()
+            .any(|r| r.work_id.as_deref() == Some(w2.as_str())),
+        "exiting search MUST refresh the underlying Unrated view cleanly"
+    );
+
+    ac.close().await.unwrap();
+    view_a.close().await.unwrap();
+    view_b.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_multi_layer_random_view_occ_conflict_and_targeted_layer_rerandomize() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_owner, library) = open_local_library(&dir, "live-multilayer-random").await;
+
+    fn mk_art<'a>(name: &'a str, day_ms: i64) -> Vec<SeededArtifactSpec<'a>> {
+        vec![SeededArtifactSpec {
+            title: name,
+            media_kind: "image",
+            media_mime: "image/jpeg",
+            page_ordinal: 1,
+            latest_import_ms: Some(day_ms),
+            first_import_ms: Some(day_ms),
+            representations: vec![(name, "image/jpeg", true, 4096)],
+        }]
+    }
+    let _ = seed_work_with_artifacts(&library, "Day1 A", None, mk_art("d1a.jpg", DAY_YESTERDAY_MS)).await;
+    let _ = seed_work_with_artifacts(&library, "Day2 B", None, mk_art("d2b.jpg", DAY_TODAY_MS)).await;
+
+    // Persist a 2-layer random view:
+    // Layer 1 (index 0): scope [] (group level) with seed "seed-layer-1"
+    // Layer 2 (index 1): scope ["work.importDay"] (within-group level) with seed "seed-layer-2"
+    let mut two_layer_spec = preset_spec("recent_imports");
+    two_layer_spec.name = "Two-Layer Random".into();
+    two_layer_spec.query.groups = vec!["work.importDay".into()];
+    two_layer_spec.query.orders = vec![
+        ScopedOrder::random(Vec::<String>::new(), "seed-layer-1"),
+        ScopedOrder::random(["work.importDay"], "seed-layer-2"),
+    ];
+    two_layer_spec.validate().unwrap();
+
+    let created = library
+        .view_store()
+        .create(new_id(), None, two_layer_spec.clone(), true)
+        .await
+        .unwrap();
+    let view_id = created.created_items[CREATED_VIEW].clone();
+
+    // Open Client 1 and Client 2 on the same 2-layer random view.
+    let client1 = LiveViewSession::start_by_ref("c1", &view_id, library.clone())
+        .await
+        .unwrap();
+    let mut updates1 = client1.updates();
+    client1
+        .dispatch(ViewIntent::RequestPage {
+            direction: PageRequestDirection::Initial,
+        })
+        .await
+        .unwrap();
+    let snap1 = wait_until(&mut updates1, |s| s.phase == ViewPhase::Ready).await;
+    assert_eq!(snap1.random_order_rules.len(), 2);
+    assert!(snap1.definition_version.is_some());
+    let layer1_rule = snap1.random_order_rules[0].clone();
+    assert!(layer1_rule.scope.is_empty());
+
+    // Client 2 swaps the order of the two random rules and saves a newer version!
+    let (mut rec, ver_before_swap) = read_consistent_view_record(&library, &view_id).await.unwrap();
+    rec.spec.query.orders.swap(0, 1);
+    rec.spec.validate().unwrap();
+    library
+        .view_store()
+        .replace(new_id(), Some(ver_before_swap), rec)
+        .await
+        .unwrap();
+
+    // Client 1 attempts to re-randomize Layer 1 from its STALE snapshot -> MUST fail with Conflict
+    // and NEVER corrupt Layer 2's seed!
+    client1
+        .dispatch(ViewIntent::ReRandomizeRule {
+            command_id: "cmd-stale-rr".into(),
+            rule_key: Some(layer1_rule.rule_key.clone()),
+            scope: Some(layer1_rule.scope.clone()),
+            order_index: Some(layer1_rule.order_index),
+            new_seed: Some("must-not-apply".into()),
+            expected_version: None,
+        })
+        .await
+        .unwrap();
+    let after_conflict = wait_until(&mut updates1, |s| {
+        s.pending_actions.is_empty()
+            && matches!(s.refresh_notice, Some(RefreshNotice::CursorInvalidated))
+    })
+    .await;
+    assert_eq!(after_conflict.pending_actions.len(), 0);
+
+    // Verify persisted seeds on server are STILL untouched!
+    let (after_conflict_rec, _) = read_consistent_view_record(&library, &view_id).await.unwrap();
+    assert_eq!(
+        after_conflict_rec.spec.query.orders[0],
+        ScopedOrder::random(["work.importDay"], "seed-layer-2"),
+        "stale re-randomize MUST NOT corrupt Layer 2 after concurrent reorder"
+    );
+    assert_eq!(
+        after_conflict_rec.spec.query.orders[1],
+        ScopedOrder::random(Vec::<String>::new(), "seed-layer-1"),
+    );
+
+    // Client 1 reloads definition -> now sees swapped order with fresh definition_version!
+    let _ = client1.reload_definition(&view_id).await.unwrap();
+    let snap1_reloaded = wait_until(&mut updates1, |s| {
+        s.phase == ViewPhase::Ready
+            && s.random_order_rules.len() == 2
+            && s.random_order_rules[0].scope == vec!["work.importDay".to_owned()]
+    })
+    .await;
+    let layer2_descriptor = snap1_reloaded
+        .random_order_rules
+        .iter()
+        .find(|r| r.scope == vec!["work.importDay".to_owned()])
+        .unwrap()
+        .clone();
+
+    // Client 1 explicitly targets Layer 2 -> ONLY Layer 2's seed changes; Layer 1 stays identical!
+    client1
+        .dispatch(ViewIntent::ReRandomizeRule {
+            command_id: "cmd-layer2-rr".into(),
+            rule_key: Some(layer2_descriptor.rule_key.clone()),
+            scope: Some(layer2_descriptor.scope.clone()),
+            order_index: Some(layer2_descriptor.order_index),
+            new_seed: Some("seed-layer-2-updated".into()),
+            expected_version: None,
+        })
+        .await
+        .unwrap();
+    let _ = wait_until(&mut updates1, |s| {
+        s.pending_actions.is_empty()
+            && s.random_order_rules
+                .iter()
+                .any(|r| r.seed_fingerprint == random_seed_fingerprint("seed-layer-2-updated"))
+    })
+    .await;
+
+    let (final_rec, _) = read_consistent_view_record(&library, &view_id).await.unwrap();
+    assert_eq!(
+        final_rec.spec.query.orders[0],
+        ScopedOrder::random(["work.importDay"], "seed-layer-2-updated"),
+        "targeted Layer 2 seed MUST be updated"
+    );
+    assert_eq!(
+        final_rec.spec.query.orders[1],
+        ScopedOrder::random(Vec::<String>::new(), "seed-layer-1"),
+        "untargeted Layer 1 seed MUST remain untouched"
+    );
+
+    client1.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_directory_deep_column_list_gallery_and_search_roundtrip() {
+    let dir = tempfile::tempdir().unwrap();
+    let (owner, library) = open_local_library(&dir, "live-dir-crossmode").await;
+
+    // Seed a deep directory tree using `similar_media_program()`:
+    // root (`SIM_TIER_EXACT`) -> `SIM_SAVINGS_500MB_2GB` -> `cluster-deep-nav` -> `clip-nested.mp4`
+    let f1 = seed_sim_file(&library, "clip-nested.mp4", 900 * MIB, 95).await;
+    let f2 = seed_sim_file(&library, "clip-nested-2.mp4", 700 * MIB, 80).await;
+    let mut muts = vec![ItemMutation::Create {
+        temp_id: "c".into(),
+        kind: ItemContentKind::Metadata,
+        types: vec![SIMILARITY_CLUSTER_TYPE.into()],
+        title: "cluster-deep-nav".into(),
+        properties: [
+            (SIM_TIER.into(), SIM_TIER_EXACT.into()),
+            (SIM_SAVINGS_BAND.into(), SIM_SAVINGS_500MB_2GB.into()),
+            (SIM_MEMBER_COUNT.into(), 2i64.into()),
+            (SIM_RECLAIMABLE_BYTES.into(), i64::try_from(700 * MIB).unwrap().into()),
+            (SIM_CLUSTER_KEY.into(), "cluster-deep-nav".into()),
+            (SIM_CLUSTER_NUM.into(), 1i64.into()),
+            (SIM_ALGO_VERSION.into(), 3i64.into()),
+            (SIM_MEDIA_KIND.into(), "video".into()),
+        ]
+        .into(),
+        file: None,
+    }];
+    for (idx, fid) in [&f1, &f2].iter().enumerate() {
+        muts.push(ItemMutation::Link {
+            temp_id: format!("m{idx}"),
+            parent: ItemRef::Temp("c".into()),
+            child: ItemRef::Id((*fid).clone()),
+            relation: SIMILARITY_MEMBER_RELATION.into(),
+            types: Vec::new(),
+            name: String::new(),
+            properties: [
+                (SIM_RANK.into(), (idx as i64 + 1).into()),
+                (SIM_SORT_ORDINAL.into(), (idx as i64 + 1).into()),
+                (SIM_CLARITY_SCORE.into(), (95 - idx as i64 * 10).into()),
+                (SIM_CLARITY_GRADE.into(), "high".into()),
+                (SIM_EFFECTIVE_RESOLUTION.into(), (1920 * 1080).into()),
+            ]
+            .into(),
+            order: ItemOrderTarget::End,
+        });
+    }
+    library.apply(new_id(), None, muts).await.unwrap();
+
+    // Seed an unrelated file in another part of the library to hit via full-library search!
+    let _ = seed_work_with_artifacts(
+        &library,
+        "Distant Galaxy Archive",
+        None,
+        vec![SeededArtifactSpec {
+            title: "distant_galaxy_clip.mp4",
+            media_kind: "video",
+            media_mime: "video/mp4",
+            page_ordinal: 1,
+            latest_import_ms: Some(DAY_TODAY_MS),
+            first_import_ms: Some(DAY_TODAY_MS),
+            representations: vec![("distant_galaxy_clip.mp4", "video/mp4", true, 8192)],
+        }],
+    )
+    .await;
+    warm_search_until_ready(&owner, library.space(), None).await.unwrap();
+
+    let (mount_def, mount_query) = similar_media_program().unwrap();
+    // Root mount gives a 3-level hierarchy:
+    // col 0 (`SIM_TIER_EXACT`) -> col 1 (`SIM_SAVINGS_500MB_2GB`) -> col 2 (`clip-nested.mp4`, `clip-nested-2.mp4`)!
+    let dir_spec = ViewSpec::for_mount(
+        "Similar Dir",
+        mount_def,
+        mount_query,
+        Vec::new(),
+        false,
+    );
+    let created = library
+        .view_store()
+        .create(new_id(), None, dir_spec.clone(), true)
+        .await
+        .unwrap();
+    let view_id = created.created_items[CREATED_VIEW].clone();
+
+    let session = LiveViewSession::start("live-dir-cm", view_id, dir_spec, library.clone()).unwrap();
+    let mut updates = session.updates();
+
+    session
+        .dispatch(ViewIntent::RequestPage {
+            direction: PageRequestDirection::Initial,
+        })
+        .await
+        .unwrap();
+    let root_snap = wait_until(&mut updates, |s| s.phase == ViewPhase::Ready && !s.rows.is_empty()).await;
+    let tier_row_id = root_snap.rows[0].row_id.clone();
+
+    // Drill into column 1 (`SIM_TIER_EXACT` -> contains `500MB_2GB` band).
+    session
+        .dispatch(ViewIntent::ColumnSelectEntry {
+            column_index: 0,
+            row_id: tier_row_id,
+        })
+        .await
+        .unwrap();
+    let col1_snap = wait_until(&mut updates, |s| {
+        s.column_navigator
+            .as_ref()
+            .is_some_and(|n| n.columns.len() == 2 && !n.columns[1].loading && !n.columns[1].rows.is_empty())
+    })
+    .await;
+    let band_row_id = col1_snap.column_navigator.as_ref().unwrap().columns[1].rows[0]
+        .row_id
+        .clone();
+
+    // Drill into column 2 (`500MB_2GB` -> contains the 2 nested video files).
+    session
+        .dispatch(ViewIntent::ColumnSelectEntry {
+            column_index: 1,
+            row_id: band_row_id,
+        })
+        .await
+        .unwrap();
+    let col2_snap = wait_until(&mut updates, |s| {
+        s.column_navigator
+            .as_ref()
+            .is_some_and(|n| n.columns.len() == 3 && !n.columns[2].loading && n.columns[2].rows.len() == 2)
+    })
+    .await;
+    let deep_path = col2_snap.path.clone();
+    assert_eq!(deep_path.len(), 2);
+    let nested_file_row_id = col2_snap.column_navigator.as_ref().unwrap().columns[2].rows[0]
+        .row_id
+        .clone();
+    session
+        .dispatch(ViewIntent::ColumnSelectEntry {
+            column_index: 2,
+            row_id: nested_file_row_id.clone(),
+        })
+        .await
+        .unwrap();
+    let selected_col2 = wait_until(&mut updates, |s| {
+        s.selection.as_deref() == Some(nested_file_row_id.as_str())
+    })
+    .await;
+    let deep_row_ids: Vec<String> = selected_col2
+        .column_navigator
+        .as_ref()
+        .unwrap()
+        .columns[2]
+        .rows
+        .iter()
+        .map(|r| r.row_id.clone())
+        .collect();
+
+    // Switch Column -> List: MUST show exact deep subdirectory contents, NOT root!
+    session
+        .dispatch(ViewIntent::SetLayout {
+            layout: ViewLayout::List,
+        })
+        .await
+        .unwrap();
+    let list_snap = wait_until(&mut updates, |s| s.layout == ViewLayout::List).await;
+    assert_eq!(list_snap.path, deep_path);
+    assert_eq!(
+        list_snap.rows.iter().map(|r| r.row_id.clone()).collect::<Vec<_>>(),
+        deep_row_ids,
+        "switching Column -> List MUST project the active deep subdirectory, not root"
+    );
+    assert_eq!(list_snap.selection.as_deref(), Some(nested_file_row_id.as_str()));
+
+    // Switch List -> Gallery: preserves exact deep subdirectory & selection!
+    session
+        .dispatch(ViewIntent::SetLayout {
+            layout: ViewLayout::Gallery,
+        })
+        .await
+        .unwrap();
+    let gallery_snap = wait_until(&mut updates, |s| s.layout == ViewLayout::Gallery).await;
+    assert_eq!(gallery_snap.path, deep_path);
+    assert_eq!(
+        gallery_snap.rows.iter().map(|r| r.row_id.clone()).collect::<Vec<_>>(),
+        deep_row_ids
+    );
+
+    // Switch Gallery -> Column: restores full 3-column ancestor chain!
+    session
+        .dispatch(ViewIntent::SetLayout {
+            layout: ViewLayout::Column,
+        })
+        .await
+        .unwrap();
+    let back_col_snap = wait_until(&mut updates, |s| s.layout == ViewLayout::Column).await;
+    assert_eq!(back_col_snap.path, deep_path);
+    assert_eq!(back_col_snap.column_navigator.as_ref().unwrap().columns.len(), 3);
+
+    // Search for a file in another directory while in Column mode -> search hit projected cleanly!
+    session
+        .dispatch(ViewIntent::UpdateSearchText {
+            text: "distant_galaxy".into(),
+        })
+        .await
+        .unwrap();
+    let search_snap = wait_until(&mut updates, |s| {
+        s.search.is_active && s.phase == ViewPhase::Ready && !s.rows.is_empty()
+    })
+    .await;
+    assert!(
+        search_snap
+            .rows
+            .iter()
+            .any(|r| r.title.contains("distant_galaxy")),
+        "search rows must contain distant_galaxy hit"
+    );
+    let search_col = search_snap
+        .column_navigator
+        .as_ref()
+        .expect("Column mode during search must project search column");
+    assert_eq!(search_col.columns.len(), 1);
+    assert!(
+        search_col.columns[0]
+            .rows
+            .iter()
+            .any(|r| r.title.contains("distant_galaxy")),
+        "Column UI snapshot MUST project live search hits instead of stale directory columns"
+    );
+
+    // Exit search -> restores exact deep subdirectory path, 3 ancestor columns, & selection anchor!
+    session.dispatch(ViewIntent::ExitSearch).await.unwrap();
+    let restored_snap = wait_until(&mut updates, |s| {
+        !s.search.is_active && s.phase == ViewPhase::Ready && s.path == deep_path
+    })
+    .await;
+    assert_eq!(restored_snap.layout, ViewLayout::Column);
+    assert_eq!(restored_snap.path, deep_path);
+    assert_eq!(restored_snap.column_navigator.as_ref().unwrap().columns.len(), 3);
+    assert_eq!(restored_snap.selection.as_deref(), Some(nested_file_row_id.as_str()));
+    assert_eq!(
+        restored_snap.anchor.as_ref().map(|a| a.row_id.as_str()),
+        Some(nested_file_row_id.as_str())
+    );
+    assert_eq!(
+        restored_snap.rows.iter().map(|r| r.row_id.clone()).collect::<Vec<_>>(),
+        deep_row_ids
+    );
+
+    session.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_file_search_hit_opens_full_work_sequence_anchored_at_matched_video() {
+    let dir = tempfile::tempdir().unwrap();
+    let (owner, library) = open_local_library(&dir, "live-file-search-work-seq").await;
+
+    // Work 1 has 2 images + 1 video; ONLY the video filename matches `"zulu_beacon"`!
+    let (w1, _, w1_files) = seed_work_with_artifacts(
+        &library,
+        "Mixed Gallery Work",
+        Some(80),
+        vec![
+            SeededArtifactSpec {
+                title: "page_one.jpg",
+                media_kind: "image",
+                media_mime: "image/jpeg",
+                page_ordinal: 1,
+                latest_import_ms: Some(DAY_TODAY_MS),
+                first_import_ms: Some(DAY_TODAY_MS),
+                representations: vec![("page_one.jpg", "image/jpeg", true, 4096)],
+            },
+            SeededArtifactSpec {
+                title: "page_two.jpg",
+                media_kind: "image",
+                media_mime: "image/jpeg",
+                page_ordinal: 2,
+                latest_import_ms: Some(DAY_TODAY_MS),
+                first_import_ms: Some(DAY_TODAY_MS),
+                representations: vec![("page_two.jpg", "image/jpeg", true, 4096)],
+            },
+            SeededArtifactSpec {
+                title: "zulu_beacon_clip.mp4",
+                media_kind: "video",
+                media_mime: "video/mp4",
+                page_ordinal: 3,
+                latest_import_ms: Some(DAY_TODAY_MS),
+                first_import_ms: Some(DAY_TODAY_MS),
+                representations: vec![("zulu_beacon_clip.mp4", "video/mp4", true, 65536)],
+            },
+        ],
+    )
+    .await;
+    let img1_id = w1_files[0].clone();
+    let img2_id = w1_files[1].clone();
+    let vid_id = w1_files[2].clone();
+
+    // Adjacent Work 2 also has a matching file so ↑/↓ moves to another Work!
+    let (w2, _, w2_files) = seed_work_with_artifacts(
+        &library,
+        "Second Matching Work",
+        None,
+        vec![SeededArtifactSpec {
+            title: "zulu_beacon_second.mp4",
+            media_kind: "video",
+            media_mime: "video/mp4",
+            page_ordinal: 1,
+            latest_import_ms: Some(DAY_YESTERDAY_MS),
+            first_import_ms: Some(DAY_YESTERDAY_MS),
+            representations: vec![("zulu_beacon_second.mp4", "video/mp4", true, 32768)],
+        }],
+    )
+    .await;
+    let w2_vid_id = w2_files[0].clone();
+    warm_search_until_ready(&owner, library.space(), None).await.unwrap();
+
+    // Open playback anchored strictly on the file-level search hit `search:File:<vid_id>`!
+    let vid_row_id = format!("search:File:{vid_id}");
+    let anchor = resolve_media_sequence_for_source(
+        &library,
+        "s-file-search",
+        1,
+        MediaSequenceSource::Search {
+            query_text: "zulu_beacon".into(),
+            scope: ItemQueryScope::All,
+        },
+        Some(&vid_row_id),
+        None,
+        None,
+        64,
+    )
+    .await
+    .unwrap();
+
+    let mut stage = rust_state::Store::new(MediaStageSession::new("stage-file-search"));
+    let opened = stage.send(MediaStageIntent::OpenPagedSequence {
+        window: Box::new(anchor.window),
+        group_index: anchor.group_index,
+        member_index: anchor.member_index,
+    });
+
+    // Current member MUST be the matched video (index 2 of 3) inside Work 1!
+    assert_eq!(opened.view.current_target.as_ref().unwrap().file_id, vid_id);
+    assert_eq!(
+        opened.view.current_target.as_ref().unwrap().work_id.as_deref(),
+        Some(w1.as_str())
+    );
+    assert_eq!(opened.view.member_index, Some(2));
+
+    // Press `←` -> steps back to image 2!
+    let back_to_img2 = stage.send(MediaStageIntent::NavigatePrevItem);
+    assert_eq!(back_to_img2.view.current_target.as_ref().unwrap().file_id, img2_id);
+    assert_eq!(back_to_img2.view.member_index, Some(1));
+
+    // Press `←` again -> steps back to image 1!
+    let back_to_img1 = stage.send(MediaStageIntent::NavigatePrevItem);
+    assert_eq!(back_to_img1.view.current_target.as_ref().unwrap().file_id, img1_id);
+    assert_eq!(back_to_img1.view.member_index, Some(0));
+
+    // Press `↑` or `↓` -> switches cleanly to adjacent Work 2!
+    let moved_work = if opened.view.group_index == Some(0) {
+        stage.send(MediaStageIntent::NavigateNextWork)
+    } else {
+        stage.send(MediaStageIntent::NavigatePrevWork)
+    };
+    assert_eq!(
+        moved_work.view.current_target.as_ref().unwrap().work_id.as_deref(),
+        Some(w2.as_str())
+    );
+    assert_eq!(
+        moved_work.view.current_target.as_ref().unwrap().file_id,
+        w2_vid_id
+    );
+}
+
+#[tokio::test]
+async fn live_remote_unimplemented_fails_closed_without_client_scan() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Mutex;
+
+    // Spin up a real loopback HTTP Connect server that returns `unimplemented` for
+    // `ViewQueryService` and records EVERY incoming HTTP request path!
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_paths: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let server_paths = seen_paths.clone();
+
+    let server_thread = std::thread::spawn(move || {
+        // Expect exactly 4 RPCs (QueryPage, ResolveWorkMembers, ResolveSimilarClusterMembers, execute_view_work).
+        for _ in 0..4 {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+            let mut buf = [0u8; 4096];
+            let n = stream.read(&mut buf).unwrap_or(0);
+            let req = String::from_utf8_lossy(&buf[..n]);
+            if let Some(first_line) = req.lines().next()
+                && let Some(path) = first_line.split_whitespace().nth(1)
+            {
+                server_paths.lock().unwrap().push(path.to_owned());
+            }
+            let body = r#"{"code":"unimplemented","message":"ViewQueryService not supported"}"#;
+            let resp = format!(
+                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+            let _ = stream.flush();
+        }
+    });
+
+    let remote_client = weft_core::client::Client::http(&format!("http://{addr}")).unwrap();
+    let remote_lib = Library::new(remote_client, "ws-remote-g04");
+    let spec = preset_spec("rated");
+
+    // 1. `query_view_page_prefer_store` MUST fail closed with Unimplemented (NO client scan fallback!).
+    let q_err = query_view_page_prefer_store(&remote_lib, &spec, ViewQueryRequest::default(), &[])
+        .await
+        .expect_err("remote Unimplemented MUST fail closed");
+    assert_eq!(q_err.code, weft_core::ErrorCode::Unimplemented);
+
+    // 2. `resolve_work_members_prefer_store` MUST fail closed with Unimplemented.
+    let w_err = resolve_work_members_prefer_store(&remote_lib, "w-1", &ItemQueryScope::All, None, None)
+        .await
+        .expect_err("remote Unimplemented MUST fail closed");
+    assert_eq!(w_err.code, weft_core::ErrorCode::Unimplemented);
+
+    // 3. `resolve_similar_cluster_members_prefer_store` MUST fail closed with Unimplemented.
+    let s_err = resolve_similar_cluster_members_prefer_store(
+        &remote_lib,
+        "c-1",
+        &ItemQueryScope::All,
+        None,
+        None,
+    )
+    .await
+    .expect_err("remote Unimplemented MUST fail closed");
+    assert_eq!(s_err.code, weft_core::ErrorCode::Unimplemented);
+
+    // 4. `execute_view_work` MUST surface `UiErrorCode::Unsupported`!
+    let reply = execute_view_work(
+        &remote_lib,
+        ViewWork::QueryPage {
+            session_id: "s-remote".into(),
+            view_id: "rated".into(),
+            generation: 1,
+            spec: Box::new(spec),
+            scope: ItemQueryScope::All,
+            direction: PageRequestDirection::Initial,
+            cursor: None,
+            expected_read_version: None,
+            limit: 64,
+            display_fields: Vec::new(),
+            directory_mount: None,
+            directory_key: None,
+            batch_member_ids: Vec::new(),
+        },
+    )
+    .await;
+    assert!(
+        matches!(
+            reply,
+            ViewReply::Failed { ref error, .. } if error.code == UiErrorCode::Unsupported
+        ),
+        "expected ViewReply::Failed(Unsupported), got {reply:?}"
+    );
+
+    server_thread.join().unwrap();
+
+    // Assert ZERO full-library `ListItems` / `QueryItems` requests were ever sent!
+    let recorded = seen_paths.lock().unwrap();
+    assert_eq!(recorded.len(), 4);
+    for path in recorded.iter() {
+        assert!(
+            path.contains("ViewQuery"),
+            "unexpected fallback RPC path `{path}` — remote client MUST NEVER scan library items!"
+        );
+    }
+}
+
+#[tokio::test]
+async fn live_custom_view_hides_source_column_and_executes_row_rating_action() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_owner, library) = open_local_library(&dir, "live-custom-columns-actions").await;
+
+    let (work_id, _, _) = seed_work_with_artifacts(
+        &library,
+        "Custom View Work",
+        None,
+        vec![SeededArtifactSpec {
+            title: "art.jpg",
+            media_kind: "image",
+            media_mime: "image/jpeg",
+            page_ordinal: 1,
+            latest_import_ms: Some(DAY_TODAY_MS),
+            first_import_ms: Some(DAY_TODAY_MS),
+            representations: vec![("art.jpg", "image/jpeg", true, 4096)],
+        }],
+    )
+    .await;
+
+    // View A: explicitly shows `work.source`.
+    let mut view_with_source = preset_spec("recent_imports");
+    view_with_source.name = "With Source".into();
+    view_with_source.presentation.fields.push(ViewFieldDisplay::new(
+        "work.source",
+        FieldFormat::Badge,
+    ));
+    view_with_source.validate().unwrap();
+
+    // View B: hides `work.source` from BOTH `fields` and `inspector`, and declares a row-level
+    // quick-rate action (`work.rate` with input `"stars"`).
+    let mut view_without_source = preset_spec("recent_imports");
+    view_without_source.name = "Without Source + Quick Rate".into();
+    view_without_source.presentation.fields = vec![
+        ViewFieldDisplay::new("work.title", FieldFormat::Text),
+        ViewFieldDisplay::new("work.rating100", FieldFormat::Rating),
+        ViewFieldDisplay::new("work.mediaCount", FieldFormat::Number),
+    ];
+    view_without_source.presentation.inspector = vec!["work.latestImport".into()];
+    view_without_source.actions = vec![
+        trove_core::library::views::ViewActionSpec::new(
+            "work.rate",
+            trove_core::library::views::ActionScope::Row,
+        )
+        .with_input("stars"),
+    ];
+    view_without_source.validate().unwrap();
+
+    let id_a = library
+        .view_store()
+        .create(new_id(), None, view_with_source, true)
+        .await
+        .unwrap()
+        .created_items[CREATED_VIEW]
+        .clone();
+    let id_b = library
+        .view_store()
+        .create(new_id(), None, view_without_source, true)
+        .await
+        .unwrap()
+        .created_items[CREATED_VIEW]
+        .clone();
+
+    // Reopen BOTH views via LiveViewSession::start_by_ref!
+    let sess_a = LiveViewSession::start_by_ref("s-a", &id_a, library.clone())
+        .await
+        .unwrap();
+    let sess_b = LiveViewSession::start_by_ref("s-b", &id_b, library.clone())
+        .await
+        .unwrap();
+    let mut upd_a = sess_a.updates();
+    let mut upd_b = sess_b.updates();
+
+    for s in [&sess_a, &sess_b] {
+        s.dispatch(ViewIntent::RequestPage {
+            direction: PageRequestDirection::Initial,
+        })
+        .await
+        .unwrap();
+    }
+    let snap_a = wait_until(&mut upd_a, |s| s.phase == ViewPhase::Ready && !s.rows.is_empty()).await;
+    let snap_b = wait_until(&mut upd_b, |s| s.phase == ViewPhase::Ready && !s.rows.is_empty()).await;
+
+    // View A includes `work.source` in columns, fields, and subtitle.
+    assert!(
+        snap_a
+            .list_columns
+            .visible_columns
+            .iter()
+            .any(|c| c.field_key == "work.source")
+    );
+    assert!(
+        snap_a.rows[0]
+            .fields
+            .iter()
+            .any(|f| f.key == "work.source")
+    );
+    assert_eq!(snap_a.rows[0].subtitle.as_deref(), Some("fixture"));
+
+    // View B strictly HIDES `work.source` from columns, fields, AND subtitle!
+    assert!(
+        !snap_b
+            .list_columns
+            .visible_columns
+            .iter()
+            .any(|c| c.field_key == "work.source"),
+        "custom view hiding work.source MUST NOT display work.source column"
+    );
+    assert!(
+        !snap_b.rows[0]
+            .fields
+            .iter()
+            .any(|f| f.key == "work.source"),
+        "custom view hiding work.source MUST NOT project work.source row field"
+    );
+    assert_eq!(
+        snap_b.rows[0].subtitle, None,
+        "custom view hiding work.source MUST NOT leak source_provider via subtitle"
+    );
+    assert!(
+        snap_b.rows[0]
+            .available_actions
+            .iter()
+            .any(|a| a.key == "work.rate" && a.enabled)
+    );
+
+    // Execute View B's row-level `work.rate` action directly through LiveActionCenter!
+    let ac = LiveActionCenter::start(library.clone()).unwrap();
+    let mut ac_updates = ac.updates();
+    let row_id = snap_b.rows[0].row_id.clone();
+    ac.dispatch_view_row_action(
+        &library,
+        &snap_b,
+        &row_id,
+        "work.rate",
+        "cmd-row-quick-rate",
+        json!({ "stars": 4 }),
+    )
+    .await
+    .unwrap();
+
+    let ac_snap = wait_until(&mut ac_updates, |s| {
+        s.commands
+            .get("cmd-row-quick-rate")
+            .is_some_and(|r| matches!(r.status, CommandStatus::Succeeded { .. }))
+    })
+    .await;
+    let rec = ac_snap.commands.get("cmd-row-quick-rate").unwrap();
+    let CommandStatus::Succeeded { receipt } = &rec.status else {
+        panic!("expected Succeeded receipt");
+    };
+    assert_eq!(receipt.new_rating100, Some(80));
+    assert!(receipt.undo_token.is_some());
+
+    let persisted = library.get(work_id).await.unwrap();
+    assert_eq!(
+        persisted.properties.get(RATING100).and_then(|v| v.as_i64()),
+        Some(80)
+    );
+
+    ac.close().await.unwrap();
+    sess_a.close().await.unwrap();
+    sess_b.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn live_view_editor_save_as_timeout_close_reopen_reconciles_strictly_one_view() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_owner, library) = open_local_library(&dir, "live-save-as-reconcile").await;
+
+    let base_spec = preset_spec("rated");
+    let mut editor = rust_state::Store::new(ViewEditorSession::for_new_spec(
+        base_spec,
+        EditorPermissions::full_local(),
+    ));
+
+    // Step 1: User triggers Save-As -> generates Work with `orig_cmd_id`.
+    let orig_cmd_id = new_id();
+    let save_as = editor.send(ViewEditorIntent::SaveAs {
+        new_name: "Unique Timeout Copy".into(),
+        command_id: Some(orig_cmd_id.clone()),
+    });
+    let (save_tid, first_work) = save_as
+        .step
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Run {
+                id,
+                work: w @ ViewEditorWork::SaveAsView { .. },
+            } => Some((*id, w.clone())),
+            _ => None,
+        })
+        .expect("expected SaveAsView work");
+
+    // Step 2: Server COMMITS the Save-As write, then transport drops the response (timeout)!
+    let server_reply = execute_view_editor_work(&library, first_work).await;
+    let first_created_id = match server_reply {
+        ViewEditorReply::SavedAs { record, .. } => record.item_id,
+        other => panic!("expected server SavedAs commit, got {other:?}"),
+    };
+    let _ = editor.receive(
+        save_tid,
+        ViewEditorReply::SaveFailed {
+            error: UiError::new(UiErrorCode::OutcomeUnknown, "connection timed out"),
+        },
+    );
+
+    // Step 3: User closes/cancels editor, then reopens and reconciles upon reconnect!
+    let _ = editor.send(ViewEditorIntent::Cancel);
+    let _ = editor.send(ViewEditorIntent::Reopen);
+    let reconcile = editor.send(ViewEditorIntent::ReconcilePendingSaveAs);
+    let (rec_tid, retry_work) = reconcile
+        .step
+        .effects
+        .iter()
+        .find_map(|e| match e {
+            Effect::Run {
+                id,
+                work: w @ ViewEditorWork::SaveAsView { command_id, .. },
+            } if command_id == &orig_cmd_id => Some((*id, w.clone())),
+            _ => None,
+        })
+        .expect("ReconcilePendingSaveAs MUST replay the exact original command_id");
+
+    let reconciled_reply = execute_view_editor_work(&library, retry_work).await;
+    let reconciled_id = match &reconciled_reply {
+        ViewEditorReply::SavedAs { record, .. } => record.item_id.clone(),
+        other => panic!("expected idempotent SavedAs replay, got {other:?}"),
+    };
+    assert_eq!(
+        reconciled_id, first_created_id,
+        "idempotent Save-As reconciliation MUST return the exact original view UUID"
+    );
+
+    let final_snap = editor.receive(rec_tid, reconciled_reply);
+    assert!(final_snap.view.pending_save_as.is_none());
+
+    // Strictly ONE view named "Unique Timeout Copy" exists in the library!
+    let matching: Vec<_> = list_persisted_views(&library)
+        .await
+        .unwrap()
+        .into_iter()
+        .filter(|v| v.spec.name == "Unique Timeout Copy")
+        .collect();
+    assert_eq!(
+        matching.len(),
+        1,
+        "timeout + close + reopen + reconcile MUST create strictly ONE view"
+    );
+    assert_eq!(matching[0].item_id, first_created_id);
 }
