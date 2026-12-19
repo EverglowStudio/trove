@@ -3179,7 +3179,12 @@ async fn e02_oracle_exhaustive_edge_cases_inner() {
         //    stale cursor aborts cleanly -> `locate_view_anchor` relocates -> incremental update
         //    achieves 100% Oracle parity with ZERO full cold rebuild!
         let stale_mid_scroll_cursor = rpc_recent_pages[0].next_cursor.clone().unwrap();
-        let scroll_anchor_id = rpc_recent_pages[0].rows[10].row_id.clone();
+        let prev_page1_rows: Vec<String> = rpc_recent_pages[0]
+            .rows
+            .iter()
+            .map(|r| r.row_id.clone())
+            .collect();
+        let scroll_anchor_id = prev_page1_rows.last().unwrap().clone();
         for idx in 0..3i64 {
             let (ow_new, _, _) = seed_work(
                 &library,
@@ -3215,6 +3220,9 @@ async fn e02_oracle_exhaustive_edge_cases_inner() {
             ErrorCode::Aborted,
             "cursor from before concurrent import MUST abort cleanly"
         );
+        // Relocating the previous page 1's last row (index 63 -> shifted to index 66 -> anchor_idx=2
+        // on page 2!) MUST consume all rows strictly after `anchor_idx` on `relocated` before
+        // advancing with `relocated.next_cursor`, yielding ZERO skipped or duplicate rows!
         let relocated = vq
             .locate_view_anchor(
                 &recent_spec,
@@ -3229,16 +3237,45 @@ async fn e02_oracle_exhaustive_edge_cases_inner() {
             .await
             .unwrap();
         assert_eq!(relocated.anchor_exact, Some(true));
-        assert_eq!(
-            relocated.rows[relocated.anchor_index.unwrap()].row_id,
-            scroll_anchor_id
+        let reloc_idx = relocated.anchor_index.unwrap();
+        assert_eq!(relocated.rows[reloc_idx].row_id, scroll_anchor_id);
+        let reloc_tail: Vec<String> = relocated.rows[reloc_idx + 1..]
+            .iter()
+            .map(|r| r.row_id.clone())
+            .collect();
+        assert!(
+            !reloc_tail.is_empty(),
+            "shifting page 1's last row into page 2 must leave non-empty tail rows to consume"
         );
+        let mut continuous_ids = prev_page1_rows.clone();
+        continuous_ids.extend(reloc_tail);
+        let mut cont_cur = relocated.next_cursor.clone();
+        while let Some(tok) = cont_cur {
+            let p = vq
+                .query_view_page(
+                    &recent_spec,
+                    ViewQueryRequest {
+                        cursor: Some(tok),
+                        ..Default::default()
+                    },
+                    &[],
+                )
+                .await
+                .unwrap();
+            continuous_ids.extend(p.rows.into_iter().map(|r| r.row_id));
+            cont_cur = p.next_cursor;
+        }
         let mut expected_recent_after_import = oracle_aggregate_works(&oracle_works, None);
         oracle_sort_recent_imports(&mut expected_recent_after_import);
         let r_after_ids: Vec<String> = expected_recent_after_import
             .iter()
             .map(|w| w.work_id.clone())
             .collect();
+        assert_eq!(
+            continuous_ids,
+            &r_after_ids[3..],
+            "consuming relocated tail + next_cursor must yield 100% contiguous post-import rows with ZERO skipped/duplicate rows"
+        );
         let r_after_paths: Vec<Vec<String>> = expected_recent_after_import
             .iter()
             .map(|w| vec![w.import_day.clone().unwrap_or_else(|| "unknown-date".into())])
@@ -3522,6 +3559,55 @@ async fn e02_oracle_exhaustive_edge_cases_inner() {
             .unwrap()
             .created_items[CREATED_VIEW]
             .clone();
+        // Collect ALL pages of saved similar view BEFORE re-randomization so we verify the
+        // actual `02-500MB-2GB` randomized band (beyond the leading 132-row `01-2GB+` cluster)!
+        let collect_all_saved_sim_via_client = |client: &ViewQueryClient, view_id: &str| {
+            let client = client.clone();
+            let view_id = view_id.to_owned();
+            async move {
+                let mut rows = Vec::new();
+                let mut cursor: Option<String> = None;
+                loop {
+                    let p = client
+                        .query_saved_view_page(
+                            view_id.clone(),
+                            ViewQueryRequest {
+                                cursor,
+                                ..Default::default()
+                            },
+                            &[],
+                        )
+                        .await
+                        .unwrap();
+                    rows.extend(p.rows);
+                    if !p.has_more {
+                        break;
+                    }
+                    cursor = p.next_cursor;
+                }
+                rows
+            }
+        };
+        let extract_band_clusters = |rows: &[trove_core::library::views::ViewResultRow]| -> Vec<String> {
+            let mut out = Vec::new();
+            for r in rows {
+                if r.group_path.first().map(String::as_str) == Some(SIM_TIER_EXACT)
+                    && r.group_path.get(1).map(String::as_str) == Some(SIM_SAVINGS_500MB_2GB)
+                    && let Some(cid) = r.group_path.get(2)
+                    && out.last() != Some(cid)
+                {
+                    out.push(cid.clone());
+                }
+            }
+            out
+        };
+        let before_saved_rows = collect_all_saved_sim_via_client(&vq, &saved_sim_id).await;
+        let before_saved_ids: Vec<String> =
+            before_saved_rows.iter().map(|r| r.row_id.clone()).collect();
+        assert_eq!(before_saved_ids, sim_a_ids);
+        let before_band_clusters = extract_band_clusters(&before_saved_rows);
+        assert_eq!(before_band_clusters.len(), 2);
+
         let mut saved_sim_rec = library.view_store().get(saved_sim_id.clone()).await.unwrap();
         for ord in &mut saved_sim_rec.spec.query.orders {
             if let OrderKind::Random { seed } = &mut ord.kind {
@@ -3534,13 +3620,19 @@ async fn e02_oracle_exhaustive_edge_cases_inner() {
             .replace(new_id(), Some(ver_before_rerand), saved_sim_rec)
             .await
             .unwrap();
-        let saved_rerand_p1 = vq
-            .query_saved_view_page(saved_sim_id.clone(), ViewQueryRequest::default(), &[])
-            .await
-            .unwrap();
+        let after_saved_rows = collect_all_saved_sim_via_client(&vq, &saved_sim_id).await;
         let actual_saved_ids: Vec<String> =
-            saved_rerand_p1.rows.iter().map(|r| r.row_id.clone()).collect();
-        assert_eq!(actual_saved_ids, &sim_b_ids[..actual_saved_ids.len()]);
+            after_saved_rows.iter().map(|r| r.row_id.clone()).collect();
+        assert_eq!(
+            actual_saved_ids, sim_b_ids,
+            "ALL pages of persisted re-randomized similar view must match seed_b Oracle"
+        );
+        let after_band_clusters = extract_band_clusters(&after_saved_rows);
+        assert_eq!(after_band_clusters.len(), 2);
+        assert_ne!(
+            after_band_clusters, before_band_clusters,
+            "persisted re-randomize MUST actually change cluster ordering in 02-500MB-2GB band"
+        );
         assert_eq!(
             node.service.projection_stats().full_builds,
             stats_baseline.full_builds,
@@ -3581,13 +3673,35 @@ async fn e02_oracle_exhaustive_edge_cases_inner() {
             .iter()
             .any(|o| matches!(&o.kind, OrderKind::Random { seed } if seed == &seed_b))
     );
-    let restarted_p1 = reopened_lib
-        .view_engine()
-        .query_view(persisted_sim.item_id.clone(), ViewQueryRequest::default())
-        .await
-        .unwrap();
-    let restarted_ids: Vec<String> = restarted_p1.rows.iter().map(|r| r.row_id.clone()).collect();
-    assert_eq!(restarted_ids, &sim_b_ids[..restarted_ids.len()]);
+    let mut restarted_rows = Vec::new();
+    let mut r_cur: Option<String> = None;
+    loop {
+        let p = reopened_lib
+            .view_engine()
+            .query_view(
+                persisted_sim.item_id.clone(),
+                ViewQueryRequest {
+                    cursor: r_cur,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        restarted_rows.extend(p.rows);
+        if !p.has_more {
+            break;
+        }
+        r_cur = p.next_cursor;
+    }
+    let restarted_ids: Vec<String> = restarted_rows.iter().map(|r| r.row_id.clone()).collect();
+    assert_eq!(
+        restarted_ids, sim_b_ids,
+        "ALL pages after fresh Owner restart must match persisted seed_b Oracle"
+    );
+    assert_ne!(
+        restarted_ids, sim_a_ids,
+        "restarted similar view must remain inverted relative to original seed-alpha"
+    );
     reopened_owner.close().await.unwrap();
 }
 
@@ -5338,6 +5452,27 @@ async fn e05_scale_benchmark_1m_items_inner() {
     }
 
     // 4c) Concurrent background imports DURING 100-page scrolling over `ViewQueryClient`:
+    // Fetch page 1 first so `last_anchor_id` is ALWAYS populated and background imports
+    // genuinely trigger mid-scroll cursor `Aborted` + shifted-row `locate_view_anchor` relocation!
+    let mut concurrent_pages_scrolled = 0usize;
+    let mut concurrent_aborts_relocated = 0usize;
+    let mut relocated_tail_rows_consumed = 0usize;
+    let mut seen_row_ids: BTreeSet<String> = BTreeSet::new();
+    let mut emitted_rows: Vec<String> = Vec::with_capacity(110 * DEFAULT_PAGE_SIZE as usize);
+    let first_scroll_page = vq
+        .query_view_page(&recent_spec, ViewQueryRequest::default(), &[])
+        .await
+        .unwrap();
+    assert_eq!(first_scroll_page.rows.len(), DEFAULT_PAGE_SIZE as usize);
+    for row in &first_scroll_page.rows {
+        assert!(seen_row_ids.insert(row.row_id.clone()));
+        emitted_rows.push(row.row_id.clone());
+    }
+    let mut last_anchor_id: Option<String> =
+        Some(first_scroll_page.rows.last().unwrap().row_id.clone());
+    let mut scroll_cursor: Option<String> = first_scroll_page.next_cursor;
+    concurrent_pages_scrolled += 1;
+
     const CONCURRENT_IMPORT_COUNT: usize = 12;
     let bg_owner = owner.clone();
     let concurrent_base_ms = shanghai_ms(2026, 6, 2, 10, 0, 0);
@@ -5372,15 +5507,11 @@ async fn e05_scale_benchmark_1m_items_inner() {
                 import_day: Some(oracle_shanghai_day(ts)),
                 has_video: false,
             });
-            tokio::time::sleep(Duration::from_millis(12)).await;
+            tokio::time::sleep(Duration::from_millis(35)).await;
         }
         added
     });
 
-    let mut concurrent_pages_scrolled = 0usize;
-    let mut concurrent_aborts_relocated = 0usize;
-    let mut scroll_cursor: Option<String> = None;
-    let mut last_anchor_id: Option<String> = None;
     while concurrent_pages_scrolled < 100 {
         match vq
             .query_view_page(
@@ -5395,6 +5526,15 @@ async fn e05_scale_benchmark_1m_items_inner() {
         {
             Ok(page) => {
                 assert_eq!(page.rows.len(), DEFAULT_PAGE_SIZE as usize);
+                for row in &page.rows {
+                    assert!(
+                        seen_row_ids.insert(row.row_id.clone()),
+                        "duplicate row `{}` emitted during concurrent scroll page {}",
+                        row.row_id,
+                        concurrent_pages_scrolled + 1
+                    );
+                    emitted_rows.push(row.row_id.clone());
+                }
                 last_anchor_id = Some(page.rows.last().unwrap().row_id.clone());
                 scroll_cursor = page.next_cursor;
                 concurrent_pages_scrolled += 1;
@@ -5422,6 +5562,28 @@ async fn e05_scale_benchmark_1m_items_inner() {
                         }
                     };
                     assert_eq!(relocated.anchor_exact, Some(true));
+                    let anchor_idx = relocated
+                        .anchor_index
+                        .expect("relocated page must carry anchor_index");
+                    assert_eq!(
+                        relocated.rows[anchor_idx].row_id, *anchor_id,
+                        "relocated anchor_index must match previous last row"
+                    );
+                    // Consume all rows strictly AFTER the anchor on `relocated` so shifted rows
+                    // are NEVER skipped before advancing to `relocated.next_cursor`!
+                    let tail = &relocated.rows[anchor_idx + 1..];
+                    for row in tail {
+                        assert!(
+                            seen_row_ids.insert(row.row_id.clone()),
+                            "duplicate row `{}` emitted in relocated tail",
+                            row.row_id
+                        );
+                        emitted_rows.push(row.row_id.clone());
+                    }
+                    relocated_tail_rows_consumed += tail.len();
+                    if let Some(last_tail) = tail.last() {
+                        last_anchor_id = Some(last_tail.row_id.clone());
+                    }
                     scroll_cursor = relocated.next_cursor;
                 } else {
                     scroll_cursor = None;
@@ -5433,8 +5595,33 @@ async fn e05_scale_benchmark_1m_items_inner() {
     let concurrent_added = bg_importer.await.unwrap();
     scale_works.extend(concurrent_added);
 
-    // Verify 100% Oracle parity across ALL 100 pages after concurrent imports settled, with ZERO full rebuilds!
+    assert!(
+        concurrent_aborts_relocated > 0 && relocated_tail_rows_consumed > 0,
+        "concurrent mid-scroll imports MUST trigger Aborted relocation and consume shifted tail rows (aborts={concurrent_aborts_relocated}, tail_rows={relocated_tail_rows_consumed})"
+    );
+
+    // Verify ZERO skipped rows, ZERO duplicate rows, and 100% contiguous Oracle continuity across
+    // ALL emitted rows from the concurrent scroll + every relocation transition!
     let oracle_recent_after_concurrent = sort_recent_oracle(&scale_works);
+    assert!(!emitted_rows.is_empty());
+    assert_eq!(emitted_rows.len(), seen_row_ids.len());
+    let first_emitted_pos = oracle_recent_after_concurrent
+        .iter()
+        .position(|&idx| scale_works[idx].work_id == emitted_rows[0])
+        .expect("first concurrent-scrolled row must exist in final Oracle");
+    assert!(
+        first_emitted_pos <= CONCURRENT_IMPORT_COUNT,
+        "all background imports insert strictly ahead of initial scroll start (got offset {first_emitted_pos})"
+    );
+    for (j, rid) in emitted_rows.iter().enumerate() {
+        assert_eq!(
+            rid,
+            &scale_works[oracle_recent_after_concurrent[first_emitted_pos + j]].work_id,
+            "concurrent scroll continuity gap or mismatch at emitted index {j} (aborts={concurrent_aborts_relocated}, tail_rows={relocated_tail_rows_consumed})"
+        );
+    }
+
+    // Also verify 100% Oracle parity across ALL 100 pages from index 0 after concurrent imports settled!
     let mut c_cur: Option<String> = None;
     for page_num in 1..=100usize {
         let page = vq
@@ -5469,13 +5656,54 @@ async fn e05_scale_benchmark_1m_items_inner() {
     // ========================================================================
     // Benchmark 3b: 100-Sample Persisted `ViewStore` Re-Randomize (`G02`/`E05`)
     // (Real `ViewStore::replace` seed save + `ViewQueryClient::query_saved_view_page`
-    //  reload, P95 <= 1s, ZERO full Similar cluster rebuilds!)
+    //  reload, P95 <= 1s, ZERO full Similar cluster rebuilds, AND multi-page
+    //  randomized `02-500MB-2GB` band cluster-order verification beyond the
+    //  invariant 132-row leading `01-2GB+` cluster!)
     // ========================================================================
-    // First bring Similar projection up to the post-import `change_head` cleanly (0 clusters affected).
-    let _ = vq
-        .query_saved_view_page(saved_similar_id.clone(), ViewQueryRequest::default(), &[])
-        .await
-        .unwrap();
+    // Helper: extract ordered distinct cluster IDs from `02-500MB-2GB` band rows.
+    let extract_sim_band_clusters = |rows: &[trove_core::library::views::ViewResultRow]| -> Vec<String> {
+        let mut out = Vec::new();
+        for r in rows {
+            if r.group_path.first().map(String::as_str) == Some(SIM_TIER_EXACT)
+                && r.group_path.get(1).map(String::as_str) == Some(SIM_SAVINGS_500MB_2GB)
+                && let Some(cid) = r.group_path.get(2)
+                && out.last() != Some(cid)
+            {
+                out.push(cid.clone());
+            }
+        }
+        out
+    };
+    const RERAND_VERIFY_PAGES: usize = 6; // 384 rows: 132 rows of `big_cluster` + first 126 randomized `02-500MB-2GB` clusters!
+
+    // First bring Similar projection up to the post-import `change_head` cleanly (0 clusters affected)
+    // and capture the ACTUAL baseline cluster sequence across pages 1..=6 BEFORE re-randomization!
+    let mut before_rerand_rows = Vec::with_capacity(RERAND_VERIFY_PAGES * DEFAULT_PAGE_SIZE as usize);
+    let mut b_cur: Option<String> = None;
+    for _ in 0..RERAND_VERIFY_PAGES {
+        let p = vq
+            .query_saved_view_page(
+                saved_similar_id.clone(),
+                ViewQueryRequest {
+                    cursor: b_cur,
+                    ..Default::default()
+                },
+                &[],
+            )
+            .await
+            .unwrap();
+        before_rerand_rows.extend(p.rows);
+        b_cur = p.next_cursor;
+    }
+    for (i, row) in before_rerand_rows.iter().enumerate() {
+        assert_eq!(row.row_id, oracle_sim_row_ids[i]);
+    }
+    let before_rerand_band_clusters = extract_sim_band_clusters(&before_rerand_rows);
+    assert_eq!(
+        before_rerand_band_clusters.len(),
+        (RERAND_VERIFY_PAGES * DEFAULT_PAGE_SIZE as usize - BIG_CLUSTER_FILES) / 2,
+        "pages 1..=6 must span the invariant 132-row cluster PLUS 126 randomized 02-500MB-2GB clusters"
+    );
     let proj_before_rerand = node.service.projection_stats();
     assert_eq!(
         proj_before_rerand.full_builds, proj_before_inc.full_builds,
@@ -5484,6 +5712,8 @@ async fn e05_scale_benchmark_1m_items_inner() {
 
     let mut sim_rerand_samples = Vec::with_capacity(BENCH_ROUNDS);
     let mut final_persisted_seed = String::new();
+    let mut round0_band_clusters: Vec<String> = Vec::new();
+    let mut final_rerand_band_clusters: Vec<String> = Vec::new();
     for round in 0..BENCH_ROUNDS {
         let new_seed = format!("e05-persisted-seed-{round:04}");
         let t_rr = Instant::now();
@@ -5512,14 +5742,56 @@ async fn e05_scale_benchmark_1m_items_inner() {
 
         if round == 0 || round == BENCH_ROUNDS - 1 {
             let oracle_rr = build_similar_oracle(&new_seed);
-            for (i, row) in rr_p1.rows.iter().enumerate() {
-                assert_eq!(row.row_id, oracle_rr[i]);
+            // Walk sequential pages 1..=6 (384 rows) to verify ACTUAL randomized cluster ordering
+            // in the `02-500MB-2GB` band ordinal-for-ordinal against the independent Oracle!
+            let mut rr_multi_rows =
+                Vec::with_capacity(RERAND_VERIFY_PAGES * DEFAULT_PAGE_SIZE as usize);
+            let mut rr_cur = rr_p1.next_cursor.clone();
+            rr_multi_rows.extend(rr_p1.rows);
+            for _ in 1..RERAND_VERIFY_PAGES {
+                let next_p = vq
+                    .query_saved_view_page(
+                        saved_similar_id.clone(),
+                        ViewQueryRequest {
+                            cursor: rr_cur,
+                            ..Default::default()
+                        },
+                        &[],
+                    )
+                    .await
+                    .unwrap();
+                rr_cur = next_p.next_cursor;
+                rr_multi_rows.extend(next_p.rows);
             }
-            let deep_target = oracle_rr[50 * DEFAULT_PAGE_SIZE as usize].clone();
+            for (i, row) in rr_multi_rows.iter().enumerate() {
+                assert_eq!(
+                    row.row_id, oracle_rr[i],
+                    "round {round}: persisted re-randomize ordinal mismatch at row {i}"
+                );
+            }
+            let after_band_clusters = extract_sim_band_clusters(&rr_multi_rows);
+            assert_eq!(after_band_clusters.len(), before_rerand_band_clusters.len());
             assert_ne!(
-                deep_target,
-                oracle_sim_row_ids[50 * DEFAULT_PAGE_SIZE as usize],
-                "persisted re-randomize must change cluster order in 5,200-cluster same-band partition"
+                after_band_clusters, before_rerand_band_clusters,
+                "round {round}: persisted re-randomize MUST genuinely reorder 02-500MB-2GB clusters"
+            );
+            if round == 0 {
+                round0_band_clusters = after_band_clusters;
+            } else {
+                assert_ne!(
+                    after_band_clusters, round0_band_clusters,
+                    "final persisted re-randomize seed MUST reorder 02-500MB-2GB clusters relative to round 0"
+                );
+                final_rerand_band_clusters = after_band_clusters;
+            }
+
+            // Also verify `locate_saved_view_anchor` at deep ordinal `50 * 64` returns the EXACT
+            // contiguous randomized cluster window from `oracle_rr` (not merely target existence)!
+            let deep_ordinal = 50 * DEFAULT_PAGE_SIZE as usize;
+            let deep_target = oracle_rr[deep_ordinal].clone();
+            assert_ne!(
+                deep_target, oracle_sim_row_ids[deep_ordinal],
+                "persisted re-randomize must change cluster order at deep ordinal {deep_ordinal}"
             );
             let deep_page = vq
                 .locate_saved_view_anchor(
@@ -5535,10 +5807,16 @@ async fn e05_scale_benchmark_1m_items_inner() {
                 .await
                 .unwrap();
             assert_eq!(deep_page.anchor_exact, Some(true));
-            assert_eq!(
-                deep_page.rows[deep_page.anchor_index.unwrap()].row_id,
-                deep_target
-            );
+            let deep_anchor_idx = deep_page.anchor_index.unwrap();
+            assert_eq!(deep_page.rows[deep_anchor_idx].row_id, deep_target);
+            let deep_window_start = deep_ordinal - deep_anchor_idx;
+            for (i, row) in deep_page.rows.iter().enumerate() {
+                assert_eq!(
+                    row.row_id,
+                    oracle_rr[deep_window_start + i],
+                    "round {round}: deep anchor window mismatch at offset {i}"
+                );
+            }
         }
         final_persisted_seed = new_seed;
     }
@@ -5661,10 +5939,44 @@ async fn e05_scale_benchmark_1m_items_inner() {
         .await
         .unwrap();
     let fresh_reload_ms = elapsed_ms(t_reload);
-    for (i, row) in reloaded_p1.rows.iter().enumerate() {
-        assert_eq!(row.row_id, oracle_final_sim[i]);
+    // Walk sequential pages 1..=6 after restart to verify the ACTUAL persisted randomized
+    // `02-500MB-2GB` cluster sequence survived restart ordinal-for-ordinal!
+    let mut reloaded_multi_rows =
+        Vec::with_capacity(RERAND_VERIFY_PAGES * DEFAULT_PAGE_SIZE as usize);
+    let mut rl_cur = reloaded_p1.next_cursor.clone();
+    reloaded_multi_rows.extend(reloaded_p1.rows);
+    for _ in 1..RERAND_VERIFY_PAGES {
+        let next_p = reopened_lib
+            .view_engine()
+            .query_view(
+                saved_similar_id.clone(),
+                ViewQueryRequest {
+                    cursor: rl_cur,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        rl_cur = next_p.next_cursor;
+        reloaded_multi_rows.extend(next_p.rows);
     }
-    let final_deep_target = oracle_final_sim[50 * DEFAULT_PAGE_SIZE as usize].clone();
+    for (i, row) in reloaded_multi_rows.iter().enumerate() {
+        assert_eq!(
+            row.row_id, oracle_final_sim[i],
+            "post-restart persisted similar ordinal mismatch at row {i}"
+        );
+    }
+    let reloaded_band_clusters = extract_sim_band_clusters(&reloaded_multi_rows);
+    assert_eq!(
+        reloaded_band_clusters, final_rerand_band_clusters,
+        "reopened Owner MUST preserve exact persisted 02-500MB-2GB cluster order"
+    );
+    assert_ne!(
+        reloaded_band_clusters, before_rerand_band_clusters,
+        "reopened Owner cluster order must remain distinct from initial pre-rerandomize order"
+    );
+    let final_deep_ordinal = 50 * DEFAULT_PAGE_SIZE as usize;
+    let final_deep_target = oracle_final_sim[final_deep_ordinal].clone();
     let reloaded_deep = reopened_lib
         .view_engine()
         .locate_anchor(
@@ -5679,15 +5991,24 @@ async fn e05_scale_benchmark_1m_items_inner() {
         .await
         .unwrap();
     assert_eq!(reloaded_deep.anchor_exact, Some(true));
-    assert_eq!(
-        reloaded_deep.rows[reloaded_deep.anchor_index.unwrap()].row_id,
-        final_deep_target
-    );
+    let reloaded_anchor_idx = reloaded_deep.anchor_index.unwrap();
+    assert_eq!(reloaded_deep.rows[reloaded_anchor_idx].row_id, final_deep_target);
+    let reloaded_window_start = final_deep_ordinal - reloaded_anchor_idx;
+    for (i, row) in reloaded_deep.rows.iter().enumerate() {
+        assert_eq!(
+            row.row_id,
+            oracle_final_sim[reloaded_window_start + i],
+            "post-restart deep anchor window mismatch at offset {i}"
+        );
+    }
     drop(reopened_lib);
     reopened_owner.close().await.unwrap();
 
+    // Note: All latencies below measure Rust engine + Connect RPC query-to-hydrated-rows latency
+    // (excluding UIKit/SwiftUI/DOM cell layout and frame presentation).
     let telemetry: Value = json!({
         "benchmark": "e05_scale_benchmark_1m_items",
+        "latency_scope": "engine_rpc_query_to_hydrated_rows_only_excludes_uikit_frame_presentation",
         "dataset": {
             "initial_total_items": state.item_count,
             "works": NUM_WORKS,
@@ -5743,7 +6064,9 @@ async fn e05_scale_benchmark_1m_items_inner() {
             "incremental_post_import_p50_ms": percentile_ms(&post_import_delta_samples, 0.50),
             "incremental_post_import_p95_ms": percentile_ms(&post_import_delta_samples, 0.95),
             "concurrent_scroll_pages": concurrent_pages_scrolled,
+            "concurrent_scroll_rows_verified": emitted_rows.len(),
             "concurrent_aborts_relocated": concurrent_aborts_relocated,
+            "concurrent_relocated_tail_rows_consumed": relocated_tail_rows_consumed,
         },
         "rated": {
             "cold_sql_pushed_index_and_page1_ms": rated_cold_ms,
@@ -5773,7 +6096,10 @@ async fn e05_scale_benchmark_1m_items_inner() {
             "locate_anchor_deep_band_p95_ms": percentile_ms(&sim_anchor_samples, 0.95),
             "persisted_re_randomize_p50_ms": sim_rerand_p50_ms,
             "persisted_re_randomize_p95_ms": sim_rerand_p95_ms,
+            "rerandomize_verified_band_clusters": final_rerand_band_clusters.len(),
+            "rerandomize_band_order_changed": true,
             "fresh_owner_reload_after_rerand_ms": fresh_reload_ms,
+            "fresh_reload_band_order_preserved": true,
         },
         "search_readiness": {
             "probe_ms": readiness_ms,

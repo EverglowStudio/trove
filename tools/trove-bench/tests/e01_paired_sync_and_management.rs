@@ -35,7 +35,7 @@ use std::{
 };
 use tokio::{
     net::{TcpListener, UnixListener},
-    sync::{Mutex, Notify},
+    sync::{Mutex, watch},
 };
 use trove_core::library::{
     ItemContentKind, ItemFile, ItemFilter, ItemMutation, ItemOrderTarget, ItemPredicate,
@@ -1063,8 +1063,8 @@ type DiscoverStep = (Vec<DiscoverFileSpec>, Vec<u8>);
 struct SyntheticPluginState {
     /// Queued paid-sync membership pages keyed by `(collection, after_cursor)`.
     inventory_pages: BTreeMap<InventoryPageKey, InventoryPageValue>,
-    /// Optional deterministic barrier held during non-describe `discover_stream` (D04/D05).
-    discover_gate: Option<(Arc<Notify>, Arc<Notify>)>,
+    /// Optional deterministic sticky barrier held during non-describe `discover_stream` (D04/D05).
+    discover_gate: Option<(watch::Sender<bool>, watch::Receiver<bool>)>,
     /// Queued `(files, checkpoint)` steps for `discover_stream`.
     discover_steps: VecDeque<DiscoverStep>,
     /// File bytes by target id.
@@ -1334,10 +1334,17 @@ impl Plugin for SyntheticPlugin {
             let mut st = self.state.lock().await;
             st.discover_gate.take()
         };
-        if let Some((entered, release)) = gate {
-            entered.notify_waiters();
+        if let Some((entered_tx, mut release_rx)) = gate {
+            let _ = entered_tx.send(true);
+            let wait_release = async {
+                while !*release_rx.borrow_and_update() {
+                    if release_rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            };
             tokio::select! {
-                _ = release.notified() => {}
+                _ = wait_release => {}
                 _ = call.cancelled.cancelled() => {
                     return Err(ConnectError::canceled("discover cancelled"));
                 }
@@ -3082,11 +3089,11 @@ async fn e01_c01_c04_d03_d05_d06_management_integration() {
             ErrorCode::FailedPrecondition
         );
 
-        let entered = Arc::new(Notify::new());
-        let release = Arc::new(Notify::new());
+        let (entered_tx, mut entered_rx) = watch::channel(false);
+        let (_release_tx, release_rx) = watch::channel(false);
         {
             let mut st = basic_state.lock().await;
-            st.discover_gate = Some((entered.clone(), release.clone()));
+            st.discover_gate = Some((entered_tx, release_rx));
         }
         let started = admin
             .start_job(Start {
@@ -3100,9 +3107,16 @@ async fn e01_c01_c04_d03_d05_d06_management_integration() {
             .unwrap()
             .into_owned();
         assert_eq!(started.command_id, d05_cmd);
-        tokio::time::timeout(Duration::from_secs(5), entered.notified())
-            .await
-            .expect("d04/d05 job entered discover_gate");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while !*entered_rx.borrow_and_update() {
+                entered_rx
+                    .changed()
+                    .await
+                    .expect("discover_gate entered channel closed unexpectedly");
+            }
+        })
+        .await
+        .expect("d04/d05 job entered discover_gate");
 
         // D04: Watch live progress over real Connect RPC while job sits idle at 0 B/s!
         // Server MUST emit periodic ~500ms live heartbeat frames (`observation_status == Live`,
