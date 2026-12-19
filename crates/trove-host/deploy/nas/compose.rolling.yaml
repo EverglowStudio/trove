@@ -15,6 +15,7 @@ x-nas-slot: &nas-slot
   read_only: true
   environment:
     TROVE_NAS_SCRATCH_DIR: /scratch
+    TROVE_NAS_SLOTS_DIR: /slots
     TROVE_NAS_DB_VOLUME_SHARED_PATH: "${TROVE_NAS_DB_VOLUME_SHARED_PATH:-}"
     TROVE_NAS_WORKER_SUPERVISOR_SOCKET: "${WORKER_SUPERVISOR_SOCKET:-/slots/worker-supervisor.sock}"
   tmpfs:
@@ -63,10 +64,19 @@ x-nas-slot: &nas-slot
 x-ingress-common: &ingress-common
   labels: *managed-labels
   pull_policy: never
+  network_mode: "service:ingress-net"
+  depends_on:
+    ingress-net:
+      condition: service_started
   read_only: true
   tmpfs:
     - /tmp:rw,nosuid,nodev,mode=1777
   volumes:
+    - type: bind
+      source: ${ANALYZER_SOCKETS_ROOT:?dedicated analyzer sockets directory required}
+      target: /analyzer-sockets
+      bind:
+        create_host_path: false
     - type: bind
       source: ${CLIENT_SOCKETS_ROOT:?dedicated client sockets directory required}
       target: /client-sockets
@@ -152,18 +162,29 @@ services:
       timeout: 3s
       retries: 12
 
+  ingress-net:
+    labels: *managed-labels
+    image: ${INGRESS_NET_IMAGE:-${INGRESS_IMAGE:-${NAS_IMAGE:?immutable Trove image required}}}
+    pull_policy: never
+    restart: unless-stopped
+    read_only: true
+    entrypoint: ["/bin/sh", "-c", "trap 'exit 0' TERM INT; while :; do sleep 3600 & wait $!; done"]
+    command: []
+    ports:
+      - "${LAN_IP:?LAN IPv4 required}:${LAN_PORT:?LAN port required}:8787"
+
   ingress:
     <<: *ingress-common
     image: ${INGRESS_IMAGE:-${NAS_IMAGE:?immutable Trove image required}}
     restart: unless-stopped
-    ports:
-      - "${LAN_IP:?LAN IPv4 required}:${LAN_PORT:?LAN port required}:8787"
     command:
       - "--config"
       - "/config/nas.json"
       - "ingress"
       - "--slots-dir"
       - "/slots"
+      - "--analyzer-sockets-dir"
+      - "/analyzer-sockets"
       - "--client-sockets-dir"
       - "/client-sockets"
 
@@ -178,6 +199,8 @@ services:
       - "ingress"
       - "--slots-dir"
       - "/slots"
+      - "--analyzer-sockets-dir"
+      - "/analyzer-sockets"
       - "--client-sockets-dir"
       - "/client-sockets"
       - "--handoff-receive"
