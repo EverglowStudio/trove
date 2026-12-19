@@ -155,8 +155,7 @@ async fn running_lease_and_route_block_seal_while_heartbeat_and_cleanup_continue
         .await
         .unwrap();
     let route = m
-        .routes
-        .as_ref()
+        .routes_runtime()
         .unwrap()
         .acquire(
             AcquireRoute {

@@ -154,7 +154,7 @@ impl Management {
         let processing = self.processing.clone();
         let store = self.store.clone();
         let ingest = self.ingest.clone();
-        let routes = self.routes.clone();
+        let routes = self.routes_runtime().cloned();
         let registry = self.registry.clone();
         let cancel = CancellationToken::new();
         let pause = CancellationToken::new();
@@ -986,7 +986,7 @@ impl Management {
         let attempt = weft_plugin_host::Attempt::new(request.key.command_id.clone(), 1)?;
         let prepared = Arc::new(Preparation::new(
             self.store.clone(),
-            self.routes.clone(),
+            self.routes_runtime().cloned(),
             request.plugin_id.clone(),
             start,
             Some(SubscriptionExecution::Local),

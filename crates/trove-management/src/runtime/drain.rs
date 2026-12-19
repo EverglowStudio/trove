@@ -139,7 +139,7 @@ impl Management {
         let ingest = self.ingest.active_attempts() as u64;
         let mut admission = self.admission.lock().expect("management admission");
         let active = before.max(admission.active()).max(ingest).max(running);
-        let routes = self.routes.as_ref().map_or(0, |runtime| {
+        let routes = self.routes_runtime().map_or(0, |runtime| {
             let status = runtime.status();
             let state = status.borrow();
             state.active_leases as u64 + state.queued_leases as u64

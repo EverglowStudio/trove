@@ -11,14 +11,13 @@ impl Management {
             .await
             .map_err(weft_route::RouteError::from)?;
         let status = self
-            .routes
-            .as_ref()
+            .routes_runtime()
             .map(|runtime| runtime.status().borrow().clone());
         Ok(route_list(catalog, status))
     }
     fn route_runtime(&self) -> Result<&RouteRuntime> {
-        self.routes
-            .as_deref()
+        self.routes_runtime()
+            .map(Arc::as_ref)
             .ok_or(Error::Invalid("route runtime is not attached"))
     }
     pub async fn enable_route(&self, request: RouteEnable) -> Result<()> {

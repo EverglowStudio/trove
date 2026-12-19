@@ -168,7 +168,7 @@ impl Management {
             ingest: self.ingest.clone(),
             plugins: self.plugins.clone(),
             registry: self.registry.clone(),
-            routes: self.routes.clone(),
+            routes: self.routes_runtime().cloned(),
             cancel: cancel.clone(),
         };
         // No pool wait, descriptor call, route acquisition or credential read

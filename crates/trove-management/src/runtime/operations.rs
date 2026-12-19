@@ -241,8 +241,7 @@ impl Management {
             .await
             .map_err(weft_route::RouteError::from)?;
         let routes = self
-            .routes
-            .as_ref()
+            .routes_runtime()
             .map(|runtime| runtime.status().borrow().clone());
         let routes = RouteDigest {
             generation: catalog.generation,

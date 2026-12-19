@@ -340,7 +340,7 @@ pub struct Management {
     pub(crate) platform: Arc<Store>,
     pub(crate) ingest: Arc<IngestRuntime>,
     host: Arc<Host>,
-    pub(crate) routes: Option<Arc<RouteRuntime>>,
+    pub(crate) routes: std::sync::OnceLock<Arc<RouteRuntime>>,
     route_import: tokio::sync::Mutex<()>,
     pub(crate) logging: Arc<Logging>,
     log_index: operations::LogIndex,
@@ -427,6 +427,17 @@ impl Management {
                 cancelled.cancel();
                 cancelled
             })
+    }
+
+    /// Attach an activated [`RouteRuntime`] in-place to a standby `Management`
+    /// instance during whole-host rolling promotion without rebuilding or
+    /// closing the shared [`IngestRuntime`].
+    pub fn attach_routes(&self, routes: Arc<RouteRuntime>) -> Result<()> {
+        self.routes.set(routes).map_err(|_| Error::Conflict)
+    }
+
+    pub(crate) fn routes_runtime(&self) -> Option<&Arc<RouteRuntime>> {
+        self.routes.get()
     }
 
     /// Return the latest disaggregated startup/activation timing snapshot.
@@ -595,6 +606,10 @@ impl Management {
         standby: bool,
     ) -> Arc<Self> {
         let plugins = registry.plugins.clone();
+        let routes_cell = std::sync::OnceLock::new();
+        if let Some(routes) = routes {
+            let _ = routes_cell.set(routes);
+        }
         let this = Arc::new(Self {
             store,
             self_weak: std::sync::OnceLock::new(),
@@ -613,7 +628,7 @@ impl Management {
             scratch_admission,
             ingest,
             host,
-            routes,
+            routes: routes_cell,
             route_import: Default::default(),
             logging,
             log_index: Default::default(),
@@ -966,7 +981,7 @@ impl Management {
     /// preserving all claimable ingest jobs, active/queued route leases, and any claims
     /// admitted after the pre-scan watermark.
     pub async fn reconcile_route_attempts(&self) -> Result<u64> {
-        let Some(routes) = &self.routes else {
+        let Some(routes) = self.routes_runtime() else {
             return Ok(0);
         };
         let watermark = routes.attempt_watermark();

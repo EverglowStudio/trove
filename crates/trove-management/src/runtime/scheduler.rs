@@ -874,7 +874,7 @@ impl Management {
         let result: Result<()> = async {
             let key = store::job_key(command_id)?;
             if self.ingest.reclaim_settled_stages(&key).await?
-                && let Some(routes) = &self.routes
+                && let Some(routes) = self.routes_runtime()
                 && let JobRecord::Full(snapshot) = self.ingest.jobs().query(&key).await?
                 && snapshot.attempt > 0
             {

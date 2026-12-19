@@ -146,7 +146,7 @@ impl Management {
             .await
             .current
             .contains_key(&account.provider);
-        if !plugin_registered || self.routes.is_none() {
+        if !plugin_registered || self.routes_runtime().is_none() {
             return Ok(());
         }
         let mut route = self
@@ -176,7 +176,7 @@ impl Management {
             ingest: self.ingest.clone(),
             plugins: self.plugins.clone(),
             registry: self.registry.clone(),
-            routes: self.routes.clone(),
+            routes: self.routes_runtime().cloned(),
             cancel: self.stop.child_token(),
         };
         let session = match worker.inventory_session(uuid).await {

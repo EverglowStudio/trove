@@ -414,7 +414,7 @@ impl Management {
         .map_err(unprepared)?;
         let prep = Preparation::new(
             self.store.clone(),
-            self.routes.clone(),
+            self.routes_runtime().cloned(),
             request.plugin_id.clone(),
             start,
             request

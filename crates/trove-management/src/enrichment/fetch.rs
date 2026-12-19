@@ -142,10 +142,9 @@ impl AuthenticatedLookupBinder for ManagementAccountLookupBinder {
             }
             let routes = self
                 .management
-                .routes
-                .as_ref()
+                .routes_runtime()
                 .ok_or(Error::Invalid("route runtime is not attached"))?;
-
+            
             let provider_id = &descriptor.provider.provider_id;
             let (account_revision, account, live_cred_rev, cred_bytes) = tokio::select! { biased;
                 _ = cancel.cancelled() => return Err(Error::Ingest(weft_ingest::Error::Cancelled)),
@@ -404,8 +403,7 @@ impl MetadataLookupBackend for PluginMetadataLookup {
             }
             let routes = self
                 .management
-                .routes
-                .as_ref()
+                .routes_runtime()
                 .ok_or(Error::Invalid("route runtime is not attached"))?;
             let client = self.attach_client(&invocation.provider_id).await?;
             let descriptor = client.descriptor().clone();

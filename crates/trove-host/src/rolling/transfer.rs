@@ -1495,6 +1495,12 @@ async fn stream_read_to_stage(
                         writer.abort().await;
                         return Err(err);
                     }
+                    {
+                        let mut guard = shared.lock().expect("transfer shared lock");
+                        guard.state.bytes_received = bytes_received;
+                        guard.state.staged_bytes = writer.staged_bytes();
+                        guard.state.updated_at_ms = now_ms();
+                    }
                     let crossed_bytes = bytes_received / CHECKPOINT_BYTES
                         > last_checkpoint_bytes / CHECKPOINT_BYTES;
                     let crossed_time = last_checkpoint_time.elapsed() >= CHECKPOINT_INTERVAL;

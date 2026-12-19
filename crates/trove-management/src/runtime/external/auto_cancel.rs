@@ -48,7 +48,7 @@ impl Management {
             ingest: self.ingest.clone(),
             plugins: self.plugins.clone(),
             registry: self.registry.clone(),
-            routes: self.routes.clone(),
+            routes: self.routes_runtime().cloned(),
             cancel: self.stop.child_token(),
         };
         worker.run_due_auto_cancels(account_id).await
@@ -67,7 +67,7 @@ impl Management {
             ingest: self.ingest.clone(),
             plugins: self.plugins.clone(),
             registry: self.registry.clone(),
-            routes: self.routes.clone(),
+            routes: self.routes_runtime().cloned(),
             cancel: self.stop.child_token(),
         };
         worker.drain_pending_inventory_effects(account_id).await

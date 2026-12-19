@@ -753,8 +753,7 @@ impl Management {
         route: Option<&RouteChoice>,
     ) -> Result<bool> {
         let status = self
-            .routes
-            .as_ref()
+            .routes_runtime()
             .map(|runtime| runtime.status().borrow().clone());
         let catalog = self
             .platform
@@ -1213,8 +1212,7 @@ impl Management {
             .await
             .map_err(weft_route::RouteError::from)?;
         let runtime_status = self
-            .routes
-            .as_ref()
+            .routes_runtime()
             .map(|runtime| runtime.status().borrow().clone());
         let routes_digest = RouteDigest {
             generation: catalog.generation,

@@ -164,7 +164,6 @@ impl DynamicSocketTask {
 /// Mutable handles allowing a rolling host to swap routers and manage active-only
 /// `<data_root>/management.sock` across standby -> promote -> demote -> resume.
 pub(super) struct RollingTransportHandle {
-    slot_management_path: PathBuf,
     root_management_path: PathBuf,
     dispatch: tracing::Dispatch,
     backend_service: Arc<RwLock<weft_core::rpc::Service>>,
@@ -194,20 +193,6 @@ impl RollingTransportHandle {
             *slot.write().unwrap_or_else(|e| e.into_inner()) =
                 weft_core::rpc::configured_service(router);
         }
-    }
-
-    /// Rebind `<slots_dir>/<slot>/management.sock` onto a newly promoted `Management` instance.
-    pub(super) async fn rebind_slot_management(&self, management: Arc<Management>) -> Result<()> {
-        let mut guard = self.slot_management.lock().await;
-        if let Some(existing) = guard.take() {
-            existing.stop_and_join().await;
-        }
-        *guard = Some(spawn_managed_local_socket(
-            &self.slot_management_path,
-            management,
-            self.dispatch.clone(),
-        )?);
-        Ok(())
     }
 
     /// Bind `<data_root>/management.sock` strictly while this slot holds `host.lock`.
@@ -539,7 +524,6 @@ impl Transport {
             spawn_managed_local_socket(&management_path, initial_management, logging.dispatch())?;
 
         let handle = Arc::new(RollingTransportHandle {
-            slot_management_path: management_path.clone(),
             root_management_path,
             dispatch: logging.dispatch(),
             backend_service: backend_service.clone(),

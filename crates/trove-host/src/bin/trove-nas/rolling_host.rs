@@ -153,12 +153,7 @@ pub(super) struct RollingController {
     platform: Arc<Store>,
     owner: Arc<Owner>,
     file_store: FileStore,
-    plugins: Arc<Host>,
     ingest: Arc<IngestRuntime>,
-    management_store: ManagementStore,
-    admission: weft_ingest::DownloadAdmission,
-    scratch_admission: Arc<trove_management::scratch::ScratchAdmission>,
-    promotion_policy: trove_management::PromotionSourcePolicy,
     preview: Option<Arc<ImagePreview>>,
     remux: Option<Arc<RemoteRemux>>,
     account_private: weft_account_private::Authorizer,
@@ -484,12 +479,7 @@ impl RollingController {
             platform: platform.clone(),
             owner: owner.clone(),
             file_store: file_store.clone(),
-            plugins: plugins.clone(),
             ingest: ingest.clone(),
-            management_store: store,
-            admission,
-            scratch_admission,
-            promotion_policy,
             preview: preview.clone(),
             remux: remux.clone(),
             account_private: control_authorizer,
@@ -564,13 +554,6 @@ impl RollingController {
             st.standby_ready = true;
         }
         health_state.standby_ready.store(true, Ordering::Release);
-
-        if !options.standby {
-            controller
-                .promote_internal(None)
-                .await
-                .map_err(Error::from)?;
-        }
 
         Ok(OpenedRolling {
             layout,
@@ -764,7 +747,7 @@ impl RollingController {
         st.standby_ready = prev_role == HostRole::Standby;
     }
 
-    async fn promote_internal(
+    pub(super) async fn promote_internal(
         self: &Arc<Self>,
         expected_prev_epoch: Option<u64>,
     ) -> std::result::Result<HostStatus, ConnectError> {
@@ -883,29 +866,12 @@ impl RollingController {
                     None => None,
                 };
 
-                let active_management = if let Some(routes) = active_routes {
-                    let old_mgmt = self.current_management();
-                    let promoted_mgmt = Management::new_standby(
-                        self.management_store.clone(),
-                        self.platform.clone(),
-                        self.ingest.clone(),
-                        self.plugins.clone(),
-                        Some(routes),
-                        self.logging.clone(),
-                        Some(self.admission.clone()),
-                        Some(self.scratch_admission.clone()),
-                    );
-                    promoted_mgmt.set_enrichment_data_root(self.layout.root.clone());
-                    promoted_mgmt.set_promotion_policy(self.promotion_policy.clone());
-                    *self
-                        .shared_management
-                        .write()
-                        .unwrap_or_else(|e| e.into_inner()) = promoted_mgmt.clone();
-                    let _ = old_mgmt.close_for_shutdown().await;
-                    promoted_mgmt
-                } else {
-                    self.current_management()
-                };
+                let active_management = self.current_management();
+                if let Some(routes) = active_routes {
+                    active_management
+                        .attach_routes(routes)
+                        .map_err(|e| ConnectError::new(e.code(), format!("attach_routes failed: {e}")))?;
+                }
 
                 if let Some((plugins_file, manifest)) = act.pending_manifest.take() {
                     manifest
@@ -1062,10 +1028,6 @@ impl RollingController {
                             .map_err(nas_err_to_connect)?;
                         handle.swap_issuer_router(issuer_router);
                     }
-                    handle
-                        .rebind_slot_management(active_management)
-                        .await
-                        .map_err(nas_err_to_connect)?;
                 }
 
                 act.ever_activated = true;
@@ -1314,10 +1276,27 @@ impl RollingController {
                             if let Some(sha256) = state.sha256.as_deref()
                                 && state.stage_path.exists()
                             {
-                                match ingest
-                                    .seal_staged_file(&state.stage_path, state.staged_bytes, sha256)
-                                    .await
-                                {
+                                // Keep renewing the JobStore lease while hashing & sealing large
+                                // staged files into CAS so multi-GiB transfers never lose their
+                                // lease before `jobs().complete()`.
+                                let seal_fut = ingest.seal_staged_file(
+                                    &state.stage_path,
+                                    state.staged_bytes,
+                                    sha256,
+                                );
+                                tokio::pin!(seal_fut);
+                                let seal_res = loop {
+                                    tokio::select! {
+                                        biased;
+                                        res = &mut seal_fut => break res,
+                                        _ = tokio::time::sleep(heartbeat_interval) => {
+                                            if let Some(current_claim) = claim.as_ref() {
+                                                let _ = ingest.jobs().heartbeat(current_claim, lease_ms).await;
+                                            }
+                                        }
+                                    }
+                                };
+                                match seal_res {
                                     Ok(_manifest) => {}
                                     Err(weft_ingest::Error::Fenced) => {
                                         // Higher-epoch host owns this transfer now; stop without acking.

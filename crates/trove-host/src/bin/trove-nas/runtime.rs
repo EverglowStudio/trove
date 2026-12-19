@@ -314,9 +314,11 @@ impl Services {
         video_tools: Option<TrustedVideoTools>,
         stop: CancellationToken,
     ) -> Result<()> {
+        let auto_promote = !options.standby;
         let opened =
             rolling_host::RollingController::open(config, options, tools, video_tools, stop)
                 .await?;
+        let controller = opened.controller.clone();
         self.layout = Some(opened.layout);
         self.logging = Some(opened.logging);
         self.platform = Some(opened.platform);
@@ -336,6 +338,9 @@ impl Services {
         self.transport = Some(opened.transport);
         self.rolling = Some(opened.controller);
         self.promoted_rx = Some(opened.promoted_rx);
+        if auto_promote {
+            controller.promote_internal(None).await.map_err(Error::from)?;
+        }
         Ok(())
     }
 
