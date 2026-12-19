@@ -1,0 +1,230 @@
+# Dual-slot whole-host rolling upgrade Compose template.
+# Keeps pg, ingress, and worker-supervisor decoupled from nas-blue / nas-green host slots.
+x-managed-labels: &managed-labels
+  io.frain.trove.nas.managed: "true"
+  io.frain.trove.nas.project: "${COMPOSE_PROJECT_NAME}"
+  io.frain.trove.nas.ephemeral: "${TROVE_EPHEMERAL:-false}"
+  io.frain.trove.nas.session: "${TROVE_SESSION_ID:-}"
+
+x-nas-slot: &nas-slot
+  labels: *managed-labels
+  pull_policy: never
+  depends_on:
+    pg:
+      condition: service_healthy
+  read_only: true
+  environment:
+    TROVE_NAS_SCRATCH_DIR: /scratch
+    TROVE_NAS_DB_VOLUME_SHARED_PATH: "${TROVE_NAS_DB_VOLUME_SHARED_PATH:-}"
+    TROVE_NAS_WORKER_SUPERVISOR_SOCKET: "${WORKER_SUPERVISOR_SOCKET:-/slots/worker-supervisor.sock}"
+  tmpfs:
+    - /tmp:rw,nosuid,nodev,mode=1777
+  volumes:
+    - type: bind
+      source: ${VOLUME_ROOT:?dedicated store directory required}
+      target: /volume
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${SCRATCH_ROOT:?dedicated scratch directory required}
+      target: /scratch
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${CONFIG_ROOT:?private configuration required}
+      target: /config
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${PLUGIN_ROOT:?plugin executables required}
+      target: /plugins
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${INPUT_ROOT:?local import input directory required}
+      target: /input
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${SLOTS_ROOT:?dedicated slots directory required}
+      target: /slots
+      bind:
+        create_host_path: false
+  healthcheck:
+    test: ["CMD", "/usr/local/bin/trove-healthcheck"]
+    interval: 15s
+    timeout: 5s
+    start_period: 30s
+    retries: 3
+
+x-ingress-common: &ingress-common
+  labels: *managed-labels
+  pull_policy: never
+  read_only: true
+  tmpfs:
+    - /tmp:rw,nosuid,nodev,mode=1777
+  volumes:
+    - type: bind
+      source: ${CLIENT_SOCKETS_ROOT:?dedicated client sockets directory required}
+      target: /client-sockets
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${SLOTS_ROOT:?dedicated slots directory required}
+      target: /slots
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${CONFIG_ROOT:?private configuration required}
+      target: /config
+      read_only: true
+      bind:
+        create_host_path: false
+  healthcheck:
+    test: ["CMD", "/usr/local/bin/trove-healthcheck"]
+    interval: 15s
+    timeout: 5s
+    start_period: 15s
+    retries: 3
+
+x-worker-supervisor-common: &worker-supervisor-common
+  labels: *managed-labels
+  pull_policy: never
+  read_only: true
+  tmpfs:
+    - /tmp:rw,nosuid,nodev,mode=1777
+  volumes:
+    - type: bind
+      source: ${VOLUME_ROOT:?dedicated store directory required}
+      target: /volume
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${CONFIG_ROOT:?private configuration required}
+      target: /config
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${PLUGIN_ROOT:?plugin executables required}
+      target: /plugins
+      read_only: true
+      bind:
+        create_host_path: false
+    - type: bind
+      source: ${SLOTS_ROOT:?dedicated slots directory required}
+      target: /slots
+      bind:
+        create_host_path: false
+
+networks:
+  default:
+    labels: *managed-labels
+
+services:
+  pg:
+    labels: *managed-labels
+    image: ${PG_IMAGE:?immutable PostgreSQL image required}
+    pull_policy: never
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: trove
+      POSTGRES_DB: trove
+      POSTGRES_PASSWORD_FILE: /run/secrets/pg-password
+    volumes:
+      - type: bind
+        source: ${PG_ROOT:?dedicated PostgreSQL directory required}
+        target: /var/lib/postgresql
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${CONFIG_ROOT:?private configuration required}/pg-password
+        target: /run/secrets/pg-password
+        read_only: true
+        bind:
+          create_host_path: false
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "trove", "-d", "trove"]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+
+  ingress:
+    <<: *ingress-common
+    image: ${INGRESS_IMAGE:-${NAS_IMAGE:?immutable Trove image required}}
+    restart: unless-stopped
+    ports:
+      - "${LAN_IP:?LAN IPv4 required}:${LAN_PORT:?LAN port required}:8787"
+    command:
+      - "--config"
+      - "/config/nas.json"
+      - "ingress"
+      - "--slots-dir"
+      - "/slots"
+      - "--client-sockets-dir"
+      - "/client-sockets"
+
+  ingress-next:
+    <<: *ingress-common
+    profiles: ["ingress-upgrade"]
+    image: ${INGRESS_NEXT_IMAGE:-${INGRESS_IMAGE:-${NAS_IMAGE:?immutable Trove image required}}}
+    restart: "no"
+    command:
+      - "--config"
+      - "/config/nas.json"
+      - "ingress"
+      - "--slots-dir"
+      - "/slots"
+      - "--client-sockets-dir"
+      - "/client-sockets"
+      - "--handoff-receive"
+
+  worker-supervisor:
+    <<: *worker-supervisor-common
+    image: ${WORKER_SUPERVISOR_IMAGE:-${NAS_IMAGE:?immutable Trove image required}}
+    restart: unless-stopped
+    command:
+      - "--config"
+      - "/config/nas.json"
+      - "worker-supervisor"
+      - "--socket"
+      - "${WORKER_SUPERVISOR_SOCKET:-/slots/worker-supervisor.sock}"
+
+  worker-supervisor-next:
+    <<: *worker-supervisor-common
+    profiles: ["supervisor-upgrade"]
+    image: ${WORKER_SUPERVISOR_NEXT_IMAGE:-${WORKER_SUPERVISOR_IMAGE:-${NAS_IMAGE:?immutable Trove image required}}}
+    restart: "no"
+    command:
+      - "--config"
+      - "/config/nas.json"
+      - "worker-supervisor"
+      - "--socket"
+      - "${WORKER_SUPERVISOR_NEXT_SOCKET:-/slots/worker-supervisor-next.sock}"
+
+  nas-blue:
+    <<: *nas-slot
+    profiles: ["blue"]
+    image: ${NAS_BLUE_IMAGE:-${NAS_IMAGE:?immutable Trove image required}}
+    restart: "${NAS_BLUE_RESTART:-unless-stopped}"
+    command:
+      - "--config"
+      - "/config/nas.json"
+      - "run"
+      - "--slot"
+      - "blue"
+
+  nas-green:
+    <<: *nas-slot
+    profiles: ["green"]
+    image: ${NAS_GREEN_IMAGE:-${NAS_IMAGE:?immutable Trove image required}}
+    restart: "${NAS_GREEN_RESTART:-unless-stopped}"
+    command:
+      - "--config"
+      - "/config/nas.json"
+      - "run"
+      - "--slot"
+      - "green"

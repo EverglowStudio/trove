@@ -33,6 +33,10 @@ PROTECTED = tuple(map(Path, ("/volume1/file-store", "/volume1/store/objects", "/
     "/volume2/ssd/trove-daily", "/volume2/ssd/weft-workspace-cold-archive", "/volume3/store2/synology_backup")))
 LEGACY_BINDS = ("pg", "volume", "config", "plugins", "input", "releases")
 BINDS = ("pg", "volume", "scratch", "config", "plugins", "input", "releases")
+ROLLING_BINDS = ("slots", "client-sockets")
+ROLLING_SERVICES = ("pg", "ingress", "ingress-next", "worker-supervisor",
+                    "worker-supervisor-next", "nas-blue", "nas-green")
+SLOTS = ("blue", "green")
 SCRATCH_DIR_NAME = "remux-scratch"
 SCRATCH_MIN_FREE_BYTES = 64 * 1024**3
 DEFAULT_DRAIN_TIMEOUT = 30
@@ -40,13 +44,23 @@ DEFAULT_DRAIN_TIMEOUT = 30
 # readiness and the plugin handshake, leaving room for a drained rollback.
 STARTUP_TIMEOUT = 120
 SHUTDOWN_GRACE = 30
+WARMUP_TIMEOUT = 120
+HANDOFF_TIMEOUT = 30
+ROLLBACK_TIMEOUT = 60
+DRAIN_GRACE = 30
 PENDING_ROLLBACK = "pending-rollback.json"
+ACTIVE_SLOT_FILE = "active_slot"
+ANALYZER_CONFIG = "analyzer.json"
 SCRIPT = Path(sys.argv[1]).resolve()
 SOURCE = os.fdopen(3, "rb")
 facts = {}
 volume_root = None
 scratch_root = None
 env_scratch_root = None
+analyzer_policy = False
+analyzer_image_flag = None
+registry = None
+marker = None
 
 
 class Refused(Exception):
@@ -93,6 +107,34 @@ def paths_overlap(a, b, mounts=None):
     dev_a, loc_a = mount_location(a, mounts)
     dev_b, loc_b = mount_location(b, mounts)
     return dev_a == dev_b and overlaps(loc_a, loc_b)
+
+
+def path_within(child, parent, mounts=None):
+    mounts = read_mounts() if mounts is None else mounts
+    if mounts:
+        dev_c, loc_c = mount_location(child, mounts)
+        dev_p, loc_p = mount_location(parent, mounts)
+        return dev_c == dev_p and (loc_c == loc_p or loc_p in loc_c.parents)
+    return child == parent or parent in child.parents
+
+
+def is_protected_path(path, mounts=None):
+    if {"file-store", "iperf3", "trove-daily-read"}.intersection(path.parts):
+        return True
+    mounts = read_mounts() if mounts is None else mounts
+    return any(paths_overlap(path, protected, mounts) for protected in PROTECTED)
+
+
+def other_project_roots():
+    paths = []
+    if registry is not None and registry.is_dir():
+        for other in registry.glob("trove-nas-project.*.json"):
+            if marker is not None and other == marker:
+                continue
+            paths.extend(registered_roots(other))
+            if h := history_binding(registered_root(other)):
+                paths.append(safe_root(h["ops"]))
+    return paths
 
 
 def safe_root(value):
@@ -181,17 +223,190 @@ def labels(obj):
     return (obj.get("Config") or obj).get("Labels") or {}
 
 
+def is_analyzer_labeled(obj):
+    if not project:
+        return False
+    tags = labels(obj)
+    return (tags.get(LABEL + "managed") == "true"
+            and tags.get(LABEL + "role") == "media-analyzer"
+            and tags.get(LABEL + "project") == project
+            and tags.get("com.docker.compose.project") != project)
+
+
 def scoped(obj):
+    if is_analyzer_labeled(obj):
+        return False
     tags = labels(obj)
     return (tags.get("com.docker.compose.project") == project or tags.get(LABEL + "project") == project
-            or obj.get("Name", "").lstrip("/") in (project + "_default", project + "-nas-1", project + "-pg-1"))
+            or obj.get("Name", "").lstrip("/") in (
+                project + "_default", project + "-nas-1", project + "-pg-1",
+                project + "-nas-blue-1", project + "-nas-green-1",
+                project + "-ingress-1", project + "-ingress-next-1",
+                project + "-worker-supervisor-1", project + "-worker-supervisor-next-1"))
 
 
 def resources(deadline=None):
     return inventory("container", deadline), inventory("network", deadline)
 
 
-def assert_ownership(containers, networks, *, plugins_only=False):
+@contextlib.contextmanager
+def managed_analyzer_policy(allow):
+    global analyzer_policy
+    previous = analyzer_policy
+    analyzer_policy = bool(allow)
+    try:
+        yield
+    finally:
+        analyzer_policy = previous
+
+
+def read_analyzer_config():
+    cfg_path = root / "config" / ANALYZER_CONFIG
+    if not cfg_path.exists() and not cfg_path.is_symlink():
+        return None
+    try:
+        fd = os.open(cfg_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        raise Refused("unverified_analyzer_image") from None
+    with open(fd, "rb") as stream:
+        info = os.fstat(fd)
+        check(stat.S_ISREG(info.st_mode) and not info.st_mode & 0o077 and 0 < info.st_size <= 65536,
+              "unverified_analyzer_image")
+        try:
+            data = json.load(stream)
+        except ValueError:
+            raise Refused("unverified_analyzer_image") from None
+    check(isinstance(data, dict) and isinstance(data.get("image"), str)
+          and bool(re.fullmatch(r"sha256:[0-9a-f]{64}", data["image"])), "unverified_analyzer_image")
+    if "devices" in data:
+        check(isinstance(data["devices"], list) and all(isinstance(d, str) and d for d in data["devices"]),
+              "unverified_analyzer_image")
+    return data
+
+
+def expected_analyzer_spec(allowed_image=None):
+    cfg = read_analyzer_config()
+    cfg_img = cfg["image"] if cfg else None
+    sess_img = None
+    if session:
+        raw = session.get("analyzer_image")
+        if raw is None and isinstance(session.get("analyzer"), dict):
+            raw = session["analyzer"].get("image")
+        if raw is not None:
+            check(isinstance(raw, str) and bool(re.fullmatch(r"sha256:[0-9a-f]{64}", raw)),
+                  "unverified_analyzer_image")
+            sess_img = raw
+    override = allowed_image if allowed_image is not None else analyzer_image_flag
+    if override is not None:
+        check(isinstance(override, str) and bool(re.fullmatch(r"sha256:[0-9a-f]{64}", override)),
+              "unverified_analyzer_image")
+    if cfg_img and sess_img:
+        check(cfg_img == sess_img, "unverified_analyzer_image")
+    recorded = cfg_img or sess_img
+    if recorded and override:
+        check(recorded == override, "unverified_analyzer_image")
+    expected = recorded or override
+    check(bool(expected), "unverified_analyzer_image")
+    return expected, (cfg.get("devices") if cfg else None)
+
+
+def verify_client_sockets_dir(path):
+    if not path.exists() and not path.is_symlink():
+        return
+    check(not path.is_symlink() and path.is_dir(), "overbroad_analyzer_mount")
+    for entry in path.iterdir():
+        st = entry.lstat()
+        check(entry.name == "platform.sock" and not stat.S_ISLNK(st.st_mode)
+              and not stat.S_ISDIR(st.st_mode), "overbroad_analyzer_mount")
+
+
+def verify_managed_analyzer(obj, mounts=None, *, allowed_image=None):
+    mounts = read_mounts() if mounts is None else mounts
+    check(is_analyzer_labeled(obj), "external_bind_reference")
+    expected_img, expected_devices = expected_analyzer_spec(allowed_image)
+    actual_img = obj.get("Image")
+    check(isinstance(actual_img, str) and bool(re.fullmatch(r"sha256:[0-9a-f]{64}", actual_img))
+          and actual_img == expected_img, "unverified_analyzer_image")
+    roots = owned_roots()
+    forbidden = [root / name for name in ("pg", "config", "plugins", "releases", "input", "slots")]
+    if volume_root is not None:
+        forbidden.extend((volume_root / "library" / "staging", volume_root / "library" / "cas" / "staging"))
+    if scratch_root is not None:
+        forbidden.append(scratch_root)
+    ro_allowed = []
+    socket_allowed = [(root / "client-sockets").resolve()]
+    if volume_root is not None:
+        ro_allowed.extend(((volume_root / "library" / "cas" / "objects").resolve(),
+                           (volume_root / "library" / "logs").resolve()))
+        socket_allowed.append((volume_root / "library" / "client-sockets").resolve())
+    other_roots = other_project_roots()
+    state_mounts, allowed_mounts = [], []
+    for mount in obj.get("Mounts", []):
+        if mount.get("Type") != "bind":
+            continue
+        src = Path(mount["Source"]).resolve()
+        dst = mount.get("Destination") or ""
+        rw = mount.get("RW") is not False
+        overlaps_owned = any(paths_overlap(src, item, mounts) for item in roots)
+        is_state_dst = dst == "/state" or dst.startswith("/state/")
+        if is_state_dst:
+            check(not overlaps_owned and not is_protected_path(src, mounts)
+                  and not any(paths_overlap(src, other, mounts) for other in other_roots),
+                  "overlapping_analyzer_state")
+            state_mounts.append({"source": str(src), "destination": dst, "rw": rw})
+        elif overlaps_owned:
+            check(not any(paths_overlap(src, item, mounts) for item in forbidden), "overbroad_analyzer_mount")
+            if any(path_within(src, sock, mounts) for sock in socket_allowed):
+                verify_client_sockets_dir(src)
+                allowed_mounts.append({"source": str(src), "destination": dst, "rw": rw, "kind": "client-sockets"})
+            elif any(path_within(src, allowed, mounts) for allowed in ro_allowed):
+                check(not rw, "overbroad_analyzer_mount")
+                allowed_mounts.append({"source": str(src), "destination": dst, "rw": False, "kind": "ro-data"})
+            else:
+                raise Refused("overbroad_analyzer_mount")
+        elif rw:
+            check(not is_protected_path(src, mounts)
+                  and not any(paths_overlap(src, other, mounts) for other in other_roots),
+                  "overlapping_analyzer_state")
+            state_mounts.append({"source": str(src), "destination": dst, "rw": True})
+    raw_devices = (obj.get("HostConfig") or {}).get("Devices") or []
+    devices = sorted(
+        d["PathOnHost"] if d.get("PathInContainer", d["PathOnHost"]) == d["PathOnHost"]
+        else f"{d['PathOnHost']}:{d['PathInContainer']}"
+        for d in raw_devices if isinstance(d, dict) and d.get("PathOnHost")
+    )
+    if expected_devices is not None:
+        check(sorted(expected_devices) == devices, "analyzer_device_mismatch")
+    state = obj.get("State") or {}
+    return {
+        "container_id": obj["Id"],
+        "image": actual_img,
+        "pid": state.get("Pid"),
+        "started_at": state.get("StartedAt"),
+        "running": bool(state.get("Running")),
+        "state_mounts": sorted(state_mounts, key=lambda item: (item["destination"], item["source"])),
+        "allowed_mounts": sorted(allowed_mounts, key=lambda item: (item["destination"], item["source"])),
+        "devices": devices,
+        "verified": True,
+    }
+
+
+def record_analyzer_facts(verified):
+    if verified:
+        facts["analyzers"] = verified
+        if len(verified) == 1:
+            facts["analyzer"] = verified[0]
+
+
+def verify_analyzers_unchanged(before, after):
+    check(len(before) == len(after), "analyzer_invariant_changed")
+    for prev, cur in zip(before, after):
+        check(all(prev[k] == cur[k] for k in ("container_id", "image", "pid", "started_at", "state_mounts", "devices"))
+              and cur.get("verified") is True, "analyzer_invariant_changed")
+
+
+def assert_ownership(containers, networks, *, plugins_only=False, allow_analyzer=None, allowed_analyzer_image=None):
+    permit_analyzer = analyzer_policy if allow_analyzer is None else bool(allow_analyzer)
     owned = {obj["Id"] for obj in containers if scoped(obj)}
     for obj in containers + networks:
         if scoped(obj):
@@ -209,12 +424,22 @@ def assert_ownership(containers, networks, *, plugins_only=False):
         roots += tuple(Path(m["Source"]).resolve() for c in containers if scoped(c)
                        for m in c.get("Mounts", []) if m.get("Type") == "bind")
     mounts = read_mounts()
+    verified = []
     for obj in containers:
         if not scoped(obj):
-            for mount in obj.get("Mounts", []):
-                if mount.get("Type") == "bind":
-                    src = Path(mount["Source"]).resolve()
-                    check(not any(paths_overlap(item, src, mounts) for item in roots), "external_bind_reference")
+            overlapping = any(
+                paths_overlap(item, Path(mount["Source"]).resolve(), mounts)
+                for mount in obj.get("Mounts", []) if mount.get("Type") == "bind"
+                for item in roots
+            )
+            if overlapping:
+                if not plugins_only and permit_analyzer and is_analyzer_labeled(obj):
+                    verified.append(verify_managed_analyzer(obj, mounts, allowed_image=allowed_analyzer_image))
+                else:
+                    raise Refused("external_bind_reference")
+            elif not plugins_only and permit_analyzer and is_analyzer_labeled(obj):
+                verified.append(verify_managed_analyzer(obj, mounts, allowed_image=allowed_analyzer_image))
+    return sorted(verified, key=lambda row: row["container_id"])
 
 
 def default_scratch_root(base=None):
@@ -569,7 +794,8 @@ def upgrade_layout(args, reg, releases):
     check_scratch_non_overlap(target_scratch, mounts)
     guard_tree(target_scratch)
     containers, networks = resources()
-    assert_ownership(containers, networks)
+    with managed_analyzer_policy(False):
+        assert_ownership(containers, networks)
     for obj in containers:
         if not scoped(obj):
             for mount in obj.get("Mounts", []):
@@ -954,6 +1180,11 @@ def history_input(args):
 def valid_images(release):
     images = compose(release, "config", "--images").decode().split()
     check(bool(images), "missing_images")
+    if is_rolling_stack():
+        values = read_env(env_path(release))
+        for key in ("INGRESS_IMAGE", "WORKER_SUPERVISOR_IMAGE"):
+            if values.get(key) and values[key] not in images:
+                images.append(values[key])
     for image in images:
         check(docker("image", "inspect", "--format", "{{.Id}}", image_id(image)).decode().strip() == image,
               "image_identity_mismatch")
@@ -1482,9 +1713,14 @@ def activate(release, rollback=False, drain_timeout=DEFAULT_DRAIN_TIMEOUT):
     pending = pending_rollback()
     if pending:
         check(rollback, "rollback_required")
+        if pending.get("mode") == "rolling":
+            rolling_rollback(drain_timeout=drain_timeout)
+            return
         companions = resume_rollback(pending, drain_timeout)
         facts.update(release=pending["base"], companions=companions)
         return
+    before_analyzers = assert_ownership(*resources()) or []
+    record_analyzer_facts(before_analyzers)
     old = pointer("current")
     previous = pointer("previous")
     replacement = bool(old and old != release)
@@ -1551,6 +1787,10 @@ def activate(release, rollback=False, drain_timeout=DEFAULT_DRAIN_TIMEOUT):
             else:
                 restore_release(old, previous, release, original, changing_owner, expected_plugins)
         raise
+    if before_analyzers:
+        after_analyzers = assert_ownership(*resources()) or []
+        verify_analyzers_unchanged(before_analyzers, after_analyzers)
+        record_analyzer_facts(after_analyzers)
     facts.update(release=release, handshake_elapsed_s=round(time.monotonic() - started, 3),
                  rolled_back=False, companions=active_companions)
 
@@ -1586,10 +1826,14 @@ def release_refs(excluding=()):
                 continue
             data = read_env(path)
             refs.update(image_id(data[key]) for key in ("NAS_IMAGE", "PG_IMAGE"))
+            for key in ("INGRESS_IMAGE", "WORKER_SUPERVISOR_IMAGE"):
+                if data.get(key):
+                    refs.add(image_id(data[key]))
             directories.update(Path(data[k]).resolve() for k in
                                ("PG_ROOT", "CONFIG_ROOT", "PLUGIN_ROOT", "INPUT_ROOT", "VOLUME_ROOT"))
-            if data.get("SCRATCH_ROOT"):
-                directories.add(Path(data["SCRATCH_ROOT"]).resolve())
+            for key in ("SCRATCH_ROOT", "SLOTS_ROOT", "CLIENT_SOCKETS_ROOT"):
+                if data.get(key):
+                    directories.add(Path(data[key]).resolve())
     return refs, directories
 
 
@@ -1634,6 +1878,8 @@ def remove_images(images):
 
 def prune(keep, apply):
     check(keep >= 0, "invalid_keep")
+    with managed_analyzer_policy(False):
+        assert_ownership(*resources())
     entries = sorted((p for p in (root / "releases").glob("*.env") if p.is_file()),
                      key=lambda p: (p.stat().st_mtime_ns, p.name), reverse=True)
     protected = {pointer("current"), pointer("previous")} - {None}
@@ -1741,10 +1987,16 @@ def bootstrap(args):
     _, binds = release_refs()
     check(not any(paths_overlap(target, bind, mounts) for target in owned_roots() for bind in binds), "external_release_bind")
     compose_data = SCRIPT.with_name("compose.yaml").read_bytes()
+    rolling_mode = bool(getattr(args, "rolling", False))
+    rolling_compose_data = SCRIPT.with_name("compose.rolling.yaml").read_bytes() if rolling_mode else None
     session = dict(project=project, root=str(root), volume_root=str(volume_root), scratch_root=str(scratch_root),
                    session=str(uuid.UUID(args.session)), ephemeral=args.ephemeral, admission_started=False,
                    created_dirs={}, imported_images={}, compose_sha256=hashlib.sha256(compose_data).hexdigest())
-    assert_ownership(containers, networks)
+    if rolling_mode:
+        session["rolling"] = True
+        session["rolling_compose_sha256"] = hashlib.sha256(rolling_compose_data).hexdigest()
+    with managed_analyzer_policy(False):
+        assert_ownership(containers, networks)
     created_root = created_vroot = created_sroot = False
     root_id = vroot_id = sroot_id = root_stat = vroot_stat = sroot_stat = None
     mkdir_private(root)
@@ -1754,7 +2006,8 @@ def bootstrap(args):
     try:
         root_id = object_identity(root)
         session["created_dirs"]["."] = root_id
-        for name in BINDS:
+        bootstrap_binds = (*BINDS, *ROLLING_BINDS) if rolling_mode else BINDS
+        for name in bootstrap_binds:
             target = bind_path(name)
             mkdir_private(target)
             if name == "volume" and split:
@@ -1773,13 +2026,18 @@ def bootstrap(args):
                 session["created_dirs"][name] = object_identity(target)
         verify_scratch_preflight(scratch_root, check_space=True, expected_identity=session["created_dirs"]["scratch"])
         write(root / "compose.yaml", compose_data)
+        if rolling_mode:
+            write(root / "compose.rolling.yaml", rolling_compose_data)
         write(root / "deploy", SCRIPT.read_bytes(), mode=0o700)
         save_session()
-        write(marker, json.dumps(dict(root=str(root), volume_root=str(volume_root), scratch_root=str(scratch_root),
-                                      root_identity=session["created_dirs"]["."],
-                                      volume_identity=session["created_dirs"]["volume"],
-                                      scratch_identity=session["created_dirs"]["scratch"],
-                                      deploy_sha256=hashlib.sha256(SCRIPT.read_bytes()).hexdigest())))
+        marker_doc = dict(root=str(root), volume_root=str(volume_root), scratch_root=str(scratch_root),
+                          root_identity=session["created_dirs"]["."],
+                          volume_identity=session["created_dirs"]["volume"],
+                          scratch_identity=session["created_dirs"]["scratch"],
+                          deploy_sha256=hashlib.sha256(SCRIPT.read_bytes()).hexdigest())
+        if rolling_mode:
+            marker_doc["rolling"] = True
+        write(marker, json.dumps(marker_doc))
     except Exception:
         cleanup = {}
         if created_sroot:
@@ -1899,11 +2157,17 @@ def nas_binds(plugin_dirs=()):
     trees = [(volume_root, ()), (root / "config", ("pg-password",)), (root / "input", ())]
     if scratch_root is not None:
         trees.append((scratch_root, ()))
+    if session and session.get("rolling"):
+        for name in ROLLING_BINDS:
+            trees.append((root / name, ()))
     trees.extend((path, ()) for path in plugin_dirs)
     return trees
 
 
 def prepare_ownership_change(values, owner):
+    # UID/GID ownership mutations are destructive and must strictly refuse any external bind.
+    with managed_analyzer_policy(False):
+        assert_ownership(*resources())
     if scratch_root is not None:
         check_scratch_non_overlap(scratch_root, read_mounts(), extra_binds=values)
         check(object_identity(scratch_root) == session["created_dirs"]["scratch"], "directory_identity_mismatch")
@@ -2100,6 +2364,12 @@ def stage(release, bundle):
                 env["TROVE_NAS_DB_VOLUME_SHARED_PATH"] = shared_db
             else:
                 env.pop("TROVE_NAS_DB_VOLUME_SHARED_PATH", None)
+        if (session and session.get("rolling")) or request.get("rolling"):
+            env["SLOTS_ROOT"] = str(root / "slots")
+            env["CLIENT_SOCKETS_ROOT"] = str(root / "client-sockets")
+            env["INGRESS_IMAGE"] = image_id(request.get("ingress_image") or env.get("INGRESS_IMAGE") or env["NAS_IMAGE"])
+            env["WORKER_SUPERVISOR_IMAGE"] = image_id(
+                request.get("worker_supervisor_image") or env.get("WORKER_SUPERVISOR_IMAGE") or env["NAS_IMAGE"])
         env.update(BASE_RELEASE=current or "", VERIFY_PLUGINS_MANIFEST="true")
         data = "".join(k + "=" + v + "\n" for k, v in env.items()).encode()
         if reuse:
@@ -2622,101 +2892,918 @@ def ensure_drained(release, selected, allow_stopped, timeout, *, removing=False)
 
 
 def stop_pg(release):
-    require_host_stopped()
-    compose(release, "stop", "pg")
-    stopped = owned_containers()
-    check(stopped and not any(c["State"]["Running"] for c in stopped), "containers_still_running")
-    return stopped
+    with managed_analyzer_policy(False):
+        require_host_stopped()
+        compose(release, "stop", "pg")
+        stopped = owned_containers()
+        check(stopped and not any(c["State"]["Running"] for c in stopped), "containers_still_running")
+        return stopped
 
 
 def drain_stop(timeout=DEFAULT_DRAIN_TIMEOUT):
-    current = pointer("current")
-    check(current is not None, "missing_session_release")
-    selected = owned_containers()
-    if pending := pending_rollback():
-        verify_pending_host(pending, selected)
-        current = pending["candidate"]
-        facts["pending_rollback"] = current
-    check(any(c["State"]["Running"] for c in selected), "already_stopped")
-    ensure_drained(current, selected, allow_stopped=False, timeout=timeout)
-    try:
-        stopped = stop_pg(current)
-        session.pop("sealed_host", None)
-        session["drained_stop"] = dict(session=session["session"], release=current, containers=stop_signature(stopped))
-        save_session()
-    except Exception:
-        if not pending:
-            start(current, check_scratch_space=False)
-        raise
-    facts.update(stopped=len(stopped), drained=True)
+    with managed_analyzer_policy(False):
+        current = pointer("current")
+        check(current is not None, "missing_session_release")
+        selected = owned_containers()
+        if session and session.get("rolling"):
+            check(any(c["State"]["Running"] for c in selected), "already_stopped")
+            for slot in SLOTS:
+                host = service_container(selected, slot_service(slot))
+                if host and host["State"]["Running"]:
+                    status = validate_host_status(rollout_exec(host["Id"], "host-status", timeout=min(timeout, HANDOFF_TIMEOUT)), slot)
+                    if status["role"] == "active" and status["holds_root_lock"]:
+                        demoted = prove_old_demoted(host, status, timeout)
+                        check(demoted is not None, "old_writer_unproven")
+            compose_rolling(current, "stop", profiles=SLOTS)
+            stopped = owned_containers()
+            check(stopped and not any(c["State"]["Running"] for c in stopped), "containers_still_running")
+            session.pop("sealed_host", None)
+            session["drained_stop"] = dict(session=session["session"], release=current, containers=stop_signature(stopped))
+            save_session()
+            facts.update(stopped=len(stopped), drained=True)
+            return
+        if pending := pending_rollback():
+            verify_pending_host(pending, selected)
+            current = pending["candidate"]
+            facts["pending_rollback"] = current
+        check(any(c["State"]["Running"] for c in selected), "already_stopped")
+        ensure_drained(current, selected, allow_stopped=False, timeout=timeout)
+        try:
+            stopped = stop_pg(current)
+            session.pop("sealed_host", None)
+            session["drained_stop"] = dict(session=session["session"], release=current, containers=stop_signature(stopped))
+            save_session()
+        except Exception:
+            if not pending:
+                start(current, check_scratch_space=False)
+            raise
+        facts.update(stopped=len(stopped), drained=True)
 
 
 def teardown(abort, args):
-    safe_root(str(root))
-    safe_root(str(volume_root))
-    if scratch_root is not None:
-        safe_root(str(scratch_root))
-    check(session["ephemeral"] or abort, "persistent_project")
+    with managed_analyzer_policy(False):
+        safe_root(str(root))
+        safe_root(str(volume_root))
+        if scratch_root is not None:
+            safe_root(str(scratch_root))
+        check(session["ephemeral"] or abort, "persistent_project")
+        current = pointer("current")
+        if abort:
+            check(not current and args.session == session["session"], "cold_cleanup_refused")
+            check(session["ephemeral"] or session.get("admission_started") is False, "persistent_host_started")
+        guard_tree(root)
+        if volume_root != root / "volume":
+            guard_tree(volume_root)
+        if scratch_root is not None and scratch_root != default_scratch_root():
+            guard_tree(scratch_root)
+        rolling_mode = bool(session.get("rolling"))
+        binds_to_clean = (*active_binds(), *ROLLING_BINDS) if rolling_mode else active_binds()
+        root_bind_names = {bind_path(name).name for name in binds_to_clean if bind_path(name).parent == root}
+        allowed = {*root_bind_names, "deploy", "compose.yaml", "session-manifest.json", ".deploy.lock", "current", "previous",
+                   PENDING_ROLLBACK}
+        if rolling_mode:
+            allowed.update(("compose.rolling.yaml", ACTIVE_SLOT_FILE))
+        check(all(path.name in allowed for path in root.iterdir()), "unknown_session_files")
+        containers, networks = resources()
+        assert_ownership(containers, networks)
+        selected = [c for c in containers if scoped(c)]
+        active_envs = [p for p in (root / "releases").glob("*.env") if p.is_file()]
+        refs, binds = release_refs(active_envs)
+        mounts = read_mounts()
+        check(not any(paths_overlap(item, other, mounts) for item in owned_roots() for other in binds), "external_release_bind")
+        release = current or next((p.stem for p in active_envs), None)
+        if pending := pending_rollback():
+            release = pending["candidate"]
+        if rolling_mode:
+            if any(c["State"]["Running"] for c in selected):
+                if abort:
+                    for item in selected:
+                        if item["State"]["Running"]:
+                            docker("stop", item["Id"])
+                else:
+                    drain_stop(args.drain_timeout)
+            elif selected and not abort:
+                check(args.force_when_stopped or bool(session.get("drained_stop")), "stopped_confirmation_required")
+            if selected or any(scoped(n) for n in networks):
+                check(release is not None, "missing_session_release")
+                compose_rolling(release, "down", profiles=(*SLOTS, "ingress-upgrade", "supervisor-upgrade"))
+        else:
+            if abort:
+                host = nas_container(selected)
+                if host and host["State"]["Running"]:
+                    drain_host(release, host, args.drain_timeout)
+            elif any(c["State"]["Running"] for c in selected):
+                # Keep a verified stopped receipt if removing the stack fails and needs a retry.
+                drain_stop(args.drain_timeout)
+            else:
+                ensure_drained(release, selected, allow_stopped=args.force_when_stopped, timeout=args.drain_timeout,
+                               removing=True)
+            if selected or any(scoped(n) for n in networks):
+                check(release is not None, "missing_session_release")
+                require_host_stopped()
+                compose(release, "down")
+        containers, networks = resources()
+        assert_ownership(containers, networks)
+        check(not any(scoped(obj) for obj in containers + networks), "project_resources_remain")
+        _, post_binds = release_refs(active_envs)
+        post_mounts = read_mounts()
+        check(not any(paths_overlap(item, other, post_mounts) for item in owned_roots() for other in post_binds), "external_release_bind")
+        owned_images = {k for k, v in session["imported_images"].items() if not v.get("removed")}
+        images = removable(owned_images, refs, managed=False)
+        remove_images(images)
+        remaining = sorted(owned_images & image_ids())
+        facts.update(removed_images=images, retained_images=remaining, baseline_restored=False)
+        check(not remaining, "session_images_still_referenced")
+        for name in binds_to_clean:
+            target = bind_path(name)
+            rmtree_same_dev(target, expected_identity=session["created_dirs"][name])
+        for path in root.iterdir():
+            path.unlink()
+        root.rmdir()
+        marker.unlink()
+        facts.update(removed_root=not root.exists() and not volume_root.exists()
+                     and (scratch_root is None or not scratch_root.exists()),
+                     remaining_containers=0, remaining_networks=0, baseline_restored=True)
+
+
+def is_rolling_stack():
+    return bool((session and session.get("rolling")) or (root / "compose.rolling.yaml").is_file())
+
+
+def active_slot_pointer():
+    path = root / ACTIVE_SLOT_FILE
+    if not path.exists():
+        return None
+    check(not path.is_symlink() and path.is_file(), "invalid_active_slot")
+    slot = path.read_text().strip()
+    check(slot in SLOTS, "invalid_active_slot")
+    return slot
+
+
+def other_slot(slot):
+    check(slot in SLOTS, "invalid_active_slot")
+    return "green" if slot == "blue" else "blue"
+
+
+def slot_service(slot):
+    check(slot in SLOTS, "invalid_active_slot")
+    return "nas-" + slot
+
+
+def compose_rolling(release, *args, deadline=None, override=None, profiles=()):
+    path = env_path(release)
+    values = read_env(path)
+    check(values["COMPOSE_PROJECT_NAME"] == project, "wrong_release_project")
+    compose_path = root / "compose.rolling.yaml"
+    check(compose_path.is_file() and not compose_path.is_symlink(), "rolling_compose_required")
+    compose_bytes = compose_path.read_bytes()
+    if session and session.get("rolling_compose_sha256"):
+        check(hashlib.sha256(compose_bytes).hexdigest() == session["rolling_compose_sha256"], "compose_file_changed")
+    bind_keys = ("PG_ROOT", "CONFIG_ROOT", "INPUT_ROOT", "PLUGIN_ROOT", "VOLUME_ROOT",
+                 "SCRATCH_ROOT", "SLOTS_ROOT", "CLIENT_SOCKETS_ROOT")
+    for key in bind_keys:
+        if key in ("SCRATCH_ROOT", "SLOTS_ROOT", "CLIENT_SOCKETS_ROOT") and key not in values:
+            if key == "SCRATCH_ROOT" and scratch_root is None:
+                continue
+            check(False, "missing_release_bind")
+        bind = safe_root(values[key])
+        if session:
+            if key == "PLUGIN_ROOT":
+                check(bind == root / "plugins" or (bind.parent.parent == root / "releases" and bind.name == "plugins"),
+                      "foreign_plugin_root")
+            elif key == "VOLUME_ROOT":
+                check(bind == volume_root, "foreign_release_bind")
+            elif key == "SCRATCH_ROOT":
+                check(scratch_root is not None and bind == scratch_root, "foreign_release_bind")
+            elif key == "SLOTS_ROOT":
+                check(bind == root / "slots", "foreign_release_bind")
+            elif key == "CLIENT_SOCKETS_ROOT":
+                check(bind == root / "client-sockets", "foreign_release_bind")
+            else:
+                check(bind == root / key.split("_")[0].lower(), "foreign_release_bind")
+    if session:
+        check(values.get("TROVE_SESSION_ID") == session["session"] and
+              values.get("TROVE_EPHEMERAL") == str(session["ephemeral"]).lower(), "wrong_release_session")
+    files = ["-f", compose_path]
+    if session and (history := history_binding(root)):
+        directory = safe_root(history["ops"])
+        check(object_identity(directory) == history["ops_identity"], "history_ops_identity_changed")
+        override_path = root / "config" / "history.compose.json"
+        check(not override_path.is_symlink() and override_path.read_bytes() == history_override(directory),
+              "history_compose_changed")
+        files.extend(("-f", override_path))
+    stdin = None
+    if override is not None:
+        files.extend(("-f", "-"))
+        stdin = (json.dumps(override) + "\n").encode()
+    prof_args = []
+    for prof in profiles:
+        prof_args.extend(("--profile", prof))
+    return docker("compose", "--project-name", project, "--env-file", path, *files, *prof_args, *args,
+                  stdin=stdin, timeout=time_left(deadline, "startup_timeout"))
+
+
+def rolling_containers(deadline=None):
+    containers, networks = resources(deadline)
+    verified = assert_ownership(containers, networks) or []
+    return [c for c in containers if scoped(c)], verified
+
+
+def service_container(selected, service):
+    found = []
+    for item in selected:
+        svc = labels(item).get("com.docker.compose.service")
+        check(svc in (*ROLLING_SERVICES, "nas") and not item["State"].get("Restarting"), "unexpected_service_state")
+        if svc == service:
+            found.append(item)
+    check(len(found) <= 1, "ambiguous_host")
+    return found[0] if found else None
+
+
+def rollout_exec(cid, *args, timeout=None):
+    raw = docker("exec", cid, "trove-nas", "--config", "/config/nas.json", "rollout", *map(str, args), timeout=timeout)
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        raise Refused("invalid_rollout_response") from None
+    check(isinstance(data, dict), "invalid_rollout_response")
+    return data
+
+
+def validate_host_status(data, expected_slot=None):
+    error = "invalid_host_status"
+    check(isinstance(data, dict), error)
+    check(data.get("slot") in SLOTS and (expected_slot is None or data["slot"] == expected_slot), error)
+    check(data.get("role") in ("active", "standby", "demoted"), error)
+    check(type(data.get("holds_root_lock")) is bool, error)
+    check(type(data.get("writer_epoch")) is int and data["writer_epoch"] >= 0, error)
+    check(isinstance(data.get("instance_id"), str) and bool(data["instance_id"]), error)
+    check(isinstance(data.get("build_digest"), str) and bool(data["build_digest"]), error)
+    check(type(data.get("pid")) is int and data["pid"] > 0, error)
+    if "standby_ready" in data or data["role"] == "standby":
+        check(type(data.get("standby_ready")) is bool, error)
+    return data
+
+
+def validate_transfer_status(data):
+    check(isinstance(data, dict) and type(data.get("active_transfers")) is int and data["active_transfers"] >= 0,
+          "invalid_transfer_status")
+    return data
+
+
+def cleanup_candidate_container(cid):
+    if not cid:
+        return
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        docker("update", "--restart=no", cid, timeout=5)
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        docker("stop", "-t", "5", cid, timeout=15)
+    with contextlib.suppress(OSError, subprocess.SubprocessError):
+        docker("rm", "-f", cid, timeout=10)
+
+
+def slot_selected_plugins(cid, deadline=None):
+    selected, companions = [], {}
+    result = rollout_exec(cid, "plugin-status", timeout=time_left(deadline, "startup_timeout"))
+    check(isinstance(result.get("versions"), list), "invalid_plugin_rollout_response")
+    for row in result["versions"]:
+        key = row["plugin_id"], row["artifact"]
+        version = row["release"]
+        if version:
+            rows, files = verify_plugins_tree(root / "plugins/versions" / version, version)
+            check((rows[0]["plugin_id"], rows[0]["artifact"]) == key, "plugin_handshake_mismatch")
+            if row["current"]:
+                companions.update(files)
+        if row["current"]:
+            selected.append((*key, version))
+    return sorted(selected), companions
+
+
+def slot_plugin_list(cid, deadline=None):
+    raw = docker("exec", cid, "trove", "--socket", "/volume/library/management.sock", "plugin", "list",
+                 timeout=time_left(deadline, "startup_timeout"))
+    return [(p.get("pluginId", p.get("plugin_id")), p["artifact"]) for p in json.loads(raw).get("plugins", [])]
+
+
+def prove_old_demoted(old_host, old_status, timeout):
+    cid = old_host["Id"]
+    old_slot = old_status["slot"]
+
+    def is_exit_proven():
+        try:
+            cur = inspect_host(old_host, timeout=5)
+        except Exception:
+            return False
+        st = cur["State"]
+        return st.get("Running") is False and st.get("Status") == "exited" and restart_policy(cur) == "no"
+
+    def try_resume():
+        with contextlib.suppress(OSError, subprocess.SubprocessError, Refused):
+            cur = inspect_host(old_host, timeout=5)
+            if cur["State"].get("Running"):
+                rollout_exec(cid, "host-resume", timeout=5)
+                facts["old_slot_resumed"] = True
+
+    try:
+        reply = rollout_exec(cid, "host-handoff-prepare", int(timeout * 1000), timeout=timeout)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, Refused):
+        if is_exit_proven():
+            return {"role": "exited", "holds_root_lock": False, "writer_epoch": old_status["writer_epoch"],
+                    "instance_id": old_status["instance_id"], "slot": old_slot}
+        try_resume()
+        return None
+    if not (reply.get("role") == "demoted" and reply.get("holds_root_lock") is False
+            and reply.get("writer_epoch") == old_status["writer_epoch"]
+            and reply.get("instance_id") == old_status["instance_id"]):
+        try_resume()
+        return None
+    # Strictly re-check host-status to prove lock release before promoting candidate.
+    try:
+        recheck = validate_host_status(rollout_exec(cid, "host-status", timeout=min(10, timeout)), old_slot)
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, Refused):
+        if is_exit_proven():
+            return reply
+        try_resume()
+        return None
+    if not (recheck["role"] == "demoted" and recheck["holds_root_lock"] is False
+            and recheck["writer_epoch"] == old_status["writer_epoch"]
+            and recheck["instance_id"] == old_status["instance_id"]):
+        try_resume()
+        return None
+    return recheck
+
+
+def isolate_failed_candidate(cand_host, cand_slot, last_epoch, last_holder_id, deadline):
+    cid = cand_host["Id"]
+    cur = inspect_host(cand_host, timeout=min(5, time_left(deadline, "rollback_timeout")))
+    if not cur["State"].get("Running"):
+        check(cur["State"].get("Status") == "exited" and restart_policy(cur) == "no", "candidate_isolation_failed")
+        return last_epoch, last_holder_id
+    update_policy(cid, "no", min(5, time_left(deadline, "rollback_timeout")))
+    demoted = False
+    with contextlib.suppress(subprocess.CalledProcessError, subprocess.TimeoutExpired, Refused):
+        resp = rollout_exec(cid, "host-demote", timeout=min(10, time_left(deadline, "rollback_timeout")))
+        if type(resp.get("writer_epoch")) is int and resp["writer_epoch"] > last_epoch:
+            last_epoch = resp["writer_epoch"]
+            if isinstance(resp.get("instance_id"), str) and resp["instance_id"]:
+                last_holder_id = resp["instance_id"]
+        if resp.get("role") == "demoted" and resp.get("holds_root_lock") is False:
+            recheck = validate_host_status(
+                rollout_exec(cid, "host-status", timeout=min(5, time_left(deadline, "rollback_timeout"))), cand_slot)
+            if recheck["writer_epoch"] > last_epoch:
+                last_epoch = recheck["writer_epoch"]
+                last_holder_id = recheck["instance_id"]
+            if recheck["role"] == "demoted" and recheck["holds_root_lock"] is False:
+                demoted = True
+    if not demoted:
+        with contextlib.suppress(subprocess.CalledProcessError, subprocess.TimeoutExpired):
+            docker("stop", "-t", "5", cid, timeout=min(15, time_left(deadline, "rollback_timeout")))
+        while True:
+            cur = inspect_host(cand_host, timeout=min(5, time_left(deadline, "rollback_timeout")))
+            if not cur["State"].get("Running") and cur["State"].get("Status") == "exited" and restart_policy(cur) == "no":
+                break
+            time.sleep(min(0.25, time_left(deadline, "rollback_timeout")))
+    return last_epoch, last_holder_id
+
+
+def verify_promoted_slot(cand_host, expected_slot, expected_epoch, expected_digest, old_pid, old_instance_id,
+                         expected_plugins, values, active_companions, deadline):
+    cid = cand_host["Id"]
+    try:
+        docker("exec", cid, "/usr/local/bin/trove-healthcheck", timeout=time_left(deadline, "startup_timeout"))
+    except subprocess.CalledProcessError:
+        raise Refused("candidate_healthcheck_failed") from None
+    cur = inspect_host(cand_host, timeout=time_left(deadline, "startup_timeout"))
+    check(cur["State"]["Running"] and cur["Image"] == image_id(values["NAS_IMAGE"]), "service_image_mismatch")
+    status = validate_host_status(
+        rollout_exec(cid, "host-status", timeout=time_left(deadline, "startup_timeout")), expected_slot)
+    check(status["role"] == "active" and status["holds_root_lock"] is True
+          and status["writer_epoch"] == expected_epoch and status["build_digest"] == expected_digest,
+          "post_promote_status_mismatch")
+    if old_pid is not None:
+        check(status["pid"] != old_pid, "post_promote_pid_unchanged")
+    if old_instance_id is not None:
+        check(status["instance_id"] != old_instance_id, "post_promote_instance_unchanged")
+    verify = values.get("VERIFY_PLUGINS_MANIFEST", os.environ.get("VERIFY_PLUGINS_MANIFEST", ""))
+    if session or (verify and verify not in ("false", "0")):
+        if session:
+            active, selected_companions = slot_selected_plugins(cid, deadline)
+            if not pointer("current"):
+                initial = json.loads((root / "plugins/plugins.json").read_text())["plugins"]
+                expected_plugins = sorted((p["plugin_id"], p["artifact"], "") for p in initial)
+            check(expected_plugins is None or active == expected_plugins, "plugin_handshake_mismatch")
+            expect = [(name, artifact) for name, artifact, _ in active]
+            baseline = {name for name, _, version in active if not version}
+            active_companions = {name: sha for name, sha in active_companions.items() if name in baseline}
+            active_companions.update(selected_companions)
+        else:
+            path = (Path(values["PLUGIN_ROOT"]) / "plugins.json" if verify in ("1", "true") else Path(verify))
+            expect = [(p["plugin_id"], p["artifact"]) for p in json.loads(path.read_text())["plugins"]]
+        found = slot_plugin_list(cid, deadline)
+        check(sorted(expect) == sorted(found), "plugin_handshake_mismatch")
+    transfers = validate_transfer_status(
+        rollout_exec(cid, "transfer-status", timeout=time_left(deadline, "startup_timeout")))
+    return status, transfers, active_companions
+
+
+def rollback_after_handoff(old_release, old_host, old_slot, cand_host, cand_slot, ingress_host,
+                           last_epoch, last_holder_id, expected_plugins, old_values, before_analyzers):
+    rb_deadline = time.monotonic() + ROLLBACK_TIMEOUT
+    facts["rolled_back"] = False
+    # Step 1: Isolate failed candidate so dual-write is strictly impossible.
+    last_epoch, last_holder_id = isolate_failed_candidate(cand_host, cand_slot, last_epoch, last_holder_id, rb_deadline)
+    # Step 2: Re-promote preserved previous slot at strictly monotonic epoch + 1 (preserving PG+CAS writes).
+    old_cur = inspect_host(old_host, timeout=min(5, time_left(rb_deadline, "rollback_timeout")))
+    if not old_cur["State"].get("Running"):
+        old_svc = slot_service(old_slot)
+        override = {"services": {old_svc: {"image": old_values["NAS_IMAGE"], "restart": "unless-stopped",
+                                           "command": ["--config", "/config/nas.json", "run", "--slot", old_slot, "--standby"]}}}
+        compose_rolling(old_release, "up", "-d", "--no-deps", old_svc, deadline=rb_deadline,
+                        override=override, profiles=(old_slot,))
+        sel, _ = rolling_containers(rb_deadline)
+        old_host = service_container(sel, old_svc)
+        check(old_host and old_host["State"]["Running"], "rollback_host_start_failed")
+    restored = validate_host_status(rollout_exec(
+        old_host["Id"], "host-promote",
+        "--expected-prev-epoch", str(last_epoch),
+        "--previous-holder-id", last_holder_id,
+        timeout=min(HANDOFF_TIMEOUT, time_left(rb_deadline, "rollback_timeout")),
+    ), old_slot)
+    check(restored["role"] == "active" and restored["holds_root_lock"] is True
+          and restored["writer_epoch"] == last_epoch + 1, "rollback_promote_failed")
+    # Step 3: Switch ingress back to previous slot.
+    sw = rollout_exec(ingress_host["Id"], "ingress-switch", old_slot, "--hold-ms", "5000",
+                      timeout=min(HANDOFF_TIMEOUT, time_left(rb_deadline, "rollback_timeout")))
+    check(isinstance(sw, dict) and sw.get("active_slot") == old_slot, "rollback_ingress_switch_failed")
+    # Step 4: Verify health, status, plugins, and analyzer invariants on restored previous slot.
+    post, transfers, _ = verify_promoted_slot(
+        old_host, old_slot, last_epoch + 1, restored["build_digest"], None, None,
+        expected_plugins, old_values, {}, rb_deadline,
+    )
+    update_policy(old_host["Id"], "unless-stopped", min(5, time_left(rb_deadline, "rollback_timeout")))
+    cleanup_candidate_container(cand_host["Id"])
+    if (root / PENDING_ROLLBACK).exists():
+        (root / PENDING_ROLLBACK).unlink()
+        with history_dir(root) as fd:
+            os.fsync(fd)
+    _, after_analyzers = rolling_containers(rb_deadline)
+    verify_analyzers_unchanged(before_analyzers, after_analyzers)
+    record_analyzer_facts(after_analyzers)
+    facts.update(
+        rolled_back=True,
+        rollback_release=old_release,
+        rollback_slot=old_slot,
+        rollback_epoch=post["writer_epoch"],
+        active_slot=old_slot,
+        writer_epoch=post["writer_epoch"],
+        build_digest=post["build_digest"],
+        pid=post["pid"],
+        instance_id=post["instance_id"],
+        transfers=transfers,
+    )
+    facts.pop("pending_rollback", None)
+    return post
+
+
+def drain_old_slot_and_stop(old_host, old_slot):
+    deadline = time.monotonic() + DRAIN_GRACE
+    cid = old_host["Id"]
+    while True:
+        with contextlib.suppress(OSError, subprocess.SubprocessError, Refused):
+            cur = inspect_host(old_host, timeout=5)
+            if not cur["State"].get("Running"):
+                return
+            st = rollout_exec(cid, "host-status", timeout=5)
+            if st.get("inflight_requests", 0) == 0 and st.get("active_connections", 0) == 0:
+                break
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(min(0.5, max(0.0, deadline - time.monotonic())))
+    update_policy(cid, "no", 5)
+    with contextlib.suppress(subprocess.CalledProcessError, subprocess.TimeoutExpired):
+        docker("stop", "-t", str(DRAIN_GRACE), cid, timeout=DRAIN_GRACE + 10)
+
+
+def rolling_deploy(release, rollback=False, drain_timeout=DEFAULT_DRAIN_TIMEOUT):
+    check(not pending_rollback(), "rollback_required")
+    check(is_rolling_stack(), "rolling_compose_required")
+    old = pointer("current")
+    previous = pointer("previous")
+    values = read_env(env_path(release))
+    base = values.get("BASE_RELEASE")
+    if not rollback and old != release and base is not None:
+        check((old or "") == base, "current_release_changed")
+    prepared = prepare_release(release, values)
+    target_owner = prepared[2]
+    original = prepare_release(old, read_env(env_path(old))) if old else prepared
+    if old and session and original[2] != target_owner:
+        with managed_analyzer_policy(False):
+            assert_ownership(*resources())
+        raise Refused("rolling_owner_change_unsupported")
+    owner = original[2] if (old and session) else target_owner
+    check_release_scratch(values, owner, check_space=not rollback)
+
+    with managed_analyzer_policy(True):
+        selected, before_analyzers = rolling_containers()
+        record_analyzer_facts(before_analyzers)
+
+        # Initial start on an empty rolling stack: start pg, worker-supervisor, nas-blue, ingress.
+        if old is None:
+            init_slot = "blue"
+            deadline = time.monotonic() + WARMUP_TIMEOUT
+            if session:
+                session["admission_started"] = True
+                save_session()
+            compose_rolling(release, "up", "-d", "--wait", "--wait-timeout", str(WARMUP_TIMEOUT),
+                            deadline=deadline, profiles=(init_slot,))
+            sel, post_analyzers = rolling_containers(deadline)
+            verify_analyzers_unchanged(before_analyzers, post_analyzers)
+            host = service_container(sel, slot_service(init_slot))
+            ingress = service_container(sel, "ingress")
+            check(host and host["State"]["Running"] and ingress and ingress["State"]["Running"], "unexpected_service_state")
+            status = validate_host_status(rollout_exec(host["Id"], "host-status", timeout=time_left(deadline, "startup_timeout")), init_slot)
+            post, transfers, active_companions = verify_promoted_slot(
+                host, init_slot, status["writer_epoch"], status["build_digest"], None, None,
+                None, values, prepared[1], deadline,
+            )
+            write(root / "current", release + "\n", replace=True)
+            write(root / ACTIVE_SLOT_FILE, init_slot + "\n", replace=True)
+            with history_dir(root) as fd:
+                os.fsync(fd)
+            facts.update(
+                release=release, active_slot=init_slot, writer_epoch=post["writer_epoch"],
+                build_digest=post["build_digest"], pid=post["pid"], instance_id=post["instance_id"],
+                nas_image=values["NAS_IMAGE"], rolled_back=False, companions=active_companions,
+                transfers=transfers,
+            )
+            return
+
+        # Step 1: Preflight active slot inspection.
+        old_slot = active_slot_pointer()
+        if old_slot is None:
+            running_slots = [s for s in SLOTS if (c := service_container(selected, slot_service(s))) and c["State"]["Running"]]
+            check(len(running_slots) == 1, "ambiguous_host")
+            old_slot = running_slots[0]
+        candidate_slot = other_slot(old_slot)
+        old_values = original[0]
+        old_host = service_container(selected, slot_service(old_slot))
+        pg_host = service_container(selected, "pg")
+        ingress_host = service_container(selected, "ingress")
+        check(old_host and old_host["State"]["Running"] and old_host["Image"] == image_id(old_values["NAS_IMAGE"]),
+              "service_image_mismatch")
+        check(pg_host and pg_host["State"]["Running"] and ingress_host and ingress_host["State"]["Running"],
+              "unexpected_service_state")
+        existing_cand = service_container(selected, slot_service(candidate_slot))
+        check(not existing_cand or not existing_cand["State"]["Running"], "candidate_slot_busy")
+        old_status = validate_host_status(
+            rollout_exec(old_host["Id"], "host-status", timeout=HANDOFF_TIMEOUT), old_slot)
+        check(old_status["role"] == "active" and old_status["holds_root_lock"] is True, "active_slot_not_writer")
+        old_epoch = old_status["writer_epoch"]
+        old_instance_id = old_status["instance_id"]
+        old_build_digest = old_status["build_digest"]
+        old_pid = old_status["pid"]
+        expected_plugins = None
+        if session:
+            expected_plugins, _ = slot_selected_plugins(old_host["Id"])
+
+        # Step 2: Standby warmup on inactive slot (read-only, zero writes, restart=no).
+        started = time.monotonic()
+        warmup_deadline = started + WARMUP_TIMEOUT
+        cand_service = slot_service(candidate_slot)
+        cand_override = {"services": {cand_service: {
+            "image": values["NAS_IMAGE"], "restart": "no",
+            "command": ["--config", "/config/nas.json", "run", "--slot", candidate_slot, "--standby"],
+        }}}
+        cand_host = None
+        cand_status = None
+        try:
+            compose_rolling(release, "up", "-d", "--no-deps", "--force-recreate", cand_service,
+                            deadline=warmup_deadline, override=cand_override, profiles=(candidate_slot,))
+            sel_now, cur_analyzers = rolling_containers(warmup_deadline)
+            verify_analyzers_unchanged(before_analyzers, cur_analyzers)
+            cand_host = service_container(sel_now, cand_service)
+            check(cand_host and cand_host["State"]["Running"] and cand_host["Image"] == values["NAS_IMAGE"]
+                  and restart_policy(cand_host) == "no", "candidate_warmup_failed")
+            while True:
+                cur_cand = inspect_host(cand_host, timeout=min(5, time_left(warmup_deadline, "warmup_timeout")))
+                check(cur_cand["State"]["Running"], "candidate_warmup_failed")
+                try:
+                    cand_status = validate_host_status(
+                        rollout_exec(cand_host["Id"], "host-status", timeout=min(5, time_left(warmup_deadline, "warmup_timeout"))),
+                        candidate_slot,
+                    )
+                except (subprocess.CalledProcessError, Refused) as err:
+                    if isinstance(err, Refused) and str(err) == "warmup_timeout":
+                        raise
+                    cand_status = None
+                if cand_status is not None:
+                    check(cand_status["role"] == "standby" and cand_status["holds_root_lock"] is False,
+                          "standby_lock_violation")
+                    check(cand_status["instance_id"] != old_instance_id, "invalid_host_status")
+                    if cand_status["standby_ready"] is True:
+                        break
+                time.sleep(min(0.5, time_left(warmup_deadline, "warmup_timeout")))
+        except BaseException as exc:
+            # Pre-handoff failure: stop & remove candidate; active slot was NEVER paused or touched.
+            if cand_host is not None:
+                cleanup_candidate_container(cand_host["Id"])
+            else:
+                with contextlib.suppress(Exception):
+                    sel_err, _ = rolling_containers()
+                    if orphan := service_container(sel_err, cand_service):
+                        cleanup_candidate_container(orphan["Id"])
+            facts.update(phase="warmup", active_slot=old_slot, rolled_back=False,
+                         candidate_cleaned=True, old_host_untouched=True)
+            if isinstance(exc, subprocess.TimeoutExpired):
+                raise Refused("warmup_timeout") from None
+            raise
+
+        # Step 3: Handoff Prepare (quiesce & demote old) + Strict Safety Gate!
+        sel_pre, pre_analyzers = rolling_containers()
+        verify_analyzers_unchanged(before_analyzers, pre_analyzers)
+        inspect_host(old_host, timeout=5)
+        inspect_host(cand_host, timeout=5)
+        demoted = prove_old_demoted(old_host, old_status, HANDOFF_TIMEOUT)
+        if demoted is None:
+            cleanup_candidate_container(cand_host["Id"])
+            facts.update(phase="handoff_prepare", alert="old_writer_unproven", candidate_promoted=False,
+                         active_slot=old_slot, rolled_back=False, old_slot_preserved=True)
+            raise Refused("old_writer_unproven")
+
+        # Step 4: Record pending rollback & Atomic Promote Candidate!
+        pending = dict(
+            mode="rolling",
+            session=session["session"] if session else None,
+            base=old, previous=previous, candidate=release,
+            candidate_env=sha256_file(env_path(release)),
+            base_env=sha256_file(env_path(old)),
+            image=values["NAS_IMAGE"], owner=list(target_owner),
+            container=cand_host["Id"], started=cand_host["State"]["StartedAt"],
+            plugins=expected_plugins,
+            prev_slot=old_slot, candidate_slot=candidate_slot,
+            prev_epoch=old_epoch, prev_instance_id=old_instance_id,
+            prev_container=old_host["Id"], prev_started=old_host["State"]["StartedAt"],
+            prev_image=old_host["Image"],
+        )
+        write(root / PENDING_ROLLBACK, json.dumps(pending), replace=True)
+        with history_dir(root) as fd:
+            os.fsync(fd)
+        facts["pending_rollback"] = release
+
+        last_epoch = old_epoch
+        last_holder_id = old_instance_id
+        try:
+            promoted = validate_host_status(rollout_exec(
+                cand_host["Id"], "host-promote",
+                "--expected-prev-epoch", str(old_epoch),
+                "--previous-holder-id", old_instance_id,
+                timeout=HANDOFF_TIMEOUT,
+            ), candidate_slot)
+            check(promoted["role"] == "active" and promoted["holds_root_lock"] is True
+                  and promoted["writer_epoch"] == old_epoch + 1
+                  and promoted["instance_id"] == cand_status["instance_id"]
+                  and promoted["build_digest"] == cand_status["build_digest"]
+                  and promoted["pid"] == cand_status["pid"], "candidate_promote_failed")
+            last_epoch = promoted["writer_epoch"]
+            last_holder_id = promoted["instance_id"]
+
+            # Step 5: Ingress Cutover & Post-Promote Verification!
+            sw = rollout_exec(ingress_host["Id"], "ingress-switch", candidate_slot, "--hold-ms", "5000",
+                              timeout=HANDOFF_TIMEOUT)
+            check(isinstance(sw, dict) and sw.get("active_slot") == candidate_slot, "ingress_switch_failed")
+
+            verify_deadline = time.monotonic() + HANDOFF_TIMEOUT
+            post, transfers, active_companions = verify_promoted_slot(
+                cand_host, candidate_slot, old_epoch + 1, promoted["build_digest"],
+                old_pid, old_instance_id, expected_plugins, values, prepared[1], verify_deadline,
+            )
+            _, post_analyzers = rolling_containers(verify_deadline)
+            verify_analyzers_unchanged(before_analyzers, post_analyzers)
+
+            update_policy(cand_host["Id"], "unless-stopped", min(5, time_left(verify_deadline, "startup_timeout")))
+            check(restart_policy(inspect_host(cand_host, timeout=5)) == "unless-stopped",
+                  "startup_restart_policy_mismatch")
+
+            if old != release:
+                write(root / "previous", old + "\n", replace=True)
+            write(root / "current", release + "\n", replace=True)
+            write(root / ACTIVE_SLOT_FILE, candidate_slot + "\n", replace=True)
+            (root / PENDING_ROLLBACK).unlink()
+            with history_dir(root) as fd:
+                os.fsync(fd)
+            facts.pop("pending_rollback", None)
+        except Exception:
+            # Step 6: Automatic Post-Handoff Rollback!
+            rollback_after_handoff(
+                old, old_host, old_slot, cand_host, candidate_slot, ingress_host,
+                last_epoch, last_holder_id, expected_plugins, old_values, before_analyzers,
+            )
+            raise
+
+        # Post-commit bounded drain grace & stop old slot (preserving image & release for rollback).
+        drain_old_slot_and_stop(old_host, old_slot)
+        _, final_analyzers = rolling_containers()
+        verify_analyzers_unchanged(before_analyzers, final_analyzers)
+        record_analyzer_facts(final_analyzers)
+        facts.update(
+            release=release, previous_release=old, active_slot=candidate_slot, previous_slot=old_slot,
+            writer_epoch=post["writer_epoch"], previous_epoch=old_epoch,
+            build_digest=post["build_digest"], previous_build_digest=old_build_digest,
+            pid=post["pid"], previous_pid=old_pid,
+            instance_id=post["instance_id"], previous_instance_id=old_instance_id,
+            nas_image=values["NAS_IMAGE"], rolled_back=False,
+            companions=active_companions, transfers=transfers,
+            handshake_elapsed_s=round(time.monotonic() - started, 3),
+        )
+
+
+def rolling_rollback(drain_timeout=DEFAULT_DRAIN_TIMEOUT):
+    check(is_rolling_stack(), "rolling_compose_required")
+    pending = pending_rollback()
+    if pending:
+        check(pending.get("mode") == "rolling", "invalid_pending_rollback")
+        with managed_analyzer_policy(True):
+            selected, before_analyzers = rolling_containers()
+            record_analyzer_facts(before_analyzers)
+            old_release = pending["base"]
+            old_slot = pending["prev_slot"]
+            cand_slot = pending["candidate_slot"]
+            old_values = read_env(env_path(old_release))
+            cand_host = service_container(selected, slot_service(cand_slot))
+            check(cand_host and cand_host["Id"] == pending["container"], "pending_host_changed")
+            old_host = service_container(selected, slot_service(old_slot))
+            check(old_host is not None, "missing_previous_slot")
+            ingress_host = service_container(selected, "ingress")
+            check(ingress_host and ingress_host["State"]["Running"], "unexpected_service_state")
+            expected = pending.get("plugins")
+            rollback_after_handoff(
+                old_release, old_host, old_slot, cand_host, cand_slot, ingress_host,
+                pending["prev_epoch"], pending["prev_instance_id"],
+                [tuple(k) for k in expected] if expected is not None else None,
+                old_values, before_analyzers,
+            )
+            facts["release"] = old_release
+            return
+    target = pointer("previous")
+    check(target is not None, "missing_previous_release")
+    rolling_deploy(target, rollback=True, drain_timeout=drain_timeout)
+
+
+def ingress_upgrade(target_image=None, drain_timeout=DEFAULT_DRAIN_TIMEOUT):
+    check(is_rolling_stack(), "rolling_compose_required")
+    check(not pending_rollback(), "rollback_required")
     current = pointer("current")
-    if abort:
-        check(not current and args.session == session["session"], "cold_cleanup_refused")
-        check(session["ephemeral"] or session.get("admission_started") is False, "persistent_host_started")
-    guard_tree(root)
-    if volume_root != root / "volume":
-        guard_tree(volume_root)
-    if scratch_root is not None and scratch_root != default_scratch_root():
-        guard_tree(scratch_root)
-    binds_to_clean = active_binds()
-    root_bind_names = {bind_path(name).name for name in binds_to_clean if bind_path(name).parent == root}
-    allowed = {*root_bind_names, "deploy", "compose.yaml", "session-manifest.json", ".deploy.lock", "current", "previous",
-               PENDING_ROLLBACK}
-    check(all(path.name in allowed for path in root.iterdir()), "unknown_session_files")
-    containers, networks = resources()
-    assert_ownership(containers, networks)
-    selected = [c for c in containers if scoped(c)]
-    active_envs = [p for p in (root / "releases").glob("*.env") if p.is_file()]
-    refs, binds = release_refs(active_envs)
-    mounts = read_mounts()
-    check(not any(paths_overlap(item, other, mounts) for item in owned_roots() for other in binds), "external_release_bind")
-    release = current or next((p.stem for p in active_envs), None)
-    if pending := pending_rollback():
-        release = pending["candidate"]
-    if abort:
-        host = nas_container(selected)
-        if host and host["State"]["Running"]:
-            drain_host(release, host, args.drain_timeout)
-    elif any(c["State"]["Running"] for c in selected):
-        # Keep a verified stopped receipt if removing the stack fails and needs a retry.
-        drain_stop(args.drain_timeout)
-    else:
-        ensure_drained(release, selected, allow_stopped=args.force_when_stopped, timeout=args.drain_timeout,
-                       removing=True)
-    if selected or any(scoped(n) for n in networks):
-        check(release is not None, "missing_session_release")
-        require_host_stopped()
-        compose(release, "down")
-    containers, networks = resources()
-    assert_ownership(containers, networks)
-    check(not any(scoped(obj) for obj in containers + networks), "project_resources_remain")
-    _, post_binds = release_refs(active_envs)
-    post_mounts = read_mounts()
-    check(not any(paths_overlap(item, other, post_mounts) for item in owned_roots() for other in post_binds), "external_release_bind")
-    owned_images = {k for k, v in session["imported_images"].items() if not v.get("removed")}
-    images = removable(owned_images, refs, managed=False)
-    remove_images(images)
-    remaining = sorted(owned_images & image_ids())
-    facts.update(removed_images=images, retained_images=remaining, baseline_restored=False)
-    check(not remaining, "session_images_still_referenced")
-    for name in binds_to_clean:
-        target = bind_path(name)
-        rmtree_same_dev(target, expected_identity=session["created_dirs"][name])
-    for path in root.iterdir():
-        path.unlink()
-    root.rmdir()
-    marker.unlink()
-    facts.update(removed_root=not root.exists() and not volume_root.exists()
-                 and (scratch_root is None or not scratch_root.exists()),
-                 remaining_containers=0, remaining_networks=0, baseline_restored=True)
+    check(current is not None, "missing_session_release")
+    values = read_env(env_path(current))
+    img = image_id(target_image or values.get("INGRESS_IMAGE") or values["NAS_IMAGE"])
+    check(docker("image", "inspect", "--format", "{{.Id}}", img).decode().strip() == img, "image_identity_mismatch")
+
+    with managed_analyzer_policy(True):
+        selected, before_analyzers = rolling_containers()
+        record_analyzer_facts(before_analyzers)
+        old_ingress = service_container(selected, "ingress")
+        check(old_ingress and old_ingress["State"]["Running"], "unexpected_service_state")
+        old_status = rollout_exec(old_ingress["Id"], "ingress-status", timeout=HANDOFF_TIMEOUT)
+        expected_slot = old_status.get("active_slot") or active_slot_pointer()
+        check(expected_slot in SLOTS, "invalid_active_slot")
+
+        deadline = time.monotonic() + WARMUP_TIMEOUT
+        override = {"services": {"ingress-next": {"image": img, "restart": "no"}}}
+        next_ingress = None
+        try:
+            compose_rolling(current, "up", "-d", "--no-deps", "--force-recreate", "ingress-next",
+                            deadline=deadline, override=override, profiles=("ingress-upgrade",))
+            sel_now, cur_analyzers = rolling_containers(deadline)
+            verify_analyzers_unchanged(before_analyzers, cur_analyzers)
+            next_ingress = service_container(sel_now, "ingress-next")
+            check(next_ingress and next_ingress["State"]["Running"] and next_ingress["Image"] == img,
+                  "ingress_upgrade_failed")
+            handoff = rollout_exec(old_ingress["Id"], "ingress-handoff", timeout=HANDOFF_TIMEOUT)
+            check(handoff.get("handed_off") is True and handoff.get("fd_transferred") is not False,
+                  "ingress_handoff_failed")
+            # Verify new ingress is healthy and serving the active slot.
+            verify_deadline = time.monotonic() + HANDOFF_TIMEOUT
+            while True:
+                status = rollout_exec(next_ingress["Id"], "ingress-status",
+                                      timeout=min(5, time_left(verify_deadline, "ingress_upgrade_unhealthy")))
+                if status.get("healthy") is True and status.get("active_slot") == expected_slot:
+                    break
+                time.sleep(min(0.5, time_left(verify_deadline, "ingress_upgrade_unhealthy")))
+            update_policy(next_ingress["Id"], "unless-stopped", 5)
+            check(restart_policy(inspect_host(next_ingress, timeout=5)) == "unless-stopped",
+                  "startup_restart_policy_mismatch")
+        except Exception:
+            if next_ingress is not None:
+                cleanup_candidate_container(next_ingress["Id"])
+            raise
+
+        # Drain and stop old ingress without dropping active connections.
+        drain_deadline = time.monotonic() + min(drain_timeout, DRAIN_GRACE)
+        while True:
+            with contextlib.suppress(OSError, subprocess.SubprocessError, Refused):
+                st = rollout_exec(old_ingress["Id"], "ingress-status", timeout=5)
+                if st.get("inflight", 0) == 0 and st.get("active_connections", 0) == 0:
+                    break
+            if time.monotonic() >= drain_deadline:
+                break
+            time.sleep(min(0.5, max(0.0, drain_deadline - time.monotonic())))
+        update_policy(old_ingress["Id"], "no", 5)
+        docker("stop", "-t", str(DRAIN_GRACE), old_ingress["Id"], timeout=DRAIN_GRACE + 10)
+        _, final_analyzers = rolling_containers()
+        verify_analyzers_unchanged(before_analyzers, final_analyzers)
+        record_analyzer_facts(final_analyzers)
+        facts.update(
+            upgraded="ingress", old_container=old_ingress["Id"], new_container=next_ingress["Id"],
+            image=img, active_slot=expected_slot, handoff=handoff, old_stopped=True,
+        )
+
+
+def worker_supervisor_upgrade(target_image=None, new_socket=None, drain_timeout=DEFAULT_DRAIN_TIMEOUT):
+    check(is_rolling_stack(), "rolling_compose_required")
+    check(not pending_rollback(), "rollback_required")
+    current = pointer("current")
+    check(current is not None, "missing_session_release")
+    values = read_env(env_path(current))
+    img = image_id(target_image or values.get("WORKER_SUPERVISOR_IMAGE") or values["NAS_IMAGE"])
+    check(docker("image", "inspect", "--format", "{{.Id}}", img).decode().strip() == img, "image_identity_mismatch")
+    sock = new_socket or f"/slots/worker-supervisor-{uuid.uuid4().hex[:8]}.sock"
+    sock_path = Path(sock)
+    check(sock_path.parent == Path("/slots") and str(sock_path) == sock
+          and bool(re.fullmatch(r"worker-supervisor[A-Za-z0-9_.-]{0,64}\.sock", sock_path.name)),
+          "invalid_supervisor_socket")
+
+    with managed_analyzer_policy(True):
+        selected, before_analyzers = rolling_containers()
+        record_analyzer_facts(before_analyzers)
+        old_sup = service_container(selected, "worker-supervisor")
+        check(old_sup and old_sup["State"]["Running"], "unexpected_service_state")
+        slot = active_slot_pointer()
+        if slot is None:
+            running_slots = [s for s in SLOTS if (c := service_container(selected, slot_service(s))) and c["State"]["Running"]]
+            check(len(running_slots) == 1, "ambiguous_host")
+            slot = running_slots[0]
+        active_host = service_container(selected, slot_service(slot))
+        check(active_host and active_host["State"]["Running"], "unexpected_service_state")
+
+        deadline = time.monotonic() + WARMUP_TIMEOUT
+        override = {"services": {"worker-supervisor-next": {
+            "image": img, "restart": "no",
+            "command": ["--config", "/config/nas.json", "worker-supervisor", "--socket", sock],
+        }}}
+        next_sup = None
+        try:
+            compose_rolling(current, "up", "-d", "--no-deps", "--force-recreate", "worker-supervisor-next",
+                            deadline=deadline, override=override, profiles=("supervisor-upgrade",))
+            sel_now, cur_analyzers = rolling_containers(deadline)
+            verify_analyzers_unchanged(before_analyzers, cur_analyzers)
+            next_sup = service_container(sel_now, "worker-supervisor-next")
+            check(next_sup and next_sup["State"]["Running"] and next_sup["Image"] == img,
+                  "worker_supervisor_warmup_failed")
+            ready = validate_transfer_status(
+                rollout_exec(next_sup["Id"], "transfer-status", timeout=min(10, time_left(deadline, "worker_supervisor_warmup_failed"))))
+            check(ready.get("healthy") is not False, "worker_supervisor_warmup_failed")
+            switched = rollout_exec(active_host["Id"], "worker-supervisor-switch", sock, timeout=HANDOFF_TIMEOUT)
+            check(switched.get("socket") == sock or switched.get("switched") is True,
+                  "worker_supervisor_switch_failed")
+            update_policy(next_sup["Id"], "unless-stopped", 5)
+            check(restart_policy(inspect_host(next_sup, timeout=5)) == "unless-stopped",
+                  "startup_restart_policy_mismatch")
+        except Exception:
+            if next_sup is not None:
+                cleanup_candidate_container(next_sup["Id"])
+            raise
+
+        # Poll old supervisor transfer-status until active_transfers == 0 before stopping it.
+        drain_deadline = time.monotonic() + drain_timeout
+        remaining = None
+        while True:
+            rem_s = drain_deadline - time.monotonic()
+            if rem_s <= 0:
+                facts.update(upgraded="worker-supervisor", old_container=old_sup["Id"], new_container=next_sup["Id"],
+                             new_socket=sock, old_drained=False, remaining_transfers=remaining)
+                raise Refused("worker_supervisor_drain_timeout")
+            st = validate_transfer_status(rollout_exec(old_sup["Id"], "transfer-status", timeout=min(5, rem_s)))
+            remaining = st["active_transfers"]
+            if remaining == 0:
+                break
+            rem_s = drain_deadline - time.monotonic()
+            if rem_s <= 0:
+                facts.update(upgraded="worker-supervisor", old_container=old_sup["Id"], new_container=next_sup["Id"],
+                             new_socket=sock, old_drained=False, remaining_transfers=remaining)
+                raise Refused("worker_supervisor_drain_timeout")
+            time.sleep(min(0.5, rem_s))
+        # Re-confirm zero active transfers before stop.
+        final_st = validate_transfer_status(rollout_exec(old_sup["Id"], "transfer-status", timeout=5))
+        check(final_st["active_transfers"] == 0, "worker_supervisor_drain_timeout")
+        update_policy(old_sup["Id"], "no", 5)
+        docker("stop", "-t", str(DRAIN_GRACE), old_sup["Id"], timeout=DRAIN_GRACE + 10)
+        _, final_analyzers = rolling_containers()
+        verify_analyzers_unchanged(before_analyzers, final_analyzers)
+        record_analyzer_facts(final_analyzers)
+        facts.update(
+            upgraded="worker-supervisor", old_container=old_sup["Id"], new_container=next_sup["Id"],
+            new_socket=sock, image=img, active_slot=slot, old_drained=True, old_stopped=True,
+        )
 
 
 def open_owned_dir(parent_fd, name, expected_dev=None, expected_uid=None):
@@ -2751,7 +3838,10 @@ def read_owned_file(dir_fd, name, expected_dev=None, expected_uid=None):
 
 
 def locked(action, args):
-    global session, project, marker, volume_root, scratch_root
+    global session, project, marker, volume_root, scratch_root, analyzer_image_flag
+    analyzer_image_flag = args.analyzer_image
+    if analyzer_image_flag is not None:
+        check(bool(re.fullmatch(r"sha256:[0-9a-f]{64}", analyzer_image_flag)), "unverified_analyzer_image")
     if action == "bootstrap":
         marker = registry / ("trove-nas-project." + project_name(args.project) + ".json")
         bootstrap(args)
@@ -2759,7 +3849,7 @@ def locked(action, args):
     receipt = root / "session-manifest.json"
     session = json.loads(receipt.read_text()) if receipt.exists() else None
     release = args.release
-    if action == "rollback":
+    if action in ("rollback", "rolling-rollback"):
         release = pointer("current") if pending_rollback() else pointer("previous")
     if session:
         check(session["root"] == str(root) and (not args.project or args.project == session["project"])
@@ -2769,21 +3859,26 @@ def locked(action, args):
         project = project_name(session["project"])
         owned = session["created_dirs"]
         has_scratch = "scratch" in owned or "scratch_root" in session
+        expected_dirs = {".", *BINDS} if has_scratch else {".", *LEGACY_BINDS}
+        if session.get("rolling"):
+            expected_dirs = expected_dirs | set(ROLLING_BINDS)
         if has_scratch:
             check("scratch" in owned and "scratch_root" in session, "unexpected_session_directories")
             scratch_root = safe_root(session["scratch_root"])
             check(scratch_root == default_scratch_root() or not paths_overlap(root, scratch_root),
                   "scratch_root_overlaps_root")
             check(not paths_overlap(volume_root, scratch_root), "scratch_root_overlaps_volume")
-            check(set(owned) == {".", *BINDS}, "unexpected_session_directories")
+            check(set(owned) == expected_dirs, "unexpected_session_directories")
         else:
             scratch_root = None
-            check(set(owned) == {".", *LEGACY_BINDS}, "unexpected_session_directories")
+            check(set(owned) == expected_dirs, "unexpected_session_directories")
         for name, identity in owned.items():
             target = root if name == "." else bind_path(name)
             check(object_identity(target) == identity, "directory_identity_mismatch")
     else:
-        check(not args.project and action in ("init", "deploy", "rollback", "prune"), "unowned_project")
+        check(not args.project and action in ("init", "deploy", "rollback", "prune",
+                                              "rolling-deploy", "rolling-rollback", "host-rollout",
+                                              "ingress-upgrade", "worker-supervisor-upgrade"), "unowned_project")
         env_values = read_env(env_path(release or pointer("current")))
         project = project_name(env_values["COMPOSE_PROJECT_NAME"])
         volume_root = root / "volume"
@@ -2794,6 +3889,11 @@ def locked(action, args):
     reg = json.loads(marker.read_text())
     check(safe_root(reg["root"]) == root
           and safe_root(reg.get("volume_root", str(root / "volume"))) == volume_root, "wrong_project_root")
+    non_destructive_host = (
+        action in ("deploy", "rollback", "state", "host-rollout", "rolling-deploy", "rolling-rollback",
+                   "ingress-upgrade", "worker-supervisor-upgrade", "import-image")
+        or (action == "stage" and bool(pointer("current")))
+    )
     if session:
         check(reg.get("root_identity") == session["created_dirs"]["."]
               and reg.get("volume_identity") == session["created_dirs"]["volume"], "wrong_project_root")
@@ -2806,7 +3906,10 @@ def locked(action, args):
         if reg.get("pending_layout_upgrade") and action != "upgrade-layout":
             raise Refused("layout_upgrade_incomplete")
         plugins_only = action.startswith(("plugin-", "executor-")) or (action == "state" and args.plugins_only)
-        assert_ownership(*resources(), plugins_only=plugins_only)
+        allow_analyzer = non_destructive_host and not plugins_only
+        verified_analyzers = assert_ownership(*resources(), plugins_only=plugins_only, allow_analyzer=allow_analyzer) or []
+        if allow_analyzer:
+            record_analyzer_facts(verified_analyzers)
         if action in ("install-deploy", "upgrade-layout"):
             # Even pending image recovery must leave an incompatible installation untouched.
             releases = rollout_releases()
@@ -2819,101 +3922,125 @@ def locked(action, args):
             else:
                 del session["pending_image"]
                 save_session()
-    if action in ("deploy", "rollback", "init"):
-        values = read_env(env_path(release))
-        check(values["COMPOSE_PROJECT_NAME"] == project, "wrong_release_project")
-        if action == "init":
-            check(pointer("current") is None, "already_initialized")
-            valid_images(release)
-            check(nas_container(owned_containers()) is None, "untracked_host")
-            needs_scratch = b"${SCRATCH_ROOT" in (root / "compose.yaml").read_bytes()
-            target_scratch = scratch_root if session else (safe_root(values["SCRATCH_ROOT"]) if values.get("SCRATCH_ROOT") else None)
-            if not session and needs_scratch:
-                check(target_scratch is not None, "missing_release_bind")
-            if target_scratch is not None:
-                nas_uid, nas_gid = resolve_nas_ugid(values["NAS_IMAGE"])
-                if nas_uid is None and values.get("TROVE_UID") is not None and values.get("TROVE_GID") is not None:
-                    nas_uid, nas_gid = int(values["TROVE_UID"]), int(values["TROVE_GID"])
-                verify_scratch_preflight(target_scratch, nas_uid, nas_gid, check_space=True,
-                                         expected_identity=session["created_dirs"]["scratch"] if session else None,
-                                         extra_binds=values)
-            compose(release, "up", "--wait", "--wait-timeout", "90", "pg")
-            compose(release, "run", "--rm", "--no-deps", "nas", "--config", "/config/nas.json", "init")
-        else:
-            activate(release, rollback=action == "rollback", drain_timeout=args.drain_timeout)
-    elif action == "prune":
-        prune(args.keep, args.apply)
-    elif action == "state":
-        current = pointer("current")
-        values = read_env(env_path(current)) if current else {}
-        facts.update(current=current, nas_image=values.get("NAS_IMAGE"), session=session["session"],
-                     plugin_rollout=not current or values.get("PLUGIN_ROOT") == str(root / "plugins"))
-        if args.plugins_only:
-            facts["plugin_capacity"] = True
-            return
-        if pending := pending_rollback():
-            facts["pending_rollback"] = pending["candidate"]
-        facts.update(host_drain=True, pg_image=values.get("PG_IMAGE"),
-                     lan_ip=values.get("LAN_IP"), lan_port=values.get("LAN_PORT"), ephemeral=session["ephemeral"],
-                     volume_root=str(volume_root),
-                     scratch_root=str(scratch_root) if scratch_root is not None else None,
-                     db_volume_shared_path=values.get("TROVE_NAS_DB_VOLUME_SHARED_PATH") or None,
-                     images=sorted(image_ids()))
-        if current:
-            config = json.loads((root / "config" / "nas.json").read_text())
-            facts.update(workspace=config["workspace_id"], volume_uuid=config["volume"]["id"])
-    elif action == "history-input":
-        history_input(args)
-    elif action == "install-deploy":
-        check(hashlib.sha256((root / "compose.yaml").read_bytes()).hexdigest() == session["compose_sha256"],
-              "compose_file_changed")
-        install_deploy(args, reg)
-    elif action == "upgrade-layout":
-        upgrade_layout(args, reg, releases)
-    elif action == "import-image":
-        import_image(args.release)
-    elif action == "stage":
-        with read_bundle(root) as bundle:
-            stage(release, bundle)
-    elif action.startswith(("plugin-", "executor-")):
-        check(SCRIPT == root / "deploy" and sha256_file(SCRIPT) == reg["deploy_sha256"],
-              "wrong_installed_deploy")
-        rollout_action(action, args)
-    elif action == "profile-material":
-        check((session["ephemeral"] or args.allow_formal_profile) and release == pointer("current"),
-              "ephemeral_profile_required")
-        values = read_env(env_path(release))
-        check(safe_root(values["VOLUME_ROOT"]) == volume_root, "foreign_release_bind")
-        guard_tree(root)
-        guard_tree(volume_root)
-        nas_uid = int(values["TROVE_UID"]) if values.get("TROVE_UID") else os.geteuid()
-        with contextlib.ExitStack() as fds:
-            rfd = os.open(str(root), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            fds.callback(os.close, rfd)
-            rst = os.fstat(rfd)
-            check(rst.st_uid == os.geteuid() and rst.st_ino == session["created_dirs"]["."][1], "directory_identity_mismatch")
-            cfd, _ = open_owned_dir(rfd, "config", expected_dev=rst.st_dev, expected_uid=nas_uid)
-            fds.callback(os.close, cfd)
-            vfd = os.open(str(volume_root), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            fds.callback(os.close, vfd)
-            vst = os.fstat(vfd)
-            check(vst.st_uid == nas_uid and vst.st_ino == session["created_dirs"]["volume"][1], "directory_identity_mismatch")
-            lfd, _ = open_owned_dir(vfd, "library", expected_dev=vst.st_dev, expected_uid=nas_uid)
-            fds.callback(os.close, lfd)
-            material = dict(ip=values["LAN_IP"], port=values["LAN_PORT"],
-                            workspace=json.loads(read_owned_file(cfd, "nas.json", expected_dev=rst.st_dev, expected_uid=nas_uid))["workspace_id"])
-            identity = json.loads(read_owned_file(lfd, "nas.json", expected_dev=vst.st_dev, expected_uid=nas_uid)).get("identity")
-            check(isinstance(identity, str) and 0 < len(identity) <= 128, "invalid_profile_material")
-            material["node_id"] = identity
-            for name in ("library.token", "management.token", "tls.crt"):
-                material[name] = read_owned_file(cfd, name, expected_dev=rst.st_dev, expected_uid=nas_uid)
-        with open(4, "wb", closefd=False) as transfer:
-            transfer.write(json.dumps(material).encode() + b"\n")
-        facts["profile_exported"] = True
-    elif action == "stop":
-        drain_stop(args.drain_timeout)
-    elif action in ("ephemeral-down", "abort"):
-        teardown(action == "abort", args)
+    with managed_analyzer_policy(non_destructive_host and not (action == "state" and args.plugins_only)):
+        if action in ("deploy", "rollback", "init"):
+            values = read_env(env_path(release))
+            check(values["COMPOSE_PROJECT_NAME"] == project, "wrong_release_project")
+            if action == "init":
+                with managed_analyzer_policy(False):
+                    check(pointer("current") is None, "already_initialized")
+                    valid_images(release)
+                    if is_rolling_stack():
+                        sel, _ = rolling_containers()
+                        check(all(service_container(sel, slot_service(s)) is None for s in SLOTS), "untracked_host")
+                    else:
+                        check(nas_container(owned_containers()) is None, "untracked_host")
+                    needs_scratch = b"${SCRATCH_ROOT" in (root / "compose.yaml").read_bytes()
+                    target_scratch = scratch_root if session else (safe_root(values["SCRATCH_ROOT"]) if values.get("SCRATCH_ROOT") else None)
+                    if not session and needs_scratch:
+                        check(target_scratch is not None, "missing_release_bind")
+                    if target_scratch is not None:
+                        nas_uid, nas_gid = resolve_nas_ugid(values["NAS_IMAGE"])
+                        if nas_uid is None and values.get("TROVE_UID") is not None and values.get("TROVE_GID") is not None:
+                            nas_uid, nas_gid = int(values["TROVE_UID"]), int(values["TROVE_GID"])
+                        verify_scratch_preflight(target_scratch, nas_uid, nas_gid, check_space=True,
+                                                 expected_identity=session["created_dirs"]["scratch"] if session else None,
+                                                 extra_binds=values)
+                    compose(release, "up", "--wait", "--wait-timeout", "90", "pg")
+                    compose(release, "run", "--rm", "--no-deps", "nas", "--config", "/config/nas.json", "init")
+            elif args.rolling or (is_rolling_stack() and (action == "rollback" and (active_slot_pointer() or (pending_rollback() or {}).get("mode") == "rolling"))):
+                if action == "rollback":
+                    rolling_rollback(drain_timeout=args.drain_timeout)
+                else:
+                    rolling_deploy(release, rollback=False, drain_timeout=args.drain_timeout)
+            else:
+                activate(release, rollback=action == "rollback", drain_timeout=args.drain_timeout)
+        elif action in ("rolling-deploy", "host-rollout"):
+            values = read_env(env_path(release))
+            check(values["COMPOSE_PROJECT_NAME"] == project, "wrong_release_project")
+            rolling_deploy(release, rollback=False, drain_timeout=args.drain_timeout)
+        elif action == "rolling-rollback":
+            rolling_rollback(drain_timeout=args.drain_timeout)
+        elif action == "ingress-upgrade":
+            ingress_upgrade(target_image=args.image, drain_timeout=args.drain_timeout)
+        elif action == "worker-supervisor-upgrade":
+            worker_supervisor_upgrade(target_image=args.image, new_socket=args.supervisor_socket,
+                                      drain_timeout=args.drain_timeout)
+        elif action == "prune":
+            prune(args.keep, args.apply)
+        elif action == "state":
+            current = pointer("current")
+            values = read_env(env_path(current)) if current else {}
+            facts.update(current=current, nas_image=values.get("NAS_IMAGE"), session=session["session"],
+                         plugin_rollout=not current or values.get("PLUGIN_ROOT") == str(root / "plugins"))
+            if args.plugins_only:
+                facts["plugin_capacity"] = True
+                return
+            if pending := pending_rollback():
+                facts["pending_rollback"] = pending["candidate"]
+            facts.update(host_drain=True, pg_image=values.get("PG_IMAGE"),
+                         lan_ip=values.get("LAN_IP"), lan_port=values.get("LAN_PORT"), ephemeral=session["ephemeral"],
+                         volume_root=str(volume_root),
+                         scratch_root=str(scratch_root) if scratch_root is not None else None,
+                         db_volume_shared_path=values.get("TROVE_NAS_DB_VOLUME_SHARED_PATH") or None,
+                         images=sorted(image_ids()))
+            if is_rolling_stack():
+                facts.update(rolling=True, active_slot=active_slot_pointer())
+            if current:
+                config = json.loads((root / "config" / "nas.json").read_text())
+                facts.update(workspace=config["workspace_id"], volume_uuid=config["volume"]["id"])
+        elif action == "history-input":
+            history_input(args)
+        elif action == "install-deploy":
+            check(hashlib.sha256((root / "compose.yaml").read_bytes()).hexdigest() == session["compose_sha256"],
+                  "compose_file_changed")
+            install_deploy(args, reg)
+        elif action == "upgrade-layout":
+            upgrade_layout(args, reg, releases)
+        elif action == "import-image":
+            import_image(args.release)
+        elif action == "stage":
+            with read_bundle(root) as bundle:
+                stage(release, bundle)
+        elif action.startswith(("plugin-", "executor-")):
+            check(SCRIPT == root / "deploy" and sha256_file(SCRIPT) == reg["deploy_sha256"],
+                  "wrong_installed_deploy")
+            rollout_action(action, args)
+        elif action == "profile-material":
+            check((session["ephemeral"] or args.allow_formal_profile) and release == pointer("current"),
+                  "ephemeral_profile_required")
+            values = read_env(env_path(release))
+            check(safe_root(values["VOLUME_ROOT"]) == volume_root, "foreign_release_bind")
+            guard_tree(root)
+            guard_tree(volume_root)
+            nas_uid = int(values["TROVE_UID"]) if values.get("TROVE_UID") else os.geteuid()
+            with contextlib.ExitStack() as fds:
+                rfd = os.open(str(root), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                fds.callback(os.close, rfd)
+                rst = os.fstat(rfd)
+                check(rst.st_uid == os.geteuid() and rst.st_ino == session["created_dirs"]["."][1], "directory_identity_mismatch")
+                cfd, _ = open_owned_dir(rfd, "config", expected_dev=rst.st_dev, expected_uid=nas_uid)
+                fds.callback(os.close, cfd)
+                vfd = os.open(str(volume_root), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                fds.callback(os.close, vfd)
+                vst = os.fstat(vfd)
+                check(vst.st_uid == nas_uid and vst.st_ino == session["created_dirs"]["volume"][1], "directory_identity_mismatch")
+                lfd, _ = open_owned_dir(vfd, "library", expected_dev=vst.st_dev, expected_uid=nas_uid)
+                fds.callback(os.close, lfd)
+                material = dict(ip=values["LAN_IP"], port=values["LAN_PORT"],
+                                workspace=json.loads(read_owned_file(cfd, "nas.json", expected_dev=rst.st_dev, expected_uid=nas_uid))["workspace_id"])
+                identity = json.loads(read_owned_file(lfd, "nas.json", expected_dev=vst.st_dev, expected_uid=nas_uid)).get("identity")
+                check(isinstance(identity, str) and 0 < len(identity) <= 128, "invalid_profile_material")
+                material["node_id"] = identity
+                for name in ("library.token", "management.token", "tls.crt"):
+                    material[name] = read_owned_file(cfd, name, expected_dev=rst.st_dev, expected_uid=nas_uid)
+            with open(4, "wb", closefd=False) as transfer:
+                transfer.write(json.dumps(material).encode() + b"\n")
+            facts["profile_exported"] = True
+        elif action == "stop":
+            drain_stop(args.drain_timeout)
+        elif action in ("ephemeral-down", "abort"):
+            teardown(action == "abort", args)
 
 
 def main():
@@ -2923,7 +4050,9 @@ def main():
                                            "rollback", "stop", "prune", "ephemeral-down", "abort", "profile-material",
                                            "plugin-stage", "plugin-activate", "plugin-status", "plugin-select", "plugin-retire",
                                            "executor-update", "executor-status", "executor-select", "executor-retire",
-                                           "history-input", "install-deploy", "upgrade-layout"])
+                                           "history-input", "install-deploy", "upgrade-layout",
+                                           "rolling-deploy", "rolling-rollback", "host-rollout",
+                                           "ingress-upgrade", "worker-supervisor-upgrade"])
     parser.add_argument("release", nargs="?")
     parser.add_argument("--host-release")
     parser.add_argument("--plugins-only", action="store_true")
@@ -2942,6 +4071,10 @@ def main():
     parser.add_argument("--to-compose-sha256")
     parser.add_argument("--session")
     parser.add_argument("--ephemeral", action="store_true")
+    parser.add_argument("--rolling", action="store_true")
+    parser.add_argument("--analyzer-image")
+    parser.add_argument("--image")
+    parser.add_argument("--supervisor-socket")
     parser.add_argument("--allow-formal-profile", action="store_true")
     parser.add_argument("--force-when-stopped", action="store_true")
     parser.add_argument("--drain-timeout", type=int, default=DEFAULT_DRAIN_TIMEOUT,
@@ -2977,7 +4110,11 @@ def main():
         for key in ("COMPOSE_PROJECT_NAME", "NAS_IMAGE", "PG_IMAGE", "PG_ROOT", "CONFIG_ROOT", "PLUGIN_ROOT",
                     "INPUT_ROOT", "VOLUME_ROOT", "SCRATCH_ROOT", "TROVE_NAS_SCRATCH_DIR",
                     "TROVE_NAS_DB_VOLUME_SHARED_PATH", "LAN_IP", "LAN_PORT", "TROVE_EPHEMERAL",
-                    "TROVE_SESSION_ID", "TROVE_UID", "TROVE_GID"):
+                    "TROVE_SESSION_ID", "TROVE_UID", "TROVE_GID",
+                    "SLOTS_ROOT", "CLIENT_SOCKETS_ROOT", "INGRESS_IMAGE", "INGRESS_NEXT_IMAGE",
+                    "WORKER_SUPERVISOR_IMAGE", "WORKER_SUPERVISOR_NEXT_IMAGE",
+                    "WORKER_SUPERVISOR_SOCKET", "WORKER_SUPERVISOR_NEXT_SOCKET",
+                    "NAS_BLUE_IMAGE", "NAS_GREEN_IMAGE", "NAS_BLUE_RESTART", "NAS_GREEN_RESTART"):
             os.environ.pop(key, None)
         locked(args.action, args)
 

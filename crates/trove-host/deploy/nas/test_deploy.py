@@ -1164,3 +1164,639 @@ class Ownership(unittest.TestCase):
             self.assertEqual(self.ns["read_env"](self.root / "releases/r3.env")["PLUGIN_ROOT"], str(self.plugin))
             self.ns["activate"]("r3")
         self.assert_release("r3", self.next)
+
+
+class ManagedAnalyzerVerification(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        self.root = self.base / "stack"
+        self.volume = self.base / "vol"
+        self.scratch = self.base / "scratch"
+        self.registry = self.base / "registry"
+        self.state_dir = self.base / "analyzer-state"
+        for p in (self.root / "config", self.root / "plugins", self.root / "pg", self.root / "releases",
+                  self.root / "input", self.root / "slots", self.root / "client-sockets",
+                  self.volume / "library/cas/objects", self.volume / "library/logs",
+                  self.volume / "library/staging", self.scratch, self.registry, self.state_dir):
+            p.mkdir(mode=0o700, parents=True)
+        (self.root / "client-sockets/platform.sock").write_text("")
+        self.analyzer_image = "sha256:" + "d" * 64
+        self.other_image = "sha256:" + "e" * 64
+        cfg = self.root / "config/analyzer.json"
+        cfg.write_text(json.dumps({"image": self.analyzer_image, "devices": ["/dev/dri/renderD128"]}))
+        cfg.chmod(0o600)
+        self.ns = deploy_namespace()
+        self.ns.update(
+            root=self.root, volume_root=self.volume, scratch_root=self.scratch,
+            registry=self.registry, marker=self.registry / "trove-nas-project.test.json",
+            project="test",
+            session=dict(project="test", root=str(self.root), volume_root=str(self.volume),
+                         scratch_root=str(self.scratch), session="sess-1", ephemeral=False,
+                         created_dirs={"scratch": self.scratch.stat().st_ino}),
+            read_mounts=lambda: [],
+            object_identity=lambda p: p.stat().st_ino,
+            guard_tree=lambda p: None,
+            facts={},
+        )
+        self.refused = self.ns["Refused"]
+
+    def make_analyzer(self, *, image=None, labels_override=None, mounts=None, devices=None):
+        default_labels = {
+            "io.frain.trove.nas.managed": "true",
+            "io.frain.trove.nas.role": "media-analyzer",
+            "io.frain.trove.nas.project": "test",
+        }
+        if labels_override is not None:
+            default_labels = labels_override
+        default_mounts = [
+            {"Type": "bind", "Source": str(self.volume / "library/cas/objects"), "Destination": "/cas/objects", "RW": False},
+            {"Type": "bind", "Source": str(self.volume / "library/logs"), "Destination": "/logs", "RW": False},
+            {"Type": "bind", "Source": str(self.root / "client-sockets"), "Destination": "/client-sockets", "RW": True},
+            {"Type": "bind", "Source": str(self.state_dir), "Destination": "/state", "RW": True},
+        ]
+        default_devices = [{"PathOnHost": "/dev/dri/renderD128", "PathInContainer": "/dev/dri/renderD128", "CgroupPermissions": "rwm"}]
+        return {
+            "Id": "analyzer-cid-1",
+            "Name": "/trove-media-analyzer",
+            "Image": image if image is not None else self.analyzer_image,
+            "Config": {"Labels": default_labels},
+            "HostConfig": {"Devices": default_devices if devices is None else devices},
+            "State": {"Running": True, "Pid": 4242, "StartedAt": "2026-12-19T00:00:00Z"},
+            "Mounts": default_mounts if mounts is None else mounts,
+        }
+
+    def net(self, containers=None, ephemeral=False):
+        return {
+            "Id": "test_default", "Name": "test_default",
+            "Labels": {"io.frain.trove.nas.managed": "true", "io.frain.trove.nas.project": "test",
+                       "io.frain.trove.nas.session": "sess-1",
+                       "io.frain.trove.nas.ephemeral": "true" if ephemeral else "false"},
+            "Containers": containers or {},
+        }
+
+    def test_verified_managed_analyzer_allowed_only_for_non_destructive_ops(self):
+        analyzer = self.make_analyzer()
+        verified = self.ns["assert_ownership"]([analyzer], [self.net()], allow_analyzer=True)
+        self.assertEqual(len(verified), 1)
+        row = verified[0]
+        self.assertTrue(row["verified"])
+        self.assertEqual(row["container_id"], "analyzer-cid-1")
+        self.assertEqual(row["image"], self.analyzer_image)
+        self.assertEqual(row["pid"], 4242)
+        self.assertEqual(row["started_at"], "2026-12-19T00:00:00Z")
+        self.assertEqual(row["devices"], ["/dev/dri/renderD128"])
+        self.assertEqual(row["state_mounts"], [{"source": str(self.state_dir), "destination": "/state", "rw": True}])
+        # Destructive ops (allow_analyzer=False) MUST strictly refuse even a valid managed analyzer.
+        with self.assertRaisesRegex(self.refused, "external_bind_reference"):
+            self.ns["assert_ownership"]([analyzer], [self.net()], allow_analyzer=False)
+
+    def test_refuses_unknown_unverified_overbroad_overlapping_and_network_violations(self):
+        # 1. Unknown external container (missing/wrong labels) -> external_bind_reference (or foreign_project_resource if claiming our project).
+        for bad_labels, code in (
+            ({}, "external_bind_reference"),
+            ({"io.frain.trove.nas.managed": "true", "io.frain.trove.nas.role": "media-analyzer",
+              "io.frain.trove.nas.project": "other-proj"}, "external_bind_reference"),
+            ({"io.frain.trove.nas.managed": "true", "io.frain.trove.nas.role": "other",
+              "io.frain.trove.nas.project": "test"}, "foreign_project_resource"),
+        ):
+            with self.subTest(bad_labels=bad_labels), self.assertRaisesRegex(self.refused, code):
+                self.ns["assert_ownership"]([self.make_analyzer(labels_override=bad_labels)], [self.net()], allow_analyzer=True)
+
+        # 2. Unverified or changed image -> unverified_analyzer_image.
+        with self.assertRaisesRegex(self.refused, "unverified_analyzer_image"):
+            self.ns["assert_ownership"]([self.make_analyzer(image=self.other_image)], [self.net()], allow_analyzer=True)
+        (self.root / "config/analyzer.json").unlink()
+        with self.assertRaisesRegex(self.refused, "unverified_analyzer_image"):
+            self.ns["assert_ownership"]([self.make_analyzer()], [self.net()], allow_analyzer=True)
+        # Explicit --analyzer-image allowlist works when analyzer.json is absent.
+        ok = self.ns["assert_ownership"]([self.make_analyzer()], [self.net()], allow_analyzer=True,
+                                         allowed_analyzer_image=self.analyzer_image)
+        self.assertTrue(ok[0]["verified"])
+        # Restore analyzer.json.
+        (self.root / "config/analyzer.json").write_text(json.dumps({"image": self.analyzer_image, "devices": ["/dev/dri/renderD128"]}))
+        (self.root / "config/analyzer.json").chmod(0o600)
+
+        # 3. RW: True on cas/objects or logs, or ANY mount on full library / plugins / config / pg / staging / scratch.
+        overbroad_cases = [
+            {"Type": "bind", "Source": str(self.volume / "library/cas/objects"), "Destination": "/cas/objects", "RW": True},
+            {"Type": "bind", "Source": str(self.volume / "library/logs"), "Destination": "/logs", "RW": True},
+            {"Type": "bind", "Source": str(self.volume / "library"), "Destination": "/library", "RW": False},
+            {"Type": "bind", "Source": str(self.volume / "library/cas"), "Destination": "/cas", "RW": False},
+            {"Type": "bind", "Source": str(self.volume / "library/staging"), "Destination": "/staging", "RW": False},
+            {"Type": "bind", "Source": str(self.root / "plugins"), "Destination": "/plugins", "RW": False},
+            {"Type": "bind", "Source": str(self.root / "config"), "Destination": "/config", "RW": False},
+            {"Type": "bind", "Source": str(self.root / "pg"), "Destination": "/pg", "RW": False},
+            {"Type": "bind", "Source": str(self.scratch), "Destination": "/scratch", "RW": False},
+        ]
+        for bad_mount in overbroad_cases:
+            with self.subTest(bad_mount=bad_mount), self.assertRaisesRegex(self.refused, "overbroad_analyzer_mount"):
+                self.ns["assert_ownership"]([self.make_analyzer(mounts=[bad_mount])], [self.net()], allow_analyzer=True)
+
+        # 4. Bind-mount alias in /proc/self/mountinfo exposing full /volume/library -> overbroad_analyzer_mount.
+        alias = self.base / "alias-lib"
+        alias.mkdir(mode=0o700)
+        fake_mounts = [
+            (alias, "0:99", Path("/vol/library")),
+            (self.volume, "0:99", Path("/vol")),
+            (Path("/"), "0:1", Path("/")),
+        ]
+        with patch.dict(self.ns, read_mounts=lambda: fake_mounts):
+            alias_mount = {"Type": "bind", "Source": str(alias), "Destination": "/cas/objects", "RW": False}
+            with self.assertRaisesRegex(self.refused, "overbroad_analyzer_mount"):
+                self.ns["assert_ownership"]([self.make_analyzer(mounts=[alias_mount])], [self.net()], allow_analyzer=True)
+
+        # 5. Extra socket in client-sockets (e.g. management.sock) -> overbroad_analyzer_mount.
+        mgmt = self.root / "client-sockets/management.sock"
+        mgmt.write_text("")
+        with self.assertRaisesRegex(self.refused, "overbroad_analyzer_mount"):
+            self.ns["assert_ownership"]([self.make_analyzer()], [self.net()], allow_analyzer=True)
+        mgmt.unlink()
+
+        # 6. Overlapping writable /state directory (owned_roots, protected, or another project) -> overlapping_analyzer_state.
+        other_root = self.base / "other-project"
+        other_root.mkdir(mode=0o700)
+        (self.registry / "trove-nas-project.other.json").write_text(json.dumps({"root": str(other_root)}))
+        for bad_state in (self.root / "state", self.volume / "state", Path("/volume1/file-store/state"), other_root / "state"):
+            bad_mounts = [
+                {"Type": "bind", "Source": str(self.volume / "library/cas/objects"), "Destination": "/cas/objects", "RW": False},
+                {"Type": "bind", "Source": str(bad_state), "Destination": "/state", "RW": True},
+            ]
+            with self.subTest(bad_state=bad_state), self.assertRaisesRegex(self.refused, "overlapping_analyzer_state"):
+                self.ns["assert_ownership"]([self.make_analyzer(mounts=bad_mounts)], [self.net()], allow_analyzer=True)
+
+        # 7. Network attachment to <project>_default -> foreign_network_endpoint.
+        with self.assertRaisesRegex(self.refused, "foreign_network_endpoint"):
+            self.ns["assert_ownership"]([self.make_analyzer()], [self.net({"analyzer-cid-1": {}})], allow_analyzer=True)
+
+        # 8. Device mismatch -> analyzer_device_mismatch.
+        with self.assertRaisesRegex(self.refused, "analyzer_device_mismatch"):
+            self.ns["assert_ownership"]([self.make_analyzer(devices=[])], [self.net()], allow_analyzer=True)
+
+    def test_destructive_ops_refuse_when_managed_analyzer_is_present(self):
+        analyzer = self.make_analyzer()
+        self.ns["resources"] = lambda deadline=None: ([analyzer], [self.net()])
+        self.ns["analyzer_policy"] = True
+        with self.assertRaisesRegex(self.refused, "external_bind_reference"):
+            self.ns["prune"](2, False)
+        with self.assertRaisesRegex(self.refused, "external_bind_reference"):
+            self.ns["prepare_ownership_change"]({"PLUGIN_ROOT": str(self.root / "plugins")}, (10001, 10001))
+        (self.root / "current").write_text("r1\n")
+        with self.assertRaisesRegex(self.refused, "external_bind_reference"):
+            self.ns["drain_stop"](10)
+        # upgrade-layout must also strictly refuse any external bind overlapping owned_roots (even a valid managed analyzer).
+        deploy_bytes = Path(__file__).with_name("deploy").read_bytes()
+        compose_bytes = Path(__file__).with_name("compose.yaml").read_bytes()
+        (self.root / "deploy").write_bytes(deploy_bytes)
+        (self.root / "deploy").chmod(0o700)
+        (self.root / "compose.yaml").write_bytes(compose_bytes)
+        (self.root / "compose.yaml").chmod(0o600)
+        dsha = hashlib.sha256(deploy_bytes).hexdigest()
+        csha = hashlib.sha256(compose_bytes).hexdigest()
+        self.ns["session"]["compose_sha256"] = csha
+        with self.assertRaisesRegex(self.refused, "external_bind_reference"):
+            self.ns["upgrade_layout"](
+                SimpleNamespace(to_deploy_sha256=dsha, from_deploy_sha256=dsha, to_compose_sha256=csha,
+                                scratch_root=str(self.scratch), apply=False),
+                {"deploy_sha256": dsha},
+                {},
+            )
+        # Abort / ephemeral-down teardown also strictly refuses analyzer presence.
+        (self.root / "current").unlink()
+        self.ns["session"].update(ephemeral=True, admission_started=False, rolling=True)
+        self.ns["resources"] = lambda deadline=None: ([analyzer], [self.net(ephemeral=True)])
+        (self.root / "compose.yaml").touch()
+        (self.root / "compose.rolling.yaml").touch()
+        (self.root / "deploy").touch()
+        (self.root / "session-manifest.json").write_text(json.dumps(self.ns["session"]))
+        (self.root / "config/analyzer.json").chmod(0o600)
+        for abort in (True, False):
+            with self.subTest(abort=abort), self.assertRaisesRegex(self.refused, "external_bind_reference"):
+                self.ns["teardown"](abort, SimpleNamespace(session="sess-1", drain_timeout=10, force_when_stopped=True))
+
+
+class RollingHostUpgrade(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.base = Path(tmp.name).resolve()
+        self.root = self.base / "stack"
+        self.volume = self.base / "vol"
+        self.scratch = self.base / "scratch"
+        self.registry = self.base / "registry"
+        self.state_dir = self.base / "analyzer-state"
+        for p in (self.root / "pg", self.root / "config", self.root / "plugins", self.root / "plugins/versions",
+                  self.root / "input", self.root / "releases", self.root / "slots",
+                  self.root / "client-sockets", self.volume / "library/cas/objects",
+                  self.volume / "library/logs", self.scratch, self.registry, self.state_dir):
+            p.mkdir(mode=0o700, parents=True, exist_ok=True)
+            p.chmod(0o700)
+        (self.root / "client-sockets/platform.sock").write_text("")
+        (self.root / "plugins/plugins.json").write_text('{"plugins":[]}')
+        (self.root / "plugins/plugins.json").chmod(0o400)
+        (self.root / "config/nas.json").write_text('{"plugins_file":"/plugins/plugins.json"}')
+        compose_rolling = Path(__file__).with_name("compose.rolling.yaml").read_bytes()
+        (self.root / "compose.rolling.yaml").write_bytes(compose_rolling)
+        (self.root / "compose.yaml").write_bytes(Path(__file__).with_name("compose.yaml").read_bytes())
+
+        self.pg_img = "sha256:" + "1" * 64
+        self.img_a = "sha256:" + "a" * 64
+        self.img_b = "sha256:" + "b" * 64
+        self.ing_img2 = "sha256:" + "c" * 64
+        self.sup_img2 = "sha256:" + "d" * 64
+        self.analyzer_img = "sha256:" + "f" * 64
+        (self.root / "config/analyzer.json").write_text(json.dumps({
+            "image": self.analyzer_img, "devices": ["/dev/dri/renderD128"],
+        }))
+        (self.root / "config/analyzer.json").chmod(0o600)
+
+        self.write_release("r1", self.img_a)
+        self.write_release("r2", self.img_b, base="r1")
+        (self.root / "current").write_text("r1\n")
+        (self.root / "active_slot").write_text("blue\n")
+
+        self.clock = 0.0
+        self.epoch = 10
+        self.lock_holder = "inst-a-1"
+        self.dual_writes = []
+        self.confirmed_writes = ["write-a-0"]
+        self.events = []
+        self.faults = {}
+        self.next_pid = 2000
+        self.next_inst = 2
+        self.ingress_slot = "blue"
+        self.ingress_inflight = [0]
+        self.old_sup_transfers = [2, 1, 0]
+        self.active_sup_socket = "/slots/worker-supervisor.sock"
+
+        self.managed_labels = {
+            "io.frain.trove.nas.managed": "true",
+            "io.frain.trove.nas.project": "test",
+            "io.frain.trove.nas.session": "sess-roll",
+            "io.frain.trove.nas.ephemeral": "false",
+            "com.docker.compose.project": "test",
+        }
+        self.containers = {
+            "test-pg-1": self._mk_container("test-pg-1", "pg", self.pg_img),
+            "test-ingress-1": self._mk_container("test-ingress-1", "ingress", self.img_a),
+            "test-worker-supervisor-1": self._mk_container("test-worker-supervisor-1", "worker-supervisor", self.img_a),
+            "test-nas-blue-1": self._mk_container("test-nas-blue-1", "nas-blue", self.img_a),
+            "analyzer-1": {
+                "Id": "analyzer-1", "Name": "/media-analyzer", "Image": self.analyzer_img,
+                "Config": {"Labels": {"io.frain.trove.nas.managed": "true",
+                                      "io.frain.trove.nas.role": "media-analyzer",
+                                      "io.frain.trove.nas.project": "test"}},
+                "HostConfig": {"RestartPolicy": {"Name": "unless-stopped"},
+                               "Devices": [{"PathOnHost": "/dev/dri/renderD128", "PathInContainer": "/dev/dri/renderD128"}]},
+                "State": {"Running": True, "Status": "running", "Pid": 9999, "StartedAt": "2026-12-19T00:00:00Z"},
+                "Mounts": [
+                    {"Type": "bind", "Source": str(self.volume / "library/cas/objects"), "Destination": "/cas/objects", "RW": False},
+                    {"Type": "bind", "Source": str(self.root / "client-sockets"), "Destination": "/client-sockets", "RW": True},
+                    {"Type": "bind", "Source": str(self.state_dir), "Destination": "/state", "RW": True},
+                ],
+            },
+        }
+        self.slot_meta = {
+            "test-nas-blue-1": {
+                "slot": "blue", "role": "active", "standby_ready": True, "holds_root_lock": True,
+                "writer_epoch": self.epoch, "instance_id": "inst-a-1", "build_digest": "build-a",
+                "pid": 1001, "inflight_requests": 0, "active_connections": 0,
+            }
+        }
+        self.networks = [{
+            "Id": "test_default", "Name": "test_default", "Labels": dict(self.managed_labels),
+            "Containers": {cid: {} for cid in self.containers if cid != "analyzer-1"},
+        }]
+        self.ns = deploy_namespace()
+        self.ns.update(
+            root=self.root, volume_root=self.volume, scratch_root=self.scratch,
+            registry=self.registry, marker=self.registry / "trove-nas-project.test.json",
+            project="test",
+            session=dict(project="test", root=str(self.root), volume_root=str(self.volume),
+                         scratch_root=str(self.scratch), session="sess-roll", ephemeral=False,
+                         rolling=True, rolling_compose_sha256=hashlib.sha256(compose_rolling).hexdigest(),
+                         compose_sha256=hashlib.sha256((self.root / "compose.yaml").read_bytes()).hexdigest(),
+                         created_dirs={"scratch": self.scratch.stat().st_ino}),
+            object_identity=lambda p: p.stat().st_ino,
+            read_mounts=lambda: [],
+            guard_tree=lambda p: None,
+            available_bytes=lambda p: self.ns["SCRATCH_MIN_FREE_BYTES"],
+            resolve_db_volume_shared_path=lambda *a: None,
+            valid_images=lambda r: None,
+            resolve_nas_ugid=lambda img, *a: (None, None),
+            docker=self.fake_docker,
+            resources=lambda deadline=None: (list(self.containers.values()), list(self.networks)),
+            time=SimpleNamespace(monotonic=lambda: self.clock, sleep=self._advance),
+            facts={},
+        )
+        self.refused = self.ns["Refused"]
+
+    def _advance(self, seconds):
+        self.clock += max(0.0, seconds)
+
+    def _mk_container(self, cid, service, image, restart="unless-stopped"):
+        return {
+            "Id": cid, "Name": "/" + cid, "Image": image,
+            "Config": {"Labels": {**self.managed_labels, "com.docker.compose.service": service}},
+            "HostConfig": {"RestartPolicy": {"Name": restart}},
+            "State": {"Running": True, "Status": "running", "StartedAt": f"t-{self.clock}-{cid}", "ExitCode": 0},
+            "Mounts": [],
+        }
+
+    def write_release(self, name, nas_image, base=None):
+        lines = [
+            "COMPOSE_PROJECT_NAME=test", f"NAS_IMAGE={nas_image}", f"PG_IMAGE={self.pg_img}",
+            f"INGRESS_IMAGE={nas_image}", f"WORKER_SUPERVISOR_IMAGE={nas_image}",
+            f"PG_ROOT={self.root}/pg", f"VOLUME_ROOT={self.volume}", f"SCRATCH_ROOT={self.scratch}",
+            f"CONFIG_ROOT={self.root}/config", f"PLUGIN_ROOT={self.root}/plugins", f"INPUT_ROOT={self.root}/input",
+            f"SLOTS_ROOT={self.root}/slots", f"CLIENT_SOCKETS_ROOT={self.root}/client-sockets",
+            "LAN_IP=127.0.0.1", "LAN_PORT=8787", "TROVE_EPHEMERAL=false", "TROVE_SESSION_ID=sess-roll",
+            "VERIFY_PLUGINS_MANIFEST=true",
+        ]
+        if base:
+            lines.append(f"BASE_RELEASE={base}")
+        ep = self.root / "releases" / f"{name}.env"
+        ep.write_text("\n".join(lines) + "\n")
+        ep.chmod(0o400)
+
+    def _check_single_writer(self):
+        holders = [cid for cid, meta in self.slot_meta.items()
+                   if meta.get("holds_root_lock") and self.containers.get(cid, {}).get("State", {}).get("Running")]
+        if len(holders) > 1:
+            self.dual_writes.append(list(holders))
+
+    def fake_docker(self, *args, stdin=None, timeout=None):
+        if args[:2] == ("image", "inspect"):
+            return (args[-1] + "\n").encode()
+        if args[:2] == ("container", "inspect"):
+            return json.dumps([self.containers[cid] for cid in args[2:]]).encode()
+        if args[0] == "update":
+            policy = args[1].removeprefix("--restart=")
+            cid = args[2]
+            self.containers[cid]["HostConfig"]["RestartPolicy"]["Name"] = policy
+            self.events.append(("update", cid, policy))
+            return cid.encode()
+        if args[0] == "stop":
+            cid = args[-1]
+            self.containers[cid]["State"].update(Running=False, Status="exited", ExitCode=0)
+            if cid in self.slot_meta:
+                self.slot_meta[cid]["holds_root_lock"] = False
+            self.events.append(("stop", cid))
+            return cid.encode()
+        if args[0] == "rm":
+            cid = args[-1]
+            self.containers.pop(cid, None)
+            self.slot_meta.pop(cid, None)
+            self.networks[0]["Containers"].pop(cid, None)
+            self.events.append(("rm", cid))
+            return cid.encode()
+        if args[0] == "compose":
+            override = json.loads(stdin.decode()) if stdin else {}
+            svc = args[-1]
+            self.events.append(("compose", svc))
+            svc_cfg = (override.get("services") or {}).get(svc, {})
+            img = svc_cfg.get("image", self.img_b)
+            restart = svc_cfg.get("restart", "no")
+            cid = f"test-{svc}-1"
+            self.containers[cid] = self._mk_container(cid, svc, img, restart=restart)
+            self.networks[0]["Containers"][cid] = {}
+            if svc in ("nas-blue", "nas-green"):
+                slot = svc.removeprefix("nas-")
+                self.next_pid += 1
+                self.next_inst += 1
+                digest = "build-b" if img == self.img_b else "build-a"
+                self.slot_meta[cid] = {
+                    "slot": slot, "role": "standby",
+                    "standby_ready": not self.faults.get("never_ready", False),
+                    "holds_root_lock": bool(self.faults.get("standby_takes_lock", False)),
+                    "writer_epoch": self.epoch, "instance_id": f"inst-{slot}-{self.next_inst}",
+                    "build_digest": digest, "pid": self.next_pid,
+                    "inflight_requests": 0, "active_connections": 0,
+                }
+                if self.faults.get("warmup_exit"):
+                    self.containers[cid]["State"].update(Running=False, Status="exited", ExitCode=1)
+            return b"ok"
+        if args[0] == "exec":
+            cid = args[1]
+            if args[2] == "/usr/local/bin/trove-healthcheck":
+                self.events.append(("healthcheck", cid))
+                if self.faults.get("fail_healthcheck_once") and cid.startswith("test-nas-green"):
+                    self.faults["fail_healthcheck_once"] = False
+                    raise subprocess.CalledProcessError(1, args)
+                return b""
+            if args[2] == "trove":
+                self.events.append(("plugin-list", cid))
+                return json.dumps({"plugins": []}).encode()
+            self.assertEqual(args[2:6], ("trove-nas", "--config", "/config/nas.json", "rollout"))
+            cmd, rest = args[6], args[7:]
+            self.events.append((cmd, cid, *rest))
+            if cmd == "plugin-status":
+                return json.dumps({"versions": [], "retired": ""}).encode()
+            if cmd == "host-status":
+                meta = dict(self.slot_meta[cid])
+                if self.faults.get("recheck_still_locked") and meta["role"] == "demoted":
+                    meta["holds_root_lock"] = True
+                return json.dumps(meta).encode()
+            if cmd == "host-handoff-prepare":
+                meta = self.slot_meta[cid]
+                if self.faults.get("lost_prepare_reply"):
+                    raise subprocess.CalledProcessError(1, args)
+                if self.faults.get("prepare_keeps_lock"):
+                    return json.dumps(dict(meta, role="active", holds_root_lock=True)).encode()
+                meta["role"] = "demoted"
+                meta["holds_root_lock"] = False
+                self.lock_holder = None
+                return json.dumps(meta).encode()
+            if cmd == "host-resume":
+                meta = self.slot_meta[cid]
+                meta["role"] = "active"
+                meta["holds_root_lock"] = True
+                return json.dumps(meta).encode()
+            if cmd == "host-promote":
+                exp_epoch = int(rest[rest.index("--expected-prev-epoch") + 1])
+                self.assertEqual(exp_epoch, self.epoch)
+                self.assertIsNone(self.lock_holder, "dual writer promoted while lock held!")
+                meta = self.slot_meta[cid]
+                self.epoch += 1
+                meta["role"] = "active"
+                meta["holds_root_lock"] = True
+                meta["writer_epoch"] = self.epoch
+                self.lock_holder = meta["instance_id"]
+                self._check_single_writer()
+                if self.faults.get("candidate_writes_on_promote") and meta["slot"] == "green":
+                    self.confirmed_writes.append(f"write-b-epoch-{self.epoch}")
+                return json.dumps(meta).encode()
+            if cmd == "host-demote":
+                meta = self.slot_meta[cid]
+                meta["role"] = "demoted"
+                meta["holds_root_lock"] = False
+                if self.lock_holder == meta["instance_id"]:
+                    self.lock_holder = None
+                return json.dumps(meta).encode()
+            if cmd == "ingress-switch":
+                self.ingress_slot = rest[0]
+                return json.dumps({"active_slot": self.ingress_slot, "switched": True}).encode()
+            if cmd == "ingress-status":
+                inflight = self.ingress_inflight.pop(0) if (cid == "test-ingress-1" and len(self.ingress_inflight) > 1) else self.ingress_inflight[0]
+                return json.dumps({"active_slot": self.ingress_slot, "healthy": True, "inflight": inflight}).encode()
+            if cmd == "ingress-handoff":
+                return json.dumps({"handed_off": True, "fd_transferred": True, "active_slot": self.ingress_slot}).encode()
+            if cmd == "transfer-status":
+                if cid == "test-worker-supervisor-1":
+                    rem = self.old_sup_transfers.pop(0) if len(self.old_sup_transfers) > 1 else self.old_sup_transfers[0]
+                    return json.dumps({"active_transfers": rem, "healthy": True}).encode()
+                return json.dumps({"active_transfers": 0, "healthy": True}).encode()
+            if cmd == "worker-supervisor-switch":
+                self.active_sup_socket = rest[0]
+                return json.dumps({"socket": self.active_sup_socket, "switched": True}).encode()
+        raise AssertionError(f"unexpected docker call: {args}")
+
+    def test_compose_rolling_template_and_timeout_constants(self):
+        self.assertEqual(self.ns["WARMUP_TIMEOUT"], 120)
+        self.assertEqual(self.ns["HANDOFF_TIMEOUT"], 30)
+        self.assertEqual(self.ns["ROLLBACK_TIMEOUT"], 60)
+        self.assertEqual(self.ns["DRAIN_GRACE"], 30)
+        text = Path(__file__).with_name("compose.rolling.yaml").read_text()
+        for svc in ("pg:", "ingress:", "ingress-next:", "worker-supervisor:", "worker-supervisor-next:",
+                    "nas-blue:", "nas-green:"):
+            self.assertIn(f"  {svc}", text)
+        self.assertIn("${LAN_IP:?LAN IPv4 required}:${LAN_PORT:?LAN port required}:8787", text)
+        self.assertIn("${CLIENT_SOCKETS_ROOT:?dedicated client sockets directory required}", text)
+        self.assertIn("${SLOTS_ROOT:?dedicated slots directory required}", text)
+        self.assertEqual(text.count("PG_ROOT"), 1)
+        self.assertEqual(text.count("/var/lib/postgresql"), 1)
+
+    def test_warmup_failure_and_timeout_leave_active_slot_a_untouched(self):
+        for fault, code in (("warmup_exit", "candidate_warmup_failed"),
+                            ("never_ready", "warmup_timeout"),
+                            ("standby_takes_lock", "standby_lock_violation")):
+            with self.subTest(fault=fault):
+                self.clock = 0.0
+                self.events.clear()
+                self.ns["facts"].clear()
+                self.faults = {fault: True}
+                with self.assertRaisesRegex(self.refused, code):
+                    self.ns["rolling_deploy"]("r2")
+                self.assertFalse(any(ev[0] == "host-handoff-prepare" for ev in self.events))
+                self.assertFalse(any(ev[0] == "host-promote" for ev in self.events))
+                self.assertNotIn("test-nas-green-1", self.containers)
+                self.assertTrue(self.ns["facts"]["old_host_untouched"])
+                self.assertEqual(self.slot_meta["test-nas-blue-1"]["role"], "active")
+                self.assertTrue(self.slot_meta["test-nas-blue-1"]["holds_root_lock"])
+                self.assertEqual(self.ns["pointer"]("current"), "r1")
+                self.assertEqual(self.ns["active_slot_pointer"](), "blue")
+                self.assertEqual(self.containers["analyzer-1"]["State"]["Pid"], 9999)
+
+    def test_unproven_old_writer_demotion_refuses_candidate_promotion(self):
+        for fault in ("prepare_keeps_lock", "lost_prepare_reply", "recheck_still_locked"):
+            with self.subTest(fault=fault):
+                self.events.clear()
+                self.ns["facts"].clear()
+                self.faults = {fault: True}
+                self.slot_meta["test-nas-blue-1"].update(role="active", holds_root_lock=True)
+                self.lock_holder = "inst-a-1"
+                with self.assertRaisesRegex(self.refused, "old_writer_unproven"):
+                    self.ns["rolling_deploy"]("r2")
+                self.assertFalse(any(ev[0] == "host-promote" for ev in self.events))
+                self.assertEqual(self.dual_writes, [])
+                self.assertEqual(self.ns["facts"]["alert"], "old_writer_unproven")
+                self.assertFalse(self.ns["facts"]["candidate_promoted"])
+                self.assertNotIn("test-nas-green-1", self.containers)
+                self.assertEqual(self.slot_meta["test-nas-blue-1"]["role"], "active")
+                self.assertTrue(self.slot_meta["test-nas-blue-1"]["holds_root_lock"])
+                self.assertEqual(self.ns["pointer"]("current"), "r1")
+
+    def test_full_a_to_b_post_cutover_failure_auto_rollback_and_retry_with_analyzer(self):
+        analyzer_before = json.loads(json.dumps(self.containers["analyzer-1"]))
+        # Attempt 1: B promotes at E+1 (11) and commits writes, then fails post-cutover healthcheck -> auto rollback to A at E+2 (12)!
+        self.faults = {"fail_healthcheck_once": True, "candidate_writes_on_promote": True}
+        with self.assertRaisesRegex(self.refused, "candidate_healthcheck_failed"):
+            self.ns["rolling_deploy"]("r2")
+        self.assertEqual(self.dual_writes, [])
+        self.assertTrue(self.ns["facts"]["rolled_back"])
+        self.assertEqual(self.ns["facts"]["rollback_epoch"], 12)
+        self.assertEqual(self.ns["facts"]["active_slot"], "blue")
+        self.assertEqual(self.ingress_slot, "blue")
+        self.assertEqual(self.ns["pointer"]("current"), "r1")
+        self.assertEqual(self.ns["active_slot_pointer"](), "blue")
+        self.assertIsNone(self.ns["pending_rollback"]())
+        # Confirmed writes committed by B at epoch 11 MUST be preserved!
+        self.assertIn("write-b-epoch-11", self.confirmed_writes)
+        self.assertEqual(self.slot_meta["test-nas-blue-1"]["writer_epoch"], 12)
+        self.assertEqual(self.containers["analyzer-1"], analyzer_before)
+
+        # Attempt 2: A->B succeeds at strictly monotonic E+3 (13) with exact build_digest, new PID, epoch, and untouched analyzer!
+        self.ns["facts"].clear()
+        self.ns["rolling_deploy"]("r2")
+        self.assertEqual(self.dual_writes, [])
+        self.assertFalse(self.ns["facts"]["rolled_back"])
+        self.assertEqual(self.ns["facts"]["active_slot"], "green")
+        self.assertEqual(self.ns["facts"]["writer_epoch"], 13)
+        self.assertEqual(self.ns["facts"]["previous_epoch"], 12)
+        self.assertEqual(self.ns["facts"]["build_digest"], "build-b")
+        self.assertNotEqual(self.ns["facts"]["pid"], 1001)
+        self.assertEqual(self.ns["pointer"]("current"), "r2")
+        self.assertEqual(self.ns["pointer"]("previous"), "r1")
+        self.assertEqual(self.ns["active_slot_pointer"](), "green")
+        self.assertEqual(self.ingress_slot, "green")
+        self.assertFalse(self.containers["test-nas-blue-1"]["State"]["Running"])
+        self.assertTrue(self.containers["test-nas-green-1"]["State"]["Running"])
+        self.assertEqual(self.containers["test-nas-green-1"]["HostConfig"]["RestartPolicy"]["Name"], "unless-stopped")
+        self.assertEqual(self.containers["analyzer-1"], analyzer_before)
+        self.assertTrue(self.ns["facts"]["analyzer"]["verified"])
+        self.assertEqual(self.ns["facts"]["analyzer"]["container_id"], "analyzer-1")
+        self.assertEqual(self.ns["facts"]["analyzer"]["pid"], 9999)
+        self.assertEqual(self.ns["facts"]["analyzer"]["devices"], ["/dev/dri/renderD128"])
+
+        # Explicit rolling rollback B->A promotes A at E+4 (14) cleanly!
+        self.ns["facts"].clear()
+        self.ns["rolling_rollback"]()
+        self.assertEqual(self.ns["facts"]["active_slot"], "blue")
+        self.assertEqual(self.ns["facts"]["writer_epoch"], 14)
+        self.assertEqual(self.ns["pointer"]("current"), "r1")
+        self.assertEqual(self.dual_writes, [])
+        self.assertEqual(self.containers["analyzer-1"], analyzer_before)
+
+    def test_ingress_hot_self_replacement_and_worker_supervisor_drain_when_zero(self):
+        analyzer_before = json.loads(json.dumps(self.containers["analyzer-1"]))
+        # 1. Ingress hot self-replacement via SCM_RIGHTS handoff.
+        self.ingress_inflight = [2, 1, 0]
+        self.ns["ingress_upgrade"](target_image=self.ing_img2)
+        self.assertEqual(self.ns["facts"]["upgraded"], "ingress")
+        self.assertTrue(self.ns["facts"]["handoff"]["handed_off"])
+        self.assertTrue(self.ns["facts"]["old_stopped"])
+        self.assertFalse(self.containers["test-ingress-1"]["State"]["Running"])
+        self.assertTrue(self.containers["test-ingress-next-1"]["State"]["Running"])
+        self.assertEqual(self.containers["test-ingress-next-1"]["Image"], self.ing_img2)
+        self.assertEqual(self.containers["test-ingress-next-1"]["HostConfig"]["RestartPolicy"]["Name"], "unless-stopped")
+        self.assertEqual(self.containers["analyzer-1"], analyzer_before)
+
+        # 2. Worker-supervisor self-replacement: drains old supervisor until active_transfers == 0.
+        self.ns["facts"].clear()
+        self.events.clear()
+        self.old_sup_transfers = [2, 1, 0]
+        self.ns["worker_supervisor_upgrade"](target_image=self.sup_img2, new_socket="/slots/worker-supervisor-v2.sock")
+        self.assertEqual(self.ns["facts"]["upgraded"], "worker-supervisor")
+        self.assertEqual(self.active_sup_socket, "/slots/worker-supervisor-v2.sock")
+        self.assertTrue(self.ns["facts"]["old_drained"])
+        self.assertTrue(self.ns["facts"]["old_stopped"])
+        self.assertFalse(self.containers["test-worker-supervisor-1"]["State"]["Running"])
+        self.assertTrue(self.containers["test-worker-supervisor-next-1"]["State"]["Running"])
+        # Confirm stop happened strictly AFTER active_transfers polled down to 0.
+        transfer_polls = [i for i, ev in enumerate(self.events) if ev[:2] == ("transfer-status", "test-worker-supervisor-1")]
+        stop_idx = next(i for i, ev in enumerate(self.events) if ev == ("stop", "test-worker-supervisor-1"))
+        self.assertGreaterEqual(len(transfer_polls), 3)
+        self.assertGreater(stop_idx, transfer_polls[-1])
+        self.assertEqual(self.containers["analyzer-1"], analyzer_before)
+
+        # 3. Worker-supervisor drain timeout MUST NOT kill old supervisor while active_transfers > 0.
+        self.containers["test-worker-supervisor-1"]["State"].update(Running=True, Status="running")
+        self.old_sup_transfers = [1]
+        self.ns["facts"].clear()
+        with self.assertRaisesRegex(self.refused, "worker_supervisor_drain_timeout"):
+            self.ns["worker_supervisor_upgrade"](target_image=self.sup_img2, new_socket="/slots/worker-supervisor-v3.sock",
+                                                 drain_timeout=1)
+        self.assertTrue(self.containers["test-worker-supervisor-1"]["State"]["Running"])
+        self.assertEqual(self.ns["facts"]["remaining_transfers"], 1)
+        self.assertFalse(self.ns["facts"]["old_drained"])
