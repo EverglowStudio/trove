@@ -53,6 +53,9 @@ use weft_core::{
 
 const ADAPTIVE_RTT_THRESHOLD_MS: u64 = 500;
 const ADAPTIVE_MAX_BACKOFF_MS: u64 = 10_000;
+const RPC_RETRY_MAX_RETRIES: usize = 8;
+const RPC_RETRY_INITIAL_BACKOFF_MS: u64 = 50;
+const RPC_RETRY_MAX_BACKOFF_MS: u64 = 2_000;
 
 #[derive(Debug, Error)]
 pub enum SyncError {
@@ -193,6 +196,179 @@ async fn wait_for_shutdown(shutdown: &mut watch::Receiver<bool>) {
     }
 }
 
+/// Resolves only when the shutdown flag becomes `true` (never solely because a
+/// caller dropped a `false` watch sender before invoking a non-blocking RPC).
+async fn wait_for_shutdown_true(shutdown: &mut watch::Receiver<bool>) {
+    while !*shutdown.borrow() {
+        if shutdown.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+/// Return whether `err` represents a transient NAS rolling-cutover RPC error
+/// (`Unavailable`, `Aborted`, or fenced/demoting host `FailedPrecondition`).
+///
+/// Permanent domain or schema `FailedPrecondition` errors (such as incompatible
+/// similarity schema declarations or duplicate cluster keys) return `false`.
+pub fn is_transient_cutover_error(err: &ConnectError) -> bool {
+    match err.code {
+        connectrpc::ErrorCode::Unavailable | connectrpc::ErrorCode::Aborted => true,
+        connectrpc::ErrorCode::FailedPrecondition => is_fenced_host_precondition(err),
+        _ => false,
+    }
+}
+
+fn is_fenced_host_precondition(err: &ConnectError) -> bool {
+    let msg = err
+        .message
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    msg.contains("fenced")
+        || msg.contains("writer epoch")
+        || msg.contains("standby")
+        || msg.contains("draining")
+        || msg.contains("demoting")
+        || msg.contains("read-only")
+        || msg.contains("readonly")
+        || msg.contains("owner closed")
+        || msg.contains("owner is closed")
+}
+
+/// Transient transport/fencing errors safe to retry with the same Lane 1
+/// `expected_version`. `Aborted` (`StaleVersion`) is handled by replanning the
+/// remaining Lane 1 chunk against a fresh catalog snapshot instead.
+fn is_transient_lane1_apply_error(err: &ConnectError) -> bool {
+    match err.code {
+        connectrpc::ErrorCode::Unavailable => true,
+        connectrpc::ErrorCode::FailedPrecondition => is_fenced_host_precondition(err),
+        _ => false,
+    }
+}
+
+fn retry_delay_ms(attempt: usize) -> u64 {
+    let shift = attempt.min(10) as u32;
+    RPC_RETRY_INITIAL_BACKOFF_MS
+        .saturating_mul(1u64 << shift)
+        .min(RPC_RETRY_MAX_BACKOFF_MS)
+}
+
+async fn sleep_cancellable(
+    delay: Duration,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<(), SyncError> {
+    if *shutdown.borrow() {
+        return Err(SyncError::Cancelled);
+    }
+    if delay.is_zero() {
+        return Ok(());
+    }
+    tokio::select! {
+        biased;
+        _ = wait_for_shutdown(shutdown) => Err(SyncError::Cancelled),
+        _ = tokio::time::sleep(delay) => Ok(()),
+    }
+}
+
+async fn retry_rpc_with_policy<T, F, Fut, P>(
+    op_name: &'static str,
+    shutdown: &mut watch::Receiver<bool>,
+    mut should_retry: P,
+    mut op: F,
+) -> Result<T, SyncError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, ConnectError>>,
+    P: FnMut(&ConnectError) -> bool,
+{
+    for attempt in 0..=RPC_RETRY_MAX_RETRIES {
+        if *shutdown.borrow() {
+            return Err(SyncError::Cancelled);
+        }
+        let outcome = tokio::select! {
+            biased;
+            _ = wait_for_shutdown_true(shutdown) => return Err(SyncError::Cancelled),
+            res = op() => res,
+        };
+        match outcome {
+            Ok(value) => return Ok(value),
+            Err(err) if attempt < RPC_RETRY_MAX_RETRIES && should_retry(&err) => {
+                let delay_ms = retry_delay_ms(attempt);
+                tracing::warn!(
+                    op = op_name,
+                    attempt = attempt + 1,
+                    max_retries = RPC_RETRY_MAX_RETRIES,
+                    code = ?err.code,
+                    error = %err,
+                    backoff_ms = delay_ms,
+                    "transient RPC error during cutover; retrying"
+                );
+                sleep_cancellable(Duration::from_millis(delay_ms), shutdown).await?;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    unreachable!("retry loop always returns on the final attempt")
+}
+
+async fn retry_transient_rpc<T, F, Fut>(
+    op_name: &'static str,
+    shutdown: &mut watch::Receiver<bool>,
+    op: F,
+) -> Result<T, SyncError>
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Result<T, ConnectError>>,
+{
+    retry_rpc_with_policy(op_name, shutdown, is_transient_cutover_error, op).await
+}
+
+async fn retry_apply_with_rtt(
+    op_name: &'static str,
+    library: &Library,
+    command_id: &str,
+    expected_version: Option<weft_core::items::ItemVersion>,
+    mutations: &[ItemMutation],
+    shutdown: &mut watch::Receiver<bool>,
+    mut should_retry: impl FnMut(&ConnectError) -> bool,
+) -> Result<(weft_core::items::ItemMutationResult, Duration, usize), SyncError> {
+    for attempt in 0..=RPC_RETRY_MAX_RETRIES {
+        if *shutdown.borrow() {
+            return Err(SyncError::Cancelled);
+        }
+        let started = Instant::now();
+        let outcome = tokio::select! {
+            biased;
+            _ = wait_for_shutdown_true(shutdown) => return Err(SyncError::Cancelled),
+            res = library.apply(
+                command_id.to_owned(),
+                expected_version.clone(),
+                mutations.to_vec(),
+            ) => res,
+        };
+        match outcome {
+            Ok(result) => return Ok((result, started.elapsed(), attempt)),
+            Err(err) if attempt < RPC_RETRY_MAX_RETRIES && should_retry(&err) => {
+                let delay_ms = retry_delay_ms(attempt);
+                tracing::warn!(
+                    op = op_name,
+                    command_id,
+                    attempt = attempt + 1,
+                    max_retries = RPC_RETRY_MAX_RETRIES,
+                    code = ?err.code,
+                    error = %err,
+                    backoff_ms = delay_ms,
+                    "transient CRDT Apply error during cutover; retrying idempotent command"
+                );
+                sleep_cancellable(Duration::from_millis(delay_ms), shutdown).await?;
+            }
+            Err(err) => return Err(err.into()),
+        }
+    }
+    unreachable!("retry loop always returns on the final attempt")
+}
+
 /// Resolve a strict 64-character lowercase hex CAS hash to
 /// `<cas_root>/<h[0..2]>/<h[2..4]>/<h>`.
 pub fn resolve_cas_path(cas_root: &Path, cas_hash: &str) -> Result<PathBuf, SyncError> {
@@ -273,6 +449,15 @@ pub async fn discover_files(
     library: &Library,
     filter: MediaKindFilter,
 ) -> Result<Vec<DiscoveredFile>, SyncError> {
+    let (_never_cancel_tx, mut shutdown) = watch::channel(false);
+    discover_files_with_shutdown(library, filter, &mut shutdown).await
+}
+
+async fn discover_files_with_shutdown(
+    library: &Library,
+    filter: MediaKindFilter,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<Vec<DiscoveredFile>, SyncError> {
     let mut discovered = Vec::new();
     let mut seen_ids = BTreeSet::new();
 
@@ -314,17 +499,18 @@ pub async fn discover_files(
         let kind_before = discovered.len();
 
         loop {
-            let page = library
-                .query(
+            let page = retry_transient_rpc("discover_files.query", shutdown, || {
+                library.query(
                     ItemQuery {
                         scope: ItemQueryScope::All,
                         predicate: predicate.clone(),
                         order: Vec::new(),
                     },
-                    after,
+                    after.clone(),
                     128,
                 )
-                .await?;
+            })
+            .await?;
             pages += 1;
 
             for entry in &page.entries {
@@ -385,13 +571,22 @@ pub async fn hydrate_existing_clusters_from_crdt(
     library: &Library,
     state: &mut StateDb,
 ) -> Result<usize, SyncError> {
+    let (_never_cancel_tx, mut shutdown) = watch::channel(false);
+    hydrate_existing_clusters_from_crdt_with_shutdown(library, state, &mut shutdown).await
+}
+
+async fn hydrate_existing_clusters_from_crdt_with_shutdown(
+    library: &Library,
+    state: &mut StateDb,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<usize, SyncError> {
     let mut hydrated = Vec::new();
     let mut seen = HashSet::new();
     let mut after = String::new();
 
     loop {
-        let page = library
-            .query(
+        let page = retry_transient_rpc("hydrate_clusters.query", shutdown, || {
+            library.query(
                 ItemQuery {
                     scope: ItemQueryScope::All,
                     predicate: ItemFilter {
@@ -401,16 +596,20 @@ pub async fn hydrate_existing_clusters_from_crdt(
                     .into(),
                     order: Vec::new(),
                 },
-                after,
+                after.clone(),
                 128,
             )
-            .await?;
+        })
+        .await?;
 
         for entry in &page.entries {
             if !entry.item.alive {
                 continue;
             }
-            let item = library.get(entry.item.id.clone()).await?;
+            let item = retry_transient_rpc("hydrate_clusters.get", shutdown, || {
+                library.get(entry.item.id.clone())
+            })
+            .await?;
             let cluster_num = item
                 .properties
                 .get(SIM_CLUSTER_NUM)
@@ -458,7 +657,7 @@ pub async fn hydrate_existing_clusters_from_crdt(
                 continue;
             };
 
-            let edges = list_cluster_member_edges(library, &item.summary.id).await?;
+            let edges = list_cluster_member_edges(library, &item.summary.id, shutdown).await?;
             let mut members = Vec::with_capacity(edges.len());
             for edge in edges {
                 let rank = edge
@@ -554,11 +753,19 @@ pub async fn hydrate_existing_clusters_from_crdt(
 /// Query all alive `trove:similarity_ignore` items from CRDT and return their normalized
 /// lowercase `trove:sim:ignore_signature` digests so ignored clusters are dissolved / never recreated.
 pub async fn load_ignored_signatures(library: &Library) -> Result<HashSet<String>, SyncError> {
+    let (_never_cancel_tx, mut shutdown) = watch::channel(false);
+    load_ignored_signatures_with_shutdown(library, &mut shutdown).await
+}
+
+async fn load_ignored_signatures_with_shutdown(
+    library: &Library,
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<HashSet<String>, SyncError> {
     let mut ignored = HashSet::new();
     let mut after = String::new();
     loop {
-        let page = library
-            .query(
+        let page = retry_transient_rpc("load_ignored_signatures.query", shutdown, || {
+            library.query(
                 ItemQuery {
                     scope: ItemQueryScope::All,
                     predicate: ItemFilter {
@@ -568,16 +775,20 @@ pub async fn load_ignored_signatures(library: &Library) -> Result<HashSet<String
                     .into(),
                     order: Vec::new(),
                 },
-                after,
+                after.clone(),
                 128,
             )
-            .await?;
+        })
+        .await?;
 
         for entry in &page.entries {
             if !entry.item.alive {
                 continue;
             }
-            let item = library.get(entry.item.id.clone()).await?;
+            let item = retry_transient_rpc("load_ignored_signatures.get", shutdown, || {
+                library.get(entry.item.id.clone())
+            })
+            .await?;
             if let Some(sig) = item
                 .properties
                 .get(SIM_IGNORE_SIGNATURE)
@@ -852,7 +1063,10 @@ pub async fn run_analysis_cycle(
     let mut pacer = AdaptivePacer::new(config.batch_interval_ms);
 
     if !config.dry_run {
-        let installed = ensure_similarity_schema(library).await?;
+        let installed = retry_transient_rpc("ensure_similarity_schema", shutdown, || {
+            ensure_similarity_schema(library)
+        })
+        .await?;
         if installed {
             tracing::info!("installed current media similarity schema");
         }
@@ -861,11 +1075,8 @@ pub async fn run_analysis_cycle(
     // Hydrate existing CRDT clusters before allocating any new `G00001..` keys
     // so a fresh or recreated `media_analysis.sqlite` never collides with existing keys.
     if !state.has_any_clusters()? {
-        report.hydrated_clusters = tokio::select! {
-            biased;
-            _ = wait_for_shutdown(shutdown) => return Err(SyncError::Cancelled),
-            result = hydrate_existing_clusters_from_crdt(library, state) => result?,
-        };
+        report.hydrated_clusters =
+            hydrate_existing_clusters_from_crdt_with_shutdown(library, state, shutdown).await?;
         if report.hydrated_clusters > 0 {
             tracing::info!(
                 hydrated_clusters = report.hydrated_clusters,
@@ -875,11 +1086,8 @@ pub async fn run_analysis_cycle(
     }
 
     // === Phase 0: Discover files & reconcile/dissolve existing or already-analyzed clusters ===
-    let discovered = tokio::select! {
-        biased;
-        _ = wait_for_shutdown(shutdown) => return Err(SyncError::Cancelled),
-        result = discover_files(library, config.media_kind_filter) => result?,
-    };
+    let discovered =
+        discover_files_with_shutdown(library, config.media_kind_filter, shutdown).await?;
     report.discovered_files =
         state.upsert_discovered_files(&discovered, config.media_kind_filter.kinds())?;
     tracing::info!(
@@ -903,7 +1111,7 @@ pub async fn run_analysis_cycle(
                 "reactivated inactive SQLite similarity clusters restored externally in CRDT"
             );
         }
-        let ignored_signatures = load_ignored_signatures(library).await?;
+        let ignored_signatures = load_ignored_signatures_with_shutdown(library, shutdown).await?;
         let mut matches = Vec::new();
         for &kind in config.media_kind_filter.kinds() {
             let (kind_matches, _) =
@@ -952,17 +1160,26 @@ pub async fn run_analysis_cycle(
     let pending = state.list_pending_cas(config.media_kind_filter.single(), now_ms)?;
     if pending.is_empty() {
         tracing::info!("no unanalyzed CAS files remaining; running final cluster sync");
-        if !*shutdown.borrow() {
-            recluster_and_flush(
-                library,
-                state,
-                config,
-                &mut pacer,
-                shutdown,
-                &mut report,
-                true,
-            )
-            .await?;
+        if *shutdown.borrow() {
+            report.cancelled = true;
+            return Ok(report);
+        }
+        match recluster_and_flush(
+            library,
+            state,
+            config,
+            &mut pacer,
+            shutdown,
+            &mut report,
+            true,
+        )
+        .await
+        {
+            Ok(()) => {}
+            Err(SyncError::Cancelled) => {
+                report.cancelled = true;
+            }
+            Err(err) => return Err(err),
         }
         return Ok(report);
     }
@@ -978,6 +1195,11 @@ pub async fn run_analysis_cycle(
     let worker_count = config.workers.max(1);
     let (tx, mut rx) =
         mpsc::channel::<(PendingCas, Result<AnalyzedMedia, ExtractError>)>(worker_count * 2);
+    // `stop_new_work` halts new queue pops and cancels in-flight extractions without
+    // discarding already-completed results waiting to be committed to SQLite.
+    let (stop_new_work_tx, stop_new_work_rx) = watch::channel(false);
+    // `abort_send` is only triggered on fatal loop errors right before `rx` is dropped.
+    let (abort_send_tx, abort_send_rx) = watch::channel(false);
 
     let mut handles = Vec::with_capacity(worker_count);
     for worker_id in 0..worker_count {
@@ -986,10 +1208,12 @@ pub async fn run_analysis_cycle(
         let cas_root = config.cas_root.clone();
         let extract_cfg = config.extract.clone();
         let worker_shutdown = shutdown.clone();
+        let worker_stop = stop_new_work_rx.clone();
+        let worker_abort = abort_send_rx.clone();
 
         handles.push(tokio::spawn(async move {
             loop {
-                if *worker_shutdown.borrow() {
+                if *worker_shutdown.borrow() || *worker_stop.borrow() || *worker_abort.borrow() {
                     break;
                 }
                 let next = {
@@ -999,12 +1223,19 @@ pub async fn run_analysis_cycle(
                 let Some(item) = next else {
                     break;
                 };
+                if *worker_shutdown.borrow() || *worker_stop.borrow() || *worker_abort.borrow() {
+                    break;
+                }
                 let res = match validate_cas_object_path(&cas_root, &item.cas_hash) {
                     Ok(path) => {
                         let mut stop_work = worker_shutdown.clone();
+                        let mut stop_new = worker_stop.clone();
+                        let mut abort_work = worker_abort.clone();
                         tokio::select! {
                             biased;
-                            _ = wait_for_shutdown(&mut stop_work) => break,
+                            _ = wait_for_shutdown_true(&mut stop_work) => break,
+                            _ = wait_for_shutdown_true(&mut stop_new) => break,
+                            _ = wait_for_shutdown_true(&mut abort_work) => break,
                             r = analyze_media(&path, item.media_kind, &extract_cfg) => r,
                         }
                     }
@@ -1017,10 +1248,10 @@ pub async fn run_analysis_cycle(
                     ok = res.is_ok(),
                     "analyzed CAS media"
                 );
-                let mut stop_send = worker_shutdown.clone();
+                let mut abort_send = worker_abort.clone();
                 tokio::select! {
                     biased;
-                    _ = wait_for_shutdown(&mut stop_send) => break,
+                    _ = wait_for_shutdown_true(&mut abort_send) => break,
                     sent = tx.send((item, res)) => {
                         if sent.is_err() {
                             break;
@@ -1041,40 +1272,19 @@ pub async fn run_analysis_cycle(
             biased;
             _ = wait_for_shutdown(shutdown) => {
                 report.cancelled = true;
+                let _ = stop_new_work_tx.send(true);
                 break;
             }
             maybe_msg = rx.recv() => {
                 let Some((item, result)) = maybe_msg else {
                     break;
                 };
-                match result {
-                    Ok(analyzed) => {
-                        if let Err(err) = state.record_cas_success(&item.cas_hash, &analyzed) {
-                            loop_err = Some(err.into());
-                            break;
-                        }
-                        report.analyzed_ok += 1;
-                        since_last_cluster += 1;
-                    }
+                match persist_phase1_result(state, &mut report, &item, result) {
+                    Ok(true) => since_last_cluster += 1,
+                    Ok(false) => {}
                     Err(err) => {
-                        let retryable = err.is_retryable();
-                        tracing::warn!(
-                            cas_hash = %item.cas_hash,
-                            retryable,
-                            error = %err,
-                            "CAS media analysis failed; recording status"
-                        );
-                        if let Err(se) = state.record_cas_error(
-                            &item.cas_hash,
-                            item.media_kind,
-                            &err.to_string(),
-                            retryable,
-                            current_epoch_ms(),
-                        ) {
-                            loop_err = Some(se.into());
-                            break;
-                        }
-                        report.analyzed_errors += 1;
+                        loop_err = Some(err);
+                        break;
                     }
                 }
 
@@ -1094,6 +1304,7 @@ pub async fn run_analysis_cycle(
                         Ok(()) => {}
                         Err(SyncError::Cancelled) => {
                             report.cancelled = true;
+                            let _ = stop_new_work_tx.send(true);
                             break;
                         }
                         Err(err) => {
@@ -1104,6 +1315,23 @@ pub async fn run_analysis_cycle(
                 }
             }
         }
+    }
+
+    if loop_err.is_none() && report.cancelled {
+        // Graceful shutdown: drain and commit every already-analyzed result still in
+        // `rx` or waiting in worker `tx.send()` before closing SQLite so a restarted or
+        // upgraded analyzer resumes cleanly without re-analyzing completed items.
+        while let Some((item, result)) = rx.recv().await {
+            if let Err(err) = persist_phase1_result(state, &mut report, &item, result) {
+                loop_err = Some(err);
+                break;
+            }
+        }
+    }
+
+    if loop_err.is_some() {
+        let _ = stop_new_work_tx.send(true);
+        let _ = abort_send_tx.send(true);
     }
 
     // Explicitly drop receiver BEFORE awaiting workers so no worker can block on `tx.send()`.
@@ -1121,7 +1349,7 @@ pub async fn run_analysis_cycle(
             .list_pending_cas(config.media_kind_filter.single(), current_epoch_ms())?
             .len();
         let dissolve_unclaimed = remaining_pending == 0;
-        recluster_and_flush(
+        match recluster_and_flush(
             library,
             state,
             config,
@@ -1130,10 +1358,50 @@ pub async fn run_analysis_cycle(
             &mut report,
             dissolve_unclaimed,
         )
-        .await?;
+        .await
+        {
+            Ok(()) => {}
+            Err(SyncError::Cancelled) => {
+                report.cancelled = true;
+            }
+            Err(err) => return Err(err),
+        }
     }
 
     Ok(report)
+}
+
+fn persist_phase1_result(
+    state: &mut StateDb,
+    report: &mut CycleReport,
+    item: &PendingCas,
+    result: Result<AnalyzedMedia, ExtractError>,
+) -> Result<bool, SyncError> {
+    match result {
+        Ok(analyzed) => {
+            state.record_cas_success(&item.cas_hash, &analyzed)?;
+            report.analyzed_ok += 1;
+            Ok(true)
+        }
+        Err(err) => {
+            let retryable = err.is_retryable();
+            tracing::warn!(
+                cas_hash = %item.cas_hash,
+                retryable,
+                error = %err,
+                "CAS media analysis failed; recording status"
+            );
+            state.record_cas_error(
+                &item.cas_hash,
+                item.media_kind,
+                &err.to_string(),
+                retryable,
+                current_epoch_ms(),
+            )?;
+            report.analyzed_errors += 1;
+            Ok(false)
+        }
+    }
 }
 
 async fn recluster_and_flush(
@@ -1146,7 +1414,7 @@ async fn recluster_and_flush(
     dissolve_unclaimed: bool,
 ) -> Result<(), SyncError> {
     let inputs = state.load_cluster_inputs(config.media_kind_filter.single())?;
-    let ignored_signatures = load_ignored_signatures(library).await?;
+    let ignored_signatures = load_ignored_signatures_with_shutdown(library, shutdown).await?;
 
     let mih_started = Instant::now();
     let mut pairs = Vec::new();
@@ -1265,111 +1533,223 @@ pub async fn flush_lane1_files(
 ) -> Result<usize, SyncError> {
     let pending = state.list_pending_lane1_files(media_kind)?;
     let mut flushed = 0usize;
-    for files in pending.chunks(MAX_ITEM_PAGE as usize) {
-        if *shutdown.borrow() {
-            return Err(SyncError::Cancelled);
-        }
-        let desired = files
-            .iter()
-            .map(lane1_properties)
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut expected = library.state().await?;
-        let page = library
-            .query_page(ItemQueryPageRequest {
-                query: ItemQuery {
-                    scope: ItemQueryScope::All,
-                    predicate: ItemPredicate::Ids {
-                        ids: files.iter().map(|file| file.file_item_id.clone()).collect(),
-                    },
-                    order: Vec::new(),
-                },
-                paths: desired[0].keys().map(|key| vec![key.clone()]).collect(),
-                after: String::new(),
-                limit: MAX_ITEM_PAGE,
-            })
-            .await?;
-        if page.version != ItemReadVersion::from(&expected)
-            || page.page.entries.len() != files.len()
-        {
-            return Err(
-                ConnectError::aborted("catalog changed while reading pending media files").into(),
-            );
-        }
-        let mut snapshots = BTreeMap::new();
-        let mut packer = ChangeSummaryBatchPacker::with_defaults();
-        let mut already_applied = Vec::new();
-        // Both the state query and the explicit-ID graph query order by UUID.
-        for (((file, properties), entry), row) in files
-            .iter()
-            .zip(desired)
-            .zip(page.page.entries)
-            .zip(page.properties)
-        {
-            if entry.item.id != file.file_item_id
-                || entry
-                    .item
-                    .file
-                    .as_ref()
-                    .is_none_or(|f| f.hash != file.cas_hash)
-            {
-                return Err(ConnectError::aborted("pending media file version changed").into());
-            }
-            let previous: ItemProperties = row
-                .values
-                .into_iter()
-                .filter_map(|value| Some((value.path.into_iter().next()?, value.value?)))
-                .collect();
-            if previous == properties {
-                // A previous run may have stopped after Apply but before marking SQLite.
-                already_applied.push(lane1_receipt(file));
-                continue;
-            }
-            snapshots.insert(entry.item.id, previous);
-            packer.push_with_snapshots(file, vec![lane1_mutation(file, properties)], &snapshots)?;
-        }
-        if !already_applied.is_empty() {
-            state.mark_lane1_synced(&already_applied)?;
-            flushed += already_applied.len();
-        }
+    for chunk in pending.chunks(MAX_ITEM_PAGE as usize) {
+        let mut remaining: Vec<PendingLane1File> = chunk.to_vec();
+        let mut replan_attempts = 0usize;
 
-        for batch in packer.finish() {
+        'chunk: while !remaining.is_empty() {
             if *shutdown.borrow() {
                 return Err(SyncError::Cancelled);
             }
-            let mutations = batch.flattened_mutations();
-            let mut revisions = vec![(expected.epoch.as_str(), expected.change_head as i64)];
-            revisions.extend(
-                batch
-                    .units
-                    .iter()
-                    .map(|(file, _)| (file.file_item_id.as_str(), file.sync_revision)),
-            );
-            let command_id =
-                deterministic_command_id("trove:media-analysis:file-v1", &revisions, &mutations)?;
-            let started = Instant::now();
-            let result = library
-                .apply(command_id, Some(expected.applied_version), mutations)
-                .await?;
-            let rtt = started.elapsed();
-            if !result.receipt.applied || !result.receipt.durable {
-                return Err(
-                    ConnectError::internal("Lane 1 Apply was not durably acknowledged").into(),
-                );
-            }
-            if result.receipt.duplicate {
-                return Err(
-                    ConnectError::aborted("media analysis batch was concurrently applied").into(),
-                );
-            }
-            expected = result.state;
-            let synced: Vec<_> = batch
-                .units
-                .into_iter()
-                .map(|(file, _)| lane1_receipt(file))
+            let desired = remaining
+                .iter()
+                .map(lane1_properties)
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut expected =
+                retry_transient_rpc("flush_lane1.state", shutdown, || library.state()).await?;
+            let ids: Vec<String> = remaining
+                .iter()
+                .map(|file| file.file_item_id.clone())
                 .collect();
-            state.mark_lane1_synced(&synced)?;
-            flushed += synced.len();
-            pacer.pace_after_apply(rtt, shutdown).await?;
+            let paths: Vec<Vec<String>> = desired[0].keys().map(|key| vec![key.clone()]).collect();
+            let page = retry_transient_rpc("flush_lane1.query_page", shutdown, || {
+                library.query_page(ItemQueryPageRequest {
+                    query: ItemQuery {
+                        scope: ItemQueryScope::All,
+                        predicate: ItemPredicate::Ids { ids: ids.clone() },
+                        order: Vec::new(),
+                    },
+                    paths: paths.clone(),
+                    after: String::new(),
+                    limit: MAX_ITEM_PAGE,
+                })
+            })
+            .await?;
+            if page.version != ItemReadVersion::from(&expected) {
+                if replan_attempts < RPC_RETRY_MAX_RETRIES {
+                    let delay_ms = retry_delay_ms(replan_attempts);
+                    replan_attempts += 1;
+                    tracing::warn!(
+                        attempt = replan_attempts,
+                        max_retries = RPC_RETRY_MAX_RETRIES,
+                        backoff_ms = delay_ms,
+                        "catalog version advanced while reading Lane 1 snapshot; retrying chunk"
+                    );
+                    sleep_cancellable(Duration::from_millis(delay_ms), shutdown).await?;
+                    continue 'chunk;
+                }
+                return Err(ConnectError::aborted(
+                    "catalog changed while reading pending media files",
+                )
+                .into());
+            }
+            if page.page.entries.len() != remaining.len() {
+                return Err(ConnectError::aborted(
+                    "catalog changed while reading pending media files",
+                )
+                .into());
+            }
+            let mut snapshots = BTreeMap::new();
+            let mut packer = ChangeSummaryBatchPacker::with_defaults();
+            let mut already_applied = Vec::new();
+            let mut synced_ids: HashSet<String> = HashSet::new();
+            // Both the state query and the explicit-ID graph query order by UUID.
+            for (((file, properties), entry), row) in remaining
+                .iter()
+                .zip(desired)
+                .zip(page.page.entries)
+                .zip(page.properties)
+            {
+                if entry.item.id != file.file_item_id
+                    || entry
+                        .item
+                        .file
+                        .as_ref()
+                        .is_none_or(|f| f.hash != file.cas_hash)
+                {
+                    return Err(ConnectError::aborted("pending media file version changed").into());
+                }
+                let previous: ItemProperties = row
+                    .values
+                    .into_iter()
+                    .filter_map(|value| Some((value.path.into_iter().next()?, value.value?)))
+                    .collect();
+                if previous == properties {
+                    // A previous run may have stopped after Apply but before marking SQLite.
+                    already_applied.push(lane1_receipt(file));
+                    synced_ids.insert(file.file_item_id.clone());
+                    continue;
+                }
+                snapshots.insert(entry.item.id, previous);
+                packer.push_with_snapshots(
+                    file,
+                    vec![lane1_mutation(file, properties)],
+                    &snapshots,
+                )?;
+            }
+            if !already_applied.is_empty() {
+                state.mark_lane1_synced(&already_applied)?;
+                flushed += already_applied.len();
+            }
+
+            let mut needs_replan = false;
+            for batch in packer.finish() {
+                if *shutdown.borrow() {
+                    return Err(SyncError::Cancelled);
+                }
+                let mutations = batch.flattened_mutations();
+                let mut revisions = vec![(expected.epoch.as_str(), expected.change_head as i64)];
+                revisions.extend(
+                    batch
+                        .units
+                        .iter()
+                        .map(|(file, _)| (file.file_item_id.as_str(), file.sync_revision)),
+                );
+                let command_id = deterministic_command_id(
+                    "trove:media-analysis:file-v1",
+                    &revisions,
+                    &mutations,
+                )?;
+                let apply_res = retry_apply_with_rtt(
+                    "flush_lane1.apply",
+                    library,
+                    &command_id,
+                    Some(expected.applied_version.clone()),
+                    &mutations,
+                    shutdown,
+                    is_transient_lane1_apply_error,
+                )
+                .await;
+                let (result, rtt, attempts) = match apply_res {
+                    Ok(v) => v,
+                    Err(SyncError::Connect(err)) if err.code == connectrpc::ErrorCode::Aborted => {
+                        if replan_attempts < RPC_RETRY_MAX_RETRIES {
+                            let delay_ms = retry_delay_ms(replan_attempts);
+                            replan_attempts += 1;
+                            tracing::warn!(
+                                attempt = replan_attempts,
+                                max_retries = RPC_RETRY_MAX_RETRIES,
+                                error = %err,
+                                backoff_ms = delay_ms,
+                                "Lane 1 Apply hit stale catalog version; replanning remaining chunk"
+                            );
+                            sleep_cancellable(Duration::from_millis(delay_ms), shutdown).await?;
+                            needs_replan = true;
+                            break;
+                        }
+                        return Err(err.into());
+                    }
+                    Err(err) => return Err(err),
+                };
+                if !result.receipt.applied || !result.receipt.durable {
+                    return Err(ConnectError::internal(
+                        "Lane 1 Apply was not durably acknowledged",
+                    )
+                    .into());
+                }
+                if result.receipt.duplicate {
+                    if attempts > 0 {
+                        // A prior attempt committed right before a cutover transport drop;
+                        // mark this batch synced and continue or replan remaining files.
+                        let synced: Vec<_> = batch
+                            .units
+                            .into_iter()
+                            .map(|(file, _)| {
+                                synced_ids.insert(file.file_item_id.clone());
+                                lane1_receipt(file)
+                            })
+                            .collect();
+                        state.mark_lane1_synced(&synced)?;
+                        flushed += synced.len();
+                        replan_attempts = 0;
+                        let exact_next = result.state.epoch == expected.epoch
+                            && result.state.change_head == expected.change_head + 1;
+                        pacer.pace_after_apply(rtt, shutdown).await?;
+                        if exact_next {
+                            expected = result.state;
+                            continue;
+                        }
+                        needs_replan = true;
+                        break;
+                    }
+                    if replan_attempts < RPC_RETRY_MAX_RETRIES {
+                        let delay_ms = retry_delay_ms(replan_attempts);
+                        replan_attempts += 1;
+                        tracing::warn!(
+                            attempt = replan_attempts,
+                            max_retries = RPC_RETRY_MAX_RETRIES,
+                            backoff_ms = delay_ms,
+                            "Lane 1 batch returned duplicate receipt; replanning remaining chunk"
+                        );
+                        sleep_cancellable(Duration::from_millis(delay_ms), shutdown).await?;
+                        needs_replan = true;
+                        break;
+                    }
+                    return Err(ConnectError::aborted(
+                        "media analysis batch was concurrently applied",
+                    )
+                    .into());
+                }
+                expected = result.state;
+                let synced: Vec<_> = batch
+                    .units
+                    .into_iter()
+                    .map(|(file, _)| {
+                        synced_ids.insert(file.file_item_id.clone());
+                        lane1_receipt(file)
+                    })
+                    .collect();
+                state.mark_lane1_synced(&synced)?;
+                flushed += synced.len();
+                replan_attempts = 0;
+                pacer.pace_after_apply(rtt, shutdown).await?;
+            }
+
+            remaining.retain(|file| !synced_ids.contains(&file.file_item_id));
+            if !needs_replan {
+                debug_assert!(remaining.is_empty());
+                break 'chunk;
+            }
         }
     }
     Ok(flushed)
@@ -1412,9 +1792,10 @@ pub async fn flush_lane2_clusters(
             return Err(SyncError::Cancelled);
         }
         if cluster.crdt_item_id.is_none()
-            && let Some(existing_id) = lookup_cluster_item_id(library, &cluster.cluster_key).await?
+            && let Some(existing_id) =
+                lookup_cluster_item_id(library, &cluster.cluster_key, shutdown).await?
         {
-            verify_compatible_crdt_cluster(library, &existing_id, cluster).await?;
+            verify_compatible_crdt_cluster(library, &existing_id, cluster, shutdown).await?;
             state.set_cluster_crdt_item_id(cluster.cluster_num, &existing_id)?;
             cluster.crdt_item_id = Some(existing_id);
         }
@@ -1475,9 +1856,16 @@ pub async fn flush_lane2_clusters(
             .collect();
         let command_id =
             deterministic_command_id("trove:media-analysis:cluster-v1", &revisions, &mutations)?;
-        let started = Instant::now();
-        let result = library.apply(command_id, None, mutations).await?;
-        let rtt = started.elapsed();
+        let (result, rtt, _) = retry_apply_with_rtt(
+            "flush_lane2.create_batch",
+            library,
+            &command_id,
+            None,
+            &mutations,
+            shutdown,
+            is_transient_cutover_error,
+        )
+        .await?;
         if !result.receipt.applied || !result.receipt.durable {
             return Err(SyncError::Connect(ConnectError::internal(
                 "Lane 2 Create Apply was not durably acknowledged",
@@ -1513,9 +1901,16 @@ pub async fn flush_lane2_clusters(
                     &[(cluster.cluster_key.as_str(), cluster.sync_revision)],
                     &create_muts,
                 )?;
-                let started = Instant::now();
-                let res = library.apply(cmd_id, None, create_muts).await?;
-                let rtt = started.elapsed();
+                let (res, rtt, _) = retry_apply_with_rtt(
+                    "flush_lane2.create_large",
+                    library,
+                    &cmd_id,
+                    None,
+                    &create_muts,
+                    shutdown,
+                    is_transient_cutover_error,
+                )
+                .await?;
                 if !res.receipt.applied || !res.receipt.durable {
                     return Err(SyncError::Connect(ConnectError::internal(
                         "Lane 2 large cluster Create was not durably acknowledged",
@@ -1553,9 +1948,16 @@ pub async fn flush_lane2_clusters(
                         &[(scope_key.as_str(), cluster.sync_revision)],
                         &muts,
                     )?;
-                    let started = Instant::now();
-                    let res = library.apply(cmd, None, muts).await?;
-                    let rtt = started.elapsed();
+                    let (res, rtt, _) = retry_apply_with_rtt(
+                        "flush_lane2.link_large",
+                        library,
+                        &cmd,
+                        None,
+                        &muts,
+                        shutdown,
+                        is_transient_cutover_error,
+                    )
+                    .await?;
                     if !res.receipt.applied || !res.receipt.durable {
                         return Err(SyncError::Connect(ConnectError::internal(
                             "Lane 2 large cluster Link Apply failed",
@@ -1573,7 +1975,10 @@ pub async fn flush_lane2_clusters(
                 continue;
             };
 
-            let item = library.get(existing.clone()).await?;
+            let item = retry_transient_rpc("flush_lane2.get_existing", shutdown, || {
+                library.get(existing.clone())
+            })
+            .await?;
             if !item.summary.alive {
                 // Tombstoned clusters need Restore in a dedicated first batch before edits/links.
                 reconcile_existing_cluster_in_crdt(library, &existing, cluster, pacer, shutdown)
@@ -1587,7 +1992,7 @@ pub async fn flush_lane2_clusters(
                 flushed_active_other += 1;
                 continue;
             }
-            let existing_edges = list_cluster_member_edges(library, &existing).await?;
+            let existing_edges = list_cluster_member_edges(library, &existing, shutdown).await?;
             let units = compute_existing_cluster_diff(
                 &existing,
                 &item.properties,
@@ -1644,9 +2049,16 @@ pub async fn flush_lane2_clusters(
                 &revisions,
                 &mutations,
             )?;
-            let started = Instant::now();
-            let res = library.apply(command_id, None, mutations).await?;
-            let rtt = started.elapsed();
+            let (res, rtt, _) = retry_apply_with_rtt(
+                "flush_lane2.update_batch",
+                library,
+                &command_id,
+                None,
+                &mutations,
+                shutdown,
+                is_transient_cutover_error,
+            )
+            .await?;
             if !res.receipt.applied || !res.receipt.durable {
                 return Err(SyncError::Connect(ConnectError::internal(
                     "Lane 2 batched cluster update Apply failed",
@@ -1690,25 +2102,29 @@ pub async fn flush_lane2_clusters(
                 flushed_dissolved += 1;
                 continue;
             };
-            let item = match library.get(item_id.clone()).await {
+            let item = match retry_transient_rpc("flush_lane2.get_dissolved", shutdown, || {
+                library.get(item_id.clone())
+            })
+            .await
+            {
                 Ok(item) => item,
-                Err(err) if err.code == connectrpc::ErrorCode::NotFound => {
+                Err(SyncError::Connect(err)) if err.code == connectrpc::ErrorCode::NotFound => {
                     state.mark_cluster_synced(cluster.cluster_num, None, None)?;
                     flushed += 1;
                     flushed_dissolved += 1;
                     continue;
                 }
-                Err(err) => return Err(err.into()),
+                Err(err) => return Err(err),
             };
-            let existing_edges = match list_cluster_member_edges(library, item_id).await {
+            let existing_edges = match list_cluster_member_edges(library, item_id, shutdown).await {
                 Ok(e) => e,
-                Err(err) if err.code == connectrpc::ErrorCode::NotFound => {
+                Err(SyncError::Connect(err)) if err.code == connectrpc::ErrorCode::NotFound => {
                     state.mark_cluster_synced(cluster.cluster_num, None, None)?;
                     flushed += 1;
                     flushed_dissolved += 1;
                     continue;
                 }
-                Err(err) => return Err(err.into()),
+                Err(err) => return Err(err),
             };
             if !item.summary.alive && existing_edges.is_empty() {
                 state.mark_cluster_synced(cluster.cluster_num, None, None)?;
@@ -1765,9 +2181,16 @@ pub async fn flush_lane2_clusters(
                 &revisions,
                 &mutations,
             )?;
-            let started = Instant::now();
-            let res = library.apply(command_id, None, mutations).await?;
-            let rtt = started.elapsed();
+            let (res, rtt, _) = retry_apply_with_rtt(
+                "flush_lane2.delete_batch",
+                library,
+                &command_id,
+                None,
+                &mutations,
+                shutdown,
+                is_transient_cutover_error,
+            )
+            .await?;
             if !res.receipt.applied || !res.receipt.durable {
                 return Err(SyncError::Connect(ConnectError::internal(
                     "Lane 2 batched cluster delete Apply failed",
@@ -1799,8 +2222,12 @@ async fn verify_compatible_crdt_cluster(
     library: &Library,
     existing_item_id: &str,
     cluster: &StoredCluster,
+    shutdown: &mut watch::Receiver<bool>,
 ) -> Result<(), SyncError> {
-    let item = library.get(existing_item_id.into()).await?;
+    let item = retry_transient_rpc("verify_compatible_crdt_cluster.get", shutdown, || {
+        library.get(existing_item_id.into())
+    })
+    .await?;
     let existing_tier = item.properties.get(SIM_TIER).and_then(Value::as_str);
     let existing_kind = item.properties.get(SIM_MEDIA_KIND).and_then(Value::as_str);
     if existing_tier != Some(cluster.tier.as_str())
@@ -1817,7 +2244,7 @@ async fn verify_compatible_crdt_cluster(
     if !cluster.active {
         return Ok(());
     }
-    let existing_edges = list_cluster_member_edges(library, existing_item_id).await?;
+    let existing_edges = list_cluster_member_edges(library, existing_item_id, shutdown).await?;
     if !existing_edges.is_empty() {
         let desired_ids: BTreeSet<&str> = cluster
             .members
@@ -1840,13 +2267,15 @@ async fn verify_compatible_crdt_cluster(
 async fn lookup_cluster_item_id(
     library: &Library,
     cluster_key: &str,
-) -> Result<Option<String>, ConnectError> {
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<Option<String>, SyncError> {
     let ext = ExternalId {
         namespace: SIMILARITY_CLUSTER_NAMESPACE.into(),
         value: cluster_key.into(),
     };
-    let page = library
-        .query(
+    let ext_key = ext.key()?;
+    let page = retry_transient_rpc("lookup_cluster_item_id.query", shutdown, || {
+        library.query(
             ItemQuery {
                 scope: ItemQueryScope::All,
                 predicate: ItemFilter {
@@ -1854,7 +2283,7 @@ async fn lookup_cluster_item_id(
                     properties: vec![ItemPropertyFilter {
                         path: vec![EXTERNAL_ID_PROPERTY.into()],
                         operator: ItemPropertyOperator::Eq,
-                        value: ItemScalar::String(ext.key()?),
+                        value: ItemScalar::String(ext_key.clone()),
                     }],
                 }
                 .into(),
@@ -1863,11 +2292,12 @@ async fn lookup_cluster_item_id(
             String::new(),
             8,
         )
-        .await?;
+    })
+    .await?;
     if page.has_more || page.entries.len() > 1 {
-        return Err(ConnectError::failed_precondition(
-            "ambiguous similarity cluster identity",
-        ));
+        return Err(
+            ConnectError::failed_precondition("ambiguous similarity cluster identity").into(),
+        );
     }
     Ok(page.entries.into_iter().next().map(|entry| entry.item.id))
 }
@@ -1875,12 +2305,13 @@ async fn lookup_cluster_item_id(
 async fn list_cluster_member_edges(
     library: &Library,
     cluster_item_id: &str,
-) -> Result<Vec<ItemEdge>, ConnectError> {
+    shutdown: &mut watch::Receiver<bool>,
+) -> Result<Vec<ItemEdge>, SyncError> {
     let mut edges = Vec::new();
     let mut after = String::new();
     loop {
-        let page = library
-            .query(
+        let page = retry_transient_rpc("list_cluster_member_edges.query", shutdown, || {
+            library.query(
                 ItemQuery {
                     scope: ItemQueryScope::Children {
                         parent: cluster_item_id.into(),
@@ -1889,10 +2320,11 @@ async fn list_cluster_member_edges(
                     predicate: ItemFilter::default().into(),
                     order: Vec::new(),
                 },
-                after,
+                after.clone(),
                 128,
             )
-            .await?;
+        })
+        .await?;
         for entry in page.entries {
             if let Some(edge) = entry.edge
                 && edge.alive
@@ -1920,8 +2352,8 @@ async fn list_alive_crdt_cluster_ids(
         if *shutdown.borrow() {
             return Err(SyncError::Cancelled);
         }
-        let page = library
-            .query(
+        let page = retry_transient_rpc("list_alive_crdt_cluster_ids.query", shutdown, || {
+            library.query(
                 ItemQuery {
                     scope: ItemQueryScope::All,
                     predicate: ItemFilter {
@@ -1931,10 +2363,11 @@ async fn list_alive_crdt_cluster_ids(
                     .into(),
                     order: Vec::new(),
                 },
-                after,
+                after.clone(),
                 128,
             )
-            .await?;
+        })
+        .await?;
 
         for entry in &page.entries {
             if entry.item.alive {
@@ -1996,7 +2429,7 @@ async fn mark_drifted_active_clusters_dirty_with_alive_ids(
             continue;
         };
         if !alive_crdt_ids.contains(crdt_id)
-            || crdt_cluster_has_drifted(library, crdt_id, cluster).await?
+            || crdt_cluster_has_drifted(library, crdt_id, cluster, shutdown).await?
         {
             drifted_cluster_nums.push(cluster.cluster_num);
         }
@@ -2018,11 +2451,18 @@ async fn crdt_cluster_has_drifted(
     library: &Library,
     crdt_id: &str,
     cluster: &StoredCluster,
+    shutdown: &mut watch::Receiver<bool>,
 ) -> Result<bool, SyncError> {
-    let item = match library.get(crdt_id.into()).await {
+    let item = match retry_transient_rpc("crdt_cluster_has_drifted.get", shutdown, || {
+        library.get(crdt_id.into())
+    })
+    .await
+    {
         Ok(item) => item,
-        Err(err) if err.code == connectrpc::ErrorCode::NotFound => return Ok(true),
-        Err(err) => return Err(err.into()),
+        Err(SyncError::Connect(err)) if err.code == connectrpc::ErrorCode::NotFound => {
+            return Ok(true);
+        }
+        Err(err) => return Err(err),
     };
     if !item.summary.alive {
         return Ok(true);
@@ -2061,7 +2501,13 @@ async fn crdt_cluster_has_drifted(
         return Ok(true);
     }
 
-    let existing_edges = list_cluster_member_edges(library, crdt_id).await?;
+    let existing_edges = match list_cluster_member_edges(library, crdt_id, shutdown).await {
+        Ok(edges) => edges,
+        Err(SyncError::Connect(err)) if err.code == connectrpc::ErrorCode::NotFound => {
+            return Ok(true);
+        }
+        Err(err) => return Err(err),
+    };
     if existing_edges.len() != cluster.members.len() {
         return Ok(true);
     }
@@ -2183,7 +2629,10 @@ async fn reconcile_existing_cluster_in_crdt(
     pacer: &mut AdaptivePacer,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<(), SyncError> {
-    let item = library.get(cluster_item_id.into()).await?;
+    let item = retry_transient_rpc("reconcile_cluster.get", shutdown, || {
+        library.get(cluster_item_id.into())
+    })
+    .await?;
 
     // If the CRDT cluster item was externally tombstoned (e.g. Canonicalize -> Undo),
     // restore it FIRST before inspecting live member edges and applying updates so
@@ -2201,9 +2650,16 @@ async fn reconcile_existing_cluster_in_crdt(
             &[(cluster.cluster_key.as_str(), cluster.sync_revision)],
             &restore_muts,
         )?;
-        let started = Instant::now();
-        let res = library.apply(cmd, None, restore_muts).await?;
-        let rtt = started.elapsed();
+        let (res, rtt, _) = retry_apply_with_rtt(
+            "reconcile_cluster.restore",
+            library,
+            &cmd,
+            None,
+            &restore_muts,
+            shutdown,
+            is_transient_cutover_error,
+        )
+        .await?;
         if !res.receipt.applied || !res.receipt.durable {
             return Err(SyncError::Connect(ConnectError::internal(
                 "Lane 2 cluster restore Apply failed",
@@ -2212,7 +2668,7 @@ async fn reconcile_existing_cluster_in_crdt(
         pacer.pace_after_apply(rtt, shutdown).await?;
     }
 
-    let existing_edges = list_cluster_member_edges(library, cluster_item_id).await?;
+    let existing_edges = list_cluster_member_edges(library, cluster_item_id, shutdown).await?;
     let units =
         compute_existing_cluster_diff(cluster_item_id, &item.properties, existing_edges, cluster)?;
 
@@ -2237,9 +2693,16 @@ async fn reconcile_existing_cluster_in_crdt(
             &[(scope_key.as_str(), cluster.sync_revision)],
             &muts,
         )?;
-        let started = Instant::now();
-        let res = library.apply(cmd, None, muts).await?;
-        let rtt = started.elapsed();
+        let (res, rtt, _) = retry_apply_with_rtt(
+            "reconcile_cluster.update",
+            library,
+            &cmd,
+            None,
+            &muts,
+            shutdown,
+            is_transient_cutover_error,
+        )
+        .await?;
         if !res.receipt.applied || !res.receipt.durable {
             return Err(SyncError::Connect(ConnectError::internal(
                 "Lane 2 cluster update Apply failed",
@@ -2258,15 +2721,23 @@ async fn delete_cluster_in_crdt(
     pacer: &mut AdaptivePacer,
     shutdown: &mut watch::Receiver<bool>,
 ) -> Result<(), SyncError> {
-    let item = match library.get(cluster_item_id.into()).await {
+    let item = match retry_transient_rpc("delete_cluster.get", shutdown, || {
+        library.get(cluster_item_id.into())
+    })
+    .await
+    {
         Ok(item) => item,
-        Err(err) if err.code == connectrpc::ErrorCode::NotFound => return Ok(()),
-        Err(err) => return Err(err.into()),
+        Err(SyncError::Connect(err)) if err.code == connectrpc::ErrorCode::NotFound => {
+            return Ok(());
+        }
+        Err(err) => return Err(err),
     };
-    let existing_edges = match list_cluster_member_edges(library, cluster_item_id).await {
+    let existing_edges = match list_cluster_member_edges(library, cluster_item_id, shutdown).await {
         Ok(e) => e,
-        Err(err) if err.code == connectrpc::ErrorCode::NotFound => return Ok(()),
-        Err(err) => return Err(err.into()),
+        Err(SyncError::Connect(err)) if err.code == connectrpc::ErrorCode::NotFound => {
+            return Ok(());
+        }
+        Err(err) => return Err(err),
     };
     if !item.summary.alive && existing_edges.is_empty() {
         return Ok(());
@@ -2297,9 +2768,16 @@ async fn delete_cluster_in_crdt(
             &[(scope_key.as_str(), sync_revision)],
             &muts,
         )?;
-        let started = Instant::now();
-        let res = library.apply(cmd, None, muts).await?;
-        let rtt = started.elapsed();
+        let (res, rtt, _) = retry_apply_with_rtt(
+            "delete_cluster.apply",
+            library,
+            &cmd,
+            None,
+            &muts,
+            shutdown,
+            is_transient_cutover_error,
+        )
+        .await?;
         if !res.receipt.applied || !res.receipt.durable {
             return Err(SyncError::Connect(ConnectError::internal(
                 "Lane 2 cluster delete Apply failed",

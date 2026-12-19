@@ -42,12 +42,12 @@ use trove_media_analysis::{
     pdq::{PdqHash, hash_luma_u8, hash_rgb_u8},
     state::{
         DiscoveredFile, HydratedCrdtCluster, MAX_EXTRACTION_RETRIES, StateDb, StateError,
-        StoredClusterMember,
+        StoredClusterMember, current_epoch_ms,
     },
     sync::{
         AdaptivePacer, AnalyzerConfig, MediaKindFilter, SyncError, deterministic_command_id,
-        discover_files, flush_lane1_files, flush_lane2_clusters, load_ignored_signatures,
-        resolve_cas_path, run_analysis_cycle, run_bounded_worker_pool,
+        discover_files, flush_lane1_files, flush_lane2_clusters, is_transient_cutover_error,
+        load_ignored_signatures, resolve_cas_path, run_analysis_cycle, run_bounded_worker_pool,
         update_pair_matches_for_kind, validate_cas_object_path,
     },
 };
@@ -6086,5 +6086,1103 @@ async fn lane2_keeps_fitting_clusters_atomic_and_pages_large_memberships() {
         assert!(!library.get(cluster).await.unwrap().summary.alive);
         assert!(state.list_dirty_clusters().unwrap().is_empty());
     }
+    owner.close().await.unwrap();
+}
+
+// ---------------------------------------------------------------------------
+// 11. NAS Whole-Host Rolling Cutover & Analyzer Self-Upgrade Resume Tests
+// ---------------------------------------------------------------------------
+
+fn make_textured_scene_image(width: u32, height: u32, seed: usize) -> Vec<u8> {
+    let w = width as usize;
+    let h = height as usize;
+    let mut luma = vec![0u8; w * h];
+    // Keep spatial frequencies well inside PDQ's 16x16 DCT passband while varying
+    // asymmetric quadrant structures per seed so distinct pairs stay far apart.
+    let (fx1, fy1, fx2, fy2, rx0, rx1, ry0, ry1, tilt) = match seed % 6 {
+        0 => (5.2, 2.7, 9.5, -6.3, 0.10, 0.55, 0.12, 0.62, 1.0),
+        1 => (3.1, 6.4, -7.8, 4.9, 0.42, 0.88, 0.25, 0.80, -1.0),
+        2 => (7.3, -3.5, 4.2, 8.1, 0.15, 0.68, 0.45, 0.90, 0.8),
+        3 => (2.4, -5.8, 10.2, 3.3, 0.30, 0.78, 0.08, 0.48, -0.9),
+        4 => (6.1, 5.1, -5.4, -7.2, 0.08, 0.46, 0.35, 0.85, 1.2),
+        _ => (4.0, -4.6, 8.7, 6.0, 0.50, 0.92, 0.10, 0.58, -1.1),
+    };
+    let phase = (seed as f64) * 0.93;
+    for y in 0..h {
+        let fy = y as f64 / h as f64;
+        for x in 0..w {
+            let fx = x as f64 / w as f64;
+            let region = if fx > rx0 && fx < rx1 && fy > ry0 && fy < ry1 {
+                55.0 * tilt * (fx - rx0) + 28.0
+            } else {
+                -30.0 * tilt * (fy - 0.5)
+            };
+            let v = 122.0
+                + 52.0 * (fx * fx1 + fy * fy1 + phase).sin()
+                + 34.0 * (fx * fx2 + fy * fy2 - phase * 0.6).cos()
+                + region;
+            luma[y * w + x] = v.round().clamp(0.0, 255.0) as u8;
+        }
+    }
+    luma
+}
+
+fn write_png_cas_pair(
+    tmp: &Path,
+    cas_root: &Path,
+    name: &str,
+    seed: usize,
+) -> ((String, u64), (String, u64)) {
+    let w = 256u32;
+    let h = 192u32;
+    let luma = make_textured_scene_image(w, h, seed);
+    let flipped = flip_horizontal(&luma, w as usize, h as usize);
+    let path_a = tmp.join(format!("{name}_a.png"));
+    let path_b = tmp.join(format!("{name}_b_flip.png"));
+    image::GrayImage::from_raw(w, h, luma)
+        .unwrap()
+        .save(&path_a)
+        .unwrap();
+    image::GrayImage::from_raw(w, h, flipped)
+        .unwrap()
+        .save(&path_b)
+        .unwrap();
+    (
+        write_cas_object(cas_root, &path_a),
+        write_cas_object(cas_root, &path_b),
+    )
+}
+
+#[tokio::test]
+async fn rolling_cutover_resilience_across_discovery_and_crdt_flush() {
+    use std::sync::{Arc, Mutex};
+    use weft_core::{
+        CancellationToken, ConnectError,
+        client::Client,
+        proto::weft::items::v1 as pb,
+        rpc::{Handler, configured_service, router},
+        server::serve_unix_service,
+    };
+    use weft_storage::WriterFence;
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cas_root = tmp.path().join("cas/objects");
+    std::fs::create_dir_all(&cas_root).unwrap();
+
+    // 5 unique PNG CAS blobs: 2 mirror pairs (HighSimilar) + 1 shared blob across 126 files
+    // (130 files total so `discover_files` genuinely paginates across 2 pages of 128 and
+    // `flush_lane1_files` spans 2 chunks, while the 2 distinct mirror pairs produce 2 clusters).
+    let ((hash_a1, size_a1), (hash_a2, size_a2)) =
+        write_png_cas_pair(tmp.path(), &cas_root, "p1", 0);
+    let ((hash_b1, size_b1), (hash_b2, size_b2)) =
+        write_png_cas_pair(tmp.path(), &cas_root, "p2", 1);
+    let shared_path = tmp.path().join("shared_exact.png");
+    image::GrayImage::from_raw(256, 192, make_textured_scene_image(256, 192, 2))
+        .unwrap()
+        .save(&shared_path)
+        .unwrap();
+    let (hash_c, size_c) = write_cas_object(&cas_root, &shared_path);
+
+    let db_url = format!(
+        "sqlite:{}",
+        tmp.path().join("weft_cutover.sqlite").display()
+    );
+    let blue_owner = Owner::open(&db_url).await.unwrap();
+    // Promote nas-blue to DB writer epoch 2 and initialize the catalog + 130 represented files.
+    let epoch_blue = blue_owner
+        .storage_write(|store| {
+            Box::pin(async move {
+                store
+                    .promote_writer_epoch(Some(1), "nas-blue")
+                    .await
+                    .map_err(weft_core::service::storage_error)
+            })
+        })
+        .await
+        .unwrap();
+    assert_eq!(epoch_blue, 2);
+
+    let workspace_id = "nas-rolling-cutover";
+    let seed_library = Library::local(blue_owner.clone(), workspace_id);
+    seed_library.catalog().initialize().await.unwrap();
+    ensure_similarity_schema(&seed_library).await.unwrap();
+
+    let mut expected_file_hashes: BTreeMap<String, String> = BTreeMap::new();
+    let mut initial_muts = Vec::new();
+    push_represented_file(
+        &mut initial_muts,
+        "a1",
+        "pair1_a.png",
+        &hash_a1,
+        size_a1,
+        "image",
+        "image/png",
+    );
+    push_represented_file(
+        &mut initial_muts,
+        "a2",
+        "pair1_b.png",
+        &hash_a2,
+        size_a2,
+        "image",
+        "image/png",
+    );
+    push_represented_file(
+        &mut initial_muts,
+        "b1",
+        "pair2_a.png",
+        &hash_b1,
+        size_b1,
+        "image",
+        "image/png",
+    );
+    push_represented_file(
+        &mut initial_muts,
+        "b2",
+        "pair2_b.png",
+        &hash_b2,
+        size_b2,
+        "image",
+        "image/png",
+    );
+    let res = seed_library
+        .apply("seed-mirror-pairs".into(), None, initial_muts)
+        .await
+        .unwrap();
+    for (temp, hash) in [
+        ("a1", &hash_a1),
+        ("a2", &hash_a2),
+        ("b1", &hash_b1),
+        ("b2", &hash_b2),
+    ] {
+        expected_file_hashes.insert(res.created_items[temp].clone(), hash.clone());
+    }
+
+    for start in (0..126).step_by(18) {
+        let mut batch = Vec::new();
+        for idx in start..(start + 18).min(126) {
+            push_represented_file(
+                &mut batch,
+                &format!("c_{idx:03}"),
+                &format!("exact_{idx:03}.png"),
+                &hash_c,
+                size_c,
+                "image",
+                "image/png",
+            );
+        }
+        let res = seed_library
+            .apply(format!("seed-exact-{start}"), None, batch)
+            .await
+            .unwrap();
+        for idx in start..(start + 18).min(126) {
+            expected_file_hashes.insert(
+                res.created_items[&format!("c_{idx:03}")].clone(),
+                hash_c.clone(),
+            );
+        }
+    }
+    assert_eq!(expected_file_hashes.len(), 130);
+    drop(seed_library);
+
+    // Standby green host opens the exact same DB before cutover.
+    let green_owner = Owner::open_existing(&db_url).await.unwrap();
+    green_owner
+        .storage(|store| {
+            Box::pin(async move {
+                store.set_writer_fence(WriterFence::ReadOnly);
+                Ok(())
+            })
+        })
+        .await
+        .unwrap();
+
+    #[derive(Default)]
+    struct CutoverState {
+        switched_to_green: bool,
+        injected_discovery_p1_unavail: bool,
+        injected_discovery_p2_aborted: bool,
+        injected_lane1_fenced: bool,
+        injected_lane1_stale: bool,
+        injected_lane1_lost_ack: bool,
+        injected_lane2_fenced: bool,
+        injected_lane2_lost_ack: bool,
+        lane1_fenced_cmd_id: Option<String>,
+        lane1_fenced_retry_matched: bool,
+        lane1_lost_ack_cmd_id: Option<String>,
+        lane1_lost_ack_retry_matched: bool,
+        lane2_fenced_cmd_id: Option<String>,
+        lane2_fenced_retry_matched: bool,
+        lane2_lost_ack_cmd_id: Option<String>,
+        lane2_lost_ack_retry_matched: bool,
+    }
+
+    let cutover = Arc::new(Mutex::new(CutoverState::default()));
+    let blue_handler = Handler::Owner {
+        owner: blue_owner.clone(),
+        allow_proxy: false,
+    };
+    let green_handler = Handler::Owner {
+        owner: green_owner.clone(),
+        allow_proxy: false,
+    };
+    let green_for_promote = green_owner.clone();
+
+    let mut rpc_router = router(blue_handler.clone()).allow_overrides();
+
+    // Intercept `Query` to inject transient cutover errors during multi-page discovery
+    // and route reads to whichever host is currently active.
+    {
+        let cutover = Arc::clone(&cutover);
+        let blue = blue_handler.clone();
+        let green = green_handler.clone();
+        rpc_router = rpc_router.route_view::<_, pb::QueryRequestView<'static>>(
+            pb::ITEM_SERVICE_SERVICE_NAME,
+            "Query",
+            connectrpc::view_handler_fn(move |ctx, req, format| {
+                let cutover = Arc::clone(&cutover);
+                let blue = blue.clone();
+                let green = green.clone();
+                async move {
+                    let sreq = connectrpc::ServiceRequest::<pb::QueryRequest>::from_parts(
+                        req.reborrow(),
+                        req.bytes(),
+                    );
+                    let owned = sreq.to_owned_message();
+                    let is_page2 = !owned.after.is_empty();
+                    let use_green = {
+                        let mut st = cutover.lock().unwrap();
+                        if !is_page2 && !st.injected_discovery_p1_unavail {
+                            st.injected_discovery_p1_unavail = true;
+                            return Err(ConnectError::unavailable(
+                                "cutover: transient UDS disconnect during discovery page 1",
+                            ));
+                        }
+                        if is_page2 && !st.injected_discovery_p2_aborted {
+                            st.injected_discovery_p2_aborted = true;
+                            return Err(ConnectError::aborted(
+                                "cutover: snapshot aborted during discovery page 2",
+                            ));
+                        }
+                        st.switched_to_green
+                    };
+                    let target = if use_green { &green } else { &blue };
+                    pb::ItemService::query(target, ctx, sreq)
+                        .await?
+                        .encode::<pb::ItemList>(format)
+                }
+            }),
+        );
+    }
+
+    // Route `State`, `QueryPage`, `Get` to active host (blue before cutover, green after).
+    {
+        let cutover = Arc::clone(&cutover);
+        let blue = blue_handler.clone();
+        let green = green_handler.clone();
+        rpc_router = rpc_router.route_view::<_, pb::ItemSpaceKeyView<'static>>(
+            pb::ITEM_SERVICE_SERVICE_NAME,
+            "State",
+            connectrpc::view_handler_fn(move |ctx, req, format| {
+                let cutover = Arc::clone(&cutover);
+                let blue = blue.clone();
+                let green = green.clone();
+                async move {
+                    let sreq = connectrpc::ServiceRequest::<pb::ItemSpaceKey>::from_parts(
+                        req.reborrow(),
+                        req.bytes(),
+                    );
+                    let use_green = cutover.lock().unwrap().switched_to_green;
+                    let target = if use_green { &green } else { &blue };
+                    pb::ItemService::state(target, ctx, sreq)
+                        .await?
+                        .encode::<pb::SpaceState>(format)
+                }
+            }),
+        );
+    }
+    {
+        let cutover = Arc::clone(&cutover);
+        let blue = blue_handler.clone();
+        let green = green_handler.clone();
+        rpc_router = rpc_router.route_view::<_, pb::QueryPageRequestView<'static>>(
+            pb::ITEM_SERVICE_SERVICE_NAME,
+            "QueryPage",
+            connectrpc::view_handler_fn(move |ctx, req, format| {
+                let cutover = Arc::clone(&cutover);
+                let blue = blue.clone();
+                let green = green.clone();
+                async move {
+                    let sreq = connectrpc::ServiceRequest::<pb::QueryPageRequest>::from_parts(
+                        req.reborrow(),
+                        req.bytes(),
+                    );
+                    let use_green = cutover.lock().unwrap().switched_to_green;
+                    let target = if use_green { &green } else { &blue };
+                    pb::ItemService::query_page(target, ctx, sreq)
+                        .await?
+                        .encode::<pb::QueryPageResult>(format)
+                }
+            }),
+        );
+    }
+    {
+        let cutover = Arc::clone(&cutover);
+        let blue = blue_handler.clone();
+        let green = green_handler.clone();
+        rpc_router = rpc_router.route_view::<_, pb::ItemKeyView<'static>>(
+            pb::ITEM_SERVICE_SERVICE_NAME,
+            "Get",
+            connectrpc::view_handler_fn(move |ctx, req, format| {
+                let cutover = Arc::clone(&cutover);
+                let blue = blue.clone();
+                let green = green.clone();
+                async move {
+                    let sreq = connectrpc::ServiceRequest::<pb::ItemKey>::from_parts(
+                        req.reborrow(),
+                        req.bytes(),
+                    );
+                    let use_green = cutover.lock().unwrap().switched_to_green;
+                    let target = if use_green { &green } else { &blue };
+                    pb::ItemService::get(target, ctx, sreq)
+                        .await?
+                        .encode::<pb::Item>(format)
+                }
+            }),
+        );
+    }
+
+    // Intercept `Apply` to exercise real DB writer-epoch fencing (blue epoch 2 fenced by
+    // green epoch 3), concurrent StaleVersion (`Aborted`), and lost-ACK `Unavailable`
+    // after durable commit on both Lane 1 and Lane 2.
+    {
+        let cutover = Arc::clone(&cutover);
+        let blue = blue_handler.clone();
+        let green = green_handler.clone();
+        let green_owner = green_for_promote.clone();
+        rpc_router = rpc_router.route_view::<_, pb::ApplyRequestView<'static>>(
+            pb::ITEM_SERVICE_SERVICE_NAME,
+            "Apply",
+            connectrpc::view_handler_fn(move |ctx, req, format| {
+                let cutover = Arc::clone(&cutover);
+                let blue = blue.clone();
+                let green = green.clone();
+                let green_owner = green_owner.clone();
+                async move {
+                    let sreq = connectrpc::ServiceRequest::<pb::ApplyRequest>::from_parts(
+                        req.reborrow(),
+                        req.bytes(),
+                    );
+                    let cmd_id = sreq.to_owned_message().command_id.clone();
+
+                    enum Action {
+                        PromoteGreenThenSendToFencedBlue,
+                        SendToFencedBlue,
+                        InjectConcurrentWriteThenGreen,
+                        CommitOnGreenThenDropAck,
+                        ForwardGreen,
+                    }
+
+                    let action = {
+                        let mut st = cutover.lock().unwrap();
+                        if cmd_id.starts_with("trove:media-analysis:file-v1:") {
+                            if !st.injected_lane1_fenced {
+                                st.injected_lane1_fenced = true;
+                                st.lane1_fenced_cmd_id = Some(cmd_id.clone());
+                                Action::PromoteGreenThenSendToFencedBlue
+                            } else if st.lane1_fenced_cmd_id.as_deref() == Some(cmd_id.as_str()) {
+                                st.lane1_fenced_retry_matched = true;
+                                Action::ForwardGreen
+                            } else if !st.injected_lane1_stale {
+                                st.injected_lane1_stale = true;
+                                Action::InjectConcurrentWriteThenGreen
+                            } else if !st.injected_lane1_lost_ack {
+                                st.injected_lane1_lost_ack = true;
+                                st.lane1_lost_ack_cmd_id = Some(cmd_id.clone());
+                                Action::CommitOnGreenThenDropAck
+                            } else {
+                                if st.lane1_lost_ack_cmd_id.as_deref() == Some(cmd_id.as_str()) {
+                                    st.lane1_lost_ack_retry_matched = true;
+                                }
+                                Action::ForwardGreen
+                            }
+                        } else if cmd_id.starts_with("trove:media-analysis:cluster-") {
+                            if !st.injected_lane2_fenced {
+                                st.injected_lane2_fenced = true;
+                                st.lane2_fenced_cmd_id = Some(cmd_id.clone());
+                                Action::SendToFencedBlue
+                            } else if !st.injected_lane2_lost_ack {
+                                if st.lane2_fenced_cmd_id.as_deref() == Some(cmd_id.as_str()) {
+                                    st.lane2_fenced_retry_matched = true;
+                                }
+                                st.injected_lane2_lost_ack = true;
+                                st.lane2_lost_ack_cmd_id = Some(cmd_id.clone());
+                                Action::CommitOnGreenThenDropAck
+                            } else {
+                                if st.lane2_lost_ack_cmd_id.as_deref() == Some(cmd_id.as_str()) {
+                                    st.lane2_lost_ack_retry_matched = true;
+                                }
+                                Action::ForwardGreen
+                            }
+                        } else {
+                            Action::ForwardGreen
+                        }
+                    };
+
+                    match action {
+                        Action::PromoteGreenThenSendToFencedBlue => {
+                            // Promote nas-green to epoch 3, fencing nas-blue's epoch 2.
+                            let epoch_green = green_owner
+                                .storage_write(|store| {
+                                    Box::pin(async move {
+                                        store
+                                            .promote_writer_epoch(Some(2), "nas-green")
+                                            .await
+                                            .map_err(weft_core::service::storage_error)
+                                    })
+                                })
+                                .await
+                                .unwrap();
+                            assert_eq!(epoch_green, 3);
+                            cutover.lock().unwrap().switched_to_green = true;
+                            // Route this in-flight request to the now-fenced nas-blue host;
+                            // `weft-storage` rejects it with real `FailedPrecondition` ("fenced").
+                            pb::ItemService::apply(&blue, ctx, sreq)
+                                .await?
+                                .encode::<pb::MutationResult>(format)
+                        }
+                        Action::SendToFencedBlue => {
+                            // Still fenced at epoch 2 -> real `FailedPrecondition` ("fenced").
+                            pb::ItemService::apply(&blue, ctx, sreq)
+                                .await?
+                                .encode::<pb::MutationResult>(format)
+                        }
+                        Action::InjectConcurrentWriteThenGreen => {
+                            // Advance the catalog version via a real concurrent write on green
+                            // so this Lane 1 Apply hits genuine `StaleVersion` (`Aborted`).
+                            let concurrent = Library::local(green_owner.clone(), workspace_id);
+                            concurrent
+                                .apply(
+                                    "concurrent-cutover-note".into(),
+                                    None,
+                                    vec![ItemMutation::Create {
+                                        temp_id: "note".into(),
+                                        kind: ItemContentKind::Metadata,
+                                        types: vec!["trove:test_note".into()],
+                                        title: "concurrent-write".into(),
+                                        properties: ItemProperties::new(),
+                                        file: None,
+                                    }],
+                                )
+                                .await
+                                .unwrap();
+                            pb::ItemService::apply(&green, ctx, sreq)
+                                .await?
+                                .encode::<pb::MutationResult>(format)
+                        }
+                        Action::CommitOnGreenThenDropAck => {
+                            // Commit durably on green, then simulate UDS drop before ACK.
+                            let _committed = pb::ItemService::apply(&green, ctx, sreq).await?;
+                            Err(ConnectError::unavailable(
+                                "cutover: connection reset after commit before ACK",
+                            ))
+                        }
+                        Action::ForwardGreen => pb::ItemService::apply(&green, ctx, sreq)
+                            .await?
+                            .encode::<pb::MutationResult>(format),
+                    }
+                }
+            }),
+        );
+    }
+
+    let socket_path = tmp.path().join("platform.sock");
+    let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+    let server_stop = CancellationToken::new();
+    let server_task = tokio::spawn(serve_unix_service(
+        listener,
+        configured_service(rpc_router),
+        server_stop.clone(),
+    ));
+
+    let client = Client::unix(socket_path.to_str().unwrap()).unwrap();
+    let library = Library::new(client, workspace_id);
+    let state_db_path = tmp.path().join("media_analysis.sqlite");
+    let mut state = StateDb::open(&state_db_path).unwrap();
+    let cfg = AnalyzerConfig {
+        cas_root,
+        media_kind_filter: MediaKindFilter::Image,
+        workers: 2,
+        batch_interval_ms: 0,
+        cluster_every: 10,
+        extract: ExtractConfig::default(),
+        dry_run: false,
+    };
+    let (_shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+    let report = run_analysis_cycle(&library, &mut state, &cfg, &mut shutdown_rx)
+        .await
+        .expect("analysis cycle must survive rolling host cutover cleanly");
+
+    // Verify every simulated cutover fault actually fired and retried with identical command IDs.
+    {
+        let st = cutover.lock().unwrap();
+        assert!(st.switched_to_green);
+        assert!(st.injected_discovery_p1_unavail);
+        assert!(st.injected_discovery_p2_aborted);
+        assert!(st.injected_lane1_fenced);
+        assert!(st.lane1_fenced_retry_matched);
+        assert!(st.injected_lane1_lost_ack);
+        assert!(st.lane1_lost_ack_retry_matched);
+        assert!(st.injected_lane1_stale);
+        assert!(st.injected_lane2_fenced);
+        assert!(st.lane2_fenced_retry_matched);
+        assert!(st.injected_lane2_lost_ack);
+        assert!(st.lane2_lost_ack_retry_matched);
+    }
+
+    // Verify full completion, zero errors, and preserved SQLite state.
+    assert!(!report.cancelled);
+    assert_eq!(report.discovered_files, 130);
+    assert_eq!(report.analyzed_ok, 5);
+    assert_eq!(report.analyzed_errors, 0);
+    assert_eq!(report.lane1_files_flushed, 130);
+    assert_eq!(report.lane2_clusters_flushed, 2);
+    assert_eq!(state.summary_counts().unwrap(), (130, 5, 0, 2));
+    assert!(state.list_pending_lane1_files(None).unwrap().is_empty());
+    assert!(state.list_dirty_clusters().unwrap().is_empty());
+
+    // Verify authoritative CRDT state directly on nas-green: all 130 files synced,
+    // exactly 2 alive mirror clusters with zero duplicates despite fenced retries and lost ACKs.
+    let verify_lib = Library::local(green_owner.clone(), workspace_id);
+    for (file_id, expected_hash) in &expected_file_hashes {
+        let item = verify_lib.get(file_id.clone()).await.unwrap();
+        assert_eq!(
+            item.properties
+                .get(MEDIA_ANALYZED_HASH)
+                .and_then(|v| v.as_str()),
+            Some(expected_hash.as_str())
+        );
+        assert_eq!(
+            item.properties
+                .get(MEDIA_ANALYSIS_VERSION)
+                .and_then(|v| v.as_i64()),
+            Some(ANALYSIS_VERSION)
+        );
+        assert!(item.properties.contains_key(MEDIA_CLARITY_SCORE));
+    }
+
+    let cluster_page = verify_lib
+        .query(
+            ItemQuery {
+                scope: ItemQueryScope::All,
+                predicate: ItemFilter {
+                    types: vec![SIMILARITY_CLUSTER_TYPE.into()],
+                    properties: Vec::new(),
+                }
+                .into(),
+                order: Vec::new(),
+            },
+            String::new(),
+            128,
+        )
+        .await
+        .unwrap();
+    let alive_clusters: Vec<_> = cluster_page
+        .entries
+        .into_iter()
+        .filter(|e| e.item.alive)
+        .collect();
+    assert_eq!(alive_clusters.len(), 2, "must have zero duplicate clusters");
+
+    let mut member_counts = Vec::new();
+    for entry in &alive_clusters {
+        let edges = verify_lib
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Children {
+                        parent: entry.item.id.clone(),
+                        relation: SIMILARITY_MEMBER_RELATION.into(),
+                    },
+                    predicate: ItemFilter::default().into(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                128,
+            )
+            .await
+            .unwrap();
+        let live_edges = edges
+            .entries
+            .into_iter()
+            .filter(|e| e.edge.as_ref().is_some_and(|edge| edge.alive))
+            .count();
+        member_counts.push(live_edges);
+    }
+    member_counts.sort_unstable();
+    assert_eq!(member_counts, vec![2, 2]);
+
+    server_stop.cancel();
+    let _ = server_task.await;
+    drop(state);
+    drop(library);
+    drop(verify_lib);
+    blue_owner.close().await.unwrap();
+    green_owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn analyzer_self_upgrade_resume_skips_committed_items_and_completes_remaining_queue() {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    use weft_core::{
+        CancellationToken,
+        client::Client,
+        proto::weft::items::v1 as pb,
+        rpc::{Handler, configured_service, router},
+        server::serve_unix_service,
+    };
+
+    let tmp = tempfile::tempdir().unwrap();
+    let cas_root = tmp.path().join("cas/objects");
+    std::fs::create_dir_all(&cas_root).unwrap();
+
+    // Create 6 unique PNG images (3 distinct horizontally-mirrored pairs).
+    let pairs = [
+        write_png_cas_pair(tmp.path(), &cas_root, "upg_p1", 0),
+        write_png_cas_pair(tmp.path(), &cas_root, "upg_p2", 1),
+        write_png_cas_pair(tmp.path(), &cas_root, "upg_p3", 2),
+    ];
+    let mut all_cas: Vec<(String, u64, String)> = Vec::new();
+    for (idx, ((h_a, s_a), (h_b, s_b))) in pairs.into_iter().enumerate() {
+        all_cas.push((h_a, s_a, format!("pair{idx}_a.png")));
+        all_cas.push((h_b, s_b, format!("pair{idx}_b_flip.png")));
+    }
+
+    let db_url = format!(
+        "sqlite:{}",
+        tmp.path().join("weft_self_upgrade.sqlite").display()
+    );
+    let owner = Owner::open(&db_url).await.unwrap();
+    let workspace_id = "analyzer-self-upgrade";
+    let seed_lib = Library::local(owner.clone(), workspace_id);
+    seed_lib.catalog().initialize().await.unwrap();
+    ensure_similarity_schema(&seed_lib).await.unwrap();
+
+    let mut muts = Vec::new();
+    for (idx, (hash, size, title)) in all_cas.iter().enumerate() {
+        push_represented_file(
+            &mut muts,
+            &format!("img_{idx}"),
+            title,
+            hash,
+            *size,
+            "image",
+            "image/png",
+        );
+    }
+    let seeded = seed_lib
+        .apply("seed-upgrade-images".into(), None, muts)
+        .await
+        .unwrap();
+    let file_ids: Vec<(String, String)> = all_cas
+        .iter()
+        .enumerate()
+        .map(|(idx, (hash, _, _))| {
+            (
+                seeded.created_items[&format!("img_{idx}")].clone(),
+                hash.clone(),
+            )
+        })
+        .collect();
+    drop(seed_lib);
+
+    // Deterministically trigger shutdown_rx mid-queue right when Cycle 1 finishes its
+    // first `cluster_every = 2` chunk and enters `recluster_and_flush` (signalled by
+    // `load_ignored_signatures` querying `SIMILARITY_IGNORE_TYPE`).
+    let (shutdown_tx_1, mut shutdown_rx_1) = watch::channel(false);
+    let shutdown_tx_1 = Arc::new(shutdown_tx_1);
+    let triggered_shutdown = Arc::new(AtomicBool::new(false));
+
+    let inner_handler = Handler::Owner {
+        owner: owner.clone(),
+        allow_proxy: false,
+    };
+    let mut rpc_router = router(inner_handler.clone()).allow_overrides();
+    {
+        let inner = inner_handler.clone();
+        let shutdown_tx = Arc::clone(&shutdown_tx_1);
+        let triggered = Arc::clone(&triggered_shutdown);
+        rpc_router = rpc_router.route_view::<_, pb::QueryRequestView<'static>>(
+            pb::ITEM_SERVICE_SERVICE_NAME,
+            "Query",
+            connectrpc::view_handler_fn(move |ctx, req, format| {
+                let inner = inner.clone();
+                let shutdown_tx = Arc::clone(&shutdown_tx);
+                let triggered = Arc::clone(&triggered);
+                async move {
+                    let sreq = connectrpc::ServiceRequest::<pb::QueryRequest>::from_parts(
+                        req.reborrow(),
+                        req.bytes(),
+                    );
+                    let raw = sreq.bytes();
+                    if raw
+                        .windows(SIMILARITY_IGNORE_TYPE.len())
+                        .any(|w| w == SIMILARITY_IGNORE_TYPE.as_bytes())
+                        && !triggered.swap(true, Ordering::SeqCst)
+                    {
+                        let _ = shutdown_tx.send(true);
+                    }
+                    pb::ItemService::query(&inner, ctx, sreq)
+                        .await?
+                        .encode::<pb::ItemList>(format)
+                }
+            }),
+        );
+    }
+
+    let socket_path = tmp.path().join("platform.sock");
+    let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+    let server_stop = CancellationToken::new();
+    let server_task = tokio::spawn(serve_unix_service(
+        listener,
+        configured_service(rpc_router),
+        server_stop.clone(),
+    ));
+
+    let state_db_path = tmp.path().join("media_analysis.sqlite");
+
+    // --- Cycle 1 (old analyzer binary interrupted mid-queue via shutdown_rx) ---
+    let committed_in_cycle1: BTreeSet<String>;
+    let pending_after_cycle1: BTreeSet<String>;
+    {
+        let client1 = Client::unix(socket_path.to_str().unwrap()).unwrap();
+        let library1 = Library::new(client1, workspace_id);
+        let mut state1 = StateDb::open(&state_db_path).unwrap();
+        let cfg1 = AnalyzerConfig {
+            cas_root: cas_root.clone(),
+            media_kind_filter: MediaKindFilter::Image,
+            workers: 1,
+            batch_interval_ms: 0,
+            cluster_every: 2,
+            extract: ExtractConfig::default(),
+            dry_run: false,
+        };
+        let report1 = run_analysis_cycle(&library1, &mut state1, &cfg1, &mut shutdown_rx_1)
+            .await
+            .expect("graceful shutdown mid-queue must return Ok(CycleReport)");
+        assert!(triggered_shutdown.load(Ordering::SeqCst));
+        assert!(report1.cancelled);
+        assert!(
+            report1.analyzed_ok >= 2 && report1.analyzed_ok < 6,
+            "expected mid-queue interruption (2 <= analyzed_ok < 6), got {}",
+            report1.analyzed_ok
+        );
+        assert_eq!(report1.analyzed_errors, 0);
+        assert_eq!(state1.summary_counts().unwrap().1, report1.analyzed_ok);
+
+        committed_in_cycle1 = all_cas
+            .iter()
+            .filter(|(h, _, _)| state1.cas_status(h).unwrap().as_deref() == Some("ok"))
+            .map(|(h, _, _)| h.clone())
+            .collect();
+        pending_after_cycle1 = state1
+            .list_pending_cas(Some(MediaKind::Image), current_epoch_ms())
+            .unwrap()
+            .into_iter()
+            .map(|p| p.cas_hash)
+            .collect();
+        assert_eq!(committed_in_cycle1.len(), report1.analyzed_ok);
+        assert_eq!(pending_after_cycle1.len(), 6 - report1.analyzed_ok);
+        assert!(committed_in_cycle1.is_disjoint(&pending_after_cycle1));
+        // `state1` drops here: checkpoints WAL and releases the exclusive OS lock file.
+    }
+
+    // Build a second CAS root containing ONLY the remaining unanalyzed CAS objects.
+    // Any attempt by the upgraded analyzer to re-analyze Cycle 1's committed items
+    // would fail with `CasObjectMissing` (`analyzed_errors > 0`).
+    let cas_root_upgraded = tmp.path().join("cas_upgraded/objects");
+    std::fs::create_dir_all(&cas_root_upgraded).unwrap();
+    for cas_hash in &pending_after_cycle1 {
+        let src = resolve_cas_path(&cas_root, cas_hash).unwrap();
+        let dst = resolve_cas_path(&cas_root_upgraded, cas_hash).unwrap();
+        std::fs::create_dir_all(dst.parent().unwrap()).unwrap();
+        std::fs::copy(&src, &dst).unwrap();
+    }
+
+    // --- Cycle 2 (upgraded analyzer binary reopening the exact same StateDb) ---
+    let client2 = Client::unix(socket_path.to_str().unwrap()).unwrap();
+    let library2 = Library::new(client2, workspace_id);
+    let mut state2 = StateDb::open(&state_db_path)
+        .expect("reopening StateDb after clean shutdown must succeed immediately");
+    assert_eq!(
+        state2.summary_counts().unwrap().1,
+        committed_in_cycle1.len()
+    );
+    assert_eq!(
+        state2
+            .list_pending_cas(Some(MediaKind::Image), current_epoch_ms())
+            .unwrap()
+            .len(),
+        pending_after_cycle1.len()
+    );
+
+    let cfg2 = AnalyzerConfig {
+        cas_root: cas_root_upgraded,
+        media_kind_filter: MediaKindFilter::Image,
+        workers: 2,
+        batch_interval_ms: 0,
+        cluster_every: 10,
+        extract: ExtractConfig::default(),
+        dry_run: false,
+    };
+    let (_shutdown_tx_2, mut shutdown_rx_2) = watch::channel(false);
+    let report2 = run_analysis_cycle(&library2, &mut state2, &cfg2, &mut shutdown_rx_2)
+        .await
+        .expect("resumed analyzer cycle must complete cleanly");
+
+    assert!(!report2.cancelled);
+    assert_eq!(
+        report2.analyzed_ok,
+        pending_after_cycle1.len(),
+        "upgraded analyzer must analyze ONLY remaining unanalyzed items"
+    );
+    assert_eq!(
+        report2.analyzed_errors, 0,
+        "upgraded analyzer must NEVER re-read already-committed CAS objects"
+    );
+    assert_eq!(state2.summary_counts().unwrap(), (6, 6, 0, 3));
+    assert!(state2.list_pending_lane1_files(None).unwrap().is_empty());
+    assert!(state2.list_dirty_clusters().unwrap().is_empty());
+
+    // Verify all 6 files and all 3 mirror clusters are completely synced in Weft CRDT.
+    let verify_lib = Library::local(owner.clone(), workspace_id);
+    for (file_id, expected_hash) in &file_ids {
+        let item = verify_lib.get(file_id.clone()).await.unwrap();
+        assert_eq!(
+            item.properties
+                .get(MEDIA_ANALYZED_HASH)
+                .and_then(|v| v.as_str()),
+            Some(expected_hash.as_str())
+        );
+        assert_eq!(
+            item.properties
+                .get(MEDIA_ANALYSIS_VERSION)
+                .and_then(|v| v.as_i64()),
+            Some(ANALYSIS_VERSION)
+        );
+    }
+    let cluster_page = verify_lib
+        .query(
+            ItemQuery {
+                scope: ItemQueryScope::All,
+                predicate: ItemFilter {
+                    types: vec![SIMILARITY_CLUSTER_TYPE.into()],
+                    properties: Vec::new(),
+                }
+                .into(),
+                order: Vec::new(),
+            },
+            String::new(),
+            128,
+        )
+        .await
+        .unwrap();
+    let alive_clusters: Vec<_> = cluster_page
+        .entries
+        .into_iter()
+        .filter(|e| e.item.alive)
+        .collect();
+    assert_eq!(alive_clusters.len(), 3);
+    for entry in &alive_clusters {
+        let edges = verify_lib
+            .query(
+                ItemQuery {
+                    scope: ItemQueryScope::Children {
+                        parent: entry.item.id.clone(),
+                        relation: SIMILARITY_MEMBER_RELATION.into(),
+                    },
+                    predicate: ItemFilter::default().into(),
+                    order: Vec::new(),
+                },
+                String::new(),
+                128,
+            )
+            .await
+            .unwrap();
+        assert_eq!(edges.entries.len(), 2);
+    }
+
+    server_stop.cancel();
+    let _ = server_task.await;
+    drop(state2);
+    drop(library2);
+    drop(verify_lib);
+    owner.close().await.unwrap();
+}
+
+#[tokio::test]
+async fn cutover_retry_classifies_errors_fails_fast_on_permanent_precondition_and_cancels_cleanly()
+{
+    use std::sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    };
+    use weft_core::{
+        CancellationToken, ConnectError, ErrorCode,
+        client::Client,
+        proto::weft::items::v1 as pb,
+        rpc::{Handler, configured_service, router},
+        server::serve_unix_service,
+    };
+
+    // 1. Classification contract: transient cutover errors vs permanent domain/schema errors.
+    for transient in [
+        ConnectError::unavailable("transport reset"),
+        ConnectError::aborted("stale version"),
+        ConnectError::failed_precondition("database writer epoch is fenced"),
+        ConnectError::failed_precondition("owner is closed"),
+        ConnectError::failed_precondition("host Owner closed"),
+        ConnectError::failed_precondition("standby host is read-only"),
+    ] {
+        assert!(
+            is_transient_cutover_error(&transient),
+            "expected transient cutover error: {transient}"
+        );
+    }
+    for permanent in [
+        ConnectError::failed_precondition("incompatible media similarity schema"),
+        ConnectError::failed_precondition("ambiguous similarity cluster identity"),
+        ConnectError::failed_precondition("item storage schema or projection is inconsistent"),
+        ConnectError::invalid_argument("bad filter"),
+        ConnectError::not_found("missing item"),
+        ConnectError::permission_denied("denied"),
+    ] {
+        assert!(
+            !is_transient_cutover_error(&permanent),
+            "expected non-transient error: {permanent}"
+        );
+    }
+
+    // 2. Wire-level UDS behavior: fail-fast on non-fenced FailedPrecondition, immediate
+    // cancellation during retry backoff, and bounded retry exhaustion on persistent Unavailable.
+    #[derive(Clone, Copy)]
+    enum FaultMode {
+        PermanentPrecondition,
+        CancelOnFirstUnavailable,
+        AlwaysUnavailable,
+    }
+
+    let tmp = tempfile::tempdir().unwrap();
+    let owner = Owner::open("sqlite::memory:").await.unwrap();
+    let mode = Arc::new(Mutex::new(FaultMode::PermanentPrecondition));
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let cancel_trigger: Arc<Mutex<Option<watch::Sender<bool>>>> = Arc::new(Mutex::new(None));
+
+    let base_handler = Handler::Owner {
+        owner: owner.clone(),
+        allow_proxy: false,
+    };
+    let mut rpc_router = router(base_handler).allow_overrides();
+    {
+        let mode = Arc::clone(&mode);
+        let attempts = Arc::clone(&attempts);
+        let cancel_trigger = Arc::clone(&cancel_trigger);
+        rpc_router = rpc_router.route_view::<_, pb::QueryRequestView<'static>>(
+            pb::ITEM_SERVICE_SERVICE_NAME,
+            "Query",
+            connectrpc::view_handler_fn(move |_ctx, req, _format| {
+                let mode = Arc::clone(&mode);
+                let attempts = Arc::clone(&attempts);
+                let cancel_trigger = Arc::clone(&cancel_trigger);
+                let _sreq = connectrpc::ServiceRequest::<pb::QueryRequest>::from_parts(
+                    req.reborrow(),
+                    req.bytes(),
+                );
+                async move {
+                    attempts.fetch_add(1, Ordering::SeqCst);
+                    let cur = *mode.lock().unwrap();
+                    match cur {
+                        FaultMode::PermanentPrecondition => Err(ConnectError::failed_precondition(
+                            "incompatible media similarity schema",
+                        )),
+                        FaultMode::CancelOnFirstUnavailable => {
+                            if let Some(tx) = cancel_trigger.lock().unwrap().take() {
+                                let _ = tx.send(true);
+                            }
+                            Err(ConnectError::unavailable("cutover in progress"))
+                        }
+                        FaultMode::AlwaysUnavailable => {
+                            Err(ConnectError::unavailable("upstream host down"))
+                        }
+                    }
+                }
+            }),
+        );
+    }
+
+    let socket_path = tmp.path().join("fault.sock");
+    let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
+    let server_stop = CancellationToken::new();
+    let server_task = tokio::spawn(serve_unix_service(
+        listener,
+        configured_service(rpc_router),
+        server_stop.clone(),
+    ));
+
+    let client = Client::unix(socket_path.to_str().unwrap()).unwrap();
+    let library = Library::new(client, "retry-bounds");
+    let mut state = StateDb::open_in_memory().unwrap();
+    let cfg = AnalyzerConfig {
+        cas_root: tmp.path().to_owned(),
+        media_kind_filter: MediaKindFilter::Image,
+        workers: 1,
+        batch_interval_ms: 0,
+        cluster_every: 1,
+        extract: ExtractConfig::default(),
+        dry_run: true,
+    };
+
+    // Case A: non-fenced FailedPrecondition fails immediately on attempt 1 (zero retries).
+    let (_tx_a, mut rx_a) = watch::channel(false);
+    let err_a = run_analysis_cycle(&library, &mut state, &cfg, &mut rx_a)
+        .await
+        .unwrap_err();
+    match err_a {
+        SyncError::Connect(e) => assert_eq!(e.code, ErrorCode::FailedPrecondition),
+        other => panic!("expected FailedPrecondition, got {other:?}"),
+    }
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+    // Case B: shutdown signalled during retry backoff cancels immediately before attempt 2.
+    attempts.store(0, Ordering::SeqCst);
+    *mode.lock().unwrap() = FaultMode::CancelOnFirstUnavailable;
+    let (tx_b, mut rx_b) = watch::channel(false);
+    *cancel_trigger.lock().unwrap() = Some(tx_b);
+    let err_b = run_analysis_cycle(&library, &mut state, &cfg, &mut rx_b)
+        .await
+        .unwrap_err();
+    assert!(matches!(err_b, SyncError::Cancelled));
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+    // Case C: persistent Unavailable retries up to the bounded limit (9 total attempts)
+    // and then surfaces Unavailable instead of looping unboundedly.
+    attempts.store(0, Ordering::SeqCst);
+    *mode.lock().unwrap() = FaultMode::AlwaysUnavailable;
+    let (_tx_c, mut rx_c) = watch::channel(false);
+    let err_c = run_analysis_cycle(&library, &mut state, &cfg, &mut rx_c)
+        .await
+        .unwrap_err();
+    match err_c {
+        SyncError::Connect(e) => assert_eq!(e.code, ErrorCode::Unavailable),
+        other => panic!("expected Unavailable, got {other:?}"),
+    }
+    assert_eq!(attempts.load(Ordering::SeqCst), 9);
+
+    server_stop.cancel();
+    let _ = server_task.await;
+    drop(library);
     owner.close().await.unwrap();
 }

@@ -171,6 +171,19 @@ pub struct StateDb {
     _lock_file: Option<ExclusiveLockFile>,
 }
 
+impl Drop for StateDb {
+    fn drop(&mut self) {
+        if self._lock_file.is_some() {
+            // Checkpoint and truncate WAL cleanly before closing the SQLite connection
+            // and releasing the OS lock file so a restarted/upgraded analyzer sees
+            // every committed row in the main database file.
+            let _ = self
+                .conn
+                .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        }
+    }
+}
+
 // The only custom expression is a positional parameter for rusqlite. Prepare
 // once per batch and bind borrowed strings and fingerprints without copying.
 fn param() -> Expr {
