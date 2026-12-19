@@ -7,9 +7,26 @@ export const PANEL_SYNC_PORT_NAME = "trove-panel-sync";
 export const PENDING_UI_RECEIPTS_STORAGE_KEY = "trovePendingUiReceiptsV1";
 export const MAX_PENDING_UI_RECEIPTS = 64;
 export const MAX_TERMINAL_JOB_CACHE = 256;
+export const MAX_BRIDGE_JOB_TARGETS = 64;
+export const TARGET_KEY_HEX_RE = /^[0-9a-f]{64}$/;
 const MAX_RETIRED_OBSERVATION_IDS = 64;
 const JOB_OBSERVATION_GUARDS = new WeakMap();
 const TARGET_OBSERVATION_GUARDS = new WeakMap();
+const JOB_PAGINATION_STATES = new WeakMap();
+
+export function isValidTargetKeyCursor(value) {
+  return typeof value === "string" && TARGET_KEY_HEX_RE.test(value);
+}
+
+function freezeSortedTargetsMap(mapObj) {
+  const keys = Object.keys(mapObj);
+  keys.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const sorted = {};
+  for (const key of keys) {
+    sorted[key] = mapObj[key];
+  }
+  return Object.freeze(sorted);
+}
 
 export const NATIVE_ACTION_REQUIRED_CAPABILITY = Object.freeze({
   query_library_works: "library_panel",
@@ -369,6 +386,16 @@ function copyJobObservationGuard(fromRow, toRow) {
   const guard = JOB_OBSERVATION_GUARDS.get(fromRow);
   if (guard) {
     JOB_OBSERVATION_GUARDS.set(toRow, guard);
+  }
+  return toRow;
+}
+
+function copyJobMeta(fromRow, toRow) {
+  if (!fromRow || !toRow || fromRow === toRow) return toRow;
+  copyJobObservationGuard(fromRow, toRow);
+  const pagination = JOB_PAGINATION_STATES.get(fromRow);
+  if (pagination) {
+    JOB_PAGINATION_STATES.set(toRow, pagination);
   }
   return toRow;
 }
@@ -934,7 +961,13 @@ function projectTargetRow(
  */
 export function projectBridgeJobToJobRowState(
   rawJob,
-  { disconnected = false, workspaceId = "default", previousRow = null, authoritativeReset = false } = {},
+  {
+    disconnected = false,
+    workspaceId = "default",
+    previousRow = null,
+    authoritativeReset = false,
+    resetTargetPagination = false,
+  } = {},
 ) {
   const runCommandId = String(rawJob.run_command_id ?? rawJob.command_id ?? "");
   const nodeId = String(rawJob.node_id ?? "local");
@@ -1298,6 +1331,21 @@ export function projectBridgeJobToJobRowState(
       fallbackAttempt: prevTarget?.watermark?.attempt ?? watermark.attempt,
       fallbackGeneration: boundTargetObs ? boundTargetObs.generation : 1,
     });
+    if (prevTarget) {
+      const nextName = projected.name === projected.target_key && prevTarget.name !== prevTarget.target_key
+        ? prevTarget.name
+        : projected.name;
+      const nextMediaKind = projected.media_kind === "other" && prevTarget.media_kind !== "other"
+        ? prevTarget.media_kind
+        : projected.media_kind;
+      if (nextName !== projected.name || nextMediaKind !== projected.media_kind) {
+        projected = Object.freeze({
+          ...projected,
+          name: nextName,
+          media_kind: nextMediaKind,
+        });
+      }
+    }
 
     if (prevTarget && !disconnected) {
       // Never regress an already-terminal target back to non-terminal on the same attempt.
@@ -1394,8 +1442,14 @@ export function projectBridgeJobToJobRowState(
   );
   const prevTargetsDone = previousRow?.progress?.targets_done ?? 0;
 
+  const shouldResetPagination = Boolean(authoritativeReset || resetTargetPagination);
   const targetsMap = {};
-  if (sameAttemptAsPrevious && prevTargets && Object.keys(prevTargets).length > 0) {
+  if (
+    !shouldResetPagination
+    && sameAttemptAsPrevious
+    && prevTargets
+    && Object.keys(prevTargets).length > 0
+  ) {
     for (const [key, prevTarget] of Object.entries(prevTargets)) {
       if (incomingTargets.has(key)) {
         targetsMap[key] = incomingTargets.get(key);
@@ -1457,6 +1511,80 @@ export function projectBridgeJobToJobRowState(
     ? rawProgress.targets_known
     : (Number.isSafeInteger(rawJob.items_total) ? rawJob.items_total : Object.keys(targetsMap).length);
 
+  const prevPagination = (!shouldResetPagination && sameAttemptAsPrevious && previousRow)
+    ? (JOB_PAGINATION_STATES.get(previousRow) ?? null)
+    : null;
+  const rawNextCursor = typeof rawJob.next_target_cursor === "string" && rawJob.next_target_cursor
+    ? rawJob.next_target_cursor
+    : null;
+  const rawHasMore = Boolean(rawJob.has_more_targets);
+
+  let nextTargetCursor = rawNextCursor;
+  let hasMoreTargets = rawHasMore;
+  let nextPagination = null;
+
+  if (prevPagination && prevPagination.paginated) {
+    if (prevPagination.exhausted) {
+      const targetsGrew =
+        prevPagination.targetsKnownAtExhaust !== null
+        && effectiveTargetsKnown > prevPagination.targetsKnownAtExhaust;
+      if (targetsGrew) {
+        hasMoreTargets = true;
+        nextTargetCursor = prevPagination.lastTargetKey ?? rawNextCursor;
+        nextPagination = Object.freeze({
+          paginated: true,
+          exhausted: false,
+          cursor: nextTargetCursor,
+          lastTargetKey: prevPagination.lastTargetKey,
+          targetsKnownAtExhaust: null,
+          attempt: watermark.attempt,
+        });
+      } else {
+        hasMoreTargets = false;
+        nextTargetCursor = null;
+        nextPagination = prevPagination;
+      }
+    } else {
+      const rawIsStrictlyAhead =
+        rawNextCursor !== null
+        && (prevPagination.cursor === null || rawNextCursor > prevPagination.cursor);
+      if (rawIsStrictlyAhead) {
+        hasMoreTargets = rawHasMore;
+        nextTargetCursor = rawHasMore ? rawNextCursor : null;
+        nextPagination = Object.freeze({
+          paginated: true,
+          exhausted: !rawHasMore,
+          cursor: nextTargetCursor,
+          lastTargetKey: prevPagination.lastTargetKey,
+          targetsKnownAtExhaust: !rawHasMore ? effectiveTargetsKnown : null,
+          attempt: watermark.attempt,
+        });
+      } else {
+        hasMoreTargets = true;
+        nextTargetCursor = prevPagination.cursor;
+        nextPagination = prevPagination;
+      }
+    }
+  }
+
+  const resolveCapability = (canFlag, supportsFlag) => {
+    const hasCan = typeof canFlag === "boolean";
+    const hasSupports = typeof supportsFlag === "boolean";
+    if (hasCan && hasSupports) return canFlag && supportsFlag;
+    if (hasCan) return canFlag;
+    if (hasSupports) return supportsFlag;
+    return false;
+  };
+  const supportsPause = !terminal
+    && (state === "pending" || state === "running" || state === "draining")
+    && resolveCapability(rawJob.can_pause, rawJob.supports_pause);
+  const supportsResume = !terminal
+    && state === "paused"
+    && resolveCapability(rawJob.can_resume, rawJob.supports_resume);
+  const supportsCancel = !terminal
+    && resolveCapability(rawJob.can_cancel, rawJob.supports_cancel);
+  const supportsRetry = resolveCapability(rawJob.can_retry, rawJob.supports_retry);
+
   const phase = typeof rawProgress.phase === "string" && rawProgress.phase
     ? rawProgress.phase
     : (typeof rawJob.phase === "string" && rawJob.phase ? rawJob.phase : state);
@@ -1498,15 +1626,17 @@ export function projectBridgeJobToJobRowState(
       stage_meters: Object.freeze(stageMeters),
     }),
     expanded: previousRow ? Boolean(previousRow.expanded) : Boolean(rawJob.expanded),
-    targets: Object.freeze(targetsMap),
-    next_target_cursor: typeof rawJob.next_target_cursor === "string" && rawJob.next_target_cursor
-      ? rawJob.next_target_cursor
-      : null,
-    has_more_targets: Boolean(rawJob.has_more_targets),
-    supports_pause: !terminal && Boolean(rawJob.supports_pause ?? rawJob.can_pause),
-    supports_resume: !terminal && Boolean(rawJob.supports_resume ?? rawJob.can_resume),
-    supports_cancel: !terminal && Boolean(rawJob.supports_cancel ?? rawJob.can_cancel),
-    supports_retry: Boolean(rawJob.supports_retry ?? rawJob.can_retry),
+    targets: freezeSortedTargetsMap(targetsMap),
+    next_target_cursor: nextTargetCursor,
+    has_more_targets: hasMoreTargets,
+    supports_pause: supportsPause,
+    supports_resume: supportsResume,
+    supports_cancel: supportsCancel,
+    supports_retry: supportsRetry,
+    can_pause: supportsPause,
+    can_resume: supportsResume,
+    can_cancel: supportsCancel,
+    can_retry: supportsRetry,
     local_date_type_path: typeof rawJob.local_date_type_path === "string" ? rawJob.local_date_type_path : null,
     error_code: typeof rawJob.error_code === "string" ? rawJob.error_code : null,
     error_id: typeof rawProgress.error_id === "string"
@@ -1514,7 +1644,203 @@ export function projectBridgeJobToJobRowState(
       : (typeof rawJob.error_id === "string" ? rawJob.error_id : null),
   });
   JOB_OBSERVATION_GUARDS.set(resultRow, nextJobGuard);
+  if (nextPagination) {
+    JOB_PAGINATION_STATES.set(resultRow, nextPagination);
+  }
   return resultRow;
+}
+
+/**
+ * Deterministically merge a validated `BridgeResult::JobTargetsPage` page into an
+ * existing `JobRowState`, preserving live active rates/stages when an active sample
+ * updated a target while updating durable metadata and advancing pagination cleanly.
+ */
+export function mergeJobTargetsPage(
+  currentJob,
+  pageTargets,
+  { hasMoreTargets = false, nextTargetCursor = null } = {},
+) {
+  const parentTerminal = isTerminalState(currentJob.progress.state);
+  const parentStale = Boolean(currentJob.progress.observation_stale);
+  const parentState = currentJob.progress.state;
+  const fallbackAttempt = currentJob.progress.watermark?.attempt ?? 1;
+  const fallbackGeneration = currentJob.progress.watermark?.generation ?? 1;
+
+  const nextTargets = { ...(currentJob.targets ?? {}) };
+  const projectedPage = [];
+
+  for (const rawTarget of Array.isArray(pageTargets) ? pageTargets : []) {
+    if (!rawTarget || typeof rawTarget !== "object") continue;
+    const targetKey = typeof rawTarget.target_key === "string" ? rawTarget.target_key : "";
+    if (!targetKey) continue;
+
+    const existing = nextTargets[targetKey] ?? null;
+    const prevTargetGuard = existing
+      ? getTargetObservationGuard(existing)
+      : emptyObservationGuard();
+
+    const rawTargetWm = rawTarget.watermark && typeof rawTarget.watermark === "object"
+      ? rawTarget.watermark
+      : null;
+    const rawTargetGeneration = firstSafeInteger(rawTargetWm?.generation);
+    const hasTargetGeneration = rawTargetGeneration !== null && rawTargetGeneration > 0;
+    const rawTargetSequence = firstSafeInteger(rawTargetWm?.sequence);
+    const hasTargetSequence = rawTargetSequence !== null;
+    const targetObsId = typeof rawTargetWm?.observation_id === "string" ? rawTargetWm.observation_id : "";
+    const hasTargetObsId = targetObsId.length > 0;
+    const hasTargetLiveWatermark = Boolean(hasTargetGeneration || hasTargetSequence || hasTargetObsId);
+
+    const boundTargetObs = hasTargetObsId ? (prevTargetGuard.idBindings.get(targetObsId) ?? null) : null;
+    let projected = projectTargetRow(rawTarget, targetKey, {
+      parentStale,
+      disconnected: false,
+      parentTerminal,
+      parentState,
+      fallbackAttempt: existing?.watermark?.attempt ?? fallbackAttempt,
+      fallbackGeneration: boundTargetObs ? boundTargetObs.generation : fallbackGeneration,
+    });
+
+    if (!existing) {
+      if (hasTargetLiveWatermark) {
+        const evaluated = evaluateObservationWatermark(emptyObservationGuard(), projected.watermark);
+        TARGET_OBSERVATION_GUARDS.set(projected, evaluated.guard);
+      }
+      nextTargets[targetKey] = projected;
+      projectedPage.push(projected);
+      continue;
+    }
+
+    const preserveLiveWithDurableMeta = () => {
+      const nextName = existing.name === existing.target_key && projected.name !== projected.target_key
+        ? projected.name
+        : existing.name;
+      const nextMediaKind = existing.media_kind === "other" && projected.media_kind !== "other"
+        ? projected.media_kind
+        : existing.media_kind;
+      const nextDirectory = Boolean(existing.directory || projected.directory);
+      if (
+        nextName === existing.name
+        && nextMediaKind === existing.media_kind
+        && nextDirectory === existing.directory
+      ) {
+        return existing;
+      }
+      const patched = Object.freeze({
+        ...existing,
+        name: nextName,
+        media_kind: nextMediaKind,
+        directory: nextDirectory,
+      });
+      return copyTargetObservationGuard(existing, patched);
+    };
+
+    // Never regress an already-terminal target back to non-terminal.
+    if (isTargetTerminal(existing) && !isTargetTerminal(projected)) {
+      const kept = preserveLiveWithDurableMeta();
+      nextTargets[targetKey] = kept;
+      projectedPage.push(kept);
+      continue;
+    }
+
+    // Durable terminal truth wins over non-terminal (unless carrying a retired observation_id).
+    if (isTargetTerminal(projected)) {
+      if (hasTargetObsId && prevTargetGuard.retiredIds.has(targetObsId)) {
+        const kept = preserveLiveWithDurableMeta();
+        nextTargets[targetKey] = kept;
+        projectedPage.push(kept);
+        continue;
+      }
+      if (!hasTargetLiveWatermark && existing.watermark) {
+        projected = Object.freeze({ ...projected, watermark: existing.watermark });
+      }
+      TARGET_OBSERVATION_GUARDS.set(projected, cloneObservationGuard(prevTargetGuard));
+      nextTargets[targetKey] = projected;
+      projectedPage.push(projected);
+      continue;
+    }
+
+    // Incoming page row carries a live active watermark -> evaluate against TargetObservationGuard.
+    if (hasTargetLiveWatermark) {
+      if (hasTargetObsId && prevTargetGuard.retiredIds.has(targetObsId)) {
+        const kept = preserveLiveWithDurableMeta();
+        nextTargets[targetKey] = kept;
+        projectedPage.push(kept);
+        continue;
+      }
+      const evaluated = evaluateObservationWatermark(prevTargetGuard, projected.watermark);
+      if (!evaluated.accepted) {
+        const kept = preserveLiveWithDurableMeta();
+        nextTargets[targetKey] = kept;
+        projectedPage.push(kept);
+        continue;
+      }
+      if (projected.name === projected.target_key && existing.name !== existing.target_key) {
+        projected = Object.freeze({ ...projected, name: existing.name });
+      }
+      TARGET_OBSERVATION_GUARDS.set(projected, evaluated.guard);
+      nextTargets[targetKey] = projected;
+      projectedPage.push(projected);
+      continue;
+    }
+
+    // Durable-only page row (no live watermark): preserve live active rates/stages if an active
+    // sample already updated this target!
+    const existingHasLiveActive = isTargetActive(existing)
+      && !existing.observation_stale
+      && (
+        existing.rate_per_sec !== null
+        || (Array.isArray(existing.stage_meters) && existing.stage_meters.some((m) => m.rate_per_sec !== null))
+        || prevTargetGuard.active !== null
+      );
+    if (existingHasLiveActive) {
+      const kept = preserveLiveWithDurableMeta();
+      nextTargets[targetKey] = kept;
+      projectedPage.push(kept);
+      continue;
+    }
+
+    if (prevTargetGuard.active) {
+      projected = Object.freeze({ ...projected, watermark: existing.watermark });
+      TARGET_OBSERVATION_GUARDS.set(projected, cloneObservationGuard(prevTargetGuard));
+    } else {
+      copyTargetObservationGuard(existing, projected);
+    }
+    nextTargets[targetKey] = projected;
+    projectedPage.push(projected);
+  }
+
+  const sortedTargets = freezeSortedTargetsMap(nextTargets);
+  const effectiveHasMore = Boolean(hasMoreTargets);
+  const effectiveCursor = effectiveHasMore && typeof nextTargetCursor === "string" && nextTargetCursor
+    ? nextTargetCursor
+    : null;
+  const pageLastKey = projectedPage.length > 0
+    ? projectedPage[projectedPage.length - 1].target_key
+    : null;
+  const sortedHexKeys = Object.keys(sortedTargets).filter((k) => TARGET_KEY_HEX_RE.test(k));
+  const lastTargetKey = pageLastKey
+    ?? (sortedHexKeys.length > 0 ? sortedHexKeys[sortedHexKeys.length - 1] : null);
+
+  const updatedJob = Object.freeze({
+    ...currentJob,
+    targets: sortedTargets,
+    has_more_targets: effectiveHasMore,
+    next_target_cursor: effectiveCursor,
+  });
+  copyJobObservationGuard(currentJob, updatedJob);
+  JOB_PAGINATION_STATES.set(
+    updatedJob,
+    Object.freeze({
+      paginated: true,
+      exhausted: !effectiveHasMore,
+      cursor: effectiveCursor,
+      lastTargetKey,
+      targetsKnownAtExhaust: !effectiveHasMore ? currentJob.progress.targets_known : null,
+      attempt: fallbackAttempt,
+    }),
+  );
+
+  return { updatedJob, projectedPage };
 }
 
 /**
@@ -1818,7 +2144,7 @@ function lookupTerminalJobInCache(cache, { node_id, workspace_id, namespace, run
 export function projectBridgeStateToActivitySnapshot(
   payload,
   previous = null,
-  { authoritativeReset = false, terminalJobCache = null } = {},
+  { authoritativeReset = false, resetTargetPagination = false, terminalJobCache = null } = {},
 ) {
   const state = payload?.state && typeof payload.state === "object" ? payload.state : {};
   const primaryNode = resolvePrimaryNode(state);
@@ -1865,6 +2191,7 @@ export function projectBridgeStateToActivitySnapshot(
       workspaceId: jobWorkspaceId,
       previousRow: previousById.get(fullKey) ?? null,
       authoritativeReset,
+      resetTargetPagination,
     });
     if (terminalJobCache && isTerminalState(projected.progress.state)) {
       recordTerminalJobInCache(terminalJobCache, projected);
@@ -2750,6 +3077,8 @@ export function createExtensionPanelBridge({
 
   const settledReceipts = new Map();
   const terminalJobCache = new Map();
+  const inFlightTargetPageLoads = new Map();
+  let targetPaginationEpoch = 0;
   let latestUndo = null;
 
   let destroyed = false;
@@ -3134,6 +3463,8 @@ export function createExtensionPanelBridge({
     }
 
     const atMs = now();
+    targetPaginationEpoch += 1;
+    inFlightTargetPageLoads.clear();
     const prevConn = connectionStore.getSnapshot();
     const effectiveGen = Math.max(latestRouteGeneration, prevConn.route_generation);
 
@@ -3191,12 +3522,14 @@ export function createExtensionPanelBridge({
    */
   async function applyFullSnapshot(payload, { isHandshake = payload?.type === "panel_handshake" } = {}) {
     if (!payload || typeof payload !== "object") return false;
+    const prevRouteGen = latestRouteGeneration;
     const order = acceptFrameOrder(payload, { isHandshake: Boolean(isHandshake) });
     if (!order.accepted) {
       return false;
     }
 
     const { authoritativeReset } = order;
+    const routeGenAdvanced = prevRouteGen > 0 && latestRouteGeneration > prevRouteGen;
     if (isHandshake) {
       reconnectAttempt = 0;
       clearReconnectTimer();
@@ -3218,13 +3551,33 @@ export function createExtensionPanelBridge({
       }
     }
 
-    const nextConn = projectBridgeStateToConnectionSnapshot(payload, connectionStore.getSnapshot());
+    const prevConn = connectionStore.getSnapshot();
+    const nextConn = projectBridgeStateToConnectionSnapshot(payload, prevConn);
     connectionStore.setSnapshot(nextConn);
+
+    const reconnectedFromOffline =
+      !authoritativeReset
+      && nextConn.phase === "connected"
+      && (
+        prevConn.phase === "offline"
+        || prevConn.phase === "reconnecting"
+        || prevConn.phase === "daemon_unavailable"
+        || prevConn.phase === "unauthorized"
+      );
+    const resetTargetPagination = Boolean(
+      authoritativeReset
+      || reconnectedFromOffline
+      || (routeGenAdvanced && nextConn.phase === "connected"),
+    );
+    if (resetTargetPagination) {
+      targetPaginationEpoch += 1;
+      inFlightTargetPageLoads.clear();
+    }
 
     const nextActivity = projectBridgeStateToActivitySnapshot(
       payload,
       activityStore.getSnapshot(),
-      { authoritativeReset, terminalJobCache },
+      { authoritativeReset, resetTargetPagination, terminalJobCache },
     );
     activityStore.setSnapshot(nextActivity);
 
@@ -3950,11 +4303,259 @@ export function createExtensionPanelBridge({
             && (!hasWorkspace || job.workspace_id === intent.workspace_id)
             && (!hasNamespace || job.namespace === intent.namespace);
           return idMatches
-            ? copyJobObservationGuard(job, Object.freeze({ ...job, expanded: Boolean(intent.expanded) }))
+            ? copyJobMeta(job, Object.freeze({ ...job, expanded: Boolean(intent.expanded) }))
             : job;
         });
         activityStore.setSnapshot(Object.freeze({ ...current, jobs: Object.freeze(nextJobs) }));
         return { ok: true };
+      }
+      case "load_more_targets": {
+        const resolved = resolveJobFromIntent(current, intent);
+        if (!resolved.ok) {
+          activityStore.setSnapshot(Object.freeze({ ...current, last_error: resolved.error }));
+          return { ok: false, error: resolved.error };
+        }
+        if (!resolved.matchedRow) {
+          const error = Object.freeze({
+            code: "not_found",
+            message: `Job ${resolved.job.run_command_id} not found on node ${resolved.job.node_id}`,
+            retryable: false,
+          });
+          activityStore.setSnapshot(Object.freeze({ ...current, last_error: error }));
+          return { ok: false, error };
+        }
+        const row = resolved.matchedRow;
+        const targetJob = resolved.job;
+        if (!row.has_more_targets) {
+          return {
+            ok: true,
+            node_id: targetJob.node_id,
+            run_command_id: targetJob.run_command_id,
+            targets: [],
+            has_more_targets: false,
+            next_target_cursor: null,
+            total_loaded: Object.keys(row.targets ?? {}).length,
+          };
+        }
+
+        const rawCursor = intent.cursor !== undefined ? intent.cursor : row.next_target_cursor;
+        const cursor = rawCursor === null || rawCursor === undefined || rawCursor === ""
+          ? null
+          : rawCursor;
+        if (cursor !== null && !isValidTargetKeyCursor(cursor)) {
+          const error = Object.freeze({
+            code: "invalid_argument",
+            message: "Invalid next_target_cursor: expected 64-char lowercase hex target key",
+            retryable: false,
+          });
+          activityStore.setSnapshot(Object.freeze({ ...current, last_error: error }));
+          return { ok: false, error };
+        }
+
+        let limit = null;
+        if (intent.limit !== undefined && intent.limit !== null) {
+          if (!Number.isSafeInteger(intent.limit) || intent.limit < 1 || intent.limit > MAX_BRIDGE_JOB_TARGETS) {
+            const error = Object.freeze({
+              code: "invalid_argument",
+              message: `Invalid target page limit: expected integer 1..=${MAX_BRIDGE_JOB_TARGETS}`,
+              retryable: false,
+            });
+            activityStore.setSnapshot(Object.freeze({ ...current, last_error: error }));
+            return { ok: false, error };
+          }
+          limit = intent.limit;
+        }
+
+        if (connectionStore.getSnapshot().phase !== "connected") {
+          const error = Object.freeze({
+            code: "unavailable",
+            message: "Disconnected from Trove native host",
+            retryable: true,
+          });
+          return { ok: false, error };
+        }
+
+        const dedupKey = `${targetJob.node_id}\0${targetJob.run_command_id}\0${cursor ?? ""}`;
+        const existingInFlight = inFlightTargetPageLoads.get(dedupKey);
+        if (existingInFlight) {
+          return existingInFlight.then((res) => ({ ...res, deduplicated: true }));
+        }
+
+        const startEpoch = targetPaginationEpoch;
+        const startAttempt = row.progress.watermark.attempt;
+        const identityKey = formatJobIdentityKey(targetJob);
+
+        const fetchPromise = (async () => {
+          const reply = await sendRuntimeMessage({
+            type: "bridge_rpc",
+            action: {
+              kind: "load_job_targets",
+              node_id: targetJob.node_id,
+              command_id: targetJob.run_command_id,
+              ...(cursor !== null ? { cursor } : {}),
+              ...(limit !== null ? { limit } : {}),
+            },
+          });
+
+          if (destroyed || targetPaginationEpoch !== startEpoch) {
+            return {
+              ok: false,
+              stale: true,
+              error: Object.freeze({
+                code: "cancelled",
+                message: "Target page invalidated by disconnect or reconnect",
+                retryable: true,
+              }),
+            };
+          }
+
+          const result = reply?.result;
+          if (!result || typeof result !== "object") {
+            const error = Object.freeze({
+              code: "unavailable",
+              message: "Failed to load job targets from native host",
+              retryable: true,
+            });
+            activityStore.setSnapshot(Object.freeze({ ...activityStore.getSnapshot(), last_error: error }));
+            return { ok: false, error };
+          }
+
+          if (result.type === "error") {
+            const code = typeof result.code === "string" ? result.code : "unavailable";
+            const error = Object.freeze({
+              code,
+              message: typeof result.message === "string" && result.message
+                ? result.message
+                : `Failed to load job targets (${code})`,
+              retryable: TRANSPORT_UNCERTAIN_CODES.has(code),
+            });
+            activityStore.setSnapshot(Object.freeze({ ...activityStore.getSnapshot(), last_error: error }));
+            return { ok: false, error };
+          }
+
+          if (
+            result.type !== "job_targets_page"
+            || result.node_id !== targetJob.node_id
+            || result.command_id !== targetJob.run_command_id
+            || !Array.isArray(result.targets)
+            || result.targets.length > MAX_BRIDGE_JOB_TARGETS
+            || typeof result.has_more_targets !== "boolean"
+          ) {
+            const error = Object.freeze({
+              code: "invalid_response",
+              message: "Invalid job_targets_page response from native host",
+              retryable: false,
+            });
+            activityStore.setSnapshot(Object.freeze({ ...activityStore.getSnapshot(), last_error: error }));
+            return { ok: false, error };
+          }
+
+          let prevKey = cursor;
+          for (const item of result.targets) {
+            if (!item || typeof item !== "object" || !isValidTargetKeyCursor(item.target_key)) {
+              const error = Object.freeze({
+                code: "invalid_response",
+                message: "Invalid target_key in job_targets_page response",
+                retryable: false,
+              });
+              activityStore.setSnapshot(Object.freeze({ ...activityStore.getSnapshot(), last_error: error }));
+              return { ok: false, error };
+            }
+            if (prevKey !== null && item.target_key <= prevKey) {
+              const error = Object.freeze({
+                code: "invalid_response",
+                message: "Out-of-order or duplicate target_key in job_targets_page response",
+                retryable: false,
+              });
+              activityStore.setSnapshot(Object.freeze({ ...activityStore.getSnapshot(), last_error: error }));
+              return { ok: false, error };
+            }
+            prevKey = item.target_key;
+          }
+
+          const pageNextCursor = result.next_target_cursor ?? null;
+          if (result.has_more_targets) {
+            if (
+              result.targets.length === 0
+              || !isValidTargetKeyCursor(pageNextCursor)
+              || pageNextCursor !== result.targets[result.targets.length - 1].target_key
+            ) {
+              const error = Object.freeze({
+                code: "invalid_response",
+                message: "Missing or inconsistent next_target_cursor in job_targets_page response",
+                retryable: false,
+              });
+              activityStore.setSnapshot(Object.freeze({ ...activityStore.getSnapshot(), last_error: error }));
+              return { ok: false, error };
+            }
+          } else if (pageNextCursor !== null) {
+            const error = Object.freeze({
+              code: "invalid_response",
+              message: "Unexpected next_target_cursor on final job_targets_page response",
+              retryable: false,
+            });
+            activityStore.setSnapshot(Object.freeze({ ...activityStore.getSnapshot(), last_error: error }));
+            return { ok: false, error };
+          }
+
+          const latestSnapshot = activityStore.getSnapshot();
+          const jobIdx = latestSnapshot.jobs.findIndex((j) => formatJobIdentityKey(j) === identityKey);
+          if (jobIdx < 0) {
+            return {
+              ok: false,
+              stale: true,
+              error: Object.freeze({
+                code: "not_found",
+                message: `Job ${targetJob.run_command_id} no longer present`,
+                retryable: false,
+              }),
+            };
+          }
+          const latestJob = latestSnapshot.jobs[jobIdx];
+          if (latestJob.progress.watermark.attempt !== startAttempt) {
+            return {
+              ok: false,
+              stale: true,
+              error: Object.freeze({
+                code: "stale_attempt",
+                message: "Job attempt advanced while loading targets",
+                retryable: true,
+              }),
+            };
+          }
+
+          const { updatedJob, projectedPage } = mergeJobTargetsPage(latestJob, result.targets, {
+            hasMoreTargets: result.has_more_targets,
+            nextTargetCursor: pageNextCursor,
+          });
+          const nextJobs = latestSnapshot.jobs.slice();
+          nextJobs[jobIdx] = updatedJob;
+          activityStore.setSnapshot(
+            Object.freeze({
+              ...latestSnapshot,
+              jobs: Object.freeze(nextJobs),
+              last_error: null,
+            }),
+          );
+
+          return {
+            ok: true,
+            node_id: targetJob.node_id,
+            run_command_id: targetJob.run_command_id,
+            targets: projectedPage,
+            has_more_targets: updatedJob.has_more_targets,
+            next_target_cursor: updatedJob.next_target_cursor,
+            total_loaded: Object.keys(updatedJob.targets).length,
+          };
+        })();
+
+        inFlightTargetPageLoads.set(dedupKey, fetchPromise);
+        fetchPromise.finally(() => {
+          if (inFlightTargetPageLoads.get(dedupKey) === fetchPromise) {
+            inFlightTargetPageLoads.delete(dedupKey);
+          }
+        });
+        return fetchPromise;
       }
       case "pause_job":
       case "resume_job":

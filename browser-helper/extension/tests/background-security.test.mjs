@@ -768,3 +768,203 @@ test("background discards stale query_passive_observation replies after navigati
   assert.equal(connectCount, 2, "must immediately open a fresh native port after closing finishes");
   assert.equal(reconnectReply.connecting, true);
 });
+
+test("background routes load_job_targets with strict action/response validation without breaking the native port", async (t) => {
+  const prevChrome = globalThis.chrome;
+  const listeners = {
+    onInstalled: [],
+    onStartup: [],
+    onAlarm: [],
+    onMessage: [],
+    onMessageExternal: [],
+    portMessage: [],
+    portDisconnect: []
+  };
+  const postedFrames = [];
+  let disconnects = 0;
+  let nextNativeResponder = null;
+  const storage = { nativeBrowserId: "01941234-5678-7abc-8def-0123456789cd" };
+  const extId = "d".repeat(32);
+
+  globalThis.chrome = {
+    runtime: {
+      id: extId,
+      getManifest: () => ({ manifest_version: 3, name: "Trove", version: "0.6.20" }),
+      getURL: (p) => `chrome-extension://${extId}/${p}`,
+      reload: () => {},
+      connectNative: () => ({
+        onMessage: { addListener: (fn) => listeners.portMessage.push(fn) },
+        onDisconnect: { addListener: (fn) => listeners.portDisconnect.push(fn) },
+        postMessage: (frame) => {
+          postedFrames.push(frame);
+          if (frame.type === "bridge_request" && typeof nextNativeResponder === "function") {
+            const respondFn = nextNativeResponder;
+            nextNativeResponder = null;
+            queueMicrotask(() => {
+              const reply = respondFn(frame);
+              for (const fn of listeners.portMessage) fn(reply);
+            });
+          }
+        },
+        disconnect: () => { disconnects += 1; }
+      }),
+      onInstalled: { addListener: (fn) => listeners.onInstalled.push(fn) },
+      onStartup: { addListener: (fn) => listeners.onStartup.push(fn) },
+      onMessage: { addListener: (fn) => listeners.onMessage.push(fn) },
+      onMessageExternal: { addListener: (fn) => listeners.onMessageExternal.push(fn) },
+      sendMessage: () => Promise.resolve()
+    },
+    management: { getSelf: async () => ({ id: extId, installType: "development" }) },
+    permissions: { contains: async () => true },
+    scripting: { async executeScript() { return []; } },
+    tabs: {
+      onUpdated: { addListener: () => {} },
+      onRemoved: { addListener: () => {} },
+      get: async (id) => ({ id, url: "https://gallery.example/page" })
+    },
+    storage: {
+      local: {
+        setAccessLevel: async () => {},
+        get: async (k) => ({ [k]: storage[k] }),
+        set: async (obj) => { Object.assign(storage, obj); }
+      },
+      session: {
+        get: async () => ({}),
+        set: async () => {}
+      }
+    },
+    alarms: {
+      create: async () => {},
+      onAlarm: { addListener: (fn) => listeners.onAlarm.push(fn) }
+    },
+    action: { setBadgeText: async () => {}, setBadgeBackgroundColor: async () => {} }
+  };
+  t.after(() => {
+    globalThis.chrome = prevChrome;
+  });
+
+  await import(`../background.js?sec=${++seq}`);
+  await new Promise((r) => setTimeout(r, 15));
+
+  const popupSender = { id: extId, url: `chrome-extension://${extId}/popup.html` };
+  const dispatchMessage = (msg) => new Promise((resolve) => {
+    listeners.onMessage[0](msg, popupSender, resolve);
+  });
+
+  const cursor0 = "0".repeat(63) + "1";
+  const key2 = "0".repeat(63) + "2";
+  const key3 = "0".repeat(63) + "3";
+
+  // 1) Invalid action shapes fail closed BEFORE sending anything to the native port!
+  const beforeInvalidCount = postedFrames.length;
+  for (const badAction of [
+    { kind: "load_job_targets", node_id: "node-1", command_id: "cmd-1", cursor: "not-64-hex" },
+    { kind: "load_job_targets", node_id: "node-1", command_id: "cmd-1", limit: 0 },
+    { kind: "load_job_targets", node_id: "node-1", command_id: "cmd-1", limit: 65 },
+    { kind: "load_job_targets", node_id: "bad id with spaces", command_id: "cmd-1" }
+  ]) {
+    const res = await dispatchMessage({ type: "bridge_rpc", action: badAction });
+    assert.equal(res.result.type, "error");
+    assert.equal(res.result.code, "invalid_request");
+  }
+  assert.equal(postedFrames.length, beforeInvalidCount, "invalid actions must never hit the native port");
+  assert.equal(disconnects, 0);
+
+  // 2) Valid action strips unknown fields (deny_unknown_fields safe) and validates JobTargetsPage!
+  nextNativeResponder = (req) => ({
+    version: 1,
+    type: "bridge_response",
+    request_id: req.request_id,
+    result: {
+      type: "job_targets_page",
+      node_id: "node-1",
+      command_id: "cmd-1",
+      targets: [
+        { target_key: key2, name: "item-2.jpg", media_kind: "image", phase: "queued", unit: "bytes", completed: 0, status: "queued" },
+        { target_key: key3, name: "item-3.jpg", media_kind: "image", phase: "queued", unit: "bytes", completed: 0, status: "queued" }
+      ],
+      has_more_targets: true,
+      next_target_cursor: key3
+    }
+  });
+  const okRes = await dispatchMessage({
+    type: "bridge_rpc",
+    action: {
+      kind: "load_job_targets",
+      node_id: "node-1",
+      command_id: "cmd-1",
+      cursor: cursor0,
+      limit: 64,
+      unknown_extra_field: "must-be-stripped"
+    }
+  });
+  assert.equal(okRes.result.type, "job_targets_page");
+  assert.equal(okRes.result.targets.length, 2);
+  assert.equal(okRes.result.next_target_cursor, key3);
+  const sentBridgeReq = postedFrames[postedFrames.length - 1];
+  assert.deepEqual(sentBridgeReq.action, {
+    kind: "load_job_targets",
+    node_id: "node-1",
+    command_id: "cmd-1",
+    cursor: cursor0,
+    limit: 64
+  });
+
+  // 3) Malformed native response (e.g. non-monotonic target_key or mismatched cursor) returns invalid_response WITHOUT disconnecting port!
+  nextNativeResponder = (req) => ({
+    version: 1,
+    type: "bridge_response",
+    request_id: req.request_id,
+    result: {
+      type: "job_targets_page",
+      node_id: "node-1",
+      command_id: "cmd-1",
+      targets: [
+        { target_key: cursor0, name: "dup-cursor.jpg", media_kind: "image", phase: "queued", unit: "bytes", completed: 0, status: "queued" }
+      ],
+      has_more_targets: false
+    }
+  });
+  const badPageRes = await dispatchMessage({
+    type: "bridge_rpc",
+    action: { kind: "load_job_targets", node_id: "node-1", command_id: "cmd-1", cursor: cursor0, limit: 64 }
+  });
+  assert.equal(badPageRes.result.type, "error");
+  assert.equal(badPageRes.result.code, "invalid_response");
+  assert.equal(disconnects, 0, "invalid JobTargetsPage must not break the native port");
+
+  // 4) Native error frame propagates cleanly and subsequent valid page fetch on the SAME port succeeds!
+  nextNativeResponder = (req) => ({
+    version: 1,
+    type: "bridge_response",
+    request_id: req.request_id,
+    result: { type: "error", code: "node_offline" }
+  });
+  const offlineRes = await dispatchMessage({
+    type: "bridge_rpc",
+    action: { kind: "load_job_targets", node_id: "node-1", command_id: "cmd-1", cursor: key3, limit: 64 }
+  });
+  assert.equal(offlineRes.result.type, "error");
+  assert.equal(offlineRes.result.code, "node_offline");
+  assert.equal(disconnects, 0);
+
+  nextNativeResponder = (req) => ({
+    version: 1,
+    type: "bridge_response",
+    request_id: req.request_id,
+    result: {
+      type: "job_targets_page",
+      node_id: "node-1",
+      command_id: "cmd-1",
+      targets: [],
+      has_more_targets: false
+    }
+  });
+  const finalRes = await dispatchMessage({
+    type: "bridge_rpc",
+    action: { kind: "load_job_targets", node_id: "node-1", command_id: "cmd-1", cursor: key3, limit: 64 }
+  });
+  assert.equal(finalRes.result.type, "job_targets_page");
+  assert.equal(finalRes.result.has_more_targets, false);
+  assert.equal(disconnects, 0);
+});

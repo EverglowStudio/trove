@@ -60,6 +60,9 @@ const VALID_BRIDGE_JOB_ACTIONS = new Set([
   "cancel",
   "retry"
 ]);
+const BRIDGE_ID_RE = /^[A-Za-z0-9_.:-]{1,128}$/;
+const TARGET_KEY_HEX_RE = /^[0-9a-f]{64}$/;
+const MAX_BRIDGE_JOB_TARGETS = 64;
 const MUTATING_BRIDGE_ACTIONS = new Set([
   "create_subscription",
   "update_subscription",
@@ -70,6 +73,84 @@ const MUTATING_EXTERNAL_OPS = new Set([
   "dispatch",
   "publish"
 ]);
+
+function sanitizeLoadJobTargetsAction(action) {
+  if (!action || typeof action !== "object") return null;
+  if (typeof action.node_id !== "string" || !BRIDGE_ID_RE.test(action.node_id)) return null;
+  if (typeof action.command_id !== "string" || !BRIDGE_ID_RE.test(action.command_id)) return null;
+  let cursor = null;
+  if (action.cursor !== undefined && action.cursor !== null && action.cursor !== "") {
+    if (typeof action.cursor !== "string" || !TARGET_KEY_HEX_RE.test(action.cursor)) return null;
+    cursor = action.cursor;
+  }
+  let limit = null;
+  if (action.limit !== undefined && action.limit !== null) {
+    if (!Number.isSafeInteger(action.limit) || action.limit < 1 || action.limit > MAX_BRIDGE_JOB_TARGETS) {
+      return null;
+    }
+    limit = action.limit;
+  }
+  return {
+    kind: "load_job_targets",
+    node_id: action.node_id,
+    command_id: action.command_id,
+    ...(cursor !== null ? { cursor } : {}),
+    ...(limit !== null ? { limit } : {})
+  };
+}
+
+function validateJobTargetsPageFrame(frame, reqAction) {
+  const reqId = typeof frame?.request_id === "string" ? frame.request_id : "";
+  const makeError = (code) => ({
+    version: 1,
+    type: "bridge_response",
+    request_id: reqId,
+    result: { type: "error", code }
+  });
+  if (!frame || typeof frame !== "object" || !frame.result || typeof frame.result !== "object") {
+    return makeError("host_unavailable");
+  }
+  if (frame.result.type === "error") {
+    return frame;
+  }
+  if (frame.result.type !== "job_targets_page") {
+    return makeError("invalid_response");
+  }
+  const page = frame.result;
+  if (
+    page.node_id !== reqAction.node_id
+    || page.command_id !== reqAction.command_id
+    || !Array.isArray(page.targets)
+    || page.targets.length > MAX_BRIDGE_JOB_TARGETS
+    || typeof page.has_more_targets !== "boolean"
+  ) {
+    return makeError("invalid_response");
+  }
+  let prevKey = reqAction.cursor ?? null;
+  for (const target of page.targets) {
+    if (!target || typeof target !== "object" || typeof target.target_key !== "string" || !TARGET_KEY_HEX_RE.test(target.target_key)) {
+      return makeError("invalid_response");
+    }
+    if (prevKey !== null && target.target_key <= prevKey) {
+      return makeError("invalid_response");
+    }
+    prevKey = target.target_key;
+  }
+  const nextCursor = page.next_target_cursor ?? null;
+  if (page.has_more_targets) {
+    if (
+      page.targets.length === 0
+      || typeof nextCursor !== "string"
+      || !TARGET_KEY_HEX_RE.test(nextCursor)
+      || nextCursor !== page.targets[page.targets.length - 1].target_key
+    ) {
+      return makeError("invalid_response");
+    }
+  } else if (nextCursor !== null) {
+    return makeError("invalid_response");
+  }
+  return frame;
+}
 
 function isMutatingBridgeAction(action) {
   if (!action || typeof action !== "object") return false;
@@ -1939,6 +2020,26 @@ chrome.runtime.onMessage.addListener((message, sender, respond) => {
     const op = action.kind === "external_operation" ? action.operation?.op : null;
     if (message.action.kind === "submit_capture") {
       void receipts.submit(message, (action, id) => sendBridgeRpc(action, BRIDGE_RPC_TIMEOUT_MS, id)).then(respond);
+    } else if (action.kind === "load_job_targets") {
+      const sanitized = sanitizeLoadJobTargetsAction(action);
+      if (!sanitized) {
+        respond({
+          version: 1,
+          type: "bridge_response",
+          request_id: uuidv7(),
+          result: { type: "error", code: "invalid_request" }
+        });
+      } else {
+        void sendBridgeRpc(sanitized, BRIDGE_RPC_TIMEOUT_MS, uuidv7(), true).then(
+          (frame) => respond(validateJobTargetsPageFrame(frame, sanitized)),
+          () => respond({
+            version: 1,
+            type: "bridge_response",
+            request_id: uuidv7(),
+            result: { type: "error", code: "host_unavailable" }
+          })
+        );
+      }
     } else if (message.task_read === true && (action.kind === "get_job" || op === "get")) {
       void receiptStep(action).then(async (frame) => {
         if (op === "get") {

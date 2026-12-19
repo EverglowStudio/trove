@@ -3664,6 +3664,17 @@ test("exact serialized BridgeJobStatus wire payload with 3 targets (D01) project
     assert.equal(progressRow.querySelector('[data-testid="progress-eta"]').textContent, "ETA ~25s");
     assert.equal(progressRow.querySelector('[data-testid="progress-retried"]').textContent, "Retried 10.0 MiB");
 
+    // Verify compact stage meters render BOTH download (`source_download`) & write (`transfer`) stages with rate & ETA!
+    const stageMetersContainer = progressRow.querySelector('[data-testid="progress-stage-meters"]');
+    assert.ok(stageMetersContainer, "Compact Popup ProgressRow MUST render progress-stage-meters");
+    assert.equal(stageMetersContainer.getAttribute("data-compact"), "true");
+    const stageMeterNodes = progressRow.querySelectorAll('[data-testid="progress-stage-meter"]');
+    assert.equal(stageMeterNodes.length, 2, "Must render 2 stage sections (NOT 0!) in compact Popup mode");
+    assert.equal(stageMeterNodes[0].getAttribute("data-stage-phase"), "source_download");
+    assert.match(stageMeterNodes[0].textContent, /source_download:.*15\.0 MiB\/s.*~18s/);
+    assert.equal(stageMeterNodes[1].getAttribute("data-stage-phase"), "transfer");
+    assert.match(stageMeterNodes[1].textContent, /transfer:.*12\.0 MiB\/s.*~25s/);
+
     clickElement(flushSync, progressRow.querySelector('[data-testid="progress-expand-toggle"]'));
     const targetRows = jobsRoot.querySelectorAll('[data-testid="progress-target-row"]');
     assert.equal(targetRows.length, 3, "Pure native wire payload must render all 3 child target rows");
@@ -5075,4 +5086,737 @@ test("sealed publishing targets stay non-terminal and two departing targets with
   assert.equal(row3.targets["target-a"].eta_seconds, null);
   assert.equal(row3.targets["target-a"].eta_kind, "done");
   assert.equal(row3.targets["target-a"].sealed, true);
+});
+
+// ===========================================================================
+// 22. Multi-Stage Compact & Expanded Rendering (Popup + SidePanel Bundle DOM)
+// ===========================================================================
+
+test("rebuilt shared-panels-bundle.js renders 2 stage sections (download & write rate/ETA) and 3 target rows in BOTH Popup (compact) and SidePanel", async (t) => {
+  const MiB = 1024 * 1024;
+  const { flushSync, mountExtensionSharedPanels, PopupSharedJobsPanel, React, createRoot } =
+    await loadSharedPanelsBundle();
+
+  const wireJob = makeExactD01BridgeJob();
+  wireJob.progress.stage_meters = [
+    {
+      phase: "download",
+      unit: "bytes",
+      stage_instance: 1,
+      completed: 160 * MiB,
+      total: 400 * MiB,
+      total_kind: "exact",
+      percent: 40.0,
+      rate_per_sec: 16 * MiB,
+      eta_seconds: 15,
+      eta_kind: "exact",
+      eta_basis: "download",
+      waiting_reason: "none",
+      bytes_retried: 0,
+    },
+    {
+      phase: "write",
+      unit: "bytes",
+      stage_instance: 2,
+      completed: 100 * MiB,
+      total: 400 * MiB,
+      total_kind: "exact",
+      percent: 25.0,
+      rate_per_sec: 10 * MiB,
+      eta_seconds: 30,
+      eta_kind: "exact",
+      eta_basis: "write",
+      waiting_reason: "none",
+      bytes_retried: 4 * MiB,
+    },
+  ];
+  const exactSnapshot = makeExactNativeD01BridgeSnapshot({ jobs: [wireJob] });
+  assertExactBridgeStateSnapshotWire(exactSnapshot);
+
+  const localStore = { nativeBrowserId: "01941234-5678-7abc-8def-0123456789c1" };
+  const sw = await bootServiceWorkerInstance(t, {
+    localStore,
+    sessionStore: {},
+    onNativeFrame(frame, port) {
+      if (frame.type === "bridge_request" && frame.action?.kind === "get_bridge_state") {
+        port.onMessage.emit({
+          version: 1,
+          type: "bridge_response",
+          request_id: frame.request_id,
+          result: { type: "bridge_state", state: structuredClone(exactSnapshot) },
+        });
+      }
+    },
+  });
+
+  sw.initialPort.onMessage.emit({
+    version: 1,
+    type: "bridge_state",
+    browser_id: localStore.nativeBrowserId,
+    host_instance_id: "01941234-5678-7abc-8def-0123456789ff",
+    sequence: 1,
+    issued_at_ms: 1_700_000_005_000,
+    expires_at_ms: 1_700_000_035_000,
+    state: structuredClone(exactSnapshot),
+  });
+
+  for (const mode of ["popup", "sidepanel", "expanded"]) {
+    const { doc, win } = installDomEnv(t, {
+      search: mode === "sidepanel" ? "?view=sidepanel" : "",
+    });
+    const container = doc.createElement("div");
+    container.id = mode === "sidepanel" ? "shared-rating-workspace-root" : "shared-jobs-activity-root";
+    doc.body.appendChild(container);
+
+    const uiApi = sw.createUiApi({
+      senderUrl: `chrome-extension://${sw.extId}/popup.html${mode === "sidepanel" ? "?view=sidepanel" : ""}`,
+    });
+
+    let cleanup;
+    let bridge;
+    if (mode === "expanded") {
+      bridge = createExtensionPanelBridge({ api: uiApi, isSidePanel: false });
+      const root = createRoot(container);
+      flushSync(() => {
+        root.render(React.createElement(PopupSharedJobsPanel, { bridge, compact: false }));
+      });
+      cleanup = () => {
+        flushSync(() => root.unmount());
+        bridge.destroy();
+      };
+    } else {
+      let mounted;
+      flushSync(() => {
+        mounted = mountExtensionSharedPanels({
+          doc,
+          win,
+          api: uiApi,
+          isSidePanel: mode === "sidepanel",
+          syncInitial: false,
+        });
+      });
+      bridge = mounted.bridge;
+      cleanup = () => {
+        flushSync(() => mounted.unmount());
+      };
+    }
+
+    try {
+      await bridge.resync({ reconnect: false });
+      await flushMicrotasks();
+
+      const progressRow = container.querySelector('[data-testid="progress-row"]');
+      assert.ok(progressRow, `${mode}: renders ProgressRow`);
+
+      const stageWrap = progressRow.querySelector('[data-testid="progress-stage-meters"]');
+      assert.ok(stageWrap, `${mode}: renders stage meters container`);
+      assert.equal(
+        stageWrap.getAttribute("data-compact"),
+        mode === "expanded" ? "false" : "true",
+        `${mode}: preserves data-compact attribute`,
+      );
+
+      const stageNodes = progressRow.querySelectorAll('[data-testid="progress-stage-meter"]');
+      assert.equal(stageNodes.length, 2, `${mode}: MUST render 2 stage sections (download & write), NOT 0`);
+      assert.equal(stageNodes[0].getAttribute("data-stage-phase"), "download");
+      assert.match(stageNodes[0].textContent, /download:.*16\.0 MiB\/s.*~15s/);
+      assert.equal(stageNodes[1].getAttribute("data-stage-phase"), "write");
+      assert.match(stageNodes[1].textContent, /write:.*10\.0 MiB\/s.*~30s/);
+      assert.match(stageNodes[1].textContent, /Retried 4\.0 MiB/);
+
+      clickElement(flushSync, progressRow.querySelector('[data-testid="progress-expand-toggle"]'));
+      const targetRows = progressRow.querySelectorAll('[data-testid="progress-target-row"]');
+      assert.equal(targetRows.length, 3, `${mode}: MUST render all 3 child target rows`);
+      assert.match(targetRows[0].textContent, /File A\.jpg/);
+      assert.match(targetRows[1].textContent, /Video B\.mp4/);
+      assert.match(targetRows[2].textContent, /File C\.png/);
+    } finally {
+      cleanup();
+    }
+  }
+});
+
+// ===========================================================================
+// 23. Paginated Target Loading (`load_more_targets`) — 2 Jobs × 256 Targets
+// ===========================================================================
+
+function makeHexTargetKey(jobTag, index) {
+  const prefix = String(jobTag).padStart(8, "0");
+  const suffix = index.toString(16).padStart(56, "0");
+  return `${prefix}${suffix}`;
+}
+
+test("load_more_targets paginates 2 jobs x 256 targets across Popup & SidePanel with dedup, live tick preservation, reconnect reset/re-pagination, error isolation, and authoritative pause/resume", async (t) => {
+  const MiB = 1024 * 1024;
+  const { flushSync, mountExtensionSharedPanels } = await loadSharedPanelsBundle();
+
+  const JOB1_ID = "01941234-5678-7abc-8def-111111111111"; // restartable subscription on local-node
+  const JOB2_ID = "01941234-5678-7abc-8def-222222222222"; // one-shot UUID browser capture on nas-remote-1
+  const ACTIVE_J1_INDEX = 200;
+  const ACTIVE_J1_KEY = makeHexTargetKey("00000001", ACTIVE_J1_INDEX);
+
+  const buildTargetList = (jobTag, count) =>
+    Array.from({ length: count }, (_, idx) => {
+      const targetKey = makeHexTargetKey(jobTag, idx);
+      const isDone = idx < 10;
+      return {
+        target_key: targetKey,
+        name: `job-${jobTag}-item-${String(idx).padStart(3, "0")}.jpg`,
+        media_kind: "image",
+        phase: isDone ? "done" : "queued",
+        stage_instance: 0,
+        unit: "bytes",
+        completed: isDone ? 10 * MiB : 0,
+        total: 10 * MiB,
+        total_kind: "exact",
+        percent: isDone ? 100.0 : 0.0,
+        eta_kind: isDone ? "done" : "queued",
+        eta_basis: "target",
+        status: isDone ? "completed" : "pending",
+        waiting_reason: isDone ? "none" : "queued",
+        bytes_retried: 0,
+        sealed: isDone,
+        projected: isDone,
+      };
+    });
+
+  const job1DurableTargets = buildTargetList("00000001", 256);
+  const job2DurableTargets = buildTargetList("00000002", 256);
+
+  const makeLiveActiveTarget200 = (seq, rateMiB) => ({
+    target_key: ACTIVE_J1_KEY,
+    name: ACTIVE_J1_KEY,
+    media_kind: "other",
+    phase: "transfer",
+    stage_instance: 7,
+    unit: "bytes",
+    completed: 4 * MiB,
+    total: 10 * MiB,
+    total_kind: "exact",
+    percent: 40.0,
+    rate_per_sec: rateMiB * MiB,
+    eta_seconds: 12,
+    eta_kind: "exact",
+    eta_basis: "target",
+    status: "running",
+    waiting_reason: "none",
+    bytes_retried: 0,
+    watermark: {
+      attempt: 1,
+      generation: 1,
+      sequence: seq,
+      stage_instance: 7,
+      observation_id: "obs-pag-1",
+    },
+    stage_meters: [
+      {
+        phase: "transfer",
+        unit: "bytes",
+        stage_instance: 7,
+        completed: 4 * MiB,
+        total: 10 * MiB,
+        total_kind: "exact",
+        percent: 40.0,
+        rate_per_sec: rateMiB * MiB,
+        eta_seconds: 12,
+        eta_kind: "exact",
+        eta_basis: "target",
+        waiting_reason: "none",
+        bytes_retried: 0,
+      },
+    ],
+  });
+
+  // Initial truncated bridge snapshot:
+  // - Job 1 (local-node): promoted live active target #200 + durable prefix 0..15, next_target_cursor = key(15)
+  // - Job 2 (nas-remote-1): 32 KiB frame budget left 0 targets inline (`targets: []`), has_more_targets: true, next_target_cursor: null!
+  const makeTruncatedSnapshot = (seq, activeRateMiB = 7.5) => {
+    const snap = {
+      host_connected: true,
+      nodes: [
+        {
+          node_id: "local-node",
+          label: "Local Mac",
+          kind: "local",
+          online: true,
+          has_scheduler: false,
+          route_modes: ["direct"],
+          default_route_mode: "direct",
+          plugins: [],
+          ready_accounts: [],
+        },
+        {
+          node_id: "nas-remote-1",
+          label: "Studio NAS",
+          kind: "remote",
+          online: true,
+          has_scheduler: true,
+          route_modes: ["direct"],
+          default_route_mode: "direct",
+          plugins: [],
+          ready_accounts: [],
+        },
+      ],
+      preferences: { capture_target_node_id: "local-node", subscription_target_node_id: "nas-remote-1" },
+      jobs: [
+        {
+          command_id: JOB1_ID,
+          node_id: "local-node",
+          provider: "media-sync",
+          title: "Subscription 256-target run",
+          state: "running",
+          phase: "transfer",
+          percent: 15,
+          bytes_done: 384 * MiB,
+          bytes_total: 2560 * MiB,
+          speed_bps: Math.round(activeRateMiB * MiB),
+          eta_seconds: 180,
+          eta_kind: "exact",
+          items_done: 10,
+          items_total: 256,
+          error_code: null,
+          can_retry: false,
+          can_cancel: true,
+          can_pause: true,
+          can_resume: false,
+          local_date_type_path: null,
+          updated_at_ms: 1_700_000_000_000 + seq * 1000,
+          progress: {
+            attempt: 1,
+            sequence: seq,
+            targets_final: true,
+            estimated: false,
+            source_bytes: null,
+            source_total: null,
+            source_estimated: false,
+            error_id: null,
+            generation: 1,
+            stage_instance: 7,
+            observation_id: "obs-pag-1",
+            watermark: {
+              attempt: 1,
+              generation: 1,
+              sequence: seq,
+              stage_instance: 7,
+              observation_id: "obs-pag-1",
+            },
+            total_kind: "exact",
+            exact_percent: 15.0,
+            display_percent: 15,
+            rate_per_sec: activeRateMiB * MiB,
+            eta_seconds: 180,
+            eta_kind: "exact",
+            eta_basis: "overall",
+            waiting_reason: "none",
+            targets_known: 256,
+            targets_done: 10,
+            last_sample_at_ms: 1_700_000_000_000 + seq * 1000,
+          },
+          targets: [makeLiveActiveTarget200(seq, activeRateMiB), ...job1DurableTargets.slice(0, 16)],
+          has_more_targets: true,
+          next_target_cursor: job1DurableTargets[15].target_key,
+        },
+        {
+          command_id: JOB2_ID,
+          node_id: "nas-remote-1",
+          provider: "media-sync",
+          title: "UUID one-shot capture 256-target run",
+          state: "running",
+          phase: "source_download",
+          percent: 4,
+          bytes_done: 100 * MiB,
+          bytes_total: 2560 * MiB,
+          speed_bps: 4 * MiB,
+          eta_seconds: 600,
+          eta_kind: "exact",
+          items_done: 10,
+          items_total: 256,
+          error_code: null,
+          can_retry: false,
+          can_cancel: true,
+          can_pause: false,
+          can_resume: false,
+          local_date_type_path: null,
+          updated_at_ms: 1_700_000_000_000 + seq * 1000,
+          progress: {
+            attempt: 1,
+            sequence: seq,
+            targets_final: true,
+            estimated: false,
+            source_bytes: null,
+            source_total: null,
+            source_estimated: false,
+            error_id: null,
+            generation: 1,
+            stage_instance: 3,
+            observation_id: "obs-pag-2",
+            watermark: {
+              attempt: 1,
+              generation: 1,
+              sequence: seq,
+              stage_instance: 3,
+              observation_id: "obs-pag-2",
+            },
+            total_kind: "exact",
+            exact_percent: 4.0,
+            display_percent: 4,
+            rate_per_sec: 4 * MiB,
+            eta_seconds: 600,
+            eta_kind: "exact",
+            eta_basis: "overall",
+            waiting_reason: "none",
+            targets_known: 256,
+            targets_done: 10,
+            last_sample_at_ms: 1_700_000_000_000 + seq * 1000,
+          },
+          targets: [],
+          has_more_targets: true,
+        },
+      ],
+    };
+    assertExactBridgeStateSnapshotWire(snap);
+    return snap;
+  };
+
+  let currentSeq = 1;
+  let currentBridgeState = makeTruncatedSnapshot(currentSeq);
+  const loadTargetRequests = [];
+  let holdNextLoadTargets = null;
+  let failNextLoadTargetsCode = null;
+
+  const localStore = { nativeBrowserId: "01941234-5678-7abc-8def-0123456789c2" };
+  const sw = await bootServiceWorkerInstance(t, {
+    localStore,
+    sessionStore: {},
+    onNativeFrame(frame, port) {
+      if (frame.type !== "bridge_request") return;
+      if (frame.action?.kind === "get_bridge_state") {
+        port.onMessage.emit({
+          version: 1,
+          type: "bridge_response",
+          request_id: frame.request_id,
+          result: { type: "bridge_state", state: structuredClone(currentBridgeState) },
+        });
+        return;
+      }
+      if (frame.action?.kind === "load_job_targets") {
+        // Enforce strict wire schema matching `BridgeAction::LoadJobTargets` (`deny_unknown_fields`)!
+        assertOnlyAllowedKeys(
+          frame.action,
+          new Set(["kind", "node_id", "command_id", "cursor", "limit"]),
+          "BridgeAction::LoadJobTargets",
+        );
+        loadTargetRequests.push(structuredClone(frame.action));
+
+        const respondNow = () => {
+          if (failNextLoadTargetsCode) {
+            const code = failNextLoadTargetsCode;
+            failNextLoadTargetsCode = null;
+            port.onMessage.emit({
+              version: 1,
+              type: "bridge_response",
+              request_id: frame.request_id,
+              result: { type: "error", code },
+            });
+            return;
+          }
+
+          const { node_id, command_id, cursor, limit } = frame.action;
+          const allTargets =
+            node_id === "local-node" && command_id === JOB1_ID
+              ? job1DurableTargets
+              : node_id === "nas-remote-1" && command_id === JOB2_ID
+                ? job2DurableTargets
+                : null;
+          if (!allTargets) {
+            port.onMessage.emit({
+              version: 1,
+              type: "bridge_response",
+              request_id: frame.request_id,
+              result: { type: "error", code: "not_found" },
+            });
+            return;
+          }
+
+          // Simulate 32 KiB native frame truncation (max 29 targets per page, below limit 32/64!)
+          const pageBudgetCount = Math.min(limit ?? 32, 29);
+          const filtered = cursor
+            ? allTargets.filter((item) => item.target_key > cursor)
+            : allTargets;
+          const page = filtered.slice(0, pageBudgetCount);
+          const hasMore = filtered.length > page.length;
+          const nextCursor = hasMore ? page[page.length - 1].target_key : undefined;
+
+          port.onMessage.emit({
+            version: 1,
+            type: "bridge_response",
+            request_id: frame.request_id,
+            result: {
+              type: "job_targets_page",
+              node_id,
+              command_id,
+              targets: structuredClone(page),
+              has_more_targets: hasMore,
+              ...(nextCursor ? { next_target_cursor: nextCursor } : {}),
+            },
+          });
+        };
+
+        if (holdNextLoadTargets) {
+          const resolver = holdNextLoadTargets;
+          holdNextLoadTargets = null;
+          resolver.then(respondNow);
+        } else {
+          respondNow();
+        }
+      }
+    },
+  });
+
+  const pushStateToPort = (port, snap) => {
+    currentBridgeState = snap;
+    port.onMessage.emit({
+      version: 1,
+      type: "bridge_state",
+      browser_id: localStore.nativeBrowserId,
+      host_instance_id: "01941234-5678-7abc-8def-0123456789ff",
+      sequence: currentSeq,
+      issued_at_ms: 1_700_000_000_000 + currentSeq * 1000,
+      expires_at_ms: 1_700_000_030_000 + currentSeq * 1000,
+      state: structuredClone(snap),
+    });
+  };
+  pushStateToPort(sw.initialPort, currentBridgeState);
+
+  // Mount BOTH Popup AND SidePanel simultaneously against the same Service Worker!
+  const popupDom = installDomEnv(t, { search: "" });
+  const popupRoot = popupDom.doc.createElement("div");
+  popupRoot.id = "shared-jobs-activity-root";
+  popupDom.doc.body.appendChild(popupRoot);
+
+  const sideDom = installDomEnv(t, { search: "?view=sidepanel" });
+  const sideRoot = sideDom.doc.createElement("div");
+  sideRoot.id = "shared-rating-workspace-root";
+  sideDom.doc.body.appendChild(sideRoot);
+
+  let popupMounted;
+  let sideMounted;
+  flushSync(() => {
+    popupMounted = mountExtensionSharedPanels({
+      doc: popupDom.doc,
+      win: popupDom.win,
+      api: sw.createUiApi({ senderUrl: `chrome-extension://${sw.extId}/popup.html` }),
+      isSidePanel: false,
+      syncInitial: false,
+    });
+    sideMounted = mountExtensionSharedPanels({
+      doc: sideDom.doc,
+      win: sideDom.win,
+      api: sw.createUiApi({ senderUrl: `chrome-extension://${sw.extId}/popup.html?view=sidepanel` }),
+      isSidePanel: true,
+      syncInitial: false,
+    });
+  });
+
+  try {
+    await Promise.all([
+      popupMounted.bridge.resync({ reconnect: false }),
+      sideMounted.bridge.resync({ reconnect: false }),
+    ]);
+    await flushMicrotasks();
+
+    // Verify authoritative pause/resume capabilities in BOTH Popup and SidePanel!
+    for (const [label, root, mounted] of [
+      ["Popup", popupRoot, popupMounted],
+      ["SidePanel", sideRoot, sideMounted],
+    ]) {
+      const snap = mounted.bridge.stores.activity.getSnapshot();
+      assert.equal(snap.jobs.length, 2, `${label}: sees both jobs`);
+      assert.equal(snap.jobs[0].can_pause, true, `${label}: restartable Job 1 allows pause`);
+      assert.equal(snap.jobs[0].can_resume, false);
+      assert.equal(snap.jobs[1].can_pause, false, `${label}: one-shot UUID Job 2 suppresses pause`);
+      assert.equal(snap.jobs[1].can_resume, false, `${label}: one-shot UUID Job 2 suppresses resume`);
+
+      const rows = root.querySelectorAll('[data-testid="progress-row"]');
+      assert.equal(rows.length, 2);
+      assert.ok(rows[0].querySelector('[data-testid="progress-action-pause"]'), `${label}: Job 1 renders Pause`);
+      assert.equal(rows[1].querySelector('[data-testid="progress-action-pause"]'), null, `${label}: Job 2 hides Pause`);
+      assert.equal(rows[1].querySelector('[data-testid="progress-action-resume"]'), null, `${label}: Job 2 hides Resume`);
+
+      // Expand BOTH jobs so DOM "Load more targets" buttons are rendered!
+      clickElement(flushSync, rows[0].querySelector('[data-testid="progress-expand-toggle"]'));
+      clickElement(flushSync, rows[1].querySelector('[data-testid="progress-expand-toggle"]'));
+      assert.ok(rows[0].querySelector('[data-testid="progress-load-more-targets"]'), `${label}: Job 1 shows Load more button`);
+      assert.ok(rows[1].querySelector('[data-testid="progress-load-more-targets"]'), `${label}: Job 2 shows Load more button`);
+    }
+
+    // 1) Duplicate concurrent fetch prevention for the same (node_id, run_command_id, cursor)!
+    const gate = Promise.withResolvers();
+    holdNextLoadTargets = gate.promise;
+    const reqCountBeforeDedup = loadTargetRequests.length;
+    const dupP1 = popupMounted.bridge.handleActivityIntent({
+      kind: "load_more_targets",
+      node_id: "local-node",
+      workspace_id: "default",
+      namespace: "import",
+      run_command_id: JOB1_ID,
+    });
+    const dupP2 = popupMounted.bridge.handleActivityIntent({
+      kind: "load_more_targets",
+      node_id: "local-node",
+      workspace_id: "default",
+      namespace: "import",
+      run_command_id: JOB1_ID,
+    });
+    await flushMicrotasks();
+    assert.equal(
+      loadTargetRequests.length - reqCountBeforeDedup,
+      1,
+      "Concurrent duplicate load_more_targets for same (node_id, command_id, cursor) MUST send only 1 native RPC",
+    );
+    gate.resolve();
+    const [dupRes1, dupRes2] = await Promise.all([dupP1, dupP2]);
+    assert.equal(dupRes1.ok, true);
+    assert.equal(dupRes2.ok, true);
+    assert.equal(dupRes2.deduplicated, true);
+    assert.notEqual(dupRes1.error, "unknown_intent");
+
+    // 2) Fail-closed invalid cursor validation NEVER hits native port!
+    const reqCountBeforeInvalid = loadTargetRequests.length;
+    const invalidCursorRes = await popupMounted.bridge.handleActivityIntent({
+      kind: "load_more_targets",
+      node_id: "local-node",
+      run_command_id: JOB1_ID,
+      cursor: "not-a-valid-64-hex-cursor",
+    });
+    assert.equal(invalidCursorRes.ok, false);
+    assert.equal(invalidCursorRes.error.code, "invalid_argument");
+    assert.equal(loadTargetRequests.length, reqCountBeforeInvalid, "Invalid cursor MUST NOT hit native port");
+
+    // 3) Native host error response surfaces cleanly WITHOUT breaking native messaging port!
+    failNextLoadTargetsCode = "node_offline";
+    const transientErr = await popupMounted.bridge.handleActivityIntent({
+      kind: "load_more_targets",
+      node_id: "nas-remote-1",
+      run_command_id: JOB2_ID,
+    });
+    assert.equal(transientErr.ok, false);
+    assert.equal(transientErr.error.code, "node_offline");
+    assert.equal(popupMounted.bridge.stores.connection.getSnapshot().phase, "connected", "Error must NOT break native port");
+
+    // Helper to exhaust pagination for BOTH jobs in a given surface (Popup or SidePanel)
+    // using real DOM button clicks interleaved with periodic live `bridge_state` ticks!
+    const paginateBothJobsToCompletion = async (label, root, mounted, activePort) => {
+      let guard = 0;
+      while (guard < 40) {
+        guard += 1;
+        const rows = root.querySelectorAll('[data-testid="progress-row"]');
+        const btn0 = rows[0].querySelector('[data-testid="progress-load-more-targets"]');
+        const btn1 = rows[1].querySelector('[data-testid="progress-load-more-targets"]');
+        if (!btn0 && !btn1) break;
+        if (btn0) clickElement(flushSync, btn0);
+        if (btn1) clickElement(flushSync, btn1);
+        await flushMicrotasks();
+
+        // Interleave a live periodic `bridge_state` tick mid-pagination carrying ONLY truncated page 1!
+        if (guard === 3 || guard === 6) {
+          currentSeq += 1;
+          pushStateToPort(activePort, makeTruncatedSnapshot(currentSeq, 9.5));
+          await flushMicrotasks();
+        }
+      }
+      assert.ok(guard < 40, `${label}: pagination terminated cleanly within bounded pages`);
+
+      // Push one MORE periodic truncated `bridge_state` tick AFTER full pagination to prove
+      // `has_more_targets: false` and all 256 targets stay preserved!
+      currentSeq += 1;
+      pushStateToPort(activePort, makeTruncatedSnapshot(currentSeq, 11.0));
+      await flushMicrotasks();
+
+      const snap = mounted.bridge.stores.activity.getSnapshot();
+      const j1 = snap.jobs.find((j) => j.run_command_id === JOB1_ID);
+      const j2 = snap.jobs.find((j) => j.run_command_id === JOB2_ID);
+
+      assert.equal(j1.has_more_targets, false, `${label}: Job 1 pagination exhausted`);
+      assert.equal(j1.next_target_cursor, null);
+      assert.equal(j2.has_more_targets, false, `${label}: Job 2 pagination exhausted`);
+      assert.equal(j2.next_target_cursor, null);
+
+      const expectedKeys1 = job1DurableTargets.map((item) => item.target_key);
+      const expectedKeys2 = job2DurableTargets.map((item) => item.target_key);
+      assert.deepEqual(
+        Object.keys(j1.targets),
+        expectedKeys1,
+        `${label}: Job 1 MUST contain all 256 targets in exact order with zero skips & zero duplicates`,
+      );
+      assert.deepEqual(
+        Object.keys(j2.targets),
+        expectedKeys2,
+        `${label}: Job 2 MUST contain all 256 targets in exact order with zero skips & zero duplicates`,
+      );
+
+      // Verify promoted live active target #200 preserved its live active rate/stage meters
+      // AND gained its real durable display name from the durable page!
+      const t200 = j1.targets[ACTIVE_J1_KEY];
+      assert.equal(t200.name, `job-00000001-item-200.jpg`, `${label}: durable name merged onto active target #200`);
+      assert.equal(t200.status, "running", `${label}: active target #200 stays running`);
+      assert.equal(t200.rate_per_sec, 11.0 * MiB, `${label}: live active rate preserved across pagination & ticks`);
+      assert.equal(t200.stage_meters.length, 1);
+
+      // Verify DOM rendered all 256 target rows for each job and hid Load more buttons!
+      const rows = root.querySelectorAll('[data-testid="progress-row"]');
+      assert.equal(rows[0].querySelectorAll('[data-testid="progress-target-row"]').length, 256);
+      assert.equal(rows[1].querySelectorAll('[data-testid="progress-target-row"]').length, 256);
+      assert.equal(rows[0].querySelector('[data-testid="progress-load-more-targets"]'), null);
+      assert.equal(rows[1].querySelector('[data-testid="progress-load-more-targets"]'), null);
+
+      // Calling `load_more_targets` again when exhausted returns clean no-op (NEVER `unknown_intent`!).
+      const noopRes = await mounted.bridge.handleActivityIntent({
+        kind: "load_more_targets",
+        node_id: "local-node",
+        run_command_id: JOB1_ID,
+      });
+      assert.equal(noopRes.ok, true);
+      assert.equal(noopRes.has_more_targets, false);
+      assert.equal(noopRes.total_loaded, 256);
+    };
+
+    await paginateBothJobsToCompletion("Popup (initial)", popupRoot, popupMounted, sw.initialPort);
+    await paginateBothJobsToCompletion("SidePanel (initial)", sideRoot, sideMounted, sw.initialPort);
+
+    // 4) Disconnect -> Reconnect -> Clean pagination reset & full re-pagination of all 2 x 256 targets!
+    sw.initialPort.onDisconnect.emit();
+    await flushMicrotasks();
+    assert.equal(popupMounted.bridge.stores.connection.getSnapshot().phase, "offline");
+    assert.equal(sideMounted.bridge.stores.connection.getSnapshot().phase, "offline");
+
+    // Reconnect native port & push fresh truncated snapshot -> pagination MUST reset cleanly!
+    const reconnectedPort = await sw.triggerReconnectAlarm();
+    currentSeq += 1;
+    pushStateToPort(reconnectedPort, makeTruncatedSnapshot(currentSeq, 8.0));
+    await flushMicrotasks();
+
+    for (const [label, root, mounted] of [
+      ["Popup (post-reconnect)", popupRoot, popupMounted],
+      ["SidePanel (post-reconnect)", sideRoot, sideMounted],
+    ]) {
+      const snap = mounted.bridge.stores.activity.getSnapshot();
+      const j1 = snap.jobs.find((j) => j.run_command_id === JOB1_ID);
+      const j2 = snap.jobs.find((j) => j.run_command_id === JOB2_ID);
+      assert.equal(j1.has_more_targets, true, `${label}: Job 1 pagination reset cleanly on reconnect`);
+      assert.equal(j1.next_target_cursor, job1DurableTargets[15].target_key);
+      assert.equal(Object.keys(j1.targets).length, 17, `${label}: Job 1 reset to fresh 16 durable + 1 active prefix`);
+      assert.equal(j2.has_more_targets, true, `${label}: Job 2 pagination reset cleanly on reconnect`);
+      assert.equal(j2.next_target_cursor, null);
+      assert.equal(Object.keys(j2.targets).length, 0, `${label}: Job 2 reset to fresh 0-target truncated prefix`);
+
+      // Re-paginate ALL 2 x 256 targets cleanly after reconnect!
+      await paginateBothJobsToCompletion(label, root, mounted, reconnectedPort);
+    }
+  } finally {
+    flushSync(() => {
+      popupMounted?.unmount();
+      sideMounted?.unmount();
+    });
+  }
 });

@@ -443,7 +443,7 @@ function ExtensionJobsActivityPanel({
                       ...identity,
                     });
                   }}
-                  {...(job.supports_pause
+                  {...((job.supports_pause && (job.can_pause ?? true))
                     ? {
                       onPause: () => {
                         void bridge.handleActivityIntent({
@@ -453,7 +453,7 @@ function ExtensionJobsActivityPanel({
                       },
                     }
                     : {})}
-                  {...(job.supports_resume
+                  {...((job.supports_resume && (job.can_resume ?? true))
                     ? {
                       onResume: () => {
                         void bridge.handleActivityIntent({
@@ -463,7 +463,7 @@ function ExtensionJobsActivityPanel({
                       },
                     }
                     : {})}
-                  {...(job.supports_cancel
+                  {...((job.supports_cancel && (job.can_cancel ?? true))
                     ? {
                       onCancel: () => {
                         void bridge.handleActivityIntent({
